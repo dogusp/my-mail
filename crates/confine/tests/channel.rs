@@ -350,7 +350,7 @@ fn a_broken_channel_ends_the_helper() {
 }
 
 /// Where helpers cannot be locked in yet, none is started.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 #[tokio::test]
 async fn nothing_runs_without_a_lock() {
     use my_mail_confine::{Helper, Program, Step};

@@ -69,5 +69,5 @@ pub fn words(text: &str) {
     let _ = error.wait_in_message(my_mail_model::Timestamp::from_unix_millis(0));
     let _ = retry::parse_retry_after(text, SystemTime::UNIX_EPOCH);
     let _ = sign_in::GoogleClient::from_json(text.as_bytes());
-    sign_in::fuzz_callback("/", text);
+    let _ = my_mail_web::fuzzing::answer("/", Some(text), "state");
 }

@@ -15,10 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use my_mail_auth::{
-    AccountIdentity, AuthConfig, Authenticator, CredentialStore, CredentialStoreError,
-    LiveTestSlot, RefreshToken,
+    AccountIdentity, AccountSecret, Ask, AuthConfig, Authenticator, CredentialStore,
+    CredentialStoreError, LiveTestSlot, RefreshToken,
 };
-use my_mail_model::{AccountKind, AppRegistration, DisplayName, IdentityKey, NewAccount};
+use my_mail_model::{AccountKind, AppRegistration, DisplayName, Identity, IdentityKey, NewAccount};
 use my_mail_store::Store;
 use tokio::sync::mpsc;
 
@@ -48,6 +48,31 @@ struct Slot {
 }
 
 impl Vault for Slot {
+    async fn load_secret(
+        &self,
+        _: &Identity,
+    ) -> Result<Option<AccountSecret>, CredentialStoreError> {
+        std::future::ready(()).await;
+        unreachable!("the live tests sign in at Microsoft")
+    }
+
+    async fn save_secret(
+        &self,
+        _: &Identity,
+        _: &AccountSecret,
+    ) -> Result<(), CredentialStoreError> {
+        std::future::ready(()).await;
+        unreachable!("the live tests sign in at Microsoft")
+    }
+
+    async fn save_secret_quietly(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> Result<(), CredentialStoreError> {
+        self.save_secret(account, secret).await
+    }
+
     async fn save(
         &self,
         account: &AccountIdentity,
@@ -79,8 +104,20 @@ impl Vault for Slot {
             .map(|(_, token)| token))
     }
 
-    async fn delete(&self, _account: &IdentityKey) -> Result<(), CredentialStoreError> {
+    async fn delete(&self, _account: &Identity, _ask: Ask) -> Result<(), CredentialStoreError> {
         panic!("the live tests never delete the slot");
+    }
+
+    async fn check(&self) -> Result<(), CredentialStoreError> {
+        if self.store.is_locked().await? {
+            Err(CredentialStoreError::Locked)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn unlock(&self) -> Result<(), CredentialStoreError> {
+        self.store.unlock().await
     }
 }
 
@@ -99,13 +136,13 @@ async fn manager<V: Vault>(
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     store
-        .add_account(NewAccount {
+        .add_account(NewAccount::microsoft(
             identity,
             // The slot keeps no address; this one is only the sign-in page's hint.
-            address: "live-test@example.invalid".parse().unwrap(),
-            display_name: DisplayName::new("Live test"),
-            registration: AppRegistration::MyMail,
-        })
+            "live-test@example.invalid".parse().unwrap(),
+            DisplayName::new("Live test"),
+            AppRegistration::MyMail,
+        ))
         .await
         .unwrap();
     let (needs_tx, needs_rx) = mpsc::unbounded_channel();

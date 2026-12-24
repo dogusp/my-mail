@@ -17,7 +17,7 @@ use my_mail_model::{FailureReason, FolderId, FolderName, MessageId, ServerId, Ti
 use rusqlite::params;
 
 use super::value::Value;
-use super::{Touched, organise, overlay, steps};
+use super::{Touched, organise, overlay, snooze, steps};
 use crate::StoreError;
 use crate::db::Db;
 
@@ -186,13 +186,26 @@ pub(crate) fn end(
     server_id: &str,
     why: Option<(FailureReason, Option<&str>)>,
 ) -> Result<(), StoreError> {
-    let step: Option<i64> = db.first(
-        "DELETE FROM message_deletions WHERE account_id = ?1 AND server_id = ?2 RETURNING step_id",
+    let ended: Option<(i64, bool)> = db.first(
+        "DELETE FROM message_deletions WHERE account_id = ?1 AND server_id = ?2 \
+         RETURNING step_id, was_in IS NOT NULL",
         [account, server_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if let (Some(step), Some((reason, details))) = (step, why) {
-        steps::fail_deletion(db, step, account, server_id, reason, details)?;
+    match (ended, why) {
+        (Some((step, _)), Some((reason, details))) => {
+            steps::fail_deletion(db, step, account, server_id, reason, details)?;
+        }
+        // While nobody knew where it was, it can have gone from under this id only, by a move whose answer was lost: its time waits for
+        // it then, unless it is here already.
+        (Some((_, true)), None) => {
+            db.run(
+                "DELETE FROM snoozes WHERE account_id = ?1 AND server_id = ?2",
+                [account, server_id],
+            )?;
+        }
+        (Some((_, false)), None) => snooze::offer(db, account, server_id)?,
+        (None, _) => {}
     }
     Ok(())
 }
@@ -248,9 +261,11 @@ pub(crate) fn delete(
     // Once it was, a message that is there may have been put back by somebody: nobody can say.
     db.run(
         &format!(
-            "INSERT INTO message_deletions (account_id, server_id, was_in, shown_in, bin, step_id) \
+            "INSERT INTO message_deletions (account_id, server_id, was_in, shown_in, bin, step_id, \
+             internet_id, received_at, size) \
              SELECT m.account_id, m.server_id, CASE WHEN EXISTS (SELECT 1 FROM message_shadows AS u \
-             WHERE u.message_id = m.id AND u.unsure = 1) THEN NULL ELSE {} END, d.shown_in, d.bin, ?1 \
+             WHERE u.message_id = m.id AND u.unsure = 1) THEN NULL ELSE {} END, d.shown_in, d.bin, ?1, \
+             m.internet_id, coalesce(m.arrived_at, m.received_at), m.size \
              FROM deleting AS d JOIN messages AS m ON m.id = d.id WHERE true \
              ON CONFLICT DO UPDATE SET was_in = excluded.was_in, shown_in = excluded.shown_in, \
              bin = excluded.bin, was_bin = NULL, step_id = excluded.step_id, tries = 0, retry_at = NULL",
@@ -269,11 +284,7 @@ pub(crate) fn delete(
             params![step, folder, organise::bin(db, folder)?],
         )?;
     }
-    db.run(
-        "DELETE FROM snoozes WHERE (account_id, server_id) IN (SELECT m.account_id, m.server_id \
-         FROM deleting AS d JOIN messages AS m ON m.id = d.id)",
-        [],
-    )?;
+    snooze::keep_until_deleted(db)?;
     let gone = db.all(
         "DELETE FROM messages WHERE id IN (SELECT id FROM deleting) RETURNING id",
         [],

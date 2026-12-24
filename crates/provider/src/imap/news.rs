@@ -1,0 +1,53 @@
+//! The server's own word that something changed (`IDLE`, `NOTIFY`). It is a sign to look, never the news itself: what
+//! changed is read by the ordinary round, so nothing depends on a line that can be missed.
+
+use my_mail_imap::{FolderRef, WatchEnd};
+use my_mail_model::ServerId;
+
+use super::{ImapMailbox, validity_of};
+use crate::error::ProviderError;
+use crate::sync::Heard;
+
+impl ImapMailbox {
+    /// Waits until something changes in `folder`, or anywhere where the server tells that; `None` when `stop` was ready first.
+    /// Look at the folder once before the first call and after an error: what changed while nobody waited is not told.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) when the server says nothing by itself, and any other
+    /// [`ProviderError`].
+    pub async fn watch(
+        &self,
+        folder: &ServerId,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<Option<Heard>, ProviderError> {
+        let place = self.place(folder)?;
+        let known = self.known().folders.get(folder).map(|known| known.validity);
+        let validity = match known {
+            Some(validity) => validity,
+            None => validity_of(&mut *self.connection_for(&place.name).await?, &place.name).await?,
+        };
+        let at = FolderRef {
+            name: &place.name,
+            validity,
+        };
+        let WatchEnd::News(hints) = self.client.watch(at, stop).await? else {
+            return Ok(None);
+        };
+        let mut folders = Vec::new();
+        if hints.arrived || hints.removed || hints.flags || hints.everything {
+            folders.push(folder.clone());
+        }
+        let mut list = hints.folders_changed || hints.everything;
+        for name in hints.folders.keys() {
+            match self.token_of(name) {
+                Some(token) if !folders.contains(&token) => folders.push(token),
+                Some(_) => {}
+                None => list = true,
+            }
+        }
+        // Their counts are in the list.
+        list |= folders.iter().any(|token| token != folder);
+        Ok(Some(Heard { folders, list }))
+    }
+}

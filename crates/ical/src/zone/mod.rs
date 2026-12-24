@@ -15,8 +15,6 @@
 //! twice in autumn is the first (RFC 5545 3.3.5).
 
 mod own;
-mod windows;
-mod windows_table;
 mod write;
 
 use std::collections::HashMap;
@@ -27,11 +25,11 @@ use std::sync::{Arc, OnceLock};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::{Offset, TimeZone};
+use my_mail_model::iana_zone;
 
 use crate::content::{Component, Property};
 use crate::time::CalendarTime;
 
-pub use windows::{iana_zone, windows_zone};
 pub(crate) use write::{day_code, definition};
 
 /// Names of UTC beside those IANA has.

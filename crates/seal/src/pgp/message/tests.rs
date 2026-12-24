@@ -144,7 +144,7 @@ fn what_was_made_is_written_anew_for_its_readers_alone() {
     let both = [mara.clone(), pia.clone()];
     let again = |bytes: &[u8]| {
         let made = Message::read(bytes).unwrap().for_readers(&readers)?;
-        armour::bytes(&made, Kind::Message, false)
+        armour::bytes(&made, Kind::Message, false).map(|made| made.to_vec())
     };
     let good = message(&both, &v1());
     assert_eq!(again(&good).unwrap(), good);
@@ -156,7 +156,7 @@ fn what_was_made_is_written_anew_for_its_readers_alone() {
     more.extend(message(&[&both[..], &both].concat(), &v1()));
     write(&mut more, PADDING, &[b"the text"]).unwrap();
     assert_eq!(again(&more).unwrap(), good);
-    let text = String::from_utf8(armour::write(&more, Kind::Message)).unwrap();
+    let text = String::from_utf8(armour::write(&more, Kind::Message).to_vec()).unwrap();
     let text = text.replacen("\n\n", "\nComment: the text\n\n", 1);
     assert_eq!(again(text.as_bytes()).unwrap(), good);
 

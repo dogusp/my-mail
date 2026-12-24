@@ -24,9 +24,9 @@ use tracing::error;
 use crate::actions::organise::Rearranged;
 use crate::actions::{
     self, Acted, Answer, CategoryProblem, CategoryResult, Chosen, ChosenFacts, Deletion,
-    DeletionResult, FolderProblem, FolderResult, HistoryStep, ListedCategory, MessageWork,
-    RemoteCategory, SenderResult, SenderWork, Sent, StepFailure, Touched, Undone, Work, organise,
-    queue, snooze, steps,
+    DeletionResult, FolderProblem, FolderResult, HistoryStep, ListedCategory, MessagesReport,
+    RemoteCategory, SenderResult, SenderWork, StepFailure, Touched, Undone, Work, organise, queue,
+    snooze, steps,
 };
 use crate::contents::Contents;
 use crate::db::Db;
@@ -950,18 +950,21 @@ impl Store {
             .await
     }
 
-    /// Reports on [`Work::Messages`]: one [`Sent`] for each [`Send`](crate::Send).
+    /// Reports on [`Work::Messages`]: one [`Sent`](crate::Sent) for each [`Send`](crate::Send), and whether the server was busy or away.
     ///
     /// # Errors
     ///
     /// As [`Store::act`].
     pub async fn messages_sent(
         &self,
-        report: Vec<(MessageWork, Vec<Sent>)>,
+        report: impl Into<MessagesReport>,
         now: Timestamp,
     ) -> Result<Touched, StoreError> {
-        self.touching(move |db, touched| queue::sent(db, &report, now, touched))
-            .await
+        let report = report.into();
+        self.touching(move |db, touched| {
+            queue::sent(db, &report.outcomes, report.stopped, now, touched)
+        })
+        .await
     }
 
     /// Reports on [`Work::Ask`]: how the server has a message.
@@ -980,6 +983,23 @@ impl Store {
             queue::learn(db, account, &server_id, &answer, now, touched)
         })
         .await
+    }
+
+    /// Reports on [`Work::Ask`]: the message is not where it was, and nobody can say where it is, or which of several it is. It is asked
+    /// for again in a while. When the server said that it left its folder, this ends after ten times: what was still to be done to it is
+    /// among [`Store::take_failures`], and it goes. Where it is, the sync brings it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn not_found(
+        &self,
+        account: AccountId,
+        server_id: ServerId,
+        now: Timestamp,
+    ) -> Result<Touched, StoreError> {
+        self.touching(move |db, touched| queue::not_found(db, account, &server_id, now, touched))
+            .await
     }
 
     /// Reports on [`Work::Ask`]: the server failed to say, and is asked again in a while.
@@ -1080,7 +1100,7 @@ impl Store {
     }
 
     /// Runs `work` in one transaction on the store's thread.
-    async fn step<T, F>(&self, work: F) -> Result<T, StoreError>
+    pub(crate) async fn step<T, F>(&self, work: F) -> Result<T, StoreError>
     where
         T: std::marker::Send + 'static,
         F: FnOnce(Db<'_>) -> Result<T, StoreError> + std::marker::Send + 'static,
@@ -1092,7 +1112,7 @@ impl Store {
     /// As [`Store::step`], and on the disk when it is answered: what only this computer knows (what the
     /// user did, a time to come back at) and what the server is about to be asked, which decides what is
     /// known about it after a power cut. What the server said can be asked for again.
-    async fn durable_step<T, F>(&self, work: F) -> Result<T, StoreError>
+    pub(crate) async fn durable_step<T, F>(&self, work: F) -> Result<T, StoreError>
     where
         T: std::marker::Send + 'static,
         F: FnOnce(Db<'_>) -> Result<T, StoreError> + std::marker::Send + 'static,
@@ -1106,7 +1126,7 @@ impl Store {
     }
 
     /// As [`Store::step`], with what it touched.
-    async fn touching<F>(&self, work: F) -> Result<Touched, StoreError>
+    pub(crate) async fn touching<F>(&self, work: F) -> Result<Touched, StoreError>
     where
         F: FnOnce(Db<'_>, &mut Touched) -> Result<(), StoreError> + std::marker::Send + 'static,
     {
@@ -1256,15 +1276,15 @@ mod tests {
     fn new_account(object: u8) -> NewAccount {
         let mut bytes = [0x22; 16];
         bytes[15] = object;
-        NewAccount {
-            identity: IdentityKey {
+        NewAccount::microsoft(
+            IdentityKey {
                 tenant_id: TenantId::PERSONAL_ACCOUNTS,
                 object_id: ObjectId::from_bytes(bytes).unwrap(),
             },
-            address: format!("user{object}@example.com").parse().unwrap(),
-            display_name: DisplayName::new("User"),
-            registration: AppRegistration::MyMail,
-        }
+            format!("user{object}@example.com").parse().unwrap(),
+            DisplayName::new("User"),
+            AppRegistration::MyMail,
+        )
     }
 
     /// The setting `synchronous` the last write ran with, when it was a durable one, and the one the
@@ -1331,6 +1351,17 @@ mod tests {
         durable!(
             store.put_answer(answer),
             store.keep_replies(account, crate::KeptReplies::default()),
+            store.set_draft_answer(my_mail_model::DraftId::from_raw(1).unwrap(), None),
+        );
+        // Who an account is, and what it was allowed: nobody else could say it again, and the keyring goes by it.
+        let mail = crate::providers::tests::some_servers("me", my_mail_model::Origin::Typed);
+        let dav = my_mail_model::DavServers::default();
+        durable!(
+            store.set_servers(account, mail, dav.clone(), false),
+            store.set_dav_servers(account, dav),
+            store.set_capabilities(account, my_mail_model::Capabilities::MICROSOFT),
+            store.set_permissions(account, my_mail_model::Permissions::default()),
+            store.set_confirmed_folders(account, my_mail_model::ConfirmedFolders::default()),
         );
         // What the server said can be asked for again.
         store.waiting_steps().await.unwrap();
@@ -1384,15 +1415,18 @@ mod tests {
         let error = store
             .call::<(), _>(|connection, _| {
                 connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-                connection
+                let added = connection
                     .execute(
-                        "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
+                        "INSERT INTO accounts (id, kind, tenant_id, object_id, address, display_name, \
+                         registration_client_id, registration_tenant_id, added_at, position, removal_pending) \
+                         VALUES ('00000000-0000-4000-8000-000000000001', \
                          'work_or_school', '11111111-2222-4333-8444-555555555555', \
                          '11111111-2222-4333-8444-555555555556', 'a@example.com', '', NULL, \
                          NULL, 0, 0, 0)",
                         [],
                     )
                     .unwrap();
+                assert_eq!(added, 1);
                 panic!("a bug in a request");
             })
             .await

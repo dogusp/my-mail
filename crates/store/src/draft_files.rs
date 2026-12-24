@@ -9,16 +9,15 @@
 //! A file no row names is left from a crash; [`DraftFiles::sweep`] removes it at the next start.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::StoreError;
 use crate::contents::{is_directory, private_directory};
-use crate::files::{DataDirectory, FILE_MODE};
+use crate::files::DataDirectory;
+use crate::{StoreError, system};
 
 /// The directory's name, next to the database.
 const DIRECTORY_NAME: &str = "drafts";
@@ -144,12 +143,7 @@ impl DraftFiles {
         private_directory(&self.directory).map_err(|error| self.data.name(error))?;
         let name = unique();
         let path = self.directory.join(&name);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&path)
-            .map_err(|error| self.failed(&path, error))?;
+        let file = system::create_new(&path).map_err(|error| self.failed(&path, error))?;
         let copied = Copied {
             path,
             name,
@@ -163,7 +157,7 @@ impl DraftFiles {
     pub(crate) fn seal(&self, mut copied: Copied, file: &File) -> Result<Copied, StoreError> {
         let size = file
             .sync_all()
-            .and_then(|()| File::open(&self.directory)?.sync_all())
+            .and_then(|()| system::flush_directory(&self.directory))
             .and_then(|()| file.metadata())
             .map_err(|error| self.failed(&copied.path, error))?
             .len();
@@ -175,11 +169,7 @@ impl DraftFiles {
     pub(crate) fn open(&self, name: &str) -> Result<File, StoreError> {
         let path = self.path_of(name)?;
         self.is_there()?;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|error| self.failed(&path, error))
+        system::open(&path).map_err(|error| self.failed(&path, error))
     }
 
     /// Removes these copies. One that is not there is removed already; one that stays is found by

@@ -29,8 +29,8 @@ pub struct NewMessage<'a> {
 pub struct Replaced {
     /// Where the new one is, when the server said so.
     pub place: Option<NewPlace>,
-    /// Whether the old one is gone, or at least marked as deleted. If not, `error` says why, and there
-    /// are two.
+    /// Whether the old one is gone, or at least marked as deleted. If not, `error` says why, or else the new one was not to be
+    /// seen and the old one was left alone.
     pub old_removed: bool,
     /// Why the old one is still there.
     pub error: Option<ImapError>,
@@ -130,17 +130,29 @@ impl Connection {
             let line = self
                 .upload(Self::with_message(command, &message), message)
                 .await?;
+            // `OK` is no proof that the old one went.
+            let still = self.look(Some(folder.validity), &UidSet::from(old)).await;
             return Ok(Replaced {
                 place: new_place(&line),
-                old_removed: true,
-                error: None,
+                old_removed: matches!(&still, Ok(Some(there)) if there.is_empty()),
+                error: still.err(),
             });
         }
+        let first = self.next_uid().await?;
+        let size = message.size;
         let place = self.append(folder.name, message).await?;
+        let is_seen = self.is_added(folder, place, first, size).await;
+        if !matches!(is_seen, Ok(true)) {
+            return Ok(Replaced {
+                place,
+                old_removed: false,
+                error: is_seen.err(),
+            });
+        }
         Ok(match self.finish_move(folder, &UidSet::from(old)).await {
             Ok(acted) => Replaced {
                 place,
-                old_removed: !acted.done.is_empty(),
+                old_removed: !(acted.done.is_empty() && acted.gone.is_empty()),
                 error: acted.error,
             },
             Err(error) => Replaced {
@@ -149,6 +161,32 @@ impl Connection {
                 error: Some(error),
             },
         })
+    }
+}
+
+impl Connection {
+    /// Whether a message that was just added is there: where the server says, or else as the only one of its size that came.
+    async fn is_added(
+        &mut self,
+        folder: FolderRef<'_>,
+        place: Option<NewPlace>,
+        first: Uid,
+        size: u64,
+    ) -> Result<bool, ImapError> {
+        let mut uids = self.come_since(folder, first).await?;
+        if let Some(place) = place {
+            // An older one is another message, the old draft among them.
+            if place.validity != folder.validity || !uids.contains(place.uid) {
+                return Ok(false);
+            }
+            uids = UidSet::from(place.uid);
+        }
+        let found = self.every_message(folder, &uids).await?;
+        let same = found
+            .found
+            .iter()
+            .filter(|record| record.size == Some(size) && !record.flags.deleted);
+        Ok(same.count() == 1)
     }
 }
 

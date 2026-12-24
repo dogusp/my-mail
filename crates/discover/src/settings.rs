@@ -4,10 +4,11 @@
 use std::fmt;
 
 use my_mail_imap::ImapServer;
+pub use my_mail_model::{Encryption, Origin};
 use my_mail_net::{Host, Reach, Trust};
 use my_mail_smtp as smtp;
 
-use crate::address::{Domain, split_host};
+use crate::address::{Domain, same_domain, split_host};
 use crate::provider::Provider;
 
 /// One of the two servers.
@@ -17,15 +18,6 @@ pub enum Side {
     Incoming,
     /// Outgoing mail (SMTP).
     Outgoing,
-}
-
-/// How a connection is encrypted. There is no way without.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Encryption {
-    /// TLS from the first byte.
-    Tls,
-    /// `STARTTLS`, required.
-    StartTls,
 }
 
 /// A port and its encryption.
@@ -50,34 +42,6 @@ impl Way {
             port,
             encryption: Encryption::StartTls,
         }
-    }
-}
-
-/// Where settings came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Origin {
-    /// The table inside my-mail knows the address's domain.
-    Table,
-    /// The table knows the server that takes the domain's mail, as DNS names it (MX).
-    MailServer,
-    /// The domain's own DNS (SRV, RFC 6186).
-    Dns,
-    /// The domain's own web server (autoconfig).
-    Website,
-    /// Servers under the usual names answered in the domain.
-    Guess,
-    /// Thunderbird's public list, which the user chose to ask.
-    Thunderbird,
-    /// The user typed them, or chose the provider.
-    Typed,
-}
-
-impl Origin {
-    /// Whether somebody on the network said so, who may have lied.
-    #[must_use]
-    pub fn is_outside(self) -> bool {
-        !matches!(self, Self::Table | Self::Typed)
     }
 }
 
@@ -200,6 +164,18 @@ impl Ready {
         Self(self.0.with_user(side, user))
     }
 
+    /// The same with the name a server's certificate proves instead of the one that was entered
+    /// ([`Problem::OtherName`](crate::Problem::OtherName)). Where the settings came from stays, so a stranger's stay bound to
+    /// the internet. A name outside the server's own domain changes nothing: nobody offers one.
+    #[must_use]
+    pub fn with_offered(mut self, side: Side, host: Host) -> Self {
+        let server = self.0.server_mut(side);
+        if same_domain(&server.host, &host) {
+            server.host = host;
+        }
+        self
+    }
+
     /// As [`Settings::with_trust`].
     #[must_use]
     pub fn with_trust(self, side: Side, trust: Trust) -> Self {
@@ -319,7 +295,7 @@ impl Settings {
     }
 
     /// Whom to believe: a confirmed certificate counts for a program on this computer alone.
-    fn trust_in(&self, server: &Server) -> Trust {
+    pub(crate) fn trust_in(&self, server: &Server) -> Trust {
         if self.is_on_this_computer(server) {
             server.trust
         } else {
@@ -390,7 +366,9 @@ impl Settings {
         })
     }
 
-    pub(crate) fn server(&self, side: Side) -> &Server {
+    /// One of the two servers.
+    #[must_use]
+    pub fn server(&self, side: Side) -> &Server {
         match side {
             Side::Incoming => &self.incoming,
             Side::Outgoing => &self.outgoing,
@@ -442,6 +420,23 @@ mod tests {
         assert!(!settings.to_confirm(&own).unwrap().is_elsewhere);
         settings.provider = Some(Provider::Google);
         assert_eq!(settings.to_confirm(&own), None);
+    }
+
+    #[test]
+    fn an_offered_name_stays_in_its_domain_and_keeps_the_origin() {
+        let settings = Settings::typed(server("imap.example.net"), server("smtp.example.net"));
+        let ready = Ready(settings.pretend(Origin::Website, None));
+        let host = |name| Host::new(name).unwrap();
+        let changed = ready
+            .clone()
+            .with_offered(Side::Outgoing, host("host7.example.net"));
+        assert_eq!(changed.outgoing().host, host("host7.example.net"));
+        assert_eq!(changed.incoming(), ready.incoming());
+        assert_eq!(changed.origin(), Origin::Website);
+        for other in ["host7.example.org", "127.0.0.1"] {
+            let same = ready.clone().with_offered(Side::Outgoing, host(other));
+            assert_eq!(same, ready, "{other}");
+        }
     }
 
     #[test]

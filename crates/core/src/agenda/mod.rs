@@ -23,7 +23,7 @@ use my_mail_store::Store;
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 
-pub use join::MeetingService;
+pub use my_mail_model::MeetingService;
 pub use view::{
     AccountTrouble, Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, AsOf, Card,
     CardContent, CardMeeting, Countdown, EventDetails, EventKey, Known, LinkText, MonthDay,

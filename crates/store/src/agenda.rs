@@ -573,15 +573,15 @@ mod tests {
         let mut ids = Vec::new();
         for n in 1..=accounts {
             let guid = |tail: u8| format!("00000000-0000-4000-8000-0000000000{tail:02x}");
-            let new = NewAccount {
-                identity: IdentityKey {
+            let new = NewAccount::microsoft(
+                IdentityKey {
                     tenant_id: guid(0xaa).parse().unwrap(),
                     object_id: guid(n).parse().unwrap(),
                 },
-                address: "me@example.com".parse().unwrap(),
-                display_name: DisplayName::new("Test Person"),
-                registration: AppRegistration::MyMail,
-            };
+                "me@example.com".parse().unwrap(),
+                DisplayName::new("Test Person"),
+                AppRegistration::MyMail,
+            );
             ids.push(store.add_account(new).await.unwrap().id);
         }
         ids.sort_unstable();

@@ -17,12 +17,9 @@
 //! none for a desktop app, but it is the user's, so it is treated as one: in memory only, never in
 //! a log, an error or a `Debug` output.
 
-mod callback;
 mod client_file;
 mod error;
 mod identity;
-mod loopback;
-mod pkce;
 pub mod scope;
 mod session;
 
@@ -31,6 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use my_mail_auth::{AccessToken, RefreshToken};
+use my_mail_web::{Answer, Jitter, Loopback, LoopbackHost, Pkce, RetryPolicy, State};
 use reqwest::StatusCode;
 use reqwest::header::ACCEPT;
 use secrecy::ExposeSecret as _;
@@ -48,10 +46,7 @@ use crate::client::transport_error;
 use crate::endpoint::{checked_base, under};
 use crate::error::GmailError;
 use crate::messages::number;
-use crate::retry::{self, RetryPolicy};
-use callback::Callback;
-use loopback::Loopback;
-use pkce::{Pkce, State};
+use crate::retry;
 use scope::{GrantedScopes, Scope};
 
 /// The largest answer read.
@@ -355,10 +350,12 @@ impl GoogleAuthenticator {
         &self,
         request: SignInRequest,
     ) -> Result<PendingSignIn, SignInError> {
-        let pkce = Pkce::generate()?;
-        let state = State::generate()?;
+        let pkce = Pkce::generate().map_err(SignInError::Randomness)?;
+        let state = State::generate().map_err(SignInError::Randomness)?;
         let state_value = state.as_str().to_owned();
-        let loopback = Loopback::open(state).await.map_err(SignInError::Listener)?;
+        let loopback = Loopback::open(LoopbackHost::Ipv4, state)
+            .await
+            .map_err(SignInError::Listener)?;
         let redirect_uri = loopback.redirect_uri();
         let mut url = self.config.accounts.authorize.clone();
         {
@@ -369,7 +366,7 @@ impl GoogleAuthenticator {
                 .append_pair("response_type", "code")
                 .append_pair("scope", &request.scopes())
                 .append_pair("state", &state_value)
-                .append_pair("code_challenge", &pkce.challenge())
+                .append_pair("code_challenge", pkce.challenge())
                 .append_pair("code_challenge_method", "S256");
             if let Some(hint) = &request.hint {
                 query.append_pair("login_hint", hint);
@@ -488,7 +485,7 @@ impl GoogleAuthenticator {
             let status = response.status();
             if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504) {
                 let retry_after = retry::retry_after(response.headers(), SystemTime::now());
-                let backoff = policy.backoff(retry, retry::jitter());
+                let backoff = policy.backoff(retry, Jitter::Longer);
                 let wait = retry_after.map_or(backoff, |asked| asked.max(backoff));
                 if retry >= policy.max_retries || wait > policy.max_delay {
                     return Err(SignInError::Busy {
@@ -543,8 +540,11 @@ impl PendingSignIn {
             .map_err(SignInError::Listener)?
             .ok_or(SignInError::Stopped)?;
         let code = match answer {
-            Callback::Code(code) => code,
-            Callback::Error(error) => return Err(SignInError::from_oauth(error)),
+            Answer::Code(code) => code,
+            Answer::Error(said) => {
+                let error = OAuthError::new(None, &said.error, said.subtype.as_deref());
+                return Err(SignInError::from_oauth(error));
+            }
         };
         let form = [
             ("grant_type", "authorization_code"),
@@ -661,11 +661,6 @@ fn sort(error: reqwest::Error) -> SignInError {
         GmailError::Network(error) | GmailError::Decode(error) => SignInError::Network(error),
         _ => SignInError::Timeout,
     }
-}
-
-#[cfg(feature = "fuzzing")]
-pub(crate) fn fuzz_callback(path: &str, query: &str) {
-    let _ = callback::parse(path, Some(query), &State::from_value("state"));
 }
 
 #[cfg(test)]

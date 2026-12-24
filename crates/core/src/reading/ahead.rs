@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use my_mail_graph::{AttachmentId, GraphClient, GraphError, MessageId as GraphMessageId};
 use my_mail_model::{AccountId, MessageId, ServerId};
+use my_mail_provider::{Client, DownloadError, ErrorKind};
 use my_mail_sanitize::RemoteContent;
 use my_mail_store::{Store, StoreError, ToFetch};
 
@@ -31,7 +31,12 @@ impl Ahead {
     fn of(problem: &Problem) -> Self {
         match problem.reason {
             ProblemReason::SignInAgain => Self::Stop,
-            ProblemReason::KeyringLocked | ProblemReason::MailboxUnavailable => Self::Later,
+            // True of every message of the account.
+            ProblemReason::KeyringLocked
+            | ProblemReason::MailboxUnavailable
+            | ProblemReason::PermissionMissing
+            | ProblemReason::ApiDisabled
+            | ProblemReason::NotSecure => Self::Later,
             _ if problem.passes() => Self::Later,
             _ => Self::Skip,
         }
@@ -41,7 +46,7 @@ impl Ahead {
 /// Fetches and keeps one thing.
 pub(crate) async fn fetch<M: Mailbox>(
     store: &Store,
-    client: &GraphClient<M>,
+    client: &Client<M>,
     mailbox: &M,
     account: AccountId,
     what: &ToFetch,
@@ -60,7 +65,7 @@ pub(crate) async fn fetch<M: Mailbox>(
 
 async fn text<M: Mailbox>(
     store: &Store,
-    client: &GraphClient<M>,
+    client: &Client<M>,
     mailbox: &M,
     account: AccountId,
     id: MessageId,
@@ -97,35 +102,29 @@ async fn text<M: Mailbox>(
 
 async fn all_files<M: Mailbox>(
     store: &Store,
-    client: &GraphClient<M>,
+    client: &Client<M>,
     id: MessageId,
     files: &[ServerId],
 ) -> Result<Ahead, StoreError> {
     let (Some((body, _)), Some(message)) = (store.body(id).await?, store.message(id).await?) else {
         return Ok(Ahead::Done);
     };
-    let Some(message) = GraphMessageId::from_stored(message.server_id.as_str()) else {
-        return Ok(Ahead::Skip);
-    };
     for file in files {
         let Some(record) = body.attachments.iter().find(|own| own.server_id == *file) else {
             continue;
         };
-        let Some(attachment) = AttachmentId::from_stored(file.as_str()) else {
-            return Ok(Ahead::Skip);
-        };
         let mut bytes = Vec::new();
         let limit = most_bytes(record.size);
         let got = client
-            .download_attachment(&message, &attachment, &mut bytes, limit, |_| {})
+            .download(&message.server_id, Some(file), &mut bytes, limit, |_| {})
             .await;
         match got {
             Ok(_) => {}
-            Err(my_mail_graph::DownloadError::Graph(GraphError::NotFound(_))) => {
+            Err(DownloadError::Provider(error)) if error.kind() == ErrorKind::NotFound => {
                 return Ok(Ahead::Skip);
             }
-            Err(my_mail_graph::DownloadError::Graph(error)) => {
-                return Ok(Ahead::of(&Problem::from_graph(&error)));
+            Err(DownloadError::Provider(error)) => {
+                return Ok(Ahead::of(&Problem::from_provider(&error)));
             }
             Err(error) => {
                 tracing::debug!(%error, "a file could not be fetched ahead");

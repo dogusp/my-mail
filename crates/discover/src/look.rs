@@ -183,6 +183,8 @@ async fn connect(addresses: &[IpAddr], port: u16) -> io::Result<TcpStream> {
     let mut last = io::ErrorKind::NotFound.into();
     for address in addresses.iter().take(MAX_ADDRESSES) {
         let address = SocketAddr::new(*address, port);
+        #[cfg(feature = "test-endpoints")]
+        my_mail_auth::guard::local_address(address.ip());
         match timeout(PER_ADDRESS, TcpStream::connect(address)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(error)) => last = error,

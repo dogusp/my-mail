@@ -18,6 +18,7 @@
 use std::fmt;
 
 use my_mail_model::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::delta::RemovalReason;
@@ -92,7 +93,7 @@ impl ConversationId {
 /// A sender or recipient (`recipient.emailAddress`).
 ///
 /// `Debug` shows neither the name nor the address.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mailbox {
     /// The display name, cleaned for one line; empty when there is none.
     pub name: String,
@@ -137,7 +138,7 @@ pub enum FlagStatus {
 }
 
 /// `importance`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Importance {
     /// `low`.

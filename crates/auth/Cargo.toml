@@ -1,6 +1,6 @@
 [package]
 name = "my-mail-auth"
-description = "Sign-in for my-mail: OAuth 2.0 authorisation code with PKCE against the Microsoft identity platform, token refresh, and refresh tokens in the Secret Service."
+description = "Sign-in for my-mail: OAuth 2.0 authorisation code with PKCE against the Microsoft identity platform, token refresh, and the accounts' secrets in the system's credential store."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,21 +10,13 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
-# The PKCE verifier and `state` come from the operating system's CSPRNG.
+# The random numbers of a sign-in, and the names of the pieces of a secret on Windows.
 getrandom = { workspace = true, features = ["std"] }
-http-body-util.workspace = true
-httpdate.workspace = true
-# The loopback listener: a real HTTP/1.1 parser for whatever the browser (or anything else on this
-# computer) sends to it.
-hyper = { workspace = true, features = ["server", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-# The errno values that say "no IPv6 here" when the listener binds `[::1]`.
-libc.workspace = true
 # The identifiers every crate shares (client, tenant and object ids, the account's identity key)
 # and the test for characters that must not reach the interface.
 my-mail-model.workspace = true
-# The Secret Service on the host (D-Bus) and the secret portal inside Flatpak. Pure Rust, on zbus 6.
-oo7 = { workspace = true, features = ["tokio", "native_crypto"] }
+# Signing in with the browser and when to try again, as every client over HTTPS does it.
+my-mail-web.workspace = true
 # rustls with its default provider; no OpenSSL. System proxies are honoured.
 reqwest = { workspace = true, features = ["rustls", "http2", "form", "system-proxy"] }
 secrecy.workspace = true
@@ -32,11 +24,24 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
+
+# The credential store of each system, as `src/keyring/system.rs` chooses it.
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# The Secret Service on the host (D-Bus) and the secret portal inside Flatpak. Pure Rust, on zbus 6.
+oo7 = { workspace = true, features = ["tokio", "native_crypto"] }
 zbus = { workspace = true, features = ["tokio"] }
+
+[target.'cfg(windows)'.dependencies]
+# The Credential Manager's four calls, as Microsoft declares them. Already in the tree through tokio. MIT or Apache-2.0.
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The keychain, behind a safe interface. Already in the tree through rustls' certificates. MIT or Apache-2.0.
+security-framework = { version = "3.7.0", default-features = false, features = ["OSX_10_14"] }
 
 [features]
 # Lets `IdentityPlatform::at` take a plain `http://` address on the loopback interface, for the
@@ -44,16 +49,34 @@ zbus = { workspace = true, features = ["tokio"] }
 # platform is only ever reached over HTTPS.
 test-endpoints = []
 # Exposes the parsers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
-fuzzing = []
+fuzzing = ["my-mail-web/fuzzing"]
 
 [dev-dependencies]
 # The crate itself with the fake identity platform allowed, for the integration tests.
 my-mail-auth = { path = ".", features = ["test-endpoints"] }
+# Reads what goes over the private bus, for the test that nobody is asked.
+futures-util.workspace = true
 proptest.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "signal", "test-util"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process", "signal", "test-util"] }
 # The live tests check that Microsoft's trace and correlation ids are GUIDs.
 uuid.workspace = true
 wiremock.workspace = true
 
-[lints]
-workspace = true
+# The workspace's lints, but `unsafe` is refused and not forbidden: `src/keyring/system/windows_raw.rs` needs it, as Windows has
+# no other way to its Credential Manager. Nothing of it is in a build for another system.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"

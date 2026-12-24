@@ -187,6 +187,9 @@ pub enum Problem {
     /// The server fails with it, though it answers otherwise.
     #[error("the server fails with it")]
     ServerFails,
+    /// The server sends my-mail for it to another one, which nobody confirmed.
+    #[error("it is at another server")]
+    Elsewhere,
 }
 
 impl From<ReadError> for Problem {

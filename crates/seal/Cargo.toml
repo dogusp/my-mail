@@ -25,6 +25,8 @@ tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 # Domains are compared as the network writes them (IDNA). In the tree already.
 url.workspace = true
+# Wipes what a private key was read from.
+zeroize = "1.9.0"
 
 [features]
 # Builds the helper of the tests. Not for the app.

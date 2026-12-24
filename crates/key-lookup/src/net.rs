@@ -75,6 +75,8 @@ impl Net {
         if let Some(test) = &self.test {
             return at(test.dns);
         }
+        #[cfg(feature = "test-endpoints")]
+        my_mail_auth::guard::no_system_dns();
         // It reads a file, or asks the system.
         let read = tokio::task::spawn_blocking(|| {
             tracing::subscriber::with_default(NoSubscriber::default(), || {
@@ -132,6 +134,8 @@ impl Net {
         if let Some(test) = &self.test {
             return Ok(vec![test.web]);
         }
+        #[cfg(feature = "test-endpoints")]
+        my_mail_auth::guard::local_name(name)?;
         Ok(tokio::net::lookup_host((name, 0)).await?.collect())
     }
 

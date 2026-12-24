@@ -47,6 +47,25 @@ fn limited(capabilities: &str, count: u32, limit: usize, says_how_far: bool) -> 
     fake
 }
 
+/// As `GreenMail`: `*` is known among the UIDs and not among the places.
+#[tokio::test]
+async fn a_list_is_asked_for_by_number_where_the_star_is_refused() {
+    let fake = Fake::with_mails(PLAIN, 6);
+    let mut connection = fake.connect().await;
+    let bad = "{tag} BAD Search command not supported\r\n".to_owned();
+    fake.trick("UID SEARCH 1:*", Trick::Say(bad.clone()));
+    assert_eq!(
+        connection.list_uids(at(&inbox())).await.unwrap(),
+        uids(1..=6)
+    );
+    assert_eq!(fake.count("UID SEARCH 1:6"), 1);
+    // Refused altogether it is an error, and no empty folder.
+    fake.trick("UID SEARCH 1:*", Trick::Say(bad.clone()));
+    fake.trick("UID SEARCH 1:6", Trick::Say(bad));
+    let error = connection.list_uids(at(&inbox())).await.unwrap_err();
+    assert!(matches!(error, ImapError::Refused(_)), "{error:?}");
+}
+
 #[tokio::test]
 async fn a_folder_opened_without_its_size_is_not_empty() {
     for capabilities in [PLAIN, CONDSTORE, EVERYTHING] {
@@ -397,7 +416,6 @@ async fn a_change_refused_halfway_is_not_undone() {
         ("", false),
         ("[UNAVAILABLE] ", false),
         ("[OVERQUOTA] ", false),
-        ("[EXPUNGEISSUED] ", false),
         ("[NOPERM] ", true),
     ] {
         let fake = Fake::with_mails(PLAIN, 3);

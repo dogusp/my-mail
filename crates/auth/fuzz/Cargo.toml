@@ -1,5 +1,5 @@
 # Fuzz targets for the parsers of my-mail-auth that read untrusted input: the ID token, the token
-# endpoint's answers, Microsoft's error fields, `Retry-After`, the tenant the user types, and the
+# endpoint's answers, Microsoft's error fields, the tenant the user types, and the
 # browser's request to the loopback listener (cargo-fuzz, libFuzzer). Not a workspace member:
 # fuzzing needs the nightly toolchain, everything else in the workspace builds on stable.
 #
@@ -50,13 +50,6 @@ bench = false
 [[bin]]
 name = "server_error"
 path = "fuzz_targets/server_error.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "retry_after"
-path = "fuzz_targets/retry_after.rs"
 test = false
 doc = false
 bench = false

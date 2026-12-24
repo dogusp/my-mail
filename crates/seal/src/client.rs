@@ -10,6 +10,7 @@ use crate::MESSAGE;
 use crate::facts::{
     ChainFacts, Checked, PgpKey, PgpSignature, PgpState, SmimeSignature, are_certificates, hold_to,
 };
+use crate::own::Looked;
 use crate::pgp::{self, Fingerprint, PublicKeys, SecretKey, Signatures, Subkey};
 use crate::protocol::{
     Answer, Certificates, ContentWork, KeyWork, Locked, PGP_TICKET, SMIME_TICKET, SmimeReader,
@@ -341,7 +342,7 @@ impl Seals {
     /// Signs what **we** wrote, byte for byte, with OpenPGP, and gives the signature as text. The hash is SHA-512.
     ///
     /// # Errors
-    /// As for [`sign_smime`](Self::sign_smime).
+    /// As for [`sign_smime`](Self::sign_smime); [`Why::NoKey`] if the part that signs is kept elsewhere.
     pub async fn sign_pgp(
         &self,
         content: &[u8],
@@ -495,35 +496,49 @@ impl Seals {
         };
         let done = self.ask(Work::Content(work), &[]).await?;
         let looked = self::keys(done.answers)?;
-        if looked.len() != keys.all().len() {
+        // The name is what people compare. It is computed here, and only what the key says is taken on trust.
+        let is_named = |(key, looked): (&Vec<u8>, &Option<PgpKey>)| {
+            looked
+                .as_ref()
+                .is_none_or(|one| pgp::name_of(key) == Some(one.name))
+        };
+        if looked.len() != keys.all().len() || !keys.all().iter().zip(&looked).all(is_named) {
             return Err(Error::Nonsense);
         }
         Ok(looked)
     }
 
-    /// Looks at a key of our own, tries its passphrase, and gives its public part too.
+    /// Looks at a key of our own, tries its passphrase, and says what can be done with it here.
     ///
     /// # Errors
     /// As for [`sign_pgp`](Self::sign_pgp).
-    pub async fn look_at_own(
-        &self,
-        own: Locked,
-        now: SystemTime,
-    ) -> Result<(PgpKey, PublicKeys), Error> {
+    pub async fn look_at_own(&self, own: Locked, now: SystemTime) -> Result<Looked, Error> {
         let now = seconds(now);
-        let done = self
+        let mut done = self
             .ask(Work::Keys(KeyWork::LookAtOwn { own, now }), &[])
             .await?;
-        let looked = self::keys(done.answers)?;
-        let [Some(key)] = &looked[..] else {
-            return Err(Error::Nonsense);
+        let (key, missing) = match (done.answers.pop(), done.answers.len()) {
+            (Some(Answer::OwnKey { key, missing }), 0) => (key, missing),
+            (answer, _) => return Err(cannot(answer.as_ref())),
         };
+        let key = key.checked().ok_or(Error::Nonsense)?;
         // Read as strictly as anybody's, so that no private key can stand there as a public one.
         let public = PublicKeys::read(&done.content).map_err(|_| Error::Nonsense)?;
-        if public.all().len() != 1 {
+        let [parts] = &public.parts().map_err(|_| Error::Nonsense)?[..] else {
             return Err(Error::Nonsense);
-        }
-        Ok((key.clone(), public))
+        };
+        let is_part = |one: &Subkey| parts.contains(one);
+        let is_here = |one: &Subkey| is_part(one) && !missing.contains(one);
+        let is_sound = parts.first().is_some_and(|first| first.name == key.name)
+            && missing.len() < parts.len()
+            && missing.iter().all(is_part)
+            && key.subkeys.iter().all(is_here);
+        let looked = Looked {
+            key,
+            public,
+            missing,
+        };
+        is_sound.then_some(looked).ok_or(Error::Nonsense)
     }
 
     /// The key of a message, out of its one entry.

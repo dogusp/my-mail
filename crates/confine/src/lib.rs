@@ -15,8 +15,9 @@
 //! then is the program's own code ([`helper::Serve`]) called.
 //!
 //! **It fails closed.** Where a system cannot lock the helper in, nothing is done, and [`Error::NotConfined`]
-//! says what is missing. Linux works. On Windows and macOS every start is refused until their side is written and
-//! has been tried there (`sys/windows.rs`, `sys/macos.rs`).
+//! says what is missing. Linux, macOS and Windows have their locks; on any other system every start is refused.
+//! What each system does **not** promise stands at the top of its file (`sys/linux/mod.rs`, `sys/macos/mod.rs`,
+//! `sys/windows/mod.rs`).
 //!
 //! Nothing secret is in the arguments, in the environment or in the log: requests travel through a pipe, the
 //! environment is empty, and no type here shows content in its `Debug` output.

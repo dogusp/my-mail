@@ -1,16 +1,21 @@
 //! What the accounts need from the outside, as three small traits with one real adapter each: the
-//! database ([`Records`], the store), the keyring ([`Vault`], the Secret Service through auth's
+//! database ([`Records`], the store), the keyring ([`Vault`], the system's through auth's
 //! credential store) and the system browser ([`Browser`], the `OpenURI` portal). The account
 //! manager is written against the traits so the tests can make each one fail exactly where they
 //! want; the app always gets the real adapters.
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
-use my_mail_auth::{AccountIdentity, CredentialStore, CredentialStoreError, RefreshToken};
-use my_mail_model::{Account, AccountId, IdentityKey, NewAccount};
+use my_mail_auth::{
+    AccountIdentity, AccountSecret, Ask, CredentialStore, CredentialStoreError, RefreshToken,
+};
+use my_mail_model::{
+    Account, AccountId, Capabilities, Identity, IdentityKey, MailServers, NewAccount,
+};
 use my_mail_store::{NotOnServer, Store, StoreError};
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 use super::Bus;
 use super::portal::{self, BrowserError};
@@ -43,6 +48,26 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Account>, StoreError>> + Send;
     /// Removes an account's row.
     fn remove(&self, id: AccountId) -> impl Future<Output = Result<Account, StoreError>> + Send;
+    /// The mail servers of an account that has some.
+    fn mail_servers(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<Option<MailServers>, StoreError>> + Send;
+
+    /// Gives an account at a mail server other servers for its mail; whether it is another mailbox now
+    /// ([`Store::set_servers`]). The account's work has to be over.
+    fn change_servers(
+        &self,
+        id: AccountId,
+        mail: MailServers,
+        anyway: bool,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// What an account can do.
+    fn capabilities(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<Capabilities, StoreError>> + Send;
     /// What only this computer has of an account.
     fn not_on_server(
         &self,
@@ -90,6 +115,31 @@ impl Records for Store {
         Store::remove_account(self, id)
     }
 
+    fn mail_servers(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<Option<MailServers>, StoreError>> + Send {
+        Store::mail_servers(self, id)
+    }
+
+    async fn change_servers(
+        &self,
+        id: AccountId,
+        mail: MailServers,
+        anyway: bool,
+    ) -> Result<bool, StoreError> {
+        // Its calendars and contacts stay where they are.
+        let dav = self.dav_servers(id).await?;
+        self.set_servers(id, mail, dav, anyway).await
+    }
+
+    fn capabilities(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<Capabilities, StoreError>> + Send {
+        Store::capabilities(self, id)
+    }
+
     fn not_on_server(
         &self,
         id: AccountId,
@@ -103,6 +153,10 @@ impl Records for Store {
 }
 
 /// The refresh tokens in the keyring, filed under the account's identity.
+///
+/// Only what the user waits for may bring up the system's own window: that is [`Vault::save`], [`Vault::save_secret`],
+/// [`Vault::delete`] with [`Ask::User`], and [`Vault::unlock`]. Everything else gives
+/// [`CredentialStoreError::Locked`].
 pub(crate) trait Vault: Send + Sync + 'static {
     /// Stores or replaces a token; a locked keyring asks the user to unlock it (someone is at the
     /// screen waiting for the sign-in).
@@ -111,13 +165,30 @@ pub(crate) trait Vault: Send + Sync + 'static {
         account: &AccountIdentity,
         token: &RefreshToken,
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
+    /// Stores or replaces everything an account signs in with, as [`Vault::save`] does.
+    fn save_secret(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
     /// Stores or replaces a token without asking anything; a locked keyring is an error.
     fn save_quietly(
         &self,
         account: &AccountIdentity,
         token: &RefreshToken,
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
-    /// The token of an account, or `None`.
+    /// As [`Self::save_secret`], without asking anything; a locked keyring is an error.
+    fn save_secret_quietly(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
+    /// Everything an account signs in with, or `None`, without asking anything.
+    fn load_secret(
+        &self,
+        account: &Identity,
+    ) -> impl Future<Output = Result<Option<AccountSecret>, CredentialStoreError>> + Send;
+    /// The token of an account, or `None`, without asking anything.
     fn load(
         &self,
         account: &IdentityKey,
@@ -125,44 +196,59 @@ pub(crate) trait Vault: Send + Sync + 'static {
     /// Removes an account's token; a missing one is not an error.
     fn delete(
         &self,
-        account: &IdentityKey,
+        account: &Identity,
+        ask: Ask,
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
+    /// Whether the tokens can be read now, without asking anything.
+    fn check(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
+    /// Opens the keyring; the system asks the user in a window of its own.
+    fn unlock(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
+    /// How long a locked keyring is left alone before [`Vault::check`] looks whether the user
+    /// opened it somewhere else.
+    fn look_every(&self) -> Duration {
+        Duration::from_secs(5)
+    }
 }
 
-/// The user's keyring through auth's [`CredentialStore`], opened when first needed and kept: a
+/// The user's keyring through auth's [`CredentialStore`], opened when first needed and kept while it works: a
 /// keyring that is missing at start-up (state 10) may be started later, and is found then.
 pub(crate) struct Keyring {
     bus: Bus,
-    store: OnceCell<CredentialStore>,
+    store: Mutex<Option<Arc<CredentialStore>>>,
 }
 
 impl Keyring {
     pub(crate) fn new(bus: Bus) -> Self {
         Self {
             bus,
-            store: OnceCell::new(),
+            store: Mutex::new(None),
         }
     }
 
-    async fn store(&self) -> Result<&CredentialStore, CredentialStoreError> {
-        self.store
-            .get_or_try_init(|| async {
-                match &self.bus {
-                    Bus::Session => CredentialStore::open().await,
-                    Bus::Address(address) => {
-                        let connection = zbus::connection::Builder::address(address.as_str())
-                            .build()
-                            .await
-                            .map_err(|error| {
-                                CredentialStoreError::Unavailable(oo7::Error::DBus(
-                                    oo7::dbus::Error::ZBus(error),
-                                ))
-                            })?;
-                        CredentialStore::on_connection(connection).await
-                    }
-                }
-            })
-            .await
+    async fn store(&self) -> Result<Arc<CredentialStore>, CredentialStoreError> {
+        let mut kept = self.store.lock().await;
+        if let Some(store) = &*kept {
+            return Ok(Arc::clone(store));
+        }
+        let opened = Arc::new(match &self.bus {
+            Bus::Session => CredentialStore::open().await?,
+            Bus::Address(address) => CredentialStore::on_bus(address).await?,
+        });
+        *kept = Some(Arc::clone(&opened));
+        Ok(opened)
+    }
+
+    /// Lets go of a keyring that went away or failed, so that the next request opens the one that runs
+    /// then: a keyring that was started again does not know the session of before.
+    async fn looked<T>(
+        &self,
+        result: Result<T, CredentialStoreError>,
+    ) -> Result<T, CredentialStoreError> {
+        if let Err(CredentialStoreError::Unavailable(_) | CredentialStoreError::Failed(_)) = &result
+        {
+            *self.store.lock().await = None;
+        }
+        result
     }
 }
 
@@ -172,7 +258,28 @@ impl Vault for Keyring {
         account: &AccountIdentity,
         token: &RefreshToken,
     ) -> Result<(), CredentialStoreError> {
-        self.store().await?.save(account, token).await
+        let saved = self.store().await?.save(account, token).await;
+        self.looked(saved).await
+    }
+
+    async fn save_secret(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> Result<(), CredentialStoreError> {
+        let store = self.store().await?;
+        let saved = store.save_secret(account, secret, Ask::User).await;
+        self.looked(saved).await
+    }
+
+    async fn save_secret_quietly(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> Result<(), CredentialStoreError> {
+        let store = self.store().await?;
+        let saved = store.save_secret(account, secret, Ask::Nobody).await;
+        self.looked(saved).await
     }
 
     async fn save_quietly(
@@ -180,22 +287,70 @@ impl Vault for Keyring {
         account: &AccountIdentity,
         token: &RefreshToken,
     ) -> Result<(), CredentialStoreError> {
-        self.store().await?.save_if_unlocked(account, token).await
+        let saved = self.store().await?.save_if_unlocked(account, token).await;
+        self.looked(saved).await
     }
 
     async fn load(
         &self,
         account: &IdentityKey,
     ) -> Result<Option<RefreshToken>, CredentialStoreError> {
-        self.store().await?.load(account).await
+        let secret = self.load_secret(&(*account).into()).await?;
+        Ok(secret.and_then(|secret| secret.refresh))
     }
 
-    async fn delete(&self, account: &IdentityKey) -> Result<(), CredentialStoreError> {
-        self.store().await?.delete(account).await
+    async fn load_secret(
+        &self,
+        account: &Identity,
+    ) -> Result<Option<AccountSecret>, CredentialStoreError> {
+        let secret = self.store().await?.load_secret(account, Ask::Nobody).await;
+        self.looked(secret).await
+    }
+
+    async fn delete(&self, account: &Identity, ask: Ask) -> Result<(), CredentialStoreError> {
+        let deleted = self.store().await?.delete_secret(account, ask).await;
+        self.looked(deleted).await
+    }
+
+    async fn check(&self) -> Result<(), CredentialStoreError> {
+        let locked = self.store().await?.is_locked().await;
+        if self.looked(locked).await? {
+            Err(CredentialStoreError::Locked)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn unlock(&self) -> Result<(), CredentialStoreError> {
+        let unlocked = self.store().await?.unlock().await;
+        self.looked(unlocked).await
     }
 }
 
 impl<V: Vault> Vault for Arc<V> {
+    fn load_secret(
+        &self,
+        account: &Identity,
+    ) -> impl Future<Output = Result<Option<AccountSecret>, CredentialStoreError>> + Send {
+        V::load_secret(self, account)
+    }
+
+    fn save_secret(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
+        V::save_secret(self, account, secret)
+    }
+
+    fn save_secret_quietly(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
+        V::save_secret_quietly(self, account, secret)
+    }
+
     fn save(
         &self,
         account: &AccountIdentity,
@@ -221,9 +376,22 @@ impl<V: Vault> Vault for Arc<V> {
 
     fn delete(
         &self,
-        account: &IdentityKey,
+        account: &Identity,
+        ask: Ask,
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
-        V::delete(self, account)
+        V::delete(self, account, ask)
+    }
+
+    fn check(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
+        V::check(self)
+    }
+
+    fn unlock(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
+        V::unlock(self)
+    }
+
+    fn look_every(&self) -> Duration {
+        V::look_every(self)
     }
 }
 

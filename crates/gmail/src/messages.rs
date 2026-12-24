@@ -541,6 +541,25 @@ impl<T: AccessTokens> GmailClient<T> {
         }
     }
 
+    /// Writes a message as it travelled to `out` as it arrives, and gives its size. Sixty quota units. For one that is kept as a
+    /// file; [`GmailClient::raw_message`] holds it in memory.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GmailError`]; [`GmailError::Write`] when `out` fails. After an error a part of it may be written.
+    pub async fn download_message(
+        &self,
+        id: &MessageId,
+        out: &mut (impl AsyncWrite + Unpin + ?Sized),
+    ) -> Result<u64, GmailError> {
+        let mut url = self.me(["messages", id.as_str()]);
+        url.query_pairs_mut().append_pair("format", "raw");
+        let call = Call::download(url, UNITS_WHOLE);
+        self.large_field(&call, "raw", MAX_RAW_BYTES, out)
+            .await
+            .map(|(_, length)| length)
+    }
+
     /// Writes the content of an attachment to `out` as it arrives, and gives its size. Twenty quota
     /// units.
     ///

@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zbus::{OwnedVariant, Variant};
 
+use super::desk::{Button, DEFAULT, Note, Reaction};
 use super::text::escape_markup;
 use crate::accounts::Bus;
 
@@ -26,8 +27,6 @@ use crate::accounts::Bus;
 const APP_ID: &str = "io.github.dogusp.my-mail";
 /// How long a server may take. One that hangs costs a notification, and nothing else.
 const PATIENCE: Duration = Duration::from_secs(3);
-/// The server's name for a click on the notification itself.
-const DEFAULT: &str = "default";
 
 #[zbus::proxy(
     interface = "org.freedesktop.Notifications",
@@ -71,77 +70,6 @@ trait PortalNotification {
 
     /// Takes one away.
     fn remove_notification(&self, id: &str) -> zbus::Result<()>;
-}
-
-/// What a click or a button does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Button {
-    /// The notification itself.
-    Open,
-    Archive,
-    MarkAsRead,
-    ShowOutbox,
-}
-
-impl Button {
-    const ALL: [Self; 4] = [
-        Self::Open,
-        Self::Archive,
-        Self::MarkAsRead,
-        Self::ShowOutbox,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Open => DEFAULT,
-            Self::Archive => "archive",
-            Self::MarkAsRead => "mark-as-read",
-            Self::ShowOutbox => "show-outbox",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Open => "Open",
-            Self::Archive => "Archive",
-            Self::MarkAsRead => "Mark as read",
-            Self::ShowOutbox => "Show",
-        }
-    }
-
-    fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|button| button.name() == name)
-    }
-}
-
-/// A notification to show.
-#[derive(Clone)]
-pub(super) struct Note {
-    /// Ours for it, never used twice.
-    pub(super) key: u64,
-    pub(super) title: String,
-    /// Plain text.
-    pub(super) body: String,
-    /// The buttons, beside the click on the notification itself.
-    pub(super) buttons: &'static [Button],
-    /// The freedesktop category.
-    pub(super) category: &'static str,
-}
-
-/// What came back from the desktop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Reaction {
-    /// The user clicked it or one of its buttons.
-    Pressed {
-        key: u64,
-        button: Button,
-        /// The permission to bring the window to the front.
-        token: Option<String>,
-    },
-    /// The user dismissed it.
-    Dismissed { key: u64 },
-    /// The server ended, and what it showed with it.
-    Restarted,
 }
 
 /// Why a notification was not shown.

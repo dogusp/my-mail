@@ -17,6 +17,7 @@ use std::time::Duration;
 use my_mail_compose::MailLink;
 use my_mail_graph::{EventId, GraphClient, TimeSpan};
 use my_mail_model::{AccountId, ClaimedAddress, MessageId, ServerId, Timestamp};
+use my_mail_provider::Client;
 use my_mail_sanitize::{ChosenLink, Link, RemoteContent};
 use my_mail_store::{
     AttachmentKind, BlockedSender, ConversationPart, InvitationAnswer, KeptBody, MessageToRead,
@@ -341,14 +342,20 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         self.last_number
     }
 
-    fn client(&self, account: AccountId) -> Result<GraphClient<M>, Problem> {
+    fn client(&self, account: AccountId) -> Result<Client<M>, Problem> {
         let mailbox = self
             .accounts
             .get(&account)
             .ok_or_else(Problem::no_account)?;
         self.clients
-            .get(account, mailbox)
-            .map_err(|error| Problem::from_graph(&error))
+            .mailbox(account, mailbox)
+            .map_err(|error| Problem::from_provider(&error))
+    }
+
+    /// What asks for the meetings of an account.
+    fn calendar(&self, account: AccountId) -> Result<GraphClient<M>, Problem> {
+        let client = self.client(account)?;
+        client.calendar().cloned().ok_or_else(Problem::not_found)
     }
 
     /// How long a message is in sight before it counts as read; `None` when it never does by itself.
@@ -1034,7 +1041,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 }
                 let account = read.message.account;
                 let mailbox = accounts.get(&account)?.clone();
-                let client = clients.get(account, &mailbox).ok()?;
+                let client = clients.mailbox(account, &mailbox).ok()?;
                 let reader = Reader {
                     store,
                     client,
@@ -1341,8 +1348,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     };
                     match had {
                         Ok((path, handle)) => {
+                            let done = opened(desktop.open_file(&path, handle, window).await);
                             copy = Some(path);
-                            opened(desktop.open_file(handle, window).await)
+                            done
                         }
                         Err(problem) => Err(problem),
                     }
@@ -1376,7 +1384,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     // ----- Whole messages -----
 
     /// Where a message is and what asks for it.
-    async fn whole(&self, message: MessageId) -> Result<(GraphClient<M>, ServerId), Problem> {
+    async fn whole(&self, message: MessageId) -> Result<(Client<M>, ServerId), Problem> {
         let found = self.place_of(message).await;
         let (account, id) = found.ok_or_else(Problem::not_found)?;
         Ok((self.client(account)?, id))
@@ -1717,7 +1725,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 continue;
             }
             let pending = answer.pending.clone();
-            let Ok(client) = self.client(pending.account) else {
+            let Ok(client) = self.calendar(pending.account) else {
                 self.answering[at].next = now + LONGEST_PAUSE;
                 continue;
             };
@@ -1832,7 +1840,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             self.tell_card(message);
             return;
         };
-        let client = self.client(account);
+        let client = self.calendar(account);
         let report = self.report.clone();
         self.tasks.spawn(async move {
             let removed = match client {
@@ -1853,7 +1861,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let place = self.place_of(message).await;
         let client = place
             .ok_or_else(Problem::not_found)
-            .and_then(|(account, _)| self.client(account));
+            .and_then(|(account, _)| self.calendar(account));
         let span = TimeSpan::new(from, until).ok_or_else(Problem::not_found);
         let card = self.card(message).await;
         let event = card.and_then(|card| card.meeting.event.clone());

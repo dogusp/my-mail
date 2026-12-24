@@ -12,7 +12,7 @@ use my_mail_seal::facts::{
     Chain, ChainFacts, PgpKey, PgpSignature, PgpState, Place, SmimeSignature, SmimeState, Validity,
     WhyWithdrawn, Withdrawal, Withdrawn,
 };
-use my_mail_seal::pgp::{Cipher, Fingerprint, Subkey};
+use my_mail_seal::pgp::{Cipher, Fingerprint, PublicKeys, Subkey};
 use my_mail_seal::protocol::{
     Answer, ContentWork, KeyWork, LeftOut, PGP_TICKET, PgpChange, PgpOwn, SMIME_TICKET, SmimeOwn,
     Why, Work,
@@ -37,9 +37,9 @@ fn signed(state: PgpState, key: Option<Fingerprint>) -> PgpSignature {
     }
 }
 
-fn key() -> PgpKey {
+fn key(public: &[u8]) -> PgpKey {
     PgpKey {
-        name: Fingerprint::V4([1; 20]),
+        name: name(public),
         names: vec!["Mara\n\u{202e}".into()],
         addresses: vec![],
         made: 0,
@@ -47,8 +47,16 @@ fn key() -> PgpKey {
         withdrawn: None,
         signs: true,
         encrypts: true,
+        encrypts_until: None,
+        said: None,
+        is_unclear: false,
         subkeys: vec![],
     }
+}
+
+/// The name of a key, which it cannot lie about.
+fn name(public: &[u8]) -> Fingerprint {
+    PublicKeys::read(public).unwrap().names()[0].unwrap()
 }
 
 fn smime(state: SmimeState) -> SmimeSignature {
@@ -84,6 +92,10 @@ fn packet(tag: u8, something: u8) -> Vec<u8> {
     vec![0xc0 | tag, 8, 4, 0, 0, 0, 0, 27, something, 0]
 }
 
+fn lacks(key: PgpKey, missing: Vec<Subkey>) -> Vec<Answer> {
+    vec![Answer::OwnKey { key, missing }]
+}
+
 /// What it says of our own keys. The passphrase that is asked for says which lie; the process that tries the new key gets
 /// the same one.
 fn own(work: &KeyWork, number: u8) -> Option<(Vec<Answer>, Vec<u8>)> {
@@ -91,13 +103,19 @@ fn own(work: &KeyWork, number: u8) -> Option<(Vec<Answer>, Vec<u8>)> {
         let own = PgpOwn {
             secret: secret.into(),
             left_out: vec![key_part(); left_out],
-            is_whole: true,
         };
         Answer::Own(Box::new(own))
     };
     let good = packet(5, 1);
     if let KeyWork::LookAtOwn { .. } = work {
-        let mut looked = key();
+        let (public, other_public) = (packet(6, 1), packet(6, 2));
+        let two = [&public[..], &packet(14, 3)].concat();
+        let part = Subkey {
+            // The name is made in the same way for every part.
+            name: name(&packet(6, 3)),
+            algorithm: 27,
+        };
+        let mut looked = key(&public);
         looked.names = vec!["<mara@example.org>".into()];
         looked.addresses = vec!["mara@example.org".into()];
         looked.made = 1000;
@@ -105,10 +123,13 @@ fn own(work: &KeyWork, number: u8) -> Option<(Vec<Answer>, Vec<u8>)> {
         let other = |change: fn(&mut PgpKey)| {
             let mut other = looked.clone();
             change(&mut other);
-            vec![Answer::Key(Some(other))]
+            vec![Answer::OwnKey {
+                key: other,
+                missing: vec![],
+            }]
         };
         let answers = match number {
-            b'0' => vec![Answer::Key(Some(looked))],
+            b'0' | b'E' => other(|_| {}),
             b'1' => vec![Answer::Cannot(Why::Key)],
             b'2' => other(|one| one.addresses.push("eve@example.org".into())),
             b'3' => other(|one| one.names.push("Eve".into())),
@@ -118,7 +139,28 @@ fn own(work: &KeyWork, number: u8) -> Option<(Vec<Answer>, Vec<u8>)> {
             b'7' => other(|one| one.made = 5),
             b'8' => other(|one| one.addresses.clear()),
             // Another key than before.
-            b'9' => return Some((vec![Answer::Key(Some(looked))], packet(6, 2))),
+            b'9' => {
+                looked.name = name(&other_public);
+                return Some((lacks(looked, vec![]), other_public));
+            }
+            // The name of one key with the other.
+            b'<' => return Some((other(|_| {}), other_public)),
+            // Parts that are not there: one that the key does not have, all it has, and one of two.
+            b'=' => return Some((lacks(looked, vec![key_part()]), two)),
+            b'>' => {
+                let first = Subkey {
+                    name: looked.name,
+                    ..part
+                };
+                lacks(looked, vec![first])
+            }
+            b'?' => return Some((lacks(looked, vec![part]), two)),
+            // A part that opens mail, and is not there; and one that the key does not have.
+            b'@' => {
+                looked.subkeys = vec![part];
+                return Some((lacks(looked, vec![part]), two));
+            }
+            b'G' => other(|one| one.subkeys = vec![key_part()]),
             b':' => other(|one| {
                 one.withdrawn = Some(Withdrawn {
                     when: None,
@@ -134,12 +176,12 @@ fn own(work: &KeyWork, number: u8) -> Option<(Vec<Answer>, Vec<u8>)> {
             }),
             _ => return None,
         };
-        return Some((answers, packet(6, 1)));
+        return Some((answers, public));
     }
     let answers = match (work, number) {
         (
             KeyWork::MakePgp { .. } | KeyWork::TakePgp { .. } | KeyWork::ChangePgp { .. },
-            b'0'..=b';',
+            b'0'..=b'@' | b'G',
         ) => vec![secret(good, 0)],
         (KeyWork::MakePgp { .. } | KeyWork::ChangePgp { .. }, number) => match number {
             b'A' => vec![secret(good.clone(), 0), secret(good, 0)],
@@ -207,6 +249,9 @@ fn key_part() -> Subkey {
     }
 }
 
+/// The key that is looked at.
+const LOOKED: [u8; 8] = [0xc6, 6, 4, 0, 0, 0, 0, 25];
+
 /// What it says, by the number of the lie, and what it gives as content.
 fn lie(number: u8) -> (Vec<Answer>, Vec<u8>) {
     let ticket = |length| Answer::Ticket {
@@ -239,8 +284,9 @@ fn lie(number: u8) -> (Vec<Answer>, Vec<u8>) {
             signatures: vec![smime(SmimeState::Wrong)],
             certificates: vec![vec![]; 101],
         }],
-        b'm' => vec![Answer::Key(Some(key()))],
-        b'n' => vec![Answer::Key(Some(key())), Answer::Key(None)],
+        b'm' => vec![Answer::Key(Some(key(&LOOKED)))],
+        b'n' => vec![Answer::Key(Some(key(&LOOKED))), Answer::Key(None)],
+        b'P' => vec![Answer::Key(Some(key(&packet(6, 2))))],
         b'o' => vec![ticket(PGP_TICKET), ticket(PGP_TICKET)],
         b'p' => vec![ticket(PGP_TICKET + 1)],
         b'q' => vec![Answer::Failed],
@@ -253,7 +299,6 @@ fn lie(number: u8) -> (Vec<Answer>, Vec<u8>) {
         _ => panic!("a secret"),
     };
     let content = match number {
-        b'm' => vec![0xc6, 1, 1],
         b'h' => vec![0xff; 2_000_000],
         _ => b"text".to_vec(),
     };
@@ -327,7 +372,10 @@ impl Serve for Liar {
                 let answer = Answer::OpenedPgp { cipher, signatures };
                 (vec![answer], [b"x", &content[..]].concat())
             }
-            b'M' => (vec![Answer::Key(Some(key()))], vec![0xc5, 1, 1]),
+            b'M' => {
+                let private = [&[0xc5], &LOOKED[1..]].concat();
+                (lacks(key(&LOOKED), vec![]), private)
+            }
             number => lie(number),
         };
         output.write_all(&made)?;

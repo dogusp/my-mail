@@ -20,9 +20,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use my_mail_model::{
-    AccountId, Classification, ConversationKey, FolderId, FolderRole, Grouping, ListFilter,
-    ListScope, ListView, folder_tree,
+    AccountId, Capabilities, Classification, ConversationKey, FolderId, FolderRole, Grouping,
+    ListFilter, ListScope, ListView, folder_tree,
 };
+use my_mail_provider::Client;
 use my_mail_store::{ConversationWindow, FolderCounts, MAX_WINDOW, Store, StoreError, WindowStart};
 use my_mail_sync::{
     Activity, Connectivity, Engine, MessageChanges, Notice, Parts, ProblemKind, SyncStatus,
@@ -38,7 +39,7 @@ use super::view::{
     ListChange, ListClosed, ListId, ListState, ListUpdate, MailCommand, MailEvent, WindowAnswer,
     WindowProblem,
 };
-use super::{Input, MailConfig, Mailbox, News};
+use super::{At, Input, MailConfig, Mailbox, News};
 use crate::Event;
 use crate::accounts::error_details;
 use crate::accounts::tokens::Mailboxes;
@@ -74,6 +75,9 @@ struct Running<M> {
     mailbox: M,
     /// `None` when it could not be started.
     engine: Option<Engine>,
+    client: Option<Client<M>>,
+    /// What the database says that the account can do.
+    can: Option<Capabilities>,
     /// `None` until the engine told it, which it does first thing.
     status: Option<SyncStatus>,
     /// The folders as they are in the store, hidden ones too: their roles say which folders a
@@ -108,6 +112,8 @@ struct Stale {
     /// The failures, what waits and what can be undone.
     steps: bool,
     categories: BTreeSet<AccountId>,
+    /// What the server said the account can do may be new.
+    abilities: BTreeSet<AccountId>,
 }
 
 impl Stale {
@@ -115,6 +121,7 @@ impl Stale {
         self.folders.is_empty()
             && self.statuses.is_empty()
             && self.categories.is_empty()
+            && self.abilities.is_empty()
             && !self.favourites
             && !self.list
             && !self.steps
@@ -298,6 +305,9 @@ impl<M: Mailbox> Hub<M> {
             self.running.remove(&id);
             self.account_left(id).await;
         }
+        // Nothing stays connected for an account that left.
+        self.clients
+            .keep_only(|id| now.iter().any(|(account, _)| *account == id));
         for (id, mailbox) in now {
             let known = self.running.remove(&id);
             if let Some(known) = known {
@@ -329,21 +339,23 @@ impl<M: Mailbox> Hub<M> {
         mailbox: M,
         (folders, told): (HashMap<FolderId, Held>, Option<AccountFolders>),
     ) {
-        let (engine, status) = match self.clients.get(id, &mailbox) {
-            Ok(graph) => {
+        let (engine, client, status) = match self.clients.mailbox(id, &mailbox) {
+            Ok(client) => {
+                let kept = client.clone();
                 let engine = Engine::start(Parts {
                     account: id,
-                    graph,
+                    mailbox: client,
                     store: self.store.clone(),
                     network: self.network.clone(),
                     notices: self.notices.clone(),
                     opened: self.open.as_ref().map(|open| open.view.scope),
                     config: self.config.sync,
                 });
-                (Some(engine), None)
+                (Some(engine), Some(kept), None)
             }
+            Err(_) if matches!(mailbox.at(), At::Paused) => (None, None, None),
             Err(error) => {
-                tracing::error!(%error, "an account's mail cannot be read: no HTTP client");
+                tracing::error!(%error, "an account's mail cannot be read: it has no client");
                 let status = SyncStatus {
                     activity: Activity::Problem {
                         kind: ProblemKind::Unexpected,
@@ -353,7 +365,7 @@ impl<M: Mailbox> Hub<M> {
                     ..SyncStatus::default()
                 };
                 self.stale.statuses.insert(id);
-                (None, Some(status))
+                (None, None, Some(status))
             }
         };
         self.running.insert(
@@ -361,6 +373,8 @@ impl<M: Mailbox> Hub<M> {
             Running {
                 mailbox,
                 engine,
+                can: client.as_ref().map(Client::capabilities),
+                client,
                 status,
                 folders,
                 told,
@@ -373,6 +387,7 @@ impl<M: Mailbox> Hub<M> {
     async fn account_left(&mut self, id: AccountId) {
         self.stale.folders.remove(&id);
         self.stale.statuses.remove(&id);
+        self.stale.abilities.remove(&id);
         self.stale.categories.remove(&id);
         self.acting.account_left(id);
         self.stale.steps = true;
@@ -632,6 +647,9 @@ impl<M: Mailbox> Hub<M> {
         let about_mail = !matches!(notice, Notice::Status(_) | Notice::SignInAgain { .. });
         match notice {
             Notice::Status(status) => {
+                if status.activity == Activity::UpToDate {
+                    self.stale.abilities.insert(account);
+                }
                 running.status = Some(status);
                 self.stale.statuses.insert(account);
             }
@@ -685,7 +703,7 @@ impl<M: Mailbox> Hub<M> {
         self.schedule();
     }
 
-    /// Notes what a page of messages changed in the open list, if it reads that folder.
+    /// Notes what a page of messages changed in the open list, if it reads one of its folders.
     fn list_messages(&mut self, account: AccountId, page: &MessageChanges) {
         let Some(open) = &mut self.open else {
             return;
@@ -699,7 +717,7 @@ impl<M: Mailbox> Hub<M> {
             ListScope::Drafts => role(folder).is_none_or(|role| role == FolderRole::Drafts),
             ListScope::Flagged => true,
         };
-        if reads(&page.folder) {
+        if page.folders.iter().any(reads) {
             open.changes.removed(&page.removed);
             open.changes.changed(&page.changed);
             open.changes.added(&page.added);
@@ -779,6 +797,7 @@ impl<M: Mailbox> Hub<M> {
                 self.emit(MailEvent::Sync(AccountSync { account, status }));
             }
         }
+        read &= self.keep_abilities().await;
         let done = Instant::now();
         self.rest_until = done + BETWEEN.max((done - begun) * REST);
         if read {
@@ -790,6 +809,31 @@ impl<M: Mailbox> Hub<M> {
         }
         // What could not be read stays stale: it is tried again after the rest.
         self.schedule();
+    }
+
+    /// Notes what the servers said that the accounts can do, where that is new: it has to be known offline too.
+    async fn keep_abilities(&mut self) -> bool {
+        let mut kept = true;
+        for account in std::mem::take(&mut self.stale.abilities) {
+            let Some(running) = self.running.get_mut(&account) else {
+                continue;
+            };
+            let now = running.client.as_ref().map(Client::capabilities);
+            let Some(can) = now.filter(|_| now != running.can) else {
+                continue;
+            };
+            match self.store.set_capabilities(account, can).await {
+                Ok(()) => running.can = Some(can),
+                Err(error) => {
+                    tracing::warn!(%error, "what an account can do was not kept");
+                    if unreadable(&error) {
+                        self.stale.abilities.insert(account);
+                        kept = false;
+                    }
+                }
+            }
+        }
+        kept
     }
 
     /// The favourites as they are now; their folders' names and counts are those of the trees

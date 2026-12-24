@@ -28,6 +28,33 @@ rustix = { workspace = true, features = ["event", "fs", "mm", "param", "process"
 # libseccomp. Apache-2.0 or BSD-3-Clause.
 seccompiler = "0.5.0"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The system's own sandbox has no crate that is maintained; it is two functions of its C library (`sys/macos/raw.rs`).
+libc.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "mm", "param", "process", "stdio"] }
+
+[target.'cfg(windows)'.dependencies]
+# Closing C's own standard handles. In the tree already.
+libc.workspace = true
+# The pipes of a helper, which don't block a thread of my-mail.
+tokio = { workspace = true, features = ["net"] }
+# Containers, tokens, jobs and the process itself: no maintained crate has them behind safe functions. By Microsoft, only
+# declarations, in the tree already. MIT or Apache-2.0.
+windows-sys = { version = "0.61.2", default-features = false, features = [
+  "Wdk_Foundation",
+  "Win32_Foundation",
+  "Win32_Security_Isolation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_ErrorReporting",
+  "Win32_System_JobObjects",
+  "Win32_System_Memory",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+] }
+
 [features]
 # Exposes both readers of the channel to the fuzz targets (`fuzz/`). Not for the app.
 fuzzing = []
@@ -74,8 +101,8 @@ required-features = ["test-helpers"]
 test = false
 doc = false
 
-# The workspace's lints, but `unsafe` is refused and not forbidden: `sys/linux/raw.rs` needs it for four
-# system calls nobody offers a safe function for, and says why.
+# The workspace's lints, but `unsafe` is refused and not forbidden: the `raw.rs` of each system in `sys/` needs it for system
+# calls nobody offers a safe function for, and say why at each.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

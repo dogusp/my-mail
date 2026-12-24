@@ -77,8 +77,21 @@ impl AccessToken {
 
     /// Whether two values hold the same token.
     pub(crate) fn same_token(&self, other: &Self) -> bool {
-        crate::pkce::constant_time_eq(self.expose_secret(), other.expose_secret())
+        constant_time_eq(self.expose_secret(), other.expose_secret())
     }
+}
+
+/// Compares two strings without stopping at the first difference, so the time taken does not tell
+/// how much of a guess was right. The length is not secret.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b)
+        .fold(0_u8, |difference, (x, y)| difference | (x ^ y))
+        == 0
 }
 
 impl fmt::Debug for AccessToken {
@@ -132,5 +145,13 @@ mod tests {
         let c = AccessToken::new("other".to_owned(), now);
         assert!(a.same_token(&b));
         assert!(!a.same_token(&c));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn constant_time_eq_agrees_with_eq(a in "\\PC{0,64}", b in "\\PC{0,64}") {
+            proptest::prop_assert_eq!(constant_time_eq(&a, &b), a == b);
+            proptest::prop_assert!(constant_time_eq(&a, &a.clone()));
+        }
     }
 }

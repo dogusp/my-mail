@@ -27,7 +27,6 @@ use crate::client::{
     Answer, Call, Failure, GmailClient, Repeat, read_body, transport_error, unexpected,
 };
 use crate::error::GmailError;
-use crate::retry;
 use crate::tokens::AccessTokens;
 
 /// The largest draft and sent message (`maxSize` of `drafts.create`, `drafts.update` and
@@ -224,7 +223,7 @@ impl<T: AccessTokens> GmailClient<T> {
                 | GmailError::ServiceUnavailable { .. }
                 | GmailError::UnexpectedResponse { status: 308, .. }
         );
-        let backoff = policy.backoff(retry, retry::jitter());
+        let backoff = policy.backoff(retry, my_mail_web::Jitter::Longer);
         let wait = failed
             .retry_after()
             .map_or(backoff, |asked| asked.max(backoff));

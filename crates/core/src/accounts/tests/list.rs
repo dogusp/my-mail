@@ -148,7 +148,7 @@ async fn a_move_the_database_refuses_is_reported_and_the_list_stays() {
 async fn removing_hides_at_once_and_undo_brings_it_back_in_its_place() {
     let (mut bench, accounts) = with_accounts(3).await;
     let b = &accounts[1];
-    let key = bench.rows().await[1].identity;
+    let key = *bench.rows().await[1].identity.microsoft().unwrap();
     bench.send(Command::RemoveAccount { account: b.id });
     assert_eq!(ids(&bench.list().await), [accounts[0].id, accounts[2].id]);
     bench.count(2).await;
@@ -187,7 +187,7 @@ async fn removing_hides_at_once_and_undo_brings_it_back_in_its_place() {
 #[tokio::test]
 async fn a_finished_removal_deletes_the_keyring_entry_and_the_row() {
     let (mut bench, accounts) = with_accounts(2).await;
-    let key = bench.rows().await[0].identity;
+    let key = *bench.rows().await[0].identity.microsoft().unwrap();
     bench.send(Command::RemoveAccount {
         account: accounts[0].id,
     });
@@ -268,7 +268,7 @@ async fn an_undo_the_database_refuses_is_reported() {
 async fn a_removal_that_cannot_finish_stays_pending_and_is_retried_at_quit() {
     for keyring in [true, false] {
         let (mut bench, accounts) = with_accounts(1).await;
-        let key = bench.rows().await[0].identity;
+        let key = *bench.rows().await[0].identity.microsoft().unwrap();
         if keyring {
             bench.vault.fail(Op::Delete, CredentialStoreError::Locked);
         } else {
@@ -322,12 +322,12 @@ async fn removals_left_by_a_crash_are_finished_at_the_next_start() {
     let mut keys = Vec::new();
     for n in 1..=3 {
         let person = Person::work(n);
-        let new = NewAccount {
-            identity: person.key(),
-            address: person.address().parse().unwrap(),
-            display_name: DisplayName::new("Someone"),
-            registration: AppRegistration::MyMail,
-        };
+        let new = NewAccount::microsoft(
+            person.key(),
+            person.address().parse().unwrap(),
+            DisplayName::new("Someone"),
+            AppRegistration::MyMail,
+        );
         let row = store.add_pending_account(new).await.unwrap();
         if n != 2 {
             vault.put(person.key(), "FAKE-REFRESH-TOKEN-0");
@@ -367,12 +367,12 @@ async fn a_failing_leftover_is_reported_and_kept_for_later() {
     let store = Store::open(dir.path()).await.unwrap();
     let person = Person::work(1);
     store
-        .add_pending_account(NewAccount {
-            identity: person.key(),
-            address: person.address().parse().unwrap(),
-            display_name: DisplayName::new(""),
-            registration: AppRegistration::MyMail,
-        })
+        .add_pending_account(NewAccount::microsoft(
+            person.key(),
+            person.address().parse().unwrap(),
+            DisplayName::new(""),
+            AppRegistration::MyMail,
+        ))
         .await
         .unwrap();
     vault.put(person.key(), "FAKE-REFRESH-TOKEN-0");
@@ -440,10 +440,11 @@ fn moving_keeps_hidden_accounts_beside_their_neighbours() {
         let person = Person::work(n);
         Account {
             id: AccountId::random(),
-            identity: person.key(),
+            identity: person.key().into(),
             address: person.address().parse().unwrap(),
             display_name: DisplayName::new(""),
             registration: AppRegistration::MyMail,
+            access: my_mail_model::MailAccess::Graph,
             added_at: Timestamp::from_unix_millis(0),
             position: n,
             removal_pending: pending,

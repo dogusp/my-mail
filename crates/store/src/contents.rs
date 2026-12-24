@@ -12,17 +12,16 @@
 //! that name the file, so no file is removed while a row for it is being written.
 
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::StoreError;
-use crate::files::{self, DIRECTORY_MODE, DataDirectory, FILE_MODE};
+use crate::files::{self, DataDirectory};
+use crate::{StoreError, system};
 
 /// The directory's name, next to the database.
 pub(crate) const DIRECTORY_NAME: &str = "bodies";
@@ -123,12 +122,7 @@ impl Contents {
             .directory
             .join(format!("{INCOMING}{}-{number}", self.run));
         let failed = |error| StoreError::from_io(&path, error);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&path)
-            .map_err(failed)?;
+        let mut file = system::create_new(&path).map_err(failed)?;
         let incoming = Incoming {
             path: path.clone(),
             size: u64::try_from(content.len()).unwrap_or(u64::MAX),
@@ -168,14 +162,10 @@ impl Contents {
             Ok(false) | Err(StoreError::SymbolicLink { .. }) => return Ok(None),
             Err(error) => return Err(error),
         }
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&place);
-        let mut file: File = match opened {
+        let mut file = match system::open(&place) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(error) if system::is_link(&error) => return Ok(None),
             Err(error) => return Err(StoreError::from_io(&place, error)),
         };
         let mut content = Vec::new();
@@ -298,24 +288,22 @@ fn entries(directory: &Path) -> Result<Vec<(PathBuf, String)>, StoreError> {
 /// a link to somewhere else, and closed to others.
 pub(crate) fn private_directory(directory: &Path) -> Result<(), StoreError> {
     let failed = |error| StoreError::from_io(directory, error);
-    match DirBuilder::new().mode(DIRECTORY_MODE).create(directory) {
+    match system::create_directory(directory, false) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(failed(error)),
         _ => {}
     }
     // Says so of a link; opened as a directory, it would only be "not a directory".
     is_directory(directory)?;
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(directory)
-        .map_err(|error| files::refuse_link(directory, error))?;
+    let opened =
+        system::open_directory(directory).map_err(|error| files::refuse_link(directory, error))?;
     let metadata = opened.metadata().map_err(failed)?;
     files::require_owner(directory, &metadata)?;
-    files::tighten(&opened, metadata.mode()).map_err(failed)
+    system::tighten(&opened, &metadata).map_err(failed)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;

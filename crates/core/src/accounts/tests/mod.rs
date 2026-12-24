@@ -5,6 +5,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod adding;
+mod changing;
+#[path = "../../../../imap/tests/common/mod.rs"]
+mod imap_server;
+#[path = "../../../../discover/tests/common/mod.rs"]
+mod internet;
+mod keyring;
 mod list;
 mod live;
 mod model;
@@ -12,4 +19,5 @@ mod offline;
 mod races;
 mod sign_in;
 mod support;
+mod syncing;
 mod tokens;

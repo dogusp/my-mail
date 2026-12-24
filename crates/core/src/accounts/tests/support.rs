@@ -4,16 +4,19 @@
 //! that follows the sign-in page's redirect the way the user's would.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use my_mail_auth::{
-    AccountIdentity, AuthConfig, Authenticator, CredentialStoreError, IdentityPlatform,
-    RefreshToken, RetryPolicy,
+    AccountIdentity, AccountSecret, Ask, AuthConfig, Authenticator, CredentialStoreError,
+    IdentityPlatform, RefreshToken, RetryPolicy, SystemError,
 };
-use my_mail_model::{Account, AccountId, IdentityKey, NewAccount};
+use my_mail_model::{
+    Account, AccountId, Capabilities, Identity, IdentityKey, MailServers, NewAccount,
+};
 use my_mail_store::{NotOnServer, Store, StoreError};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -26,7 +29,7 @@ use crate::accounts::manager::{Input, writes_lock};
 use crate::accounts::portal::BrowserError;
 use crate::accounts::ports::{Browser, Records, Vault};
 use crate::accounts::tokens::{Shared, TokenService};
-use crate::accounts::{AccountSummary, ParentWindow, SignInState, assemble};
+use crate::accounts::{AccountSummary, KeyringState, ParentWindow, SignInState, assemble};
 use crate::event::{EventSink, Events};
 use crate::status::StatusCell;
 use crate::{Command, Event};
@@ -42,7 +45,7 @@ pub(super) const TENANT: &str = "aaaabbbb-0000-cccc-1111-dddd2222eeee";
 pub(super) const PERSONAL: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
 
 /// How long a test waits for an event before it fails.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Someone who signs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,28 +473,41 @@ pub(super) enum Op {
     SaveQuietly,
     Load,
     Delete,
+    /// Looking whether it is locked; not in [`FakeVault::calls`], as nothing is read or written.
+    Check,
+}
+
+/// How the keyring in memory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Door {
+    #[default]
+    Open,
+    Locked,
+    Missing,
 }
 
 /// A keyring in memory.
 #[derive(Default)]
 pub(super) struct FakeVault {
     tokens: Mutex<HashMap<IdentityKey, String>>,
+    /// The passwords of the others.
+    secrets: Mutex<HashMap<Identity, AccountSecret>>,
     failures: Mutex<HashMap<Op, VecDeque<CredentialStoreError>>>,
     gates: Mutex<HashMap<Op, oneshot::Receiver<()>>>,
     calls: Mutex<Vec<Op>>,
+    door: Mutex<Door>,
+    /// What the user does with the next windows that ask to unlock it: opens it, or closes the window.
+    answers: Mutex<VecDeque<bool>>,
+    windows: AtomicUsize,
 }
 
 /// A keyring error that names no real service.
 pub(super) fn unavailable() -> CredentialStoreError {
-    CredentialStoreError::Unavailable(oo7::Error::DBus(oo7::dbus::Error::ZBus(
-        zbus::Error::Address("no session bus in this test".into()),
-    )))
+    CredentialStoreError::Unavailable(SystemError::new("no session bus in this test"))
 }
 
 pub(super) fn failed() -> CredentialStoreError {
-    CredentialStoreError::Failed(oo7::Error::DBus(oo7::dbus::Error::ZBus(
-        zbus::Error::Failure("the keyring failed in this test".into()),
-    )))
+    CredentialStoreError::Failed(SystemError::new("the keyring failed in this test"))
 }
 
 impl FakeVault {
@@ -512,6 +528,21 @@ impl FakeVault {
         open
     }
 
+    /// The keyring is locked, opened or gone, as if somebody else did it.
+    pub(super) fn set_door(&self, door: Door) {
+        *self.door.lock().unwrap() = door;
+    }
+
+    /// The user opens the keyring in the next window (`true`), or closes that window.
+    pub(super) fn will_answer(&self, opens: bool) {
+        self.answers.lock().unwrap().push_back(opens);
+    }
+
+    /// How often the system's window came up.
+    pub(super) fn windows(&self) -> usize {
+        self.windows.load(Ordering::SeqCst)
+    }
+
     /// Puts a token in, as an earlier run would have.
     pub(super) fn put(&self, key: IdentityKey, token: &str) {
         self.tokens.lock().unwrap().insert(key, token.to_owned());
@@ -527,6 +558,26 @@ impl FakeVault {
         self.tokens.lock().unwrap().get(key).cloned()
     }
 
+    /// What `identity` signs in with at its mail servers.
+    pub(super) fn secret(&self, identity: &Identity) -> Option<AccountSecret> {
+        self.secrets.lock().unwrap().get(identity).cloned()
+    }
+
+    /// Everything that is kept for accounts at mail servers.
+    pub(super) fn everything(&self) -> HashMap<Identity, AccountSecret> {
+        self.secrets.lock().unwrap().clone()
+    }
+
+    /// Has `everything` again, as if my-mail had been stopped then.
+    pub(super) fn has_again(&self, everything: HashMap<Identity, AccountSecret>) {
+        *self.secrets.lock().unwrap() = everything;
+    }
+
+    /// How many accounts have passwords here.
+    pub(super) fn secrets(&self) -> usize {
+        self.secrets.lock().unwrap().len()
+    }
+
     /// Every key with a token.
     pub(super) fn keys(&self) -> Vec<IdentityKey> {
         let mut keys: Vec<IdentityKey> = self.tokens.lock().unwrap().keys().copied().collect();
@@ -539,7 +590,9 @@ impl FakeVault {
     }
 
     async fn enter(&self, op: Op) -> Result<(), CredentialStoreError> {
-        self.calls.lock().unwrap().push(op);
+        if op != Op::Check {
+            self.calls.lock().unwrap().push(op);
+        }
         let gate = self.gates.lock().unwrap().remove(&op);
         if let Some(gate) = gate {
             let _ = gate.await;
@@ -564,7 +617,41 @@ impl Vault for FakeVault {
         token: &RefreshToken,
     ) -> Result<(), CredentialStoreError> {
         self.enter(Op::Save).await?;
+        self.unlock().await?;
         self.put(account.id, token.expose_secret());
+        Ok(())
+    }
+
+    async fn load_secret(
+        &self,
+        account: &Identity,
+    ) -> Result<Option<AccountSecret>, CredentialStoreError> {
+        self.enter(Op::Load).await?;
+        self.check().await?;
+        Ok(self.secret(account))
+    }
+
+    async fn save_secret(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> Result<(), CredentialStoreError> {
+        self.enter(Op::Save).await?;
+        self.unlock().await?;
+        let mut secrets = self.secrets.lock().unwrap();
+        secrets.insert(account.clone(), secret.clone());
+        Ok(())
+    }
+
+    async fn save_secret_quietly(
+        &self,
+        account: &Identity,
+        secret: &AccountSecret,
+    ) -> Result<(), CredentialStoreError> {
+        self.enter(Op::SaveQuietly).await?;
+        self.check().await?;
+        let mut secrets = self.secrets.lock().unwrap();
+        secrets.insert(account.clone(), secret.clone());
         Ok(())
     }
 
@@ -574,6 +661,7 @@ impl Vault for FakeVault {
         token: &RefreshToken,
     ) -> Result<(), CredentialStoreError> {
         self.enter(Op::SaveQuietly).await?;
+        self.check().await?;
         self.put(account.id, token.expose_secret());
         Ok(())
     }
@@ -583,13 +671,50 @@ impl Vault for FakeVault {
         account: &IdentityKey,
     ) -> Result<Option<RefreshToken>, CredentialStoreError> {
         self.enter(Op::Load).await?;
+        self.check().await?;
         Ok(self.token(account).map(RefreshToken::new))
     }
 
-    async fn delete(&self, account: &IdentityKey) -> Result<(), CredentialStoreError> {
+    async fn delete(&self, account: &Identity, ask: Ask) -> Result<(), CredentialStoreError> {
         self.enter(Op::Delete).await?;
-        self.tokens.lock().unwrap().remove(account);
+        if ask == Ask::User {
+            self.unlock().await?;
+        }
+        self.check().await?;
+        if let Some(key) = account.microsoft() {
+            self.tokens.lock().unwrap().remove(key);
+        }
+        self.secrets.lock().unwrap().remove(account);
         Ok(())
+    }
+
+    async fn check(&self) -> Result<(), CredentialStoreError> {
+        self.enter(Op::Check).await?;
+        match *self.door.lock().unwrap() {
+            Door::Open => Ok(()),
+            Door::Locked => Err(CredentialStoreError::Locked),
+            Door::Missing => Err(unavailable()),
+        }
+    }
+
+    async fn unlock(&self) -> Result<(), CredentialStoreError> {
+        self.check().await.or_else(|error| match error {
+            CredentialStoreError::Locked => {
+                self.windows.fetch_add(1, Ordering::SeqCst);
+                let answer = self.answers.lock().unwrap().pop_front();
+                if answer == Some(true) {
+                    self.set_door(Door::Open);
+                    Ok(())
+                } else {
+                    Err(CredentialStoreError::Locked)
+                }
+            }
+            other => Err(other),
+        })
+    }
+
+    fn look_every(&self) -> Duration {
+        Duration::from_millis(50)
     }
 }
 
@@ -602,6 +727,8 @@ pub(super) enum Call {
     SetPending,
     Reorder,
     Remove,
+    MailServers,
+    ChangeServers,
     NotOnServer,
 }
 
@@ -610,6 +737,10 @@ pub(super) enum Call {
 pub(super) struct FaultyRecords {
     pub(super) store: Store,
     failures: Arc<Mutex<HashMap<Call, VecDeque<StoreError>>>>,
+    /// Holds the next change of servers.
+    gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    /// What every change of servers was told: whether it may lose something.
+    anyway: Arc<Mutex<Vec<bool>>>,
 }
 
 impl FaultyRecords {
@@ -617,7 +748,21 @@ impl FaultyRecords {
         Self {
             store,
             failures: Arc::default(),
+            gate: Arc::default(),
+            anyway: Arc::default(),
         }
+    }
+
+    /// The next change of servers waits until the returned sender is used (or dropped).
+    pub(super) fn hold_change(&self) -> oneshot::Sender<()> {
+        let (open, gate) = oneshot::channel();
+        *self.gate.lock().unwrap() = Some(gate);
+        open
+    }
+
+    /// Whether each change of servers so far was allowed to lose something.
+    pub(super) fn allowed(&self) -> Vec<bool> {
+        self.anyway.lock().unwrap().clone()
     }
 
     /// The next `request` fails with `error`.
@@ -679,6 +824,30 @@ impl Records for FaultyRecords {
         self.store.remove_account(id).await
     }
 
+    async fn mail_servers(&self, id: AccountId) -> Result<Option<MailServers>, StoreError> {
+        self.check(Call::MailServers)?;
+        self.store.mail_servers(id).await
+    }
+
+    async fn change_servers(
+        &self,
+        id: AccountId,
+        mail: MailServers,
+        anyway: bool,
+    ) -> Result<bool, StoreError> {
+        self.anyway.lock().unwrap().push(anyway);
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
+        self.check(Call::ChangeServers)?;
+        Records::change_servers(&self.store, id, mail, anyway).await
+    }
+
+    async fn capabilities(&self, id: AccountId) -> Result<Capabilities, StoreError> {
+        self.store.capabilities(id).await
+    }
+
     async fn not_on_server(&self, id: AccountId) -> Result<NotOnServer, StoreError> {
         self.check(Call::NotOnServer)?;
         self.store.not_on_server(id).await
@@ -701,8 +870,10 @@ pub(super) struct Bench {
     /// The network monitor portal as the manager hears it; no portal ([`Connectivity::Unknown`])
     /// unless a test says otherwise.
     pub(super) network: watch::Sender<Connectivity>,
-    inputs: mpsc::UnboundedSender<Input>,
+    pub(super) inputs: mpsc::UnboundedSender<Input>,
     events: Events,
+    /// What was told about the keyring and not read yet.
+    keyring: VecDeque<KeyringState>,
     manager: Option<JoinHandle<()>>,
     /// The list announced at start.
     pub(super) initial: Vec<AccountSummary>,
@@ -735,6 +906,17 @@ impl Bench {
         vault: Arc<FakeVault>,
         platform: Platform,
     ) -> Self {
+        Self::start_prepared(dir, records, vault, platform, |_| {}).await
+    }
+
+    /// The same, after `prepare` saw what the manager shares with everybody.
+    async fn start_prepared(
+        dir: TempDir,
+        records: FaultyRecords,
+        vault: Arc<FakeVault>,
+        platform: Platform,
+        prepare: impl FnOnce(&Shared<Arc<FakeVault>>),
+    ) -> Self {
         let browser = FakeBrowser::default();
         let (needs_tx, needs_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared::new(
@@ -743,6 +925,7 @@ impl Bench {
             writes_lock(),
             needs_tx,
         ));
+        prepare(&shared);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let status = StatusCell::default();
         let (network, connectivity) = watch::channel(Connectivity::Unknown);
@@ -770,6 +953,7 @@ impl Bench {
             network,
             inputs: opened.inputs,
             events: Events::new(event_rx),
+            keyring: VecDeque::new(),
             manager: Some(manager),
             initial: opened.initial,
         }
@@ -779,12 +963,32 @@ impl Bench {
         self.inputs.send(Input::Command(command)).unwrap();
     }
 
-    /// The next event.
+    /// The next event that is not about the keyring; those are for [`Bench::keyring`].
     pub(super) async fn next(&mut self) -> Event {
+        loop {
+            match self.any().await {
+                Event::Keyring(state) => self.keyring.push_back(state),
+                other => return other,
+            }
+        }
+    }
+
+    async fn any(&mut self) -> Event {
         tokio::time::timeout(PATIENCE, self.events.recv())
             .await
             .expect("an event in time")
             .expect("the manager is running")
+    }
+
+    /// The next thing that is told about the keyring.
+    pub(super) async fn keyring(&mut self) -> KeyringState {
+        if let Some(state) = self.keyring.pop_front() {
+            return state;
+        }
+        match self.any().await {
+            Event::Keyring(state) => state,
+            other => panic!("expected the keyring, got {other:?}"),
+        }
     }
 
     /// The next event, which must be a sign-in state.
@@ -811,13 +1015,22 @@ impl Bench {
         }
     }
 
-    /// Asserts that no event comes within a short while.
+    /// Asserts that nothing is told about the keyring within a short while, and nothing else either.
+    pub(super) async fn keyring_quiet(&mut self) {
+        self.quiet().await;
+        assert!(self.keyring.is_empty(), "{:?}", self.keyring);
+    }
+
+    /// Asserts that no event comes within a short while. What is told about the keyring is kept for
+    /// [`Bench::keyring`].
     pub(super) async fn quiet(&mut self) {
         // The manager answers within milliseconds; a quarter second without an event is silence.
-        if let Ok(Some(event)) =
-            tokio::time::timeout(Duration::from_millis(250), self.events.recv()).await
-        {
-            panic!("expected no event, got {event:?}");
+        let until = tokio::time::Instant::now() + Duration::from_millis(250);
+        while let Ok(Some(event)) = tokio::time::timeout_at(until, self.events.recv()).await {
+            match event {
+                Event::Keyring(state) => self.keyring.push_back(state),
+                event => panic!("expected no event, got {event:?}"),
+            }
         }
     }
 
@@ -875,5 +1088,15 @@ impl Bench {
     pub(super) async fn restart(self) -> Self {
         let (dir, vault, platform) = self.stop().await;
         Self::start_over(dir, vault, Some(platform)).await
+    }
+
+    /// The same, after `prepare` saw what the new manager shares with everybody.
+    pub(super) async fn restart_prepared(
+        self,
+        prepare: impl FnOnce(&Shared<Arc<FakeVault>>),
+    ) -> Self {
+        let (dir, vault, platform) = self.stop().await;
+        let records = FaultyRecords::new(Store::open(dir.path()).await.unwrap());
+        Self::start_prepared(dir, records, vault, platform, prepare).await
     }
 }

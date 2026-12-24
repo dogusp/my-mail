@@ -9,6 +9,7 @@ use my_mail_model::{AccountId, DraftId};
 
 use crate::actions::steps;
 use crate::db::Db;
+use crate::sync;
 use crate::writing::drafts_not_on_server;
 use crate::{Store, StoreError};
 
@@ -69,15 +70,19 @@ pub(crate) fn of(db: Db<'_>, account: &str) -> Result<NotOnServer, StoreError> {
 /// read, since it may be in what is still to come.
 fn snoozed(db: Db<'_>, account: &str) -> Result<u32, StoreError> {
     db.count(
-        "SELECT count(*) FROM snoozes AS s \
+        &format!(
+            "SELECT count(*) FROM snoozes AS s \
          JOIN snoozed_folders AS f ON f.account_id = s.account_id \
          LEFT JOIN messages AS m ON m.account_id = s.account_id AND m.server_id = s.server_id \
          LEFT JOIN message_shadows AS h ON h.message_id = m.id \
-         LEFT JOIN message_sync AS y ON y.folder_id = f.folder_id \
-         WHERE s.account_id = ?1 AND CASE WHEN m.id IS NULL \
+         JOIN {} AS y ON y.folder_id = f.folder_id \
+         WHERE s.account_id = ?1 AND NOT EXISTS (SELECT 1 FROM message_deletions AS d \
+           WHERE d.account_id = s.account_id AND d.server_id = s.server_id) AND CASE WHEN m.id IS NULL \
            THEN y.cursor IS NULL OR y.pass_open = 1 \
            ELSE m.folder_id = f.folder_id \
              AND (h.message_id IS NULL OR h.folder_id = f.folder_id) END",
+            sync::OF_FOLDERS
+        ),
         [account],
     )
 }
@@ -106,8 +111,13 @@ mod tests {
 
     /// Every table. One that is new belongs here and in ARCHITECTURE §9.2, once it is decided whether
     /// the question before an account is removed has to count it.
-    const TABLES: [(&str, Fate); 46] = [
+    const TABLES: [(&str, Fate); 55] = [
         ("account_addresses", Elsewhere),
+        ("account_capabilities", Elsewhere),
+        ("account_dav_hosts", Taste),
+        ("account_dav_servers", Taste),
+        ("account_permissions", Elsewhere),
+        ("account_servers", Taste),
         ("accounts", Elsewhere),
         ("action_steps", Counted),
         ("agenda_events", Elsewhere),
@@ -117,7 +127,9 @@ mod tests {
         ("categories", Counted),
         ("collapsed_accounts", Taste),
         ("collapsed_folders", Taste),
+        ("confirmed_folders", Taste),
         ("contents", Elsewhere),
+        ("draft_answers", Counted),
         ("draft_files", Counted),
         ("drafts", Counted),
         ("drafts_to_list", Elsewhere),
@@ -126,6 +138,8 @@ mod tests {
         ("folder_list_sync", Elsewhere),
         ("folders", Elsewhere),
         ("loose_contents", Elsewhere),
+        ("mailbox_missing", Elsewhere),
+        ("mailbox_sync", Elsewhere),
         ("meeting_answers", Counted),
         ("message_arrivals", Elsewhere),
         ("message_attachments", Elsewhere),
@@ -275,7 +289,7 @@ mod tests {
                  total_count, is_hidden) \
                  VALUES (7, '{account}', 'z', 'Snoozed', 'regular', 0, 1, 0); \
                  INSERT INTO snoozed_folders VALUES ('{account}', 7); \
-                 INSERT INTO snoozes VALUES ('{account}', 'm', 5);"
+                 INSERT INTO snoozes (account_id, server_id, until) VALUES ('{account}', 'm', 5);"
             ))
             .unwrap();
         let count = |connection: &rusqlite::Connection| {
@@ -293,5 +307,15 @@ mod tests {
             .execute_batch("UPDATE message_sync SET pass_open = 0;")
             .unwrap();
         assert_eq!(count(&connection), 0, "it is not there any more");
+        // Followed as a whole, the mailbox has the word, whatever is left of the folder's own.
+        for (is_open, still_there) in [(1, 1), (0, 0)] {
+            connection
+                .execute_batch(&format!(
+                    "INSERT OR REPLACE INTO mailbox_sync (account_id, cursor_kind, cursor, pass, pass_open) \
+                     VALUES ('{account}', 'done', 'c', 1, {is_open});"
+                ))
+                .unwrap();
+            assert_eq!(count(&connection), still_there);
+        }
     }
 }

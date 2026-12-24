@@ -40,6 +40,7 @@
 //! **Nothing personal is logged**: no address, domain, server or word of a server; `Debug` leaves
 //! them out too.
 
+mod account;
 mod address;
 mod autoconfig;
 mod check;
@@ -58,6 +59,7 @@ mod table;
 mod tests;
 mod web;
 
+pub use account::NotKept;
 pub use address::{Address, AddressProblem, Domain, split_host};
 pub use check::{Progress, Secret, SignedIn};
 pub use discoverer::{Discoverer, Limits, Network, NotReady};

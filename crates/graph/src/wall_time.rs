@@ -75,7 +75,7 @@ impl WallTime {
         .flatten()
     }
 
-    fn parse(local: &str, zone: &str) -> Option<Self> {
+    pub(crate) fn parse(local: &str, zone: &str) -> Option<Self> {
         // The date is checked by the reader of Graph's other times, which end in their offset.
         text::parse_timestamp(&format!("{local}Z"))?;
         let zone = zone.trim();

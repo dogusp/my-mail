@@ -11,10 +11,9 @@
 
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
-use my_mail_model::Timestamp;
+use my_mail_model::{Timestamp, iana_zone, windows_zone};
 use serde_json::Value;
 
-use super::windows_zones::{IANA_OF_WINDOWS, WINDOWS_OF_IANA};
 use crate::pages::string;
 use crate::recurrence::{CalendarDate, Weekday};
 use crate::wall_time::WallTime;
@@ -29,24 +28,6 @@ const UTC_NAMES: &[&str] = &[
     "tzone://Microsoft/Utc",
     "Coordinated Universal Time",
 ];
-
-fn find(table: &'static [(&str, &str)], name: &str) -> Option<&'static str> {
-    let at = table.binary_search_by(|(known, _)| (*known).cmp(name));
-    at.ok().map(|at| table[at].1)
-}
-
-/// The IANA zone Windows calls `name`; `None` when `name` is no Windows name.
-#[must_use]
-pub fn iana_zone(name: &str) -> Option<&'static str> {
-    find(IANA_OF_WINDOWS, name)
-}
-
-/// What Windows calls the IANA zone `name` (old names of zones are known too); `None` when it has no name for
-/// it.
-#[must_use]
-pub fn windows_zone(name: &str) -> Option<&'static str> {
-    find(WINDOWS_OF_IANA, name)
-}
 
 /// A time zone whose clock is known.
 #[derive(Debug, Clone, PartialEq)]
@@ -253,7 +234,7 @@ pub(super) fn clock(time: &str) -> Option<(u8, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use my_mail_model::Timestamp;
+    use my_mail_model::{IANA_OF_WINDOWS, Timestamp, WINDOWS_OF_IANA};
     use proptest::prelude::*;
     use serde_json::json;
 

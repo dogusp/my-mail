@@ -6,20 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use my_mail_model::{AppRegistration, IdentityKey};
+use my_mail_web::{Answer, AnswerError, Loopback, LoopbackHost, Pkce, RetryPolicy, State};
 use secrecy::ExposeSecret as _;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::AuthError;
-use crate::callback::Callback;
-use crate::error::Stage;
+use crate::error::{Endpoint, RawServerError, ServerError, Stage};
 use crate::id_token;
 use crate::ids::{self, AccountIdentity, SignInRegistration};
-use crate::loopback::Loopback;
-use crate::pkce::{Pkce, State};
 use crate::platform::{self, AuthorizeRequest, IdentityPlatform, SCOPES};
 use crate::secret::{AccessToken, RefreshToken};
-use crate::token::{RetryPolicy, TokenEndpoint};
+use crate::token::TokenEndpoint;
 
 /// How the [`Authenticator`] reaches the identity platform.
 #[derive(Debug, Clone)]
@@ -31,18 +29,21 @@ pub struct AuthConfig {
     pub connect_timeout: Duration,
     /// How long one request may take from start to the end of the answer.
     pub request_timeout: Duration,
-    /// How throttling and transient failures are retried.
+    /// How throttling and transient failures are retried: `429`, `500`, `502`, `503` and `504` after the `Retry-After` the
+    /// answer gives, or after a back-off, never longer than `max_delay`. Network failures are not retried: they are reported at
+    /// once, so the interface can say the computer is offline.
     pub retry: RetryPolicy,
 }
 
 impl Default for AuthConfig {
-    /// Microsoft's platform, 15 seconds to connect, 30 seconds per request, the default retries.
+    /// Microsoft's platform, 15 seconds to connect, 30 seconds per request; two retries, starting at one second, waiting
+    /// at most a minute.
     fn default() -> Self {
         Self {
             platform: IdentityPlatform::microsoft(),
             connect_timeout: Duration::from_secs(15),
             request_timeout: Duration::from_secs(30),
-            retry: RetryPolicy::default(),
+            retry: RetryPolicy::new(2, Duration::from_secs(1), Duration::from_secs(60)),
         }
     }
 }
@@ -207,10 +208,12 @@ impl Authenticator {
     /// [`AuthError::Listener`] if no loopback port can be opened, [`AuthError::Randomness`] if
     /// the operating system has no randomness to give.
     pub async fn start_sign_in(&self, request: SignInRequest) -> Result<PendingSignIn, AuthError> {
-        let pkce = Pkce::generate()?;
-        let state = State::generate()?;
+        let pkce = Pkce::generate().map_err(AuthError::Randomness)?;
+        let state = State::generate().map_err(AuthError::Randomness)?;
         let state_value = state.as_str().to_owned();
-        let loopback = Loopback::open(state).await.map_err(AuthError::Listener)?;
+        let loopback = Loopback::open(LoopbackHost::Localhost, state)
+            .await
+            .map_err(AuthError::Listener)?;
         let redirect_uri = loopback.redirect_uri();
         let url = platform::authorization_url(
             self.tokens.platform(),
@@ -277,6 +280,17 @@ impl Authenticator {
             granted_scopes: response.scopes,
         })
     }
+}
+
+/// What the sign-in page said through the browser, in Microsoft's fields.
+pub(crate) fn page_error(said: AnswerError) -> ServerError {
+    let raw = RawServerError {
+        error: said.error,
+        description: said.description,
+        suberror: said.subcode,
+        ..RawServerError::default()
+    };
+    ServerError::new(Endpoint::Authorize, None, raw)
 }
 
 /// A sign-in waiting for the browser.
@@ -356,14 +370,14 @@ impl PendingSignIn {
             .map_err(AuthError::Listener)?
             .ok_or(AuthError::Stopped)?;
         let code = match answer {
-            Callback::Error(details) => {
+            Answer::Error(said) => {
                 return Err(AuthError::from_server(
-                    details,
+                    page_error(said),
                     Stage::Authorize,
                     registration.client_id(),
                 ));
             }
-            Callback::Code(code) => code,
+            Answer::Code(code) => code,
         };
         let client_id = registration.client_id().to_string();
         let scope = SCOPES.join(" ");

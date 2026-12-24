@@ -1002,7 +1002,12 @@ async fn no_change_goes_without_a_version() {
             account.fake.fail("REPORT", "/work/", Fault::body(body), 1);
             let fetched = account
                 .dav
-                .fetch::<my_mail_ical::Calendar>(&account.at, &[entry("a.ics"), entry("b.ics")])
+                .fetch::<my_mail_ical::Calendar>(
+                    &account.at,
+                    &[entry("a.ics"), entry("b.ics")],
+                    &[],
+                    jiff::Timestamp::now(),
+                )
                 .await
                 .unwrap();
             let item = &fetched.items[0];

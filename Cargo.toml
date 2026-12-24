@@ -31,6 +31,7 @@ my-mail-model = { path = "crates/mail-model" }
 my-mail-net = { path = "crates/mail-net" }
 my-mail-openssl-cms = { path = "crates/openssl-cms" }
 my-mail-pictures = { path = "crates/pictures" }
+my-mail-provider = { path = "crates/provider" }
 my-mail-pst = { path = "crates/pst" }
 my-mail-pst-helper = { path = "crates/pst-helper" }
 my-mail-sanitize = { path = "crates/sanitize" }
@@ -40,7 +41,9 @@ my-mail-smtp = { path = "crates/smtp" }
 my-mail-spell = { path = "crates/spell" }
 my-mail-store = { path = "crates/store" }
 my-mail-sync = { path = "crates/sync" }
+my-mail-system = { path = "crates/system" }
 my-mail-trust = { path = "crates/trust" }
+my-mail-web = { path = "crates/web" }
 
 cxx = "1.0.206"
 cxx-qt = "0.10.0"

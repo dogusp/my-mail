@@ -107,6 +107,8 @@ enum Step {
     /// A first mail this computer has no room for is kept with Microsoft alone, and another device does something
     /// to that copy. Then it is thrown away, or there is room again.
     PastStore(Act, bool),
+    /// The next two times a message is put in the outbox, the disk stands still for longer than [`LAST_MOMENT`].
+    SlowOutbox,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -351,6 +353,18 @@ fn scene() -> impl Strategy<Value = Vec<Step>> {
             steps.push(pause);
             steps
         }),
+        // Something is done to the mail while it is put in the outbox, by a disk that stands still.
+        1 => (0_u8..6, pause(), pause()).prop_map(|(what, first, then)| {
+            let what = match what {
+                0 => Step::Discard,
+                1 => Step::SetAccount,
+                2 => Step::Attach,
+                3 => Step::Quit,
+                _ => Step::Type,
+            };
+            let (slow, give) = (Step::SlowOutbox, Step::Give);
+            vec![slow, Step::Type, Step::Send, first, what, give, then]
+        }),
         // It waits, another device is busy, and it is deleted from the outbox.
         1 => (any::<bool>(), act(), pause(), any::<bool>()).prop_map(
             |(is_undo, act, pause, is_taken_back)| {
@@ -521,6 +535,10 @@ struct Desk {
     /// The first account was away: a file of the answered mail could not be fetched from it then, and waits for the
     /// user.
     was_away: bool,
+    /// The message that was asked for last waited in the outbox: opening it takes it out, unless it is another one.
+    takes_back: bool,
+    /// When my-mail began to end, while it does.
+    ended_at: Option<tokio::time::Instant>,
     /// What is being opened, and of which letter.
     coming: Vec<(ComposeId, usize)>,
     words: usize,
@@ -638,6 +656,8 @@ impl Desk {
             unsure: BTreeSet::new(),
             was_refused: false,
             was_away: false,
+            takes_back: false,
+            ended_at: None,
             coming: Vec::new(),
             words: 0,
             seen: BTreeSet::new(),
@@ -744,14 +764,18 @@ impl Desk {
                     .iter()
                     .position(|(id, _)| *id == content.compose);
                 let (_, letter) = self.coming.remove(at.expect("it was asked for"));
-                assert!(self.window.is_none(), "one draft has two windows");
                 let there = letters_of(&content.body, "mine");
                 let known = &mut self.letters[letter];
-                let is_other =
-                    known.are_two && known.words.iter().any(|word| !there.contains(word));
+                // The other way to it leads to another device's version since the user was told of that. Whether
+                // it really is another draft, its state says.
+                let is_beside = self.window.is_some();
+                assert!(!is_beside || known.are_two, "one draft has two windows");
+                let is_other = is_beside
+                    || known.are_two && known.words.iter().any(|word| !there.contains(word));
                 let letter = if is_other {
                     // It was asked for by its message, which is another device's version by now.
-                    known.is_taken_back = false;
+                    // One that was taken out of the outbox before stays so.
+                    known.is_taken_back &= !self.takes_back;
                     let words = known.words.iter().filter(|word| there.contains(*word));
                     let other = Letter {
                         words: words.cloned().collect(),
@@ -770,6 +794,18 @@ impl Desk {
                 self.seen
                     .extend(files.flat_map(|text| letters_of(&text, "theirs")));
                 self.letters[letter].is_discarded = false;
+                if is_beside && self.aside.is_some() {
+                    // The user looks at two, and closes the third as it is.
+                    let compose = content.compose;
+                    self.send(WritingCommand::Close {
+                        compose,
+                        lose: true,
+                    });
+                    return;
+                }
+                if is_beside {
+                    self.aside = self.window.take();
+                }
                 self.window = Some(Open {
                     compose: content.compose,
                     letter,
@@ -796,6 +832,13 @@ impl Desk {
                 self.give();
             }
             WritingEvent::State(state) => {
+                for open in [&self.window, &self.aside].into_iter().flatten() {
+                    let draft = self.letters[open.letter].draft;
+                    assert!(
+                        open.compose == state.compose || draft.is_none() || draft != state.draft,
+                        "one draft has two windows"
+                    );
+                }
                 if let Some(open) = &mut self.window
                     && open.compose == state.compose
                 {
@@ -963,7 +1006,9 @@ impl Desk {
         };
         let mut mails = self.bench.graph.mails();
         if mails.iter().any(|mail| is_of(mail, name)) {
-            mails.retain(|mail| is_of(mail, name));
+            // A copy without any word of ours may be this one's, too: one with a file alone, made before the first.
+            let is_wordless = |mail: &Mail| letters_of(&mail.html, "mine").is_empty();
+            mails.retain(|mail| is_of(mail, name) || is_wordless(mail));
         }
         // Otherwise the server has it without a word yet, and it cannot be told from the others.
         mails
@@ -975,10 +1020,12 @@ impl Desk {
         let Some(open) = self.window.take() else {
             return;
         };
+        let now = self.ended_at.unwrap_or_else(tokio::time::Instant::now);
+        let is_heard = |at: tokio::time::Instant| now.saturating_duration_since(at) >= LAST_MOMENT;
         let letter = &mut self.letters[open.letter];
         // What was typed before the button was pressed goes along. So does what was typed after it, but for the
         // moment in which the window went, when nobody could hear it any more.
-        let heard = open.typed.iter().filter(|at| at.elapsed() >= LAST_MOMENT);
+        let heard = open.typed.iter().filter(|at| is_heard(**at));
         let heard = open
             .pressed
             .unwrap_or(usize::MAX)
@@ -990,7 +1037,7 @@ impl Desk {
         letter.late.extend(late);
         let was_pressed = open.pressed.is_some();
         for (one, at) in open.to {
-            if !was_pressed || at.is_none_or(|at| at.elapsed() >= LAST_MOMENT) {
+            if !was_pressed || at.is_none_or(is_heard) {
                 letter.to.push(one);
             } else {
                 letter.late.insert(one);
@@ -1156,13 +1203,15 @@ impl Desk {
                 }
             }
             Step::Send => {
+                // Nothing is sent from an empty window, so what is typed next is not typed after it.
+                let window = self.window.as_ref();
+                if window.is_none_or(|open| self.letters[open.letter].words.is_empty()) {
+                    return;
+                }
                 self.pressed();
                 let Some(open) = self.window.as_mut() else {
                     return;
                 };
-                if self.letters[open.letter].words.is_empty() {
-                    return;
-                }
                 if std::mem::take(&mut open.is_stopped) {
                     open.is_sending = None;
                 }
@@ -1356,6 +1405,7 @@ impl Desk {
                 }
             }
             Step::PastStore(act, is_discarded) => self.past_store(act, is_discarded).await,
+            Step::SlowOutbox => self.bench.slow_outbox(2, LAST_MOMENT + LAST_MOMENT / 2),
             Step::Run(millis) => self.hear(Duration::from_millis(millis.into())).await,
         }
         self.hear(Duration::from_millis(1)).await;
@@ -1520,9 +1570,8 @@ impl Desk {
                     known.draft = true;
                 });
             starts.push(Start::Message(known.await));
-            if row.outbox.is_some() {
-                self.letters[letter].is_taken_back = true;
-            }
+            self.takes_back = row.outbox.is_some();
+            self.letters[letter].is_taken_back |= self.takes_back;
         }
         for start in starts {
             let compose = self.bench.next_compose();
@@ -1533,8 +1582,11 @@ impl Desk {
 
     /// my-mail is closed and started again.
     async fn quit(&mut self) {
+        // The end may wait for the server, and what is heard after it was said long before.
+        self.ended_at = Some(tokio::time::Instant::now());
         self.bench.stop().await;
         self.hear_the_end();
+        self.ended_at = None;
         // Only now is all heard that was said before the end, such as why it is not sent.
         for open in [self.window.take(), self.aside.take()]
             .into_iter()
@@ -1681,7 +1733,10 @@ impl Desk {
                 let waits = row.outbox.as_ref().is_some_and(|item| {
                     let is_over =
                         item.state.starts_with("failed") || item.state.starts_with("unknown");
-                    !is_over && !is_put_off(&item.state)
+                    // What is stored may be older than what is done: a pause can be over before its time.
+                    let is_later =
+                        matches!(self.shown.get(&row.id), Some(OutboxState::Later { .. }));
+                    !(is_over || is_later && is_put_off(&item.state))
                 });
                 let is_saved = row.outbox.is_some()
                     || (row.saved_revision == row.revision
@@ -1717,6 +1772,44 @@ impl Desk {
         }
     }
 
+    /// What is not as the user saw it in a message that went for `letter`.
+    fn differs(
+        &self,
+        letter: &Letter,
+        sending: &Sending,
+        mail: &Mail,
+        is_known: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let is_shown =
+            |what: &String, all: &[String]| all.contains(what) || letter.late.contains(what);
+        let words = letters_of(&mail.html, "mine");
+        if !letter.words.iter().all(|word| words.contains(word)) {
+            return Some("an older text went".to_owned());
+        }
+        if !words.iter().all(|word| is_shown(word, &letter.words)) {
+            let shown = &letter.words;
+            return Some(format!("{words:?} went and {shown:?} was shown"));
+        }
+        let to = letters_of(&mail.to.join(" "), "mineto");
+        if !letter.to.iter().all(|one| to.contains(one))
+            || !to.iter().all(|one| is_shown(one, &letter.to))
+        {
+            let exactly = &letter.to;
+            return Some(format!("it went to {to:?} and not to exactly {exactly:?}"));
+        }
+        let owner = if sending.account == Some(self.first) {
+            1
+        } else {
+            2
+        };
+        if mail.owner != owner {
+            return Some(format!("it went from another account: {}", mail.owner));
+        }
+        let files = &sending.files;
+        (!are_shown(mail, files, is_known))
+            .then(|| format!("{:?} went and {files:?} was shown", mail.files))
+    }
+
     #[allow(clippy::too_many_lines, reason = "one promise after the other")]
     async fn verify(&self) {
         let record = self.bench.graph.record();
@@ -1743,6 +1836,13 @@ impl Desk {
                 letter.is_discarded || is_on_server || is_kept,
                 "{letter:?} is lost; on the server: {mails:#?}; here: {here:#?}"
             );
+            // The versions of one mail that the user has as two, this one among them, have words in common.
+            let twins = self.letters.iter().filter(|other| {
+                std::ptr::eq(*other, letter)
+                    || other.words.iter().any(|word| letter.words.contains(word))
+            });
+            let twins: Vec<_> = twins.collect();
+            let has_twin = twins.len() > 1;
             // Send was pressed: it is sent, or the outbox says that it is not.
             if let (Some(sending), false) = (letter.sendings.last(), letter.is_taken_back) {
                 let (files, before) = (&sending.files, &sending.gone);
@@ -1757,7 +1857,17 @@ impl Desk {
                 let waits = here
                     .iter()
                     .any(|(row, _)| Some(row.id) == letter.draft && row.outbox.is_some());
-                let went = ours.last().is_some_and(|(at, _)| at >= before);
+                let is_known = |what: &str| self.seen.contains(what) || is_excused(what);
+                // Of two versions that both went, each is one of them.
+                let its_own = ours.iter().rev().find(|(at, (_, mail))| {
+                    at >= before && self.differs(letter, sending, mail, is_known).is_none()
+                });
+                let last = ours.last().filter(|(at, _)| at >= before);
+                let went = match its_own {
+                    Some(its_own) if has_twin => Some(its_own),
+                    None if has_twin && waits => None,
+                    _ => last,
+                };
                 // An attempt without an answer was not done, and another device sent just this message.
                 let is_out = record.went[*before..].iter().any(|(is_ours, mail)| {
                     !is_ours
@@ -1765,43 +1875,12 @@ impl Desk {
                         && are_shown(mail, files, |_| false)
                 });
                 assert!(
-                    letter.is_discarded || went || is_out || waits,
+                    letter.is_discarded || went.is_some() || is_out || waits,
                     "{letter:?} was to be sent"
                 );
-                if went {
-                    let (at, (_, mail)) = ours.last().unwrap();
-                    assert!(
-                        has_all(&letters_of(&mail.html, "mine")),
-                        "an older text went"
-                    );
-                    let is_shown = |what: &String, all: &[String]| {
-                        all.contains(what) || letter.late.contains(what)
-                    };
-                    let words = letters_of(&mail.html, "mine");
-                    assert!(
-                        words.iter().all(|word| is_shown(word, &letter.words)),
-                        "{words:?} went and {:?} was shown",
-                        letter.words
-                    );
-                    let to = letters_of(&mail.to.join(" "), "mineto");
-                    assert!(
-                        letter.to.iter().all(|one| to.contains(one))
-                            && to.iter().all(|one| is_shown(one, &letter.to)),
-                        "it went to {to:?} and not to exactly {:?}",
-                        letter.to
-                    );
-                    let owner = if sending.account == Some(self.first) {
-                        1
-                    } else {
-                        2
-                    };
-                    assert_eq!(mail.owner, owner, "it went from another account");
-                    let is_known = |what: &str| self.seen.contains(what) || is_excused(what);
-                    assert!(
-                        are_shown(mail, files, is_known),
-                        "{:?} went and {files:?} was shown",
-                        mail.files
-                    );
+                if let Some((at, (_, mail))) = went {
+                    let what = self.differs(letter, sending, mail, is_known);
+                    assert!(what.is_none(), "{}", what.unwrap_or_default());
                     let elsewhere = record.went[*before..*at].iter().any(|(is_ours, mail)| {
                         // One that was sent between the last look at it and the request after that cannot be known.
                         !is_ours
@@ -1819,16 +1898,18 @@ impl Desk {
                 .went
                 .iter()
                 .skip(letter.deleted.unwrap_or(usize::MAX));
-            let mut after = after.filter(|(_, mail)| letters_of(&mail.html, "mine").contains(name));
+            let after = after.filter(|(_, mail)| letters_of(&mail.html, "mine").contains(name));
+            let others = twins.iter().filter(|other| !std::ptr::eq(**other, letter));
+            let of_others: usize = others.map(|other| other.sendings.len()).sum();
             assert!(
-                self.may_double || !after.any(|(is_ours, _)| *is_ours),
+                self.may_double || after.filter(|(is_ours, _)| *is_ours).count() <= of_others,
                 "{letter:?} went though it was deleted"
             );
             let went = record.went.iter().filter(|(is_ours, mail)| {
                 *is_ours && letters_of(&mail.html, "mine").contains(name)
             });
             assert!(
-                went.count() <= letter.sendings.len(),
+                went.count() <= letter.sendings.len() + of_others,
                 "{letter:?} went twice"
             );
             // Nor is it there twice, in Drafts or sent from here, unless the user was told of two.
@@ -1929,10 +2010,12 @@ fn config() -> Config {
 /// What went wrong once, as the steps that showed it.
 #[allow(clippy::too_many_lines, reason = "one case after the other")]
 fn cases() -> Vec<Vec<Step>> {
-    use Act::{Alike, Person, Sent, Text};
+    use Act::{Alike, Deleted, File, Person, Sent, Text, TextAndSent};
     use Step::{
-        AccountGoes, AccountIsBack, Around, Attach, Close, Discard, Give, KeepThis, Kill, Offline,
-        Open, Quit, Run, Saved, Send, Slow, There, Trouble, Type,
+        AccountGoes, AccountIsBack, Answer, Around, Attach, Close, DeleteUnsent, Discard, Give,
+        KeepThis, Kill, Mute, Offline, Online, Open, PastStore, Quit, RemoveFile, Run, Saved, Send,
+        SendAgain, SendWithoutFiles, SetAccount, Slow, SlowCopy, SlowOutbox, SlowTokens, TakeBack,
+        There, Trouble, TroubleAfter, Type, UndoTime,
     };
     vec![
         vec![Type, Quit, Open(4), Quit, Open(73)],
@@ -2051,6 +2134,340 @@ fn cases() -> Vec<Vec<Step>> {
             Attach,
             Send,
             Run(250),
+        ],
+        // Two windows, and two drafts: another device made one of its own of what was one.
+        vec![
+            Type,
+            Saved,
+            Type,
+            Give,
+            Send,
+            Run(5),
+            Kill,
+            Offline,
+            Send,
+            There(Text, 0),
+            DeleteUnsent,
+            Online,
+            Run(20),
+            Open(200),
+            There(Deleted, 0),
+            Offline,
+            SetAccount,
+            Send,
+            Run(30),
+            Kill,
+            Slow("POST /messages"),
+            Online,
+            Run(12),
+            Trouble("/send", Fault::Refused(429, "TooManyRequests")),
+            Around("/send", true, Text),
+            Type,
+            Give,
+            Run(250),
+        ],
+        // my-mail ends while it waits for the server: what was typed right before that is not heard.
+        vec![
+            Type,
+            Saved,
+            Run(40),
+            Around("/send", false, TextAndSent),
+            Discard,
+            Run(34),
+            Trouble("/send", Fault::Lost),
+            Around("/send", true, Sent),
+            Send,
+            Run(49),
+            Trouble("/move", Fault::Late),
+            Around("/move", true, Text),
+            Type,
+            Send,
+            Run(46),
+            Attach,
+            Type,
+            Give,
+            Send,
+            Run(3),
+            Quit,
+            Send,
+            There(Text, 0),
+            SlowCopy,
+            SetAccount,
+            Send,
+            Run(15),
+            There(Alike, 0),
+            Offline,
+            SetAccount,
+            Send,
+            Run(30),
+            Kill,
+            Slow("POST /messages"),
+            Online,
+            Run(250),
+            Trouble("POST /messages", Fault::Lost),
+            Around("POST /messages", true, Text),
+            Send,
+            Run(52),
+            Mute,
+            KeepThis,
+        ],
+        // Send in an empty window presses nothing.
+        vec![
+            Type,
+            Saved,
+            Kill,
+            Trouble("/move", Fault::Refused(409, "ErrorIrresolvableConflict")),
+            Around("/move", true, Sent),
+            Type,
+            Send,
+            Run(57),
+            SetAccount,
+            Trouble("/send", Fault::Refused(403, "ErrorAccessDenied")),
+            Send,
+            Run(250),
+            SendAgain,
+            Run(38),
+            Around("/send", false, Person),
+            Type,
+            Send,
+            Run(250),
+            Trouble(
+                "POST /messages/*/attachments",
+                Fault::Refused(403, "ErrorAccessDenied"),
+            ),
+            Attach,
+            Send,
+            Run(50),
+            SendWithoutFiles,
+            Run(42),
+            TakeBack,
+            Run(40),
+            Trouble("DELETE", Fault::Lost),
+            Type,
+            Give,
+            Run(40),
+            SetAccount,
+            Send,
+            Run(39),
+            Around("/attachments", true, Alike),
+            Send,
+            Run(33),
+            SlowTokens,
+            Answer(false),
+            Slow("/attachments"),
+            Attach,
+            Attach,
+            Attach,
+            Send,
+            Run(12),
+            Quit,
+            Run(30),
+            SendWithoutFiles,
+            Run(45),
+        ],
+        // What is typed while the message is put in the outbox is heard before the window goes, however long that takes.
+        vec![
+            Type,
+            Saved,
+            SlowOutbox,
+            Send,
+            Run(250),
+            Type,
+            Give,
+            Run(250),
+        ],
+        // It was taken out of the outbox before its other version was opened beside it.
+        vec![
+            Type,
+            Saved,
+            Trouble("/attachments", Fault::Late),
+            Around("DELETE", true, Deleted),
+            Attach,
+            Send,
+            Run(250),
+            Trouble(
+                "POST /messages/*/attachments",
+                Fault::Refused(403, "ErrorAccessDenied"),
+            ),
+            Attach,
+            Send,
+            Run(41),
+            Quit,
+            Run(30),
+            SendWithoutFiles,
+            Run(14),
+            Slow("/attachments"),
+            Attach,
+            Send,
+            Run(23),
+            Quit,
+            Run(30),
+            SendWithoutFiles,
+            Run(250),
+            Trouble(
+                "POST /messages/*/attachments",
+                Fault::Refused(403, "ErrorAccessDenied"),
+            ),
+            Attach,
+            Attach,
+            Send,
+            Run(27),
+            Quit,
+            Run(30),
+            SendWithoutFiles,
+            Run(45),
+            Open(74),
+            Around("/attachments", false, Text),
+            TroubleAfter(
+                "/attachments",
+                "POST /messages",
+                Fault::Refused(429, "TooManyRequests"),
+            ),
+            Send,
+            Run(250),
+            Type,
+            Attach,
+            Close,
+            Run(45),
+            Open(4),
+            There(Text, 0),
+            SlowCopy,
+            SetAccount,
+            Send,
+            Run(250),
+            Trouble("/send", Fault::Refused(429, "TooManyRequests")),
+            Around("/send", true, TextAndSent),
+            Attach,
+            Run(5),
+        ],
+        // The user sent both versions, which begin with the same word, and each is looked for among what went.
+        vec![
+            Trouble("/send", Fault::Refused(409, "ErrorIrresolvableConflict")),
+            Around("/send", true, Alike),
+            Attach,
+            Run(53),
+            There(Deleted, 0),
+            Trouble("POST /messages", Fault::Lost),
+            Type,
+            Send,
+            Run(250),
+            Online,
+            Type,
+            Attach,
+            Close,
+            Run(45),
+            Open(4),
+            Around("/attachments", false, Person),
+            Attach,
+            Run(250),
+            Type,
+            Attach,
+            Close,
+            Run(5),
+            Open(4),
+            Trouble("/send", Fault::Refused(429, "TooManyRequests")),
+            Around("/send", true, Text),
+            Send,
+            Run(16),
+            Around("/move", true, Sent),
+            Send,
+            Run(46),
+            Slow("/attachments"),
+            Attach,
+            Attach,
+            Send,
+            Run(33),
+            Step::WithoutFilesFull(None, false),
+            Run(50),
+            Trouble("/attachments", Fault::Refused(429, "TooManyRequests")),
+            Type,
+            Give,
+            Run(13),
+            SetAccount,
+            Send,
+            Run(250),
+            RemoveFile(203),
+            Around("POST /messages", false, Alike),
+            Attach,
+            Send,
+            Run(250),
+            Answer(true),
+        ],
+        // my-mail ended when it had found that the copy in the other account stays, and had not said so.
+        vec![
+            Answer(false),
+            Type,
+            Saved,
+            UndoTime(true),
+            Send,
+            Run(16),
+            There(Deleted, 0),
+            UndoTime(false),
+            Run(7),
+            Trouble("/move", Fault::Lost),
+            Type,
+            Give,
+            Run(47),
+            SetAccount,
+            Run(19),
+            SlowOutbox,
+            Type,
+            Send,
+            Run(250),
+            SetAccount,
+            Give,
+            Run(250),
+            DeleteUnsent,
+            Close,
+            UndoTime(true),
+            Send,
+            Run(47),
+            There(Person, 0),
+            UndoTime(false),
+            Run(11),
+            Type,
+            Attach,
+            Close,
+            Run(35),
+            Open(4),
+            Slow("/attachments"),
+            Attach,
+            Attach,
+            Send,
+            Run(14),
+            Step::WithoutFilesFull(Some(End::Quit), true),
+            Run(58),
+            Run(250),
+            Quit,
+            Run(60),
+            There(Text, 0),
+            SlowCopy,
+            SetAccount,
+            Send,
+            Run(9),
+            Around("/send", true, Text),
+            Send,
+            Run(36),
+        ],
+        // The copy made past the store could not be looked at when it was to be thrown away.
+        vec![
+            PastStore(Alike, false),
+            Run(31),
+            Trouble(
+                "/attachments",
+                Fault::Refused(409, "ErrorIrresolvableConflict"),
+            ),
+            Type,
+            Give,
+            Run(14),
+            SetAccount,
+            Send,
+            Run(8),
+            Around("/attachments", true, File),
+            Type,
+            Send,
+            Run(28),
+            Online,
         ],
     ]
 }

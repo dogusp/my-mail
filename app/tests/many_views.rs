@@ -29,8 +29,25 @@ use my_mail_pictures::Fetcher;
 const CHILD: &str = "MY_MAIL_MANY_VIEWS_CHILD";
 /// Draws with the graphics card, whatever its driver is.
 const WITH_GPU: &str = "MY_MAIL_MANY_VIEWS_GPU";
+/// So many pages are shown in turn. With the card, NVIDIA's driver freezes long before.
+const ENOUGH: &str = "400";
 /// The interface says something every half second; this long without a word, it is frozen.
 const PATIENCE: Duration = Duration::from_secs(25);
+
+/// A bus with nobody on it: the desktop's own services, started for this display, only crash with it.
+const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
 
 fn main() {
     if std::env::var_os(WITH_GPU).is_some() {
@@ -58,9 +75,9 @@ fn child() {
     let nobody = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
     let made = rcgen::generate_simple_self_signed(["example.com".to_owned()]).unwrap();
     let fetcher = Fetcher::for_tests(HashMap::new(), nobody, made.cert.der()).unwrap();
-    let qml = include_str!("many_views.qml");
+    let qml = include_str!("many_views.qml").replace("@ENOUGH@", ENOUGH);
     let run = run_mail_views(
-        qml,
+        &qml,
         "qrc:/my-mail-tests/many_views.qml",
         messages,
         fetcher,
@@ -84,17 +101,15 @@ fn parent() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("many-views");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();
+    let bus = folder.join("bus.conf");
+    std::fs::write(&bus, BUS_CONFIG).unwrap();
     let socket = format!("mm-views-{}", std::process::id());
     let mut command = Command::new("setpriv");
     command
         .args(["--pdeathsig", "KILL", "--"])
-        .args([
-            "dbus-run-session",
-            "--",
-            "kwin_wayland",
-            "--virtual",
-            "--no-lockscreen",
-        ])
+        .arg("dbus-run-session")
+        .arg(format!("--config-file={}", bus.display()))
+        .args(["--", "kwin_wayland", "--virtual", "--no-lockscreen"])
         .args(["--width", "1000", "--height", "950", "--socket", &socket])
         .arg("--exit-with-session")
         .arg(std::env::current_exe().unwrap())
@@ -137,9 +152,12 @@ fn parent() {
         match told.recv_timeout(PATIENCE) {
             Ok(line) if line.contains("BEAT") => beats += 1,
             Ok(line) if line.contains("DONE") => break Ok(line),
+            Ok(line) if line.contains("FAILED") => break Err(line),
             Ok(line) => println!("{line}"),
-            Err(RecvTimeoutError::Timeout) => break Err("the application is frozen"),
-            Err(RecvTimeoutError::Disconnected) => break Err("the application ended early"),
+            Err(RecvTimeoutError::Timeout) => break Err("the application is frozen".to_owned()),
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err("the application ended early".to_owned());
+            }
         }
     };
     // SAFETY: a plain system call; the group was made for the child above, which is not waited for yet.

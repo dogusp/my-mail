@@ -92,7 +92,7 @@ pub use marks::{LabelChange, Marked};
 pub use messages::{
     FullMessage, Headers, LIST_HEADERS, Message, Part, PartBody, RawMessage, Thread,
 };
-pub use retry::RetryPolicy;
+pub use my_mail_web::RetryPolicy;
 pub use settings::{Filter, FilterAction, FilterCriteria, FilterSize, SendAs, Vacation};
 pub use tokens::{AccessTokens, TokenProblem, TokenUnavailable};
 pub use uploads::{MAX_DRAFT_BYTES, MAX_INSERT_BYTES};

@@ -207,7 +207,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     // ----- Accounts and the network -----
 
     pub(super) async fn follow_accounts(&mut self) {
-        let now = self.mailboxes.borrow_and_update().clone();
+        let mut now = self.mailboxes.borrow_and_update().clone();
+        // The others have none that is read here.
+        now.retain(|(_, mailbox)| mailbox.at().is_microsoft());
         let mut before = std::mem::take(&mut self.accounts);
         self.order = now.iter().map(|(id, _)| *id).collect();
         let new = now.iter().any(|(id, _)| !before.contains_key(id));

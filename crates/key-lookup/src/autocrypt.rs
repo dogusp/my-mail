@@ -7,8 +7,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use my_mail_seal::facts::Address;
+use my_mail_seal::facts::{Address, PgpKey};
 use my_mail_seal::pgp::PublicKeys;
+
+use crate::offer::for_others;
 
 /// The header with the sender's key.
 pub const HEADER: &str = "Autocrypt";
@@ -76,14 +78,12 @@ fn read(field: &str) -> Option<(Address, PublicKeys)> {
 
 /// The value of our own [`HEADER`], for signed and encrypted mail of an account with a key. It can be folded at each space.
 ///
-/// `None` if the key has no name for the address, or is too long for a header, as those with thousands of signatures are.
+/// `own` is what [`Seals::look_at_own`](my_mail_seal::Seals::look_at_own) says of the key. `None` if mail for it could not be read
+/// here, if it has no name for the address, or is too long for a header, as those with thousands of signatures are.
 #[must_use]
-pub fn write(address: &str, key: &PublicKeys) -> Option<String> {
-    let own = key.only_for(&Address::read(address)?);
-    let [own] = own.all() else {
-        return None;
-    };
-    let text = STANDARD.encode(own);
+pub fn write(address: &str, key: &PublicKeys, own: &PgpKey) -> Option<String> {
+    let key = for_others(key, own, &Address::read(address)?)?;
+    let text = STANDARD.encode(key.all().concat());
     let mut value = format!("addr={address}; keydata=");
     let mut rest = &text[..];
     while !rest.is_empty() {
@@ -188,17 +188,35 @@ mod tests {
         let own = key("Mara <mara@example.org>");
         let other = [&own[..], &packet("Mara <mara@example.net>")].concat();
         let keys = read_key(&other);
-        let field = write("mara@example.org", &keys).unwrap();
+        let mut facts = PgpKey {
+            name: keys.names()[0].unwrap(),
+            names: vec![],
+            addresses: vec![],
+            made: 0,
+            ended: None,
+            withdrawn: None,
+            signs: true,
+            encrypts: true,
+            encrypts_until: None,
+            said: None,
+            is_unclear: false,
+            subkeys: vec![],
+        };
+        let field = write("mara@example.org", &keys, &facts).unwrap();
         assert!(field.starts_with("addr=mara@example.org; keydata= "));
         assert!(!field.contains("prefer-encrypt"));
         assert!(field.split(' ').all(|word| word.len() <= LINE));
         assert_eq!(sender([&field[..]], &mara()), Some(read_key(&own)));
-        assert_eq!(write("eve@example.org", &keys), None);
-        assert_eq!(write("nobody", &keys), None);
+        assert_eq!(write("eve@example.org", &keys, &facts), None);
+        assert_eq!(write("nobody", &keys, &facts), None);
         let signatures = [&[0xc2, 90][..], &[4; 90]].concat().repeat(100);
         let long = [&key("mara@example.org")[..], &signatures].concat();
         let long = read_key(&long);
-        assert_eq!(write("mara@example.org", &long), None);
+        assert_eq!(long.names(), keys.names());
+        assert_eq!(write("mara@example.org", &long, &facts), None);
+        // One that mail cannot be read with here.
+        facts.encrypts = false;
+        assert_eq!(write("mara@example.org", &keys, &facts), None);
     }
 
     proptest! {

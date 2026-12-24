@@ -6,20 +6,25 @@
 //!
 //! Needs the `dbus-daemon` and `gnome-keyring` packages.
 
+#![cfg(not(any(windows, target_os = "macos")))]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::num::NonZeroU16;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use my_mail_auth::{
-    APP_ID, AccountIdentity, CredentialStore, CredentialStoreError, LiveTestSlot, RefreshToken,
-    RefreshTokenStore,
+    APP_ID, AccountIdentity, AccountSecret, Ask, CredentialStore, CredentialStoreError,
+    LiveTestSlot, RefreshToken, RefreshTokenStore,
 };
-use my_mail_model::{IdentityKey, ObjectId};
+use my_mail_model::{
+    Encryption, Identity, IdentityKey, MailServer, MailServers, MailboxLogin, ObjectId, Origin,
+};
+use secrecy::ExposeSecret as _;
 
 const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -84,10 +89,20 @@ impl Desk {
 
     /// A bus with an unlocked keyring whose login collection is the default.
     async fn with_keyring(name: &str) -> Self {
+        Self::with_daemon(name, &["--unlock"]).await
+    }
+
+    /// A bus with the service of a keyring, where no keyring was made yet.
+    async fn with_keyring_not_made(name: &str) -> Self {
+        Self::with_daemon(name, &[]).await
+    }
+
+    async fn with_daemon(name: &str, more: &[&str]) -> Self {
         let mut desk = Self::bus_only(name);
         let dir = Self::folder_of(name);
         let mut keyring = Command::new("gnome-keyring-daemon")
-            .args(["--foreground", "--unlock", "--components=secrets"])
+            .args(["--foreground", "--components=secrets"])
+            .args(more)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dir.join("home"))
@@ -102,9 +117,11 @@ impl Desk {
             .spawn()
             .expect("gnome-keyring-daemon runs (package gnome-keyring)");
         {
-            // The password of the test's own login keyring, then end of input.
+            // The password of the test's own login keyring, then end of input. A daemon that does not wait for one may have
+            // closed it.
             let mut stdin = keyring.stdin.take().unwrap();
-            stdin.write_all(b"test-keyring-password").unwrap();
+            let written = stdin.write_all(b"test-keyring-password");
+            assert!(written.is_ok() || more.is_empty());
         }
         desk.keyring = Some(keyring);
         desk.wait_for_service().await;
@@ -484,4 +501,401 @@ async fn no_secret_service_is_unavailable() {
         "{error:?}"
     );
     assert!(error.to_string().starts_with("no keyring is available"));
+}
+
+fn mailbox(login: &str) -> Identity {
+    MailboxLogin::new("imap.example.com", login).unwrap().into()
+}
+
+fn password(secret: Option<AccountSecret>) -> Option<String> {
+    let secret = secret?;
+    let password = secret.for_incoming(servers().incoming())?;
+    Some(password.expose_secret().to_owned())
+}
+
+fn servers() -> MailServers {
+    let server = MailServer::new(
+        "imap.example.com",
+        NonZeroU16::new(993).unwrap(),
+        Encryption::Tls,
+        "ann",
+    );
+    let server = server.unwrap();
+    MailServers::new(server.clone(), server, Origin::Typed)
+}
+
+fn of_password(password: &str) -> AccountSecret {
+    AccountSecret::of_mail(&servers(), password.into(), None)
+}
+
+#[tokio::test]
+async fn a_password_has_one_entry_for_each_account() {
+    let desk = Desk::with_keyring("passwords").await;
+    let store = desk.store().await;
+    let (ann, bob) = (mailbox("ann@example.com"), mailbox("bob@example.com"));
+    let google = Identity::from(
+        "1101694844"
+            .parse::<my_mail_model::GoogleSubject>()
+            .unwrap(),
+    );
+    for (account, text) in [
+        (&ann, "FAKE-1"),
+        (&bob, "FAKE-2"),
+        (&google, "FAKE-3"),
+        (&ann, "FAKE-4"),
+    ] {
+        let secret = of_password(text);
+        store
+            .save_secret(account, &secret, Ask::User)
+            .await
+            .unwrap();
+    }
+    for (account, text) in [(&ann, "FAKE-4"), (&bob, "FAKE-2"), (&google, "FAKE-3")] {
+        let secret = store.load_secret(account, Ask::Nobody).await.unwrap();
+        assert_eq!(password(secret).as_deref(), Some(text));
+    }
+    let items = desk.raw().await;
+    let items = items
+        .search_items(&HashMap::from([
+            ("xdg:schema", "io.github.dogusp.my-mail.Account"),
+            ("application", APP_ID),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 3);
+    for item in &items {
+        // Every program on the bus can read these while the keyring is locked.
+        let attributes = item.attributes().await.unwrap();
+        assert_eq!(attributes.len(), 3, "{attributes:?}");
+        assert_eq!(attributes["identity"].len(), 64);
+        let readable = format!("{} {attributes:?}", item.label().await.unwrap());
+        for private in ["ann", "bob", "example.com", "imap", "1101694844"] {
+            assert!(!readable.contains(private), "{readable}");
+        }
+    }
+
+    store.delete_secret(&ann, Ask::User).await.unwrap();
+    store.delete_secret(&ann, Ask::User).await.unwrap();
+    assert!(store.load_secret(&ann, Ask::User).await.unwrap().is_none());
+    let bobs = store.load_secret(&bob, Ask::User).await.unwrap();
+    assert_eq!(password(bobs).as_deref(), Some("FAKE-2"));
+}
+
+/// Both ways to the entry of a Microsoft account lead to the same one.
+#[tokio::test]
+async fn a_microsoft_account_has_the_entry_it_always_had() {
+    let desk = Desk::with_keyring("one-form").await;
+    let store = desk.store().await;
+    let person = identity(1, Some("person@example.com"));
+    let account = Identity::from(person.id);
+    store.save(&person, &token("FAKE-RT-1")).await.unwrap();
+    let secret = store.load_secret(&account, Ask::Nobody).await.unwrap();
+    assert_eq!(
+        secret.unwrap().refresh.unwrap().expose_secret(),
+        "FAKE-RT-1"
+    );
+    let secret = AccountSecret::of_refresh_token(token("FAKE-RT-2"));
+    store
+        .save_secret(&account, &secret, Ask::Nobody)
+        .await
+        .unwrap();
+    let stored = store.load(&person.id).await.unwrap().unwrap();
+    assert_eq!(stored.expose_secret(), "FAKE-RT-2");
+    let raw = desk.raw().await;
+    assert_eq!(raw.items().await.unwrap().len(), 1);
+    store.delete_secret(&account, Ask::User).await.unwrap();
+    assert!(store.load(&person.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_locked_keyring_is_said_without_asking() {
+    let desk = Desk::with_keyring("locked-start").await;
+    let store = desk.store().await;
+    let ann = mailbox("ann");
+    let secret = of_password("FAKE-1");
+    store.save_secret(&ann, &secret, Ask::User).await.unwrap();
+    assert!(!store.is_locked().await.unwrap());
+    store.unlock().await.unwrap();
+    desk.raw().await.lock().await.unwrap();
+
+    assert!(store.is_locked().await.unwrap());
+    let quiet = store.load_secret(&ann, Ask::Nobody).await.map(|_| ());
+    let changed = store.save_secret(&ann, &secret, Ask::Nobody).await;
+    // This one asks, and nobody can answer on this bus.
+    let asked = tokio::time::timeout(Duration::from_secs(30), store.unlock()).await;
+    for result in [quiet, changed, asked.expect("no hang")] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, CredentialStoreError::Locked), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_entry_of_a_newer_version_is_told_from_a_broken_one() {
+    let desk = Desk::with_keyring("newer").await;
+    let store = desk.store().await;
+    let ann = mailbox("ann");
+    let raw = desk.raw().await;
+    let attributes = HashMap::from([
+        ("xdg:schema", "io.github.dogusp.my-mail.Account"),
+        ("application", APP_ID),
+        // printf 'mail_server/imap.example.com/ann' | sha256sum
+        (
+            "identity",
+            "29b6c0943bb67157eb19fb623a9e804e25387ad597146e38d606d84ca1be1e90",
+        ),
+    ]);
+    for (text, is_new) in [("{\"my_mail\":2}", true), ("{\"my_mail\":", false)] {
+        let secret = oo7::Secret::text(text);
+        raw.create_item("x", &attributes, secret, true)
+            .await
+            .unwrap();
+        let error = store.load_secret(&ann, Ask::User).await.unwrap_err();
+        assert_eq!(
+            matches!(error, CredentialStoreError::TooNew),
+            is_new,
+            "{error:?}"
+        );
+        assert_eq!(
+            matches!(error, CredentialStoreError::Corrupt),
+            !is_new,
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_bus_is_opened_by_its_address() {
+    let desk = Desk::with_keyring("address").await;
+    let store = CredentialStore::on_bus(&desk.address).await.unwrap();
+    assert!(!store.is_locked().await.unwrap());
+    for address in ["no address", "unix:path=/nowhere/at-all"] {
+        let error = CredentialStore::on_bus(address).await.unwrap_err();
+        assert!(
+            matches!(error, CredentialStoreError::Unavailable(_)),
+            "{error:?}"
+        );
+    }
+}
+
+/// The text of the only item with these attributes.
+async fn stored(raw: &oo7::Keyring, attributes: &HashMap<&str, String>) -> String {
+    let items = raw.search_items(attributes).await.unwrap();
+    assert_eq!(items.len(), 1);
+    let secret = items[0].secret().await.unwrap();
+    String::from_utf8(secret.to_vec()).unwrap()
+}
+
+/// No way to a refresh token gives anything but one, and no way to save one writes over what this version can't read.
+#[tokio::test]
+async fn an_entry_that_is_more_than_a_token_is_neither_handed_out_nor_lost() {
+    let desk = Desk::with_keyring("more-than-a-token").await;
+    let store = desk.store().await;
+    let raw = desk.raw().await;
+    let person = identity(1, Some("person@example.com"));
+    let account = Identity::from(person.id);
+    let attributes = HashMap::from([
+        (
+            "xdg:schema",
+            "io.github.dogusp.my-mail.RefreshToken".to_owned(),
+        ),
+        ("application", APP_ID.to_owned()),
+        ("account", person.id.keyring_key()),
+    ]);
+    let put = async |text: &str| {
+        let secret = oo7::Secret::text(text);
+        raw.create_item("x", &attributes, secret, true)
+            .await
+            .unwrap();
+    };
+    for (text, is_new) in [
+        (r#"{"my_mail":2,"refresh_token":"FAKE-RT-NEW"}"#, true),
+        (r#"{"my_mail":1,"refresh_token":7}"#, false),
+        ("{", false),
+    ] {
+        put(text).await;
+        let new = AccountSecret::of_refresh_token(token("FAKE-RT-1"));
+        for result in [
+            store.load(&person.id).await.map(|_| ()),
+            store.save(&person, &token("FAKE-RT-1")).await,
+            store.save_if_unlocked(&person, &token("FAKE-RT-1")).await,
+            RefreshTokenStore::save_quietly(&store, &person, &token("FAKE-RT-1")).await,
+            store.save_secret(&account, &new, Ask::User).await,
+            store.save_secret(&account, &new, Ask::Nobody).await,
+        ] {
+            let error = result.unwrap_err();
+            let as_expected = match error {
+                CredentialStoreError::TooNew => is_new,
+                CredentialStoreError::Corrupt => !is_new,
+                _ => false,
+            };
+            assert!(as_expected, "{text}: {error:?}");
+            assert_eq!(stored(&raw, &attributes).await, text);
+        }
+    }
+
+    // One with more beside the token gives the token alone, and keeps the rest when it changes.
+    put(r#"{"my_mail":1,"refresh_token":"FAKE-RT-2","passkey":"x"}"#).await;
+    let loaded = store.load(&person.id).await.unwrap().unwrap();
+    assert_eq!(loaded.expose_secret(), "FAKE-RT-2");
+    store
+        .save_if_unlocked(&person, &token("FAKE-RT-3"))
+        .await
+        .unwrap();
+    let text = stored(&raw, &attributes).await;
+    assert!(
+        text.contains("FAKE-RT-3") && text.contains("passkey"),
+        "{text}"
+    );
+    let new = AccountSecret::of_refresh_token(token("FAKE-RT-4"));
+    store
+        .save_secret(&account, &new, Ask::Nobody)
+        .await
+        .unwrap();
+    let text = stored(&raw, &attributes).await;
+    assert!(
+        text.contains("FAKE-RT-4") && text.contains("passkey"),
+        "{text}"
+    );
+    // One without a token has none.
+    put(r#"{"my_mail":1,"password":"FAKE-1"}"#).await;
+    assert!(store.load(&person.id).await.unwrap().is_none());
+    // What can't be read can be removed.
+    put("{").await;
+    store.delete_secret(&account, Ask::Nobody).await.unwrap();
+    assert!(store.load(&person.id).await.unwrap().is_none());
+    put(r#"{"my_mail":2}"#).await;
+    store.delete(&person.id).await.unwrap();
+    assert!(raw.search_items(&attributes).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn logins_that_differ_in_case_are_two_accounts() {
+    let desk = Desk::with_keyring("case").await;
+    let store = desk.store().await;
+    let (upper, lower) = (mailbox("Ann"), mailbox("ann"));
+    for (account, text) in [(&upper, "FAKE-1"), (&lower, "FAKE-2")] {
+        let secret = of_password(text);
+        store
+            .save_secret(account, &secret, Ask::Nobody)
+            .await
+            .unwrap();
+    }
+    for (account, text) in [(&upper, "FAKE-1"), (&lower, "FAKE-2")] {
+        let secret = store.load_secret(account, Ask::Nobody).await.unwrap();
+        assert_eq!(password(secret).as_deref(), Some(text));
+    }
+    store.delete_secret(&upper, Ask::Nobody).await.unwrap();
+    let left = store.load_secret(&lower, Ask::Nobody).await.unwrap();
+    assert_eq!(password(left).as_deref(), Some("FAKE-2"));
+}
+
+/// Everything the Secret Service is asked on a bus that can bring up a window.
+struct Watch {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Watch {
+    async fn on(desk: &Desk) -> Self {
+        use futures_util::StreamExt as _;
+        let connection = desk.connection().await;
+        let mut messages = zbus::MessageStream::from(&connection);
+        zbus::fdo::MonitoringProxy::new(&connection)
+            .await
+            .unwrap()
+            .become_monitor(&[], 0)
+            .await
+            .unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task = tokio::spawn({
+            let seen = std::sync::Arc::clone(&seen);
+            async move {
+                while let Some(Ok(message)) = messages.next().await {
+                    let header = message.header();
+                    let asks = ["Unlock", "CreateCollection", "Prompt"];
+                    if let Some(member) = header.member()
+                        && header.message_type() == zbus::message::Type::MethodCall
+                        && asks.contains(&member.as_str())
+                    {
+                        seen.lock().unwrap().push(member.to_string());
+                    }
+                }
+            }
+        });
+        Self { seen, task }
+    }
+
+    /// What was asked until now. A call that asks nothing is seen first, as the bus keeps the order.
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// From the first call on, whether there is no keyring yet or a locked one.
+#[tokio::test]
+async fn nobody_is_asked_unless_the_user_waits() {
+    for is_there in [false, true] {
+        let name = if is_there {
+            "quiet-locked"
+        } else {
+            "quiet-none"
+        };
+        let desk = if is_there {
+            let desk = Desk::with_keyring(name).await;
+            desk.raw().await.lock().await.unwrap();
+            desk
+        } else {
+            Desk::with_keyring_not_made(name).await
+        };
+        let watch = Watch::on(&desk).await;
+        let person = identity(1, Some("person@example.com"));
+        let ann = mailbox("ann");
+        let secret = of_password("FAKE-1");
+        for store in [
+            CredentialStore::on_bus(&desk.address).await.unwrap(),
+            desk.store().await,
+        ] {
+            assert!(store.is_locked().await.unwrap());
+            for result in [
+                store.load_secret(&ann, Ask::Nobody).await.map(|_| ()),
+                store.save_secret(&ann, &secret, Ask::Nobody).await,
+                store.delete_secret(&ann, Ask::Nobody).await,
+                store.save_if_unlocked(&person, &token("FAKE-RT")).await,
+            ] {
+                let error = result.unwrap_err();
+                assert!(matches!(error, CredentialStoreError::Locked), "{error:?}");
+            }
+        }
+        // The user's press asks, and the watcher sees it; nothing came before it.
+        let store = desk.store().await;
+        let pressed = tokio::time::timeout(Duration::from_secs(30), store.unlock()).await;
+        let error = pressed.expect("no hang").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CredentialStoreError::Locked | CredentialStoreError::Dismissed
+            ),
+            "{error:?}"
+        );
+        let first = if is_there {
+            "Unlock"
+        } else {
+            "CreateCollection"
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while watch.seen().is_empty() {
+            assert!(Instant::now() < deadline, "the watcher sees nothing");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let seen = watch.seen();
+        assert_eq!(seen[0], first, "{seen:?}");
+        let asked = seen.iter().filter(|member| *member == first).count();
+        assert_eq!(asked, 1, "{seen:?}");
+    }
 }

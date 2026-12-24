@@ -224,6 +224,13 @@ pub struct PgpKey {
     pub signs: bool,
     /// Whether a message can be encrypted for it now.
     pub encrypts: bool,
+    /// Until when that is or was so: the end of the key, or of its last part for that if it comes sooner. `None` if it has
+    /// no end, or no such part.
+    pub encrypts_until: Option<i64>,
+    /// When the key said so last, by its own signature: when it was made, or renewed.
+    pub said: Option<i64>,
+    /// Whether it said two things in the same second, one that it is over and one that it is not. Nobody can tell which counts.
+    pub is_unclear: bool,
     /// Every part of it that messages may have been encrypted for, also in the past.
     pub subkeys: Vec<Subkey>,
 }
@@ -496,6 +503,9 @@ mod tests {
             withdrawn: None,
             signs: true,
             encrypts: true,
+            encrypts_until: None,
+            said: None,
+            is_unclear: false,
             subkeys: vec![],
         };
         let read = key.clone().checked().unwrap();

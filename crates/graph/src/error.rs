@@ -97,6 +97,12 @@ impl ServiceError {
         &self.codes
     }
 
+    /// Whether a code says that the service has no time or the mailbox is moving, whatever the status is.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        BUSY_CODES.iter().any(|code| self.has_code(code))
+    }
+
     /// Whether any of the codes is `code` (compared without regard to case: Graph's own codes
     /// are camelCase, Exchange's `PascalCase`).
     #[must_use]
@@ -723,6 +729,13 @@ mod tests {
         for code in THROTTLED_CODES {
             assert_eq!(with_code(400, code).kind(), ErrorKind::Throttled, "{code}");
         }
+        for code in BUSY_CODES {
+            let error = with_code(500, code);
+            assert_eq!(error.kind(), ErrorKind::ServiceUnavailable, "{code}");
+            assert!(error.service_error().unwrap().is_busy(), "{code}");
+        }
+        let failed = with_code(500, "generalException");
+        assert!(!failed.service_error().unwrap().is_busy());
         for code in BUSY_CODES {
             assert_eq!(
                 with_code(400, code).kind(),

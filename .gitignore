@@ -7,6 +7,7 @@ target/
 *.user
 .claude/settings.local.json
 .idea/
+.openidea/
 .vscode/
 
 # Written by cxx-qt-build on every build; holds a local absolute path.

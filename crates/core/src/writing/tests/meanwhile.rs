@@ -1,13 +1,14 @@
 //! What can happen while something waits: a copy, a look, a request. The user goes on, another device goes
 //! on, my-mail is closed, or the account goes.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::*;
 use super::elsewhere::{
     change, is_changed_elsewhere, late, ours_went_and_theirs_stays, server_has_it,
 };
-use super::support::{Act, Bench, Fault, Mail, Tokens};
+use super::support::{Act, Bench, Fault, Gate, Mail, PATIENCE, Tokens};
 use crate::Event;
 
 fn undo(bench: &Bench) {
@@ -280,10 +281,158 @@ async fn a_discarded_draft_that_was_changed_elsewhere_stays_there() {
         })
         .await;
     assert!(!bench.graph.mails()[0].is_deleted);
-    assert!(
-        bench.store.drafts().await.unwrap().is_empty(),
-        "ours is gone"
+    bench
+        .until("ours is gone", async || {
+            bench.store.drafts().await.unwrap().is_empty()
+        })
+        .await;
+}
+
+fn is_kept(event: &WritingEvent) -> bool {
+    matches!(event, WritingEvent::Notice(Notice::OtherKept { .. }))
+}
+
+/// A mail that is moved to another account while another device changes the copy in the first one. That stays, and the
+/// look at it waits for the gate.
+async fn left_behind(bench: &mut Bench, act: Act) -> (Arc<Gate>, ComposeId) {
+    let second = bench.second_account().await;
+    bench.mailboxes.send_modify(|all| all[1].1 = Tokens::of(2));
+    let compose = bench.written("mine").await;
+    bench.saved(compose).await;
+    let id = bench.graph.mails()[0].id.clone();
+    bench.graph.act(&id, act, "theirs0001");
+    bench.heard.clear();
+    let gate = bench.tokens().hold_next();
+    bench.send(WritingCommand::SetAccount {
+        compose,
+        account: second,
+    });
+    gate.reached().await;
+    (gate, compose)
+}
+
+/// my-mail ends while the look at the copy waits for the gate, which is opened then, or never.
+async fn ends(bench: &mut Bench, gate: Option<Arc<Gate>>) {
+    let (reply, done) = tokio::sync::oneshot::channel();
+    bench.inputs.send(Input::Shutdown(reply)).unwrap();
+    // The hub hears of the end first: the answer comes after a request that begins only now.
+    if let Some(gate) = gate {
+        gate.open();
+    }
+    tokio::time::timeout(PATIENCE, done)
+        .await
+        .expect("nothing is waited for once it is known")
+        .unwrap();
+    while let Some(Event::Writing(event)) = bench.events.try_recv() {
+        assert!(!is_kept(&event), "nobody sees it");
+    }
+}
+
+/// The user has heard of the copy before the last trace of it is given up here, so neither the end of my-mail nor a
+/// crash in between keeps it from them.
+#[tokio::test]
+async fn a_copy_that_stays_is_told_of_before_its_row_is_deleted() {
+    for is_killed in [false, true] {
+        let mut bench = Bench::new().await;
+        bench.execute(
+            "CREATE TRIGGER rows_stay BEFORE DELETE ON drafts BEGIN SELECT RAISE(FAIL, 'full'); END;",
+        );
+        left_behind(&mut bench, Act::Text).await.0.open();
+        bench
+            .notice(|told| matches!(told, Notice::OtherKept { .. }))
+            .await;
+        if is_killed {
+            bench.kill().await;
+        } else {
+            bench.stop().await;
+        }
+        let rows = bench.store.drafts().await.unwrap();
+        assert!(rows.iter().any(|row| row.dropped));
+        assert!(!bench.graph.mails()[0].is_deleted);
+    }
+}
+
+/// It is found out while my-mail ends, or not any more then: there is no window to say it in, and the next start says it.
+#[tokio::test]
+async fn a_copy_that_stays_is_told_of_at_the_next_start_when_my_mail_ends_meanwhile() {
+    for is_found in [true, false] {
+        let mut bench = Bench::new().await;
+        bench.stop().await;
+        bench.config.quit_patience = if is_found {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(1)
+        };
+        bench.start();
+        let (gate, _) = left_behind(&mut bench, Act::Text).await;
+        ends(&mut bench, is_found.then_some(gate)).await;
+        bench.start();
+        bench
+            .notice(|told| matches!(told, Notice::OtherKept { .. }))
+            .await;
+        bench
+            .until("the last trace is given up", async || {
+                let rows = bench.store.drafts().await.unwrap();
+                rows.iter().all(|row| !row.dropped)
+            })
+            .await;
+        assert_eq!(bench.heard.iter().filter(|one| is_kept(one)).count(), 1);
+        assert!(!bench.graph.mails()[0].is_deleted);
+        bench.stop().await;
+    }
+}
+
+/// The same when it was sent there, and Send was pressed here since: that is not done, and the outbox says why.
+#[tokio::test]
+async fn a_mail_whose_copy_was_sent_does_not_go_when_that_is_found_out_at_the_end() {
+    let mut bench = Bench::new().await;
+    bench.stop().await;
+    bench.config.quit_patience = Duration::from_secs(60);
+    bench.start();
+    let (gate, compose) = left_behind(&mut bench, Act::Sent).await;
+    let draft = bench.sends(compose).await;
+    ends(&mut bench, Some(gate)).await;
+    let rows = bench.store.drafts().await.unwrap();
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [draft]);
+    bench.start();
+    bench
+        .outbox(|state| matches!(state, OutboxState::AlreadySent))
+        .await;
+    assert_eq!(bench.graph.count("/send"), 0);
+    bench.stop().await;
+}
+
+/// While the store refuses to delete the row it is tried again, and the user hears of the copy once.
+#[tokio::test]
+async fn a_copy_that_stays_is_told_of_once_while_its_row_cannot_be_deleted() {
+    let mut bench = Bench::new().await;
+    let compose = bench.written("mine").await;
+    bench.saved(compose).await;
+    bench
+        .graph
+        .elsewhere(|mails| mails.values_mut().for_each(change));
+    bench.execute(
+        "CREATE TRIGGER rows_stay BEFORE DELETE ON drafts BEGIN SELECT RAISE(FAIL, 'full'); END;",
     );
+    bench.heard.clear();
+    let looks = bench.graph.count("/attachments");
+    bench.send(WritingCommand::Discard { compose });
+    bench
+        .until("it is tried again", async || {
+            bench.graph.count("/attachments") > looks + 2
+        })
+        .await;
+    bench.execute("DROP TRIGGER rows_stay");
+    bench
+        .until("ours is gone", async || {
+            bench.store.drafts().await.unwrap().is_empty()
+        })
+        .await;
+    bench.stop().await;
+    while let Some(Event::Writing(event)) = bench.events.try_recv() {
+        bench.heard.push(event);
+    }
+    assert_eq!(bench.heard.iter().filter(|one| is_kept(one)).count(), 1);
 }
 
 /// What another device sent is no draft to throw away. The user hears of it, above all when the mail went on

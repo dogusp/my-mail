@@ -31,6 +31,9 @@ pub enum Do {
         from: u64,
         count: u64,
     },
+    /// Wait until there is something in the file, answer, and end. So a test says when the answer comes, and can see
+    /// that it has.
+    AnswerOnceWritten,
     /// Write to the file that was handed over.
     WriteFile,
     /// Make a system call.
@@ -39,12 +42,21 @@ pub enum Do {
         with: [i64; 6],
     },
     Open(String),
+    /// The same as [`Do::Open`], in a thread of its own.
+    OpenInThread(String),
     Create(String),
     List(String),
+    /// Ask about a file by its name, without opening it.
+    Look(String),
+    Remove(String),
     ConnectTcp(String),
     SendUdp(String),
     ConnectUnix(String),
     Run(String),
+    /// Open another process, by its number.
+    Reach(u64),
+    /// Have memory that can be written and run.
+    NewCode,
     StartThread,
     /// Take so much memory and use it.
     Take(u64),
@@ -54,6 +66,8 @@ pub enum Do {
     KeepSecret,
     /// Compute without an end.
     Spin,
+    /// Have the system compute without an end.
+    SpinInSystem,
     /// Wait without an end.
     Sleep,
     /// Call itself without an end.

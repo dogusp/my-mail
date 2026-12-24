@@ -39,12 +39,20 @@ fn word(text: &str) -> String {
 }
 
 pub(super) fn text(facts: &Facts<'_>, now: Timestamp, zone: &TimeZone) -> String {
-    let AccountKinds { work, personal } = facts.accounts;
-    let accounts = match (work, personal) {
-        (0, 0) => "none".to_owned(),
-        (work, 0) => format!("{work} work"),
-        (0, personal) => format!("{personal} personal"),
-        (work, personal) => format!("{work} work, {personal} personal"),
+    let AccountKinds {
+        work,
+        personal,
+        other,
+    } = facts.accounts;
+    let counted = [(work, "work"), (personal, "personal"), (other, "other")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, kind)| format!("{count} {kind}"))
+        .collect::<Vec<_>>();
+    let accounts = if counted.is_empty() {
+        "none".to_owned()
+    } else {
+        counted.join(", ")
     };
     let problem = facts.last_problem.map_or_else(
         || "none".to_owned(),
@@ -105,6 +113,7 @@ mod tests {
             accounts: AccountKinds {
                 work: 1,
                 personal: 1,
+                other: 0,
             },
             last_problem: None,
         }
@@ -119,6 +128,27 @@ mod tests {
             crate::VERSION
         );
         assert_eq!(text(&facts(), now, &TimeZone::UTC), expected);
+    }
+
+    #[test]
+    fn accounts_are_counted_by_kind_and_a_kind_without_any_is_not_named() {
+        let line = |work, personal, other| {
+            let accounts = AccountKinds {
+                work,
+                personal,
+                other,
+            };
+            let facts = Facts {
+                accounts,
+                ..facts()
+            };
+            let text = text(&facts, moment("2026-12-22T12:00:00Z"), &TimeZone::UTC);
+            text.lines().nth(3).unwrap().to_owned()
+        };
+        assert_eq!(line(2, 0, 0), "Accounts: 2 work");
+        assert_eq!(line(0, 1, 0), "Accounts: 1 personal");
+        assert_eq!(line(0, 0, 3), "Accounts: 3 other");
+        assert_eq!(line(1, 2, 3), "Accounts: 1 work, 2 personal, 3 other");
     }
 
     #[test]

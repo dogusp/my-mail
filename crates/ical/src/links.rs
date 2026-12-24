@@ -11,7 +11,8 @@
 
 use std::fmt;
 
-use url::{Host, Url};
+use my_mail_model::{MeetingService, meeting_service};
+use url::Url;
 
 use crate::content::Property;
 use crate::event::Event;
@@ -22,141 +23,6 @@ const MAX_LINKS: usize = 16;
 const MAX_LINK_BYTES: usize = 8 * 1024;
 /// How much of a text is looked through, in bytes.
 const MAX_TEXT_BYTES: usize = 256 * 1024;
-
-/// A service meetings are held with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum MeetingService {
-    /// Microsoft Teams, for work and personal.
-    Teams,
-    /// Zoom.
-    Zoom,
-    /// Google Meet.
-    GoogleMeet,
-    /// Cisco Webex.
-    Webex,
-    /// `GoTo` Meeting.
-    GoTo,
-}
-
-/// The services by host: the host itself, or what is under it where `true`.
-const HOSTS: [(&str, bool, MeetingService); 13] = [
-    ("teams.microsoft.com", false, MeetingService::Teams),
-    ("teams.cloud.microsoft", false, MeetingService::Teams),
-    ("teams.live.com", false, MeetingService::Teams),
-    ("gov.teams.microsoft.us", false, MeetingService::Teams),
-    ("dod.teams.microsoft.us", false, MeetingService::Teams),
-    ("zoom.us", true, MeetingService::Zoom),
-    ("zoom.com", true, MeetingService::Zoom),
-    ("zoomgov.com", true, MeetingService::Zoom),
-    ("meet.google.com", false, MeetingService::GoogleMeet),
-    ("webex.com", true, MeetingService::Webex),
-    ("meet.goto.com", false, MeetingService::GoTo),
-    ("global.gotomeeting.com", false, MeetingService::GoTo),
-    ("gotomeet.me", false, MeetingService::GoTo),
-];
-
-/// The service `url` joins a meeting of, if it is a link of one that is known here.
-#[must_use]
-pub fn meeting_service(url: &Url) -> Option<MeetingService> {
-    let is_plain = url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port().is_none()
-        && url.as_str().len() <= MAX_LINK_BYTES;
-    let Some(Host::Domain(host)) = url.host().filter(|_| is_plain) else {
-        return None;
-    };
-    HOSTS
-        .iter()
-        .find(|(known, under, _)| {
-            host == *known
-                || (*under
-                    && host
-                        .strip_suffix(known)
-                        .is_some_and(|rest| rest.ends_with('.')))
-        })
-        .map(|(_, _, service)| *service)
-        .filter(|service| is_meeting(*service, url))
-}
-
-/// Whether the path is one that meetings of the service have. The services have other pages too: some send on to
-/// any address (`meet.google.com/linkredirect`), others ask for a password. Read on 2026-12-23:
-///
-/// - Teams `/l/meetup-join/{thread}/{message}`: `joinWebUrl` in
-///   <https://learn.microsoft.com/graph/api/onlinemeeting-get>.
-/// - Zoom `/j/{number}` (`join_url`) and `/s/{number}` (`start_url`):
-///   <https://developers.zoom.us/docs/api/meetings/>; `/wc/{number}/join`, and companies under a name of their
-///   own: <https://support.zoom.com> (KB0064261, KB0061540).
-/// - Meet `/abc-mnop-xyz`: `meetingUri` in
-///   <https://developers.google.com/workspace/meet/api/reference/rest/v2/spaces>.
-/// - Webex `/{site}/j.php?MTID=…` (`webLink`) and `/meet/{name}` (`personalMeetingRoomLink`):
-///   <https://developer.webex.com/meeting/docs/api/v1/meetings>. `j.php?RGID=…` is for signing up.
-///
-/// In use without a page of the service that shows them: Teams `/meet/{number}`, Zoom `/w/`, `/my/` and `/wc/join/`,
-/// Meet `/lookup/`, Webex `/join/`, `/m/` and `/webappng/`, and those of `GoTo` (its help could not be read).
-fn is_meeting(service: MeetingService, url: &Url) -> bool {
-    let mut parts: Vec<&str> = url
-        .path_segments()
-        .map(Iterator::collect)
-        .unwrap_or_default();
-    // One slash at the end changes nothing; an empty part anywhere else is no page of theirs.
-    if parts.last() == Some(&"") {
-        parts.pop();
-    }
-    // What a part would be to a server that decodes it: a slash or a percent sign hidden in it could make
-    // another page of it.
-    let is_id = |text: &str| {
-        let mut bytes = text.bytes();
-        !text.is_empty()
-            && std::iter::from_fn(|| {
-                let byte = bytes.next()?;
-                if byte != b'%' {
-                    return Some(byte);
-                }
-                let mut digit = || char::from(bytes.next()?).to_digit(16);
-                let both = digit().zip(digit());
-                Some(
-                    both.and_then(|(high, low)| u8::try_from(high * 16 + low).ok())
-                        .unwrap_or(b'%'),
-                )
-            })
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.~:@=+".contains(&byte))
-    };
-    let is_number = |text: &str| {
-        (1..=20).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    // `abc-defg-hij`.
-    let is_code = |text: &str| {
-        text.split('-').map(str::len).eq([3, 4, 3])
-            && text
-                .bytes()
-                .all(|byte| byte == b'-' || byte.is_ascii_alphabetic())
-    };
-    if !parts.iter().all(|part| is_id(part)) {
-        return false;
-    }
-    match (service, parts.as_slice()) {
-        (MeetingService::Teams, ["l", "meetup-join", _] | ["l", "meetup-join", _, _])
-        | (MeetingService::Zoom, ["my", _])
-        | (MeetingService::GoogleMeet, ["lookup", _])
-        | (
-            MeetingService::Webex,
-            ["meet" | "join" | "m", _]
-            | ["webappng", "sites", _, "meeting", "info" | "download", _],
-        ) => true,
-        (MeetingService::Teams, ["meet", id])
-        | (MeetingService::Zoom, ["j" | "w" | "s", id] | ["wc", "join", id] | ["wc", id, "join"])
-        | (MeetingService::GoTo, ["join", id]) => is_number(id),
-        (MeetingService::GoogleMeet, [code]) => is_code(code),
-        (MeetingService::Webex, [_, "j.php"]) => url
-            .query_pairs()
-            .any(|(name, value)| name.eq_ignore_ascii_case("MTID") && !value.is_empty()),
-        // Under this one people have rooms by a name of their own, and there is nothing else.
-        (MeetingService::GoTo, [id]) => is_number(id) || url.host_str() == Some("gotomeet.me"),
-        _ => false,
-    }
-}
 
 /// A way to join a meeting.
 #[derive(Clone, PartialEq, Eq)]

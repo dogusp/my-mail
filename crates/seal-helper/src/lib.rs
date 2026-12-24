@@ -143,8 +143,8 @@ fn with_key(work: KeyWork, content: &[u8], is_locked: bool) -> Result<Done, Why>
         } => smime::sign(&own, &certificate, &above, digest, content).map(made),
         KeyWork::SignPgp { own, now } => pgp::sign(&own, now, content).map(made),
         KeyWork::LookAtOwn { own, now } => {
-            let (key, public) = pgp::look_at_own(&own, now)?;
-            Ok((vec![Answer::Key(Some(key))], public))
+            let (key, missing, public) = pgp::look_at_own(&own, now)?;
+            Ok((vec![Answer::OwnKey { key, missing }], public))
         }
         KeyWork::MakePgp {
             name,

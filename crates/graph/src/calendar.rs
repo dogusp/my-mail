@@ -11,6 +11,7 @@ use std::fmt;
 
 use my_mail_model::Timestamp;
 use reqwest::header::HeaderValue;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -96,7 +97,7 @@ impl TimeSpan {
 }
 
 /// When a meeting is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeetingTime {
     /// From one moment to another.
     Timed(TimeSpan),
@@ -127,7 +128,7 @@ impl MeetingTime {
 }
 
 /// The user's answer to a meeting (`responseStatus.response`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResponseState {
     /// No answer yet (`none` or `notResponded`, which Microsoft says to treat alike).
     None,
@@ -142,7 +143,7 @@ pub enum ResponseState {
 }
 
 /// How a meeting shows the user to others (`showAs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShowAs {
     /// Free.
     Free,
@@ -159,7 +160,7 @@ pub enum ShowAs {
 }
 
 /// What an event is to a series.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     /// No series.
     Single,
@@ -175,7 +176,7 @@ pub enum EventKind {
 ///
 /// Its texts come from whoever sent the invitation: untrusted, cleaned for one line. `Debug`
 /// shows ids, states and times, never the subject, a place, a person or a link.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEvent {
     /// Its id.
     pub id: EventId,
@@ -197,8 +198,10 @@ pub struct CalendarEvent {
     /// Where it is, in the organiser's words; empty when not said.
     pub location: String,
     /// The address to join it online.
+    #[serde(with = "crate::stored::link")]
     pub join_link: Option<Url>,
     /// The event in Outlook on the web.
+    #[serde(with = "crate::stored::link")]
     pub web_link: Option<Url>,
     /// How it repeats, on the series itself.
     pub recurrence: Option<Recurrence>,
@@ -215,7 +218,7 @@ pub struct CalendarEvent {
 }
 
 /// What the organiser of a meeting wants of the invited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrganizerAsks {
     /// An answer.
     pub response_requested: bool,

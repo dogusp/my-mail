@@ -28,7 +28,7 @@ fn own(lie: char) -> Locked {
 }
 
 fn keys() -> PublicKeys {
-    PublicKeys::read(&[0xc6, 1, 1]).unwrap()
+    reader()
 }
 
 /// Runs a test that may not take longer than this, whatever hangs.
@@ -238,7 +238,8 @@ fn what_was_not_encrypted_as_asked_never_leaves() {
         };
         let made = seals.seal_pgp(b"y", None, &reader(), nobody, now).await;
         assert!(matches!(made, Err(Error::Cannot(Why::Unusable))));
-        let made = seals.seal_pgp(b"y", None, &keys(), back('r'), now).await;
+        let unknown = PublicKeys::read(&[0xc6, 1, 1]).unwrap();
+        let made = seals.seal_pgp(b"y", None, &unknown, back('r'), now).await;
         let why = Why::Reader {
             at: 0,
             why: Unfit::Damaged,
@@ -289,14 +290,14 @@ fn a_key_is_looked_at_with_care() {
         };
         let found = look('m').await.unwrap();
         assert_eq!(found[0].as_ref().unwrap().names, ["Mara"]);
-        // One answer for each key.
-        for lie in ['a', 'n', 'i'] {
+        // One answer for each key, and the name is that of this one.
+        for lie in ['a', 'n', 'i', 'P'] {
             assert!(matches!(look(lie).await, Err(Error::Nonsense)), "{lie}");
         }
         let now = SystemTime::now();
-        assert!(seals.look_at_own(own('m'), now).await.is_ok());
-        // Two answers, and a private key given as the public one.
-        for lie in ['n', 'M'] {
+        assert!(seals.look_at_own(own('0'), now).await.is_ok());
+        // Nothing, two answers, what is said of others' keys, and a private key given as the public one.
+        for lie in ['a', 'n', 'm', 'M', '<', '=', '>', '@', 'G'] {
             let found = seals.look_at_own(own(lie), now).await;
             assert!(matches!(found, Err(Error::Nonsense)), "{lie}");
         }
@@ -333,7 +334,7 @@ fn a_new_key_is_tried_before_it_is_believed() {
             made.await
         };
         assert_eq!(new('0').await.unwrap().public, public);
-        for lie in "123456789:;ABCDEF".chars() {
+        for lie in "123456789:;<=>?@ABCDEFG".chars() {
             // The one with another public half is a new key as good as any.
             let is_good = lie == '9';
             let made = new(lie).await;
@@ -347,6 +348,7 @@ fn a_new_key_is_tried_before_it_is_believed() {
             let own = Stored {
                 secret: &secret,
                 public: &public,
+                missing: &[],
                 passphrase: &words,
             };
             let renewed = seals.renew_pgp(own, at(2000), at(1000)).await;
@@ -369,12 +371,12 @@ fn keys_for_smime_are_tried_too() {
     within(60, async {
         let seals = seals();
         let take = async |lie: char| {
-            let words = lie.to_string().into();
+            let words = format!("{lie} and more words").into();
             seals.take_smime(b"0", &words, &words).await
         };
         let certificate = MARA.certificate();
         let lock = async |lie: char| {
-            let words = lie.to_string().into();
+            let words = format!("{lie} and more words").into();
             seals.lock_smime(own(lie), &certificate, &words).await
         };
         assert_eq!(take('0').await.unwrap().keys.len(), 1);

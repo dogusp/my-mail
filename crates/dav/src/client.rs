@@ -254,7 +254,7 @@ impl Dav {
                 }
                 429 | 503 => {
                     let retry_after = retry_after(&answer);
-                    if let Some(wait) = retry_after {
+                    if let Some(wait) = retry_after.filter(|_| !call.is_lone) {
                         *lock(&self.inner.not_before) = Instant::now().checked_add(wait);
                     }
                     return Err(Failure {

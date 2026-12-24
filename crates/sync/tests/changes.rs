@@ -7,8 +7,8 @@ mod common;
 
 use std::time::Duration;
 
-use common::Bench;
 use common::fake::{Trouble, error};
+use common::{Bench, PATIENCE};
 use my_mail_auth as _;
 use my_mail_graph::TokenProblem;
 use my_mail_model::{
@@ -550,4 +550,66 @@ async fn a_page_that_comes_while_a_change_waits_does_not_take_it_back() {
         json!(null),
         json!(bench.fake.mailbox().messages[FIRST].subject)
     );
+}
+
+#[tokio::test]
+async fn what_changed_before_our_own_move_is_heard_of_in_the_new_folder() {
+    let mut bench = Bench::ready().await;
+    {
+        let mut mailbox = bench.fake.mailbox();
+        mailbox.partial = true;
+        mailbox.bare_arrivals = true;
+        // The Inbox can't be read for a while: nobody here hears of the flag, and Work is read past it.
+        mailbox.fail("f-inbox/messages", 100_000, error(500, "generalException"));
+        mailbox.flag(FIRST, true);
+        mailbox.add_message("later", "work", 9);
+    }
+    bench.engine().refresh();
+    // The others are read meanwhile, whichever comes first.
+    bench
+        .status(|activity| matches!(activity, Activity::Problem { .. }))
+        .await;
+    let began = std::time::Instant::now();
+    while !bench.ids("work").await.contains(&"later".to_owned()) {
+        assert!(began.elapsed() < PATIENCE, "Work is not read");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let work = bench.folder("work").await;
+    bench.act(&[FIRST], MailAction::MoveTo(work)).await;
+    bench.sent().await;
+    bench.fake.mailbox().heal();
+    // It finds out by itself.
+    bench.up_to_date().await;
+    bench.refresh().await;
+    bench.assert_same().await;
+}
+
+/// Microsoft is busy or away for much longer than a change that fails is tried: the user's change waits, and goes through in the end.
+#[tokio::test]
+async fn a_long_outage_ends_no_change() {
+    for trouble in [
+        Trouble::Refused(429, "TooManyRequests"),
+        Trouble::Refused(503, "ErrorServerBusy"),
+        Trouble::Refused(504, "UnknownError"),
+        Trouble::Refused(500, "ErrorMailboxStoreUnavailable"),
+    ] {
+        outlives(trouble).await;
+    }
+}
+
+async fn outlives(trouble: Trouble) {
+    let mut bench = Bench::ready().await;
+    let part = format!("PATCH /me/messages/{FIRST}");
+    // Each time it is sent twice.
+    bench.fake.mailbox().write_fails(&part, 60, trouble);
+    bench.act(&[FIRST, SECOND], MailAction::Read(true)).await;
+    bench.sent().await;
+    {
+        let mailbox = bench.fake.mailbox();
+        assert!(mailbox.wrote(&part) > 60);
+        assert!(mailbox.messages[FIRST].read && mailbox.messages[SECOND].read);
+    }
+    assert_eq!(bench.failures().await, []);
+    bench.refresh().await;
+    bench.assert_same().await;
 }

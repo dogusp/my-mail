@@ -108,6 +108,7 @@ mod sign_in_view;
 pub(crate) mod spelling;
 mod spelling_view;
 pub(crate) mod suggestions;
+pub(crate) mod system_facts;
 pub(crate) mod time_choices;
 mod time_choices_view;
 mod toast_view;

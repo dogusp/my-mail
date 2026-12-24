@@ -3,6 +3,7 @@
 
 mod answered;
 mod elsewhere;
+mod heard_again;
 mod interleavings;
 mod leaving;
 mod meanwhile;
@@ -14,3 +15,5 @@ mod sending;
 mod steps;
 mod support;
 mod windows;
+
+pub(super) use support::OutboxGate;

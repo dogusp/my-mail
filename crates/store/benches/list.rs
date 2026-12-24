@@ -55,15 +55,15 @@ impl Random {
 fn account(number: u8) -> NewAccount {
     let mut bytes = [0x55; 16];
     bytes[15] = number;
-    NewAccount {
-        identity: IdentityKey {
+    NewAccount::microsoft(
+        IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: ObjectId::from_bytes(bytes).unwrap(),
         },
-        address: format!("user{number}@example.com").parse().unwrap(),
-        display_name: DisplayName::new(&format!("User {number}")),
-        registration: AppRegistration::MyMail,
-    }
+        format!("user{number}@example.com").parse().unwrap(),
+        DisplayName::new(&format!("User {number}")),
+        AppRegistration::MyMail,
+    )
 }
 
 fn person(number: u64) -> Mailbox {

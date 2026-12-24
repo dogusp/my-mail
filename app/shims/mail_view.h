@@ -15,9 +15,8 @@ namespace mymail {
 // of our two schemes. Starts nothing.
 void prepareMailEngine();
 
-// Whether the system lets the engine put its page process in a sandbox: a user namespace of its own,
-// with the right to give up the file system in it. In Flatpak the engine asks Flatpak for one
-// instead, which it always gets. Costs one short-lived child process, the first time.
+// Whether the system lets the engine put its page process in a sandbox (mail_sandbox.h). Costs a
+// short-lived child process or two, the first time.
 bool mailEngineSandboxWorks();
 
 // The one profile every message is shown with, made (and the engine started) on the first call: no

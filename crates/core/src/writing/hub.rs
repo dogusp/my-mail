@@ -337,7 +337,7 @@ pub(super) enum Report<M> {
     /// The version another device made of a draft was to be deleted.
     OtherDropped(DraftId, Other, Result<Thrown, GraphError>),
     /// A copy that was saved past the store and is not needed any more, with the subject of its mail.
-    PastDropped(AccountId, String, Result<Option<PastChange>, Trouble>),
+    PastDropped(Box<Leftover>, Result<Option<PastChange>, Trouble>),
     /// One of the parcels'.
     Ended(DraftId, End<M>),
     /// A message is out. Whether it has something else than what was compared right before, and its subject.
@@ -385,6 +385,78 @@ pub(super) struct Hub<M> {
     pub(super) stop_at: Option<Instant>,
     /// The orders that are noted beside the database as ones that count no more.
     pub(super) withheld: Withheld,
+    /// The copies made past the store that are a draft too many and could not be thrown away yet.
+    leftovers: Vec<Leftover>,
+}
+
+/// A mail that was put in the outbox and whose window is still there.
+struct Queued {
+    compose: ComposeId,
+    draft: DraftId,
+    /// Its files that do not go along, for the text does not show them.
+    unused: Vec<i64>,
+}
+
+impl Queued {
+    /// Whether the mail may be another one after `command`. Not so for Close and for Send once more, which take
+    /// nothing back.
+    fn is_changed_by(&self, command: &WritingCommand) -> bool {
+        match command {
+            WritingCommand::Edited { compose }
+            | WritingCommand::Content { compose, .. }
+            | WritingCommand::SetSubject { compose, .. }
+            | WritingCommand::SetAccount { compose, .. }
+            | WritingCommand::SetSignature { compose, .. }
+            | WritingCommand::RemoveQuote { compose }
+            | WritingCommand::AddRecipients { compose, .. }
+            | WritingCommand::RemoveRecipient { compose, .. }
+            | WritingCommand::ReplyToSenderOnly { compose }
+            | WritingCommand::AttachFiles { compose, .. }
+            | WritingCommand::AttachPicture { compose, .. }
+            | WritingCommand::PictureAsFile { compose, .. }
+            | WritingCommand::RemoveFile { compose, .. }
+            | WritingCommand::TryFileAgain { compose, .. }
+            | WritingCommand::Discard { compose }
+            | WritingCommand::Close {
+                compose,
+                lose: true,
+            } => *compose == self.compose,
+            // Nobody was told yet that it is in the outbox: they are about the draft it was.
+            WritingCommand::DiscardDraft { draft }
+            | WritingCommand::DropOtherVersion { draft }
+            | WritingCommand::TakeBack { draft, .. }
+            | WritingCommand::Look { draft }
+            | WritingCommand::SendAgain { draft }
+            | WritingCommand::WasSent { draft }
+            | WritingCommand::SendWithoutFiles { draft, .. }
+            | WritingCommand::DeleteUnsent { draft } => *draft == self.draft,
+            WritingCommand::Open { .. }
+            | WritingCommand::Send { .. }
+            | WritingCommand::Save { .. }
+            | WritingCommand::Close { lose: false, .. }
+            | WritingCommand::UndoDiscard { .. }
+            | WritingCommand::Suggest { .. }
+            | WritingCommand::QueryOutbox
+            | WritingCommand::QueryOutboxText { .. }
+            | WritingCommand::QuerySignatures
+            | WritingCommand::AddSignature { .. }
+            | WritingCommand::RenameSignature { .. }
+            | WritingCommand::ChangeSignature { .. }
+            | WritingCommand::AttachSignaturePicture { .. }
+            | WritingCommand::RemoveSignature { .. }
+            | WritingCommand::UndoRemoveSignature
+            | WritingCommand::ChooseSignature { .. } => false,
+        }
+    }
+}
+
+/// A copy that was made past the store, once the mail is written down here or not wanted.
+pub(super) struct Leftover {
+    past: Past,
+    subject: String,
+    tries: usize,
+    /// When it is thrown away, or that is tried again.
+    at: Instant,
 }
 
 /// Runs `work` on a blocking thread. `None` only when it panicked.
@@ -433,6 +505,7 @@ impl<M: Mailbox> Hub<M> {
             read_again_at: None,
             stop_at: None,
             withheld: Withheld::default(),
+            leftovers: Vec::new(),
         }
     }
 
@@ -485,20 +558,14 @@ impl<M: Mailbox> Hub<M> {
             let ready = self.next_ready();
             tokio::select! {
                 biased;
-                input = inputs.recv(), if inputs_come => match input {
-                    Some(Input::Command(command)) => self.command(command).await,
-                    Some(Input::NotOnServer { account, reply }) => {
-                        let _ = reply.send(self.not_on_server(account).await);
-                    }
-                    Some(Input::Shutdown(reply)) => {
-                        stopped.push(reply);
-                        self.stop().await;
-                    }
-                    None => {
+                input = inputs.recv(), if inputs_come => {
+                    if let Some(input) = input {
+                        self.hear(input, &mut stopped).await;
+                    } else {
                         inputs_come = false;
                         self.stop().await;
                     }
-                },
+                }
                 changed = self.mailboxes.changed(), if accounts_change => {
                     accounts_change = changed.is_ok();
                     self.follow_accounts().await;
@@ -522,8 +589,10 @@ impl<M: Mailbox> Hub<M> {
                 }
                 // The last one: what the user said before is heard first.
                 () = std::future::ready(()), if ready.is_some() => {
-                    if let Some(compose) = ready {
-                        self.go_on(compose).await;
+                    if let Some(compose) = ready
+                        && let Some(queued) = self.go_on(compose).await
+                    {
+                        self.hear_once_more(queued, &mut inputs, &mut stopped).await;
                     }
                 }
                 () = tokio::time::sleep_until(wake.unwrap_or(now)), if wake.is_some() => {}
@@ -538,6 +607,55 @@ impl<M: Mailbox> Hub<M> {
         self.tasks.shutdown().await;
         for reply in stopped {
             let _ = reply.send(());
+        }
+    }
+
+    async fn hear(&mut self, input: Input, stopped: &mut Vec<oneshot::Sender<()>>) {
+        match input {
+            Input::Command(command) => self.command(command).await,
+            Input::NotOnServer { account, reply } => {
+                let _ = reply.send(self.not_on_server(account).await);
+            }
+            Input::Shutdown(reply) => {
+                stopped.push(reply);
+                self.stop().await;
+            }
+        }
+    }
+
+    /// The mail is in the outbox and its window still there: what was said while that was written, which a slow disk
+    /// draws out, is heard before the window goes. When it is about this mail, the mail is taken out of the outbox
+    /// again, and Send goes on from there with what came. Nothing else is done meanwhile, so the message does not
+    /// leave before this has ended. It ends as soon as nothing was said during a write.
+    async fn hear_once_more(
+        &mut self,
+        queued: Queued,
+        inputs: &mut mpsc::UnboundedReceiver<Input>,
+        stopped: &mut Vec<oneshot::Sender<()>>,
+    ) {
+        while let Ok(input) = inputs.try_recv() {
+            match &input {
+                // Whatever was still to be said was said before that.
+                Input::Shutdown(_) => {
+                    self.let_go(queued).await;
+                    return self.hear(input, stopped).await;
+                }
+                Input::Command(command) if queued.is_changed_by(command) => {
+                    self.take_out(queued.draft).await;
+                    return self.hear(input, stopped).await;
+                }
+                Input::Command(_) | Input::NotOnServer { .. } => self.hear(input, stopped).await,
+            }
+        }
+        self.let_go(queued).await;
+    }
+
+    /// The window of a mail that is in the outbox goes. Only then are the pictures deleted that its text does not
+    /// show: until then the user may have brought one back.
+    async fn let_go(&mut self, queued: Queued) {
+        self.close_window(queued.compose, Closed::Sending(queued.draft));
+        if !queued.unused.is_empty() {
+            self.leave_behind_unused(queued.draft, queued.unused).await;
         }
     }
 
@@ -566,6 +684,7 @@ impl<M: Mailbox> Hub<M> {
                 }
                 self.is_restored = true;
                 self.withhold_known(withheld).await;
+                self.leave_behind_known().await;
             }
             Err(error) => {
                 tracing::error!(%error, "the drafts of this computer cannot be read");
@@ -605,8 +724,9 @@ impl<M: Mailbox> Hub<M> {
         {
             return None;
         }
-        let id = self.queue(compose).await.ok()?;
-        self.close_window(compose, Closed::Sending(id));
+        let queued = self.queue(compose).await.ok()?;
+        let id = queued.draft;
+        self.let_go(queued).await;
         Some((id, missing))
     }
 
@@ -627,6 +747,10 @@ impl<M: Mailbox> Hub<M> {
         }
         for parcel in self.parcels.values_mut() {
             parcel.hurry(now);
+        }
+        // Nothing here knows of them after the next start.
+        for leftover in &mut self.leftovers {
+            leftover.at = now;
         }
     }
 
@@ -1077,7 +1201,7 @@ impl<M: Mailbox> Hub<M> {
                 Vec::new()
             }
         };
-        let client = self.client(account).and_then(Result::ok);
+        let client = self.clients.mailbox(account, &own.mailbox).ok();
         // Settings → Writing: "Replies and forwards" (DESIGN §3.9).
         let signature = self.shelf.default_for(account, true);
         let store = self.store.clone();
@@ -1478,6 +1602,7 @@ impl<M: Mailbox> Hub<M> {
 
     /// Saves what is due.
     async fn due(&mut self, now: Instant) {
+        self.throw_leftovers_away(now);
         if self.read_again_at.take_if(|at| *at <= now).is_some() {
             self.follow_accounts().await;
             if !self.is_restored {
@@ -2336,13 +2461,42 @@ impl<M: Mailbox> Hub<M> {
     }
 
     fn throw_past_away(&mut self, past: Past, subject: String) {
-        let account = past.account;
-        if let Some(Ok(client)) = self.client(account) {
+        self.leftovers.push(Leftover {
+            past,
+            subject,
+            tries: 0,
+            at: Instant::now(),
+        });
+    }
+
+    /// Throws away the copies whose time it is.
+    fn throw_leftovers_away(&mut self, now: Instant) {
+        let (due, rest) = std::mem::take(&mut self.leftovers)
+            .into_iter()
+            .partition(|leftover| leftover.at <= now);
+        self.leftovers = rest;
+        for leftover in due {
+            // Signed out, or without a connection: that may pass.
+            let client = match self.client(leftover.past.account) {
+                Some(Ok(client)) if !self.is_offline() => client,
+                _ => {
+                    self.put_off_leftover(leftover, now);
+                    continue;
+                }
+            };
             let store = self.store.clone();
             self.tasks.spawn(async move {
-                Report::PastDropped(account, subject, past.throw_away(&store, &client).await)
+                let result = leftover.past.throw_away(&store, &client).await;
+                Report::PastDropped(Box::new(leftover), result)
             });
         }
+    }
+
+    fn put_off_leftover(&mut self, mut leftover: Leftover, now: Instant) {
+        let pauses = &self.config.pauses;
+        leftover.at = now + pauses[leftover.tries.min(pauses.len() - 1)];
+        leftover.tries = leftover.tries.saturating_add(1);
+        self.leftovers.push(leftover);
     }
 
     /// Another device changed or sent a copy that was made past the store.
@@ -2488,17 +2642,15 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Makes one step of what the window waits for. The hub hears what came meanwhile before the next.
-    async fn go_on(&mut self, compose: ComposeId) {
+    /// What was put in the outbox by it: its window stays until that was heard ([`Self::hear_once_more`]).
+    async fn go_on(&mut self, compose: ComposeId) -> Option<Queued> {
         let patience = self.config.text_patience;
-        let Some(window) = self.windows.get_mut(&compose) else {
-            return;
-        };
-        let Some(after) = window.after else {
-            return;
-        };
+        let window = self.windows.get_mut(&compose)?;
+        let after = window.after?;
         if window.dirty {
             window.text_by = Some(Instant::now() + patience);
-            return self.emit(WritingEvent::ContentWanted { compose });
+            self.emit(WritingEvent::ContentWanted { compose });
+            return None;
         }
         window.text_by = None;
         if let After::Send { anyway } = after {
@@ -2507,11 +2659,9 @@ impl<M: Mailbox> Hub<M> {
         let is_unsaved = window.unsaved && window.length != Length::NotKept;
         if is_unsaved && window.has_more_than_store() && self.keep(compose).await.is_ok() {
             // That took its time: whatever was typed meanwhile is heard before the window goes.
-            return;
+            return None;
         }
-        let Some(window) = self.windows.get_mut(&compose) else {
-            return;
-        };
+        let window = self.windows.get_mut(&compose)?;
         window.after = None;
         match after {
             After::Send { .. } => {}
@@ -2520,7 +2670,7 @@ impl<M: Mailbox> Hub<M> {
             After::NoAccount => {
                 let account = window.draft.from.account;
                 if self.own(account).is_some() {
-                    return;
+                    return None;
                 }
                 match self.keep(compose).await {
                     Ok(()) => self.close_window(compose, Closed::NoAccount),
@@ -2529,6 +2679,7 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
         }
+        None
     }
 
     /// The newest text was asked for and the interface does not give it. The window stays with it, unless it is
@@ -2554,7 +2705,7 @@ impl<M: Mailbox> Hub<M> {
 
     /// One step of sending: what can be refused or asked is so at once, then the files are waited for, then it
     /// is written down, and when nothing came in between it goes to the outbox.
-    async fn send_on(&mut self, compose: ComposeId, anyway: bool) {
+    async fn send_on(&mut self, compose: ComposeId, anyway: bool) -> Option<Queued> {
         let refused = if let Some(blocker) = self.blocker(compose) {
             Some(WritingEvent::Blocked { compose, blocker })
         } else {
@@ -2562,9 +2713,7 @@ impl<M: Mailbox> Hub<M> {
                 .filter(|_| !anyway)
                 .map(|question| WritingEvent::Asked { compose, question })
         };
-        let Some(window) = self.windows.get(&compose) else {
-            return;
-        };
+        let window = self.windows.get(&compose)?;
         let refused = refused.or_else(|| {
             // It was removed, and the mail has not gone to another yet.
             let is_gone = self.own(window.draft.from.account).is_none();
@@ -2573,12 +2722,11 @@ impl<M: Mailbox> Hub<M> {
                 blocker: SendBlocker::NotKept(Problem::no_account()),
             })
         });
-        let Some(window) = self.windows.get_mut(&compose) else {
-            return;
-        };
+        let window = self.windows.get_mut(&compose)?;
         if let Some(refused) = refused {
             window.after = None;
-            return self.emit(refused);
+            self.emit(refused);
+            return None;
         }
         if !window.is_checked {
             window.is_checked = true;
@@ -2586,18 +2734,18 @@ impl<M: Mailbox> Hub<M> {
             window.unsaved = true;
         }
         if window.is_copying() {
-            return;
+            return None;
         }
         let queued = if window.unsaved {
             match self.keep(compose).await {
-                Ok(()) => return,
+                Ok(()) => return None,
                 Err(problem) => Err(problem),
             }
         } else {
             self.queue(compose).await
         };
         match queued {
-            Ok(id) => self.close_window(compose, Closed::Sending(id)),
+            Ok(queued) => Some(queued),
             Err(problem) => {
                 if let Some(window) = self.windows.get_mut(&compose) {
                     window.after = None;
@@ -2606,6 +2754,7 @@ impl<M: Mailbox> Hub<M> {
                     compose,
                     blocker: SendBlocker::NotKept(problem),
                 });
+                None
             }
         }
     }
@@ -2659,8 +2808,8 @@ impl<M: Mailbox> Hub<M> {
         failed.map(|file| SendBlocker::File { file })
     }
 
-    /// Takes the pictures out that the text no longer shows, and puts the mail in the outbox.
-    async fn queue(&mut self, compose: ComposeId) -> Result<DraftId, Problem> {
+    /// Puts the mail in the outbox, to go without the pictures that the text no longer shows.
+    async fn queue(&mut self, compose: ComposeId) -> Result<Queued, Problem> {
         let Some((id, draft)) = self
             .windows
             .get(&compose)
@@ -2683,16 +2832,13 @@ impl<M: Mailbox> Hub<M> {
         })
         .await
         .ok_or_else(stopped_problem)?;
-        for file in unused {
-            self.store
-                .drop_draft_file(file)
-                .await
-                .map_err(|error| Problem::from_store(&error))?;
-            self.stop_file(id, file);
-        }
         self.reload(id).await;
-        self.put_in_outbox(id).await?;
-        Ok(id)
+        self.put_in_outbox(id, &unused).await?;
+        Ok(Queued {
+            compose,
+            draft: id,
+            unused,
+        })
     }
 
     /// Takes the window away; whatever is still copied for it is stopped.
@@ -2925,11 +3071,12 @@ impl<M: Mailbox> Hub<M> {
             Report::PastStore(compose, problem, result) => {
                 self.past_ended(compose, problem, *result);
             }
-            Report::PastDropped(account, subject, result) => match result {
-                Ok(None) => self.wrote(account, DISCARDED),
-                Ok(Some(change)) => self.past_changed(subject, change),
+            Report::PastDropped(leftover, result) => match result {
+                Ok(None) => self.wrote(leftover.past.account, DISCARDED),
+                Ok(Some(change)) => self.past_changed(leftover.subject, change),
                 Err(error) => {
                     tracing::warn!(%error, "a second copy of a draft is still in Drafts");
+                    self.put_off_leftover(*leftover, Instant::now());
                 }
             },
             Report::SignaturePicture(signature, picture) => {
@@ -3130,6 +3277,7 @@ impl<M: Mailbox> Hub<M> {
             .flat_map(|window| [window.save_at, window.text_by])
             .flatten()
             .chain(self.parcels.values().filter_map(|parcel| parcel.wake(now)))
+            .chain(self.leftovers.iter().map(|leftover| leftover.at))
             .chain(self.read_again_at)
             .chain(self.stop_at)
             // What was due at `now` was done; what could not be waits for something else.

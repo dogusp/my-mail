@@ -243,6 +243,18 @@ pub(crate) fn reason(reason: ProblemReason) -> &'static str {
         ProblemReason::NotAllowed => {
             "This account doesn't let my-mail do that: your organisation decides it."
         }
+        ProblemReason::PermissionMissing => {
+            "my-mail needs one more permission for this. Sign in again and allow what is asked."
+        }
+        ProblemReason::ApiDisabled => {
+            "The Gmail API is off. Press Enable on its page at Google, wait a minute, then try again."
+        }
+        ProblemReason::PrivateServer => {
+            "Your mail server can't be reached safely from this network. my-mail tries again by itself; another network may help."
+        }
+        ProblemReason::NotSecure => {
+            "There is no secure connection to your mail server, so nothing was sent. Try again later, or in another network."
+        }
         ProblemReason::NoProposals => {
             "The organiser takes no other time for this meeting. You can still answer it."
         }

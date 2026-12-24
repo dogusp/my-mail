@@ -56,6 +56,8 @@ crates/
   spell/                   spell checking with the dictionaries of the system (built, §9.7)
   compose/                 writing mail: drafts, recipients, bodies, quotes, signatures and the rules
                            of the outbox; no I/O (built, §8.1)
+  system/                  what is asked of the operating system: folders, private files, and on Windows and
+                           macOS links, file dialogs and notifications (§9.17)
   core/                    the facade the bridge talks to: commands in, events out
 app/
   src/                     main.rs, cxx-qt bridge objects and models
@@ -407,7 +409,12 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
   property of the message: writing one is a second request that can fail alone, and another client moving
   the message would leave it behind). While my-mail runs, or at its next start, the message goes back to the
   Inbox, unread and on top. Moved out of Snoozed by anybody, it is not snoozed any more. The price: another
-  computer's my-mail shows the folder but does not wake what was snoozed here.
+  computer's my-mail shows the folder but does not wake what was snoozed here. A server can give a message another id without anybody
+  hearing of it, so a snooze also notes by what the message is known again (`Message-ID`, date and size, migration 22): when the id dies, the
+  time waits, and the message takes it up again under its new id. A time is never dropped in silence.
+  Nothing lies in the Snoozed folder without a time that wakes it, whatever failed, was undone or tried again: a message that could not
+  leave it has its time back, at once when that has passed, and when it was the waking that failed, the user is told and it is tried again a day later.
+  A snooze that is tried again after its time leaves the message where it is.
 
 **How the Graph client writes** (`crates/graph`, 2026-12-22; M4 and M5). Checked that day against
 Microsoft's pages for each call below; no live run yet (`tests/live_write.rs` waits for the test
@@ -481,7 +488,7 @@ accounts).
 - *Categories* cannot be renamed on the server (only recoloured). *Automatic replies* are read whole;
   a change sends only what changed, and the rest stays (`user-update-mailboxsettings`, read 2026-12-23). Times go as local time and zone.
 
-**Changes on their way** (`crates/store/src/actions/`, `crates/sync/src/changes.rs`, 2026-12-22; M4).
+**Changes on their way** (`crates/store/src/actions/`, `crates/provider/src/graph/changes.rs`, 2026-12-22; M4).
 What the user does is applied to the store at once, kept there until the server has it, and taken back
 with a reason when it refuses. No live run yet: it is tested against a fake mailbox, with random mixes of
 actions, undo, pages, failures and restarts that must end with both sides equal.
@@ -525,8 +532,11 @@ actions, undo, pages, failures and restarts that must end with both sides equal.
 - *Folders and categories* are kept the same way: a new folder has a provisional id and can be
   used at once; moves into it wait until the server has it.
 - *Failures.* No connection, throttling and a sign-in to renew are not failures: the change waits, for
-  days if need be. A server fault is tried again with growing pauses (30 s first) and given up after a while,
-  except where the outcome is unknown: then it is asked for as long as it takes. A refusal
+  days if need be. A change the server did not do is tried again with growing pauses (30 s first) and given up after five times,
+  whatever the server said, an OK included. Work of any kind that ends without a report (the server busy or away) is no try. When a report can't say what became of it, it is asked for and sent up to ten times without
+  a pause of its own first. A report that carries `stopped` (the server was busy or away) counts for nothing, however often: its changes wait
+  until the server said to come back. A move the server says it did, and the new folder never names, is asked for as well; when the message is still
+  where it was, the step says so. A refusal
   (`FailureReason`) takes the change back. The step tells it once, when nothing of it is on its way.
 - *Try again* does each part again whose own reason can pass, whatever the step's most common one is, and
   tells the others again. A deletion for good is tried again only on what is still in the folder, and that
@@ -870,7 +880,8 @@ server did it or not.
   power cut it is asked about, not repeated), what is being written, answers to invitations and
   automatic replies that are not on the server yet, and the account writes that go with a keyring write (adding,
   confirming, marking or unmarking a removal, deleting), so that one cannot be undone and the other
-  kept; foreign keys on, a 5 s busy timeout,
+  kept. Where a file system allows no WAL, everything runs with `EXTRA`. SQLite is the one we build in, and at least
+  3.53, or the store does not open; foreign keys on, a 5 s busy timeout,
   SQLite's defensive mode and an untrusted schema. The schema version is `PRAGMA user_version`
   and `PRAGMA application_id` marks the file as ours ("myML"); each migration runs in its own
   transaction with the version it sets. A file that is not SQLite or is damaged, another
@@ -941,7 +952,7 @@ server did it or not.
     across folders (`WHERE flag = 1`, the Flagged favourite, by the day it is due, what has none last). The tests check every query's plan
     (`EXPLAIN QUERY PLAN`): no window sorts in a temporary B-tree, keys turn into index seeks, and
     the count of a whole list reads one index in order.
-- **Sync state.** `folder_list_sync` (per account) and `message_sync` (per folder) keep the delta
+- **Sync state.** `folder_list_sync` (per account) and `message_sync` (per folder; `mailbox_sync`, per account, where a mailbox has one cursor, a pass of which deletes nothing) keep the delta
   cursor (opaque text, `next` while a round is in progress, `done` when it ended), the time the last
   round ended, and whether a **full pass** is open. A page is applied in one transaction with the
   cursor it ends at, so a crash between pages resumes at the next page. A full pass (the first
@@ -958,6 +969,10 @@ server did it or not.
   "Try again" and the failures; `read_marks`, `snoozes` (by Graph id, so a row that comes back is still
   snoozed), `snoozed_folders`, `recent_folders`. `messages` got the days of its flag and `message_categories`,
   which nothing had asked for before, so the migration opens a full pass in every folder that was synced.
+  Migration 22 added how often a message in doubt was looked for in vain (`looks`: after ten times what the user did to it is given up and told;
+  a server that fails to say gives no answer, and that never counts), where the server last had what it says it moved (`came_from`), and which
+  was the newest row when one got its id (`named_after`): of two rows with the same facts, the older one can be the same mail when it got its id
+  later (`ids.rs`).
   Migration 12 added what a deletion for good rests on (`bin`, `was_bin`, `seen_in`, `seen_bin`) and
   `folders.made_here`; deletions waiting from before it are called off, because nobody had noted it.
 - **Counts.** A folder's counts are counted here (from `messages`) once its messages are synced
@@ -1314,7 +1329,7 @@ carries the engine's questions there and the answers back.
 | --- | --- |
 | `bridge/mail_page.rs` | The messages that can be shown (`publish` gives a name for QML, and dropping it takes the page away), their loads, `judge` (may this request go on?) and `answer` (what with?). |
 | `bridge/mail_body.rs`, `mail_view.rs` | The state of one view (`MailBody` in QML): empty, loading, shown or failed, the reason in words, which address the engine may go to, which links are reported. |
-| `bridge/mail_engine.rs`, `shims/mail_view.*` | The profile, the interceptor, the scheme handler, the settings, the sandbox check. |
+| `bridge/mail_engine.rs`, `shims/mail_view.*`, `shims/mail_sandbox*` | The profile, the interceptor, the scheme handler, the settings; the sandbox check, one file for each system. |
 | `crates/pictures` | Fetches remote pictures: HTTPS only, public addresses only (checked after the name is resolved and at each redirect), no cookies, no referrer, a neutral `User-Agent`, 20 MiB, 30 s, 8 at once; the bytes must be a PNG, JPEG, GIF, WebP or BMP of at most 64 megapixels. |
 
 **One load, one address.** Each time a page is shown it gets an address of its own
@@ -1328,7 +1343,7 @@ left gets nothing. Nothing is cached, so the same Content-ID in the next message
 | **The engine has no network.** It runs with `--host-resolver-rules="MAP * ~NOTFOUND"`; an allowed picture's request is redirected to an address of ours and answered with bytes that `crates/pictures` fetched | An interceptor is not enough: `<link rel="preconnect">` opens a connection without asking it (measured), for a host name and for an IP address. It also keeps cookies, `User-Agent`, TLS and the check for private addresses in our hands, and every picture is checked before Chromium decodes it. |
 | Everything is refused in two places at least: by the sanitiser, and by the engine's settings, the page's policy, the interceptor and the navigation handler | Neither depends on the other. The tests show the hostile corpus unsanitised too. |
 | `main` sets the engine's environment before any thread starts (`web_engine.rs`) and removes `QTWEBENGINE_DISABLE_SANDBOX` and `QTWEBENGINE_REMOTE_DEBUGGING`; an engine whose environment is not ours is not started | Chromium takes its switches from there, the user's as well. `LaunchEnvironment` gives the user's values back to what my-mail starts. |
-| Without a sandbox no HTML is shown, and the view says why | Chromium's sandbox needs unprivileged user namespaces, which some systems forbid. It would end the application; so it is tried first in a short-lived child. |
+| Without a sandbox no HTML is shown, and the view says why | Chromium's sandbox needs unprivileged user namespaces, which some systems forbid. It would end the application; so it is tried first in a short-lived child. On Windows the child is our own program with the token and the job the engine uses, suspended, and what Windows then says of its rights counts; on macOS it is a system tool under Seatbelt that must fail to read a file. The answer is never "yes" because of the system's name. |
 | The engine starts with the first HTML message; the library is linked | Linking costs 11 MB and 10 to 20 ms at the start; the engine's processes come later, and only for who needs them. |
 | As high as the message up to `maximumHeight` (the window's height), then it scrolls inside | Every 1000 px of view cost about 7 MB of memory at 900 px wide (measured offscreen), and textures end at 16 384 px. In a view no higher than the window, Tab and find bring what they reach on screen by themselves. At either end, and when the message fits, the wheel goes on to the pane (the shim decides it, the engine would keep it); `scrollPage` lets the pane's keys do the same. `scrollTo` goes to a place, for a screen reader: the engine only moves by a distance and answers later, so one move is made at a time and checked when it has ended. |
 | The engine is asked for the height with a view of one pixel, and nudged by a pixel when pictures have come | It never says less than its view's height, and tells a new size only with a new size of the view. |
@@ -1821,18 +1836,22 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `read_marks` | `changes` | "Mark all as read" waits for mail that is still to come in; nobody else knows that wish. |
 | `meeting_answers` | `changes` | An answer, its comment and the time it proposes, until the server has confirmed it; also when it was sent and nobody knows whether it arrived. |
 | `automatic_replies` | `changes`, when there is `unsaved` | What the user wrote and has not saved, or what could not be saved. `known` is the server's; `turned_off` only serves the Undo of "Turn off", which the user did on purpose. |
-| `drafts`, `draft_files` | `changes`, one for each draft that differs from the server's | See *Drafts* above. The files under `drafts/` are copies that belong to them. |
+| `drafts`, `draft_files`, `draft_answers` | `changes`, one for each draft that differs from the server's | See *Drafts* above. The files under `drafts/` are copies that belong to them. |
 | `drafts_to_list` | no | Which drafts' rows in Drafts are to be written again; the drafts themselves are counted above. |
 | `outbox` | `unsent` | Mail that would never be sent. |
-| `snoozes` | `snoozed` | Only my-mail knows when a message comes back. Counted when the server has it in the Snoozed folder; before that the snooze is a step, and when that is lost the message is where it was. |
+| `snoozes` | `snoozed` | Only my-mail knows when a message comes back. Counted when the server has it in the Snoozed folder, and not when it waits to be deleted for good; before that the snooze is a step, and when that is lost the message is where it was. |
 | `snoozed_folders` | no | Which folder is the Snoozed one; found again by its name. |
 | `accounts`, `account_addresses` | no | From the sign-in. The name, colour, place and "Focused/Other" (`sorts_focused`) of an account are how it is shown. The keyring's token is replaced by signing in. |
 | `folders`, `messages`, `recipients`, `message_categories`, `message_shadows`, `message_arrivals`, `missing_messages` | no | The server's mail, or what it said last. |
-| `folder_list_sync`, `message_sync`, `sync_passes` | no | How far the reading is. |
+| `folder_list_sync`, `message_sync`, `mailbox_sync`, `mailbox_missing`, `sync_passes` | no | How far the reading is. |
 | `contents`, `loose_contents`, `message_bodies`, `message_attachments`, `space_freed` | no | Text and files kept for offline (with `bodies/`): the server has them. |
 | `agendas`, `agenda_events`, `agenda_series` | no | The server's calendar. |
 | `search_documents`, `search_index`, `search_categories`, `search_prints`, `search_queue` | no | Made from the mail. |
 | `step_changes` | no | What Undo and "Try again" go by. What was done is on the server; what was not is counted above. |
+| `account_servers` | no | Which mail servers the account has. They are found or typed again when it is added again. |
+| `account_dav_servers`, `account_dav_hosts` | no | Where its calendars and contacts are, and the further hosts the user agreed to. Found or typed again as well. |
+| `account_capabilities`, `account_permissions` | no | What the servers announced or the user permitted; asked again. |
+| `confirmed_folders` | no | Which folder is which, where the server doesn't say. my-mail asks again. |
 | `favourite_folders`, `collapsed_accounts`, `collapsed_folders`, `recent_folders` | no | How the folder pane looks. |
 | `picture_senders` | no | Whose pictures are always shown. Without it they are blocked again, which is the safe side, and one click allows them. |
 | `signature_choices` | no | Which signature an account starts with. The signatures stay. |
@@ -2650,7 +2669,7 @@ in the text, its undo or its HTML.
 focus; a field that acts when it is left (recipients become chips, a folder's new name is taken) asks
 `FieldMenu.taken` first.
 
-**Spelling** (2026-12-22). `crates/spell` reads the Hunspell dictionaries that are on the computer and nothing leaves
+**Spelling** (2026-12-22; on Windows and macOS the system's own checker, §9.17). `crates/spell` reads the Hunspell dictionaries that are on the computer and nothing leaves
 it. It has one thread, which reads dictionaries (when something is first written; they are let go after ten minutes
 without a question), checks and suggests; Qt's thread only sends it text.
 - *The crate* is `spellbook` 0.4 (MPL-2.0, by the developers of the Helix editor), a Rust port of Nuspell without C or
@@ -3063,7 +3082,7 @@ account does, its mail is under Focused.
 | --- | --- |
 | `Query` | `On` again. |
 | `Open { account }`, `Close` | The page shows this account. It is read now. Answered with `Page`, again whenever something of it changes. |
-| `Edit { account, form }` | The form as it is now, after every change. It is kept, also over a restart, until it is saved or discarded. |
+| `Edit { account, before, form }` | The user changed the form from `before`, as it was on the page, to `form`. Only what differs is the user's change; where a reading came in between, the rest is what was read, and `Page` has both with a new `revision` (2026-12-23). It is kept, also over a restart, until it is saved or discarded. |
 | `Discard { account }` | Back to what Microsoft has. |
 | `Save { account }` | "Turn on", "Save changes", and "Off". What cannot be sent is said in `Page::mistake` and nothing is sent. |
 | `TryAgain { account }` | Reads again, or saves again when that failed. |
@@ -3130,15 +3149,15 @@ unfolds up to 100 of one, the newest. `total`, `unread`, `people` (up to three, 
   sign-in or connection asks again what hangs.
   *A change without an answer* may have been made. One mechanism for saving, turning off and Undo: what was sent is kept, they are read, and what is read
   decides (compared by its meaning, as Exchange writes HTML and times in its own way): made, it is told as any other; not made, it is told as failed, and looked at
-  once more after two minutes, as a server may be slow. Until then the page is `in_doubt` and claims neither. Every reading is judged against all changes that are still open, not the last alone: where the old text was saved again after a new one and neither was answered, a server that has the new one does not have the old one. Another time, audience or switch than asked for is not made; only a text that nobody here knows leaves it open, until the user decides. A refusal (`4xx`, no
+  once more after two minutes, as a server may be slow. Until then the page is `in_doubt` and claims neither. Every reading is judged against all changes that are still open, not the last alone: where the old text was saved again after a new one and neither was answered, a server that has the new one does not have the old one. Another time, audience or switch than asked for is not made; only a text that nobody here knows leaves it open, until the user decides, and so does "Nobody" outside where more was asked for: the organisation may have cut it, or another device chose it since, and only the answer to a save tells the two apart (2026-12-23). Where other changes without an answer explain together all that is there, it is not made. A refusal (`4xx`, no
   connection, no sign-in) is told at once. *What the user did last wins*: a new change ends every older one that was
   not saved, one asked for while another is on its way is sent after it (the last alone), and "Try again" sends only a save that failed for sure and is the last thing asked for. A failed reading in the background leaves a page that was read since it opened as it is: somebody may be writing. Discard ends what waits; what is on its way cannot be called back, and what became of it is looked for as ever. Removing an account ends what waits and what is on its way.
   *All of this is one pure state machine* (`replies/course.rs`, 2026-12-23): what the server is known to have and every change it may have beside that, the user's last wish, and what is on its way. The page, the toasts and every request follow from it; the hub only carries them out. A property test runs it in random orders against a model of the server.
   *Only what the user changed is sent* (2026-12-23): turning off and Undo send whether they go out and when, a save the parts changed in the form. The rest
   may be up to 30 minutes old here, and sending it would undo what another device wrote since. Microsoft documents that what is left out keeps its value
   (<https://learn.microsoft.com/graph/api/user-update-mailboxsettings>), and its first example sends the status and the times alone; the live test asks whether that is so for each part.
-  A draft remembers what the user changed; the rest of the form follows the server. An answer that has not all parts is not taken for the whole: they are read. An answer that says "done" and has the times or the audience as
-  they were is told as failed; a text in it is taken as it is there, for Exchange writes texts in its own way.
+  A draft remembers what the user changed; the rest of the form follows the server. The start and the end are apart in that: where the user changed one, another device's other end stays, and they are sent together, as the server takes them (2026-12-23). Whether they go out, and the zone, are changes of both. An answer that has not all parts is not taken for the whole: they are read. An answer that says "done" and has the times or the audience as
+  they were is told as failed (for turning off and Undo only on or off counts, as in a reading); a text in it is taken as it is there, for Exchange writes texts in its own way.
   *When my-mail quits* (2026-12-23), what is on its way is waited for for at most 2 s, and what still waits for that is not sent any more: a change that goes out while the window closes could fail without anybody being told. A form stays kept and is there, not saved, at the next start; turning off that still waited is not done, and the reminder says at the next start that they are on. What was open is not kept either: they are read at the start.
   A page whose account is not here (yet) is told so, and told again when it comes.
   Times are sent as UTC moments, computed with this computer's zone rules, because Microsoft knows zones by Windows' names; the zone that was
@@ -3154,7 +3173,15 @@ unfolds up to 100 of one, the newest. `total`, `unread`, `people` (up to three, 
   every start is its own, as before.
 - **After a crash.** While it runs, my-mail holds a lock and a note (`$XDG_STATE_HOME/my-mail/`, readable by the user alone) with the ids of what is open and
   nothing else. A note without an end is a crash or a power cut. A signal handler writes the number and the time, and lets the signal go on, so the
-  system's own report is made as before. Nothing is sent anywhere.
+  system's own report is made as before. Nothing is sent anywhere. On Windows it is the filter for unhandled exceptions, and the number is the
+  exception's code. A process that breaks down may not open a file there, so the note is open from the start and marked to be deleted at the end,
+  which only a crash takes back. What Windows ends without asking (`__fastfail`, a corrupted heap) leaves no code; the next start still
+  sees that the run did not end.
+- **The system's own reports of a crash** are the user's setting, not ours: what is kept or sent is decided in Windows and macOS, and my-mail itself sends
+  nothing. On Windows my-mail asks for its reports without the heap (`WerSetFlags`), where open messages and tokens are; the stack stays in them, and
+  the engine's processes, which are not ours to ask for, make theirs as Windows does for every program. On macOS a report has the stack's calls and the
+  processor's state and never the heap, and on Linux there is no dump (`core_dumps.rs`), so both are left as they are. The helpers, which hold keys, leave no
+  report at all (`crates/confine`).
 - **Starting twice** ends with `CoreError::HandedOver`, which the application takes for success; `NotAnswering` when the running one owns the name
   and does not answer within its time: opening the same database beside it would be worse.
 - **Links in a message** that are `mailto:` open the writing window (`Write`) and not the desktop. Files that are kept open without a connection.
@@ -3416,7 +3443,7 @@ in front, only the keys that work there.
 | `fromDay`, `fromTime`, `untilDay`, `untilTime`, `zoneText`, `dateProblem` | `QString` properties | As written on the buttons, and what is wrong with them. |
 | `day`, `times`, `zones` | objects | `RepliesDay`, `RepliesTimes`, `RepliesZones`. |
 | `textNames`, `text`, `selectText(index)` | `QStringList` property, `int` property, invokable | Whose text is edited: none for a personal account, which has one text. |
-| `html`, `setHtml(text)`, `contentReplaced()` | `QString` property, invokable, signal | The text. The editor loads it when `contentReplaced` says so and never after its own change. What is typed at that moment stands, and is handed over (`setHtml`), which is taken whatever the page shows. |
+| `html`, `setHtml(text)`, `contentReplaced()` | `QString` property, invokable, signal | The text. The editor loads it when `contentReplaced` says so and never after its own change, nor when a reading changed only something else (2026-12-23); where another device changed this text, the caret stays at its place. What is typed at that moment stands, and is handed over (`setHtml`), which is taken whatever the page shows. |
 | `leaving()` | signal | Another account comes now: the editor hands over what was typed (`setHtml`) before that. |
 | `audience`, `setAudience(index)`, `unheardText` | `int` property, invokable, `QString` property | Anyone, only contacts, nobody; the sentence in place of the text when nobody gets it. |
 | `canCopyOther`, `copyOther()` | `bool` property, invokable | The organisation's text for everyone else. |
@@ -3502,6 +3529,52 @@ chosen.
 empty space under the folders (-1), and an entry may have `available: false`: it is shown and cannot be used now. For a long conversation
 (`Shown::folded`, §9.11) `Reading` has the sentence of `ConversationLine`, a row for `ConversationMore` and the sentence of
 `ConversationMissing` (§9.5: `countText`, `moreText`, `missingText`), `orderText` with `turnRound()`, and `heading` for the date headings. `Messages` has `moreText` and `showMore(row)` (§9.3) for `ConversationListMore`, which stands under the last message shown.
+
+### 9.17 What is asked of the operating system
+
+Everything that is another thing on each system stands behind an interface that names none, with one file for each system behind it, chosen by
+`#[path]` at one place. Logic has no `cfg`. "Linux" stands for its relatives too: a file is chosen for Windows, for macOS, or for everything else.
+Neither Windows nor macOS counts as supported yet: my-mail has not run there.
+
+| What | Interface | Linux | Windows | macOS |
+| --- | --- | --- | --- | --- |
+| Folders | `my_mail_system::folders` | XDG | `%LOCALAPPDATA%\my-mail`: a database must not roam | `~/Library` |
+| Private folders and files | `my_mail_system::private` | modes 0700 and 0600 | rights for the user and the system, handed down, nothing taken from above | modes |
+| A file from the internet | `private::mark_from_the_internet` | no such note | `Zone.Identifier` | `com.apple.quarantine` |
+| Links and files | `core/src/accounts/portal/` | the `OpenURI` portal | `ShellExecuteExW` | `NSWorkspace` |
+| File dialogs | `core/src/chooser/` | the `FileChooser` portal | the system's, by `rfd` | the same |
+| Notifications | `core/src/notify/` (`server`, `center`) | portal or D-Bus | WinRT toasts; the installer registers name and icon | `UNUserNotificationCenter`, in a bundle only |
+| One my-mail | `core/src/app/instance/` | the name on the bus | a named pipe | a lock and a socket |
+| Links from outside | `core/src/app/`, `app/shims/links.h` | a start with the link, handed over | the same | Qt's `QFileOpenEvent`, `AppCommand::LinkArrived` |
+| Spelling | `crates/spell/src/here/`, `my_mail_system::speller` | Hunspell's files | `ISpellChecker` | `NSSpellChecker` |
+| Asked to end | `core/src/signals/` | SIGTERM, SIGINT | the console's events | as Linux |
+| The clock was set | `core/src/agenda/clock/` | `timerfd` | a look every 20 seconds | the same |
+| Light or dark, contrast, motion, accent | `core/src/appearance/`, `core/src/facts.rs` | the Settings portal | Qt | Qt |
+| The network | `core/src/accounts/network/`, `core/src/facts.rs` | the `NetworkMonitor` portal | Qt | Qt |
+| A crash | `app/shims/crash.h`, `core/src/app/crash_names/` | signals | exceptions | signals |
+| The engine's sandbox | `app/shims/mail_sandbox.h` | a user namespace | a restricted token in a job | Seatbelt |
+
+- **What Linux does over D-Bus stays in `core`**: it is safe Rust and belongs to what uses it. `crates/system` has what needs `unsafe`, which the
+  workspace forbids: it is refused there too, and allowed in the files that call Windows or Apple's frameworks, each with its reason. A build for Linux
+  has none of it.
+- **The pipe** has the user's id and the session's in its name. Only the user may open it, and whoever knocks makes sure that it is the user's before a word
+  is said. Another user can take the name first; then this user's starts don't find each other, and nothing is given away. That is accepted.
+- **What Qt knows of the system** (`app/shims/system_facts.cpp`) is told to the core, which decides what it means, by the same rules as the portals'
+  answers. The look is told before the window is made and waited for, so that the first frame is right. Qt's plugin for the network
+  (`networkinformation`) belongs into the packages for Windows and macOS; without it the network is unknown. A network that reaches only the computers
+  around is unknown too and not offline: companies often forbid the question by which Windows finds the internet, and mail would stop there.
+- **Only `https`, `http` and `mailto` are opened as links**, on every system: to `ShellExecuteExW` anything else may be a program.
+- **Programs among attachments** are known by one list for all systems (`core/src/reading/files.rs`), as a file is carried from one to another.
+- **One my-mail on macOS.** The system starts a bundle once and gives the running one its links as events, for which the bundle's `Info.plist` has to name
+  `mailto` (`CFBundleURLTypes`). A second one still starts from a terminal or from a copy of the bundle, and two would write to one database. So the
+  running one holds a lock (`running.lock`) in the folder for its state, which is the user's alone, and the kernel lets it go however my-mail ends; who
+  doesn't get it says at the socket beside it what it was started with. The lock decides and never the socket, which a crash leaves behind. macOS gives a link only once the
+  event loop runs, so a start by a link shows the main window as well as the writing window; Linux and Windows show the writing window alone.
+- **The systems' spell checkers** say what is a word and what was meant; everything else is ours, as with Hunspell's files (§9.7): what a word is, the
+  Turkish letters, the order of the suggestions, up to four languages at once and the user's words, which are not taught to the system. They don't say with which letters a language
+  is written, which is what tells a foreign word from a mistake: that comes from Unicode's lists (`icu_locale`, Unicode-3.0). `NSSpellChecker` is
+  asked on the main thread, a word at a time, as `AppKit` promises nothing for others; my-mail's thread waits for it, and the main thread never waits for that one.
+- **What is not real yet, and in no package before it is**, is listed in the plan of the ports.
 
 ## 10. Packaging
 

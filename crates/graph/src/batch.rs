@@ -258,7 +258,7 @@ impl<T: AccessTokens> GraphClient<T> {
             return Verdict::Outcome(PartOutcome::Failed(error));
         }
         let policy = self.inner.config.retry;
-        let backoff = policy.backoff(attempts, retry::jitter());
+        let backoff = retry::backoff(&policy, attempts);
         let wait = asked.map_or(backoff, |asked| asked.max(backoff));
         let throttled = retry::is_throttling(status);
         if throttled || asked.is_some() {

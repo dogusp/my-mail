@@ -275,7 +275,10 @@ async fn nobody_is_invited_on_a_guess() {
         fake.put("work", "b.ics", text("b", MINE));
         let known = Known::new();
         let changes = dav.changes(&at, None, &known).await.unwrap();
-        let there = dav.fetch::<Calendar>(&at, &changes.changed).await.unwrap();
+        let there = dav
+            .fetch::<Calendar>(&at, &changes.changed, &[], jiff::Timestamp::now())
+            .await
+            .unwrap();
         let meeting = there.items.iter().find(|item| item.uid() == "b").unwrap();
         let deleted = dav.delete(&homes, meeting, Telling::Nobody).await;
         assert_eq!(deleted.unwrap_err(), DavError::InvitationsUnknown);
@@ -394,7 +397,11 @@ async fn a_page_makes_no_event_unreadable() {
     let round = account.dav.changes(&account.at, None, &nothing).await;
     let round = round.unwrap();
     let fetch = async |entries: &[_]| -> Fetched<Calendar> {
-        account.dav.fetch(&account.at, entries).await.unwrap()
+        account
+            .dav
+            .fetch(&account.at, entries, &[], jiff::Timestamp::now())
+            .await
+            .unwrap()
     };
     account.fake.fail("REPORT", "", page(), 99);
     account.fake.fail("GET", "", page(), 99);
@@ -439,7 +446,10 @@ async fn a_page_makes_no_event_unreadable() {
     for method in ["REPORT", "GET", "PROPFIND"] {
         account.fake.fail(method, "", Fault::status(403), 99);
     }
-    let fetched = account.dav.fetch::<Calendar>(&account.at, &round.changed);
+    let fetched =
+        account
+            .dav
+            .fetch::<Calendar>(&account.at, &round.changed, &[], jiff::Timestamp::now());
     assert!(matches!(fetched.await.unwrap_err(), DavError::Forbidden(_)));
 
     // And in a round nothing is gone because of one.
@@ -546,7 +556,11 @@ async fn a_doubtful_password_is_not_shown_meanwhile() {
             href: format!("{}a.ics", at.href.as_str()).parse().unwrap(),
             listed: None,
         };
-        async move { dav.fetch::<Calendar>(&at, &[entry]).await.unwrap_err() }
+        async move {
+            dav.fetch::<Calendar>(&at, &[entry], &[], jiff::Timestamp::now())
+                .await
+                .unwrap_err()
+        }
     };
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(ask());
@@ -589,7 +603,11 @@ async fn a_changed_password_is_noticed_anywhere() {
         for number in 0..8 {
             let (dav, at) = (account.dav.clone(), account.at.clone());
             let entry = entries(number);
-            tasks.spawn(async move { dav.fetch::<Calendar>(&at, &[entry]).await.unwrap_err() });
+            tasks.spawn(async move {
+                dav.fetch::<Calendar>(&at, &[entry], &[], jiff::Timestamp::now())
+                    .await
+                    .unwrap_err()
+            });
         }
         for error in tasks.join_all().await {
             assert_eq!(error, DavError::SignInRefused);

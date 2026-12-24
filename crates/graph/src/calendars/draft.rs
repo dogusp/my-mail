@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::list::OnlineMeetingProvider;
@@ -74,7 +75,7 @@ impl TransactionId {
 }
 
 /// Somebody to invite, or a room. `Debug` shows no name and no address.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitee {
     /// Who.
     pub mailbox: Mailbox,
@@ -83,7 +84,7 @@ pub struct Invitee {
 }
 
 /// A new event. `Debug` shows none of its words.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventDraft {
     /// The title.
     pub subject: String,

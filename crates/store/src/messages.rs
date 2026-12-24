@@ -4,8 +4,8 @@
 //! A page of a folder's delta is applied in one transaction with the cursor it ends at (see
 //! `sync.rs`). A message is found again by its server id within its account, wherever it is: a
 //! message the server moved keeps its id there (Microsoft Graph's immutable ids), so its row moves
-//! with it and keeps its [`MessageId`]. When the server gives a moved message a new id, the old
-//! folder's delta removes it and the new folder's adds it, which is just as correct.
+//! with it and keeps its [`MessageId`]. When the server gives a moved message a new id and my-mail moved it, the row gets that
+//! id (`ids.rs`); when somebody else did, the old folder's delta removes it and the new folder's adds it.
 //!
 //! How the columns encode the model's enumerations (the migration's comment points here):
 //! `flag` 0 not flagged, 1 flagged, 2 complete; `importance` 0 low, 1 normal, 2 high;
@@ -24,9 +24,9 @@ use std::path::Path;
 
 use my_mail_model::{
     AccountId, CategoryName, ClaimedAddress, Classification, DeltaCursor, DisplayName, FlagStatus,
-    FolderId, FolderRole, Importance, MAX_RECIPIENTS, Mailbox, MeetingMessage, MessageId,
-    MessagePatch, MessageSummary, Preview, RemoteMessage, SUMMARY_RECIPIENTS, ServerId, Subject,
-    Timestamp,
+    FolderId, FolderRole, Importance, InternetId, MAX_RECIPIENTS, Mailbox, MeetingMessage,
+    MessageId, MessagePatch, MessageSummary, Preview, RemoteMessage, SUMMARY_RECIPIENTS, ServerId,
+    Subject, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
@@ -37,6 +37,7 @@ use crate::actions::{self, overlay};
 use crate::actions::{deletions, snooze};
 use crate::db::Db;
 use crate::folders;
+use crate::mailbox_sync;
 use crate::missing;
 use crate::sync::{self, Scope, SyncState};
 
@@ -55,6 +56,9 @@ pub enum MessageChange {
     /// The message is new in the folder, or changed: it is written as given (and moved here if
     /// the account held it in another folder).
     Upsert(RemoteMessage),
+    /// As [`Self::Upsert`], from a server that gives a message another id when it is moved: with the `Message-ID`, by which it is
+    /// found again.
+    UpsertNamed(RemoteMessage, Option<InternetId>),
     /// The message changed: the fields the patch carries are written over the stored ones. Only
     /// for a message stored in this folder. Any other is skipped ([`MessagesApplied::skipped`]):
     /// a patch is never a whole message, and it does not move one either, because what changed
@@ -109,6 +113,20 @@ pub struct MessagesApplied {
     /// Whether the page left messages the server has to be asked for
     /// ([`Work::Ask`](crate::Work::Ask)).
     pub asks: bool,
+}
+
+impl MessagesApplied {
+    /// Counts what became of a message a page has whole; `moved_from` gets the folder it was in.
+    fn count(&mut self, written: &Written, moved_from: &mut BTreeSet<FolderId>) {
+        match written {
+            Written::Added(id) => self.added.push(*id),
+            Written::Changed(id, from) => {
+                self.changed.push(*id);
+                moved_from.extend(*from);
+            }
+            Written::Deleted => {}
+        }
+    }
 }
 
 pub(crate) fn flag_to_column(flag: FlagStatus) -> i64 {
@@ -399,33 +417,39 @@ fn category_names(db: Db<'_>, id: i64) -> Result<Vec<CategoryName>, StoreError> 
 /// The message `server_id` of the account keyed `account` as the server last described it,
 /// with every stored recipient; `None` when it is not in `folder`.
 fn stored_remote(
-    connection: &Connection,
-    path: &Path,
+    db: Db<'_>,
     account: &str,
     folder: FolderId,
     server_id: &ServerId,
 ) -> Result<Option<RemoteMessage>, StoreError> {
+    let Some(id) = overlay::find(db, account, server_id.as_str())? else {
+        return Ok(None);
+    };
+    Ok(as_the_server_has_it(db, id)?
+        .filter(|(_, there)| *there == Some(folder))
+        .map(|(message, _)| message))
+}
+
+/// Message `id` as the server last described it, with every stored recipient, and the folder it has it in, when that is
+/// known.
+pub(crate) fn as_the_server_has_it(
+    db: Db<'_>,
+    id: i64,
+) -> Result<Option<(RemoteMessage, Option<FolderId>)>, StoreError> {
+    let (connection, path) = (db.connection, db.path);
     let sqlite = |error| StoreError::from_sqlite(path, error);
-    let raw = connection
-        .prepare_cached(&format!(
-            "SELECT {SUMMARY_COLUMNS} FROM messages m \
-             WHERE m.account_id = ?1 AND m.server_id = ?2 AND {} = ?3",
-            overlay::SERVER_FOLDER
-        ))
-        .map_err(sqlite)?
-        .query_row(
-            params![account, server_id.as_str(), folder.raw()],
-            RawRow::read,
-        )
-        .optional()
-        .map_err(sqlite)?;
+    let raw = db.first(
+        &format!("SELECT {SUMMARY_COLUMNS} FROM messages m WHERE m.id = ?1"),
+        [id],
+        RawRow::read,
+    )?;
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let db = Db::new(connection, path);
     let categories = category_names(db, raw.id)?;
     let shadow = overlay::shadow(db, raw.id)?;
     let mut stored = raw.into_summary(path, Vec::new(), 0, categories)?;
+    let mut there = Some(stored.folder);
     if let Some(shadow) = shadow {
         // Its last word, without what the user changed since.
         let State {
@@ -433,8 +457,9 @@ fn stored_remote(
             flag,
             focus,
             categories,
-            folder: _,
+            folder,
         } = shadow.state;
+        there = folder.and_then(FolderId::from_raw);
         let invalid = |column| db.invalid("message_shadows", column);
         stored.read = read;
         stored.flag = flag.status().ok_or_else(|| invalid("flag"))?;
@@ -481,7 +506,7 @@ fn stored_remote(
             }
         }
     }
-    Ok(Some(RemoteMessage {
+    let message = RemoteMessage {
         server_id: stored.server_id,
         conversation: stored.conversation,
         from: stored.from,
@@ -502,7 +527,8 @@ fn stored_remote(
         meeting: stored.meeting,
         classification: stored.classification,
         size: stored.size,
-    }))
+    };
+    Ok(Some((message, there)))
 }
 
 /// Which of `server_ids` are in `folder`.
@@ -553,6 +579,11 @@ fn remove(
     let Some(id) = id else {
         return Ok(None);
     };
+    if overlay::arriving(db, id)?.is_some() {
+        // It is here because the server said that it moved it, and no page has: this can be about the time before, or the move was not
+        // done. No other folder would name it again.
+        overlay::doubt(db, id)?;
+    }
     if overlay::left_its_folder(db, id)? {
         return Ok(None);
     }
@@ -565,17 +596,26 @@ pub(crate) fn delete(db: Db<'_>, id: i64) -> Result<Option<MessageId>, StoreErro
     Ok((deleted > 0).then(|| MessageId::from_raw(id)).flatten())
 }
 
-/// Where the message sync of `folder` stands.
+/// Where the message sync of `folder` stands: where its mailbox does, when that is followed as a whole.
 pub(crate) fn sync_state(
     connection: &Connection,
     path: &Path,
     folder: FolderId,
 ) -> Result<SyncState, StoreError> {
-    Ok(
-        sync::read(connection, path, Scope::Messages, &folder.raw())?
-            .map(|row| row.state)
-            .unwrap_or_default(),
-    )
+    let account: Option<String> = Db::new(connection, path).first(
+        "SELECT account_id FROM folders WHERE id = ?1",
+        [folder.raw()],
+        |row| row.get(0),
+    )?;
+    let of_mailbox = match account {
+        Some(account) => sync::read(connection, path, Scope::Mailbox, &account)?,
+        None => None,
+    };
+    let row = match of_mailbox {
+        Some(row) => Some(row),
+        None => sync::read(connection, path, Scope::Messages, &folder.raw())?,
+    };
+    Ok(row.map(|row| row.state).unwrap_or_default())
 }
 
 /// Starts the message sync of `folder` over (see `sync.rs`).
@@ -588,7 +628,8 @@ pub(crate) fn restart_sync(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite)?;
-    folders::require(&transaction, path, folder)?;
+    let account = folders::require(&transaction, path, folder)?.account;
+    mailbox_sync::forget(Db::new(&transaction, path), &account.to_string())?;
     sync::restart(&transaction, path, Scope::Messages, &folder.raw())?;
     transaction.commit().map_err(sqlite)
 }
@@ -614,31 +655,39 @@ pub(crate) fn apply(
     };
     let mut moved_from = BTreeSet::new();
     let account = folder.account.to_string();
+    mailbox_sync::forget(Db::new(&transaction, path), &account)?;
     for change in page.changes {
         match change {
-            MessageChange::Upsert(message) => {
-                missing::forget(&transaction, path, folder_id, &message.server_id)?;
-                let written = upsert(&transaction, path, &account, &folder, &message, pass)?;
-                match written {
-                    Written::Added(id) => applied.added.push(id),
-                    Written::Changed(id, from) => {
-                        applied.changed.push(id);
-                        if let Some(from) = from {
-                            moved_from.insert(from);
-                        }
-                    }
-                    Written::Deleted => {}
-                }
+            change @ (MessageChange::Upsert(_) | MessageChange::UpsertNamed(..)) => {
+                let (message, internet_id) = match change {
+                    MessageChange::UpsertNamed(message, internet_id) => (message, internet_id),
+                    MessageChange::Upsert(message) => (message, None),
+                    _ => continue,
+                };
+                let internet_id = internet_id.as_ref();
+                let db = Db::new(&transaction, path);
+                let written = write_whole(db, &account, &folder, &message, internet_id, pass)?;
+                applied.count(&written, &mut moved_from);
             }
             MessageChange::Update { server_id, patch } => {
-                let stored = stored_remote(&transaction, path, &account, folder_id, &server_id)?;
+                let db = Db::new(&transaction, path);
+                let stored = stored_remote(db, &account, folder_id, &server_id)?;
                 let Some(mut message) = stored else {
                     applied.skipped += 1;
                     continue;
                 };
                 patch.apply_to(&mut message);
+                let is_arriving = match overlay::find(db, &account, server_id.as_str())? {
+                    Some(id) => overlay::arriving(db, id)?.is_some(),
+                    None => false,
+                };
                 let written = upsert(&transaction, path, &account, &folder, &message, pass)?;
                 if let Written::Added(id) | Written::Changed(id, _) = written {
+                    if is_arriving {
+                        // It was moved here, and this is the first page to name it. What changed in it in its old folder, before the
+                        // cursor of this one, is in no page: it is asked for as a whole.
+                        overlay::doubt(db, id.raw())?;
+                    }
                     applied.changed.push(id);
                 }
             }
@@ -679,11 +728,7 @@ pub(crate) fn apply(
     if applied.completed_full_pass {
         applied.removed.extend(end_full_pass(db, folder_id, pass)?);
     }
-    applied.asks = db.exists(
-        "SELECT 1 FROM message_shadows INDEXED BY message_shadows_unsure \
-         WHERE unsure = 1 AND retry_at IS NULL",
-        [],
-    )?;
+    applied.asks = overlay::asks(db)?;
     moved_from.remove(&folder_id);
     applied.moved_from = moved_from.into_iter().collect();
     transaction.commit().map_err(sqlite)?;
@@ -699,11 +744,47 @@ pub(crate) fn apply(
     Ok(applied)
 }
 
+/// Writes a message a page of `folder` has whole, with its `Message-ID` when the server said it.
+pub(crate) fn write_whole(
+    db: Db<'_>,
+    account: &str,
+    folder: &my_mail_model::Folder,
+    message: &RemoteMessage,
+    internet_id: Option<&InternetId>,
+    pass: i64,
+) -> Result<Written, StoreError> {
+    missing::forget(db.connection, db.path, folder.id, &message.server_id)?;
+    let written = upsert(db.connection, db.path, account, folder, message, pass)?;
+    if let (Written::Added(id) | Written::Changed(id, _), Some(internet_id)) =
+        (&written, internet_id)
+    {
+        db.run(
+            "UPDATE messages SET internet_id = ?2 WHERE id = ?1 AND internet_id IS NOT ?2",
+            params![id.raw(), internet_id.as_str()],
+        )?;
+    }
+    if let Written::Added(id) = &written {
+        snooze::claim(db, id.raw())?;
+    }
+    Ok(written)
+}
+
 /// A full pass of `folder` ended: what it did not see is not there any more. A message the user is
 /// changing is asked for; the others go, and are answered.
 fn end_full_pass(db: Db<'_>, folder: FolderId, pass: i64) -> Result<Vec<MessageId>, StoreError> {
+    snooze::hand_over(db, folder.raw(), pass)?;
+    // One that was moved here, as the server said, and is not here: no other folder would name it again.
+    let not_arrived = db.all(
+        "SELECT m.id FROM message_arrivals AS a JOIN messages AS m ON m.id = a.message_id \
+         WHERE a.folder_id = ?1 AND m.sync_mark < ?2",
+        params![folder.raw(), pass],
+        |row| row.get::<_, i64>(0),
+    )?;
+    for id in not_arrived {
+        overlay::doubt(db, id)?;
+    }
     db.run(
-        "UPDATE message_shadows SET folder_id = NULL, unsure = 1 WHERE folder_id = ?1 \
+        "UPDATE message_shadows SET folder_id = NULL, unsure = 1, looks = 0 WHERE folder_id = ?1 \
          AND message_id IN (SELECT id FROM messages WHERE sync_mark < ?2)",
         params![folder.raw(), pass],
     )?;
@@ -939,7 +1020,7 @@ fn write_around(
         snooze::came_in(db, account, message.server_id.as_str(), id.raw())?;
         actions::mark_read_if_asked(db, id.raw(), folder.id.raw(), message)?;
     } else {
-        overlay::placed(db, id.raw())?;
+        overlay::named(db, id.raw(), folder.id.raw())?;
         overlay::settle(db, id.raw())?;
     }
     Ok(())

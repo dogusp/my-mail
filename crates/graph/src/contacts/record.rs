@@ -1,6 +1,7 @@
 //! A contact as Graph has it.
 
 use my_mail_model::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::card::{ContactCard, ContactField};
@@ -28,7 +29,7 @@ impl ContactId {
 }
 
 /// A contact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactRecord {
     /// Its id.
     pub id: ContactId,
@@ -41,9 +42,14 @@ pub struct ContactRecord {
     /// Fields that hold more than was read, or something that could not be. They are shown as far as they are
     /// known and cannot be changed: what is missing would be lost.
     pub in_part: Vec<ContactField>,
+    /// Groups whose names are written in another way than they are read, with two spaces for one: written back they stay so.
+    #[serde(default)]
+    pub(super) groups_as_written: Vec<String>,
     /// When it was made.
+    #[serde(with = "crate::stored::moment")]
     pub created: Option<Timestamp>,
     /// When it was changed last.
+    #[serde(with = "crate::stored::moment")]
     pub modified: Option<Timestamp>,
 }
 
@@ -67,7 +73,7 @@ pub(super) fn is_whole(contact: &Value) -> bool {
         .all(|field| contact.get(field.graph_name()).is_some())
 }
 
-pub(super) fn parse_contact(contact: &Value) -> Result<ContactRecord, &'static str> {
+pub(crate) fn parse_contact(contact: &Value) -> Result<ContactRecord, &'static str> {
     let object = contact
         .as_object()
         .ok_or("a contact in the answer is not an object")?;
@@ -77,6 +83,13 @@ pub(super) fn parse_contact(contact: &Value) -> Result<ContactRecord, &'static s
         .ok_or("a contact in the answer has no usable id")?;
     let time = |name: &str| contact[name].as_str().and_then(text::parse_timestamp);
     let (card, in_part) = ContactCard::read(object);
+    let groups = contact["categories"].as_array().into_iter().flatten();
+    let groups = groups.filter_map(Value::as_str);
+    let groups_as_written = groups
+        .filter(|name| !card.groups.iter().any(|group| group == name))
+        .take(card.groups.len())
+        .map(str::to_owned)
+        .collect();
     Ok(ContactRecord {
         id,
         change_key: contact["changeKey"]
@@ -87,6 +100,7 @@ pub(super) fn parse_contact(contact: &Value) -> Result<ContactRecord, &'static s
             .and_then(ContactFolderId::from_stored),
         card,
         in_part,
+        groups_as_written,
         created: time("createdDateTime"),
         modified: time("lastModifiedDateTime"),
     })

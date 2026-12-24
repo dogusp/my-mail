@@ -11,6 +11,7 @@ use std::fmt;
 
 use my_mail_model::Timestamp;
 use reqwest::header::HeaderValue;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -31,7 +32,7 @@ const AS_TEXT: HeaderValue = HeaderValue::from_static("outlook.body-content-type
 /// A message's body, as its writer or Exchange made it: untrusted, not sanitised.
 ///
 /// `Debug` shows its kind and size only.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyContent {
     /// HTML, to be sanitised before anything shows it.
     Html(String),

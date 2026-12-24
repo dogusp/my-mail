@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use my_mail_graph::MessageId as GraphMessageId;
 use my_mail_model::{AccountId, MessageId, ServerId, Timestamp};
 use my_mail_search::{Calendar, Field, Highlighter, Query};
 use my_mail_store::{FoundPerson, MAX_FOUND, MailQuery, SNIPPET_CHARS, Store, StoreError};
@@ -867,23 +866,22 @@ async fn fetch<M: Mailbox>(
     if let Some(message) = here.into_iter().flatten().next() {
         return Ok(message);
     }
-    let graph_id = GraphMessageId::from_stored(id.as_str()).ok_or_else(Problem::not_found)?;
     let client = clients
-        .get(account, mailbox)
+        .mailbox(account, mailbox)
         .map_err(|error| server::problem(&error, mailbox))?;
-    let record = client
-        .fetch_message(&graph_id)
+    let found = client
+        .message(id)
         .await
-        .map_err(|error| server::problem(&error, mailbox))?
+        .map_err(|error| server::problem(&error.into_error(), mailbox))?
         .ok_or_else(Problem::not_found)?;
-    let folder: ServerId = record
-        .folder_id
-        .as_ref()
-        .and_then(|folder| folder.as_str().parse().ok())
+    let place = found.place.ok_or_else(Problem::not_found)?;
+    let folders = store.folders(account).await.map_err(from_store)?;
+    let folder = folders
+        .into_iter()
+        .find(|folder| place.is_in(folder))
         .ok_or_else(Problem::not_found)?;
-    let message = my_mail_sync::remote_message(&record).ok_or_else(Problem::not_found)?;
     store
-        .keep_found_message(account, folder, message)
+        .keep_found_message(account, folder.server_id, found.message)
         .await
         .map_err(from_store)?
         .ok_or_else(Problem::not_found)

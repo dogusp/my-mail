@@ -74,6 +74,39 @@ impl ServerReply {
             .is_some_and(|code| codes.contains(&code))
     }
 
+    /// Whether the server is away or busy, which says nothing about what it was asked. A failure of its own (`SERVERBUG`,
+    /// `CORRUPTION`) or a limit can be about the one thing it was asked, and stay.
+    #[must_use]
+    pub fn means_later(&self) -> bool {
+        if self.has(&["UNAVAILABLE", "INUSE"]) {
+            return true;
+        }
+        // `ALERT` only says that the user should read it. Any other code says more than the words do.
+        if self.code.is_some() && !self.has(&["ALERT"]) {
+            return false;
+        }
+        let text = self.text.for_user().to_ascii_lowercase();
+        let later = [
+            "try again later",
+            "try later",
+            "retry later",
+            "temporarily unavailable",
+            "temporary failure",
+            "server unavailable",
+            "server is unavailable",
+            "service unavailable",
+            "server busy",
+            "server is busy",
+            "throttled",
+            // Exchange, while the mailbox behind it is away.
+            "authenticated but not connected",
+        ];
+        // A full mailbox does not pass by itself.
+        let stays = ["quota", "too large", "too big", "full"];
+        later.iter().any(|words| text.contains(words))
+            && !stays.iter().any(|word| text.contains(word))
+    }
+
     /// Whether the server has enough connections of this user. Few servers use the codes; what the
     /// others write is known well enough (Dovecot, Gmail, Exchange, Cyrus).
     pub(crate) fn means_too_many_connections(&self) -> bool {
@@ -290,6 +323,14 @@ pub enum ImapError {
         now: UidValidity,
     },
 
+    /// What was kept of the folder from the last time cannot be used: read it from the start.
+    #[error("what is known of the folder cannot be used any more")]
+    StartOver,
+
+    /// The caller does not know the folder yet. That says nothing about whether it is there: try again later.
+    #[error("the folder is not known here yet")]
+    NotReady,
+
     /// The folder's messages have no lasting numbers, so nothing can be kept in step with it.
     #[error("the server gives the messages of the folder no lasting numbers")]
     NoUids,
@@ -376,7 +417,7 @@ impl ImapError {
     /// Sorts a refusal by its code.
     pub(crate) fn refused(command: &'static str, line: &StatusLine) -> Self {
         let reply = ServerReply::new(command, line);
-        if reply.has(&["UNAVAILABLE", "SERVERBUG", "INUSE", "CORRUPTION", "LIMIT"]) {
+        if reply.means_later() || reply.has(&["SERVERBUG", "CORRUPTION", "LIMIT"]) {
             Self::Unavailable(reply)
         } else if reply.has(&["NONEXISTENT", "TRYCREATE"]) {
             Self::NotFound(reply)
@@ -435,10 +476,11 @@ impl ImapError {
             Self::Closed(_) | Self::Broken(_) | Self::Timeout | Self::Interrupted => {
                 ErrorKind::Offline
             }
-            Self::TooManyConnections(_) | Self::Unavailable(_) | Self::Incomplete => {
-                ErrorKind::ServiceUnavailable
-            }
-            Self::Renumbered { .. } => ErrorKind::FolderRenumbered,
+            Self::TooManyConnections(_)
+            | Self::Unavailable(_)
+            | Self::Incomplete
+            | Self::NotReady => ErrorKind::ServiceUnavailable,
+            Self::Renumbered { .. } | Self::StartOver => ErrorKind::FolderRenumbered,
             Self::NotFound(_) | Self::NoContent => ErrorKind::NotFound,
             Self::AccessDenied(_) | Self::ReadOnly => ErrorKind::AccessDenied,
             Self::QuotaExceeded(_) => ErrorKind::QuotaExceeded,
@@ -559,6 +601,30 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_server_is_known_by_its_code_or_its_words() {
+        let later =
+            |code, text| ServerReply::new("UID STORE", &line(Status::No, code, text)).means_later();
+        assert!(later(Some("UNAVAILABLE"), "") && later(Some("INUSE"), ""));
+        for text in [
+            "Please try again later.",
+            "Server Unavailable. 15",
+            "Request is throttled. Suggested Backoff Time: 9000 milliseconds",
+            "User is authenticated but not connected.",
+        ] {
+            assert!(later(None, text) && later(Some("ALERT"), text), "{text}");
+            let error = ImapError::refused("X", &line(Status::No, None, text));
+            assert_eq!(error.kind(), ErrorKind::ServiceUnavailable, "{text}");
+            assert!(!later(Some("CANNOT"), text), "{text}");
+        }
+        for code in ["SERVERBUG", "CORRUPTION", "LIMIT", "OVERQUOTA"] {
+            assert!(!later(Some(code), "try again later"), "{code}");
+        }
+        assert!(!later(None, "Not allowed"));
+        assert!(!later(None, "Mailbox is full, try again later"));
+        assert!(!later(None, "Quota exceeded, try again later"));
+    }
+
+    #[test]
     fn errors_have_words_and_kinds() {
         let unknown = ImapError::OutcomeUnknown(Arc::new(ImapError::Timeout));
         assert_eq!(unknown.kind(), ErrorKind::OutcomeUnknown);
@@ -584,5 +650,8 @@ mod tests {
         );
         assert_eq!(ImapError::Net(NetError::Timeout).kind(), ErrorKind::Offline);
         assert_eq!(ImapError::from(InvalidName).kind(), ErrorKind::Other);
+        // Neither may look like a folder that is gone.
+        assert_eq!(ImapError::StartOver.kind(), ErrorKind::FolderRenumbered);
+        assert_eq!(ImapError::NotReady.kind(), ErrorKind::ServiceUnavailable);
     }
 }

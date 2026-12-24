@@ -9,8 +9,9 @@ use crate::text::is_default_ignorable;
 /// The longest file name made, in bytes. Linux file systems take 255; the rest is left for what
 /// saving adds to a name (" (2)" when the file exists, a temporary suffix while it is written).
 pub const MAX_FILE_NAME_LEN: usize = 200;
-/// The longest extension kept whole when a name is cut, in bytes, without its dot.
-const MAX_EXTENSION_LEN: usize = 16;
+/// The longest extension kept whole when a name is cut, in bytes, without its dot: more than those of programs
+/// have (`searchconnector-ms`), as a file must not lose what tells that it is one.
+const MAX_EXTENSION_LEN: usize = 32;
 /// The name of a file whose own name leaves nothing to use.
 const UNNAMED: &str = "attachment";
 /// Names that mean a device on Windows, with any extension: a file called so cannot be made, opened or

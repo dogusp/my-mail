@@ -1,5 +1,5 @@
 //! Where each sync stands: the account's folder list (`folder_list_sync`) and each folder's
-//! messages (`message_sync`), on the store's thread.
+//! messages (`message_sync`) or those of the whole mailbox (`mailbox_sync`), on the store's thread.
 //!
 //! A sync runs in **rounds**. A round is one or more pages; each page is applied in one
 //! transaction together with the cursor it ends at ([`DeltaCursor`]): `Next` while the server
@@ -17,7 +17,7 @@
 //!
 //! **What the user changed** and the server does not have yet is safe from both: a page writes the
 //! server's side of such a message beside what is shown, and the end of a pass has it asked for
-//! instead of deleting it (`actions/overlay.rs`).
+//! instead of deleting it (`actions/overlay.rs`). A pass over a whole mailbox deletes nothing at all (`mailbox_sync.rs`).
 
 use std::path::Path;
 
@@ -48,26 +48,43 @@ impl SyncState {
     }
 }
 
-/// The two kinds of sync whose state is kept.
+/// The kinds of sync whose state is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     /// An account's folder list, keyed by the account's id (text).
     FolderList,
     /// A folder's messages, keyed by the folder's id (integer).
     Messages,
+    /// All messages of an account, keyed by its id (text).
+    Mailbox,
 }
+
+/// Where the reading of each folder stands, as a table: `folder_id`, `cursor`, `pass`, `pass_open`, `answered`, one row for every folder.
+/// It is where its mailbox stands when that is followed as a whole.
+///
+/// `answered` is the `sync_mark` of a message the server spoke of in an answer and not in a page. For a folder that is as good as the
+/// pass. For a mailbox it is not, while a full pass is under way: the pass may begin only after the answer, and a deletion in between is
+/// in no history. Unless the pass names the message, it is asked for once more.
+pub(crate) const OF_FOLDERS: &str = "(SELECT x.id AS folder_id, \
+     CASE WHEN b.account_id IS NULL THEN y.cursor ELSE b.cursor END AS cursor, \
+     CASE WHEN b.account_id IS NULL THEN y.pass ELSE b.pass END AS pass, \
+     CASE WHEN b.account_id IS NULL THEN y.pass_open ELSE b.pass_open END AS pass_open, \
+     CASE WHEN b.account_id IS NULL THEN y.pass ELSE b.pass - b.pass_open END AS answered \
+     FROM folders AS x LEFT JOIN mailbox_sync AS b ON b.account_id = x.account_id \
+     LEFT JOIN message_sync AS y ON y.folder_id = x.id)";
 
 impl Scope {
     const fn table(self) -> &'static str {
         match self {
             Self::FolderList => "folder_list_sync",
             Self::Messages => "message_sync",
+            Self::Mailbox => "mailbox_sync",
         }
     }
 
     const fn key_column(self) -> &'static str {
         match self {
-            Self::FolderList => "account_id",
+            Self::FolderList | Self::Mailbox => "account_id",
             Self::Messages => "folder_id",
         }
     }
@@ -270,7 +287,9 @@ mod tests {
         schema::migrate(&mut connection, Path::new(PATH), schema::MIGRATIONS).unwrap();
         connection
             .execute_batch(
-                "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
+                "INSERT INTO accounts (id, kind, tenant_id, object_id, address, display_name, registration_client_id, \
+                 registration_tenant_id, added_at, position, removal_pending, sorts_focused) \
+                 VALUES ('00000000-0000-4000-8000-000000000001', \
                  'work_or_school', '11111111-2222-4333-8444-555555555555', \
                  '11111111-2222-4333-8444-555555555556', 'user@example.com', 'User', NULL, NULL, \
                  0, 0, 0, 1); \

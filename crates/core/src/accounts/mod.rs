@@ -18,6 +18,7 @@
 //! - **the values** the interface receives and sends ([`view`]), and how errors become sign-in
 //!   states ([`failure`]).
 
+pub(crate) mod adding;
 mod failure;
 pub(crate) mod manager;
 pub(crate) mod network;
@@ -35,20 +36,25 @@ use my_mail_store::{Store, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
 
+pub use adding::{
+    AddingCommand, AddingState, CheckFailure, CheckStep, CheckSteps, ConfirmServers, FieldProblems,
+    PasswordCard, ServerFields, ServerName, ServerTrouble, TypedPassword, TypedServers,
+};
 pub(crate) use failure::error_details;
 pub use view::{
-    AccountAction, AccountSummary, AccountsProblem, LocalProblem, ParentWindow,
+    AccountAction, AccountSummary, AccountsProblem, KeyringState, LocalProblem, ParentWindow,
     RegistrationProblems, RemovalFacts, SignInFailure, SignInState, SignInTarget,
     check_registration, initials,
 };
 
 use self::manager::{Input, Manager};
 use self::ports::{Browser, Keyring, Portal, Records, Vault};
-use self::tokens::{Shared, TokenService};
+use self::tokens::{Shared, TokenService, Told};
 use crate::Settings;
 use crate::agenda;
 use crate::driver::{Daily, Work};
 use crate::event::EventSink;
+use crate::facts::SystemFacts;
 use crate::mail::clients::Clients;
 use crate::mail::{self, MailConfig};
 use crate::notify;
@@ -82,6 +88,8 @@ pub struct AccountsConfig {
     /// Where the portals are: `OpenURI`, which opens the sign-in page in the browser, and
     /// `NetworkMonitor`, which says when the connection is back.
     pub portal: Bus,
+    /// What the application tells of the network, where the system has no such portal.
+    pub facts: Option<SystemFacts>,
     /// How the identity platform is reached.
     pub auth: AuthConfig,
     /// How the accounts' mail is read; `None` reads none (accounts only, as some tests want it).
@@ -132,6 +140,13 @@ impl AccountsConfig {
         self.keyring = bus.clone();
         self.notifications = self.notifications.map(|_| bus.clone());
         self.portal = bus;
+        self
+    }
+
+    /// The same, with the network as the application tells it.
+    #[must_use]
+    pub fn with_facts(mut self, facts: SystemFacts) -> Self {
+        self.facts = Some(facts);
         self
     }
 
@@ -193,17 +208,17 @@ pub(crate) async fn open(
     let authenticator = Authenticator::new(&config.auth).map_err(AccountsError::Auth)?;
     let (connectivity, network) = watch::channel(Connectivity::Unknown);
     let (metered, is_metered) = watch::channel(false);
-    let (needs_sign_in, needs_receiver) = mpsc::unbounded_channel();
+    let (told, told_receiver) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared::new(
         authenticator,
         Arc::new(Keyring::new(config.keyring)),
         manager::writes_lock(),
-        needs_sign_in,
+        told,
     ));
     let mut opened = assemble(
         store.clone(),
         Arc::clone(&shared),
-        needs_receiver,
+        told_receiver,
         Portal::new(config.portal.clone()),
         network.clone(),
         events.clone(),
@@ -211,6 +226,7 @@ pub(crate) async fn open(
     )
     .await?;
     let portal = config.portal;
+    let facts = config.facts;
     let mut hubs = Vec::new();
     if let Some(mail) = config.mail {
         let around = Around {
@@ -228,7 +244,7 @@ pub(crate) async fn open(
     let manager = opened.run;
     // The network is followed while the manager runs, and no longer.
     opened.run = Box::pin(async move {
-        let follower = tokio::spawn(network::follow(portal, connectivity, metered));
+        let follower = tokio::spawn(network::follow(facts, portal, connectivity, metered));
         // Tasks of their own: should one ever fail, the accounts go on.
         let hubs: Vec<_> = hubs.into_iter().map(tokio::spawn).collect();
         manager.await;
@@ -396,7 +412,7 @@ impl Around {
 pub(crate) async fn assemble<R: Records, V: Vault, B: Browser>(
     records: R,
     shared: Arc<Shared<V>>,
-    needs_sign_in: mpsc::UnboundedReceiver<my_mail_model::AccountId>,
+    told: mpsc::UnboundedReceiver<Told>,
     browser: B,
     network: watch::Receiver<Connectivity>,
     events: EventSink,
@@ -410,7 +426,7 @@ pub(crate) async fn assemble<R: Records, V: Vault, B: Browser>(
         }
     };
     let (inputs, receiver) = mpsc::unbounded_channel();
-    let manager = Manager::new(
+    let mut manager = Manager::new(
         records,
         shared,
         browser,
@@ -420,11 +436,12 @@ pub(crate) async fn assemble<R: Records, V: Vault, B: Browser>(
         network,
         accounts,
     );
+    manager.reach().await;
     let initial = manager.summaries();
     Ok(Opened {
         inputs,
         initial,
-        run: Box::pin(manager.run(receiver, needs_sign_in)),
+        run: Box::pin(manager.run(receiver, told)),
         mail: None,
         reading: None,
         writing: None,

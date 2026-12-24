@@ -553,7 +553,10 @@ async fn the_app_never_talks_plain_http_to_microsoft() {
     assert_eq!(error.service_error().unwrap().status(), 302);
     assert_eq!(GraphConfig::default().endpoint.base().scheme(), "https");
     // Retry settings of the defaults.
-    assert_eq!(GraphConfig::default().retry, RetryPolicy::default());
+    assert_eq!(
+        GraphConfig::default().retry,
+        RetryPolicy::new(4, Duration::from_secs(1), Duration::from_secs(60))
+    );
 }
 
 #[tokio::test]

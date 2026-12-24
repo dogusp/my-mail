@@ -36,6 +36,8 @@ fn it_opens_no_file() {
             Do::Create(shown(&new)),
             Do::List(shown(folder.path())),
             Do::List("/".to_owned()),
+            Do::Look(shown(&secret)),
+            Do::Remove(shown(&secret)),
             Do::Create("/dev/shm/my-mail-test".to_owned()),
         ];
         for path in [

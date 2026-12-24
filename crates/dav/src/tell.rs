@@ -47,6 +47,10 @@ pub enum Told {
     },
     /// The server told nobody. The invitation, the change, the cancellation or the answer has to go by mail.
     ByMail,
+    /// Nobody can say whether the server told them. It has the event without the word that it is to leave its people
+    /// alone: an earlier try of the same call left it out, or the server dropped it. **Nothing goes by mail by itself**, or
+    /// they could be invited twice: the user is asked.
+    Unknown,
 }
 
 /// Who would write to whom about an event.
@@ -278,12 +282,64 @@ fn left_out<F: File>(homes: &Homes, before: Option<&F>, after: Option<&F>) -> Ve
     left
 }
 
+/// What an event at the server says about one of its people.
+struct Line {
+    who: Address,
+    /// The server is to leave them alone.
+    is_left: bool,
+    /// What the server says about having told them.
+    status: Option<String>,
+}
+
+/// The lines of those who hear of it: of the user's own meeting the invited, of another's the organiser, and all of them
+/// when the server doesn't know who the user is.
+fn audience<F: File>(own: &[Address], file: &F) -> Vec<Line> {
+    let is_own = |who: &Address| own.iter().any(|own| own.is_same(who));
+    let events = file
+        .meetings()
+        .into_iter()
+        .flat_map(|calendar| &calendar.series)
+        .flat_map(my_mail_ical::Series::events);
+    let mut lines = Vec::new();
+    for event in events {
+        let holder = event.organizer().map(|organizer| organizer.address);
+        let is_mine = holder.as_ref().is_none_or(is_own);
+        for (name, is_heard) in [
+            ("ATTENDEE", own.is_empty() || is_mine),
+            ("ORGANIZER", !is_mine),
+        ] {
+            for line in event.component().all(name).filter(|_| is_heard) {
+                let Some(who) = Address::parse(line.value()).filter(|who| !is_own(who)) else {
+                    continue;
+                };
+                lines.push(Line {
+                    who,
+                    is_left: line
+                        .parameter("SCHEDULE-AGENT")
+                        .is_some_and(|word| word.eq_ignore_ascii_case("CLIENT")),
+                    status: line.parameter("SCHEDULE-STATUS"),
+                });
+            }
+        }
+    }
+    lines
+}
+
 impl<F: File> Plan<F> {
-    /// What came of it. `now` is what the server has.
-    pub(crate) fn told(&self, now: Option<&F>) -> Told {
+    /// What came of it. `now` is what the server has, `wished` what it was to have.
+    pub(crate) fn told(&self, now: Option<&F>, wished: Option<&F>) -> Told {
         let left = match &self.by {
-            By::Nobody => return Told::Nobody,
-            By::Mail => return Told::ByMail,
+            By::Nobody | By::Mail => {
+                let otherwise = if self.by == By::Mail {
+                    Told::ByMail
+                } else {
+                    Told::Nobody
+                };
+                return match (now, wished) {
+                    (Some(now), Some(wished)) => self.heard(now, wished).unwrap_or(otherwise),
+                    _ => otherwise,
+                };
+            }
             By::Server => &[][..],
             By::ServerExcept(left) => left,
         };
@@ -317,6 +373,46 @@ impl<F: File> Plan<F> {
         }
         Told::ByServer { not_reached }
     }
+
+    /// Whether the server told people though it was not to. The same call can have been made before, when it was known that
+    /// the server invites; then it was not told to leave them, and has done it.
+    fn heard(&self, now: &F, wished: &F) -> Option<Told> {
+        let (there, sent) = (audience(&self.own, now), audience(&self.own, wished));
+        let was_left = |line: &Line| {
+            sent.iter()
+                .any(|sent| sent.is_left && sent.who.is_same(&line.who))
+        };
+        // Marks that came with the file say what another server did, or this one at another time.
+        let is_new = |line: &Line| {
+            line.status.is_some()
+                && !sent
+                    .iter()
+                    .any(|sent| sent.status == line.status && sent.who.is_same(&line.who))
+        };
+        let is_quiet = self.by == By::Nobody;
+        let is_told = there
+            .iter()
+            .any(|line| !line.is_left && is_new(line) && (!is_quiet || was_left(line)));
+        if is_told {
+            let mut not_reached: Vec<Address> = Vec::new();
+            for line in &there {
+                let has_failed = line
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.trim_start().starts_with(['3', '4', '5']));
+                if (line.is_left || has_failed)
+                    && !not_reached.iter().any(|known| known.is_same(&line.who))
+                {
+                    not_reached.push(line.who.clone());
+                }
+            }
+            return Some(Told::ByServer { not_reached });
+        }
+        there
+            .iter()
+            .any(|line| !line.is_left && was_left(line))
+            .then_some(Told::Unknown)
+    }
 }
 
 #[cfg(test)]
@@ -329,6 +425,7 @@ mod tests {
             is_single: false,
             invitations,
             outbox: None,
+            inbox: None,
             addresses: vec![
                 Address::parse("/principals/ann/").unwrap(),
                 Address::mailbox("ann@example.com"),
@@ -484,7 +581,8 @@ mod tests {
         // Whom the server can't be asked to tell is named: the one who is uninvited, or everybody left to others.
         let not_reached = |before: &Calendar, after: Option<&Calendar>| {
             let plan = plan(&server, Some(before), after, Telling::People).unwrap();
-            let Told::ByServer { not_reached } = plan.told(plan.file.as_ref()) else {
+            let Told::ByServer { not_reached } = plan.told(plan.file.as_ref(), plan.file.as_ref())
+            else {
                 panic!("the server tells the others")
             };
             let all = not_reached.iter().filter_map(Address::email);
@@ -518,7 +616,10 @@ mod tests {
                 by,
                 ..plan::<Calendar>(&homes, None, None, Telling::Nobody).unwrap()
             };
-            (plan.told(Some(&now)), plan.told(None))
+            (
+                plan.told(Some(&now), plan.file.as_ref()),
+                plan.told(None, None),
+            )
         };
         let Told::ByServer { not_reached } = told(By::Server).0 else {
             panic!("the server")
@@ -534,7 +635,7 @@ mod tests {
             let mut quiet = event(&(lines + if is_mine { "" } else { more }));
             quiet.set_schedule_agent(my_mail_ical::ScheduleAgent::Client);
             let plan = plan(&server, None, Some(&event(MINE)), Telling::People).unwrap();
-            let Told::ByServer { not_reached } = plan.told(Some(&quiet)) else {
+            let Told::ByServer { not_reached } = plan.told(Some(&quiet), plan.file.as_ref()) else {
                 panic!("the server")
             };
             let named: Vec<_> = not_reached.iter().filter_map(Address::email).collect();

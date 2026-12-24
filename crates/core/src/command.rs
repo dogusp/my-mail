@@ -3,7 +3,7 @@
 use tokio::sync::mpsc;
 
 use crate::CoreError;
-use crate::accounts::{ParentWindow, SignInTarget};
+use crate::accounts::{AddingCommand, ParentWindow, SignInTarget};
 use crate::agenda::AgendaCommand;
 use crate::app::AppCommand;
 use crate::chooser::FileChoice;
@@ -69,6 +69,10 @@ pub enum Command {
     /// unless a sign-in is held.
     ContinueSignIn,
 
+    /// Add an account by its address, whoever has its mail (`docs/DESIGN.md` §3.32). Answered with
+    /// [`Event::Adding`](crate::Event::Adding). It and the sign-in above are one: starting either ends the other.
+    Adding(AddingCommand),
+
     /// Move an account to `position` among the visible accounts (0 is the top; a position past
     /// the end is the end). Answered with [`Event::Accounts`](crate::Event::Accounts) and
     /// [`Event::AccountMoved`](crate::Event::AccountMoved).
@@ -110,6 +114,11 @@ pub enum Command {
         /// The account.
         account: AccountId,
     },
+
+    /// Open the system's keyring: "Unlock…" and "Try again" in the bar over the list
+    /// (`docs/DESIGN.md` §3.48). The system may ask in a window of its own; nothing else brings that window up while my-mail
+    /// starts. Answered with [`Event::Keyring`](crate::Event::Keyring); ignored while the answer to an earlier one is to come.
+    UnlockKeyring,
 
     /// Report the settings; answered with [`Event::Settings`](crate::Event::Settings).
     QuerySettings,

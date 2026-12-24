@@ -168,6 +168,8 @@ struct State {
     rotates: bool,
     keeps_message_ids: bool,
     faults: Vec<(String, usize, Fault)>,
+    /// Texts of this many bytes or more are given only when they are asked for.
+    apart_from: usize,
     asked: Vec<Asked>,
 }
 
@@ -257,6 +259,7 @@ impl FakeGmail {
             rotates: false,
             keeps_message_ids: false,
             faults: Vec::new(),
+            apart_from: usize::MAX,
             asked: Vec::new(),
         }));
         let server = tokio::spawn(serve(listener, Arc::clone(&state)));
@@ -384,6 +387,11 @@ impl FakeGmail {
     /// A list has at most so many items a page from now on.
     pub fn page_size(&self, size: usize) {
         self.state().page = size.max(1);
+    }
+
+    /// A text of so many bytes or more is not in the message, but has to be asked for like a file.
+    pub fn texts_apart_from(&self, size: usize) {
+        self.state().apart_from = size;
     }
 
     /// The next `times` requests whose `METHOD path` contains `what` go wrong. A request inside a
@@ -1410,7 +1418,7 @@ impl State {
     fn list(&self, ask: &Ask) -> Reply {
         let labels: Vec<&str> = ask.all("labelIds").collect();
         let everything = ask.first("includeSpamTrash") == Some("true");
-        let words: Vec<&str> = ask.first("q").unwrap_or_default().split(' ').collect();
+        let words = search_words(ask.first("q").unwrap_or_default());
         let mut found: Vec<&FakeMessage> = Vec::new();
         for message in self.messages.values() {
             let hidden = message.labels.contains("SPAM") || message.labels.contains("TRASH");
@@ -1420,7 +1428,7 @@ impl State {
                 continue;
             }
             let mut fits = true;
-            for word in words.iter().filter(|word| !word.is_empty()) {
+            for word in &words {
                 match matches(message, word) {
                     Some(matches) => fits &= matches,
                     None => return Reply::refused(501, "notImplemented", "an unknown search"),
@@ -1529,7 +1537,7 @@ impl State {
         if children.is_empty() {
             let data = part.decode();
             body = json!({"size": data.len()});
-            if name.is_some() || kind.main_type() != "text" {
+            if name.is_some() || kind.main_type() != "text" || data.len() >= self.apart_from {
                 // Another one with every answer, as developers report.
                 let id = format!("ANGjdJ-made-up-{}", self.next());
                 self.attachments
@@ -1576,8 +1584,37 @@ fn headers(part: &Part<'_>) -> Vec<Value> {
         .collect()
 }
 
+/// The words of a search: what is in quotes or in braces is one.
+fn search_words(search: &str) -> Vec<&str> {
+    let (mut quoted, mut depth) = (false, 0);
+    search
+        .split(|letter: char| {
+            match letter {
+                '"' => quoted = !quoted,
+                '{' if !quoted => depth += 1,
+                '}' if !quoted => depth -= 1,
+                _ => {}
+            }
+            letter == ' ' && !quoted && depth == 0
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
 /// Whether a message fits one word of a search; `None` for a word the fake does not know.
 fn matches(message: &FakeMessage, word: &str) -> Option<bool> {
+    if let Some(word) = word.strip_prefix('-') {
+        return matches(message, word).map(|fits| !fits);
+    }
+    if let Some(any) = word.strip_prefix('{').and_then(|any| any.strip_suffix('}')) {
+        let each = search_words(any)
+            .into_iter()
+            .map(|word| matches(message, word));
+        return each
+            .collect::<Option<Vec<bool>>>()
+            .map(|each| each.contains(&true));
+    }
+    let word = word.replace('"', "");
     let mime = Mime::read(message.raw.clone()).ok()?;
     let seconds = message.date / 1000;
     let header = |name: &str| {
@@ -1595,8 +1632,25 @@ fn matches(message: &FakeMessage, word: &str) -> Option<bool> {
                 == id.trim_matches(['<', '>']).to_lowercase()
         }
         Some(("from", who)) => header("From").contains(&who.to_lowercase()),
+        Some(("to", who)) => header("To").contains(&who.to_lowercase()),
+        Some(("cc", who)) => header("Cc").contains(&who.to_lowercase()),
+        Some(("filename", name)) => mime.parts().any(|part| {
+            has_name(&part)
+                && part
+                    .file_name()
+                    .as_str()
+                    .to_lowercase()
+                    .contains(&name.to_lowercase())
+        }),
+        Some(("larger", size)) => message.raw.len() > size.parse().ok()?,
+        Some(("smaller", size)) => message.raw.len() < size.parse().ok()?,
+        Some(("in", "inbox")) => message.labels.contains("INBOX"),
+        Some(("in", "sent")) => message.labels.contains("SENT"),
+        Some(("in", "drafts")) => message.labels.contains("DRAFT"),
         Some(("subject", what)) => header("Subject").contains(&what.to_lowercase()),
         Some(("is", "unread")) => message.labels.contains("UNREAD"),
+        Some(("is", "read")) => !message.labels.contains("UNREAD"),
+        Some(("is", "starred")) => message.labels.contains("STARRED"),
         Some(_) => return None,
         None => String::from_utf8_lossy(&message.raw)
             .to_lowercase()

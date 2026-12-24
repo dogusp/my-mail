@@ -23,8 +23,8 @@ async fn discoverer(internet: &Internet) -> Discoverer {
         root: internet.root.der.clone(),
     };
     let limits = Limits {
-        look: Duration::from_secs(2),
-        open: Duration::from_secs(2),
+        look: Duration::from_secs(60),
+        open: Duration::from_secs(60),
         ..Limits::default()
     };
     Discoverer::for_tests(network, limits).await.unwrap()

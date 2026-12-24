@@ -10,7 +10,9 @@
 use std::fmt;
 
 use my_mail_auth::Tenant;
-use my_mail_model::{Account, AccountId, AccountKind, AppRegistration, ClientId};
+use my_mail_discover::Provider;
+use my_mail_model::{Account, AccountId, AccountKind, AppRegistration, ClientId, Identity};
+use my_mail_net::Host;
 
 /// What removing an account would lose for good: what only this computer has of it. The rest is on the
 /// server.
@@ -52,6 +54,8 @@ pub struct AccountSummary {
     pub initials: String,
     /// Work or school, or personal: "Work · Microsoft 365" or "Personal · Outlook.com".
     pub kind: AccountKind,
+    /// The mail server it is read at, for an account that has one: two of them are told apart by it.
+    pub server: Option<String>,
     /// The account signs in through its organisation's own app registration ("· your
     /// organisation's own app registration").
     pub own_registration: bool,
@@ -61,6 +65,19 @@ pub struct AccountSummary {
 }
 
 impl AccountSummary {
+    /// The provider whose mail server it is, if my-mail knows it.
+    #[must_use]
+    pub fn provider(&self) -> Option<Provider> {
+        Provider::of_incoming(self.server.as_deref()?)
+    }
+
+    /// Whether its mail server is a program on this computer.
+    #[must_use]
+    pub fn is_on_this_computer(&self) -> bool {
+        let host = self.server.as_deref().map(Host::new);
+        matches!(host, Some(Ok(host)) if host.is_this_computer())
+    }
+
     /// The summary of a stored account.
     pub(crate) fn of(account: &Account, needs_sign_in: bool) -> Self {
         Self {
@@ -69,6 +86,10 @@ impl AccountSummary {
             address: account.address.as_str().to_owned(),
             initials: initials(account.display_name.as_str(), account.address.as_str()),
             kind: account.kind(),
+            server: match &account.identity {
+                Identity::Mailbox(mailbox) => Some(mailbox.server().to_owned()),
+                Identity::Microsoft(_) | Identity::Google(_) => None,
+            },
             own_registration: matches!(account.registration, AppRegistration::Organisation { .. }),
             needs_sign_in,
         }
@@ -396,6 +417,23 @@ pub enum AccountAction {
     Undo,
 }
 
+/// Whether the sign-ins of the accounts can be read from the system's keyring: the bar over the list
+/// (`docs/DESIGN.md` §3.48). Sent as [`Event::Keyring`](crate::Event::Keyring). What is on this computer can be read and
+/// changed in every state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyringState {
+    /// They can: no bar.
+    #[default]
+    Open,
+    /// The keyring is locked: "Unlock…" is [`Command::UnlockKeyring`](crate::Command::UnlockKeyring).
+    Locked,
+    /// The user pressed "Unlock…" and it is locked still. my-mail doesn't ask again by itself.
+    StillLocked,
+    /// No keyring runs, which happens on Linux only: "Try again" is
+    /// [`Command::UnlockKeyring`](crate::Command::UnlockKeyring) too.
+    Missing,
+}
+
 /// An account action that failed, for an error toast.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountsProblem {
@@ -429,10 +467,12 @@ mod tests {
             identity: IdentityKey {
                 tenant_id: tenant,
                 object_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
-            },
+            }
+            .into(),
             address: address.parse().unwrap(),
             display_name: DisplayName::new(name),
             registration: AppRegistration::MyMail,
+            access: my_mail_model::MailAccess::Graph,
             added_at: Timestamp::from_unix_millis(0),
             position: 0,
             removal_pending: false,

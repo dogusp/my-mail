@@ -13,6 +13,7 @@ use my_mail_graph::{BodyContent, DraftKey, GraphClient, GraphError, MessageBody,
 use my_mail_model::{
     AccountId, ClaimedAddress, DisplayName, Mailbox as Person, SafeFileName, ServerId, Timestamp,
 };
+use my_mail_provider::{Body, Client};
 use my_mail_store::{
     BodyKind, DraftFile, DraftRow, MessageToRead, NewDraft, NewDraftFile, Origin, ServerCopy,
     Store, StoreError,
@@ -211,14 +212,26 @@ async fn parts<M: Mailbox>(
         .collect())
 }
 
-fn people(people: Vec<my_mail_graph::Mailbox>) -> Vec<Person> {
-    people
+/// The same of any provider's.
+async fn all_parts<M: Mailbox>(
+    client: &Client<M>,
+    message: &ServerId,
+) -> Result<Vec<Part>, Trouble> {
+    if let Client::Graph(client) = client {
+        let id = graph_id(message).ok_or(GraphError::InvalidInput("the message's id is none"))?;
+        return Ok(parts(client, &id).await?);
+    }
+    let attachments = client.attachments(message).await?;
+    Ok(attachments
         .into_iter()
-        .map(|person| Person {
-            name: DisplayName::new(&person.name),
-            address: ClaimedAddress::new(&person.address),
+        .map(|file| Part {
+            id: file.server_id,
+            name: file.file_name,
+            media_type: file.media_type,
+            size: file.size,
+            content_id: file.content_id,
         })
-        .collect()
+        .collect())
 }
 
 /// The text of a message that is answered.
@@ -230,6 +243,20 @@ struct Text {
 }
 
 impl Text {
+    /// The text the server gave, its files not among it. One that ends early is none to answer with or to forward: whoever
+    /// gets it would take it for all there is.
+    fn whole(body: Body) -> Result<Self, Trouble> {
+        if !body.is_whole {
+            return Err(Trouble::Partial);
+        }
+        Ok(Self {
+            kind: body.kind,
+            content: body.content,
+            reply_to: body.reply_to,
+            parts: Vec::new(),
+        })
+    }
+
     fn kept(body: my_mail_store::KeptBody) -> Self {
         Self {
             kind: body.kind,
@@ -252,7 +279,7 @@ impl Text {
 
 async fn text_of<M: Mailbox>(
     store: &Store,
-    client: Option<&GraphClient<M>>,
+    client: Option<&Client<M>>,
     message: &MessageToRead,
     kind: AnswerKind,
 ) -> Result<Text, Trouble> {
@@ -272,9 +299,8 @@ async fn text_of<M: Mailbox>(
         }
         Some((body, true)) => {
             let mut text = Text::kept(body);
-            let id = graph_id(&message.message.server_id);
-            if let Some((client, id)) = client.zip(id) {
-                match parts(client, &id).await {
+            if let Some(client) = client {
+                match all_parts(client, &message.message.server_id).await {
                     Ok(parts) => text.parts = parts,
                     Err(error) => tracing::debug!(%error, "the files of a forward are as kept"),
                 }
@@ -284,8 +310,12 @@ async fn text_of<M: Mailbox>(
         Some((body, false)) => Some(Text::kept(body)),
         None => None,
     };
-    match (fetched(client, message, kind).await, kept) {
-        // An older text is better than none, and it is the one the user has read.
+    better(fetched(client, message, kind).await, kept)
+}
+
+/// What the server gave, or the older text that is here: that is better than none, and it is the one the user has read.
+fn better(fetched: Result<Text, Trouble>, kept: Option<Text>) -> Result<Text, Trouble> {
+    match (fetched, kept) {
         (Err(error), Some(kept)) => {
             tracing::debug!(%error, "an answer quotes the text that is here");
             Ok(kept)
@@ -296,35 +326,25 @@ async fn text_of<M: Mailbox>(
 
 /// The text as the server has it.
 async fn fetched<M: Mailbox>(
-    client: Option<&GraphClient<M>>,
+    client: Option<&Client<M>>,
     message: &MessageToRead,
     answer: AnswerKind,
 ) -> Result<Text, Trouble> {
     let gone = || GraphError::InvalidInput("the message's id is none");
     let client = client.ok_or_else(gone)?;
-    let id = graph_id(&message.message.server_id).ok_or_else(gone)?;
-    let Some(body) = client.message_body(&id).await? else {
+    let id = &message.message.server_id;
+    let Some(body) = client.body(id).await? else {
         return Err(Trouble::File(super::view::FileFault::Gone));
     };
-    let (kind, content) = match body.content {
-        BodyContent::Html(html) => (BodyKind::Html, html),
-        BodyContent::Text(text) => (BodyKind::Text, text),
-    };
+    let mut text = Text::whole(body)?;
     // Microsoft does not count those of the text; a forward takes them along.
     let has_parts = answer == AnswerKind::Forward
-        || body.has_attachments
         || message.message.has_attachments
-        || content.to_ascii_lowercase().contains("cid:");
-    Ok(Text {
-        kind,
-        content,
-        reply_to: people(body.reply_to),
-        parts: if has_parts {
-            parts(client, &id).await?
-        } else {
-            Vec::new()
-        },
-    })
+        || text.content.to_ascii_lowercase().contains("cid:");
+    if has_parts {
+        text.parts = all_parts(client, id).await?;
+    }
+    Ok(text)
 }
 
 /// Opens an answer to `message` from `from`, whose account also receives mail at `aliases`.
@@ -333,7 +353,7 @@ async fn fetched<M: Mailbox>(
 /// draft has no other sender yet.
 pub(super) async fn answer<M: Mailbox>(
     store: Store,
-    client: Option<GraphClient<M>>,
+    client: Option<Client<M>>,
     message: MessageToRead,
     kind: AnswerKind,
     from: Sender,
@@ -796,4 +816,63 @@ pub(super) async fn picture<M: Mailbox>(
         }
     };
     my_mail_pictures::Picture::read(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ProblemReason;
+
+    fn body(kind: BodyKind, content: &str, is_whole: bool) -> Body {
+        Body {
+            kind,
+            content: content.to_owned(),
+            reply_to: Vec::new(),
+            bcc: Vec::new(),
+            web_link: None,
+            is_whole,
+        }
+    }
+
+    /// An answer quotes the whole text and a forward sends it on, so the beginning of one is not opened. The reason is one
+    /// of those that another try helps with.
+    #[test]
+    fn a_text_that_came_in_part_is_not_answered_or_forwarded() {
+        for (kind, content) in [
+            (BodyKind::Html, "<p>Words</p><div"),
+            (BodyKind::Text, "Words"),
+        ] {
+            let text = Text::whole(body(kind, content, true));
+            assert_eq!(text.ok().map(|text| text.content), Some(content.to_owned()));
+            let part = Text::whole(body(kind, content, false));
+            let problem = part.err().map(|trouble| trouble.problem());
+            assert_eq!(
+                problem.map(|problem| problem.reason),
+                Some(ProblemReason::NoAnswer)
+            );
+        }
+    }
+
+    /// Of a message that was read before, the text that is here is whole, if older.
+    #[test]
+    fn the_whole_text_that_is_here_goes_before_a_part_of_the_newer_one() {
+        let kept = || Text::whole(body(BodyKind::Text, "All of it", true)).ok();
+        let text = better(Text::whole(body(BodyKind::Text, "All", false)), kept());
+        assert_eq!(
+            text.ok().map(|text| text.content).as_deref(),
+            Some("All of it")
+        );
+        assert!(matches!(
+            better(Text::whole(body(BodyKind::Text, "All", false)), None),
+            Err(Trouble::Partial)
+        ));
+        let newer = better(
+            Text::whole(body(BodyKind::Text, "All, and more", true)),
+            kept(),
+        );
+        assert_eq!(
+            newer.ok().map(|text| text.content).as_deref(),
+            Some("All, and more")
+        );
+    }
 }

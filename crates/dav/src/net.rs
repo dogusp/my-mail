@@ -103,6 +103,8 @@ impl Net {
         if let Some(test) = &self.test {
             return Dns(Dns::at(test.dns));
         }
+        #[cfg(feature = "test-endpoints")]
+        my_mail_auth::guard::no_system_dns();
         // It reads a file, or asks the system.
         let resolver = tokio::task::spawn_blocking(|| {
             tracing::subscriber::with_default(NoSubscriber::default(), || {
@@ -137,6 +139,8 @@ impl Net {
                 })
                 .collect());
         }
+        #[cfg(feature = "test-endpoints")]
+        my_mail_auth::guard::local_name(host.as_str())?;
         let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
         Ok(found.map(|address| address.ip()).collect())
     }

@@ -189,7 +189,9 @@ async fn a_request_on_a_dead_connection_is_sent_again_when_the_network_is_back()
     bench.up_to_date().await;
     bench.fake.mailbox().delay = Duration::from_secs(15);
     bench.engine().refresh();
+    let begun = Instant::now();
     while bench.fake.mailbox().requests.len() < 8 {
+        assert!(begun.elapsed() < PATIENCE, "nothing is asked");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     bench.fake.mailbox().delay = Duration::ZERO;
@@ -336,7 +338,9 @@ async fn one_accounts_trouble_is_not_the_others() {
         let id = account(&store, n).await;
         let engine = Engine::start(Parts {
             account: id,
-            graph: GraphClient::new(fake.config(), Arc::new(FakeTokens::default())).unwrap(),
+            mailbox: GraphClient::new(fake.config(), Arc::new(FakeTokens::default()))
+                .unwrap()
+                .into(),
             store: store.clone(),
             network: network.subscribe(),
             notices: sender.clone(),

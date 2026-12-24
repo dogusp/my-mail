@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::key::{Certificate, PrivateKey};
 use crate::{Error, protect_memory, raw};
 
-/// The most rounds for all of a file together: every list and every key in it can ask for some.
+/// The most rounds for all of a file together: its seal, every list and every key in it can ask for some.
 const ROUNDS: u64 = 20_000_000;
 /// The most keys that are taken, each with one certificate.
 const KEYS: usize = 20;
@@ -135,6 +135,7 @@ impl KeyFile {
             passphrase: Some(passphrase),
             rounds: ROUNDS,
         };
+        opener.count(store.seal_rounds)?;
         if let Some(sealed) = &store.sealed {
             let fits = |passphrase| raw::check_seal(sealed, passphrase);
             if passphrase.is_empty() && fits(None) {
@@ -182,11 +183,15 @@ impl KeyFile {
 }
 
 impl Opener<'_> {
+    /// Takes these rounds from what is left for the file.
+    fn count(&mut self, rounds: u32) -> Result<(), Error> {
+        let left = self.rounds.checked_sub(rounds.into());
+        self.rounds = left.ok_or(Error::TooLarge)?;
+        Ok(())
+    }
+
     fn open(&mut self, locked: &Protected) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.rounds = self
-            .rounds
-            .checked_sub(locked.rounds.into())
-            .ok_or(Error::TooLarge)?;
+        self.count(locked.rounds)?;
         let context = if locked.is_old {
             Some(&*old().ok_or(Error::Unusable)?.context)
         } else {

@@ -8,6 +8,7 @@
 //! - **the details** ([`details`]) for a report;
 //! - **the values** the interface sends and receives ([`view`]).
 
+mod crash_names;
 mod details;
 mod hub;
 mod instance;

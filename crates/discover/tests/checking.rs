@@ -34,16 +34,23 @@ const SUBMISSION: Way = Way {
     encryption: Encryption::StartTls,
 };
 
+/// Its limits are so long that a busy computer never reaches them.
 async fn discoverer(internet: &Internet) -> Discoverer {
+    discoverer_with(internet, |_| {}).await
+}
+
+/// For a test that waits for a limit: it shortens that one alone.
+async fn discoverer_with(internet: &Internet, shorten: impl FnOnce(&mut Limits)) -> Discoverer {
     let network = TestNetwork {
         dns: internet.dns,
         ports: internet.ports.clone(),
         root: internet.root.der.clone(),
     };
     let mut limits = Limits::default();
-    limits.look = Duration::from_secs(1);
-    limits.open = Duration::from_secs(2);
-    limits.sign_in = Duration::from_secs(1);
+    limits.look = Duration::from_secs(60);
+    limits.open = Duration::from_secs(60);
+    limits.sign_in = Duration::from_secs(60);
+    shorten(&mut limits);
     Discoverer::for_tests(network, limits).await.unwrap()
 }
 
@@ -90,8 +97,17 @@ impl Pair {
     }
 
     async fn sign_in(&self, settings: &Settings, password: &str) -> Result<SignedIn, Box<Failure>> {
-        discoverer(&self.internet)
+        self.sign_in_with(&discoverer(&self.internet).await, settings, password)
             .await
+    }
+
+    async fn sign_in_with(
+        &self,
+        discoverer: &Discoverer,
+        settings: &Settings,
+        password: &str,
+    ) -> Result<SignedIn, Box<Failure>> {
+        discoverer
             .sign_in(
                 &ready(settings),
                 &secret(password),
@@ -504,7 +520,8 @@ async fn the_wrong_kind_of_encryption_is_told_from_no_mail_server() {
         }
     );
     // This one waits for a handshake while my-mail waits for a greeting.
-    let trouble = discoverer
+    let hurried = discoverer_with(&internet, |limits| limits.open = Duration::from_secs(1)).await;
+    let trouble = hurried
         .reach(&settings, Side::Outgoing, Network::Unknown)
         .await
         .unwrap_err();
@@ -522,7 +539,8 @@ async fn the_wrong_kind_of_encryption_is_told_from_no_mail_server() {
     let mut web = Mail::imap(Tls::First(acceptor));
     web.greeting = "HTTP/1.1 400 Bad Request\r\n\r\n";
     internet.mail(993, web).await;
-    let trouble = self::discoverer(&internet)
+    // The other ways are looked at too, and at the same port nobody ever says anything without TLS.
+    let trouble = discoverer_with(&internet, |limits| limits.look = Duration::from_secs(1))
         .await
         .reach(&settings, Side::Incoming, Network::Unknown)
         .await
@@ -558,18 +576,26 @@ async fn a_server_that_is_busy_or_unwilling() {
 
 #[tokio::test]
 async fn a_server_that_falls_silent_after_the_password() {
+    let hurried = async |pair: &Pair| {
+        discoverer_with(&pair.internet, |limits| {
+            limits.sign_in = Duration::from_secs(3);
+        })
+        .await
+    };
     let pair = Pair::new(|imap, _| imap.refusal = None).await;
-    let result = pair.sign_in(&typed(), "wrong").await;
+    let result = pair
+        .sign_in_with(&hurried(&pair).await, &typed(), "wrong")
+        .await;
     assert_eq!(incoming(result), Problem::ConnectionLost);
     let pair = Pair::new(|_, smtp| {
         smtp.user = "somebody else";
         smtp.refusal = None;
     })
     .await;
-    assert_eq!(
-        outgoing(pair.sign_in(&typed(), PASSWORD).await),
-        Problem::ConnectionLost
-    );
+    let result = pair
+        .sign_in_with(&hurried(&pair).await, &typed(), PASSWORD)
+        .await;
+    assert_eq!(outgoing(result), Problem::ConnectionLost);
 }
 
 #[tokio::test]
@@ -765,5 +791,16 @@ async fn nothing_personal_is_logged_or_in_an_error() {
         for word in ["ann@", "example", "localhost", "wrong-secret", PASSWORD] {
             assert!(!text.contains(word), "{word} in {text}");
         }
+    }
+}
+
+/// Also names my-mail knows, and typed ones, are answered by the test's name server, or not at all.
+#[tokio::test]
+async fn a_test_never_reaches_a_real_server() {
+    let pair = Pair::new(|_, _| {}).await;
+    for host in ["imap.example.com", "192.0.2.1", "8.8.8.8"] {
+        let settings = Settings::typed(server(host, IMAPS), server(host, SMTPS));
+        let result = pair.sign_in(&settings, PASSWORD).await;
+        assert_eq!(incoming(result), Problem::NoSuchServer, "{host}");
     }
 }

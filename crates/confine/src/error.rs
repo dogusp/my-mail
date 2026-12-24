@@ -111,14 +111,16 @@ pub enum Place {
 }
 
 impl Place {
-    /// Looks up what a helper said.
+    /// Looks up what a helper said. The names of folders may be parted by either sign: a compiler for Windows writes the
+    /// other one.
     pub(crate) fn find(said: &[u8], sources: &'static [Source]) -> Self {
         sources
             .iter()
             .find_map(|source| {
-                let line = said
-                    .strip_prefix(source.name.as_bytes())?
-                    .strip_prefix(b":")?;
+                let (file, line) = said.split_at_checked(source.name.len())?;
+                let is_it = std::iter::zip(file, source.name.bytes())
+                    .all(|(said, known)| *said == known || (*said == b'\\' && known == b'/'));
+                let line = line.strip_prefix(b":").filter(|_| is_it)?;
                 let line: u32 = std::str::from_utf8(line).ok()?.parse().ok()?;
                 (1..=source.lines).contains(&line).then_some(Self::At {
                     file: source.name,
@@ -199,11 +201,12 @@ pub enum Step {
     Handles,
     /// Limits on memory, processor time, files, processes and signals.
     Limits,
-    /// The files and the network taken away by the kernel's access control (Linux: Landlock). A kernel that does
+    /// The files and the network taken away by the kernel's access control (Linux: Landlock; Windows: the container and
+    /// the token). A kernel that does
     /// not have it is no reason to refuse ([`Confinement::files`](crate::Confinement::files)); one that has it and
     /// fails is.
     Access,
-    /// The list of system calls that are left (Linux: seccomp).
+    /// The list of system calls that are left (Linux: seccomp); what a process does without from its start (Windows).
     Calls,
     /// What ends the helper when my-mail is gone.
     Watch,
@@ -232,8 +235,8 @@ impl fmt::Display for Refusal {
             Step::Memory => "its memory could not be kept from others",
             Step::Handles => "what my-mail has open could not be closed in it",
             Step::Limits => "its limits could not be set",
-            Step::Access => "Landlock is there but did not work",
-            Step::Calls => "system calls could not be taken away (seccomp)",
+            Step::Access => "files and network could not be taken away from it",
+            Step::Calls => "calls into the system could not be taken away from it",
             Step::Watch => "nothing would have ended it after my-mail",
             Step::Proof => "a lock said that it holds, and did not",
         })?;
@@ -260,6 +263,10 @@ mod tests {
             ("src/a.rs:1", at("src/a.rs", 1)),
             ("src/a.rs:3", at("src/a.rs", 3)),
             ("src/b.rs:1", at("src/b.rs", 1)),
+            // As the compiler writes it on Windows, where both may stand in one path.
+            (r"src\a.rs:2", at("src/a.rs", 2)),
+            (r"src\a.rs:4", Place::Elsewhere),
+            (r"src\\a.rs:2", Place::Elsewhere),
             ("src/a.rs:0", Place::Elsewhere),
             ("src/a.rs:4", Place::Elsewhere),
             ("src/b.rs:2", Place::Elsewhere),

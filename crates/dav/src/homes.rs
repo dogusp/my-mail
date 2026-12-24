@@ -38,6 +38,7 @@ pub struct Homes {
     pub(crate) is_single: bool,
     pub(crate) invitations: Invitations,
     pub(crate) outbox: Option<Href>,
+    pub(crate) inbox: Option<Href>,
     pub(crate) addresses: Vec<Address>,
     pub(crate) can_make_books: bool,
 }
@@ -88,7 +89,8 @@ impl Homes {
 fn question(kind: Kind) -> String {
     let own = match kind {
         Kind::Calendars => {
-            "<C:calendar-home-set/><C:schedule-outbox-URL/><C:calendar-user-address-set/>"
+            "<C:calendar-home-set/><C:schedule-outbox-URL/><C:schedule-inbox-URL/>\
+             <C:calendar-user-address-set/>"
         }
         Kind::Contacts => "<A:addressbook-home-set/>",
     };
@@ -106,11 +108,40 @@ struct Said {
     principal: Option<Href>,
     places: Vec<Href>,
     outbox: Option<Href>,
+    inbox: Option<Href>,
     addresses: Vec<Address>,
     is_collection: bool,
 }
 
 impl Dav {
+    /// The calendar the server puts invitations into (RFC 6638 9.2); `None` when it does not say, or does not do that.
+    ///
+    /// # Errors
+    /// What can go wrong with any question.
+    pub async fn invitations_calendar(&self, homes: &Homes) -> Result<Option<Href>> {
+        let Some(inbox) = &homes.inbox else {
+            return Ok(None);
+        };
+        let call = Call::new("PROPFIND", inbox.url())
+            .depth("0")
+            .xml(xml::document(
+                "D:propfind",
+                "<D:prop><C:schedule-default-calendar-URL/></D:prop>",
+            ));
+        let multi = self.listing(call).await?;
+        let base = multi.base.as_ref().ok_or(BadAnswer::SomethingElse)?;
+        let reply = multi
+            .replies
+            .iter()
+            .find(|reply| reply.is_there())
+            .ok_or(BadAnswer::Incomplete)?;
+        reply
+            .property(Space::CalDav, "schedule-default-calendar-URL")
+            .and_then(|property| property.href())
+            .map(|href| self.resolve(base, href))
+            .transpose()
+    }
+
     async fn who_am_i(&self, url: &url::Url) -> Result<(Said, Href)> {
         let call = Call::new("PROPFIND", url)
             .depth("0")
@@ -166,6 +197,7 @@ impl Dav {
             places,
             // Without it nothing is lost but the question when others are free.
             outbox: one(Space::CalDav, "schedule-outbox-URL").unwrap_or_default(),
+            inbox: one(Space::CalDav, "schedule-inbox-URL").unwrap_or_default(),
             addresses,
             is_collection: reply
                 .property(Space::Dav, "resourcetype")
@@ -220,6 +252,7 @@ impl Dav {
                 Ok((more, _)) => {
                     said.addresses = more.addresses;
                     said.outbox = said.outbox.or(more.outbox);
+                    said.inbox = said.inbox.or(more.inbox);
                 }
                 Err(
                     error
@@ -268,6 +301,7 @@ impl Dav {
             },
             places: said.places,
             outbox: said.outbox,
+            inbox: said.inbox,
             addresses: said.addresses,
         })
     }

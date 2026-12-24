@@ -113,8 +113,7 @@ pub(crate) type FreeSpace = fn(&Path) -> Option<u64>;
 
 /// The room on the disk of `directory` that this user can take.
 pub(crate) fn free_space(directory: &Path) -> Option<u64> {
-    let about = rustix::fs::statvfs(directory).ok()?;
-    about.f_bavail.checked_mul(about.f_frsize)
+    my_mail_store::room(directory)
 }
 
 /// What the hub works with.

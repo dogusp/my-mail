@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+# Only with `test-endpoints`: the guard that ends a test which would reach a real server.
+my-mail-auth = { workspace = true, optional = true }
 # The nonce of a SCRAM sign-in.
 getrandom = { workspace = true, features = ["std"] }
 # SCRAM (RFC 5802, RFC 7677): RustCrypto's own, already in the tree through oo7. Their licences are
@@ -37,7 +39,7 @@ url.workspace = true
 [features]
 # Lets the tests' fake servers be reached without TLS on the loopback interface, or with a
 # certificate authority of their own. Off in every build of the app (see crates/graph).
-test-endpoints = []
+test-endpoints = ["dep:my-mail-auth", "my-mail-auth/test-endpoints"]
 
 [dev-dependencies]
 my-mail-net = { path = ".", features = ["test-endpoints"] }

@@ -241,7 +241,9 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     // ----- Accounts -----
 
     async fn follow_accounts(&mut self) {
-        let now = self.mailboxes.borrow_and_update().clone();
+        let mut now = self.mailboxes.borrow_and_update().clone();
+        // The others have none that is read here.
+        now.retain(|(_, mailbox)| mailbox.at().is_microsoft());
         let steady = self.clock.now().steady;
         self.order = now.iter().map(|(id, _)| *id).collect();
         let order = &self.order;

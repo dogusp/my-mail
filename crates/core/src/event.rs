@@ -2,7 +2,9 @@
 
 use tokio::sync::mpsc;
 
-use crate::accounts::{AccountSummary, AccountsProblem, RemovalFacts, SignInState};
+use crate::accounts::{
+    AccountSummary, AccountsProblem, AddingState, KeyringState, RemovalFacts, SignInState,
+};
 use crate::agenda::AgendaEvent;
 use crate::app::AppEvent;
 use crate::chooser::Chosen;
@@ -39,6 +41,9 @@ pub enum Event {
     /// Where the sign-in in progress is (`docs/DESIGN.md` §3.3, the states of the sign-in
     /// card).
     SignIn(SignInState),
+    /// Which card of adding an account by its address is shown
+    /// ([`Command::Adding`](crate::Command::Adding)).
+    Adding(AddingState),
     /// What removing an account would lose
     /// ([`Command::DescribeRemoval`](crate::Command::DescribeRemoval)), as it was when asked.
     Removal(RemovalFacts),
@@ -57,6 +62,9 @@ pub enum Event {
     },
     /// An action on an account failed; the list is as the database has it.
     AccountsProblem(AccountsProblem),
+    /// Whether the accounts' sign-ins can be read. It is [`KeyringState::Open`] until this says otherwise, and every
+    /// [`Command::UnlockKeyring`](crate::Command::UnlockKeyring) is answered with it, also when nothing changed.
+    Keyring(KeyringState),
     /// The settings changed, or were asked for
     /// ([`Command::QuerySettings`](crate::Command::QuerySettings)). Those at start are
     /// [`Core::settings`](crate::Core::settings), before the first event.
@@ -100,10 +108,12 @@ impl Event {
             Self::Appearance(_) => "Appearance",
             Self::Accounts(_) => "Accounts",
             Self::SignIn(_) => "SignIn",
+            Self::Adding(_) => "Adding",
             Self::Removal(_) => "Removal",
             Self::AccountRemoved(_) => "AccountRemoved",
             Self::AccountMoved { .. } => "AccountMoved",
             Self::AccountsProblem(_) => "AccountsProblem",
+            Self::Keyring(_) => "Keyring",
             Self::Settings(_) => "Settings",
             Self::FileChosen { .. } => "FileChosen",
             Self::Mail(event) => event.kind(),

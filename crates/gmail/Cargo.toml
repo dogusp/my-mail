@@ -13,20 +13,16 @@ publish.workspace = true
 base64.workspace = true
 # A request body that can be sent again without copying it (reqwest's own body type).
 bytes = "1.12.2"
-# PKCE, `state` and the jitter of the back-off come from the operating system's random numbers.
+# The boundary of a batch comes from the operating system's random numbers.
 getrandom = { workspace = true, features = ["std"] }
-http-body-util.workspace = true
-# `Retry-After` may be an HTTP date.
-httpdate.workspace = true
-# The loopback listener of the sign-in, and the tests' fake Gmail (`test-endpoints`).
-hyper = { workspace = true, features = ["server", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
+# Only to tell a connection that broke in the middle of an answer, in reqwest's error chain.
+hyper.workspace = true
 # Access and refresh tokens as every other crate holds them, and the tests' guard.
 my-mail-auth.workspace = true
 # Timestamps, and the tests for invisible characters in text that reaches the interface.
 my-mail-model.workspace = true
-# Only for the fake Gmail, which takes a message apart as Gmail does.
-my-mail-mime = { workspace = true, optional = true }
+# The browser's side of the sign-in, and when to try again.
+my-mail-web.workspace = true
 # As in crates/graph: rustls, the system's certificates and proxies. gzip: Google compresses its
 # answers when asked.
 reqwest = { workspace = true, features = ["rustls", "http2", "form", "system-proxy", "gzip"] }
@@ -34,20 +30,27 @@ reqwest = { workspace = true, features = ["rustls", "http2", "form", "system-pro
 rustls = { version = "0.23.49", default-features = false }
 secrecy.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt", "io-util"] }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
+# Only for the fake Gmail (`test-endpoints`), which takes a message apart as Gmail does.
+http-body-util = { workspace = true, optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
+my-mail-mime = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [features]
 # Lets the endpoints be on this computer without TLS and brings the fake Gmail (`fake`), for the
 # tests of this crate and of those above it. Off in every build of the app: there Google is only ever
 # reached over HTTPS (see crates/graph).
-test-endpoints = ["my-mail-auth/test-endpoints", "dep:my-mail-mime"]
+test-endpoints = [
+    "my-mail-auth/test-endpoints", "dep:http-body-util", "dep:hyper-util", "dep:my-mail-mime", "dep:sha2",
+    "hyper/server", "hyper/http1", "tokio/net",
+]
 # Exposes the parsers of untrusted input to the fuzz targets (`fuzz/`). Not for the app.
-fuzzing = []
+fuzzing = ["my-mail-web/fuzzing"]
 
 [dev-dependencies]
 my-mail-gmail = { path = ".", features = ["test-endpoints"] }

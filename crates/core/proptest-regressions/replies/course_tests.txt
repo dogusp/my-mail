@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 94ecb3f94004ffded5d43307d2d1778b7d83d3e7c555c2dcc5c6119b1b4084ec # shrinks to acts = [Write(Outside(Contacts)), TryAgain, Ends { way: Ignored, altered: false }, Other(Outside(Nobody))]
+cc d7e517aa53f7a00a67e7c22f0ea305388c4b8e8bb6ed63d21e2814cb37c9cb1f # shrinks to acts = [Edit(When(Off)), Ends { way: Made, altered: false }, Edit(When(Always)), Write(Outside(Nobody)), Edit(Outside(Anyone)), TurnOff, Ends { way: Made, altered: false }, Write(When(Off)), Ends { way: Lost, altered: false }, Ends { way: Vanished, altered: false }, Offline]
+cc 005568fe5d7a37b8ac69f1feeb44b233dd16708434db78dc22f98c34e997fba9 # shrinks to acts = [Write(When(Always)), Removed, Read, TurnOff, Ends { way: Lost, altered: false }, Edit(When(Dates(0, 2))), Read, Save, Ends { way: Lost, altered: false }, Undo, Ends { way: Ignored, altered: false }]

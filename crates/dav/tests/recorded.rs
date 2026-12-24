@@ -84,7 +84,10 @@ fn with_two(answer: &str, response: &str) -> String {
 /// One round over a calendar: how many changed, how many are gone, the titles.
 async fn round(dav: &Dav, at: &my_mail_dav::Collection) -> (usize, usize, Vec<String>) {
     let changes = dav.changes(at, None, &Known::new()).await.unwrap();
-    let fetched = dav.fetch::<Calendar>(at, &changes.changed).await.unwrap();
+    let fetched = dav
+        .fetch::<Calendar>(at, &changes.changed, &[], jiff::Timestamp::now())
+        .await
+        .unwrap();
     assert_eq!(fetched.unreadable, []);
     let titles = fetched
         .items
@@ -194,7 +197,7 @@ async fn icloud_calendars() {
         listed: None,
     });
     let fetched = dav
-        .fetch::<Calendar>(&list.list[0], &entries)
+        .fetch::<Calendar>(&list.list[0], &entries, &[], jiff::Timestamp::now())
         .await
         .unwrap();
     assert_eq!((fetched.items.len(), fetched.gone.len()), (1, 1));
@@ -273,7 +276,10 @@ async fn icloud_contacts() {
             listed: None,
         })
         .collect();
-    let fetched = dav.fetch::<Contact>(book, &entries).await.unwrap();
+    let fetched = dav
+        .fetch::<Contact>(book, &entries, &[], jiff::Timestamp::now())
+        .await
+        .unwrap();
     assert_eq!((fetched.items.len(), fetched.unreadable.len()), (2, 0));
     assert_eq!(fetched.items[0].file.phones().len(), 1);
     // A line nobody here knows goes back as it came.
@@ -563,7 +569,7 @@ async fn servers_that_only_list() {
         // A version without quotes goes back as it was given.
         let changes = dav.changes(&list[0], None, &Known::new()).await.unwrap();
         let item = dav
-            .fetch::<Calendar>(&list[0], &changes.changed)
+            .fetch::<Calendar>(&list[0], &changes.changed, &[], jiff::Timestamp::now())
             .await
             .unwrap()
             .items

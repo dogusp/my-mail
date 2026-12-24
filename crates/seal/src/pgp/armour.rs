@@ -3,6 +3,7 @@
 use base64::Engine as _;
 use base64::alphabet::STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use zeroize::Zeroizing;
 
 use super::Refused;
 
@@ -42,17 +43,22 @@ const TEXT: GeneralPurpose = GeneralPurpose::new(
 /// key files have them.
 ///
 /// The check sum of the text is not looked at, as the standard says: it is no protection.
-pub(super) fn bytes(input: &[u8], kind: Kind, many: bool) -> Result<Vec<u8>, Refused> {
+///
+/// It may be a private key without a passphrase. So nothing here grows, which would leave a copy behind at each step,
+/// and all of it is wiped.
+pub(super) fn bytes(input: &[u8], kind: Kind, many: bool) -> Result<Zeroizing<Vec<u8>>, Refused> {
     // No packet begins with a byte below 0x80, and no text with one above.
     if input.first().is_some_and(|first| first & 0x80 != 0) {
-        return Ok(input.to_vec());
+        return Ok(Zeroizing::new(input.to_vec()));
     }
     let begin = format!("-----BEGIN PGP {}-----", kind.words());
     let end = format!("-----END PGP {}-----", kind.words());
     let mut lines = input
         .split(|&byte| byte == b'\n')
         .map(<[u8]>::trim_ascii_end);
-    let mut out = Vec::new();
+    // Both are smaller than the text they come from. The decoder asks for a little more than it fills.
+    let mut out = Zeroizing::new(Vec::with_capacity(input.len()));
+    let mut text = Zeroizing::new(Vec::with_capacity(input.len()));
     let mut blocks = 0;
     while let Some(line) = lines.by_ref().find(|line| !line.is_empty()) {
         if line != begin.as_bytes() {
@@ -78,7 +84,7 @@ pub(super) fn bytes(input: &[u8], kind: Kind, many: bool) -> Result<Vec<u8>, Ref
                 return Err(Refused::Damaged);
             }
         }
-        let mut text = Vec::new();
+        text.clear();
         loop {
             let line = lines.next().ok_or(Refused::Damaged)?;
             if line == end.as_bytes() {
@@ -89,7 +95,7 @@ pub(super) fn bytes(input: &[u8], kind: Kind, many: bool) -> Result<Vec<u8>, Ref
                 text.extend_from_slice(line);
             }
         }
-        TEXT.decode_vec(&text, &mut out)
+        TEXT.decode_vec(&text[..], &mut out)
             .map_err(|_| Refused::Damaged)?;
     }
     if blocks == 0 {
@@ -99,10 +105,10 @@ pub(super) fn bytes(input: &[u8], kind: Kind, many: bool) -> Result<Vec<u8>, Ref
 }
 
 /// The bytes as text. Without a check sum, which the standard no longer wants.
-pub(super) fn write(bytes: &[u8], kind: Kind) -> Vec<u8> {
-    let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+pub(super) fn write(bytes: &[u8], kind: Kind) -> Zeroizing<Vec<u8>> {
+    let text = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(bytes));
     let words = kind.words();
-    let mut out = Vec::with_capacity(text.len() + text.len() / 64 + 100);
+    let mut out = Zeroizing::new(Vec::with_capacity(text.len() + text.len() / 64 + 100));
     out.extend_from_slice(format!("-----BEGIN PGP {words}-----\n\n").as_bytes());
     for line in text.as_bytes().chunks(64) {
         out.extend_from_slice(line);
@@ -116,8 +122,12 @@ pub(super) fn write(bytes: &[u8], kind: Kind) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn plain(read: Result<Zeroizing<Vec<u8>>, Refused>) -> Result<Vec<u8>, Refused> {
+        read.map(|mut read| std::mem::take(&mut *read))
+    }
+
     fn read(text: &str) -> Result<Vec<u8>, Refused> {
-        bytes(text.as_bytes(), Kind::Message, false)
+        plain(bytes(text.as_bytes(), Kind::Message, false))
     }
 
     #[test]
@@ -128,7 +138,10 @@ mod tests {
         // Without the check sum, and without the filling.
         let text = "-----BEGIN PGP MESSAGE-----\n\naGVsbG8\n-----END PGP MESSAGE-----";
         assert_eq!(read(text).unwrap(), b"hello");
-        assert_eq!(bytes(&[0xc1, 2], Kind::Message, false).unwrap(), [0xc1, 2]);
+        assert_eq!(
+            plain(bytes(&[0xc1, 2], Kind::Message, false)).unwrap(),
+            [0xc1, 2]
+        );
     }
 
     #[test]
@@ -140,7 +153,10 @@ mod tests {
                 text.split(|byte| *byte == b'\n')
                     .all(|line| line.len() <= 64)
             );
-            assert_eq!(super::bytes(&text, Kind::Message, false).unwrap(), bytes);
+            assert_eq!(
+                plain(super::bytes(&text, Kind::Message, false)).unwrap(),
+                bytes
+            );
         }
     }
 
@@ -173,6 +189,6 @@ mod tests {
         let one =
             "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\naGVs\n-----END PGP PUBLIC KEY BLOCK-----\n";
         let read = bytes(one.repeat(2).as_bytes(), Kind::PublicKey, true);
-        assert_eq!(read.unwrap(), b"helhel");
+        assert_eq!(plain(read).unwrap(), b"helhel");
     }
 }

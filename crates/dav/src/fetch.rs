@@ -5,14 +5,15 @@
 //! for again before it changes.
 //!
 //! **What did not come is waited for.** A failure, a refusal or a stranger's answer says nothing about an event: it is
-//! [unknown](Fetched::unknown) and is [tried again](Dav::fetch_again) after pauses that grow. No round would name it a second
-//! time. `404` is no better by itself, as a proxy says that too: one is gone when the calendar is listed afterwards without
+//! [unknown](Fetched::unknown) and is tried again after pauses that grow, however the server puts it: also when it sends
+//! elsewhere for this one, has no room for it or wants patience. Only when the calendar itself doesn't answer either is it
+//! the server's trouble, and the whole fetch fails. `404` is no better by itself, as a proxy says that too: one is gone when the calendar is listed afterwards without
 //! it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 use crate::answer::{Multi, problem};
 use crate::changes::{Entry, content};
@@ -36,8 +37,8 @@ pub struct Unreadable {
 
 /// One that did not come. What is stored of it is old, or nothing is.
 ///
-/// It is stored until it comes ([`Dav::fetch_again`]) or a round names it, as changed or as gone. Its version is stored as
-/// known like that of any other, or each round names it.
+/// It is stored, and given to each [`Dav::fetch`], until that brings it or a round says that it is gone. Its version is
+/// stored as known like that of any other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Waiting {
     /// Where it is, and its version.
@@ -47,6 +48,8 @@ pub struct Waiting {
     pub problem: Option<Problem>,
     /// How often it was asked for.
     pub tries: u32,
+    /// Since when it is missing or old.
+    pub since: Timestamp,
     /// When it is asked for again.
     pub next: Timestamp,
 }
@@ -56,26 +59,69 @@ const FIRST_PAUSE: Duration = Duration::from_mins(1);
 const LONGEST_PAUSE: Duration = Duration::from_hours(24);
 /// After so many tries the user should hear of it: that is an hour and a half.
 const STUCK: u32 = 5;
+/// Or when it stays away for so long, because the server wants long pauses or my-mail ran seldom.
+const STUCK_FOR: SignedDuration = SignedDuration::from_hours(24);
 
 impl Waiting {
+    /// Whether it is not its time yet. No pause is longer than the longest: a later time was set by a clock that was wrong,
+    /// and nobody waits for it.
+    fn waits_at(&self, now: Timestamp) -> bool {
+        self.next > now && self.next.duration_since(now).unsigned_abs() <= LONGEST_PAUSE
+    }
+
     /// Whether it failed so often that it looks as if it stayed so: worth telling the user that it is missing or old. It
     /// is tried again all the same.
     #[must_use]
-    pub const fn is_stuck(&self) -> bool {
-        self.tries >= STUCK
+    pub fn is_stuck(&self) -> bool {
+        self.tries >= STUCK || (self.tries > 1 && self.next.duration_since(self.since) >= STUCK_FOR)
+    }
+}
+
+/// What is known of those that are asked for.
+struct Asked<'a> {
+    waiting: HashMap<&'a Href, &'a Waiting>,
+    now: Timestamp,
+}
+
+impl Asked<'_> {
+    fn before(&self, entry: &Entry) -> (u32, Timestamp) {
+        self.waiting
+            .get(&entry.href)
+            .map_or((0, self.now), |one| (one.tries, one.since))
     }
 
-    fn new(entry: Entry, problem: Option<Problem>, before: u32, now: Timestamp) -> Self {
-        let tries = before.saturating_add(1);
+    /// One that did not come. `patience` is what the server asked for.
+    fn failed(
+        &self,
+        entry: Entry,
+        problem: Option<Problem>,
+        patience: Option<Duration>,
+    ) -> Waiting {
+        let (before, since) = self.before(&entry);
         let pause = 4_u32
             .checked_pow(before)
             .and_then(|times| FIRST_PAUSE.checked_mul(times))
-            .map_or(LONGEST_PAUSE, |pause| pause.min(LONGEST_PAUSE));
-        Self {
+            .unwrap_or(LONGEST_PAUSE)
+            .max(patience.unwrap_or_default())
+            .min(LONGEST_PAUSE);
+        Waiting {
             entry,
             problem,
+            tries: before.saturating_add(1),
+            since,
+            next: self.now.checked_add(pause).unwrap_or(Timestamp::MAX),
+        }
+    }
+
+    /// One whose turn did not come.
+    fn not_asked(&self, entry: Entry) -> Waiting {
+        let (tries, since) = self.before(&entry);
+        Waiting {
+            problem: self.waiting.get(&entry.href).and_then(|one| one.problem),
+            entry,
             tries,
-            next: now.checked_add(pause).unwrap_or(Timestamp::MAX),
+            since,
+            next: self.now,
         }
     }
 }
@@ -83,7 +129,7 @@ impl Waiting {
 /// After so many in a row that did not come, the rest is not asked for.
 const MAX_UNKNOWN: usize = 20;
 
-/// What came of the [`Entry`]s that were asked for: each of them is in exactly one of the lists.
+/// What came of the [`Entry`]s that were named or waited for: each of them is in exactly one of the lists.
 #[derive(Debug, Clone)]
 pub struct Fetched<F> {
     /// Those that could be read.
@@ -93,7 +139,7 @@ pub struct Fetched<F> {
     /// Those that could not be read.
     pub unreadable: Vec<Unreadable>,
     /// Those that did not come, for whatever reason. What is stored of them stays, and they are
-    /// [asked for again](Dav::fetch_again).
+    /// given to the next [`fetch`](Dav::fetch), in place of those that were given to this one.
     pub unknown: Vec<Waiting>,
 }
 
@@ -123,19 +169,65 @@ enum One<F> {
     /// `404`.
     Missing,
     Unreadable(Problem),
-    Failed(Option<Problem>),
+    /// With how long the server wants to be left alone about it.
+    Failed(Option<Problem>, Option<Duration>),
 }
 
 impl Dav {
-    /// Fetches what [`changes`](Self::changes) named. When it fails, nothing of it is known; so the core gives it as many
-    /// as it stores at once (a hundred or so), not a whole calendar.
+    /// Fetches what [`changes`](Self::changes) named, and those of `waiting` whose time it is. `waiting` is all of the
+    /// calendar that did not come before; the others of them are [unknown](Fetched::unknown) as they were.
+    ///
+    /// One that waits and is named again with the version it had waits on: a server without versions names all of them in
+    /// each round. One with another version is asked for at once.
+    ///
+    /// When it fails, nothing of it is known; so the core gives it as many as it stores at once (a hundred or so), not a
+    /// whole calendar.
     ///
     /// # Errors
-    /// The network, the sign-in, a busy server, or one that fails with everything.
-    pub async fn fetch<F: File>(&self, at: &Collection, entries: &[Entry]) -> Result<Fetched<F>> {
+    /// The network, the sign-in, a busy server, or one that fails with everything. The same ones are waited for then.
+    pub async fn fetch<F: File>(
+        &self,
+        at: &Collection,
+        named: &[Entry],
+        waiting: &[Waiting],
+        now: Timestamp,
+    ) -> Result<Fetched<F>> {
         if F::KIND != self.kind() {
             return Err(DavError::Unsupported);
         }
+        let asked = Asked {
+            waiting: waiting.iter().map(|one| (&one.entry.href, one)).collect(),
+            now,
+        };
+        let mut seen = HashSet::new();
+        let (mut entries, mut later) = (Vec::new(), Vec::new());
+        for entry in named.iter().chain(waiting.iter().map(|one| &one.entry)) {
+            if !seen.insert(&entry.href) {
+                continue;
+            }
+            match asked.waiting.get(&entry.href) {
+                Some(one)
+                    if one.waits_at(now)
+                        && (entry.listed.is_none() || entry.listed == one.entry.listed) =>
+                {
+                    later.push((*one).clone());
+                }
+                _ => entries.push(entry.clone()),
+            }
+        }
+        // Those that failed most come last, so that they keep nobody else from coming.
+        entries.sort_by_key(|entry| asked.before(entry).0);
+        let mut fetched = self.fetch_all(at, &entries, &asked).await?;
+        fetched.unknown.extend(later);
+        Ok(fetched)
+    }
+
+    async fn fetch_all<F: File>(
+        &self,
+        at: &Collection,
+        entries: &[Entry],
+        asked: &Asked<'_>,
+    ) -> Result<Fetched<F>> {
         let mut fetched = Fetched::default();
         // Those that are gone, if the calendar says so too.
         let mut missing: Vec<Entry> = Vec::new();
@@ -165,25 +257,19 @@ impl Dav {
                 }
             }
         }
-        let now = Timestamp::now();
         let mut in_a_row = 0;
         for entry in single {
             if in_a_row == MAX_UNKNOWN && !missing.is_empty() {
                 // Many can really be gone.
                 let before = fetched.unknown.len();
-                self.settle_missing(at, &mut missing, &mut fetched, now)
+                self.settle_missing(at, &mut missing, &mut fetched, asked)
                     .await;
                 if fetched.unknown.len() == before {
                     in_a_row = 0;
                 }
             }
             if in_a_row == MAX_UNKNOWN {
-                fetched.unknown.push(Waiting {
-                    entry,
-                    problem: None,
-                    tries: 0,
-                    next: now,
-                });
+                fetched.unknown.push(asked.not_asked(entry));
                 continue;
             }
             in_a_row += 1;
@@ -198,47 +284,15 @@ impl Dav {
                     in_a_row = 0;
                 }
                 One::Missing => missing.push(entry),
-                One::Failed(problem) => {
+                One::Failed(problem, patience) => {
                     tracing::debug!(?problem, "one at a calendar server did not come");
-                    fetched.unknown.push(Waiting::new(entry, problem, 0, now));
+                    let waiting = asked.failed(entry, problem, patience);
+                    fetched.unknown.push(waiting);
                 }
             }
         }
-        self.settle_missing(at, &mut missing, &mut fetched, now)
+        self.settle_missing(at, &mut missing, &mut fetched, asked)
             .await;
-        Ok(fetched)
-    }
-
-    /// Asks again for those that did not come, as far as it is time for them. The others are
-    /// [unknown](Fetched::unknown) as before.
-    ///
-    /// # Errors
-    /// As [`fetch`](Self::fetch); then nothing of it is known, and the same ones are waited for.
-    pub async fn fetch_again<F: File>(
-        &self,
-        at: &Collection,
-        waiting: &[Waiting],
-        now: Timestamp,
-    ) -> Result<Fetched<F>> {
-        let (due, later): (Vec<&Waiting>, Vec<&Waiting>) =
-            waiting.iter().partition(|one| one.next <= now);
-        let entries: Vec<Entry> = due.iter().map(|one| one.entry.clone()).collect();
-        let mut fetched = self.fetch(at, &entries).await?;
-        let tries: HashMap<&Href, u32> =
-            due.iter().map(|one| (&one.entry.href, one.tries)).collect();
-        for one in &mut fetched.unknown {
-            let before = tries.get(&one.entry.href).copied().unwrap_or(0);
-            *one = if one.tries == 0 {
-                // It was not its turn.
-                Waiting {
-                    tries: before,
-                    ..one.clone()
-                }
-            } else {
-                Waiting::new(one.entry.clone(), one.problem, before, now)
-            };
-        }
-        fetched.unknown.extend(later.into_iter().cloned());
         Ok(fetched)
     }
 
@@ -248,7 +302,7 @@ impl Dav {
         at: &Collection,
         missing: &mut Vec<Entry>,
         fetched: &mut Fetched<F>,
-        now: Timestamp,
+        asked: &Asked<'_>,
     ) {
         if missing.is_empty() {
             return;
@@ -262,7 +316,7 @@ impl Dav {
             {
                 fetched.gone.push(entry.href);
             } else {
-                fetched.unknown.push(Waiting::new(entry, None, 0, now));
+                fetched.unknown.push(asked.failed(entry, None, None));
             }
         }
     }
@@ -279,6 +333,7 @@ impl Dav {
         };
         let hrefs = xml::hrefs(entries.iter().map(|entry| &entry.href));
         let call = Call::new("REPORT", at.href.url())
+            .lone()
             .depth("1")
             .xml(xml::document(
                 root,
@@ -298,7 +353,11 @@ impl Dav {
                 | DavError::NotFound
                 | DavError::BadAnswer(_),
             ) => Ok(Portion::OneByOne),
-            Err(error) => Err(error),
+            // One of them can be the reason for this too.
+            Err(error) => {
+                self.is_only_there(at, error).await?;
+                Ok(Portion::OneByOne)
+            }
         }
     }
 
@@ -376,23 +435,22 @@ impl Dav {
         };
         match error {
             DavError::NotFound => Ok(One::Missing),
-            DavError::BadAnswer(BadAnswer::SomethingElse) => Ok(One::Failed(None)),
+            DavError::BadAnswer(BadAnswer::SomethingElse) => Ok(One::Failed(None, None)),
             DavError::BadAnswer(BadAnswer::TooLarge) => Ok(One::Unreadable(Problem::TooLarge)),
-            DavError::Server(_)
-            | DavError::Forbidden(_)
-            | DavError::Refused { .. }
-            | DavError::Busy { .. }
-            | DavError::Offline(Network::Timeout | Network::Broken) => {
-                // Is it this one, or the server?
-                if self.look_at(&at.href).await.is_err() {
-                    return Err(error);
-                }
-                Ok(One::Failed(Some(match error {
+            // Whatever it is: this one, or the server?
+            error => {
+                let patience = match &error {
+                    DavError::Busy { retry_after } => *retry_after,
+                    _ => None,
+                };
+                let problem = match &error {
                     DavError::Forbidden(_) => Problem::NotAllowed,
+                    DavError::OtherHost(_) | DavError::NotPublic => Problem::Elsewhere,
                     _ => Problem::ServerFails,
-                })))
+                };
+                self.is_only_there(at, error).await?;
+                Ok(One::Failed(Some(problem), patience))
             }
-            error => Err(error),
         }
     }
 
@@ -402,7 +460,7 @@ impl Dav {
         href: &Href,
         accept: &str,
     ) -> Result<std::result::Result<Item<F>, Problem>> {
-        let call = Call::new("GET", href.url()).header("accept", accept);
+        let call = Call::new("GET", href.url()).lone().header("accept", accept);
         let answer = self.ask(call).await?;
         if !answer.is_success() {
             return Err(problem(&answer));

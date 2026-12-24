@@ -2,7 +2,9 @@
 //! one list becomes the next through row moves, inserts and removals. Plain Rust, so it is
 //! tested without Qt; the `QObject` only replays the plan on the model (ARCHITECTURE §9.2).
 
-use my_mail_core::{AccountId, AccountKind, AccountSummary, RemovalFacts};
+use my_mail_core::{AccountId, AccountSummary, Provider, RemovalFacts, ServerSignIn as SignIn};
+
+use crate::bridge::mail_data;
 
 /// One row of Settings → Accounts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,21 +21,44 @@ pub(crate) struct Row {
     pub(crate) summary: AccountSummary,
 }
 
-/// The second line of a row: "Work · Microsoft 365" or "Personal · Outlook.com", with
+/// The second line of a row: "Work · Microsoft 365", "Personal · Yahoo · app password" or "Mail server · mail.example.org", with
 /// " · your organisation's own app registration" when it applies (DESIGN §3.10).
 pub(crate) fn kind_line(account: &AccountSummary) -> String {
-    let mut line = service_words(account.kind).join(" · ");
+    let mut line = service_words(account).join(" · ");
     if account.own_registration {
         line.push_str(" · your organisation's own app registration");
     }
     line
 }
 
-fn service_words(kind: AccountKind) -> [&'static str; 2] {
-    match kind {
-        AccountKind::Personal => ["Personal", "Outlook.com"],
-        AccountKind::WorkOrSchool => ["Work", "Microsoft 365"],
+/// "Work" or "Personal", the service, and an app password where it has one; a mail server my-mail doesn't know goes by its
+/// name, so that two of them are told apart.
+fn service_words(account: &AccountSummary) -> Vec<&str> {
+    let Some(server) = account.server.as_deref() else {
+        let kind = account.kind;
+        return kind
+            .word()
+            .into_iter()
+            .chain([mail_data::provider(kind)])
+            .collect();
+    };
+    if account.is_on_this_computer() {
+        return vec!["Mail server", "on this computer"];
     }
+    let Some(provider) = account.provider() else {
+        return vec!["Mail server", server];
+    };
+    let password = match provider.sign_in() {
+        SignIn::AppPassword | SignIn::AppPasswordOrOwnClient if provider == Provider::ICloud => {
+            Some("app-specific password")
+        }
+        SignIn::AppPassword | SignIn::AppPasswordOrOwnClient => Some("app password"),
+        _ => None,
+    };
+    ["Personal", provider.name()]
+        .into_iter()
+        .chain(password)
+        .collect()
 }
 
 /// The row's sentence for screen readers (DESIGN §5): "Alex Morgan, alex.morgan@example.com,
@@ -45,7 +70,9 @@ pub(crate) fn spoken_name(account: &AccountSummary) -> String {
         parts.push(&account.display_name);
     }
     parts.push(&account.address);
-    parts.extend(service_words(account.kind));
+    for word in service_words(account) {
+        parts.push(word);
+    }
     if account.own_registration {
         parts.push("your organisation's own app registration");
     }
@@ -330,6 +357,7 @@ impl Removal {
 
 #[cfg(test)]
 mod tests {
+    use my_mail_core::AccountKind;
     use proptest::prelude::*;
 
     use super::*;
@@ -341,6 +369,7 @@ mod tests {
             address: address.to_owned(),
             initials: "X".to_owned(),
             kind,
+            server: None,
             own_registration: false,
             needs_sign_in: false,
         }
@@ -377,6 +406,38 @@ mod tests {
         assert_eq!(row.address, "sam.lee@example.org");
         assert_eq!(row.initials, "X");
         assert!(!row.needs_sign_in);
+    }
+
+    #[test]
+    fn an_account_says_whose_service_it_is() {
+        for (kind, line) in [
+            (AccountKind::Gmail, "Personal · Gmail"),
+            (AccountKind::GoogleWorkspace, "Work · Google Workspace"),
+        ] {
+            assert_eq!(kind_line(&account("Sam", "sam@example.org", kind)), line);
+        }
+        for (server, line) in [
+            ("mail.example.org", "Mail server · mail.example.org"),
+            ("127.0.0.1", "Mail server · on this computer"),
+            ("localhost", "Mail server · on this computer"),
+            ("::1", "Mail server · on this computer"),
+            ("imap.gmail.com", "Personal · Gmail · app password"),
+            ("imap.mail.yahoo.com", "Personal · Yahoo · app password"),
+            (
+                "imap.mail.me.com",
+                "Personal · iCloud · app-specific password",
+            ),
+            ("imap.fastmail.com", "Personal · Fastmail"),
+        ] {
+            let mut account = account("Sam", "sam@example.org", AccountKind::MailServer);
+            account.server = Some(server.to_owned());
+            assert_eq!(kind_line(&account), line);
+            let spoken = line.replace(" · ", ", ");
+            assert_eq!(
+                spoken_name(&account),
+                format!("Sam, sam@example.org, {spoken}")
+            );
+        }
     }
 
     #[test]

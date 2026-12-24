@@ -897,8 +897,22 @@ impl Series {
         self.master.iter().chain(&self.changed)
     }
 
-    pub(crate) fn events_mut(&mut self) -> impl Iterator<Item = &mut Event> {
+    /// The same, to say something of all of them, an answer for instance. Their times are not changed here.
+    pub fn events_mut(&mut self) -> impl Iterator<Item = &mut Event> {
         self.master.iter_mut().chain(&mut self.changed)
+    }
+
+    /// Makes a series a single event, which is when its first one was planned: the rules go, the dates beside them, and what
+    /// was said about single ones. `false` when nothing is known of the series itself.
+    pub fn stop_repeating(&mut self) -> bool {
+        let Some(master) = &mut self.master else {
+            return false;
+        };
+        for name in ["RRULE", "EXRULE", "RDATE", "EXDATE"] {
+            master.component.remove(name);
+        }
+        self.changed.clear();
+        true
     }
 
     /// The time zones of its file.

@@ -86,7 +86,9 @@ impl UidSet {
         }
     }
 
-    pub(crate) fn from_ranges(mut ranges: Vec<(u32, u32)>) -> Self {
+    /// The set of these ranges, both ends included, in any order, as [`UidSet::ranges`] gives them. A 0 counts as 1.
+    #[must_use]
+    pub fn from_ranges(mut ranges: Vec<(u32, u32)>) -> Self {
         for range in &mut ranges {
             *range = (range.0.min(range.1).max(1), range.0.max(range.1).max(1));
         }

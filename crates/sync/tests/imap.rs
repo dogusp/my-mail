@@ -1,0 +1,435 @@
+//! The engine at a mail server: what it does because the server says something by itself, and when a folder is numbered anew.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+mod common;
+#[path = "../../imap/tests/common/mod.rs"]
+mod server;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{PATIENCE, in_time};
+use my_mail_model::{
+    AccountId, Capabilities, FolderId, FolderRole, MailAction, MessageId, MessageSummary,
+};
+use my_mail_provider::Client;
+use my_mail_provider::imap::{AnyCredentials, ImapMailbox};
+use my_mail_store::{Chosen, Store};
+use my_mail_sync::{Activity, Connectivity, Engine, Notice, Parts};
+use server::{EVERYTHING, Fake, PASSWORD, Passwords, Trick, mail};
+use tokio::sync::{mpsc, watch};
+
+/// The token source of the clients that have one; a mail server has none.
+type Nobody = Arc<common::fake::FakeTokens>;
+
+struct Bench {
+    fake: Fake,
+    store: Store,
+    account: AccountId,
+    dir: tempfile::TempDir,
+    engine: Option<Engine>,
+    network: watch::Sender<Connectivity>,
+    sender: mpsc::UnboundedSender<(AccountId, Notice)>,
+    notices: mpsc::UnboundedReceiver<(AccountId, Notice)>,
+}
+
+impl Bench {
+    async fn new(count: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let account = common::account(&store, 1).await;
+        let (sender, notices) = mpsc::unbounded_channel();
+        Self {
+            fake: Fake::with_mails(EVERYTHING, count),
+            store,
+            account,
+            dir,
+            engine: None,
+            network: watch::Sender::new(Connectivity::Unknown),
+            sender,
+            notices,
+        }
+    }
+
+    async fn start(&mut self) {
+        let passwords = Arc::new(Passwords::new(&[PASSWORD]));
+        let client = self.fake.client_with(AnyCredentials::new(passwords)).await;
+        let mailbox: Client<Nobody> = ImapMailbox::new(client, Capabilities::IMAP).into();
+        self.engine = Some(Engine::start(Parts {
+            account: self.account,
+            mailbox,
+            store: self.store.clone(),
+            network: self.network.subscribe(),
+            notices: self.sender.clone(),
+            opened: None,
+            // The regular looks are an hour apart.
+            config: common::on_demand(),
+        }));
+        self.up_to_date().await;
+    }
+
+    async fn stop(&mut self) {
+        self.engine.take().unwrap().stop().await;
+        while self.notices.try_recv().is_ok() {}
+    }
+
+    async fn up_to_date(&mut self) {
+        in_time(async {
+            loop {
+                let notice = tokio::time::timeout(PATIENCE, self.notices.recv()).await;
+                if let Notice::Status(status) = notice.expect("a notice in time").unwrap().1
+                    && status.activity == Activity::UpToDate
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn inbox(&self) -> FolderId {
+        let folders = self.store.folders(self.account).await.unwrap();
+        let inbox = folders.iter().find(|one| one.role == FolderRole::Inbox);
+        inbox.unwrap().id
+    }
+
+    async fn messages(&self) -> Vec<MessageSummary> {
+        common::messages(&self.store, self.inbox().await).await
+    }
+
+    /// Waits until the Inbox holds what `wanted` says.
+    async fn until(&self, wanted: impl Fn(&[MessageSummary]) -> bool) {
+        let began = Instant::now();
+        loop {
+            let messages = self.messages().await;
+            if wanted(&messages) {
+                return;
+            }
+            assert!(began.elapsed() < PATIENCE, "it stays at {messages:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// How many messages the server has in the archive and in the bin.
+    fn counts(&self) -> (usize, usize) {
+        let count = |name: &str| self.fake.folder(name, |folder| folder.mails.len());
+        (count("Archive"), count("Trash"))
+    }
+
+    /// Waits until everything the user did came to an end, without the pauses between the tries. How many failures there are to
+    /// tell.
+    async fn until_nothing_waits(&self) -> usize {
+        let began = Instant::now();
+        while self.store.waiting_steps().await.unwrap() > 0 {
+            assert!(began.elapsed() < PATIENCE, "it still waits");
+            // What was put off for some minutes is due.
+            let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
+            database.busy_timeout(PATIENCE).unwrap();
+            let due = "UPDATE message_shadows SET retry_at = 0 WHERE retry_at IS NOT NULL";
+            database.execute(due, []).unwrap();
+            self.engine.as_ref().unwrap().changed();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.store.take_failures().await.unwrap().len()
+    }
+
+    /// Waits until the server is listened to for the `times`th time.
+    async fn listened(&self, times: usize) {
+        let began = Instant::now();
+        while self.fake.count("IDLE") < times {
+            assert!(began.elapsed() < PATIENCE, "nobody listens");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn new_mail_is_here_when_the_server_says_so() {
+    let mut bench = Bench::new(3).await;
+    bench.start().await;
+    assert_eq!(bench.messages().await.len(), 3);
+    bench.listened(1).await;
+    bench.fake.inbox(|inbox| inbox.add(&mail(4)));
+    bench.fake.tell("* 4 EXISTS");
+    bench.until(|messages| messages.len() == 4).await;
+    // It is listened to again, after a pause of the network too.
+    bench.listened(2).await;
+    bench.network.send_replace(Connectivity::Offline);
+    bench.network.send_replace(Connectivity::Online);
+    bench.listened(3).await;
+    bench.fake.inbox(|inbox| inbox.remove(1).unwrap());
+    bench.fake.tell("* 1 EXPUNGE");
+    bench.until(|messages| messages.len() == 3).await;
+    bench.stop().await;
+}
+
+/// What the user does goes there, and a message that moved is the same one under its new id.
+#[tokio::test]
+async fn what_the_user_does_reaches_the_server() {
+    let mut bench = Bench::new(3).await;
+    bench.start().await;
+    let folders = bench.store.folders(bench.account).await.unwrap();
+    let archive = folders
+        .iter()
+        .find(|one| one.role == FolderRole::Archive)
+        .unwrap();
+    let messages = bench.messages().await;
+    let moved = messages
+        .iter()
+        .find(|one| one.subject.as_str() == "Number 2")
+        .unwrap();
+    for action in [MailAction::Read(true), MailAction::MoveTo(archive.id)] {
+        let chosen = Chosen::Messages(vec![moved.id]);
+        bench.store.act(chosen, action).await.unwrap();
+    }
+    bench.engine.as_ref().unwrap().changed();
+    let began = Instant::now();
+    while bench.store.waiting_steps().await.unwrap() > 0 {
+        assert!(began.elapsed() < PATIENCE, "it still waits");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(bench.fake.inbox(|inbox| inbox.uids()), [1, 3]);
+    let there = bench
+        .fake
+        .folder("Archive", |archive| archive.mails.clone());
+    assert_eq!(there.len(), 1);
+    assert!(there[0].flags.contains("\\Seen"));
+    let [here] = common::messages(&bench.store, archive.id)
+        .await
+        .try_into()
+        .unwrap();
+    assert_eq!((here.id, here.read), (moved.id, true));
+    assert_ne!(here.server_id, moved.server_id);
+    assert_eq!(bench.store.take_failures().await.unwrap(), []);
+    bench.stop().await;
+}
+
+/// While my-mail was away, another program moved a message the user had deleted here. The first look says so, and it is found by
+/// what it is known by, and deleted there.
+#[tokio::test]
+async fn a_message_that_was_moved_away_is_found() {
+    let (bench, one, failures) = deleted_and_moved_away(1).await;
+    assert_eq!(failures, 0);
+    assert_eq!(bench.counts(), (0, 1));
+    let kept = bench.store.message(one).await.unwrap();
+    assert!(kept.is_some(), "the same message, with its number");
+}
+
+/// Of two that are the same in everything nobody can say which it is: neither is touched, the asking ends, and the user hears of
+/// what was not done.
+#[tokio::test]
+async fn a_message_nobody_can_tell_from_another_is_given_up() {
+    let (bench, _, failures) = deleted_and_moved_away(2).await;
+    assert_eq!(failures, 1);
+    assert_eq!(bench.counts(), (2, 0));
+}
+
+/// A message the user deleted here, and that is `times` times in the archive by then. When nothing waits any more: the message,
+/// and how many failures there are to tell.
+async fn deleted_and_moved_away(times: usize) -> (Bench, MessageId, usize) {
+    let mut bench = Bench::new(3).await;
+    bench.start().await;
+    let messages = bench.messages().await;
+    let one = messages
+        .iter()
+        .find(|one| one.subject.as_str() == "Number 2")
+        .unwrap()
+        .id;
+    bench.stop().await;
+    let mail = bench.fake.inbox(|inbox| inbox.remove(2).unwrap());
+    bench.fake.folder("Archive", |archive| {
+        for _ in 0..times {
+            archive.add(&mail.raw);
+            archive
+                .mails
+                .last_mut()
+                .unwrap()
+                .received
+                .clone_from(&mail.received);
+        }
+    });
+    let chosen = Chosen::Messages(vec![one]);
+    bench.store.act(chosen, MailAction::Delete).await.unwrap();
+    bench.start().await;
+    let failures = bench.until_nothing_waits().await;
+    bench.stop().await;
+    (bench, one, failures)
+}
+
+/// What the user did, and which messages are which, outlives other numbers: when it happens, and when my-mail was not there.
+#[tokio::test]
+async fn messages_are_the_same_ones_in_a_folder_numbered_anew() {
+    for runs in [true, false] {
+        let mut bench = Bench::new(700).await;
+        bench.start().await;
+        let before = bench.messages().await;
+        assert_eq!(before.len(), 700);
+        if !runs {
+            bench.stop().await;
+        }
+        bench.fake.inbox(|inbox| {
+            inbox.validity = 8;
+            // The others moved up.
+            inbox.remove(1).unwrap();
+            for one in &mut inbox.mails {
+                one.uid -= 1;
+            }
+            inbox.next -= 1;
+        });
+        if runs {
+            bench.engine.as_ref().unwrap().refresh();
+        } else {
+            bench.start().await;
+        }
+        let is_new = |message: &MessageSummary| message.server_id.as_str().contains(".8.");
+        bench
+            .until(|messages| messages.len() == 699 && messages.iter().all(is_new))
+            .await;
+        let numbers = |messages: &[MessageSummary]| {
+            let mut all: Vec<_> = messages
+                .iter()
+                .filter(|message| message.subject.as_str() != "Number 1")
+                .map(|message| (message.id, message.subject.to_string()))
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(numbers(&bench.messages().await), numbers(&before));
+        bench.stop().await;
+    }
+}
+
+/// A server that says `OK` and does nothing is told a few times, with pauses, and then the user hears of it. The mail stays.
+#[tokio::test]
+async fn a_server_that_only_says_ok_is_not_told_for_ever() {
+    let ways = [
+        (EVERYTHING, "UID MOVE", true),
+        ("IMAP4rev1 MOVE", "UID MOVE", true),
+        ("IMAP4rev1 UIDPLUS", "UID COPY", true),
+        ("IMAP4rev1", "UID COPY", true),
+        (EVERYTHING, "UID STORE", false),
+    ];
+    for (capabilities, command, moves) in ways {
+        let mut bench = Bench::new(2).await;
+        capabilities.clone_into(&mut bench.fake.state().capabilities);
+        bench.start().await;
+        for _ in 0..100 {
+            let ok = Trick::Say("{tag} OK done\r\n".to_owned());
+            bench.fake.trick(command, ok);
+        }
+        let folders = bench.store.folders(bench.account).await.unwrap();
+        let archive = folders.iter().find(|one| one.role == FolderRole::Archive);
+        let action = if moves {
+            MailAction::MoveTo(archive.unwrap().id)
+        } else {
+            MailAction::Read(true)
+        };
+        let one = bench.messages().await[0].id;
+        let chosen = Chosen::Messages(vec![one]);
+        bench.store.act(chosen, action).await.unwrap();
+        bench.engine.as_ref().unwrap().changed();
+        // The first pause is one: nothing more is said until it is over.
+        let began = Instant::now();
+        while bench.fake.count(command) == 0 {
+            assert!(began.elapsed() < PATIENCE, "it was not sent");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(bench.fake.count(command), 1, "{capabilities} {command}");
+        assert_eq!(bench.until_nothing_waits().await, 1, "{capabilities}");
+        let told = bench.fake.count(command);
+        assert!((2..=6).contains(&told), "{capabilities} {command}: {told}");
+        assert_eq!(bench.fake.inbox(|inbox| inbox.uids()), [1, 2]);
+        assert_eq!(bench.counts(), (0, 0));
+        assert!(bench.fake.inbox(|inbox| {
+            let mut mails = inbox.mails.iter();
+            mails.all(|mail| mail.flags.is_empty())
+        }));
+        bench
+            .until(|messages| messages.len() == 2 && messages.iter().all(|one| !one.read))
+            .await;
+        bench.stop().await;
+    }
+}
+
+/// The server is away or busy at every try, for more tries than a change that fails gets: the user's change waits, and goes through in
+/// the end.
+#[tokio::test]
+async fn a_busy_server_ends_no_change() {
+    let ways = [
+        (EVERYTHING, "UID STORE", "NO [UNAVAILABLE] later"),
+        (EVERYTHING, "UID STORE", "NO Please try again later."),
+        (EVERYTHING, "UID MOVE", "NO [INUSE] later"),
+        ("IMAP4rev1 UIDPLUS", "UID COPY", "NO [UNAVAILABLE] later"),
+    ];
+    for (capabilities, command, says) in ways {
+        let mut bench = Bench::new(2).await;
+        capabilities.clone_into(&mut bench.fake.state().capabilities);
+        bench.start().await;
+        for _ in 0..15 {
+            let busy = Trick::Say(format!("{{tag}} {says}\r\n"));
+            bench.fake.trick(command, busy);
+        }
+        let folders = bench.store.folders(bench.account).await.unwrap();
+        let archive = folders.iter().find(|one| one.role == FolderRole::Archive);
+        let is_flag = command == "UID STORE";
+        let action = if is_flag {
+            MailAction::Read(true)
+        } else {
+            MailAction::MoveTo(archive.unwrap().id)
+        };
+        let all = bench.messages().await.iter().map(|one| one.id).collect();
+        let chosen = Chosen::Messages(all);
+        bench.store.act(chosen, action).await.unwrap();
+        bench.engine.as_ref().unwrap().changed();
+        let began = Instant::now();
+        while bench.store.waiting_steps().await.unwrap() > 0 {
+            assert!(began.elapsed() < PATIENCE, "{command} {says}: it waits");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(bench.store.take_failures().await.unwrap(), [], "{says}");
+        assert!(bench.fake.count(command) > 15, "{command} {says}");
+        if is_flag {
+            assert!(bench.fake.inbox(|inbox| {
+                let mut mails = inbox.mails.iter();
+                mails.all(|mail| mail.flags.contains("\\Seen"))
+            }));
+        } else {
+            assert_eq!(bench.counts(), (2, 0), "{capabilities}");
+            assert_eq!(bench.fake.inbox(|inbox| inbox.mails.len()), 0);
+        }
+        bench.stop().await;
+    }
+}
+
+/// The connection breaks at every try, for much longer than a change that fails is tried: the user's change waits, and goes through
+/// in the end.
+#[tokio::test]
+async fn a_long_outage_ends_no_change() {
+    let mut bench = Bench::new(2).await;
+    bench.start().await;
+    for _ in 0..30 {
+        bench.fake.trick("UID STORE", Trick::Cut);
+    }
+    let all = bench.messages().await.iter().map(|one| one.id).collect();
+    let chosen = Chosen::Messages(all);
+    bench
+        .store
+        .act(chosen, MailAction::Read(true))
+        .await
+        .unwrap();
+    bench.engine.as_ref().unwrap().changed();
+    let began = Instant::now();
+    while bench.store.waiting_steps().await.unwrap() > 0 {
+        assert!(began.elapsed() < PATIENCE, "it still waits");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(bench.store.take_failures().await.unwrap(), []);
+    assert!(bench.fake.count("UID STORE") > 30);
+    assert!(bench.fake.inbox(|inbox| {
+        let mut mails = inbox.mails.iter();
+        mails.all(|mail| mail.flags.contains("\\Seen"))
+    }));
+    bench.stop().await;
+}

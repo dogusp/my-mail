@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::error::{Died, Error, Lie, Source};
 use crate::limits::Limits;
-use crate::sys;
+use crate::sys::{self, NotStarted};
 use crate::wire::{self, Confinement, Hello, Kind};
 use process::Process;
 use talk::{Broken, Talk};
@@ -122,11 +122,14 @@ impl Helper {
         // One limit for all of it: the thread that starts helpers may be held up as well. If a process comes too
         // late, it is ended at once.
         let since = Instant::now();
-        let start = Process::start(program.path, program.file, sys::folder());
+        let start = Process::start(program.path, program.file, hello);
         let mut process = tokio::time::timeout(limits.start, start)
             .await
             .map_err(|_| Error::TimedOut(limits.start))?
-            .map_err(Error::Start)?;
+            .map_err(|why| match why {
+                NotStarted::Io(error) => Error::Start(error),
+                NotStarted::Refused(refusal) => Error::NotConfined(refusal),
+            })?;
         let rest = limits.start.saturating_sub(since.elapsed());
         let result = match tokio::time::timeout(rest, Self::greet(&mut process, hello)).await {
             Ok(result) => result,

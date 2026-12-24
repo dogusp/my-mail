@@ -10,6 +10,7 @@
 //! that were moved or cancelled. Counting is for what is not there yet (the form's "ends after 10 times: 4
 //! March") and for cutting a series.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::error::GraphError;
@@ -31,7 +32,7 @@ const LAST_YEAR: i64 = 9999;
 const MOST_MISSES: u32 = 48;
 
 /// How a series repeats, whole.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeriesRule {
     /// The days, how often, and the end.
     pub recurrence: Recurrence,
@@ -42,7 +43,7 @@ pub struct SeriesRule {
 }
 
 /// A series cut in two: "this one and all later ones".
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeriesSplit {
     /// What is left of the series before the cut; `None` when nothing is, as the cut is at its first meeting:
     /// then the whole series is meant.

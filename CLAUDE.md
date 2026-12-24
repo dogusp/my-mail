@@ -220,3 +220,13 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   choosing a key when a message hides its recipients ("This message doesn't say which of your keys it is for. Which one
   should my-mail try?"); and a calendar server that doesn't say who sends the invitations: the user chooses between
   saving without telling anybody and inviting by mail, nothing is chosen silently.
+- **Moving an event to another calendar, and which calendars can be deleted, approved by the owner without a drawing**
+  (2026-12-23), built from approved parts only: by menu, drag or `Ctrl+Shift+V`; without guests and losses it asks nothing and
+  can be undone; a meeting that has to be made anew asks first ("4 people get two mails", "Move and tell them", "Go back"); a
+  move that is cut off goes on by itself; an account's main calendar can't be deleted, only hidden.
+- **The header and my-kde 2.9's colours approved by the owner** (2026-12-23, boards Header 1 and Header 2; the owner's own
+  wish): round window buttons as in my-kde (on Linux; Windows and macOS keep the system's), a button that hides the reading
+  pane (`Ctrl+Shift+B`) and a main menu (`F10`); the search field stays in the middle and becomes a magnifier only where there
+  is no room. Neutral greys in place of the cool graphite, my-kde's eight accents in place of Ubuntu's ten. With them: the
+  reading pane stands on the list's ground; the selected message takes the accent in full with white words, folders a tint; the
+  gear and the "Press ?" hint move into the main menu; an accent that no longer exists becomes the nearest one without asking.

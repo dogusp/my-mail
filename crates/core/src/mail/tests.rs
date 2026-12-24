@@ -280,15 +280,15 @@ impl Bench {
 async fn account(store: &Store, n: u8) -> AccountId {
     let guid = |tail: u8| format!("00000000-0000-4000-8000-0000000000{tail:02x}");
     store
-        .add_account(NewAccount {
-            identity: IdentityKey {
+        .add_account(NewAccount::microsoft(
+            IdentityKey {
                 tenant_id: guid(0xaa).parse().unwrap(),
                 object_id: guid(n).parse().unwrap(),
             },
-            address: "me@example.com".parse().unwrap(),
-            display_name: DisplayName::new("Test Person"),
-            registration: AppRegistration::MyMail,
-        })
+            "me@example.com".parse().unwrap(),
+            DisplayName::new("Test Person"),
+            AppRegistration::MyMail,
+        ))
         .await
         .unwrap()
         .id

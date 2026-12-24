@@ -416,7 +416,7 @@ mod tests {
         dom.append_before_sibling(&a, text("lost: no parent"));
         dom.append(&a, NodeOrText::AppendNode(b));
         dom.reparent_children(&DOCUMENT, &a);
-        assert_eq!(children(&dom, DOCUMENT), []);
+        assert_eq!(children(&dom, DOCUMENT), [0_usize; 0]);
         assert_eq!(children(&dom, a), [b, c]);
         assert_eq!(dom.elements(), 3);
     }

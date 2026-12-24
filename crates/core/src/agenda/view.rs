@@ -5,11 +5,10 @@
 
 use std::fmt;
 
-use my_mail_model::{AccountId, Day, Mailbox, ServerId, Timestamp};
+use my_mail_model::{AccountId, Day, Mailbox, MeetingService, ServerId, Timestamp};
 use my_mail_store::{CalendarAnswer, CalendarTime};
 use serde::{Deserialize, Serialize};
 
-use super::join::MeetingService;
 use crate::ParentWindow;
 
 /// Which event of which account.

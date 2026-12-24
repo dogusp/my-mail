@@ -791,6 +791,283 @@ fn config() -> Config {
     }
 }
 
+/// How the server of a history answers.
+#[derive(Debug, Clone, Copy)]
+struct Server {
+    page: usize,
+    partial: bool,
+    bare_arrivals: bool,
+    mentions: Mentions,
+    addresses: Addresses,
+}
+
+/// Lets it all happen, `before` the engine starts and `after`, and looks at what is left of it.
+async fn play(server: Server, before: Vec<Event>, after: Vec<Event>) {
+    let mut bench = Bench::new().await;
+    {
+        let mut mailbox = bench.fake.mailbox();
+        mailbox.page = server.page;
+        mailbox.partial = server.partial;
+        mailbox.bare_arrivals = server.bare_arrivals;
+        mailbox.by_folder = server.addresses;
+        mailbox.mentions = server.mentions;
+    }
+    let mut serial = 0;
+    let mut user = User::default();
+    let is_change = |event: &Event| {
+        !matches!(
+            event,
+            Event::Refresh | Event::Run(_) | Event::Settle | Event::Restart
+        )
+    };
+    for event in before.into_iter().filter(is_change) {
+        happen(&mut bench, &mut user, event, &mut serial).await;
+    }
+    bench.start();
+    for event in after {
+        happen(&mut bench, &mut user, event, &mut serial).await;
+    }
+    // One last look at everything, by an engine with nothing left to do before.
+    bench.stop().await;
+    bench.fake.mailbox().heal();
+    time_passes(&bench);
+    bench.start();
+    bench.up_to_date().await;
+    bench.sent().await;
+    bench.refresh().await;
+    // What was moved from here is asked for when no page speaks of it.
+    bench.refresh().await;
+    bench.refresh().await;
+    bench.assert_same().await;
+    user.assert_wanted(&bench).await;
+    bench.stop().await;
+}
+
+/// Runs [`play`] as the engine runs in the app: on more threads than one.
+fn run(server: Server, before: Vec<Event>, after: Vec<Event>) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(play(server, before, after));
+}
+
+/// What happened before the engine starts when a flag was lost by a deletion.
+const DELETED_BEFORE: [Event; 3] = [
+    Event::Flag(89, true),
+    Event::NewFolder(37),
+    Event::Rescue(140, 122),
+];
+
+/// What happened with the engine running when a flag was lost by a deletion.
+const DELETED_AFTER: [Event; 62] = [
+    Event::Flag(180, false),
+    Event::Slow(true),
+    Event::Read(232, false),
+    Event::ExpireMessages(22),
+    Event::RenameFolder(11),
+    Event::Move(81, 237),
+    Event::Rename(185),
+    Event::Delete(70),
+    Event::Act(198, 45, 92),
+    Event::Arrive(88),
+    Event::Pair,
+    Event::Refresh,
+    Event::Arrived,
+    Event::Empty(0),
+    Event::Confirm,
+    Event::Settle,
+    Event::Run(11),
+    Event::Act(76, 16, 177),
+    Event::Act(10, 96, 99),
+    Event::Arrive(232),
+    Event::Confirm,
+    Event::Rename(113),
+    Event::Trouble(252),
+    Event::Slow(false),
+    Event::AddFolder(33),
+    Event::Act(7, 151, 141),
+    Event::Settle,
+    Event::Empty(0),
+    Event::Refuse(2),
+    Event::Slow(false),
+    Event::Confirm,
+    Event::Settle,
+    Event::Rescue(151, 105),
+    Event::RescueFolder(151),
+    Event::Refresh,
+    Event::TimePasses,
+    Event::Settle,
+    Event::TryAgain,
+    Event::Settle,
+    Event::NewFolder(75),
+    Event::Arrive(12),
+    Event::Flag(85, true),
+    Event::Refresh,
+    Event::Refuse(3),
+    Event::Run(5),
+    Event::Confirm,
+    Event::Act(199, 71, 254),
+    Event::ActOnFolder(236, 174, 237),
+    Event::Confirm,
+    Event::Act(15, 173, 76),
+    Event::ActOnFolder(168, 194, 215),
+    Event::Flag(206, true),
+    Event::Read(27, true),
+    Event::Act(154, 96, 105),
+    Event::AddFolder(226),
+    Event::Act(161, 106, 123),
+    Event::Move(226, 161),
+    Event::Empty(104),
+    Event::AddFolder(83),
+    Event::Arrive(4),
+    Event::Refresh,
+    Event::Slow(true),
+];
+
+/// Found on 2026-12-23: a message was flagged on the phone and then deleted here, and Deleted Items named it without the
+/// flag. It has to be asked for, or the flag is never heard of.
+#[test]
+fn a_flag_from_the_phone_outlives_our_deletion() {
+    let server = Server {
+        page: 3,
+        partial: true,
+        bare_arrivals: true,
+        mentions: Mentions::EachTime,
+        addresses: Addresses::ByPlace,
+    };
+    run(server, DELETED_BEFORE.into(), DELETED_AFTER.into());
+}
+
+/// What happened before the engine starts when a flag was lost by a move.
+const MOVED_BEFORE: [Event; 24] = [
+    Event::Undo,
+    Event::Rescue(246, 58),
+    Event::ActOnFolder(175, 127, 104),
+    Event::Run(11),
+    Event::Delete(165),
+    Event::ActOnFolder(14, 242, 251),
+    Event::Refresh,
+    Event::Act(194, 186, 17),
+    Event::Arrive(12),
+    Event::Refuse(2),
+    Event::Arrive(247),
+    Event::NewFolder(227),
+    Event::RenameFolder(110),
+    Event::Read(159, false),
+    Event::TimePasses,
+    Event::MoveFolder(247, 249),
+    Event::AddFolder(72),
+    Event::Undo,
+    Event::Empty(164),
+    Event::RenameFolder(36),
+    Event::RescueFolder(79),
+    Event::Arrive(235),
+    Event::Empty(183),
+    Event::Read(159, false),
+];
+
+/// What happened with the engine running when a flag was lost by a move.
+const MOVED_AFTER: [Event; 83] = [
+    Event::Confirm,
+    Event::Slow(true),
+    Event::Nest,
+    Event::Refresh,
+    Event::Arrived,
+    Event::DeleteInner,
+    Event::SlowOuter,
+    Event::Confirm,
+    Event::Settle,
+    Event::Throttle(3),
+    Event::ActOnFolder(97, 178, 81),
+    Event::Trouble(244),
+    Event::Arrive(76),
+    Event::ActOnFolder(5, 163, 0),
+    Event::Settle,
+    Event::ActOnFolder(5, 163, 0),
+    Event::Refuse(2),
+    Event::Rescue(163, 16),
+    Event::RescueFolder(163),
+    Event::Confirm,
+    Event::Settle,
+    Event::Refresh,
+    Event::TimePasses,
+    Event::Settle,
+    Event::TryAgain,
+    Event::Settle,
+    Event::Confirm,
+    Event::Arrive(86),
+    Event::Arrive(38),
+    Event::Trouble(118),
+    Event::Slow(true),
+    Event::Nest,
+    Event::Refresh,
+    Event::Arrived,
+    Event::DeleteInner,
+    Event::RescueFolder(188),
+    Event::Confirm,
+    Event::Settle,
+    Event::ActOnFolder(224, 141, 133),
+    Event::Read(142, false),
+    Event::Nest,
+    Event::Refresh,
+    Event::Arrived,
+    Event::DeleteInner,
+    Event::Confirm,
+    Event::Settle,
+    Event::Restart,
+    Event::Refresh,
+    Event::Rescue(254, 105),
+    Event::Read(229, true),
+    Event::Run(5),
+    Event::Rename(46),
+    Event::ActOnFolder(50, 240, 94),
+    Event::ExpireFolders,
+    Event::RescueFolder(97),
+    Event::ActOnFolder(71, 235, 227),
+    Event::Run(5),
+    Event::Pair,
+    Event::Refresh,
+    Event::Arrived,
+    Event::Empty(0),
+    Event::Slow(true),
+    Event::Rescue(159, 159),
+    Event::Confirm,
+    Event::Settle,
+    Event::Act(78, 250, 177),
+    Event::Act(50, 72, 5),
+    Event::RemoveFolder(240),
+    Event::Arrive(85),
+    Event::Move(148, 75),
+    Event::Confirm,
+    Event::Flag(141, false),
+    Event::Confirm,
+    Event::ActOnFolder(221, 153, 3),
+    Event::ExpireMessages(77),
+    Event::Trouble(30),
+    Event::Act(39, 29, 16),
+    Event::Flag(100, true),
+    Event::Arrive(240),
+    Event::Arrive(40),
+    Event::ActOnFolder(25, 106, 68),
+    Event::Wake,
+    Event::Confirm,
+];
+
+/// Found on 2026-12-23: the same with a move into a folder that had been read after the message was flagged.
+#[test]
+fn a_flag_from_the_phone_outlives_our_move() {
+    let server = Server {
+        page: 4,
+        partial: true,
+        bare_arrivals: true,
+        mentions: Mentions::EachTime,
+        addresses: Addresses::ByPlace,
+    };
+    run(server, MOVED_BEFORE.into(), MOVED_AFTER.into());
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -804,53 +1081,13 @@ proptest! {
         repeats: bool,
         by_id: bool,
     ) {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let mut bench = Bench::new().await;
-                {
-                    let mut mailbox = bench.fake.mailbox();
-                    mailbox.page = page;
-                    mailbox.partial = partial;
-                    mailbox.bare_arrivals = bare_arrivals;
-                    if by_id {
-                        mailbox.by_folder = Addresses::ById;
-                    }
-                    mailbox.mentions = if repeats {
-                        Mentions::EachTime
-                    } else {
-                        Mentions::Once
-                    };
-                }
-                let mut serial = 0;
-                let mut user = User::default();
-                let is_change = |event: &Event| {
-                    !matches!(event, Event::Refresh | Event::Run(_) | Event::Settle | Event::Restart)
-                };
-                for event in before.into_iter().filter(is_change) {
-                    happen(&mut bench, &mut user, event, &mut serial).await;
-                }
-                bench.start();
-                for event in after.into_iter().flatten() {
-                    happen(&mut bench, &mut user, event, &mut serial).await;
-                }
-                // One last look at everything, by an engine with nothing left to do before.
-                bench.stop().await;
-                bench.fake.mailbox().heal();
-                time_passes(&bench);
-                bench.start();
-                bench.up_to_date().await;
-                bench.sent().await;
-                bench.refresh().await;
-                // What was moved from here is asked for when no page speaks of it.
-                bench.refresh().await;
-                bench.refresh().await;
-                bench.assert_same().await;
-                user.assert_wanted(&bench).await;
-                bench.stop().await;
-            });
+        let server = Server {
+            page,
+            partial,
+            bare_arrivals,
+            mentions: if repeats { Mentions::EachTime } else { Mentions::Once },
+            addresses: if by_id { Addresses::ById } else { Addresses::ByPlace },
+        };
+        run(server, before, after.into_iter().flatten().collect());
     }
 }

@@ -1,32 +1,27 @@
 //! Every way a helper can end, and that none leaves my-mail waiting or a process behind.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)] // In what the tests call, too.
 
 mod common;
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use common::{
-    APP, Do, LIAR, OLD_KERNEL, PRISONER, Say, all, ask, file, gone, limits, number, prisoner,
+    APP, Do, End, LIAR, PRISONER, Say, all, ask, file, gone, kill, limits, number, over, prisoner,
     prisoner_with, within,
 };
-use my_mail_confine::{Died, Error, Files, Helper, Lie, Limits, Place, Program, Step};
-use rustix::process::{Pid, Signal, kill_process};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, empty, repeat};
-
-fn send(process: u64, signal: Signal) {
-    let process = Pid::from_raw(i32::try_from(process).unwrap()).unwrap();
-    kill_process(process, signal).unwrap();
-}
+#[cfg(target_os = "linux")]
+use my_mail_confine::Files;
+use my_mail_confine::{Died, Error, Helper, Lie, Limits, Place, Program, Step};
+use tokio::io::{AsyncReadExt, empty, repeat};
 
 #[test]
 fn a_crash_says_how_and_the_helper_is_gone() {
     within(30, || async {
         for (what, how) in [
-            (Do::Abort, Died::Signal(libc::SIGABRT)),
-            (Do::Crash, Died::Signal(libc::SIGSEGV)),
+            (Do::Abort, End::Aborted.died()),
+            (Do::Crash, End::Crashed.died()),
             (Do::Exit(0), Died::Code(0)),
             (Do::Exit(77), Died::Code(77)),
             (Do::Fail, Died::Code(5)),
@@ -85,15 +80,15 @@ fn after_an_error_every_call_says_that_it_is_gone() {
 }
 
 #[test]
-fn killed_or_stopped_from_outside_it_does_not_hold_anybody_up() {
+fn killed_from_outside_it_does_not_hold_anybody_up() {
     within(30, || async {
         // Between two jobs.
         let mut helper = prisoner().await;
         let process = number(&mut helper).await;
-        send(process, Signal::KILL);
+        kill(process);
         let got = all(&mut helper, &Do::Echo, repeat(1).take(10_000_000)).await;
         assert!(
-            matches!(got.end, Err(Error::Died(Died::Signal(libc::SIGKILL)))),
+            matches!(got.end, Err(Error::Died(died)) if died == End::Killed.died()),
             "{:?}",
             got.end
         );
@@ -104,22 +99,25 @@ fn killed_or_stopped_from_outside_it_does_not_hold_anybody_up() {
         let process = number(&mut helper).await;
         let (got, ()) = tokio::join!(all(&mut helper, &Do::Sleep, empty()), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            send(process, Signal::KILL);
+            kill(process);
         });
-        assert!(matches!(
-            got.end,
-            Err(Error::Died(Died::Signal(libc::SIGKILL)))
-        ));
+        assert!(matches!(got.end, Err(Error::Died(died)) if died == End::Killed.died()));
         gone(process).await;
+    });
+}
 
-        // Stopped, it neither works nor ends.
+#[test]
+#[cfg(unix)]
+fn stopped_it_does_not_hold_anybody_up_either() {
+    within(30, || async {
+        // It neither works nor ends.
         let mut helper = prisoner_with(Limits {
             job: Duration::from_millis(500),
             ..limits()
         })
         .await;
         let process = number(&mut helper).await;
-        send(process, Signal::STOP);
+        common::send(process, rustix::process::Signal::STOP);
         let got = all(&mut helper, &Do::Echo, repeat(1).take(10_000_000)).await;
         assert!(matches!(got.end, Err(Error::TimedOut(_))));
         gone(process).await;
@@ -151,20 +149,28 @@ fn whoever_loses_interest_leaves_nothing_behind() {
             let start = Helper::start(Program::at(PRISONER), limits());
             let _ = tokio::time::timeout(Duration::from_micros(wait * 100), start).await;
         }
-        let since = std::time::Instant::now();
-        while dead_children() > 0 {
-            assert!(
-                since.elapsed() < Duration::from_secs(5),
-                "{}",
-                dead_children()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        #[cfg(target_os = "linux")]
+        none_is_left().await;
     });
+}
+
+/// Waits until no process that this one has started is dead and not collected.
+#[cfg(target_os = "linux")]
+async fn none_is_left() {
+    let since = std::time::Instant::now();
+    while dead_children() > 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(5),
+            "{}",
+            dead_children()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// How many processes that this one has started are dead and not collected. The other tests that run at the same time
 /// have some for a moment too, never for long.
+#[cfg(target_os = "linux")]
 fn dead_children() -> usize {
     let own = std::process::id();
     std::fs::read_dir("/proc")
@@ -204,6 +210,7 @@ fn a_runtime_that_ends_takes_its_helpers_along() {
 
 /// What happens to a helper at work when my-mail itself is gone.
 #[test]
+#[cfg(unix)]
 fn it_does_not_outlive_us() {
     within(30, || async {
         // Started by hand, so that the channel can be closed without ending the process.
@@ -283,7 +290,9 @@ fn taken_over_it_is_ended_when_it_is_dropped() {
     within(20, || async {
         let mut helper = prisoner().await;
         let process = number(&mut helper).await;
-        assert_eq!(ask(&mut helper, &Do::Blind).await.unwrap(), Say::Number(1));
+        // Windows needs no watch in the helper; on macOS nothing takes it out of the way.
+        let watches = Say::Number(u64::from(cfg!(target_os = "linux")));
+        assert_eq!(ask(&mut helper, &Do::Blind).await.unwrap(), watches);
         let mut job = helper.job::<Say, _, _>(&Do::Sleep, empty()).unwrap();
         let wait = tokio::time::timeout(Duration::from_millis(300), job.next());
         assert!(wait.await.is_err());
@@ -308,6 +317,7 @@ fn it_does_not_depend_on_the_thread_that_started_it() {
 
 /// A copy of my-mail made by `fork` has only one of its threads.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_forked_copy_of_us_can_start_helpers_too() {
     within(20, || async {
         let app = tokio::process::Command::new(APP)
@@ -325,6 +335,7 @@ fn a_forked_copy_of_us_can_start_helpers_too() {
 
 /// The test above ends the app when it takes too long: the copy may not stay behind then.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_forked_copy_that_hangs_ends_with_the_app() {
     within(20, || async {
         let mut app = tokio::process::Command::new(APP)
@@ -335,7 +346,9 @@ fn a_forked_copy_that_hangs_ends_with_the_app() {
             .unwrap();
         let mut said = tokio::io::BufReader::new(app.stdout.take().unwrap());
         let mut line = String::new();
-        said.read_line(&mut line).await.unwrap();
+        tokio::io::AsyncBufReadExt::read_line(&mut said, &mut line)
+            .await
+            .unwrap();
         app.kill().await.unwrap();
         gone(line.trim().parse().unwrap()).await;
     });
@@ -353,27 +366,46 @@ fn processor_time_ends_by_itself() {
         let mut helper = prisoner_with(limits).await;
         let error = ask(&mut helper, &Do::Spin).await.unwrap_err();
         assert!(matches!(error, Error::ComputedTooLong), "{error:?}");
-        // One that catches it gets the other two seconds later.
+        // What the system computes for it counts too. (On Windows my-mail does the counting.)
+        let mut helper = prisoner_with(limits).await;
+        let error = ask(&mut helper, &Do::SpinInSystem).await.unwrap_err();
+        assert!(matches!(error, Error::ComputedTooLong), "{error:?}");
+    });
+}
+
+/// One that catches the first signal gets the other two seconds later. (On macOS it is my-mail that ends it then.)
+#[test]
+#[cfg(unix)]
+fn processor_time_ends_for_one_that_does_not_want_to_hear_of_it() {
+    within(20, || async {
+        let limits = Limits {
+            processor: Duration::from_secs(1),
+            ..limits()
+        };
         let mut helper = prisoner_with(limits).await;
         let error = ask(&mut helper, &Do::SpinOn).await.unwrap_err();
-        assert!(
-            matches!(error, Error::Died(Died::Signal(libc::SIGKILL))),
-            "{error:?}"
-        );
+        let is_right = if cfg!(target_os = "macos") {
+            matches!(error, Error::ComputedTooLong)
+        } else {
+            matches!(error, Error::Died(Died::Signal(libc::SIGKILL)))
+        };
+        assert!(is_right, "{error:?}");
     });
 }
 
 /// Starts a prisoner that finds these system calls missing.
+#[cfg(target_os = "linux")]
 async fn on_a_kernel_without(error: i32, calls: &[i64]) -> Result<Helper, Error> {
     let folder = tempfile::tempdir().unwrap();
     let calls: Vec<_> = calls.iter().map(ToString::to_string).collect();
-    let name: PathBuf = format!("without-{error}-{}", calls.join("-")).into();
+    let name: std::path::PathBuf = format!("without-{error}-{}", calls.join("-")).into();
     let link = folder.path().join(name);
-    std::os::unix::fs::symlink(OLD_KERNEL, &link).unwrap();
+    std::os::unix::fs::symlink(common::OLD_KERNEL, &link).unwrap();
     Helper::start(Program::at(link), limits()).await
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn without_landlock_it_runs_and_says_so() {
     within(20, || async {
         // Too old, and switched off.
@@ -396,6 +428,7 @@ fn without_landlock_it_runs_and_says_so() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn without_anything_else_it_does_not_run_and_says_what_is_missing() {
     within(30, || async {
         for (error, call, step) in [
@@ -477,7 +510,8 @@ fn wherever_it_stops_the_caller_hears_of_it() {
     within(110, || async {
         let (all, ready) = transcript();
         let short = Limits {
-            start: Duration::from_millis(1500),
+            // Many processes at once take their time on the other systems.
+            start: Duration::from_secs(if cfg!(target_os = "linux") { 2 } else { 20 }),
             job: Duration::from_millis(1500),
             ..limits()
         };
@@ -507,7 +541,14 @@ fn check((cut, end, result): (usize, &str, Result<Whole, Error>)) {
     let error = result.expect_err("it never said that it was done");
     let right = match end {
         "x 9" => matches!(error, Error::Died(Died::Code(9))),
-        "k" => matches!(error, Error::Died(Died::Signal(libc::SIGKILL))),
+        "k" => {
+            let end = if cfg!(windows) {
+                End::Aborted
+            } else {
+                End::Killed
+            };
+            matches!(error, Error::Died(died) if died == end.died())
+        }
         "h" => matches!(error, Error::TimedOut(_)),
         _ => matches!(error, Error::Died(Died::Silent)),
     };
@@ -559,7 +600,7 @@ fn nonsense_is_called_nonsense() {
             }),
             first("w 82050000000626000000\nh", |error| {
                 matches!(error, Error::NotConfined(refusal)
-                    if refusal.step == Step::Calls && refusal.code == libc::ENOSYS)
+                    if refusal.step == Step::Calls && refusal.code == 0x26)
             }),
         ] {
             let tight = Limits {
@@ -573,6 +614,7 @@ fn nonsense_is_called_nonsense() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_lock_that_only_says_it_worked_is_found_out() {
     within(20, || async {
         // Error 0: the call does nothing and says that all is well.
@@ -617,26 +659,56 @@ fn time_that_is_up_is_up_even_when_an_answer_is_there() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut helper = prisoner().await;
-        let mut job = helper.job::<Say, _, _>(&Do::Number, empty()).unwrap();
-        tokio::time::pause();
-        {
-            // It asks, waits all the time there is, and is dropped before it can look at the clock.
-            let mut next = std::pin::pin!(job.next());
-            let first = std::future::poll_fn(|context| {
-                std::task::Poll::Ready(next.as_mut().poll(context).is_ready())
-            });
-            assert!(!first.await);
-            tokio::time::advance(limits().job).await;
+        // The helper answers only once there is something in its file, so never before this test wants it.
+        let gate = file(b"");
+        let program = Program::at(PRISONER).with_file(&gate).unwrap();
+        let mut helper = Helper::start(program, limits()).await.unwrap();
+        let process = number(&mut helper).await;
+        let (asked, was_asked) = tokio::sync::oneshot::channel();
+        let content = Asked(Some(asked));
+        let mut job = helper
+            .job::<Say, _, _>(&Do::AnswerOnceWritten, content)
+            .unwrap();
+        // It asks, waits all the time there is, and is dropped before it can look at the clock.
+        let all_the_time = async {
+            was_asked.await.unwrap();
+            tokio::time::pause();
+            let mut passes = std::pin::pin!(tokio::time::advance(limits().job));
+            // The first look at it moves the clock. A second would let others see that.
+            std::future::poll_fn(|context| {
+                let _ = passes.as_mut().poll(context);
+                std::task::Poll::Ready(())
+            })
+            .await;
+        };
+        tokio::select! {
+            biased;
+            () = all_the_time => {}
+            early = job.next() => panic!("{early:?}"),
         }
         tokio::time::resume();
-        // Now the answer comes and waits.
-        for _ in 0..5 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        // Now the answer comes and waits: the helper has ended, which it does after answering.
+        gate.fill(b"now");
+        over(process).await;
         let result = job.next().await;
         assert!(matches!(result, Err(Error::TimedOut(_))), "{result:?}");
     });
+}
+
+/// No content. It says when it is asked for some, which is when the request is on its way.
+struct Asked(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl tokio::io::AsyncRead for Asked {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(asked) = self.0.take() {
+            let _ = asked.send(());
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 #[test]

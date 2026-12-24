@@ -16,7 +16,7 @@ use rusqlite::{TransactionBehavior, params};
 
 use crate::db::Db;
 use crate::messages::{self, importance_to_column};
-use crate::{Store, StoreError, Touched, folders};
+use crate::{Store, StoreError, Touched, folders, sync};
 
 /// The queue and its triggers (migration 15).
 ///
@@ -412,14 +412,17 @@ pub(crate) fn taken_over(
         return Ok(());
     };
     db.run(
-        "UPDATE messages SET (account_id, folder_id, server_id, sync_mark) = \
-           (SELECT f.account_id, f.id, ?3, coalesce((SELECT pass FROM message_sync \
+        &format!(
+            "UPDATE messages SET (account_id, folder_id, server_id, sync_mark) = \
+           (SELECT f.account_id, f.id, ?3, coalesce((SELECT answered FROM {} \
               WHERE folder_id = f.id), 0) FROM drafts AS d \
             JOIN folders AS f ON f.account_id = d.account_id AND f.role = 'drafts' WHERE d.id = ?2) \
          WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM drafts AS d JOIN messages AS m \
            ON m.account_id = d.account_id AND m.server_id = ?3 WHERE d.id = ?2) \
          AND EXISTS (SELECT 1 FROM drafts AS d JOIN folders AS f ON f.account_id = d.account_id \
            AND f.role = 'drafts' WHERE d.id = ?2)",
+            sync::OF_FOLDERS
+        ),
         params![row, draft.raw(), server_id.as_str()],
     )?;
     Ok(())
@@ -429,7 +432,7 @@ pub(crate) fn taken_over(
 const SAID: &str = "folder_id, conversation_id, from_name, from_address, sender_name, sender_address, \
      subject, preview, correspondent_key, subject_key, received_at, sent_at, is_read, is_draft, flag, \
      importance, has_attachments, meeting, classification, size, sync_mark, flag_start, flag_due, \
-     stands_at, arrived_at";
+     stands_at, arrived_at, internet_id";
 
 /// The message `server_id` came in by itself while `row` still stood for the draft. They become one: under
 /// the id of `row`, which may be selected, unless the user did something to the other already or it is not in

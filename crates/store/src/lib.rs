@@ -30,24 +30,34 @@ mod answers;
 mod bodies;
 mod contents;
 mod database;
+mod dav_servers;
 mod db;
+mod draft_answers;
 mod draft_files;
 mod draft_rows;
 mod error;
 mod files;
 mod folders;
+mod ids;
 mod list;
 mod losses;
+mod mailbox;
+mod mailbox_sync;
 mod messages;
+#[cfg(test)]
+mod migration_tests;
 mod missing;
 mod pane;
 mod paths;
+mod providers;
 mod replies;
+mod roles;
 mod schema;
 mod search;
 mod space;
 mod store;
 mod sync;
+mod system;
 #[cfg(test)]
 mod testing;
 mod withheld;
@@ -56,8 +66,9 @@ mod writing;
 pub use actions::{
     Acted, Answer, CategoryProblem, CategoryResult, CategoryTask, CategoryWork, Chosen,
     ChosenFacts, Deletion, DeletionResult, DeletionWork, FolderProblem, FolderResult, FolderTask,
-    FolderWork, HISTORY, HistoryStep, ListedCategory, MessageWork, RemoteCategory, SeenIn, Send,
-    SenderResult, SenderWork, Sent, StepDone, StepFailure, Touched, Undone, Work, can_try_again,
+    FolderWork, HISTORY, HistoryStep, ListedCategory, MessageWork, MessagesReport, RemoteCategory,
+    SeenIn, Send, SenderResult, SenderWork, Sent, StepDone, StepFailure, Stopped, Touched, Undone,
+    Work, can_try_again,
 };
 pub use agenda::{
     CalendarAnswer, CalendarEntry, CalendarFacts, CalendarPerson, CalendarTime, KeptAgenda,
@@ -68,15 +79,19 @@ pub use bodies::{
     AttachmentKind, AttachmentRecord, BlockedSender, BodyKind, BodyRevision, ConversationPart,
     Keeping, KeptBody, MessageToRead, PictureSender,
 };
+pub use draft_answers::DraftAnswer;
 pub use draft_files::{Copied, CopyError};
 pub use draft_rows::{DraftListing, DraftToList, ListedDraft};
 pub use error::{Cause, StoreError};
 pub use folders::{FolderChange, FolderPage, FoldersApplied};
+pub use ids::{MailFacts, Renumbered};
 pub use list::{
     AccountCounts, ConversationRow, ConversationWindow, FavouriteCounts, FolderCounts, ListRow,
     MAX_WINDOW, RowKey, Window, WindowStart,
 };
 pub use losses::NotOnServer;
+pub use mailbox::Losses;
+pub use mailbox_sync::{MailboxApplied, MailboxChange, MailboxPage};
 pub use messages::{MessageChange, MessagePage, MessagesApplied};
 pub use missing::MissingMessage;
 pub use pane::{Collapsed, PaneRow};
@@ -92,6 +107,7 @@ pub use search::{
 pub use space::ToFetch;
 pub use store::{PURGE_CHUNK, Store};
 pub use sync::SyncState;
+pub use system::room;
 pub use withheld::Withheld;
 pub use writing::{
     Agreed, DraftFile, DraftRow, KnownPerson, NewDraft, NewDraftFile, Origin, OutboxRow,

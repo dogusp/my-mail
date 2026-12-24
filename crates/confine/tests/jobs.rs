@@ -1,5 +1,5 @@
 //! Honest work: requests, answers and content with a real helper.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
 mod common;
 
@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use common::{Do, PRISONER, Say, all, ask, file, limits, number, prisoner, prisoner_with, within};
-use my_mail_confine::{Error, Event, Files, Helper, Limits, Program};
+use my_mail_confine::{Error, Event, Helper, Limits, Program};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, empty, repeat};
 
 #[test]
@@ -25,7 +25,7 @@ fn a_helper_does_one_job_after_the_other_in_one_process() {
         assert_eq!(number(&mut helper).await, first);
         assert!(helper.is_running());
         helper.end().await;
-        assert_eq!(common::state(first), None);
+        common::gone(first).await;
     });
 }
 
@@ -156,7 +156,7 @@ fn a_file_is_handed_over_and_can_only_be_read() {
         }
         assert_eq!(
             ask(&mut helper, &Do::WriteFile).await.unwrap(),
-            Say::Denied(libc::EBADF)
+            Say::Denied(if cfg!(windows) { 5 } else { 9 })
         );
         // A second helper can have it after the first.
         helper.end().await;
@@ -190,6 +190,7 @@ fn each_helper_and_my_mail_have_a_place_of_their_own_in_the_file() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_place_that_is_not_a_full_path_is_refused_though_there_is_a_program() {
     within(20, || async {
         // A helper runs in `/`, so from there this is the right one.
@@ -228,7 +229,24 @@ fn without_a_file_there_is_none() {
     });
 }
 
+/// It was deleted after it was opened. (Not on macOS, see `breakout_macos.rs`.)
 #[test]
+#[cfg(target_os = "linux")]
+fn a_file_without_a_name_is_handed_over() {
+    within(20, || async {
+        let named = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(named.path(), "content").unwrap();
+        let file = std::fs::File::open(named.path()).unwrap();
+        drop(named);
+        let program = Program::at(PRISONER).with_file(&file).unwrap();
+        let mut helper = Helper::start(program, limits()).await.unwrap();
+        let answer = ask(&mut helper, &Do::ReadFile { from: 0, count: 9 }).await;
+        assert_eq!(answer.unwrap(), Say::Bytes(b"content".to_vec()));
+    });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn only_a_plain_file_open_for_reading_is_handed_over() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("file");
@@ -252,6 +270,7 @@ fn only_a_plain_file_open_for_reading_is_handed_over() {
 }
 
 #[test]
+#[cfg(unix)]
 fn it_is_started_with_nothing_of_ours() {
     within(20, || async {
         // Open in this process, and not marked to be closed: any library may do that.
@@ -266,11 +285,13 @@ fn it_is_started_with_nothing_of_ours() {
         let Say::Text(belongings) = ask(&mut helper, &Do::Belongings).await.unwrap() else {
             unreachable!()
         };
-        // Three standard handles that lead nowhere, both ends of the channel, and the watch's copy of one.
+        // Three standard handles that lead nowhere, both ends of the channel, and the watch's copy of one. On macOS the watch
+        // also has the queue it waits at.
         let (known, open) = belongings.rsplit_once(", ").unwrap();
         assert_eq!(known, "0 arguments, 0 variables");
         let open: u32 = open.strip_suffix(" open").unwrap().parse().unwrap();
-        assert_eq!(open, 6, "{belongings}");
+        let right = if cfg!(target_os = "macos") { 7 } else { 6 };
+        assert_eq!(open, right, "{belongings}");
     });
 }
 
@@ -284,13 +305,18 @@ fn what_a_library_prints_does_not_disturb_the_channel() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn it_says_how_well_it_is_locked_in() {
     within(20, || async {
         let helper = prisoner().await;
         let files = helper.confinement().files;
         // As this kernel says of itself, where it can be asked: not in a Flatpak or a container.
         if let Ok(list) = std::fs::read_to_string("/sys/kernel/security/lsm") {
-            assert_eq!(files != Files::Once, list.contains("landlock"), "{files:?}");
+            assert_eq!(
+                files != my_mail_confine::Files::Once,
+                list.contains("landlock"),
+                "{files:?}"
+            );
         }
     });
 }
@@ -298,12 +324,22 @@ fn it_says_how_well_it_is_locked_in() {
 #[test]
 fn a_helper_that_is_not_there_is_an_error() {
     within(20, || async {
-        for path in [
-            "/nowhere/helper",
-            "confine-test-prisoner",
-            "/etc/passwd",
-            "/",
-        ] {
+        let wrong = if cfg!(windows) {
+            [
+                r"C:\nowhere\helper.exe",
+                "confine-test-prisoner.exe",
+                r"C:\Windows\win.ini",
+                r"C:\",
+            ]
+        } else {
+            [
+                "/nowhere/helper",
+                "confine-test-prisoner",
+                "/etc/passwd",
+                "/",
+            ]
+        };
+        for path in wrong {
             let error = Helper::start(Program::at(path), limits())
                 .await
                 .unwrap_err();
@@ -367,5 +403,85 @@ fn only_waiting_counts_as_time() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         assert_eq!(size, 300_000);
+    });
+}
+
+#[test]
+#[cfg(windows)]
+fn only_a_plain_file_open_for_reading_is_handed_over_here_too() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("file");
+    let to_write = std::fs::File::create(&path).unwrap();
+    let options = || {
+        let mut options = std::fs::File::options();
+        options.read(true);
+        options
+    };
+    let both = options().write(true).open(&path).unwrap();
+    let to_add = std::fs::File::options().append(true).open(&path).unwrap();
+    // FILE_FLAG_BACKUP_SEMANTICS is what opens a folder.
+    let a_folder = options().custom_flags(0x0200_0000).open(folder.path());
+    let a_device = options().open("NUL").unwrap();
+    // To read, and to delete it when it is closed.
+    let to_delete = options().access_mode(0x0001 | 0x0001_0000).open(&path);
+    for unfit in [
+        to_write,
+        both,
+        to_add,
+        a_folder.unwrap(),
+        a_device,
+        to_delete.unwrap(),
+    ] {
+        let result = Program::at(PRISONER).with_file(&unfit);
+        assert!(
+            matches!(result, Err(Error::UnfitFile)),
+            "{unfit:?}: {result:?}"
+        );
+    }
+    assert!(
+        Program::at(PRISONER)
+            .with_file(&options().open(&path).unwrap())
+            .is_ok()
+    );
+}
+
+#[test]
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn it_is_started_with_nothing_of_ours_here_either() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    within(20, || async {
+        // Open in this process alone, and marked to be given to every other: any library may do that.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("leak");
+        let alone = || {
+            let mut options = std::fs::File::options();
+            options.write(true).create(true).share_mode(0);
+            options.open(&path)
+        };
+        let leak = alone().unwrap();
+        // SAFETY: an open handle of ours.
+        let marked = unsafe {
+            SetHandleInformation(
+                leak.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        };
+        assert_ne!(marked, 0);
+        let mut helper = prisoner().await;
+        drop(leak);
+        alone().expect("the helper has it open");
+
+        let Say::Text(belongings) = ask(&mut helper, &Do::Belongings).await.unwrap() else {
+            unreachable!()
+        };
+        // What Windows adds by itself depends on its version, so only ours are counted: both ends of the channel.
+        let (known, open) = belongings.rsplit_once(", ").unwrap();
+        assert!(known.starts_with("0 arguments, "), "{belongings}");
+        assert_eq!(open, "2 open", "{belongings}");
     });
 }

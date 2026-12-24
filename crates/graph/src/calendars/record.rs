@@ -15,6 +15,7 @@
 use std::fmt;
 
 use my_mail_model::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::list::OnlineMeetingProvider;
@@ -56,7 +57,7 @@ pub(super) fn whole_select() -> String {
 }
 
 /// What somebody or something is to a meeting (`attendeeType`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttendeeKind {
     /// Needed.
     Required,
@@ -77,7 +78,7 @@ impl AttendeeKind {
 }
 
 /// Somebody invited, with what they answered. `Debug` shows no name and no address.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attendee {
     /// Who.
     pub mailbox: Mailbox,
@@ -86,13 +87,14 @@ pub struct Attendee {
     /// The answer, as far as this calendar knows it.
     pub answer: ResponseState,
     /// When they gave it.
+    #[serde(with = "crate::stored::moment")]
     pub answered_at: Option<Timestamp>,
     /// Another time they propose.
     pub proposes: Option<TimeSpan>,
 }
 
 /// Where an event is. `Debug` does not show it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     /// Its name.
     pub name: String,
@@ -107,7 +109,7 @@ pub struct Place {
 
 /// What Outlook knows of a place beside its name, as it said it: kept only to be written again. It belongs to the
 /// name it came with, and is not written with another.
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PlaceDetails {
     name: String,
     /// `address`, `coordinates` and `locationUri`. (`locationType` is read-only, `uniqueId` "for internal use
@@ -137,7 +139,7 @@ impl fmt::Debug for Place {
 }
 
 /// How much others see of an event (`sensitivity`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[allow(missing_docs, reason = "the names say it")]
 pub enum Sensitivity {
     Normal,
@@ -183,7 +185,7 @@ impl Sensitivity {
 ///
 /// Its texts come from whoever made it: untrusted, cleaned for one line, and the body not at all. `Debug`
 /// shows ids, states and times only.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each is a property of its own at Microsoft"
@@ -226,6 +228,7 @@ pub struct EventRecord {
     /// It is held online, by whomever. That can never be taken back.
     pub is_online: bool,
     /// When this meeting of a series was to be before it was moved.
+    #[serde(with = "crate::stored::moment")]
     pub original_start: Option<Timestamp>,
     /// How the series repeats, with what is needed to write it.
     pub rule: Option<SeriesRule>,
@@ -234,8 +237,10 @@ pub struct EventRecord {
     /// The id its creator gave it, when they did ([`TransactionId`](crate::TransactionId)).
     pub transaction: Option<String>,
     /// When it was made; only when read whole or in a delta round.
+    #[serde(with = "crate::stored::moment")]
     pub created_at: Option<Timestamp>,
     /// When it last changed; as [`EventRecord::created_at`].
+    #[serde(with = "crate::stored::moment")]
     pub modified_at: Option<Timestamp>,
     /// It says when it is and little else: the rest is what the series says.
     pub is_bare: bool,
@@ -255,7 +260,7 @@ impl fmt::Debug for EventRecord {
 }
 
 /// When an event is, on the clock of its zone: how it is written and how it is changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventTime {
     /// From one time to another. The two may be in different zones.
     Timed {
@@ -353,11 +358,8 @@ impl EventRecord {
             (_, MeetingTime::AllDay { first, .. }) if self.event.kind == EventKind::Occurrence => {
                 Some(first)
             }
-            // Whether a whole day begins at UTC's midnight or at that of its zone is said nowhere; noon is on
-            // the right day either way.
             (Some(start), _) if matches!(series.event.time, MeetingTime::AllDay { .. }) => {
-                let noon = start.unix_millis().saturating_add(12 * 3_600_000);
-                Zone::utc().date(Timestamp::from_unix_millis(noon))
+                whole_day(start, &zone)
             }
             (Some(start), _) => zone.date(start),
             (None, MeetingTime::Timed(span)) => zone.date(span.start()),
@@ -365,7 +367,23 @@ impl EventRecord {
         }
     }
 
-    /// This meeting with everything it did not say itself taken from its series.
+    /// The day a whole-day meeting has in its series, wherever it was moved to. `None` for one with hours.
+    #[must_use]
+    pub fn original_day(&self) -> Option<CalendarDate> {
+        let MeetingTime::AllDay { first, .. } = self.event.time else {
+            return None;
+        };
+        match self.original_start {
+            // What was moved is an exception.
+            Some(start) if self.event.kind != EventKind::Occurrence => {
+                whole_day(start, &self.zone())
+            }
+            _ => Some(first),
+        }
+    }
+
+    /// This meeting with everything it did not say itself taken from its series: also that it takes whole days, without
+    /// which its midnights are hours.
     #[must_use]
     pub fn filled_from(self, series: &Self) -> Self {
         if !self.is_bare {
@@ -378,7 +396,12 @@ impl EventRecord {
             ical_uid: own.ical_uid,
             series_id: own.series_id.or_else(|| Some(series.event.id.clone())),
             kind: own.kind,
-            time: own.time,
+            time: match (own.time, series.event.time) {
+                (MeetingTime::Timed(span), MeetingTime::AllDay { .. }) => {
+                    whole_days(span, &series.zone()).unwrap_or(own.time)
+                }
+                (time, _) => time,
+            },
             recurrence: None,
             ..series.event.clone()
         };
@@ -590,6 +613,28 @@ pub(super) fn place(value: &Value) -> Option<Place> {
         is_room: string(object, "locationType")
             .is_some_and(|kind| kind.eq_ignore_ascii_case("conferenceRoom")),
     })
+}
+
+/// The day that begins at `at`. Microsoft says nowhere whether that is UTC's midnight or the one of its zone, which can be
+/// more than half a day apart; when it is neither, noon is on the right day nearly everywhere.
+fn whole_day(at: Timestamp, zone: &Zone) -> Option<CalendarDate> {
+    let day = 24 * 3_600_000;
+    let later = |by: i64| Timestamp::from_unix_millis(at.unix_millis().saturating_add(by));
+    if at.unix_millis().rem_euclid(day) != 0 {
+        let local = zone.date(at);
+        if local.is_some() && local != zone.date(later(-1)) {
+            return local;
+        }
+    }
+    Zone::utc().date(later(day / 2))
+}
+
+/// The days between two midnights.
+fn whole_days(span: TimeSpan, zone: &Zone) -> Option<MeetingTime> {
+    let first = whole_day(span.start(), zone)?;
+    let until = whole_day(span.end(), zone)?;
+    let until = until.max(first.plus_days(1));
+    Some(MeetingTime::AllDay { first, until })
 }
 
 #[cfg(test)]
@@ -864,6 +909,25 @@ mod tests {
         // One that speaks for itself keeps its own words.
         let own = record(&json!({"subject": "Moved", "type": "exception"}));
         assert_eq!(own.clone().filled_from(&series), own);
+    }
+
+    #[test]
+    fn a_whole_day_is_the_same_day_from_either_midnight() {
+        let at = |text: &str| crate::text::parse_timestamp(text).unwrap();
+        let expected = CalendarDate::parse("2027-03-15");
+        for (zone, start) in [
+            ("UTC", "2027-03-15T00:00:00Z"),
+            ("New Zealand Standard Time", "2027-03-15T00:00:00Z"),
+            ("New Zealand Standard Time", "2027-03-14T11:00:00Z"),
+            ("Line Islands Standard Time", "2027-03-14T10:00:00Z"),
+            ("W. Europe Standard Time", "2027-03-14T23:00:00Z"),
+            ("Hawaiian Standard Time", "2027-03-15T10:00:00Z"),
+            // Neither: a zone that was another one when it was written.
+            ("UTC", "2027-03-14T23:00:00Z"),
+        ] {
+            let zone = Zone::named(zone).unwrap();
+            assert_eq!(whole_day(at(start), &zone), expected, "{start}");
+        }
     }
 
     #[test]

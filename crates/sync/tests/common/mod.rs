@@ -25,6 +25,16 @@ use tokio::sync::{mpsc, watch};
 /// Generous: a busy CI machine.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 
+/// How long anything may take that comes in several notices. Each of them in time is not enough: an engine that tries again and again tells
+/// of every try.
+pub(crate) const ALL_PATIENCE: Duration = Duration::from_secs(120);
+
+pub(crate) async fn in_time<T>(what: impl Future<Output = T>) -> T {
+    tokio::time::timeout(ALL_PATIENCE, what)
+        .await
+        .expect("it happens in time")
+}
+
 /// Checks only when asked to (every regular interval is an hour), and short waits after
 /// failures.
 pub(crate) fn on_demand() -> SyncConfig {
@@ -46,15 +56,15 @@ pub(crate) fn on_demand() -> SyncConfig {
 pub(crate) async fn account(store: &Store, n: u8) -> AccountId {
     let guid = |tail: u8| format!("00000000-0000-4000-8000-0000000000{tail:02x}");
     store
-        .add_account(NewAccount {
-            identity: IdentityKey {
+        .add_account(NewAccount::microsoft(
+            IdentityKey {
                 tenant_id: guid(0xaa).parse().unwrap(),
                 object_id: guid(n).parse().unwrap(),
             },
-            address: format!("me{n}@example.com").parse().unwrap(),
-            display_name: DisplayName::new("Test Person"),
-            registration: AppRegistration::MyMail,
-        })
+            format!("me{n}@example.com").parse().unwrap(),
+            DisplayName::new("Test Person"),
+            AppRegistration::MyMail,
+        ))
         .await
         .unwrap()
         .id
@@ -104,7 +114,9 @@ impl Bench {
         assert!(self.engine.is_none());
         self.engine = Some(Engine::start(Parts {
             account: self.account,
-            graph: GraphClient::new(self.fake.config(), Arc::clone(&self.tokens)).unwrap(),
+            mailbox: GraphClient::new(self.fake.config(), Arc::clone(&self.tokens))
+                .unwrap()
+                .into(),
             store: self.store.clone(),
             network: self.network.subscribe(),
             notices: self.sender.clone(),
@@ -198,12 +210,15 @@ impl Bench {
 
     /// The first notice `wanted` says yes to.
     pub(crate) async fn until(&mut self, wanted: impl Fn(&Notice) -> bool) -> Notice {
-        loop {
-            let notice = self.notice().await;
-            if wanted(&notice) {
-                return notice;
+        in_time(async {
+            loop {
+                let notice = self.notice().await;
+                if wanted(&notice) {
+                    return notice;
+                }
             }
-        }
+        })
+        .await
     }
 
     /// The first status whose activity `wanted` says yes to.

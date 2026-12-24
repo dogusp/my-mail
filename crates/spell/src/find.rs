@@ -216,7 +216,6 @@ pub fn automatic(found: &[Found], desktop: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::symlink;
 
     use super::*;
 
@@ -225,9 +224,11 @@ mod tests {
         fs::write(folder.join(format!("{name}.dic")), "1\nword\n").unwrap();
     }
 
+    /// Linux has links to a dictionary for each further region; on Windows only an administrator may make any.
+    #[cfg(unix)]
     fn link(folder: &Path, name: &str, target: &str) {
         for kind in ["aff", "dic"] {
-            symlink(
+            std::os::unix::fs::symlink(
                 format!("{target}.{kind}"),
                 folder.join(format!("{name}.{kind}")),
             )
@@ -247,10 +248,6 @@ mod tests {
         for name in ["tr_TR", "en_GB", "en_US"] {
             put(system.path(), name);
         }
-        link(system.path(), "en_AG", "en_GB");
-        link(system.path(), "en_IE", "en_GB");
-        // Not installed: the runtime's link is there all the same.
-        link(system.path(), "fr_FR", "../locale/fr/hunspell/fr_FR");
         // No rules, no language, and no dictionary at all.
         fs::write(system.path().join("de_DE.dic"), "1\nWort\n").unwrap();
         put(system.path(), "hyph_tr_TR");
@@ -264,7 +261,6 @@ mod tests {
         ];
         let found = find(&folders);
         assert_eq!(names(&found), ["en_GB", "en_US", "tr_TR"]);
-        assert_eq!(found[0].aliases, ["en_AG", "en_IE"]);
         assert!(
             found[2]
                 .words
@@ -272,6 +268,20 @@ mod tests {
         );
         assert_eq!(found[2].language(), "tr");
         assert_eq!(find(&[]), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_other_names_and_those_that_lead_nowhere_are_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        put(folder.path(), "en_GB");
+        link(folder.path(), "en_AG", "en_GB");
+        link(folder.path(), "en_IE", "en_GB");
+        // Not installed: the Flatpak runtime's link is there all the same.
+        link(folder.path(), "fr_FR", "../locale/fr/hunspell/fr_FR");
+        let found = find(&[folder.path().to_owned()]);
+        assert_eq!(names(&found), ["en_GB"]);
+        assert_eq!(found[0].aliases, ["en_AG", "en_IE"]);
     }
 
     fn installed(names: &[&str]) -> Vec<Found> {
@@ -335,6 +345,8 @@ mod tests {
         assert_eq!(read(&[]), [""; 0]);
     }
 
+    /// Paths and lists of them are written otherwise on Windows, which has no such directories.
+    #[cfg(unix)]
     #[test]
     fn the_folders_follow_the_freedesktop_directories() {
         let read = |values: &'static [(&str, &str)]| {

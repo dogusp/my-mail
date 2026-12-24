@@ -15,7 +15,7 @@
 //!    account ([`AccountIdentity`], unique by its [`IdentityKey`](my_mail_model::IdentityKey):
 //!    tenant and object id).
 //!
-//! The refresh token goes to the Secret Service ([`CredentialStore`]); a [`Session`] keeps the
+//! The refresh token goes to the system's credential store ([`CredentialStore`]); a [`Session`] keeps the
 //! account's access token fresh and saves every refresh token Microsoft rotates. Every failure is
 //! an [`AuthError`] whose [`AuthError::kind`] is one of the sign-in states the interface shows
 //! (`docs/DESIGN.md` §3.3).
@@ -40,15 +40,13 @@
 //! ```
 
 mod aadsts;
-mod callback;
+mod account_secret;
 mod error;
 #[cfg(feature = "test-endpoints")]
 pub mod guard;
 mod id_token;
 mod ids;
 mod keyring;
-mod loopback;
-mod pkce;
 mod platform;
 mod secret;
 mod session;
@@ -59,15 +57,18 @@ mod token;
 #[doc(hidden)]
 pub mod fuzzing;
 
+pub use account_secret::{AccountSecret, GoogleClientSecret};
 pub use error::{AuthError, AuthErrorKind, Endpoint, ServerError};
 pub use ids::{
     AccountIdentity, InvalidId, OUR_CLIENT_ID, SignInRegistration, Tenant, TenantDomain,
 };
-pub use keyring::{APP_ID, CredentialStore, CredentialStoreError, LiveTestSlot, UnknownSlot};
+pub use keyring::{
+    APP_ID, Ask, CredentialStore, CredentialStoreError, LiveTestSlot, SystemError, UnknownSlot,
+};
+pub use my_mail_web::RetryPolicy;
 pub use platform::{IdentityPlatform, SCOPES};
 pub use secret::{AccessToken, RefreshToken};
 pub use session::{EXPIRY_MARGIN, RefreshTokenStore, Session};
 pub use sign_in::{
     AuthConfig, Authenticator, PendingSignIn, SignInRequest, SignInStopper, SignedIn, Tokens,
 };
-pub use token::RetryPolicy;

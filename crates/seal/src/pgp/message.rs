@@ -371,6 +371,15 @@ impl Message {
         }
     }
 
+    /// Whether it says that it is for this part of a key.
+    #[must_use]
+    pub fn names(&self, part: &Subkey) -> bool {
+        let version = self.version();
+        let to = |entry: &Vec<u8>| head(entry, version).and_then(|(to, _)| to);
+        let mut all = self.entries.iter().filter_map(to);
+        all.any(|to| to.fits(&part.name))
+    }
+
     fn header(&self, to: Option<KeyName>, rest: &[u8]) -> Result<KeyHeader, Refused> {
         let values = Values::read(rest, self.lock)?;
         Ok(KeyHeader {
@@ -425,7 +434,8 @@ impl Message {
             return Err(Refused::OtherReaders);
         }
         packets::write(&mut out, SEALED, &[&self.sealed])?;
-        Ok(armour::write(&out, Kind::Message))
+        let mut text = armour::write(&out, Kind::Message);
+        Ok(std::mem::take(&mut *text))
     }
 
     /// The version of the entries that go with the lock.

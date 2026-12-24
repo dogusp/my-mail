@@ -212,6 +212,8 @@ struct Rule {
     path: String,
     fault: Fault,
     times: usize,
+    /// So many of them are answered first.
+    after: usize,
 }
 
 struct State {
@@ -221,6 +223,9 @@ struct State {
     requests: Vec<Request>,
     rules: Vec<Rule>,
     told: Vec<String>,
+    /// The calendar invitations are put into, and whether that is said.
+    main: String,
+    says_main: bool,
     password: String,
     /// Who is busy when, as `FREEBUSY` has it.
     busy: HashMap<String, String>,
@@ -244,6 +249,7 @@ const PRINCIPAL: &str = "/principals/ann%40example.org/";
 const CALENDARS: &str = "/calendars/ann@example.org/";
 const BOOKS: &str = "/addressbooks/ann@example.org/";
 const OUTBOX: &str = "/calendars/ann@example.org/outbox/";
+const INBOX: &str = "/calendars/ann@example.org/inbox/";
 
 impl FakeDav {
     /// Starts one with an empty calendar `work` and an empty address book `people`, at `dav.example.org`. Every name of the
@@ -273,6 +279,8 @@ impl FakeDav {
             requests: Vec::new(),
             rules: Vec::new(),
             told: Vec::new(),
+            main: "work".to_owned(),
+            says_main: true,
             password: PASSWORD.to_owned(),
             busy: HashMap::new(),
         }));
@@ -359,6 +367,18 @@ impl FakeDav {
             path: path.to_owned(),
             fault,
             times,
+            after: 0,
+        });
+    }
+
+    /// The one request after the next `after` goes wrong, whatever it is.
+    pub fn fail_after(&self, after: usize, fault: Fault) {
+        self.state().rules.push(Rule {
+            method: String::new(),
+            path: String::new(),
+            fault,
+            times: 1,
+            after,
         });
     }
 
@@ -393,6 +413,14 @@ impl FakeDav {
         self.state()
             .shelves
             .retain(|path, _| !path.ends_with(&format!("/{name}/")));
+    }
+
+    /// Which calendar a scheduling server puts invitations into, at first `work`. It is never deleted; whether it is said which
+    /// one it is, `is_said` says.
+    pub fn set_main(&self, name: &str, is_said: bool) {
+        let mut state = self.state();
+        name.clone_into(&mut state.main);
+        state.says_main = is_said;
     }
 
     /// What the user may do in one.
@@ -554,18 +582,23 @@ fn error(status: u16, condition: &str) -> Response {
 impl State {
     fn handle(&mut self, request: &Request) -> Option<Response> {
         self.requests.push(request.clone());
-        let fault = self
-            .rules
-            .iter_mut()
-            .find(|rule| {
-                rule.times > 0
-                    && rule.method == request.method
-                    && decoded(&request.path).contains(&rule.path)
-            })
-            .map(|rule| {
-                rule.times -= 1;
-                rule.fault.clone()
-            });
+        let path = decoded(&request.path);
+        let mut fault = None;
+        for rule in &mut self.rules {
+            let is_meant = rule.times > 0
+                && (rule.method.is_empty() || rule.method == request.method)
+                && path.contains(&rule.path);
+            if !is_meant {
+                continue;
+            }
+            if rule.after > 0 {
+                rule.after -= 1;
+                continue;
+            }
+            rule.times -= 1;
+            fault = Some(rule.fault.clone());
+            break;
+        }
         match fault {
             None => Some(self.answer(request)),
             Some(Fault::LostRequest) => None,
@@ -711,6 +744,17 @@ impl State {
         Some((shelf, name, kept))
     }
 
+    /// Where invitations are put, if that is said.
+    fn about_inbox(&self) -> String {
+        if !self.says_main {
+            return String::new();
+        }
+        format!(
+            "<C:schedule-default-calendar-URL><D:href>{CALENDARS}{}/</D:href></C:schedule-default-calendar-URL>",
+            self.main
+        )
+    }
+
     fn propfind(&self, request: &Request, path: &str, parts: &[Element]) -> Response {
         let wants = |space, name: &str| {
             parts
@@ -741,7 +785,8 @@ impl State {
                     if self.manner.schedules {
                         let _ = write!(
                             found,
-                            "<C:schedule-outbox-URL><D:href>{OUTBOX}</D:href></C:schedule-outbox-URL>"
+                            "<C:schedule-outbox-URL><D:href>{OUTBOX}</D:href></C:schedule-outbox-URL>\
+                             <C:schedule-inbox-URL><D:href>{INBOX}</D:href></C:schedule-inbox-URL>"
                         );
                     }
                 }
@@ -753,6 +798,9 @@ impl State {
                 }
             }
             return multistatus(&reply(&request.path, &found));
+        }
+        if path == INBOX && self.manner.schedules {
+            return multistatus(&reply(&request.path, &self.about_inbox()));
         }
         let is_deep = request.header("depth") == Some("1");
         if [CALENDARS, BOOKS].contains(&path) {
@@ -1112,6 +1160,9 @@ impl State {
     }
 
     fn delete(&mut self, request: &Request, path: &str) -> Response {
+        if self.manner.schedules && path == format!("{CALENDARS}{}/", self.main) {
+            return error(403, "<C:default-calendar-needed/>");
+        }
         if self.shelves.remove(path).is_some() {
             return plain(204);
         }

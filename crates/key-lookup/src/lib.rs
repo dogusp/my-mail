@@ -2,8 +2,8 @@
 //! mail he sent.
 //!
 //! **Nothing here happens by itself.** Every question tells a server whom somebody is about to write to, so each is asked
-//! only after the person pressed "Look", for one address. The domain is asked first, which knows its own people; the
-//! public list only if the domain had no key.
+//! only after the person pressed "Look", for one address. The domain is asked first, which knows its own people, and
+//! then the public list, always: a key that was taken back is so wherever that is known.
 //!
 //! **What is found is an [`Offer`].** Whoever runs a server can put any key there. An offer has a fingerprint to compare;
 //! nothing in this crate stores a key, chooses one, or says that it is somebody's.
@@ -24,6 +24,7 @@ mod net;
 mod offer;
 mod web;
 
+use crate::offer::Copies;
 use std::time::{Duration, SystemTime};
 
 use my_mail_seal::facts::Address;
@@ -32,7 +33,7 @@ use my_mail_seal::{Error, Seals};
 pub use list::Publication;
 #[cfg(feature = "test-endpoints")]
 pub use net::TestNetwork;
-pub use offer::{Offer, Place, Search, offers};
+pub use offer::{Offer, Over, Place, Search, offers};
 pub use web::NoWebClient;
 
 use net::Net;
@@ -91,37 +92,37 @@ impl KeyLookup {
     /// it.** An address that is none, or in a network of one's own, is nowhere.
     ///
     /// # Errors
-    /// Only if the helper that looks at keys did not work. What a server did wrong is in [`Search::problems`].
+    /// Only if the helper that looks at keys did not work. What a server did wrong is in [`Search::problems`]: with
+    /// [`Place::PublicList`] there, a key from the domain is offered all the same, and it is said that the list told nothing.
     pub async fn find(
         &self,
         seals: &Seals,
         address: &str,
         now: SystemTime,
     ) -> Result<Search, Error> {
-        let mut search = Search::default();
+        let (mut search, mut copies) = (Search::default(), Copies::default());
         let Some(read) = Address::read(address) else {
             return Ok(search);
         };
         let Some(domain) = net::public_name(read.domain()) else {
             return Ok(search);
         };
+        // Both, also when the domain has a key: only the list may know that it was taken back.
         for place in [Place::Domain, Place::PublicList] {
             let answer = match place {
                 Place::Domain => self.at_domain(address, &read, &domain).await,
                 _ => self.on_list(address).await,
             };
             match answer {
-                Ok(Some(keys)) => search.add(offers(seals, &keys, &read, place, now).await?),
+                Ok(Some(keys)) => copies.take(&keys, &read, place),
                 Ok(None) => {}
                 Err(problem) => {
                     tracing::debug!(?place, %problem, "a place for keys told nothing");
                     search.problems.push((place, problem));
                 }
             }
-            if !search.offers.is_empty() {
-                break;
-            }
         }
+        search.judge(copies, &read, seals, now).await?;
         Ok(search)
     }
 }

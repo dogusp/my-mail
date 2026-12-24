@@ -1,0 +1,268 @@
+//! What can go wrong with a calendar or contacts, at any provider.
+
+use std::time::Duration;
+
+use my_mail_dav::{BadAnswer, DavError};
+use my_mail_gmail::GmailError;
+use my_mail_google::GoogleError;
+use my_mail_graph::GraphError;
+use my_mail_model::{EventField, RepeatProblem};
+
+use crate::error::{ErrorKind, beneath_gmail};
+
+/// Something that is not done, whoever the provider is. **Nothing was sent.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    /// The server cannot keep this part of what is wished.
+    #[error("the server cannot keep this: {0:?}")]
+    Unsupported(EventField),
+    /// People would hear of it, and the user did not ask for that.
+    #[error("people would hear of this")]
+    WouldTell,
+    /// The server does not say whether it tells people by itself, and the user has to decide
+    /// ([`Telling::Chosen`](my_mail_model::Telling::Chosen)).
+    #[error("the server does not say whether it tells people, and the user has to decide")]
+    InvitationsUndecided {
+        /// Whatever is chosen, the server may write to people as well.
+        server_may_tell: bool,
+    },
+    /// It is somebody else's meeting, and this is not the user's own part of it.
+    #[error("only its organiser can change this")]
+    NotYours,
+    /// It is the account's main calendar, where invitations arrive. It is never deleted, whatever its server allows.
+    #[error("this is the main calendar, which is never deleted")]
+    MainCalendar,
+    /// An answer from somebody who is not invited by name.
+    #[error("the user is not invited to this by name")]
+    NotInvited,
+    /// It was not read whole; writing it would lose the rest.
+    #[error("this could not be read whole and cannot be changed")]
+    NotReadWhole,
+    /// How it is to repeat makes no sense.
+    #[error(transparent)]
+    Repeats(#[from] RepeatProblem),
+    /// What was kept of it cannot be read, or belongs to something else: read the calendar again.
+    #[error("what was kept of this cannot be read")]
+    Kept,
+    /// It makes no sense, which is a mistake of the caller.
+    #[error("{0}")]
+    Invalid(&'static str),
+}
+
+/// An error of a calendar. `Display` can be logged and shown under "Details".
+#[derive(Debug, thiserror::Error)]
+pub enum CalendarError {
+    /// Microsoft Graph's.
+    #[error(transparent)]
+    Graph(#[from] GraphError),
+    /// Google's.
+    #[error(transparent)]
+    Google(#[from] GoogleError),
+    /// That of a `CalDAV` or `CardDAV` server.
+    #[error(transparent)]
+    Dav(DavError),
+    /// Something that takes several calls stopped in the middle, as others changed the same meanwhile.
+    #[error("what was made is changed by others all the time")]
+    Unsettled,
+    /// Nothing was sent, or all of it was taken back.
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+}
+
+impl From<DavError> for CalendarError {
+    fn from(error: DavError) -> Self {
+        match error {
+            DavError::WouldTell => Self::Refused(Refusal::WouldTell),
+            DavError::InvitationsUndecided { server_may_tell } => {
+                Self::Refused(Refusal::InvitationsUndecided { server_may_tell })
+            }
+            DavError::NotReadWhole => Self::Refused(Refusal::NotReadWhole),
+            other => Self::Dav(other),
+        }
+    }
+}
+
+impl CalendarError {
+    /// What is done about it. After [`ErrorKind::OutcomeUnknown`] the same call is made again, as
+    /// [`Attempt::Again`](crate::calendar::Attempt::Again).
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Graph(error) => error.kind().into(),
+            Self::Google(error) => error.kind().into(),
+            Self::Dav(error) => of_dav(error),
+            Self::Unsettled => ErrorKind::OutcomeUnknown,
+            Self::Refused(Refusal::Unsupported(_)) => ErrorKind::Unsupported,
+            Self::Refused(Refusal::NotYours | Refusal::NotInvited | Refusal::MainCalendar) => {
+                ErrorKind::AccessDenied
+            }
+            Self::Refused(_) => ErrorKind::Other,
+        }
+    }
+
+    /// Google's error beneath an unknown outcome, or the error itself.
+    fn google(&self) -> Option<&GmailError> {
+        match self {
+            Self::Google(GoogleError::Request { error, .. }) => Some(beneath_gmail(error)),
+            _ => None,
+        }
+    }
+
+    /// As [`Self::kind`], but for an unknown outcome the kind of what went wrong underneath, where it is known. As with
+    /// [`ProviderError::underlying_kind`](crate::ProviderError::underlying_kind) this is what the user is told, and never that
+    /// nothing was done.
+    #[must_use]
+    pub fn underlying_kind(&self) -> ErrorKind {
+        match (self, self.google()) {
+            (Self::Graph(error), _) => error.underlying().kind().into(),
+            (_, Some(error)) => error.kind().into(),
+            _ => self.kind(),
+        }
+    }
+
+    /// Whether the keyring stayed locked, so that there was nothing to sign in with. A server of one's own is given its
+    /// password beforehand.
+    #[must_use]
+    pub fn is_keyring_locked(&self) -> bool {
+        match (self, self.google()) {
+            (Self::Graph(error), _) => matches!(error.underlying(), GraphError::Token(token)
+                if token.problem() == my_mail_graph::TokenProblem::KeyringLocked),
+            (_, Some(GmailError::Token(token))) => {
+                token.problem() == my_mail_gmail::TokenProblem::KeyringLocked
+            }
+            _ => false,
+        }
+    }
+
+    /// Why nothing was sent, when that is so.
+    #[must_use]
+    pub const fn refusal(&self) -> Option<Refusal> {
+        match self {
+            Self::Refused(refusal) => Some(*refusal),
+            _ => None,
+        }
+    }
+
+    /// How long the server asked to wait, when it said.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Graph(error) => error.retry_after(),
+            Self::Google(error) => error.retry_after(),
+            Self::Dav(DavError::Busy { retry_after }) => *retry_after,
+            Self::Dav(_) | Self::Unsettled | Self::Refused(_) => None,
+        }
+    }
+
+    /// The claims the next sign-in has to ask for, which only Microsoft's Conditional Access has.
+    #[must_use]
+    pub fn claims(&self) -> Option<&str> {
+        match self {
+            Self::Graph(error) => error.underlying().claims(),
+            _ => None,
+        }
+    }
+}
+
+fn of_dav(error: &DavError) -> ErrorKind {
+    match error {
+        DavError::Offline(_) => ErrorKind::Offline,
+        DavError::NotPublic => ErrorKind::PrivateServer,
+        DavError::Certificate(_) => ErrorKind::NotSecure,
+        DavError::SignInRefused => ErrorKind::SignInAgain,
+        DavError::NoWayToSignIn | DavError::NoHome => ErrorKind::MailboxUnavailable,
+        DavError::Forbidden(_) => ErrorKind::AccessDenied,
+        DavError::NotFound => ErrorKind::NotFound,
+        DavError::Busy { .. } => ErrorKind::Throttled,
+        DavError::Full => ErrorKind::QuotaExceeded,
+        DavError::TooLarge { .. } => ErrorKind::TooLarge,
+        // A page to sign in at stands before a server that is there again later.
+        DavError::Server(_)
+        | DavError::BadAnswer(BadAnswer::SomethingElse | BadAnswer::Incomplete)
+        | DavError::InvitationsUnknown => ErrorKind::ServiceUnavailable,
+        DavError::OutcomeUnknown => ErrorKind::OutcomeUnknown,
+        DavError::NameTaken => ErrorKind::AlreadyExists,
+        DavError::NoVersion | DavError::Unsupported => ErrorKind::Unsupported,
+        _ => ErrorKind::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use my_mail_dav::Network;
+
+    use super::*;
+
+    #[test]
+    fn a_kind_means_the_same_at_a_server_of_ones_own() {
+        for (error, kind) in [
+            (DavError::Offline(Network::Timeout), ErrorKind::Offline),
+            (DavError::NotPublic, ErrorKind::PrivateServer),
+            (DavError::SignInRefused, ErrorKind::SignInAgain),
+            (DavError::NoHome, ErrorKind::MailboxUnavailable),
+            (DavError::NotFound, ErrorKind::NotFound),
+            (DavError::Full, ErrorKind::QuotaExceeded),
+            (DavError::TooLarge { limit: None }, ErrorKind::TooLarge),
+            (DavError::Server(503), ErrorKind::ServiceUnavailable),
+            (DavError::OutcomeUnknown, ErrorKind::OutcomeUnknown),
+            (DavError::NameTaken, ErrorKind::AlreadyExists),
+            (DavError::NoVersion, ErrorKind::Unsupported),
+            (DavError::NoClient, ErrorKind::Other),
+        ] {
+            assert_eq!(CalendarError::from(error).kind(), kind);
+        }
+        let wait = Some(Duration::from_secs(7));
+        let busy = CalendarError::from(DavError::Busy { retry_after: wait });
+        assert_eq!(
+            (busy.kind(), busy.retry_after()),
+            (ErrorKind::Throttled, wait)
+        );
+    }
+
+    #[test]
+    fn a_locked_keyring_is_found_beneath_an_unknown_outcome() {
+        use std::sync::Arc;
+
+        use my_mail_gmail::{TokenProblem as GmailToken, TokenUnavailable as GmailUnavailable};
+        use my_mail_google::Service;
+        use my_mail_graph::{TokenProblem, TokenUnavailable};
+
+        let graph = GraphError::Token(TokenUnavailable::new(TokenProblem::KeyringLocked, "locked"));
+        let google = GmailError::Token(GmailUnavailable::new(GmailToken::KeyringLocked, "locked"));
+        for error in [
+            CalendarError::from(GraphError::OutcomeUnknown(Arc::new(graph))),
+            CalendarError::from(GoogleError::Request {
+                service: Service::Calendar,
+                error: GmailError::OutcomeUnknown(Arc::new(google)),
+            }),
+        ] {
+            assert!(error.is_keyring_locked());
+            assert_eq!(error.kind(), ErrorKind::OutcomeUnknown);
+            assert_ne!(error.underlying_kind(), ErrorKind::OutcomeUnknown);
+        }
+        let own = CalendarError::from(DavError::OutcomeUnknown);
+        assert!(!own.is_keyring_locked());
+        assert_eq!(own.underlying_kind(), ErrorKind::OutcomeUnknown);
+    }
+
+    #[test]
+    fn what_was_refused_says_so_wherever_it_was_noticed() {
+        for (error, refusal) in [
+            (DavError::WouldTell, Refusal::WouldTell),
+            (
+                DavError::InvitationsUndecided {
+                    server_may_tell: true,
+                },
+                Refusal::InvitationsUndecided {
+                    server_may_tell: true,
+                },
+            ),
+            (DavError::NotReadWhole, Refusal::NotReadWhole),
+        ] {
+            let error = CalendarError::from(error);
+            assert_eq!(error.refusal(), Some(refusal));
+            assert_eq!((error.retry_after(), error.claims()), (None, None));
+        }
+        assert_eq!(CalendarError::from(DavError::NotFound).refusal(), None);
+    }
+}

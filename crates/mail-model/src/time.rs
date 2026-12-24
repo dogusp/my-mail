@@ -27,18 +27,16 @@ impl Timestamp {
         Self::from(SystemTime::now())
     }
 
-    /// The same point as a [`SystemTime`].
+    /// The same point as a [`SystemTime`], or `None` where the system has no such time: Linux and macOS have every
+    /// one, Windows those from the year 1601 on for some 29,000 years.
     #[must_use]
-    pub fn to_system_time(self) -> SystemTime {
+    pub fn to_system_time(self) -> Option<SystemTime> {
         let offset = Duration::from_millis(self.0.unsigned_abs());
-        // Every i64 of milliseconds fits in Linux's SystemTime (an i64 of seconds), so neither
-        // checked operation fails there; the epoch is only a fallback that keeps this total.
         if self.0 >= 0 {
             UNIX_EPOCH.checked_add(offset)
         } else {
             UNIX_EPOCH.checked_sub(offset)
         }
-        .unwrap_or(UNIX_EPOCH)
     }
 }
 
@@ -68,7 +66,10 @@ mod tests {
     #[test]
     fn the_epoch_is_zero() {
         assert_eq!(Timestamp::from(UNIX_EPOCH).unix_millis(), 0);
-        assert_eq!(Timestamp::from_unix_millis(0).to_system_time(), UNIX_EPOCH);
+        assert_eq!(
+            Timestamp::from_unix_millis(0).to_system_time(),
+            Some(UNIX_EPOCH)
+        );
     }
 
     #[test]
@@ -87,18 +88,25 @@ mod tests {
 
     #[test]
     fn times_out_of_range_are_clamped() {
-        let far_future = UNIX_EPOCH + Duration::from_secs(u64::MAX >> 1);
-        assert_eq!(Timestamp::from(far_future).unix_millis(), i64::MAX);
-        let far_past = UNIX_EPOCH - Duration::from_secs(u64::MAX >> 1);
-        assert_eq!(Timestamp::from(far_past).unix_millis(), i64::MIN);
+        // Windows has no time that far away.
+        let far = Duration::from_secs(u64::MAX >> 1);
+        let future = UNIX_EPOCH.checked_add(far).map(Timestamp::from);
+        let past = UNIX_EPOCH.checked_sub(far).map(Timestamp::from);
+        let clamped = [i64::MAX, i64::MIN].map(Timestamp);
+        let expected = if cfg!(windows) {
+            [None; 2]
+        } else {
+            clamped.map(Some)
+        };
+        assert_eq!([future, past], expected);
     }
 
     #[test]
-    fn the_extremes_convert_back() {
-        let max = Timestamp::from_unix_millis(i64::MAX).to_system_time();
-        assert_eq!(Timestamp::from(max).unix_millis(), i64::MAX);
-        let min = Timestamp::from_unix_millis(i64::MIN).to_system_time();
-        assert_eq!(Timestamp::from(min).unix_millis(), i64::MIN);
+    fn the_extremes_convert_back_or_do_not_exist() {
+        for extreme in [i64::MAX, i64::MIN].map(Timestamp) {
+            let back = extreme.to_system_time().map(Timestamp::from);
+            assert_eq!(back, (!cfg!(windows)).then_some(extreme));
+        }
     }
 
     #[test]
@@ -113,7 +121,15 @@ mod tests {
         #[test]
         fn milliseconds_round_trip(millis in any::<i64>()) {
             let stamp = Timestamp::from_unix_millis(millis);
-            prop_assert_eq!(Timestamp::from(stamp.to_system_time()), stamp);
+            let back = stamp.to_system_time().map(Timestamp::from);
+            prop_assert!(back == Some(stamp) || (cfg!(windows) && back.is_none()));
+        }
+
+        /// From 1601 to 9999, which every system has.
+        #[test]
+        fn times_of_our_age_round_trip_everywhere(millis in -11_644_473_600_000_i64..253_402_300_800_000) {
+            let stamp = Timestamp::from_unix_millis(millis);
+            prop_assert_eq!(stamp.to_system_time().map(Timestamp::from), Some(stamp));
         }
     }
 }

@@ -58,25 +58,28 @@ impl Status {
 pub(crate) struct AccountKinds {
     /// Of an organisation.
     pub(crate) work: usize,
-    /// Outlook.com and the like.
+    /// Outlook.com, Gmail.
     pub(crate) personal: usize,
+    /// On a mail server, which doesn't say whose they are.
+    pub(crate) other: usize,
 }
 
 impl AccountKinds {
     /// Whether there is an account at all.
     pub(crate) const fn any(self) -> bool {
-        self.work + self.personal > 0
+        self.work + self.personal + self.other > 0
     }
 
     fn of(accounts: &[AccountSummary]) -> Self {
-        let personal = accounts
-            .iter()
-            .filter(|account| account.kind == AccountKind::Personal)
-            .count();
-        Self {
-            work: accounts.len() - personal,
-            personal,
+        let mut kinds = Self::default();
+        for account in accounts {
+            *match account.kind {
+                AccountKind::WorkOrSchool | AccountKind::GoogleWorkspace => &mut kinds.work,
+                AccountKind::Personal | AccountKind::Gmail => &mut kinds.personal,
+                AccountKind::MailServer => &mut kinds.other,
+            } += 1;
         }
+        kinds
     }
 }
 
@@ -151,6 +154,7 @@ pub(crate) mod tests {
             address: "a@example.com".to_owned(),
             initials: "A".to_owned(),
             kind,
+            server: None,
             own_registration: false,
             needs_sign_in: false,
         }
@@ -170,6 +174,15 @@ pub(crate) mod tests {
             summary(AccountKind::Personal),
         ]);
         assert!(kinds.has_changed().unwrap());
+        cell.set_kinds(&[
+            summary(AccountKind::GoogleWorkspace),
+            summary(AccountKind::Gmail),
+            summary(AccountKind::MailServer),
+        ]);
+        let now = *kinds.borrow_and_update();
+        assert_eq!((now.work, now.personal, now.other), (1, 1, 1));
+        cell.set_kinds(&[summary(AccountKind::MailServer)]);
+        assert!(kinds.borrow_and_update().any());
     }
 
     #[test]

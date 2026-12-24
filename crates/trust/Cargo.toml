@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+my-mail-auth = { workspace = true, optional = true }
 my-mail-cms-envelope.workspace = true
 my-mail-mime.workspace = true
 my-mail-seal.workspace = true
@@ -21,10 +22,14 @@ tracing.workspace = true
 url.workspace = true
 
 [features]
+# Every request is held to this computer (`my_mail_auth::guard`). Not for the program.
+test-endpoints = ["dep:my-mail-auth", "my-mail-auth/test-endpoints"]
 # Roots of a test's own. Not for the app.
 test-roots = []
 
 [dev-dependencies]
+# Its own tests, held to this computer.
+my-mail-trust = { path = ".", features = ["test-endpoints"] }
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

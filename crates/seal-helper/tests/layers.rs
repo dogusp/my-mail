@@ -74,6 +74,7 @@ impl Us {
             own.pgp.push(OwnPgpKey {
                 name: one.name(),
                 parts: one.look().await.subkeys,
+                missing: vec![],
             });
         }
         let smime = Wish::person("Pia").says("subjectAltName", "email:pia@example.org");
@@ -571,6 +572,23 @@ fn why_there_is_nothing_to_show_is_said() {
             assert_eq!(closed(us.read(&text).await), Closed::NotForUs);
             assert_eq!(us.times_asked(), 0);
         }
+
+        // For a part of a key of ours that is kept elsewhere: no private key is asked for either.
+        let elsewhere = FROM_MARA.to_owned() + &pgp_sealed(TEXT, &[], &mara);
+        let mut half = OwnPgpKey {
+            name: mara.name(),
+            parts: vec![],
+            missing: mara.look().await.subkeys,
+        };
+        us.own.pgp.push(half.clone());
+        let why = Closed::PartElsewhere(mara.name());
+        assert_eq!(closed(us.read(&elsewhere).await), why);
+        // Of a kind that my-mail does not open at all, it does not matter where it is.
+        half.missing.iter_mut().for_each(|part| part.algorithm = 16);
+        *us.own.pgp.last_mut().unwrap() = half;
+        assert_eq!(closed(us.read(&elsewhere).await), Closed::Unsupported);
+        us.own.pgp.pop();
+        assert_eq!(us.times_asked(), 0);
 
         // The sender hid whom it is for.
         let made = Made {

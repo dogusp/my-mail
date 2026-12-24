@@ -14,13 +14,12 @@
 use std::time::{Duration, SystemTime};
 
 use my_mail_model::{ClientId, TenantId, is_default_ignorable};
+use my_mail_web::Answer;
 use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 
-use crate::callback::{self, Callback};
 use crate::error::{Endpoint, RawServerError, ServerError, Stage};
 use crate::ids::{SignInRegistration, Tenant};
-use crate::pkce::State;
+use crate::sign_in::page_error;
 use crate::token;
 
 /// The client id the fuzzed ID tokens are checked against.
@@ -149,18 +148,6 @@ pub fn server_error(error: &str, description: Option<&str>, codes: &[u32], ids: 
     check_server_error(&ServerError::new(Endpoint::Token, Some(400), raw()));
 }
 
-/// The `Retry-After` header: never a panic, and an HTTP date in the past waits nothing.
-pub fn retry_after(value: &[u8]) {
-    let Ok(value) = HeaderValue::from_bytes(value) else {
-        return;
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(RETRY_AFTER, value);
-    let now = SystemTime::now();
-    let _ = token::retry_after(&headers, now);
-    let _ = token::retry_after(&headers, SystemTime::UNIX_EPOCH);
-}
-
 /// What the user types as the directory: a GUID or a domain, and nothing else gets through.
 pub fn tenant(text: &str) {
     if let Ok(tenant) = text.parse::<Tenant>() {
@@ -183,9 +170,8 @@ pub fn tenant(text: &str) {
 
 /// A request to the loopback listener: its path and query.
 pub fn callback(path: &str, query: Option<&str>) {
-    let state = State::from_value(STATE);
-    match callback::parse(path, query, &state) {
-        Ok(Callback::Code(_)) => {
+    match my_mail_web::fuzzing::answer(path, query, STATE) {
+        Some(Answer::Code(_)) => {
             // A code is accepted only with this sign-in's state, on the root path.
             assert_eq!(path, "/");
             let query = query.unwrap_or_default();
@@ -194,7 +180,7 @@ pub fn callback(path: &str, query: Option<&str>) {
                     .any(|(name, value)| name == "state" && value == STATE)
             );
         }
-        Ok(Callback::Error(details)) => check_server_error(&details),
-        Err(_) => {}
+        Some(Answer::Error(said)) => check_server_error(&page_error(said)),
+        None => {}
     }
 }

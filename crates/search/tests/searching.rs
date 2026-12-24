@@ -370,7 +370,7 @@ fn html_is_indexed_as_the_text_it_shows() {
     index(&connection, &[entry]).unwrap();
     assert_eq!(found(&connection, "\"quarterly report\"", &NOWHERE), [1]);
     for absent in ["hidden", "tracker", "href"] {
-        assert_eq!(found(&connection, absent, &NOWHERE), [], "{absent}");
+        assert_eq!(found(&connection, absent, &NOWHERE), [0_i64; 0], "{absent}");
     }
 }
 
@@ -391,7 +391,7 @@ fn a_huge_body_is_indexed_up_to_a_limit() {
     entry.body = Body::Text(&body);
     index(&connection, &[entry]).unwrap();
     assert_eq!(found(&connection, "start", &NOWHERE), [1]);
-    assert_eq!(found(&connection, "end", &NOWHERE), []);
+    assert_eq!(found(&connection, "end", &NOWHERE), [0_i64; 0]);
 }
 
 #[test]
@@ -421,7 +421,7 @@ fn a_message_is_replaced_and_moves_in_time() {
     assert_eq!(indexed(&connection, id).unwrap(), Indexed::Fully);
     index(&connection, &[entry]).unwrap();
     assert_eq!(indexed(&connection, id).unwrap(), Indexed::WithoutBody);
-    assert_eq!(found(&connection, "first", &NOWHERE), []);
+    assert_eq!(found(&connection, "first", &NOWHERE), [0_i64; 0]);
     assert_eq!(found(&connection, "", &NOWHERE), [1, 2]);
     assert_eq!(found(&connection, "changed", &NOWHERE), [1]);
 }
@@ -446,11 +446,11 @@ fn deleted_messages_leave_the_index() {
     set_categories(&connection, id(2), &["Red", "red", "...", "Blue"]).unwrap();
     assert_eq!(found(&connection, "category:red", &NOWHERE), [2]);
     set_categories(&connection, id(2), &["Blue"]).unwrap();
-    assert_eq!(found(&connection, "category:red", &NOWHERE), []);
+    assert_eq!(found(&connection, "category:red", &NOWHERE), [0_i64; 0]);
 
     remove(&connection, &[id(2), id(99)]).unwrap();
     assert_eq!(found(&connection, "same", &NOWHERE), [3]);
-    assert_eq!(found(&connection, "category:blue", &NOWHERE), []);
+    assert_eq!(found(&connection, "category:blue", &NOWHERE), [0_i64; 0]);
     assert_eq!(missing(&connection, 10).unwrap(), [id(2)]);
     assert_eq!(missing(&connection, 0).unwrap(), []);
 }
@@ -499,7 +499,7 @@ fn changes_belong_to_the_callers_transaction() {
     index(&transaction, &[document(id, &mail)]).unwrap();
     assert_eq!(found(&transaction, "gone", &NOWHERE), [2]);
     transaction.rollback().unwrap();
-    assert_eq!(found(&connection, "gone", &NOWHERE), []);
+    assert_eq!(found(&connection, "gone", &NOWHERE), [0_i64; 0]);
     assert_eq!(found(&connection, "kept", &NOWHERE), [1]);
 }
 
@@ -515,7 +515,7 @@ fn a_batch_with_an_unknown_message_changes_nothing() {
     let error = index(&connection, &[document(id, &mail), unknown]).unwrap_err();
     assert!(matches!(error, SearchError::Sqlite(_)));
     assert_eq!(error.to_string(), "the search index could not be used");
-    assert_eq!(found(&connection, "known", &NOWHERE), []);
+    assert_eq!(found(&connection, "known", &NOWHERE), [0_i64; 0]);
     assert!(set_categories(&connection, unknown.message, &["Red"]).is_err());
 }
 

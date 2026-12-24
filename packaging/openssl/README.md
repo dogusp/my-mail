@@ -70,4 +70,6 @@ that installs `/app/openssl/LICENSE.txt` beside the other licences. The module i
 **Everywhere**: the line of `source.txt` also goes into `packaging/sources.txt` (what is linked in is part of the program's source,
 GPL-3.0 section 6), and `check-release-binary.sh` should ask that the helper contains `OpenSSL 3.5.10` and my-mail does not.
 
-**Windows and macOS** are not written: they need the same archive with their own compiler and have not been tried.
+**Windows and macOS** are not written: they need the same archive with their own compiler and have not been tried. On
+Windows the target has to be `VC-WIN64A-ONECORE`: it is `VC-WIN64A` without the window system, which a helper is not
+allowed to use.

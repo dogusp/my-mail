@@ -229,7 +229,7 @@ fn contents_that_are_not_complete_say_so() {
     let known = known.collect::<std::collections::HashSet<_>>();
     let missing = (0x600..0x600 + 1500).map(|index| index << 5 | 2);
     let missing = missing.filter(|id| !known.contains(id)).collect::<Vec<_>>();
-    assert_ne!(missing, []);
+    assert_ne!(missing, [0_u32; 0]);
     for id in [missing[0], missing[missing.len() - 1]] {
         let told = pst.next_message(FolderId::from_number(id), None);
         assert!(matches!(told, Err(PstError::TooMuchWork)), "{told:?}");

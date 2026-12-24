@@ -123,6 +123,8 @@ pub struct Core {
     settings: Settings,
     signals: Option<SignalGuard>,
     shutdown_timeout: Duration,
+    /// The first reading of an appearance that the application tells, and how long to wait for it.
+    first_look: Option<(oneshot::Receiver<()>, Duration)>,
 }
 
 impl Core {
@@ -267,7 +269,7 @@ impl Core {
             None
         };
 
-        let reader = start_appearance(
+        let (reader, first_look) = start_appearance(
             &runtime,
             (config.theme, settings),
             config.appearance,
@@ -291,6 +293,7 @@ impl Core {
                 settings: Settings::default(),
                 signals,
                 shutdown_timeout: config.shutdown_timeout,
+                first_look,
             },
             Events::new(event_rx),
         ))
@@ -307,6 +310,15 @@ impl Core {
     #[must_use]
     pub fn appearance(&self) -> AppearanceReader {
         self.appearance.clone()
+    }
+
+    /// Waits until the look the application has just told is in [`Core::appearance`], so that the first frame is right:
+    /// at most the configured `appearance_wait`, and only the first time. It has nothing to wait for with any other
+    /// source than [`AppearanceSource::Application`], as [`Core::start`] waited for those.
+    pub fn wait_for_look(&mut self) {
+        if let (Some((first, wait)), Some(runtime)) = (self.first_look.take(), &self.runtime) {
+            wait_for_first(runtime, first, wait);
+        }
     }
 
     /// Stops the core: every command accepted so far is handled and its work finished, a last
@@ -404,7 +416,7 @@ fn start_appearance(
     source: AppearanceSource,
     wait: Duration,
     events: &EventSink,
-) -> AppearanceReader {
+) -> (AppearanceReader, Option<(oneshot::Receiver<()>, Duration)>) {
     let initial = Appearance::resolve(
         Look::of(theme, &settings.borrow()),
         appearance::SystemAppearance::default(),
@@ -412,16 +424,28 @@ fn start_appearance(
     let (current, reader) = watch::channel(initial);
     let (first_tx, first_rx) = oneshot::channel();
     let waits = source != AppearanceSource::None;
+    let told_later = matches!(source, AppearanceSource::Application(_));
     let publisher = Publisher::new(theme, settings, Arc::new(current), events.clone(), first_tx);
     runtime.spawn(appearance::watch(source, publisher));
+    let reader = AppearanceReader::new(reader);
+    if told_later {
+        return (reader, Some((first_rx, wait)));
+    }
+    if waits {
+        wait_for_first(runtime, first_rx, wait);
+    }
+    (reader, None)
+}
+
+/// Waits for the first reading of the appearance. One that is late arrives as an event.
+fn wait_for_first(runtime: &Runtime, first: oneshot::Receiver<()>, wait: Duration) {
     // Blocking is impossible inside another runtime; the first reading then arrives as an event.
-    if waits && !wait.is_zero() && Handle::try_current().is_err() {
-        let waited = runtime.block_on(async { tokio::time::timeout(wait, first_rx).await });
+    if !wait.is_zero() && Handle::try_current().is_err() {
+        let waited = runtime.block_on(async { tokio::time::timeout(wait, first).await });
         if waited.is_err() {
             tracing::debug!("the desktop's appearance is late; starting with the defaults");
         }
     }
-    AppearanceReader::new(reader)
 }
 
 /// Builds the core's multi-threaded runtime.

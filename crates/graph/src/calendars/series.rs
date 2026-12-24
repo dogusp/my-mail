@@ -12,6 +12,8 @@
 //!
 //! [`GraphClient::series_exceptions`] says beforehand which later meetings are affected.
 
+use serde::{Deserialize, Serialize};
+
 use super::draft::{EventChanges, EventDraft, Invitee, TransactionId, own_part};
 use super::list::CalendarPlace;
 use super::record::{EventRecord, EventTime};
@@ -26,7 +28,7 @@ use crate::wall_time::WallTime;
 /// A series on its way to be cut. Store it (its [`TransactionId`] above all) before
 /// [`GraphClient::split_series`] is called, keep it when that fails, and call it again with it: it goes on where
 /// it stopped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeriesCut {
     /// The series as the user saw it.
     pub series: EventRecord,

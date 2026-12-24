@@ -185,6 +185,8 @@ pub enum Content<'a> {
     Headers,
     /// The headers of one part, for its real type and encoding.
     PartHeaders(&'a PartPath),
+    /// All headers of the mail that is attached as this part.
+    MailHeaders(&'a PartPath),
 }
 
 impl Content<'_> {
@@ -194,6 +196,7 @@ impl Content<'_> {
             Self::Part(path) => path.as_str().to_owned(),
             Self::Headers => "HEADER".to_owned(),
             Self::PartHeaders(path) => format!("{}.MIME", path.as_str()),
+            Self::MailHeaders(path) => format!("{}.HEADER", path.as_str()),
         }
     }
 }
@@ -300,7 +303,13 @@ impl Connection {
                 enough: Some(u64::from(last - from) + 1),
                 ..Until::default()
             };
-            let page = self.search_raw(&words, until).await?;
+            let page = match self.search_raw(&words, until).await {
+                // Others do not know `*` among the places (GreenMail), and take the number.
+                Err(ImapError::Refused(_)) if words.ends_with('*') => {
+                    self.search_raw(&format!("{from}:{last}"), until).await?
+                }
+                other => other?,
+            };
             found.add(page.uids.ranges());
             said &= page.said;
             whole &= page.whole;
@@ -712,50 +721,14 @@ impl Connection {
     ) -> Result<u64, ImapError> {
         self.at(folder).await?;
         let section = content.section();
-        let one = UidSet::from(uid);
         let mut at = from;
         loop {
             // Offsets are 32 bits wide; no mail is that large.
             if at > limit || at > u64::from(u32::MAX) {
                 return Err(ImapError::ContentTooLarge { limit });
             }
-            let items = format!("(UID BODY.PEEK[{section}]<{at}.{PORTION}>)");
-            let command = self.fetch(&one, &items, usize::try_from(PORTION).unwrap_or(usize::MAX));
-            let mut portion = None;
-            let mut too_much = false;
-            self.ask(command, &mut |incoming| match incoming {
-                Incoming::Data(Untagged::Fetch(mut message)) if message.uid == Some(uid) => {
-                    match message
-                        .contents
-                        .iter_mut()
-                        .find(|content| content.section == section)
-                    {
-                        Some(content) => {
-                            portion = Some((content.origin, content.bytes.take()));
-                            None
-                        }
-                        None => Some(Untagged::Fetch(message)),
-                    }
-                }
-                Incoming::Skipped => {
-                    too_much = true;
-                    None
-                }
-                other @ Incoming::Data(_) => keep_nothing(other),
-            })
-            .await?;
-            if too_much {
-                return Err(crate::lexer::Malformed("more than was asked for").into());
-            }
-            let Some((origin, Some(bytes))) = portion else {
-                return Err(ImapError::NoContent);
-            };
+            let bytes = self.portion(uid, &section, at, PORTION).await?;
             let count = bytes.len() as u64;
-            // Some servers leave the origin away when they send everything. Any portion must be the one
-            // asked for, or the file would be put together wrongly.
-            if count > PORTION || (count > 0 && origin.unwrap_or(0) != at) {
-                return Err(crate::lexer::Malformed("another portion than asked for").into());
-            }
             if at + count > limit {
                 return Err(ImapError::ContentTooLarge { limit });
             }
@@ -770,6 +743,74 @@ impl Connection {
                 return Ok(at);
             }
         }
+    }
+}
+
+impl Connection {
+    /// The first `count` bytes of a content, or all of it when it is shorter. At most 256 KB.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::download`].
+    pub async fn beginning(
+        &mut self,
+        folder: FolderRef<'_>,
+        uid: Uid,
+        content: Content<'_>,
+        count: u64,
+    ) -> Result<Vec<u8>, ImapError> {
+        self.at(folder).await?;
+        let count = count.clamp(1, PORTION);
+        self.portion(uid, &content.section(), 0, count).await
+    }
+
+    /// At most `count` bytes of a section of a message in the open folder, from byte `at` on.
+    async fn portion(
+        &mut self,
+        uid: Uid,
+        section: &str,
+        at: u64,
+        count: u64,
+    ) -> Result<Vec<u8>, ImapError> {
+        let items = format!("(UID BODY.PEEK[{section}]<{at}.{count}>)");
+        let most = usize::try_from(count).unwrap_or(usize::MAX);
+        let command = self.fetch(&UidSet::from(uid), &items, most);
+        let mut portion = None;
+        let mut too_much = false;
+        self.ask(command, &mut |incoming| match incoming {
+            Incoming::Data(Untagged::Fetch(mut message)) if message.uid == Some(uid) => {
+                match message
+                    .contents
+                    .iter_mut()
+                    .find(|content| content.section == section)
+                {
+                    Some(content) => {
+                        portion = Some((content.origin, content.bytes.take()));
+                        None
+                    }
+                    None => Some(Untagged::Fetch(message)),
+                }
+            }
+            Incoming::Skipped => {
+                too_much = true;
+                None
+            }
+            other @ Incoming::Data(_) => keep_nothing(other),
+        })
+        .await?;
+        if too_much {
+            return Err(Malformed("more than was asked for").into());
+        }
+        let Some((origin, Some(bytes))) = portion else {
+            return Err(ImapError::NoContent);
+        };
+        // Some servers leave the origin away when they send everything. Any portion must be the one
+        // asked for, or the file would be put together wrongly.
+        let length = bytes.len() as u64;
+        if length > count || (length > 0 && origin.unwrap_or(0) != at) {
+            return Err(Malformed("another portion than asked for").into());
+        }
+        Ok(bytes)
     }
 }
 

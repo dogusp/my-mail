@@ -60,7 +60,8 @@ pub use itip::{
     Claim, Delegate, Differences, FromAttendee, Ignored, Known, Message, Method, Parties, SentBy,
     Update, Verdict,
 };
-pub use links::{MeetingLink, MeetingService, meeting_service};
+pub use links::MeetingLink;
+pub use my_mail_model::{MeetingService, iana_zone, meeting_service, windows_zone};
 pub use person::{Address, Answer, Attendee, AttendeeKind, Organizer, Role};
 pub use recur::{Frequency, Rule, RuleError, Skip, WeekdayOf};
 pub use series::{
@@ -68,4 +69,4 @@ pub use series::{
     Source, Window,
 };
 pub use time::{CalendarTime, Length};
-pub use zone::{ZoneSource, Zones, iana_zone, windows_zone, zone_named};
+pub use zone::{ZoneSource, Zones, zone_named};

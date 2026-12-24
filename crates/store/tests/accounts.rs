@@ -40,15 +40,15 @@ async fn a_new_store_has_no_accounts() {
 async fn added_accounts_come_back_in_order_with_their_fields() {
     let (_root, store) = open().await;
     let before = Timestamp::now();
-    let personal = NewAccount {
-        identity: IdentityKey {
+    let personal = NewAccount::microsoft(
+        IdentityKey {
             tenant_id: TenantId::PERSONAL_ACCOUNTS,
             object_id: "00000000-0000-0000-0123-456789abcdef".parse().unwrap(),
         },
-        address: "someone@outlook.example".parse().unwrap(),
-        display_name: DisplayName::new("Someone"),
-        registration: AppRegistration::MyMail,
-    };
+        "someone@outlook.example".parse().unwrap(),
+        DisplayName::new("Someone"),
+        AppRegistration::MyMail,
+    );
     let mut organisation = new_account(2);
     organisation.registration = AppRegistration::Organisation {
         client_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".parse().unwrap(),
@@ -103,7 +103,11 @@ async fn the_same_user_in_another_directory_is_another_account() {
     let (_root, store) = open().await;
     let first = store.add_account(new_account(1)).await.unwrap();
     let mut guest = new_account(1);
-    guest.identity.tenant_id = "99999999-8888-4777-8666-555555555555".parse().unwrap();
+    guest.identity = IdentityKey {
+        tenant_id: "99999999-8888-4777-8666-555555555555".parse().unwrap(),
+        ..*guest.identity.microsoft().unwrap()
+    }
+    .into();
     let second = store.add_account(guest).await.unwrap();
     assert_eq!(ids(&store.accounts().await.unwrap()), [first.id, second.id]);
 }

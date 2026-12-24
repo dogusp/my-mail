@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use my_mail_graph::{FolderId as GraphFolderId, GraphError, MessageRecord};
 use my_mail_model::{Account, AccountId, FlagStatus, Folder, FolderId, RemoteMessage, ServerId};
+use my_mail_provider::{ErrorKind, Found, Placed, ProviderError, Search};
 use my_mail_search::{Calendar, Facts, Filter, Kql, Places, Query, Term, admits, fold};
 use my_mail_store::{Store, StoreError};
 
@@ -20,8 +20,6 @@ const MOST_FOLDERS: usize = 5;
 pub(super) struct Plan {
     query: Query,
     calendar: Calendar,
-    /// The value of `$search`.
-    parameter: String,
     accounts: Vec<Account>,
     folders: Vec<Folder>,
     /// Which mailboxes, and where in them.
@@ -75,7 +73,8 @@ impl Plan {
             accounts: &accounts,
             folders: &folders,
         };
-        let parameter = Kql::new(&query, &places, &calendar).search_parameter()?;
+        // With nothing in it that a server searches for, nobody is asked.
+        Kql::new(&query, &places, &calendar).expression()?;
         let mut only: Option<HashSet<AccountId>> = None;
         let mut without = HashSet::new();
         let mut inside: Option<Vec<FolderId>> = None;
@@ -125,7 +124,6 @@ impl Plan {
         (!targets.is_empty()).then_some(Self {
             query,
             calendar,
-            parameter,
             accounts,
             folders,
             targets,
@@ -160,14 +158,23 @@ impl Plan {
         clients: &Clients<M>,
         account: AccountId,
         mailbox: &M,
-    ) -> Result<Answer, GraphError> {
-        let client = clients.get(account, mailbox)?;
+    ) -> Result<Answer, ProviderError> {
+        let client = clients.mailbox(account, mailbox)?;
+        let places = Places {
+            accounts: &self.accounts,
+            folders: &self.folders,
+        };
+        let search = Search {
+            query: &self.query,
+            places: &places,
+            calendar: &self.calendar,
+        };
         let mut answer = Answer::default();
         let mut known = HashSet::new();
-        let mut take = |found: my_mail_graph::ServerFound, answer: &mut Answer| {
-            answer.cut |= found.cut;
-            for record in &found.messages {
-                if let Some(hit) = self.hit(account, record)
+        let mut take = |found: Found, answer: &mut Answer| {
+            answer.cut |= found.is_cut;
+            for found in found.messages {
+                if let Some(hit) = self.hit(account, found)
                     && known.insert(hit.message.server_id.clone())
                 {
                     answer.hits.push(hit);
@@ -177,18 +184,15 @@ impl Plan {
         match self.targets.get(&account) {
             None => {}
             Some(Where::Everywhere) => {
-                let found = client.search_messages(&self.parameter, None).await?;
+                let found = client.search(search, None).await?;
                 take(found, &mut answer);
             }
             Some(Where::Folders(folders)) => {
                 for folder in folders {
-                    let Some(folder) = GraphFolderId::from_stored(folder.as_str()) else {
-                        continue;
-                    };
-                    match client.search_messages(&self.parameter, Some(&folder)).await {
+                    match client.search(search, Some(folder)).await {
                         Ok(found) => take(found, &mut answer),
                         // It was deleted, and the sync has not heard of it yet: nothing is in it.
-                        Err(error) if error.kind() == my_mail_graph::ErrorKind::NotFound => {}
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
                         Err(error) => return Err(error),
                     }
                 }
@@ -198,14 +202,12 @@ impl Plan {
     }
 
     /// A message the server returned as a result; `None` when it is not one that was asked for.
-    fn hit(&self, account: AccountId, record: &MessageRecord) -> Option<Hit> {
-        let message = my_mail_sync::remote_message(record)?;
-        let folder = record.folder_id.as_ref().and_then(|id| {
+    fn hit(&self, account: AccountId, found: Placed) -> Option<Hit> {
+        let Placed { message, place, .. } = found;
+        let folder = place.as_ref().and_then(|place| {
             self.folders
                 .iter()
-                .find(|folder| {
-                    folder.account == account && folder.server_id.as_str() == id.as_str()
-                })
+                .find(|folder| folder.account == account && place.is_in(folder))
                 .map(|folder| folder.id)
         });
         let in_a_folder = self.query.items().iter().any(|item| {
@@ -242,8 +244,8 @@ impl Plan {
 
 /// Why the server gave nothing. A sign-in it refuses is told to the account, which then asks for
 /// another.
-pub(super) fn problem<M: Mailbox>(error: &GraphError, mailbox: &M) -> Problem {
-    let problem = Problem::from_graph(error);
+pub(super) fn problem<M: Mailbox>(error: &ProviderError, mailbox: &M) -> Problem {
+    let problem = Problem::from_provider(error);
     if problem.reason == ProblemReason::SignInAgain {
         mailbox.refused(error.claims().map(str::to_owned));
     }
@@ -269,10 +271,12 @@ mod tests {
             identity: IdentityKey {
                 tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
                 object_id: ObjectId::from_bytes([number; 16]).unwrap(),
-            },
+            }
+            .into(),
             address: format!("user{number}@example.com").parse().unwrap(),
             display_name: DisplayName::new(&format!("User {number}")),
             registration: AppRegistration::MyMail,
+            access: my_mail_model::MailAccess::Graph,
             added_at: Timestamp::from_unix_millis(0),
             position: 0,
             removal_pending,

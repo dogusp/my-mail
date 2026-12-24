@@ -53,7 +53,8 @@ void noteCrash(int signal, siginfo_t* info, void*)
     sigaction(signal, &before[signal], nullptr);
     // What the processor refused is refused again on return, for the handler that was there. A signal
     // somebody sent, as abort() does, is sent once more.
-    const bool comesAgain = info->si_code > 0
+    // (SI_USER is 0 on Linux and above it on macOS.)
+    const bool comesAgain = info->si_code > 0 && info->si_code != SI_USER
         && (signal == SIGSEGV || signal == SIGBUS || signal == SIGILL || signal == SIGFPE);
     if (!comesAgain) {
         struct sigaction ends = {};

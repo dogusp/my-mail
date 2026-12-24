@@ -15,7 +15,7 @@
 
 use my_mail_model::{
     AccountId, CategoryName, Classification, FailureReason, FlagDates, FlagStatus, FolderId,
-    MessageId, RemoteMessage, ServerId, Timestamp,
+    MessageId, RemoteMessage, ServerId, Timestamp, Whereabouts,
 };
 use rusqlite::params;
 
@@ -24,7 +24,8 @@ use super::value::{Field, Value};
 use super::{DeletionWork, Touched, deletions, organise, overlay, steps};
 use crate::StoreError;
 use crate::db::Db;
-use crate::messages;
+use crate::ids::{Known, Renamed};
+use crate::{folders, ids, mailbox_sync, messages, sync};
 
 /// How many messages one piece of work is about.
 const MESSAGES: usize = 100;
@@ -34,6 +35,12 @@ const QUESTIONS: i64 = 20;
 const DELETIONS: i64 = 20;
 /// How many times the server may fail at one thing before it counts as refused.
 const TRIES: i64 = 5;
+
+/// How often a change is sent at the engine's own pace when nobody can say what became of it. Such a report can be a server that is too busy,
+/// for which the engine pauses the account, so it says less about the change than a failure does; and yet it has to end.
+const UNKNOWN: i64 = 10;
+/// How many times a message is looked for in vain before what the user did to it is given up.
+const LOOKS: i64 = 2 * TRIES;
 /// The wait after the first failure; it doubles.
 pub(super) const FIRST_WAIT_MILLIS: i64 = 30_000;
 /// How fresh a message's categories have to be to be sent back changed.
@@ -110,19 +117,47 @@ pub enum Send {
 pub enum Sent {
     /// The server has it.
     Done,
+    /// The server moved the message, which has this id from now on.
+    Moved(ServerId),
     /// The server refused it.
     Refused(FailureReason, Option<String>),
-    /// The server failed at this one; to be tried again later.
+    /// The server did not do this one, whatever it said (an OK included); to be tried again later.
     Failing,
     /// No answer, or it was not sent: the message has to be asked for.
     Unknown,
 }
 
+/// What became of [`Work::Messages`].
+#[derive(Debug, Default)]
+pub struct MessagesReport {
+    /// One [`Sent`] for each [`Send`] of each message.
+    pub outcomes: Vec<(MessageWork, Vec<Sent>)>,
+    /// Set when the server was too busy for them or away.
+    pub stopped: Option<Stopped>,
+}
+
+impl From<Vec<(MessageWork, Vec<Sent>)>> for MessagesReport {
+    fn from(outcomes: Vec<(MessageWork, Vec<Sent>)>) -> Self {
+        Self {
+            outcomes,
+            stopped: None,
+        }
+    }
+}
+
+/// The sending was ended by something that is not about any of the changes: a busy server, no connection, a sign-in to renew. What was not
+/// done then is no try, and waits for as long as that lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stopped {
+    /// When the server said to come back, if it did.
+    pub until: Option<Timestamp>,
+}
+
 /// What the server says about a message that was asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// It is there, in the folder with this id.
-    There(Box<RemoteMessage>, ServerId),
+    /// It is there, in this place. Its own id can be another than the one asked for: it has that from now on.
+    There(Box<RemoteMessage>, Whereabouts),
     /// It is gone.
     Gone,
 }
@@ -226,7 +261,7 @@ fn messages_to_send(
             continue;
         }
         db.run(
-            "UPDATE message_shadows SET unsure = 1 WHERE message_id = ?1",
+            "UPDATE message_shadows SET unsure = 1, retry_at = NULL WHERE message_id = ?1",
             [id],
         )?;
         work.push(MessageWork {
@@ -293,15 +328,23 @@ fn value_of(send: &Send) -> Option<Value> {
     })
 }
 
-/// What became of the changes that were sent: one [`Sent`] for each [`Send`].
+/// What became of the changes that were sent.
 pub(crate) fn sent(
     db: Db<'_>,
     report: &[(MessageWork, Vec<Sent>)],
+    stopped: Option<Stopped>,
     now: Timestamp,
     touched: &mut Touched,
 ) -> Result<(), StoreError> {
     for (work, outcomes) in report {
         let id = work.message.raw();
+        // First its new id: whatever else came of it is about the message under that.
+        let mut is_named = false;
+        for outcome in outcomes {
+            if let Sent::Moved(new) = outcome {
+                is_named = moved(db, work, new, touched)? == Renamed::United;
+            }
+        }
         let Some(mut shadow) = overlay::shadow(db, id)? else {
             continue;
         };
@@ -311,26 +354,9 @@ pub(crate) fn sent(
         for (index, send) in work.sends.iter().enumerate() {
             // What has no outcome was not reported on: nobody knows.
             match outcomes.get(index).unwrap_or(&Sent::Unknown) {
-                Sent::Done => match (value_of(send), send) {
-                    (Some(value), _) => {
-                        shadow.state.set(&value);
-                        if let Value::Place {
-                            folder: Some(folder),
-                            ..
-                        } = value
-                        {
-                            overlay::arrived(db, id, folder)?;
-                            // The folder may be in the middle of a full pass that has read past
-                            // where the message is now.
-                            mark_seen(db, id, folder)?;
-                        }
-                    }
-                    (None, Send::Categories(names)) => {
-                        shadow.state.categories =
-                            names.iter().map(|name| name.as_str().to_owned()).collect();
-                    }
-                    (None, _) => {}
-                },
+                Sent::Done | Sent::Moved(_) => {
+                    done(db, id, &mut shadow.state, send, is_named)?;
+                }
                 Sent::Refused(reason, details) => {
                     refused.push((send, *reason, details.as_deref()));
                 }
@@ -340,12 +366,24 @@ pub(crate) fn sent(
         }
         overlay::write_shadow(db, id, &shadow.state)?;
         let certain = !unknown && !failing;
+        // Every report that leaves something open is counted, whatever it says, so that nothing is sent for ever ([`UNKNOWN`]), unless the
+        // server was busy or away: that never ends a change. An OK beside it takes nothing back, as the message is asked for, and that says
+        // what was done.
         db.run(
-            "UPDATE message_shadows SET unsure = ?2 WHERE message_id = ?1",
-            params![id, !certain],
+            "UPDATE message_shadows SET unsure = ?2, tries = CASE WHEN ?2 = 0 THEN 0 WHEN ?5 THEN tries \
+             WHEN ?3 THEN max(tries, ?4) + 1 ELSE tries + 1 END WHERE message_id = ?1",
+            params![id, !certain, failing, UNKNOWN, stopped.is_some()],
         )?;
         if failing {
             put_off(db, id, now)?;
+        }
+        if let Some(until) = stopped.and_then(|stopped| stopped.until)
+            && !certain
+        {
+            db.run(
+                "UPDATE message_shadows SET retry_at = max(coalesce(retry_at, 0), ?2) WHERE message_id = ?1",
+                params![id, until.unix_millis()],
+            )?;
         }
         for (send, reason, details) in refused {
             let field = match send {
@@ -364,6 +402,64 @@ pub(crate) fn sent(
         }
     }
     Ok(())
+}
+
+/// The server says that it did `send` to message `id`. `state` is what it had, and has it from now on.
+fn done(
+    db: Db<'_>,
+    id: i64,
+    state: &mut super::value::State,
+    send: &Send,
+    is_named: bool,
+) -> Result<(), StoreError> {
+    if let Send::Categories(names) = send {
+        state.categories = names.iter().map(|name| name.as_str().to_owned()).collect();
+    }
+    let Some(value) = value_of(send) else {
+        return Ok(());
+    };
+    let had = state.folder;
+    state.set(&value);
+    if let Value::Place {
+        folder: Some(folder),
+    } = value
+    {
+        if !is_named {
+            overlay::arrived(db, id, folder, had)?;
+        }
+        // The folder may be in the middle of a full pass that has read past where the message is now.
+        mark_seen(db, id, folder)?;
+    }
+    Ok(())
+}
+
+/// The server moved the message of `work`, which has the id `new` now.
+fn moved(
+    db: Db<'_>,
+    work: &MessageWork,
+    new: &ServerId,
+    touched: &mut Touched,
+) -> Result<Renamed, StoreError> {
+    let id = work.message.raw();
+    let (account, old) = if let Some(now) = overlay::identity(db, id)? {
+        let old = now
+            .server_id
+            .parse()
+            .map_err(|_| db.invalid("messages", "server_id"))?;
+        (now.account, old)
+    } else {
+        // Deleted for good since: the deletion waits under the old id, and its step says whose it was.
+        let account = db.first(
+            "SELECT account_id FROM step_changes WHERE message_id = ?1 LIMIT 1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let Some(account) = account else {
+            return Ok(Renamed::Done);
+        };
+        (account, work.server_id.clone())
+    };
+    ids::rename(db, &account, &old, new, touched)
 }
 
 /// Takes back what was refused, unless the user has asked for something else by now: that has not
@@ -397,8 +493,11 @@ fn refuse_if_same(
 /// for one the server no longer has.
 fn mark_seen(db: Db<'_>, id: i64, folder: i64) -> Result<(), StoreError> {
     db.run(
-        "UPDATE messages SET sync_mark = max(sync_mark, coalesce((SELECT pass FROM message_sync \
-         WHERE folder_id = ?2), 0)) WHERE id = ?1",
+        &format!(
+            "UPDATE messages SET sync_mark = max(sync_mark, coalesce((SELECT answered FROM {} \
+             WHERE folder_id = ?2), 0)) WHERE id = ?1",
+            sync::OF_FOLDERS
+        ),
         [id, folder],
     )?;
     Ok(())
@@ -420,17 +519,36 @@ fn server_folder(db: Db<'_>, id: i64) -> Result<Option<i64>, StoreError> {
 
 fn put_off(db: Db<'_>, id: i64, now: Timestamp) -> Result<(), StoreError> {
     let tries: Option<i64> = db.first(
-        "UPDATE message_shadows SET tries = tries + 1 WHERE message_id = ?1 RETURNING tries",
+        "SELECT tries FROM message_shadows WHERE message_id = ?1",
         [id],
         |row| row.get(0),
     )?;
     // The last time it is only asked for, and what is not done then is refused.
-    let retry_at = retry_at(tries.unwrap_or(1), now).unwrap_or(now);
+    let retry_at = retry_at(tries.unwrap_or(0) - UNKNOWN, now).unwrap_or(now);
     db.run(
         "UPDATE message_shadows SET retry_at = ?2 WHERE message_id = ?1",
         params![id, retry_at.unix_millis()],
     )?;
     Ok(())
+}
+
+/// The message `old` was looked for, and `found` is what was found under another id. It was looked for by its `Message-ID`, which is a
+/// stranger's word: what was found has to be the same in the rest too.
+fn found_as(
+    db: Db<'_>,
+    account: &str,
+    old: &ServerId,
+    found: &RemoteMessage,
+    touched: &mut Touched,
+) -> Result<Renamed, StoreError> {
+    match ids::known_of(db, account, old.as_str())? {
+        Known::All(facts)
+            if facts.received_at == found.received_at && Some(facts.size) == found.size =>
+        {
+            ids::rename(db, account, old, &found.server_id, touched)
+        }
+        _ => Ok(Renamed::Another),
+    }
 }
 
 /// The server's answer about a message that was asked for, or that a deletion looked at.
@@ -443,6 +561,19 @@ pub(crate) fn learn(
     touched: &mut Touched,
 ) -> Result<(), StoreError> {
     let key = account.to_string();
+    // It was found under another id: it was moved, or its folder numbered anew, and nobody heard.
+    let (server_id, is_unnamed) = match answer {
+        Answer::There(message, _) if message.server_id != *server_id => {
+            let new = &message.server_id;
+            let renamed = found_as(db, &key, server_id, message, touched)?;
+            if renamed == Renamed::Another {
+                return not_found(db, account, server_id, now, touched);
+            }
+            // Under this id no page has named it, unless there was a row with it.
+            (new, renamed != Renamed::United)
+        }
+        Answer::There(..) | Answer::Gone => (server_id, false),
+    };
     let existing = overlay::find(db, &key, server_id.as_str())?;
     if let Some(id) = existing {
         touched.message(db, id)?;
@@ -455,92 +586,203 @@ pub(crate) fn learn(
             }
             return Ok(());
         }
-        Answer::There(message, folder) => {
-            let folder: Option<i64> = db.first(
-                "SELECT id FROM folders WHERE account_id = ?1 AND server_id = ?2",
-                [&key, folder.as_str()],
-                |row| row.get(0),
-            )?;
-            match folder.and_then(FolderId::from_raw) {
-                Some(folder) => {
-                    let folder = crate::folders::require(db.connection, db.path, folder)?;
-                    let (pass, reading_all): (i64, bool) = db
-                        .first(
-                            "SELECT pass, pass_open FROM message_sync WHERE folder_id = ?1",
-                            [folder.id.raw()],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )?
-                        .unwrap_or_default();
-                    let before = match existing {
-                        Some(id) => (server_folder(db, id)?, overlay::arriving(db, id)?),
-                        None => (None, None),
-                    };
-                    let written =
-                        messages::upsert(db.connection, db.path, &key, &folder, message, pass)?;
-                    if let messages::Written::Added(id) = written {
-                        touched.message(db, id.raw())?;
-                    }
-                    if let Some(id) = overlay::find(db, &key, server_id.as_str())? {
-                        // A full pass takes the message for one it has seen now. When it goes before
-                        // the pass comes to it, no page will name it, and none say that it went.
-                        let had = before.0.filter(|_| !reading_all);
-                        overlay::answered(db, id, folder.id.raw(), had, before.1)?;
+        Answer::There(message, place) => {
+            if let Some(folder) = folders::at(db, &key, place)? {
+                let (answered, reading_all): (Option<i64>, Option<bool>) = db
+                    .first(
+                        &format!(
+                            "SELECT answered, pass_open FROM {} WHERE folder_id = ?1",
+                            sync::OF_FOLDERS
+                        ),
+                        [folder.id.raw()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?
+                    .unwrap_or_default();
+                let reading_all = reading_all == Some(true);
+                // A page may have named it in this pass already.
+                let named = match existing {
+                    Some(id) => db.first(
+                        "SELECT sync_mark FROM messages WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )?,
+                    None => None,
+                };
+                let mark = named.max(answered).unwrap_or(0);
+                let before = match existing {
+                    Some(id) => (server_folder(db, id)?, overlay::arriving(db, id)?),
+                    None => (None, None),
+                };
+                let written =
+                    messages::upsert(db.connection, db.path, &key, &folder, message, mark)?;
+                if let messages::Written::Added(id) = written {
+                    touched.message(db, id.raw())?;
+                }
+                if let Some(id) = overlay::find(db, &key, server_id.as_str())? {
+                    // A full pass takes the message for one it has seen now. When it goes before
+                    // the pass comes to it, no page will name it, and none say that it went.
+                    // Under a new id the same can happen in the folder it was in.
+                    let had = before.0.filter(|_| !reading_all && !is_unnamed);
+                    overlay::placed(db, id)?;
+                    overlay::answered(db, id, folder.id.raw(), had, before.1)?;
+                    if let Some(arrival) = before.1 {
+                        steps::did_not_arrive(db, id, &arrival, folder.id.raw(), now)?;
                     }
                 }
-                None => {
-                    // In a folder that is not known here (yet): what the user changed is still
-                    // sent, and then the message goes until that folder is read.
-                    if let Some(id) = existing {
-                        let then = overlay::heard(db, id, &messages::state_of(message, None))?;
-                        if let Some(now) = overlay::shown(db, id)? {
-                            overlay::show(db, id, &now, &then)?;
-                        }
+            } else {
+                // In a folder that is not known here (yet): what the user changed is still
+                // sent, and then the message goes until that folder is read.
+                mailbox_sync::is_nowhere(db, &key, server_id, now)?;
+                if let Some(id) = existing {
+                    let then = overlay::heard(db, id, &messages::state_of(message, None))?;
+                    if let Some(now) = overlay::shown(db, id)? {
+                        overlay::show(db, id, &now, &then)?;
                     }
                 }
             }
         }
     }
-    let Some(id) = existing else {
-        return Ok(());
-    };
+    if let Some(id) = existing {
+        tried(db, id, now)?;
+        touched.message(db, id)?;
+    }
+    Ok(())
+}
+
+/// The server said how message `id` is. What was sent for it and is not so, although nobody said that it failed, is sent again: at once for
+/// the first [`UNKNOWN`] times, then after longer waits, until it is given up after [`TRIES`] of those.
+fn tried(db: Db<'_>, id: i64, now: Timestamp) -> Result<(), StoreError> {
+    let had_to_wait = db.exists(
+        "SELECT 1 FROM message_shadows WHERE message_id = ?1 AND retry_at IS NOT NULL",
+        [id],
+    )?;
+    let before = overlay::changes(db, id)?.len();
     let tries: Option<i64> = db.first(
-        "UPDATE message_shadows SET unsure = 0, asked_at = ?2, retry_at = NULL \
+        "UPDATE message_shadows SET unsure = 0, asked_at = ?2, retry_at = NULL, looks = 0 \
          WHERE message_id = ?1 RETURNING tries",
         params![id, now.unix_millis()],
         |row| row.get(0),
     )?;
     overlay::settle(db, id)?;
-    if tries.is_some_and(|tries| tries >= TRIES) {
-        for change in overlay::changes(db, id)? {
-            steps::refuse(
-                db,
-                id,
-                change.value.field(),
-                change.step,
-                FailureReason::NoAnswer,
-                None,
-                now,
+    let left = overlay::changes(db, id)?;
+    let tries = tries.unwrap_or(0);
+    if tries == 0 || left.is_empty() {
+        return Ok(());
+    }
+    if left.len() < before {
+        // Some of it was done after all.
+        db.run(
+            "UPDATE message_shadows SET tries = 0 WHERE message_id = ?1",
+            [id],
+        )?;
+        return Ok(());
+    }
+    if tries <= UNKNOWN {
+        return Ok(());
+    }
+    if let Some(at) = retry_at(tries - UNKNOWN, now) {
+        if !had_to_wait {
+            db.run(
+                "UPDATE message_shadows SET retry_at = ?2 WHERE message_id = ?1",
+                params![id, at.unix_millis()],
             )?;
         }
+        return Ok(());
     }
-    touched.message(db, id)
+    for change in left {
+        steps::refuse(
+            db,
+            id,
+            change.value.field(),
+            change.step,
+            FailureReason::NoAnswer,
+            None,
+            now,
+        )?;
+    }
+    Ok(())
 }
 
-/// The server failed to answer about `server_id`: it is asked for again later. This does not count
-/// against its changes.
+/// Nobody can say where `server_id` is, or which of several mails it is. Nothing of it is changed, and it is asked for again
+/// later. After [`LOOKS`] such answers that comes to an end: what the user did to it is reported as not done. A message that left its
+/// folder goes then, and wherever it is, the pages bring it; any other stays as the server last had it. For that one the looks are further
+/// and further apart, ten of them over most of a day, as the server contradicts itself.
+pub(crate) fn not_found(
+    db: Db<'_>,
+    account: AccountId,
+    server_id: &ServerId,
+    now: Timestamp,
+    touched: &mut Touched,
+) -> Result<(), StoreError> {
+    let Some(id) = overlay::find(db, &account.to_string(), server_id.as_str())? else {
+        return Ok(());
+    };
+    let counted: Option<(i64, bool)> = db.first(
+        "UPDATE message_shadows SET looks = looks + 1 WHERE message_id = ?1 \
+         RETURNING looks, folder_id IS NULL",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let Some((looks, has_left)) = counted else {
+        return Ok(());
+    };
+    if looks < LOOKS {
+        let doublings = if has_left {
+            0
+        } else {
+            looks.clamp(1, LOOKS) - 1
+        };
+        return look_again(db, id, doublings, now);
+    }
+    touched.message(db, id)?;
+    if !has_left {
+        db.run(
+            "UPDATE message_shadows SET unsure = 0, looks = 0, retry_at = NULL WHERE message_id = ?1",
+            [id],
+        )?;
+        overlay::settle(db, id)?;
+    }
+    for change in overlay::changes(db, id)? {
+        let field = change.value.field();
+        steps::refuse(
+            db,
+            id,
+            field,
+            change.step,
+            FailureReason::NoAnswer,
+            None,
+            now,
+        )?;
+    }
+    if has_left {
+        touched.removed.extend(messages::delete(db, id)?);
+    }
+    Ok(())
+}
+
+/// The server failed to answer about `server_id`: it is asked for again later. That is no answer, so it counts for nothing, however long it
+/// lasts.
 pub(crate) fn ask_later(
     db: Db<'_>,
     account: AccountId,
     server_id: &ServerId,
     now: Timestamp,
 ) -> Result<(), StoreError> {
-    if let Some(id) = overlay::find(db, &account.to_string(), server_id.as_str())? {
-        let at = now.unix_millis().saturating_add(FIRST_WAIT_MILLIS * 4);
-        db.run(
-            "UPDATE message_shadows SET retry_at = ?2 WHERE message_id = ?1",
-            params![id, at],
-        )?;
+    match overlay::find(db, &account.to_string(), server_id.as_str())? {
+        Some(id) => look_again(db, id, 0, now),
+        None => Ok(()),
     }
+}
+
+/// Message `id` is asked for again after two minutes, doubled `doublings` times.
+fn look_again(db: Db<'_>, id: i64, doublings: i64, now: Timestamp) -> Result<(), StoreError> {
+    let at = now
+        .unix_millis()
+        .saturating_add((FIRST_WAIT_MILLIS * 4) << doublings);
+    db.run(
+        "UPDATE message_shadows SET retry_at = ?2 WHERE message_id = ?1",
+        params![id, at],
+    )?;
     Ok(())
 }
 
@@ -583,6 +825,22 @@ pub(crate) fn deleted(
         DeletionResult::MovedElsewhere(answer) => (FailureReason::MovedElsewhere, None, answer),
         DeletionResult::Refused(reason, details, answer) => (*reason, details.as_deref(), answer),
     };
+    // It comes back as a new row, and an answer does not say its `Message-ID`, by which it is found when its folder is numbered anew.
+    let internet_id: Option<String> = db
+        .first(
+            "SELECT internet_id FROM message_deletions WHERE account_id = ?1 AND server_id = ?2",
+            [&key, server_id.as_str()],
+            |row| row.get(0),
+        )?
+        .flatten();
     deletions::end(db, &key, server_id.as_str(), Some((reason, details)))?;
-    learn(db, account, server_id, answer, now, touched)
+    learn(db, account, server_id, answer, now, touched)?;
+    if let Some(internet_id) = internet_id {
+        db.run(
+            "UPDATE messages SET internet_id = ?3 \
+             WHERE account_id = ?1 AND server_id = ?2 AND internet_id IS NULL",
+            [&key, server_id.as_str(), &internet_id],
+        )?;
+    }
+    Ok(())
 }

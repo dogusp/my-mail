@@ -18,7 +18,8 @@ if ! "$engine" image inspect "$image" > /dev/null 2>&1; then
     exit 1
 fi
 trap '"$engine" rm -f "$name" > /dev/null 2>&1 || true' EXIT INT TERM
-for configuration in everything no-qresync no-condstore no-uidplus; do
+[ $# -gt 0 ] || set -- everything no-qresync no-condstore no-uidplus
+for configuration in "$@"; do
     echo "== $configuration"
     "$engine" run --rm -d --name "$name" --pull never -e USER_PASSWORD=made-up \
         -p "127.0.0.1:$port:31993" \

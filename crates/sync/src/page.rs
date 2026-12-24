@@ -27,60 +27,46 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::{StreamExt as _, TryStreamExt as _};
-use my_mail_graph::{
-    AccessTokens, DeltaLink, ErrorKind, GraphClient, GraphError, MessageChange, MessageDelta,
-    MessageId, MessageWindow, NextLink, PageNext,
-};
+use my_mail_graph::AccessTokens;
 use my_mail_model::{DeltaCursor, FolderId, ServerId, Timestamp};
+use my_mail_provider::{
+    Client, ErrorKind, MessageNews, NewsError, PageOf, Placed, ProviderError, is_elsewhere,
+};
 use my_mail_store as store;
 use my_mail_store::{MessagePage, MessagesApplied, Store};
 
 use crate::config::{Backoff, jitter};
-use crate::map;
 
 /// How many whole messages are fetched at once. The client keeps the mailbox within Microsoft's
 /// limit whatever this is.
 const FETCHES_AT_ONCE: usize = 4;
 
 /// How many messages given up earlier are asked for again with one round.
-const RETRIES_AT_ONCE: usize = 20;
+pub(crate) const RETRIES_AT_ONCE: usize = 20;
 
 /// Why a step of the sync failed.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StepError {
     #[error(transparent)]
-    Graph(#[from] GraphError),
+    Provider(#[from] ProviderError),
     /// The server answers, and fails to give one single message or folder.
     #[error(transparent)]
-    Item(GraphError),
+    Item(ProviderError),
     #[error(transparent)]
     Store(#[from] store::StoreError),
     /// The server refused to start a round from nothing with "start over".
-    #[error("Microsoft Graph asked to start over a round that had just started")]
-    NoStart,
-    /// The server handed out a link that cannot be kept (far too long).
-    #[error("Microsoft Graph's link for the next page cannot be stored")]
-    UnusableLink,
+    #[error("{0} asked to start over a round that had just started")]
+    NoStart(&'static str),
+    /// A round goes on for longer than the folder explains, or in a circle.
+    #[error("the delta round from {0} does not end")]
+    Endless(&'static str),
 }
 
-impl StepError {
-    /// The failure to fetch one message or folder: of that one alone, unless it says something
-    /// about the account or the connection.
-    pub(crate) fn of_item(error: GraphError) -> Self {
-        let of_it_alone = match error.kind() {
-            ErrorKind::ServiceUnavailable | ErrorKind::AccessDenied => true,
-            ErrorKind::Other => matches!(
-                error,
-                GraphError::Rejected(_)
-                    | GraphError::Decode(_)
-                    | GraphError::UnexpectedResponse { .. }
-            ),
-            _ => false,
-        };
-        if of_it_alone {
-            Self::Item(error)
-        } else {
-            Self::Graph(error)
+impl From<NewsError> for StepError {
+    fn from(error: NewsError) -> Self {
+        match error {
+            NewsError::Mailbox(error) => Self::Provider(error),
+            NewsError::Item(error) => Self::Item(error),
         }
     }
 }
@@ -95,21 +81,32 @@ pub(crate) struct Trying {
     pub(crate) backoff: Backoff,
 }
 
+impl Trying {
+    /// Whether the page goes on without a message that was given up `given_up` times before.
+    pub(crate) fn leaves_out(self, given_up: u32) -> bool {
+        self.leave_out || given_up > 0
+    }
+
+    /// When to ask again for a message that was given up `given_up` times before, and now.
+    pub(crate) fn retry_at(self, given_up: u32) -> Timestamp {
+        let wait = self.backoff.wait(given_up.saturating_add(1), jitter());
+        let wait = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+        Timestamp::from_unix_millis(Timestamp::now().unix_millis().saturating_add(wait))
+    }
+}
+
 /// The folder a page is read of.
 #[derive(Debug, Clone)]
 pub(crate) struct Source {
     pub(crate) folder: FolderId,
-    pub(crate) server: my_mail_graph::FolderId,
+    pub(crate) server: ServerId,
 }
 
-/// What reading a page did.
+/// What reading a page did; `A` is what the store says of it.
 #[derive(Debug)]
-pub(crate) enum PageRead {
+pub(crate) enum PageRead<A> {
     /// It is stored; `next` is the link of the page after it, if the round goes on.
-    Stored {
-        applied: MessagesApplied,
-        next: Option<String>,
-    },
+    Stored { applied: A, next: Option<String> },
     /// The server asked to start over, and the store is ready to; what is stored stays until the
     /// new pass is in.
     Restarted,
@@ -118,36 +115,21 @@ pub(crate) enum PageRead {
 /// Reads the next page of the folder's round and stores it. `storing` is set once the page is
 /// being written.
 pub(crate) async fn read<T: AccessTokens>(
-    graph: &GraphClient<T>,
+    mailbox: &Client<T>,
     store: &Store,
     source: &Source,
     storing: &AtomicBool,
     trying: Trying,
-) -> Result<PageRead, StepError> {
+) -> Result<PageRead<MessagesApplied>, StepError> {
     let state = store.message_sync_state(source.folder).await?;
-    let answer = match &state.cursor {
-        None => {
-            graph
-                .message_delta(MessageDelta::Start {
-                    folder: &source.server,
-                    window: MessageWindow::All,
-                })
-                .await
-        }
-        Some(DeltaCursor::Next(link)) => match NextLink::from_stored(link.as_str()) {
-            Ok(link) => graph.message_delta(MessageDelta::Next(&link)).await,
-            Err(error) => Err(error),
-        },
-        Some(DeltaCursor::Done(link)) => match DeltaLink::from_stored(link.as_str()) {
-            Ok(link) => graph.message_delta(MessageDelta::Resume(&link)).await,
-            Err(error) => Err(error),
-        },
-    };
+    let answer = mailbox
+        .message_page(PageOf::Folder(&source.server), state.cursor.as_ref())
+        .await;
     let page = match answer {
         Ok(page) => page,
-        Err(error) if error.kind() == ErrorKind::DeltaExpired => {
+        Err(error) if error.kind() == ErrorKind::CursorExpired => {
             if state.cursor.is_none() {
-                return Err(StepError::NoStart);
+                return Err(StepError::NoStart(mailbox.server_name()));
             }
             tracing::debug!("the folder's delta expired; reading it from the start");
             store.restart_message_sync(source.folder).await?;
@@ -155,19 +137,13 @@ pub(crate) async fn read<T: AccessTokens>(
         }
         Err(error) => return Err(error.into()),
     };
-    let link = |text: &str| text.parse().map_err(|_| StepError::UnusableLink);
-    let (cursor, next) = match &page.next {
-        PageNext::More(next) => (
-            DeltaCursor::Next(link(next.as_str())?),
-            Some(next.as_str().to_owned()),
-        ),
-        PageNext::Done(done) => (DeltaCursor::Done(link(done.as_str())?), None),
-    };
-    let mut entries = entries(store, source, page.changes).await?;
+    let cursor = page.cursor;
+    let next = next(&cursor);
+    let mut entries = entries(store, source, page.news).await?;
     if next.is_none() {
         entries.extend(given_up(store, source, &entries).await?);
     }
-    let changes = changes(graph, source, entries, trying).await?;
+    let changes = changes(mailbox, source, entries, trying).await?;
     storing.store(true, Ordering::SeqCst);
     let applied = store
         .apply_message_page(source.folder, MessagePage { changes, cursor })
@@ -175,16 +151,18 @@ pub(crate) async fn read<T: AccessTokens>(
     Ok(PageRead::Stored { applied, next })
 }
 
-/// Starts the folder over: the store forgets where its round was and keeps its messages.
-pub(crate) async fn restart(store: &Store, folder: FolderId) -> Result<(), StepError> {
-    Ok(store.restart_message_sync(folder).await?)
+/// The link of the next page, if the round goes on.
+pub(crate) fn next(cursor: &DeltaCursor) -> Option<String> {
+    match cursor {
+        DeltaCursor::Next(link) => Some(link.as_str().to_owned()),
+        DeltaCursor::Done(_) => None,
+    }
 }
 
 /// A change of the page, or a message to fetch in its place.
 enum Entry {
     Change(Box<store::MessageChange>),
     Fetch {
-        server: MessageId,
         id: ServerId,
         /// How often it was given up already.
         given_up: u32,
@@ -201,12 +179,12 @@ impl Entry {
 async fn entries(
     store: &Store,
     source: &Source,
-    changes: Vec<MessageChange>,
+    news: Vec<MessageNews>,
 ) -> Result<Vec<Entry>, StepError> {
-    let partial: Vec<ServerId> = changes
+    let partial: Vec<ServerId> = news
         .iter()
-        .filter_map(|change| match change {
-            MessageChange::Upsert(record) if !map::is_whole(record) => map::message_id(&record.id),
+        .filter_map(|one| match one {
+            MessageNews::Part { id, .. } => Some(id.clone()),
             _ => None,
         })
         .collect();
@@ -223,49 +201,57 @@ async fn entries(
     // Those being fetched: what the page says of them further on is older than the answer.
     let mut fetching: HashSet<ServerId> = HashSet::new();
 
-    let mut entries = Vec::with_capacity(changes.len());
-    for change in changes {
-        match change {
-            MessageChange::Removed { id, .. } => {
-                let Some(id) = map::message_id(&id) else {
-                    continue;
-                };
-                held.remove(&id);
-                fetching.remove(&id);
-                entries.push(Entry::change(store::MessageChange::Remove(id)));
+    let mut entries = Vec::with_capacity(news.len());
+    for one in news {
+        let (id, place) = match &one {
+            MessageNews::Whole(placed) => (placed.message.server_id.clone(), placed.place.as_ref()),
+            MessageNews::Part { id, place, .. } => (id.clone(), place.as_ref()),
+            // The last three only a mailbox says (`mailbox.rs`); asking for the whole message is right for them anywhere.
+            MessageNews::Removed(id)
+            | MessageNews::Marked { id, .. }
+            | MessageNews::Listed { id, .. }
+            | MessageNews::Fetch(id) => (id.clone(), None),
+        };
+        if matches!(one, MessageNews::Removed(_)) || is_elsewhere(place, &source.server) {
+            held.remove(&id);
+            fetching.remove(&id);
+            entries.push(Entry::change(store::MessageChange::Remove(id)));
+            continue;
+        }
+        if fetching.contains(&id) {
+            // The whole message says it.
+            continue;
+        }
+        match one {
+            MessageNews::Whole(placed) => {
+                entries.push(Entry::change(upsert(*placed)));
+                held.insert(id);
             }
-            MessageChange::Upsert(record) => {
-                let Some(id) = map::message_id(&record.id) else {
-                    continue;
-                };
-                if map::placed_elsewhere(&record, &source.server) {
-                    held.remove(&id);
-                    fetching.remove(&id);
-                    entries.push(Entry::change(store::MessageChange::Remove(id)));
-                } else if fetching.contains(&id) {
-                    // The whole message says it.
-                } else if map::is_whole(&record) {
-                    if let Some(message) = map::message(&record) {
-                        entries.push(Entry::change(store::MessageChange::Upsert(message)));
-                        held.insert(id);
-                    }
-                } else if held.contains(&id) {
-                    entries.push(Entry::change(store::MessageChange::Update {
-                        server_id: id,
-                        patch: map::patch(&record),
-                    }));
-                } else {
-                    fetching.insert(id.clone());
-                    entries.push(Entry::Fetch {
-                        server: record.id.clone(),
-                        id,
-                        given_up: 0,
-                    });
-                }
+            MessageNews::Part { patch, .. } if held.contains(&id) => {
+                entries.push(Entry::change(store::MessageChange::Update {
+                    server_id: id,
+                    patch: *patch,
+                }));
+            }
+            MessageNews::Part { .. }
+            | MessageNews::Marked { .. }
+            | MessageNews::Listed { .. }
+            | MessageNews::Fetch(_)
+            | MessageNews::Removed(_) => {
+                fetching.insert(id.clone());
+                entries.push(Entry::Fetch { id, given_up: 0 });
             }
         }
     }
     Ok(entries)
+}
+
+/// A whole message as the store takes it.
+fn upsert(placed: Placed) -> store::MessageChange {
+    match placed.internet_id {
+        None => store::MessageChange::Upsert(placed.message),
+        id => store::MessageChange::UpsertNamed(placed.message, id),
+    }
 }
 
 /// The messages given up earlier that are due now, except those the page itself speaks of.
@@ -285,7 +271,8 @@ async fn given_up(
         .map(|entry| match entry {
             Entry::Fetch { id, .. } => id,
             Entry::Change(change) => match change.as_ref() {
-                store::MessageChange::Upsert(message) => &message.server_id,
+                store::MessageChange::Upsert(message)
+                | store::MessageChange::UpsertNamed(message, _) => &message.server_id,
                 store::MessageChange::Update { server_id, .. }
                 | store::MessageChange::Missing { server_id, .. }
                 | store::MessageChange::Remove(server_id) => server_id,
@@ -295,19 +282,16 @@ async fn given_up(
     due.retain(|message| !named.contains(&message.server_id));
     Ok(due
         .into_iter()
-        .filter_map(|message| {
-            Some(Entry::Fetch {
-                server: MessageId::from_stored(message.server_id.as_str())?,
-                id: message.server_id,
-                given_up: message.tries,
-            })
+        .map(|message| Entry::Fetch {
+            id: message.server_id,
+            given_up: message.tries,
         })
         .collect())
 }
 
 /// The entries as the store takes them, in their order, with the messages to fetch fetched.
 async fn changes<T: AccessTokens>(
-    graph: &GraphClient<T>,
+    mailbox: &Client<T>,
     source: &Source,
     entries: Vec<Entry>,
     trying: Trying,
@@ -320,7 +304,7 @@ async fn changes<T: AccessTokens>(
         tracing::debug!(fetches, "fetching messages the page only half describes");
     }
     futures_util::stream::iter(entries)
-        .map(|entry| fetched(graph, source, entry, trying))
+        .map(|entry| fetched(mailbox, source, entry, trying))
         .buffered(FETCHES_AT_ONCE)
         .try_collect()
         .await
@@ -328,41 +312,26 @@ async fn changes<T: AccessTokens>(
 
 /// The entry's change, fetching its message first if it has to be.
 async fn fetched<T: AccessTokens>(
-    graph: &GraphClient<T>,
+    mailbox: &Client<T>,
     source: &Source,
     entry: Entry,
     trying: Trying,
 ) -> Result<store::MessageChange, StepError> {
-    let (server, id, given_up) = match entry {
+    let (id, given_up) = match entry {
         Entry::Change(change) => return Ok(*change),
-        Entry::Fetch {
-            server,
-            id,
-            given_up,
-        } => (server, id, given_up),
+        Entry::Fetch { id, given_up } => (id, given_up),
     };
-    match graph.fetch_message(&server).await {
-        Ok(record) => Ok(record
-            .filter(|record| !map::placed_elsewhere(record, &source.server))
-            .and_then(|record| map::message(&record))
+    match mailbox.message(&id).await {
+        Ok(found) => Ok(found
+            .filter(|found| !is_elsewhere(found.place.as_ref(), &source.server))
             // Gone, or in another folder by now: this one has nothing more to wait for.
-            .map_or(
-                store::MessageChange::Remove(id),
-                store::MessageChange::Upsert,
-            )),
-        Err(error) => match StepError::of_item(error) {
-            StepError::Item(error) if trying.leave_out || given_up > 0 => {
+            .map_or(store::MessageChange::Remove(id), upsert)),
+        Err(error) => match StepError::from(error) {
+            StepError::Item(error) if trying.leaves_out(given_up) => {
                 tracing::warn!(%error, given_up, "a message cannot be read; it is left for later");
-                let wait = trying
-                    .backoff
-                    .wait(given_up.saturating_add(1), jitter())
-                    .as_millis();
-                let now = Timestamp::now().unix_millis();
                 Ok(store::MessageChange::Missing {
                     server_id: id,
-                    retry_at: Timestamp::from_unix_millis(
-                        now.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX)),
-                    ),
+                    retry_at: trying.retry_at(given_up),
                 })
             }
             error => Err(error),

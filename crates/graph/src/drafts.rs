@@ -225,7 +225,7 @@ impl<T: AccessTokens> GraphClient<T> {
             answer => return answer,
         };
         for attempt in 0..KEY_LOOKUPS {
-            tokio::time::sleep(self.inner.config.retry.backoff(attempt, retry::jitter())).await;
+            tokio::time::sleep(retry::backoff(&self.inner.config.retry, attempt)).await;
             match self.find_draft(key).await {
                 Ok(Some(found)) => return Ok(found),
                 Ok(None) => {}

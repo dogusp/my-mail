@@ -183,15 +183,15 @@ async fn main() {
     let store = Store::open(directory.path()).await.unwrap();
     let words = vocabulary();
     let account = store
-        .add_account(NewAccount {
-            identity: IdentityKey {
+        .add_account(NewAccount::microsoft(
+            IdentityKey {
                 tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
                 object_id: ObjectId::from_bytes([0x55; 16]).unwrap(),
             },
-            address: "me@example.com".parse().unwrap(),
-            display_name: DisplayName::new("Me"),
-            registration: AppRegistration::MyMail,
-        })
+            "me@example.com".parse().unwrap(),
+            DisplayName::new("Me"),
+            AppRegistration::MyMail,
+        ))
         .await
         .unwrap()
         .id;

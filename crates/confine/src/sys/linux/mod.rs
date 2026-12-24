@@ -12,7 +12,6 @@ use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
 use std::process::ExitStatus;
 
 use landlock::{
@@ -23,6 +22,7 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::process::{DumpableBehavior, Resource, Rlimit, Signal};
 
+use super::unix::{at, denied, failed, limit};
 use super::{Ended, Files, Handles};
 use crate::wire::Hello;
 use crate::{Died, Refusal, Step};
@@ -37,30 +37,10 @@ const LAST_SECONDS: u64 = 2;
 /// The stack of the thread that waits for my-mail's end.
 const SMALL_STACK: usize = 64 * 1024;
 
-/// A step that failed with this error.
-fn at(step: Step) -> impl Fn(Errno) -> Refusal {
-    move |error| Refusal {
-        step,
-        code: error.raw_os_error(),
-    }
-}
-
-/// The same for an error of the standard library.
-fn failed(step: Step, error: &io::Error) -> Refusal {
-    Refusal {
-        step,
-        code: error.raw_os_error().unwrap_or(0),
-    }
-}
-
-// The three systems share this form; the others do refuse.
+// All systems share this form; the others do refuse.
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn ready() -> Result<(), Refusal> {
     Ok(())
-}
-
-pub(crate) fn folder() -> &'static Path {
-    Path::new("/")
 }
 
 pub(crate) fn fits(file: &File) -> io::Result<bool> {
@@ -143,17 +123,6 @@ fn end_with_my_mail(input: &File) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Sets a limit so that it cannot be raised again.
-fn limit(resource: Resource, value: u64) -> Result<(), Errno> {
-    rustix::process::setrlimit(
-        resource,
-        Rlimit {
-            current: Some(value),
-            maximum: Some(value),
-        },
-    )
-}
-
 pub(crate) fn lock(hello: &Hello, input: &File) -> Result<Files, Refusal> {
     // Both ways of locking in need this first: no program started from here could ever gain rights.
     rustix::thread::set_no_new_privs(true).map_err(at(Step::Access))?;
@@ -205,18 +174,6 @@ pub(crate) fn lock(hello: &Hello, input: &File) -> Result<Files, Refusal> {
     denied(io::pipe(), Errno::NOSYS)?;
     denied(File::open("/dev/null"), Errno::NOSYS)?;
     Ok(files)
-}
-
-/// Whether something failed, and with this error: any other would mean that something else stood in the way.
-fn denied<T>(attempt: io::Result<T>, by: Errno) -> Result<(), Refusal> {
-    match attempt {
-        Err(error) if error.raw_os_error() == Some(by.raw_os_error()) => Ok(()),
-        Err(error) => Err(failed(Step::Proof, &error)),
-        Ok(_) => Err(Refusal {
-            step: Step::Proof,
-            code: 0,
-        }),
-    }
 }
 
 /// Takes away all files and the network by the kernel's access control, as far as this kernel can.
@@ -284,22 +241,6 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     use super::*;
-
-    /// One lock must not be taken for another.
-    #[test]
-    fn a_lock_is_proven_only_by_its_own_error() {
-        let fails = |with: Errno| Err::<(), _>(io::Error::from(with));
-        assert_eq!(denied(fails(Errno::NOSYS), Errno::NOSYS), Ok(()));
-        for (attempt, code) in [
-            (fails(Errno::ACCESS), Errno::ACCESS.raw_os_error()),
-            (fails(Errno::MFILE), Errno::MFILE.raw_os_error()),
-            (Err(io::ErrorKind::Other.into()), 0),
-            (Ok(()), 0),
-        ] {
-            let step = Step::Proof;
-            assert_eq!(denied(attempt, Errno::NOSYS), Err(Refusal { step, code }));
-        }
-    }
 
     /// The second lock alone, without the first in front of it. It holds for the thread that asked for it, so the
     /// other tests are not in it.

@@ -23,7 +23,7 @@ const STATEMENT_CACHE: usize = 256;
 ///
 /// Settings, every connection:
 /// - WAL journal: readers never wait for the writer, and a write is one append to the log;
-/// - `synchronous = NORMAL`: in WAL mode this never corrupts the database; a power cut may lose
+/// - `synchronous = NORMAL` (`EXTRA` where there can be no WAL, see [`flush_as_needed`]): in WAL mode this never corrupts the database; a power cut may lose
 ///   the last transactions. That is right only for what the server can be asked for again (the pages of
 ///   a sync and its answers) and for small choices of how things are shown. What nobody else could say
 ///   again runs with `FULL` (`accounts::durably`), and is on the disk when it returns: what the
@@ -37,6 +37,34 @@ pub(crate) fn open(
     directory: &Path,
     migrations: &[&str],
 ) -> Result<(Connection, DataDirectory), StoreError> {
+    open_with(directory, migrations, &Engine::ours())
+}
+
+/// The SQLite a database is opened with. A test gives another.
+struct Engine {
+    version: i32,
+    name: &'static str,
+    /// Its way to the file system, when it is not the usual one.
+    files: Option<&'static str>,
+}
+
+impl Engine {
+    /// The one that is there: its library can be another than the one my-mail was compiled against.
+    fn ours() -> Self {
+        Self {
+            version: rusqlite::version_number(),
+            name: rusqlite::version(),
+            files: None,
+        }
+    }
+}
+
+fn open_with(
+    directory: &Path,
+    migrations: &[&str],
+    engine: &Engine,
+) -> Result<(Connection, DataDirectory), StoreError> {
+    require_sqlite(engine.version, engine.name)?;
     let data = files::prepare(directory)?;
     let path = data.given_database();
     // Never the path: it names the user's home folder.
@@ -51,7 +79,7 @@ pub(crate) fn open(
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut connection = connect(&data, flags)?;
+    let mut connection = connect(&data, flags, engine.files)?;
     if connection.is_readonly(MAIN_DB).map_err(sqlite)? {
         return Err(StoreError::ReadOnly {
             source: "SQLite could open the database only for reading".into(),
@@ -85,23 +113,41 @@ pub(crate) fn open(
 
     let mode = switch_to_wal(&connection).map_err(sqlite)?;
     if !is_wal(&mode) {
-        // Some file systems (a few network ones) cannot share the WAL index. The rollback journal
-        // SQLite keeps instead is just as safe, only slower; refusing to start would help nobody.
+        // Some file systems (a few network ones) cannot share the WAL index. SQLite stays with its rollback
+        // journal then, which is slower and needs more flushing; refusing to start would help nobody.
         warn!(mode = %mode, "the mail database cannot use a write-ahead log here");
     }
-    connection
-        .pragma_update(None, "synchronous", "NORMAL")
-        .map_err(sqlite)?;
+    flush_as_needed(&connection, &mode).map_err(sqlite)?;
 
     let version = schema::migrate(&mut connection, &path, migrations)?;
     debug!(version, "the mail database is open");
     Ok((connection, data))
 }
 
+/// The oldest SQLite that will do, as SQLite numbers its versions: 3.53.0. The migration of the accounts needs what its
+/// `ALTER TABLE` learned then, and older ones could damage a database with a write-ahead log.
+const OLDEST_SQLITE: i32 = 3_053_000;
+
+/// my-mail brings its own SQLite, but whoever builds it can put their system's in its place.
+fn require_sqlite(number: i32, name: &'static str) -> Result<(), StoreError> {
+    if number < OLDEST_SQLITE {
+        return Err(StoreError::SqliteTooOld { found: name });
+    }
+    Ok(())
+}
+
 /// Opens the database in `data`. rusqlite adds the path it was given to SQLite's words: that is the resolved
 /// one, which no error names, so the words are left out and the code says what it was.
-fn connect(data: &DataDirectory, flags: OpenFlags) -> Result<Connection, StoreError> {
-    Connection::open_with_flags(data.database(), flags).map_err(|error| {
+fn connect(
+    data: &DataDirectory,
+    flags: OpenFlags,
+    files: Option<&str>,
+) -> Result<Connection, StoreError> {
+    let opened = match files {
+        Some(files) => Connection::open_with_flags_and_vfs(data.database(), flags, files),
+        None => Connection::open_with_flags(data.database(), flags),
+    };
+    opened.map_err(|error| {
         let error = match error {
             Error::SqliteFailure(code, _) => Error::SqliteFailure(code, None),
             other => other,
@@ -118,7 +164,7 @@ pub(crate) fn open_to_read(data: &DataDirectory) -> Result<Connection, StoreErro
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let connection = connect(data, flags)?;
+    let connection = connect(data, flags, None)?;
     connection.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
@@ -154,6 +200,21 @@ fn switch_to_wal(connection: &Connection) -> rusqlite::Result<String> {
     }
 }
 
+/// Sets how much is flushed to the disk, by the journal `mode` SQLite answered with.
+///
+/// With a write-ahead log `NORMAL` never damages the database. With a rollback journal SQLite says that of `FULL` and
+/// more only, and that the last write is sure to stay only of `EXTRA`, which also flushes the directory after the
+/// journal is deleted.
+///
+/// `fsync` on macOS leaves what is written in the disk's own cache; the two others are for that, and do nothing on
+/// other systems. **Not tried on macOS yet.**
+fn flush_as_needed(connection: &Connection, mode: &str) -> rusqlite::Result<()> {
+    let level = if is_wal(mode) { "NORMAL" } else { "EXTRA" };
+    connection.pragma_update(None, "synchronous", level)?;
+    connection.pragma_update(None, "fullfsync", true)?;
+    connection.pragma_update(None, "checkpoint_fullfsync", true)
+}
+
 /// Whether SQLite answered a request for WAL mode with WAL mode.
 fn is_wal(mode: &str) -> bool {
     mode.eq_ignore_ascii_case("wal")
@@ -173,6 +234,72 @@ mod tests {
     }
 
     #[test]
+    fn an_sqlite_that_is_too_old_is_refused() {
+        for (number, name) in [(3_052_001, "3.52.1"), (3_046_001, "3.46.1")] {
+            let error = require_sqlite(number, name).unwrap_err();
+            assert!(matches!(error, StoreError::SqliteTooOld { found } if found == name));
+            assert!(!error.suggests_moving_aside());
+        }
+        for number in [OLDEST_SQLITE, rusqlite::version_number(), 4_000_000] {
+            require_sqlite(number, "").unwrap();
+        }
+    }
+
+    #[test]
+    fn without_a_write_ahead_log_everything_is_flushed() {
+        // A database in memory cannot have one, and says so.
+        let connection = Connection::open_in_memory().unwrap();
+        let mode = switch_to_wal(&connection).unwrap();
+        assert!(!is_wal(&mode));
+        for (mode, level) in [(mode.as_str(), 3), ("delete", 3), ("wal", 1)] {
+            flush_as_needed(&connection, mode).unwrap();
+            let now: i64 = connection
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            assert_eq!(now, level, "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_database_is_not_opened_with_an_sqlite_that_is_too_old() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("data");
+        let old = Engine {
+            version: 3_052_001,
+            name: "3.52.1",
+            files: None,
+        };
+        let error = open_with(&directory, schema::MIGRATIONS, &old).unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::SqliteTooOld { found: "3.52.1" }
+        ));
+        assert!(!directory.exists(), "nothing was touched");
+    }
+
+    /// SQLite's `unix-dotfile` cannot share memory, as some network file systems, so there is no write-ahead log.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_without_a_write_ahead_log_is_opened_and_flushes_everything() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = Engine {
+            files: Some("unix-dotfile"),
+            ..Engine::ours()
+        };
+        let (connection, _) = open_with(directory.path(), schema::MIGRATIONS, &shared).unwrap();
+        let mode: String = connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert!(!is_wal(&mode), "{mode}");
+        for (setting, value) in [("synchronous", 3), ("fullfsync", 1)] {
+            let now: i64 = connection
+                .pragma_query_value(None, setting, |row| row.get(0))
+                .unwrap();
+            assert_eq!(now, value, "{setting}");
+        }
+    }
+
+    #[test]
     fn a_new_database_has_every_setting() {
         let directory = tempfile::tempdir().unwrap();
         let (connection, data) = open(directory.path(), schema::MIGRATIONS).unwrap();
@@ -186,6 +313,8 @@ mod tests {
         assert_eq!(text("journal_mode"), "Text(\"wal\")");
         // NORMAL is 1.
         assert_eq!(text("synchronous"), "Integer(1)");
+        assert_eq!(text("fullfsync"), "Integer(1)");
+        assert_eq!(text("checkpoint_fullfsync"), "Integer(1)");
         assert_eq!(text("foreign_keys"), "Integer(1)");
         assert_eq!(text("busy_timeout"), "Integer(5000)");
         assert_eq!(text("trusted_schema"), "Integer(0)");

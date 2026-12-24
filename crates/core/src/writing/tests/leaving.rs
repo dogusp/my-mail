@@ -6,7 +6,7 @@ use my_mail_sync::Connectivity;
 use tokio::sync::oneshot;
 
 use super::super::*;
-use super::support::{Bench, Fault};
+use super::support::{Bench, Fault, PATIENCE};
 use crate::ProblemReason;
 
 impl Bench {
@@ -132,7 +132,7 @@ impl Bench {
     }
 
     async fn told_mail_anything(&mut self) -> mail::Input {
-        let told = tokio::time::timeout(std::time::Duration::from_secs(20), self.mail.recv());
+        let told = tokio::time::timeout(PATIENCE, self.mail.recv());
         told.await.expect("the mail hub is told").unwrap()
     }
 

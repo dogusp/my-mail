@@ -109,6 +109,7 @@ mod recurrence;
 mod retry;
 mod rules;
 mod search;
+mod stored;
 mod text;
 mod tokens;
 mod uploads;
@@ -141,8 +142,7 @@ pub use calendars::{
     EventTime, EventsInSpan, FreeBusy, Invitee, MeetingWish, NoTime, OnlineMeetingProvider, Place,
     PlaceDetails, Reminder, Reminders, SHARED_CALENDARS_PERMISSION, SUGGESTIONS_PERMISSION,
     Sensitivity, SeriesCut, SeriesDates, SeriesExceptions, SeriesRule, SeriesSplit, Settled,
-    SuggestedTime, Suggestions, TransactionId, UsedPlace, WorkingHours, Zone, iana_zone,
-    places_used, windows_zone,
+    SuggestedTime, Suggestions, TransactionId, UsedPlace, WorkingHours, Zone, places_used,
 };
 pub use client::{
     CHECK_HOLDS, FolderDelta, GraphClient, GraphConfig, MessageDelta, MessageWindow,
@@ -168,16 +168,18 @@ pub use messages::{
     ConversationId, FlagStatus, Importance, Inference, ItemKind, Mailbox, MessageChange,
     MessageField, MessageFields, MessageId, MessageRecord,
 };
+pub use my_mail_model::{iana_zone, windows_zone};
+pub use my_mail_web::RetryPolicy;
 pub use organise::{Category, CategoryColor, CategoryId, SenderInference, SenderInferenceId};
 pub use recurrence::{
     CalendarDate, Recurrence, RecurrenceEnd, RecurrencePattern, WeekOfMonth, Weekday,
 };
-pub use retry::RetryPolicy;
 pub use rules::{
     Forward, ForwardKind, MailKind, RuleAction, RuleDraft, RuleId, RuleLine, RuleLock,
     RuleObstacle, RuleOutcome, RuleRecord, RuleTest, RuleWish, ToMe, WishedAction,
 };
 pub use search::{MAX_SEARCH_RESULTS, ServerFound};
+pub use stored::StoredError;
 pub use tokens::{AccessTokens, TokenProblem, TokenUnavailable};
 pub use uploads::{AttachmentUpload, MAX_ATTACHMENT_BYTES, NewAttachment};
 pub use wall_time::WallTime;

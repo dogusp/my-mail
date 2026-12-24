@@ -108,7 +108,7 @@ jobs:
         timeout-minutes: 60
         run: >-
           "$PYTHON" .github/ports/ports.py crates 4-providers
-          my-mail-auth my-mail-provider my-mail-graph my-mail-google my-mail-gmail my-mail-sync
+          my-mail-web my-mail-auth my-mail-provider my-mail-graph my-mail-google my-mail-gmail my-mail-sync
 
       - name: Store and core
         if: ${{ !cancelled() }}
@@ -207,6 +207,12 @@ jobs:
         run: |
           here=$PWD/target/openssl
           mkdir -p "$here"
+          if [[ $RUNNER_OS == macOS ]]; then
+            # Both scripts use GNU's options of some commands.
+            brew install --quiet coreutils
+            PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+            export PATH
+          fi
           archive=$(packaging/openssl/fetch.sh "$here")
           if [[ $RUNNER_OS == Windows ]]; then
             # The script is for gcc and make. This is the same by hand, with its list of what is left out.
@@ -215,21 +221,20 @@ jobs:
             export PATH="/c/Strawberry/perl/bin:$PATH"
             tar -xzf "$archive" -C "$here"
             source=$(basename "$archive" .tar.gz)
+            # ONECORE is VC-WIN64A without the window system: a helper may not call into it, and the plain target
+            # links user32 to ask whether it is a service and to show a message box (packaging/openssl/README.md).
             cat > "$here/build.cmd" <<COMMANDS
           cd /d "$(cygpath -w "$here/$source")" || exit /b 1
-          perl Configure VC-WIN64A ${options[*]} --prefix=C:\\nonexistent --openssldir=C:\\nonexistent\\ssl || exit /b 1
+          perl Configure VC-WIN64A-ONECORE ${options[*]} --prefix=C:\\nonexistent --openssldir=C:\\nonexistent\\ssl || exit /b 1
           nmake /nologo build_libs || exit /b 1
           COMMANDS
-            "$PYTHON" .github/ports/ports.py run openssl --msvc -- cmd.exe /d /c "$(cygpath -w "$here/build.cmd")"
+            # Otherwise Git's bash takes `/d` for a folder.
+            MSYS2_ARG_CONV_EXCL='*' "$PYTHON" .github/ports/ports.py run openssl --msvc -- cmd.exe /d /c "$(cygpath -w "$here/build.cmd")"
             mkdir -p "$here/built/lib"
             cp -r "$here/$source/include" "$here/built/"
             cp "$here/$source/"{libcrypto,libssl}.lib "$here/built/lib/"
             built=$(cygpath -m "$here/built")
           else
-            # It uses GNU's options of some commands.
-            brew install --quiet coreutils
-            PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
-            export PATH
             "$PYTHON" .github/ports/ports.py run openssl -- packaging/openssl/build.sh "$archive" "$here/built"
             built=$here/built
           fi

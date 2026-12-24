@@ -377,3 +377,23 @@ fn a_key_is_written_as_it_is_read() {
         assert!(matches!(key.write(wrong), Err(Error::Unusable)));
     }
 }
+
+#[test]
+fn all_the_rounds_of_a_file_count_together() {
+    let (_, _, mara) = mara();
+    // Allowed for each of the three that ask: the seal, the certificates and the key.
+    let rounds = 8_000_000;
+    let file = Pkcs12::builder()
+        .pkey(&mara.key)
+        .cert(&mara.certificate)
+        .key_algorithm(Nid::AES_256_CBC)
+        .cert_algorithm(Nid::AES_256_CBC)
+        .key_iter(rounds)
+        .mac_iter(rounds)
+        .build2("x")
+        .unwrap()
+        .to_der()
+        .unwrap();
+    let opened = KeyFile::open(&file, b"x");
+    assert!(matches!(opened, Err(Error::TooLarge)), "{opened:?}");
+}

@@ -2,7 +2,7 @@
 //!
 //! One test in a file of its own: `tracing` remembers for the whole process who listens, and other tests at the same
 //! time would make it forget this one.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #![allow(clippy::unwrap_used)] // In what the tests call, too.
 
 mod common;

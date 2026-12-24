@@ -6,14 +6,17 @@ use my_mail_seal::facts::PgpKey;
 use my_mail_seal::pgp::{Fingerprint, Subkey};
 use my_mail_seal::protocol::{Locked, Unfit, Why};
 use sequoia_openpgp::cert::ValidCert;
+use sequoia_openpgp::cert::amalgamation::ValidAmalgamation as _;
 use sequoia_openpgp::cert::amalgamation::key::ValidErasedKeyAmalgamation;
 use sequoia_openpgp::crypto::{KeyPair, Password, S2K};
-use sequoia_openpgp::packet::Key;
 use sequoia_openpgp::packet::key::{
     PublicParts, SecretKeyMaterial, SecretParts, UnspecifiedParts, UnspecifiedRole,
 };
+use sequoia_openpgp::packet::{Key, Signature};
 use sequoia_openpgp::parse::Parse;
+use sequoia_openpgp::policy::AsymmetricAlgorithm;
 use sequoia_openpgp::serialize::MarshalInto;
+use sequoia_openpgp::types::{HashAlgorithm, RevocationStatus};
 use sequoia_openpgp::{Cert, Error};
 
 use super::check::{About, is_policy, is_short, name, seconds};
@@ -80,10 +83,11 @@ pub(super) fn signer(own: &Locked, now: SystemTime) -> Result<KeyPair, Why> {
     let mut parts: Vec<_> = usable(&valid, &[], signs)
         .map_err(Why::Signer)?
         .into_iter()
-        .filter(|one| one.key().has_secret())
+        .filter(|one| is_here(one.key()))
         .collect();
     parts.sort_by_key(|one| one.key().creation_time());
-    let newest = parts.pop().ok_or(Why::Key)?.key().clone();
+    // It can sign, but not here. That is no wrong passphrase.
+    let newest = parts.pop().ok_or(Why::NoKey)?.key().clone();
     pair(newest.parts_into_secret().map_err(|_| Why::Key)?, own)
 }
 
@@ -167,19 +171,25 @@ pub(super) fn is_for_mail(key: &ValidErasedKeyAmalgamation<'_, PublicParts>) -> 
 pub(crate) fn look_at(keys: &[Vec<u8>], now: i64) -> Vec<Option<PgpKey>> {
     let read: Vec<_> = keys.iter().map(|key| Cert::from_bytes(key).ok()).collect();
     let all: Vec<_> = read.iter().flatten().cloned().collect();
-    let look = |cert: Option<Cert>| describe(&cert?, &all, time(now)?);
+    let look = |cert: Option<Cert>| describe(&cert?, &all, time(now)?, |_| true);
     read.into_iter().map(look).collect()
 }
 
-/// `others` may have taken it back in the owner's name.
-fn describe(cert: &Cert, others: &[Cert], now: SystemTime) -> Option<PgpKey> {
+/// `others` may have taken it back in the owner's name. `has` says which of its parts can be used: of somebody else's key
+/// all, of ours those whose secret is here.
+fn describe(
+    cert: &Cert,
+    others: &[Cert],
+    now: SystemTime,
+    has: impl Fn(&sequoia_openpgp::Fingerprint) -> bool,
+) -> Option<PgpKey> {
     let policy = policy();
     let about = About::new(cert, None, others, now);
     let valid = in_order(cert, others, &policy, now).ok();
     let can = |what: fn(&ValidErasedKeyAmalgamation<'_, PublicParts>) -> bool| {
-        valid
-            .as_ref()
-            .is_some_and(|valid| usable(valid, others, what).is_ok())
+        let parts = valid.as_ref().map(|valid| usable(valid, others, what));
+        let parts = parts.and_then(Result::ok).unwrap_or_default();
+        parts.iter().any(|one| has(&one.key().fingerprint()))
     };
     // Whatever a part was for by its last confirmation, also when that is long over. Without one, by its kind alone.
     let was_for_mail = |key: &Key<UnspecifiedParts, UnspecifiedRole>| {
@@ -193,12 +203,10 @@ fn describe(cert: &Cert, others: &[Cert], now: SystemTime) -> Option<PgpKey> {
     };
     let subkeys = cert.keys().filter_map(|one| {
         let key = one.key().parts_as_unspecified();
-        let part = Subkey {
-            name: name(&key.fingerprint())?,
-            algorithm: key.pk_algo().into(),
-        };
-        was_for_mail(key).then_some(part)
+        let part = subkey(key)?;
+        (was_for_mail(key) && has(&key.fingerprint())).then_some(part)
     });
+    let (encrypts_until, said) = until(cert, now, &has);
     Some(PgpKey {
         name: name(&cert.fingerprint())?,
         names: about.names,
@@ -208,7 +216,104 @@ fn describe(cert: &Cert, others: &[Cert], now: SystemTime) -> Option<PgpKey> {
         withdrawn: about.withdrawn,
         signs: can(signs),
         encrypts: can(is_for_mail),
+        encrypts_until,
+        said,
+        is_unclear: is_unclear(cert, now, &has),
         subkeys: subkeys.collect(),
+    })
+}
+
+/// Until when messages can be encrypted for a key, in use or over, and when it said so.
+fn until(
+    cert: &Cert,
+    now: SystemTime,
+    has: impl Fn(&sequoia_openpgp::Fingerprint) -> bool,
+) -> (Option<i64>, Option<i64>) {
+    let policy = policy();
+    let Ok(valid) = cert.with_policy(&policy, now) else {
+        return (None, None);
+    };
+    let word = |one: &ValidErasedKeyAmalgamation<'_, PublicParts>| {
+        let said = one.binding_signature().signature_creation_time();
+        (one.key_expiration_time(), said)
+    };
+    let (end, said) = word(&valid.primary_key().into());
+    let is_back = |status| matches!(status, RevocationStatus::Revoked(_));
+    let parts = valid.keys().filter(|one| {
+        is_for_mail(one) && has(&one.key().fingerprint()) && !is_back(one.revocation_status())
+    });
+    // The part that lasts longest; one without an end does so for ever.
+    let last = parts
+        .map(|one| word(&one))
+        .max_by_key(|(end, _)| (end.is_none(), *end));
+    let Some((last, its)) = last else {
+        return (None, said.map(seconds));
+    };
+    let end = [end, last].into_iter().flatten().min();
+    (end.map(seconds), said.max(its).map(seconds))
+}
+
+/// Whether a key said in the same second that it is over and that it is not, and nothing else decides it.
+fn is_unclear(
+    cert: &Cert,
+    now: SystemTime,
+    has: impl Fn(&sequoia_openpgp::Fingerprint) -> bool,
+) -> bool {
+    let policy = policy();
+    let Ok(valid) = cert.with_policy(&policy, now) else {
+        return false;
+    };
+    let first = valid.primary_key();
+    // Its end stands with its first name, or in a signature over the key alone.
+    let is_alive = |one: &Signature| one.key_alive(first.key(), now).is_ok();
+    let with_name = valid
+        .primary_userid()
+        .is_ok_and(|name| says_both(name.binding_signature(), name.self_signatures(), is_alive));
+    let alone = valid
+        .direct_key_signature()
+        .is_ok_and(|word| says_both(word, first.self_signatures(), is_alive));
+    if with_name || alone {
+        return true;
+    }
+    if first.alive().is_err() {
+        return false;
+    }
+    let is_back = |status| matches!(status, RevocationStatus::Revoked(_));
+    let parts = valid.keys().subkeys().filter(|one| {
+        one.for_transport_encryption()
+            && has(&one.key().fingerprint())
+            && !is_back(one.revocation_status())
+    });
+    let mut is_one_unclear = false;
+    for part in parts {
+        let is_alive = |one: &Signature| one.key_alive(part.key(), now).is_ok();
+        let word = part.binding_signature();
+        if says_both(word, part.self_signatures(), is_alive) {
+            is_one_unclear = true;
+        } else if is_alive(word) {
+            return false;
+        }
+    }
+    is_one_unclear
+}
+
+/// Whether one of these signatures is of the same moment as the one that counts, and says the opposite.
+fn says_both<'a>(
+    word: &Signature,
+    mut all: impl Iterator<Item = &'a Signature>,
+    is_alive: impl Fn(&Signature) -> bool,
+) -> bool {
+    all.any(|one| {
+        one.signature_creation_time() == word.signature_creation_time()
+            && is_alive(one) != is_alive(word)
+    })
+}
+
+/// What a part is called. `None` for one of a version nobody knows.
+pub(super) fn subkey(key: &Key<UnspecifiedParts, UnspecifiedRole>) -> Option<Subkey> {
+    Some(Subkey {
+        name: name(&key.fingerprint())?,
+        algorithm: key.pk_algo().into(),
     })
 }
 
@@ -220,28 +325,57 @@ pub(super) fn is_elsewhere(key: &Key<SecretParts, UnspecifiedRole>) -> bool {
     matches!(secret.s2k(), S2K::Private { .. } | S2K::Unknown { .. })
 }
 
-/// Looks at our own key, tries the passphrase on every part of it that is there, and gives the public key.
-pub(crate) fn look_at_own(own: &Locked, now: i64) -> Result<(PgpKey, Vec<u8>), Why> {
+/// Whether the secret of a part is here.
+pub(super) fn is_here(key: &Key<PublicParts, UnspecifiedRole>) -> bool {
+    let secret = key.clone().parts_into_secret();
+    secret.is_ok_and(|key| !is_elsewhere(&key))
+}
+
+/// Looks at our own key, tries the passphrase on every part of it that is there, and gives the parts that are missing and the
+/// public key.
+pub(crate) fn look_at_own(own: &Locked, now: i64) -> Result<(PgpKey, Vec<Subkey>, Vec<u8>), Why> {
     let cert = stored(own)?;
     let passphrase = Password::from(&own.passphrase[..]);
-    let mut opened = 0;
+    let mut here = Vec::new();
     for one in cert.keys().secret() {
         if is_elsewhere(one.key()) {
             continue;
         }
         let part = unlocked(one.key().clone(), &passphrase)?;
-        if part.pk_algo().is_supported() && !fits(&part) {
+        // One of a kind that nothing can be done with is as good as none.
+        if !part.pk_algo().is_supported() {
+            continue;
+        }
+        if !fits(&part) {
             return Err(Why::Key);
         }
-        opened += 1;
+        here.push(part.fingerprint());
     }
-    if opened == 0 {
+    if here.is_empty() {
         return Err(Why::Key);
     }
+    let is_missing = |key: &Key<PublicParts, UnspecifiedRole>| !here.contains(&key.fingerprint());
+    let missing = cert.keys().filter(|one| is_missing(one.key()));
+    let missing = missing.map(|one| subkey(one.key().parts_as_unspecified()));
+    let missing = missing.collect::<Option<Vec<_>>>().ok_or(Why::Key)?;
     let public = cert.strip_secret_key_material();
-    let key = describe(&public, &[], time(now).ok_or(Why::Unusable)?).ok_or(Why::Key)?;
+    let now = time(now).ok_or(Why::Unusable)?;
+    let mut key = describe(&public, &[], now, |name| here.contains(name)).ok_or(Why::Key)?;
+    // Which of several parts others encrypt for is theirs to choose, and their programs may know kinds and hashes that ours
+    // no longer takes. So one that is missing is enough.
+    let mut theirs = policy();
+    AsymmetricAlgorithm::variants().for_each(|kind| theirs.accept_asymmetric_algo(kind));
+    theirs.accept_hash(HashAlgorithm::SHA1);
+    let parts = public
+        .keys()
+        .with_policy(&theirs, now)
+        .alive()
+        .revoked(false);
+    key.encrypts &= !parts
+        .for_transport_encryption()
+        .any(|one| is_missing(one.key()));
     let public = public.to_vec().map_err(|_| Why::Library)?;
-    Ok((key, public))
+    Ok((key, missing, public))
 }
 
 #[cfg(test)]

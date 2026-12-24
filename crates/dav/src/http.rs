@@ -67,6 +67,8 @@ pub(crate) struct Call {
     pub(crate) url: Url,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
+    /// It is about single events or contacts: that the server is "busy" then need not hold for anything else.
+    pub(crate) is_lone: bool,
 }
 
 impl Call {
@@ -78,7 +80,14 @@ impl Call {
             url: url.clone(),
             headers: HeaderMap::new(),
             body: Bytes::new(),
+            is_lone: false,
         }
+    }
+
+    /// Says that it is about single events or contacts.
+    pub(crate) fn lone(mut self) -> Self {
+        self.is_lone = true;
+        self
     }
 
     pub(crate) fn header(mut self, name: &'static str, value: &str) -> Self {

@@ -45,7 +45,11 @@ impl Account {
             .changes(&self.at, None, &Known::new())
             .await
             .unwrap();
-        let fetched = self.dav.fetch(&self.at, &changes.changed).await.unwrap();
+        let fetched = self
+            .dav
+            .fetch(&self.at, &changes.changed, &[], jiff::Timestamp::now())
+            .await
+            .unwrap();
         assert_eq!(fetched.unreadable, []);
         fetched.items
     }
@@ -64,7 +68,11 @@ impl Account {
             href: item.href.clone(),
             listed: None,
         };
-        let mut fetched = self.dav.fetch(&self.at, &[entry]).await.unwrap();
+        let mut fetched = self
+            .dav
+            .fetch(&self.at, &[entry], &[], jiff::Timestamp::now())
+            .await
+            .unwrap();
         fetched.items.remove(0)
     }
 }

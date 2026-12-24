@@ -4,14 +4,13 @@
 //! - **the hub** ([`hub`]), one task that reads, sends and keeps them;
 //! - **the course** ([`course`]) of an account's changes: what is known, wanted and on its way, and what follows;
 //! - **the form** ([`form`]) and what is true at Microsoft, and the way between them;
-//! - **the zones** ([`zones`], [`windows_zones`]): finding one, and Microsoft's names of them;
+//! - **the zones** ([`zones`]): finding one, by Microsoft's names too;
 //! - **the values** the interface sends and receives ([`view`]).
 
 mod course;
 mod form;
 mod hub;
 mod view;
-mod windows_zones;
 mod zones;
 
 use std::time::Duration;

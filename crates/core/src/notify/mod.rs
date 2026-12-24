@@ -4,11 +4,16 @@
 //! - **the hub** ([`hub`]), one task that hears of new mail, gathers what one check brought, shows it
 //!   and takes it away again when it was read elsewhere;
 //! - **what deserves one** ([`decide`]) and **what it says** ([`text`]): pure functions;
-//! - **the way to the desktop** ([`server`]): the freedesktop server or the portal, over D-Bus;
+//! - **the way to the desktop** ([`desk`]): on Linux the freedesktop server or the portal, over D-Bus (`server`), on
+//!   Windows and macOS the system's own centre (`center`);
 //! - **the values** the interface sends and receives ([`view`]).
 
+#[cfg(any(windows, target_os = "macos"))]
+mod center;
 mod decide;
+mod desk;
 mod hub;
+#[cfg(not(any(windows, target_os = "macos")))]
 mod server;
 mod text;
 mod view;

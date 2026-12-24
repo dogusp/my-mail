@@ -73,7 +73,7 @@ const OTHERS: &[Licence] = &[
 /// The packages linked into the application, by their names.
 const PACKAGES: &[Licence] = include!(concat!(env!("OUT_DIR"), "/licences.rs"));
 
-const ALL: [Licence; OTHERS.len() + PACKAGES.len()] = {
+static ALL: [Licence; OTHERS.len() + PACKAGES.len()] = {
     let mut all = [OTHERS[0]; OTHERS.len() + PACKAGES.len()];
     let mut at = 0;
     while at < OTHERS.len() {
@@ -90,8 +90,7 @@ const ALL: [Licence; OTHERS.len() + PACKAGES.len()] = {
 /// my-mail's own licence, then those of everything it is made with.
 #[must_use]
 pub fn licences() -> &'static [Licence] {
-    const LICENCES: &[Licence] = &ALL;
-    LICENCES
+    &ALL
 }
 
 #[cfg(test)]

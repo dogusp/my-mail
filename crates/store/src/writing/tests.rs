@@ -12,15 +12,15 @@ async fn store() -> (TempDir, Store) {
 }
 
 async fn account(store: &Store, number: u8) -> AccountId {
-    let new = NewAccount {
-        identity: my_mail_model::IdentityKey {
+    let new = NewAccount::microsoft(
+        my_mail_model::IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: my_mail_model::ObjectId::from_bytes([number; 16]).unwrap(),
         },
-        address: format!("user{number}@example.com").parse().unwrap(),
-        display_name: DisplayName::new("User"),
-        registration: my_mail_model::AppRegistration::MyMail,
-    };
+        format!("user{number}@example.com").parse().unwrap(),
+        DisplayName::new("User"),
+        my_mail_model::AppRegistration::MyMail,
+    );
     store.add_account(new).await.unwrap().id
 }
 

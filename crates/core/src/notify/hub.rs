@@ -2,15 +2,13 @@
 
 use std::time::Duration;
 
-use my_mail_model::{
-    AccountId, AccountKind, FolderId, FolderRole, MailAction, MessageId, MessageSummary,
-};
+use my_mail_model::{AccountId, FolderId, FolderRole, MailAction, MessageId, MessageSummary};
 use my_mail_store::StoreError;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::decide::{Looking, deserves, still_new};
-use super::server::{Button, Desk, Note, Reaction};
+use super::desk::{Button, Desk, Note, Reaction};
 use super::text::{self, News, Text};
 use super::view::{Activation, NotifyCommand, NotifyEvent};
 use super::{Input, Parts};
@@ -224,12 +222,11 @@ impl Hub {
                 // As everywhere (DESIGN §7): by its kind, and by its address where two are of one.
                 let same = accounts
                     .iter()
-                    .filter(|other| other.kind() == account.kind())
+                    .filter(|other| other.kind().word() == account.kind().word())
                     .count();
-                let name = match account.kind() {
-                    _ if same > 1 => account.address.as_str(),
-                    AccountKind::Personal => "Personal",
-                    AccountKind::WorkOrSchool => "Work",
+                let name = match account.kind().word() {
+                    Some(word) if same == 1 => word,
+                    _ => account.address.as_str(),
                 };
                 (account.id, name.to_owned())
             })

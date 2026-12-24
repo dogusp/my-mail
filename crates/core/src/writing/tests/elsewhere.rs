@@ -6,7 +6,7 @@ use std::time::Duration;
 use my_mail_sync::Connectivity;
 
 use super::super::*;
-use super::support::{Attached, Bench, Change, Fault, Mail};
+use super::support::{Act, Attached, Bench, Change, Fault, Mail};
 
 /// Sends with the time to undo, and waits until the server has all of it.
 async fn held(bench: &mut Bench) -> DraftId {
@@ -581,6 +581,59 @@ async fn what_the_server_adds_to_a_forward_is_taken_out() {
         .elsewhere(|mails| mails.get_mut("r").unwrap().files.push(unused()));
     bench.address(compose, "sam@example.com");
     shown_is_sent(&mut bench, compose, &shown).await;
+}
+
+/// Another device adds a file to an answer in the moment in which the server has just made it: it stays there, also
+/// when it has the name of one of the original, and what goes from here is what was shown.
+#[tokio::test]
+async fn a_file_that_is_added_to_an_answer_at_once_is_not_taken_out() {
+    for (kind, act) in [
+        (AnswerKind::Reply, Act::File),
+        (AnswerKind::Forward, Act::File),
+        (AnswerKind::Forward, Act::Alike),
+    ] {
+        let mut bench = Bench::new().await;
+        let files: &[(&str, &[u8])] = &[("plan.txt", b"ours")];
+        let message = bench.received("r", "<p>See</p>", files, |_| {}).await;
+        let (compose, _) = bench.open(Start::Answer { message, kind }).await;
+        let shown = names(&bench.state(compose, |_| true).await);
+        // Before the server says for the first time what the answer has.
+        let list = "/attachments";
+        bench
+            .graph
+            .act_around(list, false, act, "theirs".to_owned());
+        bench.address(compose, "sam@example.com");
+        shown_is_sent(&mut bench, compose, &shown).await;
+        let sent = bench.graph.sent();
+        assert!(sent[0].files.iter().all(|file| file.bytes == b"ours"));
+        let drafts = bench.graph.drafts();
+        let mut files = drafts.iter().flat_map(|mail| &mail.files);
+        assert!(
+            files.any(|file| file.bytes == b"theirs.txt"),
+            "{act:?} in a {kind:?} is gone: {drafts:#?}"
+        );
+        bench.stop().await;
+    }
+}
+
+/// It has the name and the size of one of the original, and the server lists it first: only the content says whose it is.
+#[tokio::test]
+async fn a_file_like_the_original_s_does_not_go_in_its_place() {
+    let mut bench = Bench::new().await;
+    let files: &[(&str, &[u8])] = &[("contract.pdf", b"our contract")];
+    let message = bench.received("r", "<p>See</p>", files, |_| {}).await;
+    let kind = AnswerKind::Forward;
+    let (compose, _) = bench.open(Start::Answer { message, kind }).await;
+    let shown = names(&bench.state(compose, |_| true).await);
+    bench.graph.before("/attachments", |mail| {
+        if mail.is_draft {
+            mail.files.insert(0, attached("x1", "contract.pdf", None));
+        }
+    });
+    bench.address(compose, "sam@example.com");
+    shown_is_sent(&mut bench, compose, &shown).await;
+    assert_eq!(bench.graph.sent()[0].files[0].bytes, b"our contract");
+    bench.stop().await;
 }
 
 #[tokio::test]

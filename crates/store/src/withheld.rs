@@ -7,16 +7,15 @@
 //! while there is room, and renamed when an order counts no more: `none`, or `12.attachment,15.refused`, each a
 //! draft and the reason, in the core's words. A draft may be there more than once: also with what of it is not to go.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use my_mail_model::DraftId;
 
 use crate::contents::{is_directory, private_directory};
-use crate::files::{DataDirectory, FILE_MODE};
-use crate::{Store, StoreError};
+use crate::files::DataDirectory;
+use crate::{Store, StoreError, system};
 
 /// The directory's name, next to the database.
 const DIRECTORY_NAME: &str = "withheld";
@@ -121,12 +120,7 @@ impl Place {
             // Whatever ends this half way, no order counts again by it.
             for name in new {
                 let path = self.directory.join(name);
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(FILE_MODE)
-                    .open(&path)
-                    .map_err(|error| self.failed(&path, error))?;
+                system::create_new(&path).map_err(|error| self.failed(&path, error))?;
             }
             self.flush()?;
             for name in old {
@@ -138,8 +132,7 @@ impl Place {
     }
 
     fn flush(&self) -> Result<(), StoreError> {
-        File::open(&self.directory)
-            .and_then(|directory| directory.sync_all())
+        system::flush_directory(&self.directory)
             .map_err(|error| self.failed(&self.directory, error))
     }
 }

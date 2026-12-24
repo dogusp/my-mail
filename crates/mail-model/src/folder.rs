@@ -263,6 +263,69 @@ pub fn folder_tree(folders: &[Folder]) -> Vec<TreeRow> {
     rows
 }
 
+/// Which folder is which, as the user confirmed it where the server doesn't say. It stands over what the server or a guess
+/// says of the same folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfirmedFolders(Vec<(FolderRole, ServerId)>);
+
+/// What cannot be confirmed about folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ConfirmFolderError {
+    /// Every server says which folder is the inbox, and a folder without a role needs no word.
+    #[error("only sent mail, drafts, deleted mail, junk and the archive are for the user to name")]
+    Role,
+    /// A folder is only one thing, and each thing is one folder.
+    #[error("a folder or a role was named twice")]
+    Twice,
+}
+
+impl ConfirmedFolders {
+    /// The roles that can be confirmed.
+    pub const ROLES: [FolderRole; 5] = [
+        FolderRole::SentItems,
+        FolderRole::Drafts,
+        FolderRole::DeletedItems,
+        FolderRole::JunkEmail,
+        FolderRole::Archive,
+    ];
+
+    /// What the user confirmed. A role that is not named stays with the server.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfirmFolderError`] for another role than one of [`Self::ROLES`], and when a role or a folder is there twice.
+    pub fn new(
+        folders: impl IntoIterator<Item = (FolderRole, ServerId)>,
+    ) -> Result<Self, ConfirmFolderError> {
+        let mut all: Vec<(FolderRole, ServerId)> = Vec::new();
+        for (role, folder) in folders {
+            if !Self::ROLES.contains(&role) {
+                return Err(ConfirmFolderError::Role);
+            }
+            if all.iter().any(|(one, id)| *one == role || *id == folder) {
+                return Err(ConfirmFolderError::Twice);
+            }
+            all.push((role, folder));
+        }
+        all.sort_unstable_by_key(|(role, _)| *role);
+        Ok(Self(all))
+    }
+
+    /// The folder confirmed for `role`.
+    #[must_use]
+    pub fn folder(&self, role: FolderRole) -> Option<&ServerId> {
+        self.0
+            .iter()
+            .find(|(one, _)| *one == role)
+            .map(|(_, folder)| folder)
+    }
+
+    /// Each of them.
+    pub fn iter(&self) -> impl Iterator<Item = (FolderRole, &ServerId)> {
+        self.0.iter().map(|(role, folder)| (*role, folder))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -514,6 +577,37 @@ mod tests {
                     prop_assert_eq!(folders[row.index].parent.as_ref(), Some(&folders[above.index].server_id));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_folder_is_confirmed_for_one_thing() {
+        let id = |text: &str| text.parse::<ServerId>().unwrap();
+        let both = [
+            (FolderRole::Archive, id("a")),
+            (FolderRole::SentItems, id("s")),
+        ];
+        let confirmed = ConfirmedFolders::new(both.clone()).unwrap();
+        assert_eq!(confirmed.folder(FolderRole::SentItems), Some(&id("s")));
+        assert_eq!(confirmed.folder(FolderRole::Drafts), None);
+        assert_eq!(confirmed.iter().count(), 2);
+        // In whichever order they were named.
+        let [first, second] = both;
+        assert_eq!(ConfirmedFolders::new([second, first]), Ok(confirmed));
+        for role in [FolderRole::Inbox, FolderRole::Regular] {
+            assert_eq!(
+                ConfirmedFolders::new([(role, id("a"))]),
+                Err(ConfirmFolderError::Role)
+            );
+        }
+        for twice in [
+            [(FolderRole::Archive, "a"), (FolderRole::Archive, "b")],
+            [(FolderRole::Archive, "a"), (FolderRole::Drafts, "a")],
+        ] {
+            assert_eq!(
+                ConfirmedFolders::new(twice.map(|(role, text)| (role, id(text)))),
+                Err(ConfirmFolderError::Twice)
+            );
         }
     }
 }

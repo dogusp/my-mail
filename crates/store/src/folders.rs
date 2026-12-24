@@ -9,6 +9,8 @@
 //! role but `regular` belongs to one folder per account: a folder given a role another folder
 //! holds takes it over, and the other becomes a regular folder.
 //!
+//! What the user confirmed about the roles stands over what a page says (`roles.rs`).
+//!
 //! What the user changed about a folder stays shown over what the server says until the server has it,
 //! and a folder the server removes gives back first what only the user put into it (`actions/organise.rs`).
 
@@ -16,7 +18,7 @@ use std::path::Path;
 
 use my_mail_model::{
     AccountId, DeltaCursor, Folder, FolderId, FolderName, FolderRole, RemoteFolder, ServerId,
-    Timestamp,
+    Timestamp, Whereabouts,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
@@ -25,6 +27,7 @@ use crate::StoreError;
 use crate::actions::{Touched, organise};
 use crate::db::Db;
 use crate::sync::{self, Scope, SyncState};
+use crate::{ids, roles};
 
 const TABLE: &str = "folders";
 
@@ -36,6 +39,9 @@ const SELECT: &str = "SELECT id, account_id, server_id, parent_server_id, name, 
 pub enum FolderChange {
     /// The folder is new or changed: it is written as given.
     Upsert(RemoteFolder),
+    /// As [`Self::Upsert`], from a server whose folders have a path that changes when they are renamed: with that path.
+    /// The folder's id is a token my-mail made for it.
+    UpsertAt(RemoteFolder, String),
     /// The folder is gone (deleted, or no longer visible): it is removed with its subfolders
     /// and their messages.
     Remove(ServerId),
@@ -201,6 +207,26 @@ pub(crate) fn require(
     get(connection, path, id)?.ok_or(StoreError::FolderNotFound { id })
 }
 
+/// The folder of `account` whose list shows a message that is in `place`.
+pub(crate) fn at(
+    db: Db<'_>,
+    account: &str,
+    place: &Whereabouts,
+) -> Result<Option<Folder>, StoreError> {
+    let (column, value) = match place {
+        Whereabouts::Folder(id) => ("server_id", id.as_str()),
+        Whereabouts::Places(places) => ("role", role_to_column(places.folder())),
+    };
+    let id: Option<i64> = db.first(
+        &format!("SELECT id FROM folders WHERE account_id = ?1 AND {column} = ?2"),
+        [account, value],
+        |row| row.get(0),
+    )?;
+    id.and_then(FolderId::from_raw)
+        .map(|id| require(db.connection, db.path, id))
+        .transpose()
+}
+
 /// Fails with [`StoreError::NotFound`] when there is no account `account`.
 pub(crate) fn require_account(
     connection: &Connection,
@@ -265,8 +291,17 @@ pub(crate) fn apply(
     let mut removals = Vec::new();
     for change in page.changes {
         match change {
-            FolderChange::Upsert(folder) => {
+            change @ (FolderChange::Upsert(_) | FolderChange::UpsertAt(..)) => {
+                let (folder, address) = match change {
+                    FolderChange::UpsertAt(folder, address) => (folder, Some(address)),
+                    FolderChange::Upsert(folder) => (folder, None),
+                    FolderChange::Remove(_) => continue,
+                };
                 let (id, added) = upsert(&transaction, path, &key, &folder, state.pass)?;
+                if let Some(address) = address {
+                    let db = Db::new(&transaction, path);
+                    ids::write_address(db, &key, folder.server_id.as_str(), &address)?;
+                }
                 if added {
                     applied.added.push(id);
                 } else {
@@ -282,7 +317,7 @@ pub(crate) fn apply(
         let gone = organise::going_with(db, &key, server_id.as_str(), now, &mut applied.touched)?;
         remove(db, &gone, now, &mut applied)?;
     }
-    let pass = state.pass;
+    let (pass, was_full_pass) = (state.pass, state.state.full_pass);
     applied.completed_full_pass = sync::end_page(
         &transaction,
         path,
@@ -315,6 +350,10 @@ pub(crate) fn apply(
             }
         }
         remove(db, &gone, now, &mut applied)?;
+    }
+    // Only when all are known: in the middle of a full pass one may still come.
+    if applied.completed_full_pass || !was_full_pass {
+        roles::drop_gone(db, &key)?;
     }
     transaction.commit().map_err(sqlite)?;
     debug!(
@@ -352,17 +391,6 @@ fn upsert(
     pass: i64,
 ) -> Result<(FolderId, bool), StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
-    let role = role_to_column(folder.role);
-    if folder.role != FolderRole::Regular {
-        connection
-            .prepare_cached(
-                "UPDATE folders SET role = 'regular' \
-                 WHERE account_id = ?1 AND role = ?2 AND server_id <> ?3",
-            )
-            .map_err(sqlite)?
-            .execute(params![account, role, folder.server_id.as_str()])
-            .map_err(sqlite)?;
-    }
     let existing: Option<i64> = connection
         .prepare_cached("SELECT id FROM folders WHERE account_id = ?1 AND server_id = ?2")
         .map_err(sqlite)?
@@ -379,6 +407,19 @@ fn upsert(
         let id = organise::adopt(db, account, folder)?;
         (id, id.is_some())
     };
+    // By the id it has now, which the folder made here got just before.
+    let role = roles::effective(db, account, &folder.server_id, folder.role)?;
+    let (is_special, role) = (role != FolderRole::Regular, role_to_column(role));
+    if is_special {
+        connection
+            .prepare_cached(
+                "UPDATE folders SET role = 'regular' \
+                 WHERE account_id = ?1 AND role = ?2 AND server_id <> ?3",
+            )
+            .map_err(sqlite)?
+            .execute(params![account, role, folder.server_id.as_str()])
+            .map_err(sqlite)?;
+    }
     let (name, parent, hidden) = match existing {
         Some(id) => organise::heard(db, id, folder)?,
         None => (

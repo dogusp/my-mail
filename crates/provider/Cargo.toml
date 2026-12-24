@@ -1,0 +1,68 @@
+[package]
+name = "my-mail-provider"
+description = "One mailbox, whoever keeps it: Microsoft Graph, the Gmail API or an IMAP server behind one closed type, with errors sorted the same way."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# What is remembered of an IMAP folder, as the text of a cursor.
+base64.workspace = true
+# Several messages asked about at a time.
+futures-util = { workspace = true, features = ["alloc"] }
+# The days of a flag, in the computer's own zone.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat"] }
+# The names of folders at a server that gives them no id.
+getrandom = { workspace = true, features = ["std"] }
+# What a Google account gives as its access token.
+my-mail-auth.workspace = true
+# The clients. None of them knows this crate.
+my-mail-dav.workspace = true
+my-mail-gmail.workspace = true
+my-mail-google.workspace = true
+my-mail-graph.workspace = true
+# Occurrences and rules, where the server leaves counting to us.
+my-mail-ical.workspace = true
+my-mail-imap.workspace = true
+# The first words of a message, and names in its header.
+my-mail-mime.workspace = true
+my-mail-model.workspace = true
+# What an IMAP account signs in with.
+my-mail-net.workspace = true
+my-mail-sanitize.workspace = true
+# A query in the server's own words.
+my-mail-search.workspace = true
+# The outgoing server of an account whose mail is behind IMAP.
+my-mail-smtp.workspace = true
+# The words for what is sent and kept, not the database.
+my-mail-store.workspace = true
+# What is kept of an event and where a round of changes ended, as text with a version number.
+serde.workspace = true
+serde_json.workspace = true
+# Whether the rest of a file belongs to what was written of it.
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+# The fake servers, and the guard that ends a test which would reach a real one.
+my-mail-dav = { workspace = true, features = ["test-endpoints"] }
+my-mail-gmail = { workspace = true, features = ["test-endpoints"] }
+my-mail-google = { workspace = true, features = ["test-endpoints"] }
+my-mail-graph = { workspace = true, features = ["test-endpoints"] }
+my-mail-imap = { workspace = true, features = ["test-endpoints"] }
+my-mail-smtp = { workspace = true, features = ["test-endpoints"] }
+# The scripted server of crates/smtp signs in with SCRAM; its versions.
+hmac = { version = "0.13.0", default-features = false }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }
+url.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

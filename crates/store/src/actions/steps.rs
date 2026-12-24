@@ -101,12 +101,16 @@ pub(crate) fn finish(
     tidy(db)
 }
 
-/// Drops the steps nobody needs any more.
+/// Drops the steps nobody needs any more. The moves of a message stay until it is where it was moved to: only they say where it was before
+/// ([`did_not_arrive`]).
 fn tidy(db: Db<'_>) -> Result<(), StoreError> {
     db.run(
         &format!(
             "DELETE FROM action_steps AS s WHERE s.undoable = 0 AND NOT {ON_ITS_WAY} \
              AND NOT EXISTS (SELECT 1 FROM read_marks AS r WHERE r.step_id = s.id) \
+             AND NOT EXISTS (SELECT 1 FROM step_changes AS c WHERE c.step_id = s.id AND c.field = 4 \
+                   AND (EXISTS (SELECT 1 FROM message_arrivals AS a WHERE a.message_id = c.message_id) \
+                        OR EXISTS (SELECT 1 FROM message_shadows AS h WHERE h.message_id = c.message_id))) \
              AND ((s.failed IS NULL AND NOT EXISTS (SELECT 1 FROM step_changes AS c \
                    WHERE c.step_id = s.id AND c.failed IS NOT NULL)) \
                   OR (s.told = 1 AND s.id <= (SELECT max(id) FROM action_steps) - {RETRIES_KEPT}))"
@@ -273,7 +277,8 @@ pub(crate) fn take_back(
                 .map(Some);
         }
         (_, Value::Snooze { .. }) => {
-            if !snooze::has(db, message, became)? {
+            // It can have lost where it stands since, and be in the Snoozed folder again by this very step.
+            if !snooze::has(db, message, became)? && !snooze::is_without_time(db, message)? {
                 return Ok(Some(false));
             }
             return snooze::set(db, message, was, step).map(Some);
@@ -326,22 +331,71 @@ pub(crate) fn refuse(
         params![step, id, field.column(), reason_column(reason), details],
     )?;
     if field == Field::Place {
-        // It was not snoozed, or not brought back, after all. A time that has passed is not set
-        // again: it would only fail again.
-        let was: Option<String> = db.first(
-            "UPDATE step_changes SET failed = ?3 WHERE step_id = ?1 AND message_id = ?2 \
-             AND field = ?4 RETURNING was",
-            params![step, id, reason_column(reason), Field::Snooze.column()],
-            |row| row.get(0),
-        )?;
-        if let Some(was) = was
-            && let Value::Snooze { until, stands } = Value::read(db, "step_changes", "was", &was)?
-        {
-            let until = until.filter(|until| *until > now.unix_millis());
-            snooze::write(db, id, until, stands)?;
-        }
+        snooze::was_not_moved(db, id, step, reason, now)?;
     }
     overlay::settle(db, id)
+}
+
+/// The step that asked for the move `arrival` tells of, when message `id` was in `from` before it: the server had it there last, or the user
+/// saw it there. Several moves are one at the server when none was sent before the next, so the user saw it where the first of them began.
+pub(crate) fn that_moved(
+    db: Db<'_>,
+    id: i64,
+    from: i64,
+    arrival: &overlay::Arrival,
+) -> Result<Option<i64>, StoreError> {
+    if arrival.into == from {
+        return Ok(None);
+    }
+    let moves = db.all(
+        "SELECT step_id, was, became FROM step_changes \
+         WHERE message_id = ?1 AND field = ?2 AND failed IS NULL ORDER BY step_id DESC",
+        params![id, Field::Place.column()],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        },
+    )?;
+    let mut came_to = Value::place(arrival.into);
+    for (_, was, became) in &moves {
+        if Value::read(db, "step_changes", "became", became)? != came_to {
+            break;
+        }
+        came_to = Value::read(db, "step_changes", "was", was)?;
+        if arrival.came_from == Some(from) || came_to == Value::place(from) {
+            return Ok(moves.first().map(|(step, ..)| *step));
+        }
+    }
+    Ok(None)
+}
+
+/// The server said that it moved message `id`, no page of the folder named it, and now it says that the message is `there`: when that is where
+/// it was before, the move was not done, and the step says so. Another device can have moved it back as well, which nobody can tell apart; the
+/// user finds the message where it was either way, and is told rather than left to wonder.
+pub(crate) fn did_not_arrive(
+    db: Db<'_>,
+    id: i64,
+    arrival: &overlay::Arrival,
+    there: i64,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    if let Some(step) = that_moved(db, id, there, arrival)? {
+        db.run(
+            "UPDATE step_changes SET failed = ?4 WHERE step_id = ?1 AND message_id = ?2 AND field = ?3",
+            params![
+                step,
+                id,
+                Field::Place.column(),
+                reason_column(FailureReason::NoAnswer)
+            ],
+        )?;
+        snooze::was_not_moved(db, id, step, FailureReason::NoAnswer, now)?;
+        db.run("UPDATE action_steps SET told = 0 WHERE id = ?1", [step])?;
+    }
+    Ok(())
 }
 
 /// The deletion of a message failed.

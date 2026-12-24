@@ -64,6 +64,8 @@ impl Lookup {
                 // Whoever sits on the way of plain HTTP must not send us around in the person's own network.
                 let is_fine = is_same || attempt.url().scheme() == "https";
                 if attempt.previous().len() <= REDIRECTS && is_fine {
+                    #[cfg(feature = "test-endpoints")]
+                    my_mail_auth::guard::local_only(attempt.url());
                     attempt.follow()
                 } else {
                     attempt.stop()
@@ -154,7 +156,12 @@ impl Lookup {
 fn url(address: &str) -> Option<Url> {
     let url = Url::parse(address).ok()?;
     let is_plain = url.username().is_empty() && url.password().is_none();
-    (matches!(url.scheme(), "http" | "https") && is_plain).then_some(url)
+    let is_fine = matches!(url.scheme(), "http" | "https") && is_plain;
+    #[cfg(feature = "test-endpoints")]
+    if is_fine {
+        my_mail_auth::guard::local_only(&url);
+    }
+    is_fine.then_some(url)
 }
 
 #[cfg(test)]

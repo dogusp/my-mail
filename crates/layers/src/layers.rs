@@ -68,6 +68,9 @@ pub enum Closed {
     /// It is encrypted for keys that are not on this computer.
     #[error("the message is encrypted for a key that is not here")]
     NotForUs,
+    /// It is encrypted for a part of this key of ours that is kept elsewhere, on a smart card for example.
+    #[error("the message is encrypted for a part of the key that is kept elsewhere")]
+    PartElsewhere(Fingerprint),
     /// The person has to give the passphrase of this key. Nothing was tried yet.
     #[error("the key has to be unlocked first")]
     Locked(Own),

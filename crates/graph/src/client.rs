@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use my_mail_auth::AccessToken;
 use my_mail_model::Timestamp;
+use my_mail_web::RetryPolicy;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, StatusCode};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -22,7 +23,7 @@ use crate::folders::{self, FOLDER_SELECT, FolderChange, FolderId, FolderRecord, 
 use crate::in_hand::InHand;
 use crate::limiter::Limiter;
 use crate::messages::{self, MESSAGE_SELECT, MessageChange, MessageId, MessageRecord};
-use crate::retry::{self, RetryPolicy};
+use crate::retry;
 use crate::tokens::{AccessTokens, Redacted};
 use crate::{challenge, profile, text};
 
@@ -81,7 +82,7 @@ impl Default for GraphConfig {
             connect_timeout: Duration::from_secs(15),
             request_timeout: Duration::from_secs(60),
             upload_timeout: Duration::from_mins(5),
-            retry: RetryPolicy::default(),
+            retry: retry::POLICY,
             max_concurrent_requests: 4,
             page_size: 100,
         }
@@ -957,7 +958,7 @@ impl<T: AccessTokens> GraphClient<T> {
             }
             // Never sooner than our own back-off: "0 seconds", or a date that has passed, would
             // be a loop.
-            let backoff = policy.backoff(retry, retry::jitter());
+            let backoff = retry::backoff(&policy, retry);
             let wait = retry_after.map_or(backoff, |asked| asked.max(backoff));
             if retry::is_throttling(status) || retry_after.is_some() {
                 // Microsoft counts every request of a throttled client: hold the whole mailbox.

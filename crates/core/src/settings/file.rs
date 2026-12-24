@@ -1,4 +1,4 @@
-//! The settings file, `$XDG_CONFIG_HOME/my-mail/settings.json`, and the task that writes it.
+//! The settings file, `settings.json` in my-mail's folder for settings, and the task that writes it.
 //!
 //! It is read once, before the core starts. A change is written a moment later, so dragging a
 //! pane's edge writes once, and at the latest when the core stops. The file is replaced whole (a
@@ -9,20 +9,17 @@
 //! Losing a setting is never a reason not to start: whatever goes wrong is logged, without the
 //! path, and the settings last until the core stops.
 
-use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use my_mail_system::folders;
+use my_mail_system::private::{self, Readers};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use super::values::Settings;
-
-/// The name of my-mail's folder in the user's configuration directory.
-const DIRECTORY: &str = "my-mail";
 
 /// The name of the file in it.
 const FILE: &str = "settings.json";
@@ -33,30 +30,11 @@ const MAX_BYTES: u64 = 1024 * 1024;
 /// How long after a change the file is written; changes meanwhile are written with it.
 const SOON: Duration = Duration::from_millis(500);
 
-/// my-mail's configuration directory, `$XDG_CONFIG_HOME/my-mail`, from this process's
-/// environment, by the XDG Base Directory specification: `$HOME/.config/my-mail` when the
-/// variable is unset, empty or relative. `None` when `HOME` is of no use either; the settings then
-/// last until the core stops.
+/// my-mail's folder for settings, where the system keeps such things ([`folders::settings`]; on Linux
+/// `$XDG_CONFIG_HOME/my-mail`). `None` when the system names no place; the settings then last until the core stops.
 #[must_use]
 pub fn default_settings_directory() -> Option<PathBuf> {
-    directory_from(
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-}
-
-fn directory_from(config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    let absolute = |path: &Path| path.is_absolute();
-    let base = config_home
-        .map(Path::new)
-        .filter(|path| absolute(path))
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            home.map(Path::new)
-                .filter(|path| absolute(path))
-                .map(|home| home.join(".config"))
-        })?;
-    Some(base.join(DIRECTORY))
+    folders::settings()
 }
 
 /// What the task is told.
@@ -116,10 +94,7 @@ impl SettingsFile {
         // The file a link leads to; the path itself when there is no file yet.
         let target = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
         let directory = target.parent().ok_or(io::ErrorKind::NotADirectory)?;
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)?;
+        private::create_folder(directory)?;
         if self.spoiled {
             match fs::rename(&target, target.with_extension("json.old")) {
                 Ok(()) => {}
@@ -131,12 +106,9 @@ impl SettingsFile {
         }
         // One my-mail writes at a time, so a fixed name does, and a crash leaves one at most.
         let new = target.with_extension("json.new");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&new)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        let mut file = private::open(&new, &mut options, Readers::User)?;
         file.write_all(&text)?;
         file.sync_all()?;
         fs::rename(&new, &target)
@@ -241,22 +213,6 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    #[test]
-    fn the_directory_follows_the_specification() {
-        let from = |config: Option<&str>, home: Option<&str>| {
-            directory_from(config.map(OsStr::new), home.map(OsStr::new))
-        };
-        let home = Some("/home/user");
-        assert_eq!(from(Some("/conf"), home), Some("/conf/my-mail".into()));
-        assert_eq!(from(Some("/conf"), None), Some("/conf/my-mail".into()));
-        for unusable in [None, Some(""), Some("conf")] {
-            let expected = Some("/home/user/.config/my-mail".into());
-            assert_eq!(from(unusable, home), expected);
-            assert_eq!(from(unusable, None), None);
-            assert_eq!(from(unusable, Some("user")), None);
-        }
     }
 
     #[test]

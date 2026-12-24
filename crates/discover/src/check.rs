@@ -12,7 +12,7 @@ use std::io;
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use my_mail_imap::{Connection, Greeted, ImapError, ServerReply};
+use my_mail_imap::{Connection, Greeted, ImapError, Role, ServerReply};
 use my_mail_net::sasl::SaslError;
 use my_mail_net::{Credential, Host, NetError, Reach, ServerText, Trust};
 use my_mail_smtp::{self as smtp, Broken, OpenError, SignInError};
@@ -236,6 +236,41 @@ impl Discoverer {
         })
     }
 
+    /// Reads the folders over the connection that let the user in, and closes it: the account works only when they can be read.
+    /// The answer is whether the server says which are for sent mail, drafts, deleted mail and junk; if not, the user is
+    /// asked. An archive alone is no reason to ask: few servers name one.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure`] of the incoming server.
+    pub async fn folders(&self, signed_in: SignedIn) -> Result<bool, Box<Failure>> {
+        let mut connection = signed_in.connection;
+        let failed = |trouble| {
+            Box::new(Failure {
+                incoming: Some(trouble),
+                outgoing: None,
+                can_read: false,
+            })
+        };
+        let folders = match timeout(self.limits.sign_in, connection.folders()).await {
+            Ok(Ok(folders)) => folders,
+            Ok(Err(error)) => return Err(failed(refused_incoming(&error, None, None))),
+            Err(_) => return Err(failed(silent())),
+        };
+        connection.close().await;
+        if !folders.iter().any(|folder| folder.name.is_inbox()) {
+            return Err(failed(Trouble {
+                problem: Problem::Refused,
+                said: None,
+                reason: "the server lists no inbox".to_owned(),
+            }));
+        }
+        let wanted = [Role::Sent, Role::Drafts, Role::Trash, Role::Junk];
+        Ok(wanted
+            .iter()
+            .all(|role| folders.iter().any(|folder| folder.role == Some(*role))))
+    }
+
     /// Whether one of the servers can be used, up to its encrypted greeting. No password is needed and
     /// nothing about the user is said.
     ///
@@ -353,7 +388,7 @@ impl Discoverer {
         limit: Duration,
     ) -> Result<Greeted, Stop> {
         let mut target = settings.as_imap(server);
-        target.reach = self.allow(server, target.reach).await?;
+        target.reach = self.way_to(server, target.reach).await?;
         target.port = self.net.port(target.port);
         match timeout(limit, Greeted::connect(&target, &self.tls)).await {
             Ok(result) => Ok(result?),
@@ -368,12 +403,26 @@ impl Discoverer {
         limit: Duration,
     ) -> Result<smtp::Connection, Stop> {
         let mut target = settings.as_smtp(server);
-        target.reach = self.allow(server, target.reach).await?;
+        target.reach = self.way_to(server, target.reach).await?;
         target.port = self.net.port(target.port);
         match timeout(limit, smtp::Connection::open(&self.tls, &target)).await {
             Ok(result) => Ok(result?),
             Err(_) => Err(Stop::Late),
         }
+    }
+
+    /// [`allow`](Self::allow), and in a test nowhere but to what the test's own name server says, also for names my-mail knows
+    /// and those that are typed: no test ever reaches a real server.
+    async fn way_to(&self, server: &Server, reach: Reach) -> Result<Reach, Stop> {
+        let allowed = self.allow(server, reach).await?;
+        #[cfg(feature = "test-endpoints")]
+        if let Some(addresses) = self.net.test_addresses(&server.host).await {
+            if addresses.is_empty() {
+                return Err(Stop::Net(NetError::Lookup(io::ErrorKind::NotFound.into())));
+            }
+            return Ok(Reach::Checked(addresses));
+        }
+        Ok(allowed)
     }
 
     /// The addresses this one connection may go to. A stranger's settings lead to the public internet
@@ -524,7 +573,8 @@ impl Discoverer {
                     let addresses = self.net.public_addresses(&server.host).await;
                     addresses.unwrap_or_default()
                 } else {
-                    self.net.addresses_of(&server.host).await
+                    let addresses = self.net.addresses_of(&server.host).await;
+                    self.net.may_connect(addresses)
                 };
                 let port = self.net.port(server.way.port);
                 let signer = self

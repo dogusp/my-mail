@@ -49,6 +49,7 @@ pub mod commands;
 mod driver;
 mod error;
 mod event;
+mod facts;
 mod licences;
 mod mail;
 mod notify;
@@ -67,9 +68,11 @@ pub mod writing;
 
 pub use accent::{AccentColour, AccentTokens, Rgb};
 pub use accounts::{
-    AccountAction, AccountSummary, AccountsConfig, AccountsError, AccountsProblem, Bus,
-    LocalProblem, ParentWindow, RegistrationProblems, RemovalFacts, SignInFailure, SignInState,
-    SignInTarget, check_registration, initials,
+    AccountAction, AccountSummary, AccountsConfig, AccountsError, AccountsProblem, AddingCommand,
+    AddingState, Bus, CheckFailure, CheckStep, CheckSteps, ConfirmServers, FieldProblems,
+    KeyringState, LocalProblem, ParentWindow, PasswordCard, RegistrationProblems, RemovalFacts,
+    ServerFields, ServerName, ServerTrouble, SignInFailure, SignInState, SignInTarget,
+    TypedPassword, TypedServers, check_registration, initials,
 };
 pub use agenda::{
     AccountTrouble, Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, AsOf, Card,
@@ -88,6 +91,7 @@ pub use chooser::{Chosen, FileChoice};
 pub use command::{Command, CommandSender};
 pub use error::CoreError;
 pub use event::{Event, Events, QuitReason};
+pub use facts::{Reach, SystemFacts, SystemNetwork, SystemTeller, system_facts};
 pub use licences::{Licence, licences};
 pub use mail::{
     AccountCategories, ActionCommand, ActionDone, ActionEvent, ActionFailed, ActionUndone,
@@ -98,6 +102,10 @@ pub use mail::{
     AccountFolders, AccountSync, ConversationAnswer, FavouriteFolder, Favourites, FolderRow,
     ListChange, ListClosed, ListId, ListState, ListUpdate, MailCommand, MailConfig, MailEvent,
     WindowAnswer, WindowProblem,
+};
+pub use my_mail_discover::{
+    AddressProblem, Help, Problem as ServerProblem, Provider, SignIn as ServerSignIn,
+    Step as HelpStep, Way,
 };
 pub use notify::{Activation, NotifyCommand, NotifyEvent};
 pub use reading::{

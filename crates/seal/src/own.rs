@@ -14,11 +14,12 @@ use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use my_mail_cms_envelope::{Owner, check_key_file};
+use my_mail_cms_envelope::{Identity, Owner, check_key_file};
 use my_mail_confine::Secret;
 
 use crate::client::{Error, Seals, cannot, seconds};
 use crate::facts::{Address, PgpKey, WhyWithdrawn, are_certificates, clean_name};
+use crate::passphrase;
 use crate::pgp::{PublicKeys, Refused, SecretKey, Subkey};
 use crate::protocol::{
     Answer, KeyWork, LeftOut, Locked, PgpChange, PgpOwn, SmimeOwn, Why, Withdraw, Work,
@@ -26,7 +27,7 @@ use crate::protocol::{
 
 /// How long a new key lasts, and one that was renewed: two years, with the day more that a leap year has.
 const LIFE: Duration = Duration::from_hours(731 * 24);
-/// The shortest passphrase of a backup, in characters: whoever finds the file can try as long as he likes.
+/// The shortest passphrase of a backup, beside what [is easy to guess](crate::passphrase::check), in characters: whoever finds the file can try as long as he likes.
 pub const BACKUP_WORDS: usize = 12;
 /// The most keys out of one file for S/MIME.
 const KEYS: usize = 20;
@@ -95,11 +96,59 @@ pub struct OwnKey {
     pub public: PublicKeys,
     /// What is to be known of it.
     pub key: PgpKey,
-    /// Parts of the file's key that were left out because of their [kind](crate::pgp::kind_name). **The person is told:** a
-    /// backup made here lacks them.
+    /// The parts of it that are [missing](Looked::missing) here.
+    pub missing: Vec<Subkey>,
+    /// Those of them that were in the file, and were left out because of their [kind](crate::pgp::kind_name). **The person is
+    /// told:** a backup made here lacks them.
     pub left_out: Vec<Subkey>,
+}
+
+impl OwnKey {
+    /// As [`Looked::is_whole`].
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    /// As [`Looked::can_be_renewed`].
+    #[must_use]
+    pub fn can_be_renewed(&self) -> bool {
+        has_first(&self.key, &self.missing)
+    }
+}
+
+/// What a key of OpenPGP of our own is, and what of it is here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Looked {
+    /// What is to be known of it, as far as it goes **here**. It [signs](PgpKey::signs) with a part that is here, and it
+    /// is one to be [encrypted for](PgpKey::encrypts) only if every part is here that others would encrypt for. If not, it
+    /// is not given to anybody and chosen for nothing: mail for it could not be read. Its [parts](PgpKey::subkeys) are those that
+    /// open something here.
+    pub key: PgpKey,
+    /// The public half, to be given to others.
+    pub public: PublicKeys,
+    /// Every part whose secret is not here: it is kept elsewhere, on a smart card for example, or my-mail can do nothing with its
+    /// [kind](crate::pgp::kind_name).
+    pub missing: Vec<Subkey>,
+}
+
+impl Looked {
+    /// Whether all of it is here. If not, the person is told which part is missing, and no backup from here is the whole key.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.missing.is_empty()
+    }
+
     /// Whether it can be renewed and taken back here. Some people keep the part for that elsewhere.
-    pub is_whole: bool,
+    #[must_use]
+    pub fn can_be_renewed(&self) -> bool {
+        has_first(&self.key, &self.missing)
+    }
+}
+
+fn has_first(key: &PgpKey, missing: &[Subkey]) -> bool {
+    missing.iter().all(|one| one.name != key.name)
 }
 
 /// A stored key of OpenPGP of our own that is to be changed.
@@ -109,6 +158,9 @@ pub struct Stored<'a> {
     pub secret: &'a SecretKey,
     /// The public one that was stored with it.
     pub public: &'a PublicKeys,
+    /// The parts that were [missing](OwnKey::missing) then. If another one is missing afterwards, what was made is thrown
+    /// away.
+    pub missing: &'a [Subkey],
     /// The passphrase it is under.
     pub passphrase: &'a Secret,
 }
@@ -141,20 +193,36 @@ fn again(secret: &Secret) -> Secret {
     secret[..].into()
 }
 
-/// That a passphrase is long enough for a file that may lie around anywhere.
-fn check_backup_words(passphrase: &Secret) -> Result<(), Error> {
+/// That a new passphrase is not one that anybody tries first.
+fn check_new(passphrase: &Secret, names: &[String]) -> Result<(), Error> {
+    // One that is no text was not typed.
+    let words = std::str::from_utf8(passphrase).unwrap_or_default();
+    passphrase::check(words, names).map_err(|easy| Why::Easy(easy).into())
+}
+
+/// Whose a certificate is. Of one that cannot be read nothing is known, and that is for the helper to say.
+fn names_of(certificate: &[u8]) -> Vec<String> {
+    let owner = Identity::of_certificate(certificate);
+    owner.map_or_else(
+        |_| Vec::new(),
+        |owner| [vec![owner.name], owner.addresses].concat(),
+    )
+}
+
+/// That a passphrase is long enough for a file that may lie around anywhere, and not easy to guess.
+fn check_backup_words(passphrase: &Secret, names: &[String]) -> Result<(), Error> {
     let words = std::str::from_utf8(passphrase).map_err(|_| Why::Unusable)?;
     if words.chars().count() < BACKUP_WORDS {
         return Err(Why::Unusable.into());
     }
-    Ok(())
+    check_new(passphrase, names)
 }
 
 impl Seals {
     /// Makes a key of OpenPGP: Ed25519, with X25519 to be encrypted for, of version 4, for this person.
     ///
     /// # Errors
-    /// [`Why::Unusable`] for an address that is none, an empty passphrase, or an end that is not to come; otherwise as for
+    /// [`Why::Unusable`] for an address that is none, an empty passphrase, or an end that is not to come; [`Why::Easy`]; otherwise as for
     /// [`sign_pgp`](Self::sign_pgp).
     pub async fn make_pgp(
         &self,
@@ -165,6 +233,7 @@ impl Seals {
         now: SystemTime,
     ) -> Result<OwnKey, Error> {
         let read = Address::read(address).ok_or(Why::Unusable)?;
+        check_new(passphrase, &[name.to_owned(), address.to_owned()])?;
         let work = KeyWork::MakePgp {
             name: clean_name(name),
             address: address.to_owned(),
@@ -183,7 +252,7 @@ impl Seals {
             && !key.addresses.is_empty()
             && key.addresses.iter().all(is_theirs)
             && key.withdrawn.is_none()
-            && made.is_whole;
+            && made.is_whole();
         is_as_asked.then_some(made).ok_or(Error::Nonsense)
     }
 
@@ -195,7 +264,7 @@ impl Seals {
     /// public one, and would give itself away with the first thing it signs.
     ///
     /// # Errors
-    /// [`Why::Key`] for a wrong passphrase, [`Why::BadFile`], [`Why::NoKey`] if every part is kept elsewhere,
+    /// [`Why::Key`] for a wrong passphrase, [`Why::Easy`] for the new one, [`Why::BadFile`], [`Why::NoKey`] if every part is kept elsewhere,
     /// [`Why::TooLarge`] if trying the passphrase would take more memory or time than anybody has, and
     /// [`Why::Unusable`] if all of it is of [kinds](SecretKey::kinds) that my-mail can do nothing with.
     pub async fn take_pgp(
@@ -205,6 +274,7 @@ impl Seals {
         passphrase: &Secret,
         now: SystemTime,
     ) -> Result<OwnKey, Error> {
+        check_new(passphrase, &key.user_ids())?;
         let work = KeyWork::TakePgp {
             own: Locked::pgp(key, again(words)),
             passphrase: again(passphrase),
@@ -259,13 +329,14 @@ impl Seals {
     /// Puts a key under another passphrase.
     ///
     /// # Errors
-    /// [`Why::Key`] if the one it was under is wrong; [`Why::Unusable`] for an empty new one.
+    /// [`Why::Key`] if the one it was under is wrong; [`Why::Unusable`] for an empty new one, [`Why::Easy`].
     pub async fn lock_pgp(
         &self,
         own: Stored<'_>,
         passphrase: &Secret,
         now: SystemTime,
     ) -> Result<OwnKey, Error> {
+        check_new(passphrase, &own.public.user_ids())?;
         let change = PgpChange::Passphrase {
             passphrase: again(passphrase),
             is_for_others: false,
@@ -283,14 +354,14 @@ impl Seals {
     /// ([`check_backup_pgp`](Self::check_backup_pgp)), and only then "Backup saved" is said.
     ///
     /// # Errors
-    /// [`Why::Unusable`] for a passphrase of fewer than [`BACKUP_WORDS`] characters; [`Why::Key`] if the key's own is wrong.
+    /// [`Why::Unusable`] for a passphrase of fewer than [`BACKUP_WORDS`] characters, [`Why::Easy`]; [`Why::Key`] if the key's own is wrong.
     pub async fn back_up_pgp(
         &self,
         own: Stored<'_>,
         passphrase: &Secret,
         now: SystemTime,
     ) -> Result<Vec<u8>, Error> {
-        check_backup_words(passphrase)?;
+        check_backup_words(passphrase, &own.public.user_ids())?;
         let change = PgpChange::Passphrase {
             passphrase: again(passphrase),
             is_for_others: true,
@@ -304,30 +375,31 @@ impl Seals {
         let Answer::Own(made) = made else {
             return Err(cannot(Some(&made)));
         };
-        let file = single(&made.secret)?.to_text();
-        self.check_backup_pgp(&file, passphrase, own.public, now)
-            .await?;
+        // Under the passphrase of the backup, and so no secret any more.
+        let file = single(&made.secret)?.to_text().to_vec();
+        self.check_backup_pgp(&file, passphrase, own, now).await?;
         Ok(file)
     }
 
-    /// That a backup opens with this passphrase, that every part of it works, and that it is this key.
+    /// That a backup opens with this passphrase, that every part of it works, and that it is this key with all of it that is
+    /// here.
     ///
     /// # Errors
-    /// [`Why::BadFile`] if it is another key or none; [`Why::Key`] for a wrong passphrase.
+    /// [`Why::BadFile`] if it is another key, none, or less of it; [`Why::Key`] for a wrong passphrase.
     pub async fn check_backup_pgp(
         &self,
         file: &[u8],
         passphrase: &Secret,
-        public: &PublicKeys,
+        own: Stored<'_>,
         now: SystemTime,
     ) -> Result<(), Error> {
         let keys = SecretKey::read(file).map_err(|_| Why::BadFile)?;
         let [key] = &keys[..] else {
             return Err(Why::BadFile.into());
         };
-        let own = Locked::pgp(key, again(passphrase));
-        let (_, read) = self.look_at_own(own, now).await?;
-        (read == *public)
+        let read = Locked::pgp(key, again(passphrase));
+        let read = self.look_at_own(read, now).await?;
+        (read.public == *own.public && are_same(&read.missing, own.missing))
             .then_some(())
             .ok_or_else(|| Why::BadFile.into())
     }
@@ -337,7 +409,7 @@ impl Seals {
     ///
     /// # Errors
     /// [`Why::Key`], [`Why::BadFile`], [`Why::NoKey`] for certificates alone, [`Why::Unusable`] for a file protected in a way
-    /// nobody uses, and [`Why::TooLarge`].
+    /// nobody uses, [`Why::TooLarge`], and [`Why::Easy`] for the new passphrase.
     pub async fn take_smime(
         &self,
         file: &[u8],
@@ -356,19 +428,25 @@ impl Seals {
             file,
             passphrase: passphrase_of_them,
         };
-        self.smime_keys(work, passphrase).await
+        let taken = self.smime_keys(work, passphrase).await?;
+        // Whose they are is known only now, so nothing is said of the passphrase before.
+        for one in &taken.keys {
+            check_new(passphrase, &names_of(&one.certificate))?;
+        }
+        Ok(taken)
     }
 
     /// Puts a key for S/MIME under another passphrase, and gives it as it is to be stored.
     ///
     /// # Errors
-    /// [`Why::Key`] if the one it was under is wrong; [`Why::Unusable`] for an empty new one, or another key's certificate.
+    /// [`Why::Key`] if the one it was under is wrong; [`Why::Unusable`] for an empty new one, or another key's certificate; [`Why::Easy`].
     pub async fn lock_smime(
         &self,
         own: Locked,
         certificate: &[u8],
         passphrase: &Secret,
     ) -> Result<Secret, Error> {
+        check_new(passphrase, &names_of(certificate))?;
         let work = KeyWork::ChangeSmime {
             own,
             certificate: certificate.to_vec(),
@@ -393,7 +471,7 @@ impl Seals {
         above: Vec<Vec<u8>>,
         passphrase: &Secret,
     ) -> Result<Vec<u8>, Error> {
-        check_backup_words(passphrase)?;
+        check_backup_words(passphrase, &names_of(certificate))?;
         let work = KeyWork::WriteSmime {
             own,
             certificate: certificate.to_vec(),
@@ -465,23 +543,24 @@ impl Seals {
         let Answer::Own(made) = answer else {
             return Err(cannot(Some(&answer)));
         };
-        let PgpOwn {
-            secret,
-            left_out,
-            is_whole,
-        } = *made;
+        let PgpOwn { secret, left_out } = *made;
         let secret = single(&secret)?;
-        if left_out.len() > secret.kinds().len() {
+        let own = Locked::pgp(&secret, again(passphrase));
+        let Looked {
+            key,
+            public,
+            missing,
+        } = self.look_at_own(own, now).await.map_err(not_opened)?;
+        // What was left out is not there, or the first process says of something else that it was.
+        if !left_out.iter().all(|one| missing.contains(one)) {
             return Err(Error::Nonsense);
         }
-        let own = Locked::pgp(&secret, again(passphrase));
-        let (key, public) = self.look_at_own(own, now).await.map_err(not_opened)?;
         Ok(OwnKey {
             secret,
             public,
             key,
+            missing,
             left_out,
-            is_whole,
         })
     }
 
@@ -536,10 +615,16 @@ fn single(secret: &Secret) -> Result<SecretKey, Error> {
     }
 }
 
-/// That the key is still the one it was, with all of its parts.
+/// Whether these are the same parts, in whatever order.
+fn are_same(one: &[Subkey], other: &[Subkey]) -> bool {
+    one.len() == other.len() && one.iter().all(|part| other.contains(part))
+}
+
+/// That the key is still the one it was, with all of its parts, and that no secret was lost on the way.
 fn same(own: Stored<'_>, made: OwnKey) -> Result<OwnKey, Error> {
     let parts = own.public.parts();
-    let is_same = parts.is_ok_and(|parts| made.public.parts() == Ok(parts));
+    let is_same = parts.is_ok_and(|parts| made.public.parts() == Ok(parts))
+        && are_same(&made.missing, own.missing);
     is_same.then_some(made).ok_or(Error::Nonsense)
 }
 

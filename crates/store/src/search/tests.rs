@@ -29,15 +29,15 @@ struct Bench {
 async fn add_account(store: &Store, number: u8) -> AccountId {
     let mut bytes = [0x44; 16];
     bytes[15] = number;
-    let new = NewAccount {
-        identity: IdentityKey {
+    let new = NewAccount::microsoft(
+        IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: ObjectId::from_bytes(bytes).unwrap(),
         },
-        address: format!("user{number}@example.com").parse().unwrap(),
-        display_name: DisplayName::new("User"),
-        registration: AppRegistration::MyMail,
-    };
+        format!("user{number}@example.com").parse().unwrap(),
+        DisplayName::new("User"),
+        AppRegistration::MyMail,
+    );
     store.add_account(new).await.unwrap().id
 }
 
@@ -664,14 +664,22 @@ fn the_migration_queues_the_mail_that_is_there() {
         .unwrap();
     let path = testing::path();
     schema::migrate(&mut connection, path, &schema::MIGRATIONS[..BEFORE]).unwrap();
-    let account = testing::add_account(&mut connection, 1).id;
-    let folders = vec![remote_folder("inbox", FolderRole::Inbox)];
-    let inbox = testing::add_folders(&mut connection, account, folders)[0];
-    testing::add_messages(
-        &mut connection,
-        inbox,
-        vec![mail("a", 0, "Budget"), mail("b", 1, "Lunch")],
-    );
+    let account = "00000000-0000-4000-8000-000000000001";
+    // As that version wrote them: what writes today knows tables and columns that were not there.
+    connection
+        .execute_batch(&format!(
+            "INSERT INTO accounts (id, kind, tenant_id, object_id, address, display_name, added_at, position) \
+                VALUES ('{account}', 'work_or_school', '11111111-2222-4333-8444-555555555555', \
+                '11111111-2222-4333-8444-555555555556', 'user@example.com', 'User', 0, 0);
+             INSERT INTO folders (id, account_id, server_id, name, role, unread_count, total_count, is_hidden) \
+                VALUES (1, '{account}', 'inbox', 'Inbox', 'inbox', 0, 2, 0);
+             INSERT INTO messages (account_id, folder_id, server_id, subject, subject_key, preview, \
+                correspondent_key, received_at, is_read, is_draft, flag, importance, has_attachments, \
+                classification, size) VALUES \
+                ('{account}', 1, 'a', 'Budget', 'budget', '', '', 0, 1, 0, 0, 1, 0, 0, 1), \
+                ('{account}', 1, 'b', 'Lunch', 'lunch', '', '', 1, 1, 0, 0, 1, 0, 0, 1);"
+        ))
+        .unwrap();
     schema::migrate(&mut connection, path, schema::MIGRATIONS).unwrap();
     let waiting = fill::take(&connection, path).unwrap();
     assert_eq!(waiting.len(), 2);

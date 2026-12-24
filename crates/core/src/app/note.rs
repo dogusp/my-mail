@@ -1,4 +1,4 @@
-//! What my-mail remembers of its own runs, in `$XDG_STATE_HOME/my-mail/`, readable by the user alone.
+//! What my-mail remembers of its own runs, in its folder for that, readable by the user alone.
 //!
 //! - `state.json`: whether a run is under way and which drafts and messages have a window (their
 //!   numbers in the database, nothing of what they say), how the last run ended, and what of the first
@@ -10,20 +10,19 @@
 //! None of it is needed to run: whatever goes wrong is logged, without the path, and forgotten.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use my_mail_model::{DraftId, MessageId, Timestamp};
+use my_mail_system::folders;
+use my_mail_system::private::{self, Readers};
 use serde::{Deserialize, Serialize};
 
+use super::crash_names;
 use super::view::{Stopped, TaughtKey};
 
-/// The name of my-mail's folder in the user's state directory.
-const DIRECTORY: &str = "my-mail";
 const STATE: &str = "state.json";
 const LOCK: &str = "lock";
 const CRASH: &str = "crash";
@@ -37,40 +36,15 @@ const PATIENCE: Duration = Duration::from_secs(6);
 /// How many of the taught keys are enough.
 const ENOUGH: usize = 3;
 
-/// The signals a crash comes with, by their number on Linux.
-const SIGNALS: &[(i32, &str)] = &[
-    (4, "SIGILL"),
-    (5, "SIGTRAP"),
-    (6, "SIGABRT"),
-    (7, "SIGBUS"),
-    (8, "SIGFPE"),
-    (11, "SIGSEGV"),
-    (31, "SIGSYS"),
-];
-
-/// my-mail's state directory, `$XDG_STATE_HOME/my-mail`, by the XDG Base Directory specification;
-/// `None` when neither it nor `HOME` is of use.
+/// my-mail's folder for what it remembers, where the system keeps such things ([`folders::state`]; on Linux
+/// `$XDG_STATE_HOME/my-mail`). `None` when the system names no place.
 #[must_use]
 pub fn default_state_directory() -> Option<PathBuf> {
-    directory_from(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
+    folders::state()
 }
 
-fn directory_from(state_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    let absolute = |path: Option<&OsStr>| {
-        path.map(Path::new)
-            .filter(|path| path.is_absolute())
-            .map(Path::to_path_buf)
-    };
-    let base = absolute(state_home)
-        .or_else(|| absolute(home).map(|home| home.join(".local").join("state")))?;
-    Some(base.join(DIRECTORY))
-}
-
-/// Where the application's signal handler writes, in the state directory: the signal's number, a
-/// space, the seconds since 1970 and a line's end.
+/// Where the application's signal handler writes, in the state directory: the signal's number (on
+/// Windows the exception's code), a space, the seconds since 1970 and a line's end.
 #[must_use]
 pub fn crash_file(state_directory: &Path) -> PathBuf {
     state_directory.join(CRASH)
@@ -81,7 +55,7 @@ pub fn crash_file(state_directory: &Path) -> PathBuf {
 pub(super) struct LastProblem {
     /// Milliseconds since 1970.
     at: i64,
-    signal: Option<i32>,
+    signal: Option<i64>,
 }
 
 impl LastProblem {
@@ -91,7 +65,9 @@ impl LastProblem {
 
     pub(super) fn signal(self) -> Option<&'static str> {
         let number = self.signal?;
-        let known = SIGNALS.iter().find(|(signal, _)| *signal == number);
+        let known = crash_names::KNOWN
+            .iter()
+            .find(|(signal, _)| *signal == number);
         Some(known.map_or("an unknown signal", |(_, name)| *name))
     }
 }
@@ -270,16 +246,10 @@ impl Note {
 
 /// Takes the lock; `None` when another run keeps it.
 fn lock(directory: &Path, patience: Duration) -> io::Result<Option<File>> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join(LOCK))?;
+    private::create_folder(directory)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    let file = private::open(&directory.join(LOCK), &mut options, Readers::User)?;
     let until = Instant::now() + patience;
     loop {
         match file.try_lock() {
@@ -349,12 +319,9 @@ fn take_crash(path: &Path) -> Option<LastProblem> {
 /// Replaces the file whole, so that a crash leaves the old one or the new one.
 fn write_state(directory: &Path, content: &Content) -> io::Result<()> {
     let new = directory.join("state.json.new");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&new)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    let mut file = private::open(&new, &mut options, Readers::User)?;
     file.write_all(&serde_json::to_vec_pretty(content)?)?;
     file.sync_all()?;
     fs::rename(&new, directory.join(STATE))
@@ -408,11 +375,12 @@ mod tests {
         note.windows(&[draft], &[message]);
         note.save();
         drop(note);
-        fs::write(crash_file(dir.path()), "11 1766000000\n").unwrap();
+        let (number, name) = crash_names::KNOWN[0];
+        fs::write(crash_file(dir.path()), format!("{number} 1766000000\n")).unwrap();
         let (note, stopped) = open(dir.path());
         let expected = Stopped {
             at: moment(1_766_000_000_000),
-            signal: Some("SIGSEGV"),
+            signal: Some(name),
             drafts: vec![draft],
             messages: vec![message],
         };
@@ -503,20 +471,5 @@ mod tests {
         assert!(!note.teaches_keys());
         let (mut other, _) = Note::open(None, moment(1));
         assert!(other.keys_learned() && !other.teaches_keys());
-    }
-
-    #[test]
-    fn the_directory_follows_the_specification() {
-        let of = |state: Option<&str>, home: Option<&str>| {
-            directory_from(state.map(OsStr::new), home.map(OsStr::new))
-        };
-        assert_eq!(of(Some("/s"), Some("/h")), Some("/s/my-mail".into()));
-        for state in [None, Some(""), Some("s")] {
-            assert_eq!(
-                of(state, Some("/h")),
-                Some("/h/.local/state/my-mail".into())
-            );
-        }
-        assert_eq!(of(None, Some("h")), None);
     }
 }

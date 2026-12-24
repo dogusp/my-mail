@@ -13,6 +13,12 @@ fn why(problem: &Problem) -> &'static str {
         ProblemReason::Busy => "Microsoft is slow to answer",
         ProblemReason::NoAnswer => "Microsoft didn't answer as expected",
         ProblemReason::NotAllowed => "Your organisation doesn't allow it",
+        ProblemReason::PermissionMissing => "my-mail needs one more permission",
+        ProblemReason::ApiDisabled => "The Gmail API is off",
+        ProblemReason::PrivateServer => {
+            "Your mail server can't be reached safely from this network"
+        }
+        ProblemReason::NotSecure => "There is no secure connection to your mail server",
         ProblemReason::MailboxUnavailable => "This account has no mailbox my-mail can reach",
         _ => "Something unexpected went wrong",
     }

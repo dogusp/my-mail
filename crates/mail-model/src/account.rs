@@ -1,9 +1,8 @@
 //! Accounts: a mailbox the user added, who it belongs to at the provider, and how my-mail signs in
 //! to it.
 //!
-//! An account carries no secret. Its refresh token lives in the system keyring, filed under the
-//! account's identity at Microsoft ([`IdentityKey`], written `<oid>.<tid>`), not under my-mail's
-//! own [`AccountId`]; access tokens live only in memory.
+//! An account carries no secret. Its refresh token or password lives in the system keyring, filed under the
+//! account's [`Identity`], not under my-mail's own [`AccountId`]; access tokens live only in memory.
 //!
 //! Account types name people, so their `Debug` output leaves out the address and the display name:
 //! nothing that formats an account for a log can leak who it is.
@@ -11,10 +10,13 @@
 use std::fmt;
 
 use crate::text::clean_line;
-use crate::{AccountId, ClientId, EmailAddress, ObjectId, TenantId, Timestamp};
+use crate::{
+    AccountId, Capabilities, ClientId, ConfirmedFolders, DavServers, EmailAddress, Identity,
+    MailAccess, MailServers, ObjectId, Permissions, TenantId, Timestamp,
+};
 
-/// Which kind of Microsoft account this is. Microsoft treats the two differently in sign-in
-/// (an organisation may need to approve the app; a personal account never does) and in what
+/// Which kind of account this is, by whom it is from. Microsoft treats its two kinds differently in
+/// sign-in (an organisation may need to approve the app; a personal account never does) and in what
 /// the mailbox supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccountKind {
@@ -22,7 +24,18 @@ pub enum AccountKind {
     WorkOrSchool,
     /// A personal Microsoft account: Outlook.com, Hotmail, Live.
     Personal,
+    /// A person's own mailbox at Google, however it is reached.
+    Gmail,
+    /// A mailbox at Google that an organisation gives out, under a domain of its own.
+    GoogleWorkspace,
+    /// A mailbox on any other mail server.
+    MailServer,
 }
+
+/// The mail servers of Google, which an account with an app password is reached at.
+const GOOGLE_SERVERS: [&str; 2] = ["imap.gmail.com", "imap.googlemail.com"];
+/// The domains whose addresses Google gives to anybody. Every other one at Google is an organisation's.
+const GMAIL_DOMAINS: [&str; 2] = ["gmail.com", "googlemail.com"];
 
 impl AccountKind {
     /// The kind of the accounts of `tenant`: personal for Microsoft's directory of personal
@@ -34,6 +47,44 @@ impl AccountKind {
         } else {
             Self::WorkOrSchool
         }
+    }
+
+    /// The kind of the account that is `identity`, with the mailbox at `address`.
+    #[must_use]
+    pub fn of(identity: &Identity, address: &EmailAddress) -> Self {
+        let is_google = match identity {
+            Identity::Microsoft(key) => return key.kind(),
+            Identity::Google(_) => true,
+            Identity::Mailbox(mailbox) => GOOGLE_SERVERS.contains(&mailbox.server()),
+        };
+        let domain = address.domain();
+        if !is_google {
+            Self::MailServer
+        } else if GMAIL_DOMAINS
+            .iter()
+            .any(|one| domain.eq_ignore_ascii_case(one))
+        {
+            Self::Gmail
+        } else {
+            Self::GoogleWorkspace
+        }
+    }
+
+    /// The one word an account is called by while it is clear which one is meant: "Work" or "Personal". A mail server
+    /// doesn't say which, so its account goes by its address.
+    #[must_use]
+    pub const fn word(self) -> Option<&'static str> {
+        match self {
+            Self::WorkOrSchool | Self::GoogleWorkspace => Some("Work"),
+            Self::Personal | Self::Gmail => Some("Personal"),
+            Self::MailServer => None,
+        }
+    }
+
+    /// Whether the account is at Microsoft.
+    #[must_use]
+    pub const fn is_microsoft(self) -> bool {
+        matches!(self, Self::WorkOrSchool | Self::Personal)
     }
 }
 
@@ -68,7 +119,8 @@ impl IdentityKey {
     }
 }
 
-/// The Entra app registration an account signs in through.
+/// The Entra app registration an account at Microsoft signs in through. It says nothing for the others, which have
+/// [`Self::MyMail`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppRegistration {
     /// my-mail's own multi-tenant registration, the one in the source.
@@ -149,26 +201,83 @@ impl From<&str> for DisplayName {
     }
 }
 
+/// How the mail of a new account is reached, with the servers that takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewAccess {
+    /// Microsoft Graph.
+    Graph,
+    /// The Gmail API.
+    Gmail,
+    /// IMAP and SMTP.
+    Imap {
+        /// The servers for mail.
+        mail: Box<MailServers>,
+        /// Those for calendars and contacts, where there are any.
+        dav: Box<DavServers>,
+    },
+}
+
+impl NewAccess {
+    /// The way alone.
+    #[must_use]
+    pub const fn access(&self) -> MailAccess {
+        match self {
+            Self::Graph => MailAccess::Graph,
+            Self::Gmail => MailAccess::Gmail,
+            Self::Imap { .. } => MailAccess::Imap,
+        }
+    }
+}
+
 /// An account as sign-in hands it over, before my-mail has filed it: everything but the id, the
-/// time it was added and its place in the list, which the store assigns. Its kind is not given:
+/// time it was added and its place in the list, which the store assigns. It is filed all at once, so no
+/// account is ever there without its servers. Its kind is not given:
 /// it follows from the identity ([`NewAccount::kind`]), so no account can claim the wrong one.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewAccount {
-    /// Who the account is at Microsoft.
-    pub identity: IdentityKey,
+    /// Who the account is at its provider.
+    pub identity: Identity,
     /// The mailbox's address.
     pub address: EmailAddress,
     /// The name to show for it.
     pub display_name: DisplayName,
     /// The app registration it signs in through.
     pub registration: AppRegistration,
+    /// How its mail is reached.
+    pub access: NewAccess,
+    /// What its server said it can do; without it, what is usual for the way it is reached.
+    pub capabilities: Option<Capabilities>,
+    /// What it granted; empty when there is nothing to grant, or nobody knows.
+    pub permissions: Permissions,
+    /// The folders the user confirmed while adding it.
+    pub folders: ConfirmedFolders,
 }
 
 impl NewAccount {
-    /// Work or school, or personal: what the identity's directory says.
+    /// An account at Microsoft.
+    #[must_use]
+    pub fn microsoft(
+        identity: IdentityKey,
+        address: EmailAddress,
+        display_name: DisplayName,
+        registration: AppRegistration,
+    ) -> Self {
+        Self {
+            identity: identity.into(),
+            address,
+            display_name,
+            registration,
+            access: NewAccess::Graph,
+            capabilities: None,
+            permissions: Permissions::default(),
+            folders: ConfirmedFolders::default(),
+        }
+    }
+
+    /// Whom it is from.
     #[must_use]
     pub fn kind(&self) -> AccountKind {
-        self.identity.kind()
+        AccountKind::of(&self.identity, &self.address)
     }
 }
 
@@ -179,6 +288,7 @@ impl fmt::Debug for NewAccount {
             .debug_struct("NewAccount")
             .field("identity", &self.identity)
             .field("registration", &self.registration)
+            .field("access", &self.access.access())
             .finish_non_exhaustive()
     }
 }
@@ -188,14 +298,16 @@ impl fmt::Debug for NewAccount {
 pub struct Account {
     /// my-mail's own id for it.
     pub id: AccountId,
-    /// Who the account is at Microsoft.
-    pub identity: IdentityKey,
+    /// Who the account is at its provider.
+    pub identity: Identity,
     /// The mailbox's address.
     pub address: EmailAddress,
     /// The name to show for it.
     pub display_name: DisplayName,
     /// The app registration it signs in through.
     pub registration: AppRegistration,
+    /// How its mail is reached.
+    pub access: MailAccess,
     /// When it was added.
     pub added_at: Timestamp,
     /// Its place in the user's list of accounts: 0 is first, and the positions of `n` accounts
@@ -215,6 +327,7 @@ impl fmt::Debug for Account {
             .field("id", &self.id)
             .field("identity", &self.identity)
             .field("registration", &self.registration)
+            .field("access", &self.access)
             .field("added_at", &self.added_at)
             .field("position", &self.position)
             .field("removal_pending", &self.removal_pending)
@@ -223,10 +336,10 @@ impl fmt::Debug for Account {
 }
 
 impl Account {
-    /// Work or school, or personal: what the identity's directory says.
+    /// Whom it is from.
     #[must_use]
     pub fn kind(&self) -> AccountKind {
-        self.identity.kind()
+        AccountKind::of(&self.identity, &self.address)
     }
 
     /// What to call the account in one line: its display name, or its address when the name is
@@ -254,10 +367,12 @@ mod tests {
             identity: IdentityKey {
                 tenant_id: TenantId::PERSONAL_ACCOUNTS,
                 object_id: "00000000-0000-0000-0123-456789abcdef".parse().unwrap(),
-            },
+            }
+            .into(),
             address: "someone@example.com".parse().unwrap(),
             display_name: DisplayName::new(display_name),
             registration: AppRegistration::MyMail,
+            access: MailAccess::Graph,
             added_at: Timestamp::from_unix_millis(0),
             position: 0,
             removal_pending: false,
@@ -281,33 +396,69 @@ mod tests {
     fn the_kind_and_the_keyring_key_follow_the_identity() {
         let personal = account("Someone");
         assert_eq!(personal.kind(), AccountKind::Personal);
-        assert_eq!(personal.identity.kind(), AccountKind::Personal);
+        let key = personal.identity.microsoft().unwrap();
+        assert_eq!(key.kind(), AccountKind::Personal);
         assert_eq!(
-            personal.identity.keyring_key(),
+            key.keyring_key(),
             "00000000-0000-0000-0123-456789abcdef.9188040d-6c67-4c5b-b112-36a304b66dad"
         );
         let work = IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: "66666666-7777-4888-8999-aaaaaaaaaaaa".parse().unwrap(),
         };
-        let new = NewAccount {
-            identity: work,
-            address: "someone@example.com".parse().unwrap(),
-            display_name: DisplayName::new("Someone"),
-            registration: AppRegistration::MyMail,
-        };
+        let new = NewAccount::microsoft(
+            work,
+            "someone@example.com".parse().unwrap(),
+            DisplayName::new("Someone"),
+            AppRegistration::MyMail,
+        );
         assert_eq!(new.kind(), AccountKind::WorkOrSchool);
+    }
+
+    #[test]
+    fn whom_an_account_is_from_follows_its_identity_and_its_address() {
+        use AccountKind as K;
+        let google = Identity::Google("1101694844".parse().unwrap());
+        let mailbox = |server| Identity::Mailbox(crate::MailboxLogin::new(server, "ann").unwrap());
+        for (identity, address, kind) in [
+            (google.clone(), "ann@gmail.com", K::Gmail),
+            (google.clone(), "ann@GoogleMail.com", K::Gmail),
+            (google.clone(), "ann@example.com", K::GoogleWorkspace),
+            (google, "ann@gmail.com.example.com", K::GoogleWorkspace),
+            // With an app password it is the same mailbox.
+            (mailbox("imap.gmail.com"), "ann@gmail.com", K::Gmail),
+            (
+                mailbox("IMAP.googlemail.com"),
+                "ann@example.com",
+                K::GoogleWorkspace,
+            ),
+            // An address that says Google, at a server that is not.
+            (mailbox("imap.example.com"), "ann@gmail.com", K::MailServer),
+            (
+                mailbox("imap.gmail.com.example.com"),
+                "ann@gmail.com",
+                K::MailServer,
+            ),
+        ] {
+            let address: EmailAddress = address.parse().unwrap();
+            assert_eq!(AccountKind::of(&identity, &address), kind, "{address}");
+            assert!(!kind.is_microsoft());
+        }
+        assert!(K::Personal.is_microsoft() && K::WorkOrSchool.is_microsoft());
+        assert_eq!(K::Gmail.word(), K::Personal.word());
+        assert_eq!(K::GoogleWorkspace.word(), K::WorkOrSchool.word());
+        assert_eq!(K::MailServer.word(), None);
     }
 
     #[test]
     fn debug_output_never_shows_the_address_or_the_name() {
         let account = account("Private Person");
-        let new = NewAccount {
-            identity: account.identity,
-            address: account.address.clone(),
-            display_name: account.display_name.clone(),
-            registration: account.registration,
-        };
+        let new = NewAccount::microsoft(
+            *account.identity.microsoft().unwrap(),
+            account.address.clone(),
+            account.display_name.clone(),
+            account.registration,
+        );
         for shown in [
             format!("{account:?}"),
             format!("{account:#?}"),

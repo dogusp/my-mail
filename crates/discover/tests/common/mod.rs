@@ -18,7 +18,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -109,6 +109,8 @@ pub struct Internet {
     pub dns: SocketAddr,
     pub ports: HashMap<u16, u16>,
     pub root: Arc<Authority>,
+    /// Keeps the ports nobody listens at from everybody else on this computer.
+    _nobody: Arc<Vec<TcpSocket>>,
 }
 
 impl Internet {
@@ -136,14 +138,18 @@ impl Internet {
         tokio::spawn(serve_pages(listener, acceptor, Arc::clone(&state)));
 
         // Nobody is at the mail ports until a test puts a server there.
+        let mut nobody = Vec::new();
         for port in [993, 143, 465, 587, 1143, 1025] {
-            ports.insert(port, closed_port().await);
+            let socket = closed_port();
+            ports.insert(port, socket.local_addr().unwrap().port());
+            nobody.push(socket);
         }
         Self {
             state,
             dns,
             ports,
             root,
+            _nobody: Arc::new(nobody),
         }
     }
 
@@ -205,10 +211,12 @@ impl Internet {
     }
 }
 
-/// A port nobody listens at.
-async fn closed_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    listener.local_addr().unwrap().port()
+/// A port nobody listens at, for as long as the socket is kept: one that was given back would soon belong to the server
+/// of another test.
+fn closed_port() -> TcpSocket {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    socket
 }
 
 fn labels(name: &str) -> Vec<u8> {
@@ -379,14 +387,18 @@ pub struct Heard {
 #[derive(Clone)]
 pub struct Mail {
     protocol: Protocol,
-    tls: Tls,
+    pub tls: Tls,
     pub greeting: &'static str,
     /// What it says to a user and a password that are not the right ones. `None`: nothing, ever.
     pub refusal: Option<&'static str>,
     /// The only user it knows.
     pub user: &'static str,
+    /// Its password.
+    pub password: &'static str,
     /// The ways to sign in it offers.
     pub mechanisms: &'static str,
+    /// What `LIST` says, without the line that ends it.
+    pub folders: &'static str,
     pub heard: Arc<Mutex<Heard>>,
 }
 
@@ -398,7 +410,9 @@ impl Mail {
             greeting: "* OK ready\r\n",
             refusal: Some("NO [AUTHENTICATIONFAILED] Authentication failed"),
             user: "ann@example.org",
+            password: PASSWORD,
             mechanisms: "AUTH=PLAIN SASL-IR",
+            folders: "* LIST () \"/\" INBOX\r\n",
             heard: Arc::default(),
         }
     }
@@ -509,6 +523,7 @@ impl Mail {
                     }
                     Some(answer) => format!("{answer}\r\n"),
                 },
+                "LIST" => self.folders.to_owned() + &ok,
                 "QUIT" => "221 bye\r\n".to_owned(),
                 _ => ok,
             };
@@ -525,7 +540,7 @@ impl Mail {
         let words = String::from_utf8(BASE64.decode(words).unwrap()).unwrap();
         let mut words = words.split('\0').skip(1).map(str::to_owned);
         let (user, password) = (words.next().unwrap(), words.next().unwrap());
-        let is_right = user == self.user && password == PASSWORD;
+        let is_right = user == self.user && password == self.password;
         self.heard.lock().unwrap().sign_ins.push((user, password));
         match (is_right, self.protocol) {
             (true, Protocol::Imap) => Some("OK [CAPABILITY IMAP4rev1] welcome"),

@@ -102,27 +102,22 @@ impl MailData {
         let Some(account) = self.account(id) else {
             return "";
         };
-        let same = |other: &&AccountSummary| other.kind == account.kind;
-        if self.accounts.iter().filter(same).count() > 1 {
-            &account.address
-        } else {
-            kind_word(account.kind)
+        let same = |other: &&AccountSummary| other.kind.word() == account.kind.word();
+        match account.kind.word() {
+            Some(word) if self.accounts.iter().filter(same).count() == 1 => word,
+            _ => &account.address,
         }
     }
 }
 
-fn kind_word(kind: AccountKind) -> &'static str {
-    match kind {
-        AccountKind::Personal => "Personal",
-        AccountKind::WorkOrSchool => "Work",
-    }
-}
-
-/// "Microsoft 365" or "Outlook.com".
+/// Whose service it is: "Microsoft 365", "Gmail"; "Mail server" for any other.
 pub(crate) fn provider(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::Personal => "Outlook.com",
         AccountKind::WorkOrSchool => "Microsoft 365",
+        AccountKind::Gmail => "Gmail",
+        AccountKind::GoogleWorkspace => "Google Workspace",
+        AccountKind::MailServer => "Mail server",
     }
 }
 
@@ -139,6 +134,7 @@ pub(crate) mod tests {
             address: address.to_owned(),
             initials: "AM".to_owned(),
             kind,
+            server: None,
             own_registration: false,
             needs_sign_in: false,
         }
@@ -216,6 +212,22 @@ pub(crate) mod tests {
         assert_eq!(data.name(second.id), "a.morgan@example.net");
         assert_eq!(data.name(home.id), "Personal");
         assert_eq!(data.name(AccountId::random()), "");
+    }
+
+    #[test]
+    fn accounts_that_would_be_called_the_same_go_by_their_address() {
+        let mut data = MailData::default();
+        let gmail = account(AccountKind::Gmail, "alex@gmail.example");
+        let server = account(AccountKind::MailServer, "alex@example.net");
+        data.apply(&Event::Accounts(vec![gmail.clone(), server.clone()]));
+        assert_eq!(data.name(gmail.id), "Personal");
+        // Nobody says what a mail server is for.
+        assert_eq!(data.name(server.id), "alex@example.net");
+        // Another service, but the same word.
+        let outlook = account(AccountKind::Personal, "alex@example.org");
+        data.apply(&Event::Accounts(vec![gmail.clone(), outlook.clone()]));
+        assert_eq!(data.name(gmail.id), "alex@gmail.example");
+        assert_eq!(data.name(outlook.id), "alex@example.org");
     }
 
     #[test]

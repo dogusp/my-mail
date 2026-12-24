@@ -28,8 +28,7 @@ mod view;
 
 use std::fs::File;
 use std::future::Future;
-use std::os::fd::AsFd as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use my_mail_model::MessageId;
@@ -68,7 +67,7 @@ pub const ANSWER_DELAY: Duration = Duration::from_secs(10);
 #[non_exhaustive]
 pub struct ReadingConfig {
     /// The directory for copies of attachments that were opened; `None` is my-mail's cache directory
-    /// (`$XDG_CACHE_HOME/my-mail`).
+    /// ([`cache`](my_mail_system::folders::cache)).
     pub cache_directory: Option<PathBuf>,
     /// How long an answer to an invitation waits before it is sent.
     pub answer_delay: Duration,
@@ -109,15 +108,16 @@ pub(crate) trait Desktop: Send + Sync + 'static {
         window: ParentWindow,
     ) -> impl Future<Output = Result<(), BrowserError>> + Send;
 
-    /// Opens a file with the user's application for it.
+    /// Opens a file with the user's application for it: `file`, which is at `path`.
     fn open_file(
         &self,
+        path: &Path,
         file: File,
         window: ParentWindow,
     ) -> impl Future<Output = Result<(), BrowserError>> + Send;
 }
 
-/// The freedesktop `OpenURI` portal on a bus.
+/// The user's desktop; on Linux by the portals on a bus.
 pub(crate) struct DesktopPortal(pub(crate) Bus);
 
 impl Desktop for DesktopPortal {
@@ -125,8 +125,13 @@ impl Desktop for DesktopPortal {
         portal::open_uri(&self.0, &url, &window).await
     }
 
-    async fn open_file(&self, file: File, window: ParentWindow) -> Result<(), BrowserError> {
-        portal::open_file(&self.0, file.as_fd(), &window).await
+    async fn open_file(
+        &self,
+        path: &Path,
+        file: File,
+        window: ParentWindow,
+    ) -> Result<(), BrowserError> {
+        portal::open_file(&self.0, path, &file, &window).await
     }
 }
 

@@ -36,6 +36,8 @@ pub struct KeyStore {
     /// The file written anew, for the library that checks its seal. `None` if it has no seal: then a wrong passphrase is
     /// only seen when nothing comes out.
     pub sealed: Option<Vec<u8>>,
+    /// How often the passphrase is hashed to check the seal.
+    pub seal_rounds: u32,
     /// Its parts.
     pub parts: Vec<Part>,
 }
@@ -91,10 +93,11 @@ impl KeyStore {
             return Err(Refused::Unsupported);
         }
         let content = data(outer.expect(SEQUENCE)?)?;
+        let mut seal_rounds = 0;
         let sealed = match outer.maybe(SEQUENCE)? {
             None => None,
             Some(seal) => {
-                check_seal(seal)?;
+                seal_rounds = rounds_of_seal(seal)?;
                 let inside = write(context(0), &[&write(OCTETS, &[&content])]);
                 let info = write(SEQUENCE, &[&write(OID, &[DATA]), &inside]);
                 let whole = [&write(INTEGER, &[&[3]])[..], &info, seal.whole];
@@ -112,7 +115,11 @@ impl KeyStore {
             }
             parts.push(part(info)?);
         }
-        Ok(Self { sealed, parts })
+        Ok(Self {
+            sealed,
+            seal_rounds,
+            parts,
+        })
     }
 }
 
@@ -276,8 +283,10 @@ fn protected(way: Element<'_>, content: Vec<u8>) -> Result<Protected, Refused> {
     })
 }
 
-/// That checking the seal takes no time to speak of.
-fn check_seal(seal: Element<'_>) -> Result<(), Refused> {
+/// How long checking the seal takes, in rounds.
+fn rounds_of_seal(seal: Element<'_>) -> Result<u32, Refused> {
+    // There is one in any case, and it can be named in two places.
+    let mut sum = 1_u32;
     let mut inside = seal.inside();
     let mut digest = inside.expect(SEQUENCE)?.inside();
     let mut way = digest.expect(SEQUENCE)?.inside();
@@ -287,17 +296,17 @@ fn check_seal(seal: Element<'_>) -> Result<(), Refused> {
         if derivation.expect(OID)?.body != PBKDF2 {
             return Err(Refused::Unsupported);
         }
-        check_derivation(derivation)?;
+        sum = sum.saturating_add(check_derivation(derivation)?);
     }
     digest.expect(OCTETS)?;
     digest.end()?;
     inside.expect(OCTETS)?;
     if let Some(number) = inside.maybe(INTEGER)? {
-        rounds(number)?;
+        sum = sum.saturating_add(rounds(number)?);
     }
     inside.end()?;
     if is_strict(seal.whole, 9) {
-        Ok(())
+        Ok(sum)
     } else {
         Err(Refused::Damaged)
     }

@@ -3,18 +3,17 @@
 use std::fs::File;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use super::listen::Reader;
-use crate::sys::{self, Ended};
+use crate::sys::{self, Child, Ended, FromHelper, NotStarted, Started, ToHelper};
+use crate::wire::Hello;
 
 /// How long a helper that closed the channel may take to end by itself.
 const LAST_WORDS: Duration = Duration::from_secs(1);
@@ -68,43 +67,38 @@ async fn on_the_starter<T: Send + 'static>(
 /// A process and its channel. Dropped, it is ended.
 pub(super) struct Process {
     child: Child,
-    pub(super) input: ChildStdin,
-    pub(super) output: ChildStdout,
+    pub(super) input: ToHelper,
+    pub(super) output: FromHelper,
     pub(super) reader: Reader,
 }
 
 impl Process {
-    /// Starts the program, without arguments and with an empty environment. The file takes the place of the
-    /// third standard handle, which every system hands over without anything special.
+    /// Starts the program, without arguments and with an environment that holds nothing of ours. The file takes the place of
+    /// the third standard handle, which every system hands over without anything special.
     pub(super) async fn start(
         program: PathBuf,
         file: Option<File>,
-        folder: &'static Path,
-    ) -> io::Result<Self> {
+        hello: Hello,
+    ) -> Result<Self, NotStarted> {
         if !program.is_absolute() {
             // Otherwise the system would look for it in the folders of `PATH`.
-            return Err(io::Error::new(
+            return Err(NotStarted::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the place of a helper has to be a full path",
-            ));
+            )));
         }
         let runtime = Handle::current();
-        let mut child = on_the_starter(move || {
+        let mut started = on_the_starter(move || {
             let _runtime = runtime.enter();
-            Command::new(program)
-                .env_clear()
-                .current_dir(folder)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(file.map_or_else(Stdio::null, Stdio::from))
-                .kill_on_drop(true)
-                .spawn()
+            sys::start(&program, file, &hello)
         })
         .await??;
-        // Both were asked for just above.
-        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        };
+        sys::joined(&mut started).await?;
+        let Started {
+            child,
+            input,
+            output,
+        } = started;
         Ok(Self {
             child,
             input,
@@ -115,22 +109,25 @@ impl Process {
 
     /// Ends it and waits until it is gone.
     pub(super) async fn end(mut self) {
-        // It fails only if the process is gone already.
-        let _ = self.child.start_kill();
+        self.child.kill();
         let _ = tokio::time::timeout(GONE, self.child.wait()).await;
     }
 
     /// How it ended by itself after it closed the channel, or `None` if it had to be ended.
     pub(super) async fn ended(mut self) -> Option<Ended> {
-        if let Ok(Ok(status)) = tokio::time::timeout(LAST_WORDS, self.child.wait()).await {
-            return Some(sys::ended(status));
+        if let Ok(Ok(ended)) = tokio::time::timeout(LAST_WORDS, self.child.wait()).await {
+            return Some(ended);
         }
         self.end().await;
         None
     }
 }
 
-#[cfg(test)]
+/// Where a lock exists, as in `tests/`: elsewhere a start is refused before any time passes.
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 mod tests {
     use super::*;
     use crate::{Error, Helper, Limits, Program};
@@ -145,7 +142,7 @@ mod tests {
                 start: Duration::from_millis(200),
                 ..Limits::default()
             };
-            let start = Helper::start(Program::at("/nonexistent/helper"), limits);
+            let start = Helper::start(Program::at(std::env::temp_dir().join("no helper")), limits);
             let result = tokio::time::timeout(Duration::from_secs(5), start).await;
             drop(free);
             result.expect("it hangs")

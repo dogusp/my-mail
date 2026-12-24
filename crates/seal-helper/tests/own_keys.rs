@@ -11,8 +11,10 @@ use std::time::SystemTime;
 use authority::{Authority, Wish};
 use common::{PASSPHRASE, POLICY, Person, TEXT, days, everybody, now, seals, within};
 use my_mail_confine::Secret;
+use my_mail_key_lookup::autocrypt;
 use my_mail_seal::facts::WhyWithdrawn;
 use my_mail_seal::own::{KeyFile, OwnKey, Stored, new_passphrase, usual_end};
+use my_mail_seal::passphrase::Easy;
 use my_mail_seal::pgp::{Fingerprint, PublicKeys, Refused, SecretKey};
 use my_mail_seal::protocol::{LeftOut, Locked, Why, Withdraw};
 use my_mail_seal::{Error, OwnPgp, Signers};
@@ -20,12 +22,14 @@ use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkcs12::Pkcs12;
 use openssl::stack::Stack;
-use sequoia_openpgp::cert::{CertBuilder, Preferences as _};
+use sequoia_openpgp::cert::amalgamation::ValidateAmalgamation as _;
+use sequoia_openpgp::cert::{CertBuilder, Preferences as _, SubkeyRevocationBuilder};
 use sequoia_openpgp::crypto::{S2K, mpi};
 use sequoia_openpgp::packet::key::{Key4, SecretKeyMaterial, SecretParts, SubordinateRole};
 use sequoia_openpgp::packet::signature::SignatureBuilder;
 use sequoia_openpgp::packet::{Key, Packet};
 use sequoia_openpgp::parse::Parse;
+use sequoia_openpgp::policy::StandardPolicy;
 use sequoia_openpgp::serialize::MarshalInto;
 use sequoia_openpgp::types::{KeyFlags, PublicKeyAlgorithm, SignatureType};
 use sequoia_openpgp::{Cert, Profile};
@@ -41,6 +45,7 @@ fn stored<'a>(own: &'a OwnKey, passphrase: &'a Secret) -> Stored<'a> {
     Stored {
         secret: &own.secret,
         public: &own.public,
+        missing: &own.missing,
         passphrase,
     }
 }
@@ -122,10 +127,12 @@ fn a_new_key_can_do_everything() {
         assert_eq!(own.key.names, ["Mara Vogel <mara@example.org>"]);
         assert_eq!(own.key.addresses, [ADDRESS]);
         assert_eq!(own.key.ended, Some(seconds(until)));
+        assert_eq!(own.key.encrypts_until, own.key.ended);
+        assert_eq!(own.key.said, Some(own.key.made));
         // The older kind, which every program reads: EdDSA for the key itself and what signs, ECDH.
         assert!(matches!(own.key.name, Fingerprint::V4(_)));
         assert_eq!(own.secret.kinds(), [22, 22, 18]);
-        assert!(own.is_whole && own.left_out.is_empty());
+        assert!(own.is_whole() && own.left_out.is_empty());
         assert_eq!(own.key.subkeys.len(), 1);
         let cert = Cert::from_bytes(&own.public.all()[0]).unwrap();
         let valid = cert.with_policy(&*POLICY, now()).unwrap();
@@ -189,7 +196,11 @@ fn a_backup_is_the_key_and_opens_elsewhere() {
             assert!(matches!(way, S2K::Iterated { .. }));
         }
         let check = async |file: &[u8], words: &Secret, public: &PublicKeys| {
-            seals.check_backup_pgp(file, words, public, now()).await
+            let own = Stored {
+                public,
+                ..stored(&own, &passphrase)
+            };
+            seals.check_backup_pgp(file, words, own, now()).await
         };
         check(&file, &new, &own.public).await.unwrap();
         assert_eq!(why(check(&file, &passphrase, &own.public).await), Why::Key);
@@ -399,7 +410,7 @@ fn keys_of_other_programs_are_brought_in() {
         ] {
             let own = take(&file, password).await.unwrap();
             assert_eq!(own.key.name, person.name());
-            assert!(own.is_whole && own.left_out.is_empty());
+            assert!(own.is_whole() && own.left_out.is_empty());
             assert!(
                 ways(own.secret.packets())
                     .iter()
@@ -459,7 +470,10 @@ fn a_key_whose_first_part_is_kept_elsewhere_works_and_stays() {
             .to_vec()
             .unwrap();
         let own = take(&file, "").await.unwrap();
-        assert!(!own.is_whole && own.key.signs && own.key.encrypts);
+        assert!(own.key.signs && own.key.encrypts);
+        assert!(!own.is_whole() && !own.can_be_renewed());
+        let missing: Vec<_> = own.missing.iter().map(|one| one.name).collect();
+        assert_eq!(missing, [mara.name()]);
         let passphrase = words(NEW);
         assert!(round(&own, &passphrase).await.is_ok());
         let own = stored(&own, &passphrase);
@@ -517,19 +531,42 @@ fn parts_of_unknown_kinds_are_named() {
             .into_keypair()
             .unwrap();
         let part = elgamal();
+        // Stored by another program under our passphrase: it opens, and is of no use.
+        let locked: Packet = part
+            .clone()
+            .encrypt_secret(&PASSPHRASE.into())
+            .unwrap()
+            .into();
         let bind = SignatureBuilder::new(SignatureType::SubkeyBinding)
             .set_key_flags(KeyFlags::empty().set_transport_encryption())
             .unwrap();
         let bind = part.bind(&mut pair, &mara.0, bind).unwrap();
+        let stored_so = Cert::from_bytes(&mara.stored()).unwrap();
+        let stored_so = stored_so.insert_packets([locked, bind.clone().into()]);
+        let stored_so = stored_so.unwrap().0.as_tsk().to_vec().unwrap();
+        let seen = seals()
+            .look_at_own(common::locked(&stored_so, PASSPHRASE), now())
+            .await
+            .unwrap();
+        assert_eq!(seen.missing.len(), 1);
+        assert!(!seen.key.encrypts && !seen.key.subkeys.contains(&seen.missing[0]));
         let packets: [Packet; 2] = [part.into(), bind.into()];
         let cert = mara.0.clone().insert_packets(packets).unwrap().0;
         let own = take(&cert.as_tsk().to_vec().unwrap(), "").await.unwrap();
+        let passphrase = words(NEW);
         let kinds: Vec<_> = own
             .left_out
             .iter()
             .map(|one| my_mail_seal::pgp::kind_name(one.algorithm))
             .collect();
         assert_eq!(kinds, [Some("ElGamal")]);
+        assert_eq!(own.missing, own.left_out);
+        assert!(!own.is_whole() && own.can_be_renewed());
+        // Others may still encrypt for that part.
+        assert!(own.key.signs && !own.key.encrypts);
+        let back = stored(&own, &passphrase);
+        let renewed = seals().renew_pgp(back, usual_end(now()), now()).await;
+        assert_eq!(renewed.unwrap().missing, own.missing);
         assert!(round(&own, &words(NEW)).await.is_ok());
 
         // Nothing but such parts: what they are is seen without the helper.
@@ -751,4 +788,238 @@ fn a_file_of_old_windows_is_read_by_the_locked_in_helper() {
         assert_eq!(taken.left_out, [LeftOut::NoCertificate]);
         assert!(taken.keys.is_empty());
     });
+}
+
+/// The file of a key without the secrets of some parts, which are somewhere else, as on a card.
+fn without(cert: &Cert, is_elsewhere: impl Fn(PublicKeyAlgorithm) -> bool) -> Vec<u8> {
+    let first = cert.fingerprint();
+    let is_here =
+        |key: &Key<SecretParts, _>| key.fingerprint() == first || !is_elsewhere(key.pk_algo());
+    let keys = cert.keys().secret().filter(|one| is_here(one.key()));
+    let parts = keys.map(|one| -> Packet {
+        let key = one.key().clone();
+        if key.fingerprint() == first {
+            key.role_into_primary().into()
+        } else {
+            key.role_into_subordinate().into()
+        }
+    });
+    let parts: Vec<_> = parts.collect();
+    let without = cert.clone().strip_secret_key_material();
+    let without = without.insert_packets(parts).unwrap().0;
+    let file = without.as_tsk().emit_secret_key_stubs(true).to_vec();
+    file.unwrap()
+}
+
+#[test]
+fn a_key_without_its_part_for_reading_is_not_whole() {
+    within(100, async {
+        let mara = Person::new("Mara");
+        let file = without(&mara.0, |kind| kind.for_encryption());
+        let own = take(&file, "").await.unwrap();
+        // What was never there was not left out here.
+        assert_eq!(own.left_out, []);
+        assert_eq!(own.missing, mara.look().await.subkeys);
+        assert!(!own.is_whole() && own.can_be_renewed());
+        // It signs. Nobody gets it to encrypt for, and my-mail does not do so itself.
+        assert!(own.key.signs && !own.key.encrypts);
+        assert_eq!(own.key.subkeys, []);
+        let passphrase = words(NEW);
+        assert_eq!(why(round(&own, &passphrase).await), Why::Unusable);
+        assert_eq!(autocrypt::write(ADDRESS, &own.public, &own.key), None);
+
+        // It stays so, also in its backup, which is not taken for one of the whole key.
+        let own = stored(&own, &passphrase);
+        let seals = seals();
+        let backup = seals.back_up_pgp(own, &passphrase, now()).await.unwrap();
+        let whole = Stored {
+            missing: &[],
+            ..own
+        };
+        let check = seals.check_backup_pgp(&backup, &passphrase, whole, now());
+        assert_eq!(why(check.await), Why::BadFile);
+        let locked = seals.lock_pgp(own, &words("other"), now()).await;
+        assert_eq!(locked.unwrap().missing, own.missing);
+        // Something that is gone since then.
+        let locked = seals.lock_pgp(whole, &words("other"), now()).await;
+        assert!(matches!(locked, Err(Error::Nonsense)));
+    });
+}
+
+#[test]
+fn a_part_that_signs_elsewhere_does_not_stop_a_renewal() {
+    within(100, async {
+        // All its parts end by themselves.
+        let made = CertBuilder::new()
+            .add_userid("Mara <mara@example.org>")
+            .set_creation_time(now() - days(300))
+            .set_validity_period(days(390))
+            .add_subkey(KeyFlags::empty().set_signing(), days(390), None)
+            .add_subkey(
+                KeyFlags::empty().set_transport_encryption(),
+                days(390),
+                None,
+            );
+        let made = made.generate().unwrap().0;
+        let own = take(&without(&made, |kind| kind.for_signing()), "").await;
+        let (own, passphrase) = (own.unwrap(), words(NEW));
+        assert!(!own.key.signs && own.key.encrypts);
+        // It is no wrong passphrase, which would be asked for again.
+        let signed = Locked::pgp(&own.secret, words(NEW));
+        let signed = seals().sign_pgp(TEXT, signed, now()).await;
+        assert_eq!(why(signed), Why::NoKey);
+        let until = usual_end(now());
+        let renewed = seals()
+            .renew_pgp(stored(&own, &passphrase), until, now())
+            .await
+            .unwrap();
+        assert!(!renewed.key.signs && renewed.key.encrypts);
+        assert_eq!(renewed.missing, own.missing);
+    });
+}
+
+#[test]
+fn a_part_that_only_older_programs_take_counts_as_well() {
+    within(60, async {
+        // It is elsewhere, and bound with SHA-1, which some programs still go by and ours does not.
+        let mara = Person::new("Mara");
+        let first = mara.0.primary_key().key().clone();
+        let mut pair = first.parts_into_secret().unwrap().into_keypair().unwrap();
+        let curve = sequoia_openpgp::types::Curve::Cv25519;
+        let part = Key4::<SecretParts, SubordinateRole>::generate_ecc(false, curve);
+        let part = Key::V4(part.unwrap()).take_secret().0;
+        let bind = SignatureBuilder::new(SignatureType::SubkeyBinding)
+            .set_hash_algo(sequoia_openpgp::types::HashAlgorithm::SHA1)
+            .set_key_flags(KeyFlags::empty().set_transport_encryption())
+            .unwrap();
+        let bind = part.bind(&mut pair, &mara.0, bind).unwrap();
+        let packets: [Packet; 2] = [part.into(), bind.into()];
+        let cert = mara.0.clone().insert_packets(packets).unwrap().0;
+        let file = cert.as_tsk().emit_secret_key_stubs(true).to_vec().unwrap();
+        let own = take(&file, "").await.unwrap();
+        assert_eq!(own.missing.len(), 1);
+        assert!(own.key.signs && !own.key.encrypts);
+        // Of somebody else's key only the part counts that we would encrypt for.
+        let looked = seals().look_at(&own.public, now()).await.unwrap();
+        assert!(looked[0].as_ref().unwrap().encrypts);
+    });
+}
+
+#[test]
+fn a_passphrase_that_anybody_tries_first_is_refused() {
+    within(100, async {
+        let (own, passphrase) = made_then(1, usual_end(now())).await;
+        let key = stored(&own, &passphrase);
+        let root = Wish::authority("Root").alone();
+        let mara = Wish::person("Mara").by(&root);
+        let file = p12(&mara, &root, "x");
+        let (seals, der) = (seals(), mara.der());
+        let taken = seals.take_smime(&file, &words("x"), &passphrase).await;
+        let taken = taken.unwrap();
+        let smime = || Locked {
+            key: taken.keys[0].key[..].into(),
+            passphrase: passphrase[..].into(),
+        };
+        for (weak, easy) in [
+            ("aaaaaaaaaaaa", Easy::Repeated),
+            ("123456789012", Easy::Run),
+            ("1q2w3e4r5t6y", Easy::Run),
+            ("password1234", Easy::Common),
+            ("mara@example.org", Easy::Own),
+            ("MaraMaraMara12", Easy::Repeated),
+        ] {
+            let new = words(weak);
+            let backup = seals.back_up_pgp(key, &new, now()).await;
+            assert_eq!(why(backup), Why::Easy(easy), "{weak}");
+            let backup = seals.back_up_smime(smime(), &der, vec![], &new);
+            assert_eq!(why(backup.await), Why::Easy(easy), "{weak}");
+            let locked = seals.lock_pgp(key, &new, now()).await;
+            assert_eq!(why(locked), Why::Easy(easy), "{weak}");
+            let locked = seals.lock_smime(smime(), &der, &new).await;
+            assert_eq!(why(locked), Why::Easy(easy), "{weak}");
+            let made = seals.make_pgp("Mara", ADDRESS, &new, usual_end(now()), now());
+            assert_eq!(why(made.await), Why::Easy(easy), "{weak}");
+            let taken = seals.take_pgp(&own.secret, &passphrase, &new, now()).await;
+            assert_eq!(why(taken), Why::Easy(easy), "{weak}");
+            let taken = seals.take_smime(&file, &words("x"), &new).await;
+            assert_eq!(why(taken), Why::Easy(easy), "{weak}");
+        }
+        // Too short is another thing, and said first.
+        let short = seals.back_up_pgp(key, &words("aaaa"), now()).await;
+        assert_eq!(why(short), Why::Unusable);
+    });
+}
+
+#[test]
+fn the_end_of_its_part_for_mail_is_told() {
+    within(60, async {
+        let mail = || KeyFlags::empty().set_transport_encryption();
+        let generate = |made: CertBuilder| {
+            let made = made.set_creation_time(now() - days(300));
+            let cert = made.add_userid("Mara <mara@example.org>").generate();
+            cert.unwrap().0
+        };
+        let look_at = async |cert: &Cert| {
+            let public = PublicKeys::read(&common::public(cert)).unwrap();
+            let looked = seals().look_at(&public, now()).await.unwrap();
+            looked.into_iter().next().unwrap().unwrap()
+        };
+        let look = async |made| look_at(&generate(made)).await;
+        let after = |time| Some(seconds(now() - days(300) + days(time)));
+        let made = CertBuilder::new;
+        // The key goes on, and its parts for mail are over; then one that goes on; then a key that ends before its part.
+        let over = made()
+            .add_subkey(mail(), days(100), None)
+            .add_subkey(mail(), days(200), None);
+        let key = look(over).await;
+        assert_eq!((key.ended, key.encrypts), (None, false));
+        assert!(near(key.encrypts_until, after(200)));
+        let on = made()
+            .add_subkey(mail(), days(100), None)
+            .add_subkey(mail(), None, None);
+        let key = look(on).await;
+        assert_eq!((key.encrypts_until, key.encrypts), (None, true));
+        let sooner = made()
+            .set_validity_period(days(250))
+            .add_subkey(mail(), days(280), None);
+        let key = look(sooner).await;
+        assert!(near(key.encrypts_until, after(250)) && !key.encrypts);
+        // One that was taken back does not go on.
+        let cert = generate(made().add_subkey(mail(), None, None).add_subkey(
+            mail(),
+            days(100),
+            None,
+        ));
+        let first = cert.primary_key().key().clone().parts_into_secret();
+        let mut pair = first.unwrap().into_keypair().unwrap();
+        // They stand in no certain order.
+        let policy = StandardPolicy::new();
+        let mut parts = cert.keys().subkeys().with_policy(&policy, None);
+        let part = parts.find(|one| one.key_expiration_time().is_none());
+        let part = part.unwrap().key().clone();
+        let back = SubkeyRevocationBuilder::new()
+            .build(&mut pair, &cert, &part, None)
+            .unwrap();
+        let key = look_at(&cert.insert_packets(back).unwrap().0).await;
+        assert!(near(key.encrypts_until, after(100)) && !key.encrypts);
+        // Only the part was renewed: that is a later word too.
+        let cert = generate(made().add_subkey(mail(), days(100), None));
+        let first = cert.primary_key().key().clone().parts_into_secret();
+        let mut pair = first.unwrap().into_keypair().unwrap();
+        let part = cert.keys().subkeys().next().unwrap();
+        let part = part.with_policy(&policy, None).unwrap();
+        let renewed = part.set_expiration_time(&mut pair, None, Some(now() + days(9)));
+        let renewed = cert.clone().insert_packets(renewed.unwrap()).unwrap().0;
+        let key = look_at(&renewed).await;
+        assert!(near(key.said, Some(seconds(now()))) && key.encrypts);
+        assert!(near(look_at(&cert).await.said, after(0)));
+        // Without such a part there is nothing to end.
+        let key = look(made().add_signing_subkey()).await;
+        assert_eq!((key.encrypts_until, key.encrypts), (None, false));
+    });
+}
+
+/// The clock may have gone on by a second or two.
+fn near(one: Option<i64>, other: Option<i64>) -> bool {
+    one.unwrap().abs_diff(other.unwrap()) < 60
 }

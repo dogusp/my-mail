@@ -654,8 +654,14 @@ fn a_key_says_what_it_can_do() {
 fn our_own_key_is_tried_and_gives_its_public_part() {
     within(60, async {
         let mara = Person::with("Mara", CipherSuite::Cv25519, Profile::RFC9580);
-        let (looked, found) = seals().look_at_own(mara.locked(), now()).await.unwrap();
-        assert_eq!((looked.name, found), (mara.name(), mara.public()));
+        let looked = seals().look_at_own(mara.locked(), now()).await.unwrap();
+        assert_eq!(
+            (looked.key.name, &looked.public),
+            (mara.name(), &mara.public())
+        );
+        assert!(looked.is_whole() && looked.can_be_renewed());
+        // All of it is here, so it is what others see.
+        assert_eq!(looked.key, mara.look().await);
         let refused = async |key: &[u8], passphrase| {
             let found = seals().look_at_own(locked(key, passphrase), now()).await;
             matches!(found, Err(Error::Cannot(Why::Key)))
@@ -754,9 +760,9 @@ fn a_private_key_does_not_come_out() {
         let stored = mara.stored();
         assert!(PublicKeys::read(&stored).is_err());
         assert_eq!(SecretKey::read(&stored).unwrap().len(), 1);
-        let (_, public) = seals().look_at_own(mara.locked(), now()).await.unwrap();
+        let looked = seals().look_at_own(mara.locked(), now()).await.unwrap();
         let cert = <sequoia_openpgp::Cert as sequoia_openpgp::parse::Parse<_>>::from_bytes(
-            &public.all()[0],
+            &looked.public.all()[0],
         );
         assert!(!cert.unwrap().is_tsk());
     });

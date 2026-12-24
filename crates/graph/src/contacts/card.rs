@@ -4,6 +4,7 @@
 use std::fmt;
 
 use my_mail_model::is_bidi_control;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::abilities::ContactLimits;
@@ -22,7 +23,7 @@ const MAX_NOTES_CHARS: usize = 512 * 1_024;
 const MAX_ENTRIES: usize = 256;
 
 /// A postal address, each part empty when it is not known. `Debug` shows nothing of it.
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PostalAddress {
     /// Street and house number, on as many lines as they have.
     pub street: String,
@@ -220,7 +221,7 @@ macro_rules! card {
     ($($(#[$doc:meta])* $field:ident: $type:ty, $variant:ident, $name:literal;)*) => {
         /// Everything Graph lets a contact say, but its picture. Empty is not known. `Debug` shows only which fields
         /// say something.
-        #[derive(Clone, PartialEq, Eq, Default)]
+        #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
         pub struct ContactCard {
             $($(#[$doc])* pub $field: $type,)*
             /// The notes, on as many lines as they have.
@@ -228,7 +229,7 @@ macro_rules! card {
         }
 
         /// A field of a [`ContactCard`].
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[allow(missing_docs, reason = "the names are those of the card")]
         pub enum ContactField {
             $($variant,)*

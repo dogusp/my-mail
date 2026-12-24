@@ -103,7 +103,10 @@ impl Server {
         let mut titles = Vec::new();
         for at in self.list().await {
             let changes = self.dav.changes(&at, None, &Known::new()).await.unwrap();
-            let fetched = self.dav.fetch::<Calendar>(&at, &changes.changed).await;
+            let fetched = self
+                .dav
+                .fetch::<Calendar>(&at, &changes.changed, &[], jiff::Timestamp::now())
+                .await;
             let items = fetched.unwrap().items;
             for item in items
                 .iter()
@@ -125,7 +128,11 @@ impl Server {
     ) -> (Changes, Fetched<F>) {
         let changes = self.dav.changes(at, mark.as_ref(), known).await.unwrap();
         assert_eq!(changes.doubtful, 0);
-        let fetched = self.dav.fetch::<F>(at, &changes.changed).await.unwrap();
+        let fetched = self
+            .dav
+            .fetch::<F>(at, &changes.changed, &[], jiff::Timestamp::now())
+            .await
+            .unwrap();
         assert_eq!(fetched.unreadable, []);
         for item in &fetched.items {
             known.insert(item.href.clone(), item.listed().map(str::to_owned));
@@ -320,7 +327,11 @@ async fn events_from_the_first_to_the_last() {
         href: fetched.items[0].href.clone(),
         listed: None,
     });
-    let some = server.dav.fetch::<Calendar>(&at, &entries).await.unwrap();
+    let some = server
+        .dav
+        .fetch::<Calendar>(&at, &entries, &[], jiff::Timestamp::now())
+        .await
+        .unwrap();
     assert_eq!((some.items.len(), some.gone.len()), (3, 1));
     server.dav.delete_collection(&at).await.unwrap();
 }

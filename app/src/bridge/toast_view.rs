@@ -266,6 +266,7 @@ mod tests {
             address: address.into(),
             initials: "SL".into(),
             kind: AccountKind::Personal,
+            server: None,
             own_registration: false,
             needs_sign_in: false,
         }

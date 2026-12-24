@@ -1,7 +1,8 @@
 //! One account's access tokens while my-mail runs.
 //!
 //! A [`TokenService`] belongs to one visible account. Its refresh token is read from the keyring
-//! the first time a token is asked for, and an access token is kept in memory and renewed shortly
+//! the first time a token is asked for, without asking the user anything (a locked keyring is an error, and the
+//! account manager is told how the keyring was found), and an access token is kept in memory and renewed shortly
 //! before it expires (auth's [`Session`]). Concurrent callers share one load and one refresh: the
 //! first does the work, the others wait for its result. A refresh token Microsoft rotates is
 //! saved quietly (a locked keyring is not asked to unlock in the background; the session keeps the
@@ -19,15 +20,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use my_mail_auth::{
-    AccessToken, AccountIdentity, AuthError, AuthErrorKind, Authenticator, CredentialStoreError,
-    RefreshToken, RefreshTokenStore, Session, SignInRegistration, SignedIn,
+    AccessToken, AccountIdentity, AccountSecret, AuthError, AuthErrorKind, Authenticator,
+    CredentialStoreError, RefreshToken, RefreshTokenStore, Session, SignInRegistration, SignedIn,
 };
+use my_mail_discover::Discoverer;
 use my_mail_graph::{AccessTokens, TokenProblem, TokenUnavailable};
-use my_mail_model::AccountId;
+use my_mail_imap::{CredentialProblem, CredentialUnavailable, Credentials, ImapServer};
+use my_mail_model::{AccountId, Capabilities, Identity, MailServer};
+use my_mail_net::{Credential, TlsClient};
+use my_mail_provider::imap::AnyCredentials;
+use secrecy::SecretString;
+use std::time::Duration;
+
 use tokio::sync::{Mutex, OnceCell, mpsc, watch};
 
 use super::ports::Vault;
-use crate::mail::Mailbox;
+use crate::mail::{At, Mailbox};
 
 /// Why no access token could be had.
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +53,52 @@ pub(crate) enum TokenError {
     /// current service, if it has one, is asked for again ([`Shared::tokens`]).
     #[error("the account was removed or signed in anew")]
     Retired,
+    /// It was asked for a token and has a password, or the other way round.
+    #[error("the account signs in in another way")]
+    OtherWay,
+}
+
+/// What the token services tell the account manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Told {
+    /// The account has to sign in again.
+    NeedsSignIn(AccountId),
+    /// The keyring's entry shows a change of the servers that did not end.
+    Unsettled(AccountId),
+    /// How the keyring was when a refresh token was read.
+    Keyring(Seen),
+}
+
+/// How the keyring was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// Its secrets can be read.
+    Open,
+    /// It is locked.
+    Locked,
+    /// There is none.
+    Missing,
+}
+
+impl Seen {
+    /// What an answer of the keyring says about it; `None` for a failure that says nothing.
+    pub(crate) fn of<T>(result: &Result<T, CredentialStoreError>) -> Option<Self> {
+        match result {
+            Ok(_) => Some(Self::Open),
+            Err(error) => Self::of_error(error),
+        }
+    }
+
+    /// What a failure of the keyring says about it.
+    pub(crate) const fn of_error(error: &CredentialStoreError) -> Option<Self> {
+        match error {
+            CredentialStoreError::Corrupt | CredentialStoreError::TooNew => Some(Self::Open),
+            CredentialStoreError::Locked | CredentialStoreError::Dismissed => Some(Self::Locked),
+            CredentialStoreError::Unavailable(_) => Some(Self::Missing),
+            // It failed, or in a way that is new here.
+            _ => None,
+        }
+    }
 }
 
 /// Saves the refresh tokens a session rotates, unless the service was retired meanwhile: a
@@ -74,10 +128,16 @@ impl<V: Vault> RefreshTokenStore for SessionVault<V> {
 pub(crate) struct Shared<V> {
     pub(crate) authenticator: Authenticator,
     pub(crate) vault: Arc<V>,
+    /// What finds and checks mail servers, made when the first account is added by its address.
+    pub(crate) discoverer: OnceCell<Discoverer>,
+    /// How mail servers are talked to safely, made when the first account at one is there.
+    pub(crate) tls: OnceCell<TlsClient>,
+    /// How long an account's work may take to end before its servers are changed, when it isn't the usual time.
+    pub(crate) work_ends_within: OnceCell<Duration>,
     /// The manager's keyring lock (see [`SessionVault`]).
     pub(crate) writes: Arc<Mutex<()>>,
-    /// Where "needs sign-in again" is reported, by account.
-    pub(crate) needs_sign_in: mpsc::UnboundedSender<AccountId>,
+    /// Where the manager hears what the services found out.
+    pub(crate) told: mpsc::UnboundedSender<Told>,
     /// The token service of every visible account; the manager keeps it current.
     pub(crate) services: std::sync::Mutex<HashMap<AccountId, TokenService<V>>>,
     /// The same, published for those who follow it (the mail hub runs a sync engine for each).
@@ -93,13 +153,16 @@ impl<V> Shared<V> {
         authenticator: Authenticator,
         vault: Arc<V>,
         writes: Arc<Mutex<()>>,
-        needs_sign_in: mpsc::UnboundedSender<AccountId>,
+        told: mpsc::UnboundedSender<Told>,
     ) -> Self {
         Self {
             authenticator,
             vault,
+            discoverer: OnceCell::new(),
+            tls: OnceCell::new(),
+            work_ends_within: OnceCell::new(),
             writes,
-            needs_sign_in,
+            told,
             services: std::sync::Mutex::new(HashMap::new()),
             mailboxes: watch::Sender::new(Vec::new()),
         }
@@ -148,17 +211,50 @@ impl<V> Shared<V> {
 
 struct Inner<V> {
     account: AccountId,
-    identity: AccountIdentity,
-    registration: SignInRegistration,
     shared: Arc<Shared<V>>,
     alive: Arc<AtomicBool>,
     needs_sign_in: AtomicBool,
     /// What a claims challenge of Microsoft Graph asks the next sign-in for.
     claims: std::sync::Mutex<Option<String>>,
-    session: OnceCell<Session<SessionVault<V>>>,
+    way: Way<V>,
+    /// Dropped with the last clone ([`TokenService::gone`]).
+    life: watch::Sender<()>,
 }
 
-/// One account's tokens. Cheap to clone; clones share everything.
+/// What the account signs in with.
+enum Way<V> {
+    /// The browser gave a refresh token.
+    Browser {
+        identity: AccountIdentity,
+        registration: SignInRegistration,
+        session: OnceCell<Session<SessionVault<V>>>,
+    },
+    /// A password at a mail server.
+    Password {
+        identity: Identity,
+        /// `None` when the database can't say where the server is, or how to reach one safely is not known.
+        server: Option<Box<Reached>>,
+        secret: OnceCell<AccountSecret>,
+    },
+    /// Nothing for now: the account's servers are being changed, and nobody may speak for it meanwhile.
+    Paused {
+        /// What the account signed in with, for when it goes on as it was.
+        secret: Option<AccountSecret>,
+    },
+}
+
+/// How an account's mail server is reached.
+#[derive(Debug, Clone)]
+pub(crate) struct Reached {
+    pub(crate) server: ImapServer,
+    pub(crate) tls: TlsClient,
+    /// The same as it is kept: the password for it goes to no other.
+    pub(crate) kept: MailServer,
+    /// What it could do when it was asked last.
+    pub(crate) can: Capabilities,
+}
+
+/// What one account signs in with, and whether that still works. Cheap to clone; clones share everything.
 pub(crate) struct TokenService<V> {
     inner: Arc<Inner<V>>,
 }
@@ -249,16 +345,117 @@ impl<V: Vault> TokenService<V> {
         alive: Arc<AtomicBool>,
         session: Option<Session<SessionVault<V>>>,
     ) -> Self {
+        let session = OnceCell::new_with(session);
+        Self::with_way(
+            account,
+            shared,
+            alive,
+            Way::Browser {
+                identity,
+                registration,
+                session,
+            },
+        )
+    }
+
+    /// The service of an account at a mail server. Its password is read from the keyring when first needed, unless it is given:
+    /// then it has just been saved there.
+    pub(crate) fn at_server(
+        account: AccountId,
+        identity: Identity,
+        server: Option<Reached>,
+        secret: Option<AccountSecret>,
+        shared: Arc<Shared<V>>,
+    ) -> Self {
+        Self::with_way(
+            account,
+            shared,
+            Arc::new(AtomicBool::new(true)),
+            Way::Password {
+                identity,
+                server: server.map(Box::new),
+                secret: OnceCell::new_with(secret),
+            },
+        )
+    }
+
+    /// Stands for an account whose servers are being changed.
+    pub(crate) fn paused(account: AccountId, shared: Arc<Shared<V>>) -> Self {
+        let alive = Arc::new(AtomicBool::new(true));
+        Self::with_way(account, shared, alive, Way::Paused { secret: None })
+    }
+
+    /// The same with what the account signs in with since: it was saved while the change waited for the account's work.
+    pub(crate) fn paused_with(
+        account: AccountId,
+        secret: AccountSecret,
+        shared: Arc<Shared<V>>,
+    ) -> Self {
+        let secret = Some(secret);
+        let alive = Arc::new(AtomicBool::new(true));
+        Self::with_way(account, shared, alive, Way::Paused { secret })
+    }
+
+    /// Stands for the account of this service from now on, and knows what it goes on with ([`Self::resumed`]).
+    pub(crate) fn pause(&self) -> Self {
+        let secret = match &self.inner.way {
+            Way::Password { secret, .. } => secret.get().cloned(),
+            Way::Paused { secret } => secret.clone(),
+            Way::Browser { .. } => None,
+        };
+        let (account, shared) = (self.inner.account, Arc::clone(&self.inner.shared));
+        let alive = Arc::new(AtomicBool::new(true));
+        let paused = Self::with_way(account, shared, alive, Way::Paused { secret });
+        paused.copy_refusal(self);
+        paused
+    }
+
+    /// The service with which a paused account goes on as it was: a locked keyring doesn't stop it, and a password that was
+    /// refused isn't tried again.
+    pub(crate) fn resumed(&self, identity: Identity, server: Option<Reached>) -> Self {
+        let secret = match &self.inner.way {
+            Way::Paused { secret } => secret.clone(),
+            Way::Browser { .. } | Way::Password { .. } => None,
+        };
+        let shared = Arc::clone(&self.inner.shared);
+        let resumed = Self::at_server(self.inner.account, identity, server, secret, shared);
+        resumed.copy_refusal(self);
+        resumed
+    }
+
+    fn copy_refusal(&self, from: &Self) {
+        let refused = from.needs_sign_in();
+        self.inner.needs_sign_in.store(refused, Ordering::SeqCst);
+    }
+
+    /// Whether it only stands for the account ([`Self::paused`]).
+    pub(crate) fn is_paused(&self) -> bool {
+        matches!(self.inner.way, Way::Paused { .. })
+    }
+
+    /// Ends when nobody has this service any more: no engine, no client and no work that was begun with it. Whatever they
+    /// wrote is in the database then.
+    pub(crate) fn gone(self) -> impl Future<Output = ()> + Send + 'static {
+        let mut life = self.inner.life.subscribe();
+        drop(self);
+        async move { while life.changed().await.is_ok() {} }
+    }
+
+    fn with_way(
+        account: AccountId,
+        shared: Arc<Shared<V>>,
+        alive: Arc<AtomicBool>,
+        way: Way<V>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 account,
-                identity,
-                registration,
                 shared,
                 alive,
                 needs_sign_in: AtomicBool::new(false),
                 claims: std::sync::Mutex::new(None),
-                session: OnceCell::new_with(session),
+                way,
+                life: watch::Sender::new(()),
             }),
         }
     }
@@ -304,19 +501,92 @@ impl<V: Vault> TokenService<V> {
         self.inner.alive.load(Ordering::SeqCst)
     }
 
-    /// An access token good for at least auth's expiry margin.
-    pub(crate) async fn access_token(&self) -> Result<AccessToken, TokenError> {
-        if !self.inner.alive.load(Ordering::SeqCst) {
+    /// Whether the secret was read from the keyring, or came from a sign-in.
+    pub(crate) fn is_loaded(&self) -> bool {
+        match &self.inner.way {
+            Way::Browser { session, .. } => session.initialized(),
+            Way::Password { secret, .. } => secret.initialized(),
+            // It isn't waiting for the keyring.
+            Way::Paused { .. } => true,
+        }
+    }
+
+    /// The password for the mail server, read from the keyring once. One that was given for another server is not given out,
+    /// however it came here.
+    pub(crate) async fn password(&self) -> Result<SecretString, TokenError> {
+        let Way::Password {
+            identity,
+            secret,
+            server: Some(server),
+        } = &self.inner.way
+        else {
+            return Err(TokenError::OtherWay);
+        };
+        if !self.is_alive() {
             return Err(TokenError::Retired);
         }
         if self.needs_sign_in() {
             return Err(TokenError::SignInAgain);
         }
-        let session = self
-            .inner
-            .session
-            .get_or_try_init(|| self.load_session())
+        let is_first = !self.is_loaded();
+        let load = async || {
+            let kept = self.inner.shared.vault.load_secret(identity).await;
+            self.kept(kept)
+        };
+        let secret = secret.get_or_try_init(load).await?;
+        if is_first {
+            self.tell(Told::Keyring(Seen::Open));
+            if secret.is_unsettled() {
+                self.tell(Told::Unsettled(self.inner.account));
+            }
+        }
+        secret.for_incoming(&server.kept).cloned().ok_or_else(|| {
+            tracing::debug!("the keyring has no password for the account's server");
+            self.mark_needs_sign_in();
+            TokenError::SignInAgain
+        })
+    }
+
+    /// What the keyring gave; without a usable secret the account has to sign in again.
+    fn kept<T>(&self, kept: Result<Option<T>, CredentialStoreError>) -> Result<T, TokenError> {
+        if let Some(seen @ (Seen::Locked | Seen::Missing)) = Seen::of(&kept) {
+            self.tell(Told::Keyring(seen));
+        }
+        match kept {
+            Ok(Some(secret)) => Ok(secret),
+            Ok(None) | Err(CredentialStoreError::Corrupt) => {
+                tracing::debug!("the keyring has no usable sign-in for the account");
+                self.mark_needs_sign_in();
+                Err(TokenError::SignInAgain)
+            }
+            Err(error) => Err(TokenError::Keyring(error)),
+        }
+    }
+
+    /// An access token good for at least auth's expiry margin.
+    pub(crate) async fn access_token(&self) -> Result<AccessToken, TokenError> {
+        let Way::Browser {
+            identity,
+            registration,
+            session,
+        } = &self.inner.way
+        else {
+            return Err(TokenError::OtherWay);
+        };
+        if !self.is_alive() {
+            return Err(TokenError::Retired);
+        }
+        if self.needs_sign_in() {
+            return Err(TokenError::SignInAgain);
+        }
+        let is_first = !self.is_loaded();
+        let session = session
+            .get_or_try_init(|| self.load_session(identity, registration))
             .await?;
+        if is_first {
+            // Told only now: the manager replaces the services that have loaded nothing.
+            self.tell(Told::Keyring(Seen::Open));
+        }
         match session.access_token().await {
             Ok(token) => Ok(token),
             Err(error)
@@ -338,25 +608,23 @@ impl<V: Vault> TokenService<V> {
 
     /// Forgets an access token Microsoft Graph refused, so the next request refreshes.
     pub(crate) async fn reject(&self, refused: &AccessToken) {
-        if let Some(session) = self.inner.session.get() {
+        if let Way::Browser { session, .. } = &self.inner.way
+            && let Some(session) = session.get()
+        {
             session.reject(refused).await;
         }
     }
 
-    async fn load_session(&self) -> Result<Session<SessionVault<V>>, TokenError> {
-        let refresh = match self.inner.shared.vault.load(&self.inner.identity.id).await {
-            Ok(Some(refresh)) => refresh,
-            Ok(None) | Err(CredentialStoreError::Corrupt) => {
-                tracing::debug!("the keyring has no usable sign-in for the account");
-                self.mark_needs_sign_in();
-                return Err(TokenError::SignInAgain);
-            }
-            Err(error) => return Err(TokenError::Keyring(error)),
-        };
+    async fn load_session(
+        &self,
+        identity: &AccountIdentity,
+        registration: &SignInRegistration,
+    ) -> Result<Session<SessionVault<V>>, TokenError> {
+        let refresh = self.kept(self.inner.shared.vault.load(&identity.id).await)?;
         Ok(Session::new(
             self.inner.shared.authenticator.clone(),
-            self.inner.registration.clone(),
-            self.inner.identity.clone(),
+            registration.clone(),
+            identity.clone(),
             refresh,
             SessionVault {
                 vault: Arc::clone(&self.inner.shared.vault),
@@ -370,9 +638,13 @@ impl<V: Vault> TokenService<V> {
         if !self.inner.needs_sign_in.swap(true, Ordering::SeqCst)
             && self.inner.alive.load(Ordering::SeqCst)
         {
-            // The manager may have stopped (shutdown); then nobody needs to hear it.
-            let _ = self.inner.shared.needs_sign_in.send(self.inner.account);
+            self.tell(Told::NeedsSignIn(self.inner.account));
         }
+    }
+
+    fn tell(&self, told: Told) {
+        // The manager may have stopped (shutdown); then nobody needs to hear it.
+        let _ = self.inner.shared.told.send(told);
     }
 }
 
@@ -395,7 +667,9 @@ impl<V: Vault> AccessTokens for TokenService<V> {
             TokenError::Auth(error) if error.kind() == AuthErrorKind::Offline => {
                 TokenProblem::Offline
             }
-            TokenError::Keyring(_) | TokenError::Auth(_) => TokenProblem::Other,
+            TokenError::Keyring(_) | TokenError::Auth(_) | TokenError::OtherWay => {
+                TokenProblem::Other
+            }
         };
         Err(TokenUnavailable::new(problem, error))
     }
@@ -412,5 +686,58 @@ impl<V: Vault> Mailbox for TokenService<V> {
 
     fn refused(&self, claims: Option<String>) {
         TokenService::refused(self, claims);
+    }
+
+    fn at(&self) -> At {
+        match &self.inner.way {
+            Way::Browser { .. } => At::Microsoft,
+            Way::Paused { .. } => At::Paused,
+            Way::Password { .. } if !self.is_alive() => At::Over,
+            Way::Password { server, .. } => server.as_ref().map_or(At::Unknown, |reached| {
+                At::Server(
+                    Box::new((**reached).clone()),
+                    AnyCredentials::new(self.clone()),
+                )
+            }),
+        }
+    }
+}
+
+/// Where the account's mail server's client gets the password.
+impl<V: Vault> Credentials for TokenService<V> {
+    async fn credential(&self) -> Result<Credential, CredentialUnavailable> {
+        let Way::Password {
+            server: Some(server),
+            ..
+        } = &self.inner.way
+        else {
+            return Err(CredentialUnavailable::new(CredentialProblem::Other, None));
+        };
+        let error = match self.password().await {
+            Ok(password) => {
+                return Credential::password(server.kept.login(), password).map_err(|error| {
+                    // Nothing else was ever saved.
+                    CredentialUnavailable::new(CredentialProblem::Other, Some(Box::new(error)))
+                });
+            }
+            Err(error) => error,
+        };
+        let problem = match &error {
+            TokenError::SignInAgain => CredentialProblem::SignInAgain,
+            TokenError::Keyring(CredentialStoreError::Locked | CredentialStoreError::Dismissed) => {
+                CredentialProblem::KeyringLocked
+            }
+            // Not a wait without an end, as for a token: whoever changes the servers waits for all that was begun.
+            TokenError::Retired
+            | TokenError::Keyring(_)
+            | TokenError::Auth(_)
+            | TokenError::OtherWay => CredentialProblem::Other,
+        };
+        Err(CredentialUnavailable::new(problem, Some(Box::new(error))))
+    }
+
+    fn refused(&self, _: &Credential) -> impl Future<Output = bool> + Send {
+        // Only the user knows another one. That the account needs it says the sync, which hears whether it was the password.
+        std::future::ready(false)
     }
 }

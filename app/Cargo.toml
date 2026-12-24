@@ -70,6 +70,10 @@ name = "spelling"
 harness = false
 
 [[test]]
+name = "system_facts"
+harness = false
+
+[[test]]
 name = "network_policy"
 harness = false
 
@@ -96,6 +100,11 @@ my-mail-auth = { workspace = true, features = ["test-endpoints"] }
 my-mail-model.workspace = true
 # The fake Microsoft Graph (crates/sync/tests/common/fake.rs) is written with its types.
 my-mail-graph = { workspace = true, features = ["test-endpoints"] }
+# Every other client the core brings along: in a test build none reaches another computer.
+my-mail-discover = { workspace = true, features = ["test-endpoints"] }
+my-mail-dav = { workspace = true, features = ["test-endpoints"] }
+my-mail-gmail = { workspace = true, features = ["test-endpoints"] }
+my-mail-google = { workspace = true, features = ["test-endpoints"] }
 my-mail-store.workspace = true
 # The certificate of the server the message view's test gets its pictures from.
 rcgen = "0.14.12"

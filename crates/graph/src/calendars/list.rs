@@ -16,6 +16,7 @@
 use std::fmt;
 
 use my_mail_model::EmailAddress;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -142,7 +143,7 @@ impl CalendarColor {
 }
 
 /// Who holds a meeting online (`onlineMeetingProviderType`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[allow(missing_docs, reason = "the names say it")]
 pub enum OnlineMeetingProvider {
     Teams,

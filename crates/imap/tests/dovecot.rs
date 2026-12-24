@@ -260,3 +260,101 @@ async fn a_mailbox_from_the_first_folder_to_the_last_message() {
     connection.close().await;
     other.close().await;
 }
+
+/// The server says `OK` whatever another program did to the message meanwhile, and what comes of that is told.
+#[tokio::test]
+#[ignore = "needs a Dovecot on this computer: tests/dovecot/run.sh"]
+async fn what_another_program_took_away_is_gone_and_not_done() {
+    let mut connection = connect().await;
+    let mut other = connect().await;
+    let (from, to) = (named("Raced"), named("Raced to"));
+    for name in [&from, &to] {
+        connection.create_folder(name, None).await.unwrap();
+    }
+    for number in 1..=9 {
+        add(&mut other, "Raced", &number.to_string(), &[]).await;
+    }
+    let validity = connection.open(&from).await.unwrap().validity;
+    let folder = FolderRef {
+        name: &from,
+        validity,
+    };
+    connection.list_uids(folder).await.unwrap();
+    let has_uidplus = connection.can(Feature::UidPlus);
+    for (step, number) in (0..5).zip([2, 3, 4, 5, 6]) {
+        // This connection saw it, and nobody told it that it went. Without `UIDPLUS` it can only be marked, and then it is there.
+        let taken = other
+            .move_messages(folder, &uids([number]), &to)
+            .await
+            .unwrap();
+        assert_eq!(taken.done.len(), 1);
+        let is_there = other
+            .list_uids(folder)
+            .await
+            .unwrap()
+            .contains(common::uid(number));
+        assert_eq!(is_there, !has_uidplus && !connection.can(Feature::Move));
+        if is_there {
+            continue;
+        }
+        let both = uids([1, number]);
+        let one = uids([number]);
+        let (done, gone) = match step {
+            0 => {
+                let acted = connection
+                    .change_flags(folder, &both, &[Flag::Flagged], true)
+                    .await
+                    .unwrap();
+                assert_eq!(acted.done, uids([1]));
+                (0, acted.gone)
+            }
+            1 => {
+                // One that is there goes with it.
+                let two = uids([number, 7]);
+                let moved = connection.move_messages(folder, &two, &to).await.unwrap();
+                assert!(moved.left.is_empty() && moved.error.is_none(), "{moved:?}");
+                (moved.done.len() - 1, moved.gone.union(&moved.unknown))
+            }
+            2 => {
+                let moved = connection.copy_messages(folder, &one, &to).await.unwrap();
+                (moved.done.len(), moved.gone.union(&moved.unknown))
+            }
+            3 => {
+                let acted = connection.finish_move(folder, &one).await.unwrap();
+                (usize::try_from(acted.done.len()).unwrap(), acted.gone)
+            }
+            _ if has_uidplus => {
+                let acted = connection.delete_for_good(folder, &one).await.unwrap();
+                (usize::try_from(acted.done.len()).unwrap(), acted.gone)
+            }
+            _ => continue,
+        };
+        assert_eq!((done, gone), (0, one), "step {step}");
+    }
+    for name in [&from, &to] {
+        connection.delete_folder(name).await.unwrap();
+    }
+}
+
+/// A configuration that does not do what its name says would test the same thing twice: `IMAP4rev2` alone brings `MOVE` and
+/// `UIDPLUS` back.
+#[tokio::test]
+#[ignore = "needs a Dovecot on this computer: tests/dovecot/run.sh"]
+async fn the_server_is_the_one_that_was_asked_for() {
+    let connection = connect().await;
+    let can = [
+        Feature::QResync,
+        Feature::CondStore,
+        Feature::Move,
+        Feature::UidPlus,
+    ]
+    .map(|feature| connection.can(feature));
+    let wanted = match std::env::var("MY_MAIL_DOVECOT").unwrap().as_str() {
+        "everything" => [true; 4],
+        "no-qresync" => [false, true, true, true],
+        "no-condstore" => [false, false, false, true],
+        "no-uidplus" => [true, true, false, false],
+        other => panic!("{other}"),
+    };
+    assert_eq!(can, wanted);
+}

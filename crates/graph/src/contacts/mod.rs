@@ -19,6 +19,8 @@ mod range;
 mod record;
 mod write;
 
+#[cfg(test)]
+pub(crate) use record::parse_contact;
 #[cfg(feature = "fuzzing")]
 pub(crate) use {directory::parse_person, range::parse_change};
 

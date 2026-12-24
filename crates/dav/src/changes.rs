@@ -36,6 +36,8 @@ const MAX_PARTS: usize = 1000;
 const PORTION: usize = 200;
 /// How many are asked about one by one in one round.
 const MAX_SINGLE: usize = 100;
+/// After so many the server fails with, the rest stays open.
+const MAX_FAILED: usize = 20;
 
 /// What is known of a calendar or address book: every address with the version it was listed with
 /// ([`Item::listed`](crate::Item::listed)), those that could not be read too.
@@ -364,18 +366,21 @@ impl Dav {
                         }
                     }
                 }
-                Err(
-                    error
-                    @ (DavError::Offline(_) | DavError::Busy { .. } | DavError::SignInRefused),
-                ) => return Err(error),
-                Err(_) => {}
+                // One of them can be the reason: each is asked about by itself.
+                Err(error) => self.is_only_there(at, error).await?,
             }
             single.extend(open);
         }
         *doubtful += single.len().saturating_sub(MAX_SINGLE);
         let mut away = Vec::new();
+        let mut failed = 0;
         for href in single.into_iter().take(MAX_SINGLE) {
+            if failed == MAX_FAILED {
+                *doubtful += 1;
+                continue;
+            }
             let call = Call::new("PROPFIND", href.url())
+                .lone()
                 .depth("0")
                 .xml(xml::document("D:propfind", "<D:prop><D:getetag/></D:prop>"));
             match self.listing(call).await {
@@ -392,11 +397,11 @@ impl Dav {
                     _ => *doubtful += 1,
                 },
                 Err(DavError::NotFound) => away.push(href),
-                Err(
-                    error
-                    @ (DavError::Offline(_) | DavError::Busy { .. } | DavError::SignInRefused),
-                ) => return Err(error),
-                Err(_) => *doubtful += 1,
+                Err(error) => {
+                    self.is_only_there(at, error).await?;
+                    failed += 1;
+                    *doubtful += 1;
+                }
             }
         }
         if away.is_empty() {
@@ -415,6 +420,17 @@ impl Dav {
             Err(_) => *doubtful += away.len(),
         }
         Ok(())
+    }
+
+    /// After an error with single events or contacts: is it about them alone, or does nothing work?
+    ///
+    /// # Errors
+    /// The same error, when the calendar itself doesn't answer either.
+    pub(crate) async fn is_only_there(&self, at: &Collection, error: DavError) -> Result<()> {
+        match self.look_at(&at.href).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(error),
+        }
     }
 
     /// Every address in the collection `at`, as it lists them now.
@@ -474,6 +490,7 @@ impl Dav {
         };
         let hrefs = xml::hrefs(hrefs);
         let call = Call::new("REPORT", at.href.url())
+            .lone()
             .depth("1")
             .xml(xml::document(
                 root,

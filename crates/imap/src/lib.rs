@@ -28,12 +28,14 @@ mod changes;
 mod client;
 mod command;
 mod connection;
+mod copy;
 mod error;
 mod folders;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
 mod idle;
 mod lexer;
+mod marks;
 mod mutf7;
 mod response;
 mod scan;

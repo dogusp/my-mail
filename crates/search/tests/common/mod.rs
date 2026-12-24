@@ -62,10 +62,12 @@ pub(crate) fn account(number: u8, name: &str, address: &str, removal_pending: bo
         identity: IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: ObjectId::from_bytes(object).unwrap(),
-        },
+        }
+        .into(),
         address: address.parse().unwrap(),
         display_name: DisplayName::new(name),
         registration: AppRegistration::MyMail,
+        access: my_mail_model::MailAccess::Graph,
         added_at: Timestamp::from_unix_millis(0),
         position: u32::from(number),
         removal_pending,

@@ -5,8 +5,8 @@ use std::io::{self, ErrorKind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use my_mail_graph::{DownloadError, GraphClient, MessageId};
 use my_mail_model::ServerId;
+use my_mail_provider::{Client, DownloadError};
 use tokio::io::AsyncWrite;
 
 use super::view::{MessageSource, Problem};
@@ -50,18 +50,17 @@ impl AsyncWrite for Start {
 
 /// Reads the source of `message`.
 pub(super) async fn read<M: Mailbox>(
-    client: &GraphClient<M>,
+    client: &Client<M>,
     message: &ServerId,
 ) -> Result<MessageSource, Problem> {
-    let id = MessageId::from_stored(message.as_str()).ok_or_else(Problem::not_found)?;
     let mut start = Start::default();
     let done = client
-        .download_message(&id, &mut start, u64::MAX, |_| {})
+        .download(message, None, &mut start, u64::MAX, |_| {})
         .await;
     match done {
         Ok(_) => {}
         Err(_) if start.full => {}
-        Err(DownloadError::Graph(error)) => return Err(Problem::from_graph(&error)),
+        Err(DownloadError::Provider(error)) => return Err(Problem::from_provider(&error)),
         // Nothing else fails: the memory takes what comes, and any size is accepted.
         Err(_) => return Err(Problem::not_found()),
     }

@@ -22,7 +22,7 @@ pub enum Connectivity {
 pub enum Notice {
     /// The account's folders changed.
     Folders(FolderChanges),
-    /// Messages of a folder changed.
+    /// Messages of a folder changed, or of a mailbox that is followed as a whole.
     Messages(MessageChanges),
     /// The account's own addresses were read again: the "To me" filter may match other messages.
     Addresses,
@@ -57,20 +57,21 @@ pub struct FolderChanges {
 /// Which messages a page changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageChanges {
-    /// The folder the page was of.
-    pub folder: FolderId,
-    /// New messages in it.
+    /// The folder the page was of. Where a mailbox is followed as a whole, every folder whose list may show something else,
+    /// and which message is in which of them is not said.
+    pub folders: Vec<FolderId>,
+    /// New messages.
     pub added: Vec<MessageId>,
     /// Messages written again, those moved into it among them.
     pub changed: Vec<MessageId>,
-    /// Messages no longer in it.
+    /// Messages no longer there.
     pub removed: Vec<MessageId>,
     /// Other folders that lost messages to it.
     pub moved_from: Vec<FolderId>,
-    /// Whether the page was of the folder's first load or of a pass started over: then what is new
+    /// Whether the page was of the first load or of a pass started over: then what is new
     /// here may be old mail, and nobody is told that it came in.
     pub in_full_pass: bool,
-    /// Whether the folder is now stored in full (the page ended its first pass, or a pass started
+    /// Whether the folder, or the mailbox, is now stored in full (the page ended its first pass, or a pass started
     /// over).
     pub completed: bool,
 }
@@ -133,6 +134,15 @@ pub enum ProblemKind {
     MailboxUnavailable,
     /// The organisation or the granted permissions do not allow reading the mail.
     AccessDenied,
+    /// The sign-in did not include the permission for the mail: a new one has to ask for it.
+    PermissionMissing,
+    /// The interface my-mail uses is switched off in the user's own project at the provider.
+    ApiDisabled,
+    /// The server's name leads into the network the computer is in, where my-mail does not go on a name's word. It is
+    /// tried again as when offline: in another network it leads elsewhere.
+    PrivateServer,
+    /// No secure connection could be made. Nothing was sent.
+    NotSecure,
     /// The mailbox is over its quota.
     QuotaExceeded,
     /// The keyring is locked, so the sign-in in it cannot be read. The engine does not try again
@@ -143,7 +153,7 @@ pub enum ProblemKind {
     Token,
     /// The mail could not be stored on this computer (a full disk, a damaged database).
     Storage,
-    /// Anything else: an answer that makes no sense, a TLS failure.
+    /// Anything else: an answer that makes no sense.
     Unexpected,
 }
 

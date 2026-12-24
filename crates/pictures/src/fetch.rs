@@ -280,7 +280,11 @@ impl Asked {
                 .cloned()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)),
             // Port 0: the client puts the address's own in its place.
-            Names::System => Ok(tokio::net::lookup_host((name, 0)).await?.collect()),
+            Names::System => {
+                #[cfg(feature = "test-endpoints")]
+                my_mail_auth::guard::local_name(name)?;
+                Ok(tokio::net::lookup_host((name, 0)).await?.collect())
+            }
         }
     }
 }

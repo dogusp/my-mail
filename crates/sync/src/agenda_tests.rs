@@ -18,7 +18,7 @@ fn id(n: i64) -> FolderId {
 fn listed(n: i64, role: FolderRole, whole: bool) -> Listed {
     Listed {
         id: id(n),
-        server: graph::FolderId::from_stored(&format!("f{n}")).unwrap(),
+        server: format!("f{n}").parse().unwrap(),
         role,
         unread: 0,
         total: 10,
@@ -33,7 +33,7 @@ fn listed(n: i64, role: FolderRole, whole: bool) -> Listed {
 fn job(n: i64) -> Job {
     Job::Messages {
         folder: id(n),
-        server: graph::FolderId::from_stored(&format!("f{n}")).unwrap(),
+        server: format!("f{n}").parse().unwrap(),
     }
 }
 
@@ -44,7 +44,7 @@ fn details() -> String {
 impl Table {
     fn new() -> Self {
         Self {
-            agenda: Agenda::new(SyncConfig::default(), None),
+            agenda: Agenda::new(SyncConfig::default(), SyncScope::Folder, None),
             now: Now {
                 at: Instant::now(),
                 wall: Timestamp::from_unix_millis(1_000_000),
@@ -122,9 +122,12 @@ impl Table {
     /// The folder list as it was.
     fn same_folders(&self) -> Vec<Listed> {
         let listed = |item: &Item| Listed {
-            id: item.id,
-            server: item.server.clone(),
-            role: item.role,
+            id: item.holds[0].0,
+            server: match &item.job {
+                Job::Messages { server, .. } => server.clone(),
+                job => panic!("{job:?} is of no folder"),
+            },
+            role: item.holds[0].1,
             unread: item.unread,
             total: item.total,
             stored: item.stored,
@@ -389,6 +392,28 @@ fn a_failing_folder_waits_alone_and_a_failing_server_holds_the_account() {
     assert!(table.wait().unwrap() >= 15 * SECOND, "three in a row");
 }
 
+/// The server fails one folder once: that is no problem yet, but the account is not said to be up to date as of now.
+#[test]
+fn a_watched_folder_that_could_not_be_read_is_not_up_to_date() {
+    let failing = || Fault::Failing { details: details() };
+    for (which, is_told) in [(job(1), true), (Job::Folders, true), (job(3), false)] {
+        let mut table = Table::settled();
+        let before = table.agenda.status(table.now).synced_at;
+        table.pass(60 * SECOND);
+        table.agenda.refresh();
+        table.fails(&which, failing());
+        table.order();
+        let status = table.agenda.status(table.now);
+        assert_eq!(status.activity, Activity::UpToDate, "it may be passing");
+        assert_eq!(status.synced_at == before, is_told, "{which:?}");
+        // The next try succeeds.
+        table.pass(60 * SECOND);
+        table.order();
+        let status = table.agenda.status(table.now);
+        assert_eq!(status.synced_at, Some(table.now.wall), "{which:?}");
+    }
+}
+
 #[test]
 fn what_is_wrong_with_the_account_holds_everything_until_it_is_tried_again() {
     let mut table = Table::settled();
@@ -504,8 +529,12 @@ fn a_mailbox_without_folders_is_loaded_at_once() {
 #[test]
 fn an_earlier_run_is_gone_on_with() {
     let mut table = Table::new();
-    table.agenda = Agenda::new(SyncConfig::default(), Some(table.now.wall));
-    table.agenda.restore(vec![
+    table.agenda = Agenda::new(
+        SyncConfig::default(),
+        SyncScope::Folder,
+        Some(table.now.wall),
+    );
+    table.agenda.restore(&[
         listed(1, FolderRole::Inbox, true),
         listed(2, FolderRole::SentItems, false),
     ]);
@@ -517,9 +546,7 @@ fn an_earlier_run_is_gone_on_with() {
     assert_eq!(table.turn(), Turn::Do(job(1)));
 
     let mut table = Table::new();
-    table
-        .agenda
-        .restore(vec![listed(1, FolderRole::Inbox, true)]);
+    table.agenda.restore(&[listed(1, FolderRole::Inbox, true)]);
     assert_eq!(table.agenda.status(table.now).first_load, None);
 }
 
@@ -641,10 +668,10 @@ fn up_to_date_is_not_said_before_the_first_look() {
     let before = table.agenda.status(table.now).synced_at;
     let clock = table.now.after(SECOND * 3600);
     let mut table = Table {
-        agenda: Agenda::new(SyncConfig::default(), before),
+        agenda: Agenda::new(SyncConfig::default(), SyncScope::Folder, before),
         now: clock,
     };
-    table.agenda.restore(stored);
+    table.agenda.restore(&stored);
     let status = table.agenda.status(table.now);
     assert_eq!(
         (status.activity, status.synced_at),
@@ -972,4 +999,230 @@ fn a_write_does_not_shorten_the_wait_after_a_failure() {
     assert_eq!(table.wait(), None);
     table.agenda.network(Connectivity::Online, table.now);
     assert!(table.order().contains(&job(2)));
+}
+
+#[test]
+fn a_server_in_this_network_is_tried_again_as_when_offline() {
+    let mut table = Table::settled();
+    table.pass(30 * SECOND);
+    let private = || Fault::PrivateServer { details: details() };
+    table.fails(&job(1), private());
+    let wait = table.wait().unwrap();
+    assert!(wait <= 5 * SECOND, "{wait:?}");
+    assert_eq!(
+        table.activity(),
+        Activity::Problem {
+            kind: ProblemKind::PrivateServer,
+            details: details(),
+            retry_at: Some(table.now.after(wait).wall),
+        }
+    );
+    table.pass(wait);
+    assert_eq!(table.turn(), Turn::Do(job(1)));
+
+    // Another network: tried at once.
+    table.fails(&job(1), private());
+    table.agenda.network(Connectivity::Offline, table.now);
+    assert_eq!(table.activity(), Activity::Offline { retry_at: None });
+    table.fails(&job(1), private());
+    table.agenda.network(Connectivity::Online, table.now);
+    assert_eq!(table.order(), [Job::Folders, job(1)]);
+    assert_eq!(table.activity(), Activity::UpToDate);
+}
+
+// ----- A mailbox with one cursor -----
+
+/// The Inbox (1), Sent Items (2), Drafts (3) and a folder (4), with what is stored of them.
+fn of_mailbox(whole: bool, started: bool) -> Vec<Listed> {
+    [
+        FolderRole::Inbox,
+        FolderRole::SentItems,
+        FolderRole::Drafts,
+        FolderRole::Regular,
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(role, n)| Listed {
+        stored: Stored {
+            whole,
+            started,
+            messages: 2,
+        },
+        ..listed(n, role, whole)
+    })
+    .collect()
+}
+
+fn by_mailbox() -> Table {
+    Table {
+        agenda: Agenda::new(SyncConfig::default(), SyncScope::Mailbox, None),
+        ..Table::new()
+    }
+}
+
+/// All of it stored and just checked.
+fn settled_mailbox() -> Table {
+    let mut table = by_mailbox();
+    table.agenda.restore(&of_mailbox(true, true));
+    while let Turn::Do(job) = table.turn() {
+        let outcome = match job {
+            Job::Folders => Outcome::Folders(of_mailbox(true, true)),
+            _ => page(false),
+        };
+        table.done(&job, outcome);
+    }
+    assert_eq!(table.activity(), Activity::UpToDate);
+    table
+}
+
+#[test]
+fn a_mailbox_with_one_cursor_is_read_once_and_not_for_each_folder() {
+    let mut table = by_mailbox();
+    assert_eq!(table.turn(), Turn::Do(Job::Folders));
+    table.done(&Job::Folders, Outcome::Folders(of_mailbox(false, false)));
+    let progress = |table: &Table| table.agenda.status(table.now).first_load;
+    assert_eq!(
+        progress(&table),
+        Some(FirstLoad {
+            folders_done: 0,
+            folders: 4,
+            messages_done: 8,
+            messages: 40,
+        })
+    );
+    // What an earlier run left to send goes first, then all of the mailbox, then the small things.
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+    table.done(&Job::Changes, Outcome::NothingToSend(None));
+    for more in [true, true, false] {
+        assert_eq!(table.turn(), Turn::Do(Job::Mailbox));
+        assert_eq!(table.activity(), Activity::Syncing);
+        table.done(&Job::Mailbox, page(more));
+    }
+    assert_eq!(progress(&table), None);
+    assert_eq!(table.turn(), Turn::Do(Job::Addresses));
+    table.done(&Job::Addresses, Outcome::Addresses);
+    assert_eq!(table.turn(), Turn::Do(Job::Categories));
+    table.done(&Job::Categories, Outcome::Categories);
+    assert_eq!(table.wait(), Some(SyncConfig::default().watched_every));
+}
+
+#[test]
+fn a_mailbox_with_one_cursor_is_looked_at_as_often_as_the_inbox() {
+    let mut table = settled_mailbox();
+    table.pass(SyncConfig::default().watched_every);
+    // Before what the user changed, as the Inbox is.
+    table.agenda.changed();
+    assert_eq!(table.turn(), Turn::Do(Job::Mailbox));
+    table.done(&Job::Mailbox, page(false));
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+}
+
+#[test]
+fn whatever_happens_in_a_folder_the_mailbox_is_looked_at() {
+    let looks = |table: &mut Table| {
+        assert_eq!(table.turn(), Turn::Do(Job::Mailbox));
+        table.done(&Job::Mailbox, page(false));
+    };
+    let mut table = settled_mailbox();
+    table.pass(SECOND * 10);
+    for scope in [ListScope::Folder(id(4)), ListScope::Drafts] {
+        table.agenda.open(Some(scope), table.now);
+        looks(&mut table);
+        // It was looked at just now.
+        table.agenda.open(Some(scope), table.now);
+        assert!(table.wait().is_some());
+        table.pass(SECOND * 10);
+    }
+    table.agenda.open(None, table.now);
+    table.agenda.wrote(&[FolderRole::SentItems], table.now);
+    looks(&mut table);
+    // Nobody has this role here.
+    let mut table = settled_mailbox();
+    table.agenda.wrote(&[FolderRole::JunkEmail], table.now);
+    assert!(table.wait().is_some());
+    // The counts of one folder moved.
+    table.pass(SyncConfig::default().folders_every);
+    let mut folders = of_mailbox(true, true);
+    folders[3].total += 1;
+    table.done(&Job::Mailbox, page(false));
+    assert_eq!(table.turn(), Turn::Do(Job::Folders));
+    table.done(&Job::Folders, Outcome::Folders(folders));
+    looks(&mut table);
+}
+
+#[test]
+fn what_is_wrong_with_a_mailbox_is_said_and_starting_over_is_not() {
+    let mut table = settled_mailbox();
+    table.pass(SyncConfig::default().watched_every);
+    table.done(&Job::Mailbox, Outcome::Restarted);
+    // At once the first time, and what the user changed goes between the pages.
+    assert_eq!(table.turn(), Turn::Do(Job::Mailbox));
+    table.agenda.changed();
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+    table.done(&Job::Changes, Outcome::NothingToSend(None));
+    assert_eq!(table.agenda.status(table.now).first_load, None);
+    table.fails(
+        &Job::Mailbox,
+        Fault::Job {
+            kind: ProblemKind::AccessDenied,
+            details: details(),
+        },
+    );
+    assert!(matches!(
+        table.activity(),
+        Activity::Problem {
+            kind: ProblemKind::AccessDenied,
+            retry_at: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_mailbox_half_read_in_an_earlier_run_goes_on() {
+    let mut table = by_mailbox();
+    table.agenda.restore(&of_mailbox(false, true));
+    let load = table.agenda.status(table.now).first_load.unwrap();
+    assert_eq!((load.messages_done, load.folders_done), (8, 0));
+    // The folders were removed from the list, and came again: the mailbox is the same one.
+    table.done(&Job::Folders, Outcome::Folders(Vec::new()));
+    table.done(&Job::Folders, Outcome::Folders(of_mailbox(false, false)));
+    let load = table.agenda.status(table.now).first_load.unwrap();
+    assert_eq!((load.messages_done, load.folders), (8, 4));
+}
+
+// ----- What the server says by itself -----
+
+#[test]
+fn what_the_server_says_is_looked_at_at_once() {
+    let server = |n: i64| -> ServerId { format!("f{n}").parse().unwrap() };
+    let mut table = Table::settled();
+    table.agenda.heard(&[server(3)], false, table.now);
+    assert_eq!(table.turn(), Turn::Do(job(3)));
+    // Said again while it is being looked at: the look may have been too early.
+    table.agenda.started(job(3), table.now);
+    table.agenda.heard(&[server(3)], true, table.now);
+    table.agenda.finished(&job(3), page(false), table.now);
+    assert_eq!(table.turn(), Turn::Do(Job::Folders));
+    let folders = table.same_folders();
+    table.done(&Job::Folders, Outcome::Folders(folders));
+    assert_eq!(table.turn(), Turn::Do(job(3)));
+    table.done(&job(3), page(false));
+    assert!(table.wait().is_some());
+    // A folder nobody knows, and a wait that still holds.
+    table.agenda.heard(&[server(9)], false, table.now);
+    assert!(table.wait().is_some());
+    table.pass(SyncConfig::default().watched_every);
+    table.fails(
+        &job(1),
+        Fault::Busy {
+            wait: Some(SECOND * 100),
+        },
+    );
+    table.agenda.heard(&[server(1)], true, table.now);
+    assert!(table.wait().is_some_and(|wait| wait >= SECOND * 100));
+
+    let mut table = settled_mailbox();
+    table.agenda.heard(&[server(2)], false, table.now);
+    assert_eq!(table.turn(), Turn::Do(Job::Mailbox));
 }

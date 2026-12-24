@@ -243,11 +243,23 @@ impl Contact {
             return;
         }
         match date {
-            None => self.component.remove(name),
+            None => {
+                let all = self.component.properties_mut();
+                if let Some(at) = all.iter().position(|one| one.is(name)) {
+                    all.remove(at);
+                }
+            }
             Some(date) => {
-                let mut property = Property::raw(name, "");
-                write_date(&mut property, date, self.version());
-                self.component.set(property);
+                let version = self.version();
+                let all = self.component.properties_mut();
+                // The same day in another calendar or script (`ALTID`) stays.
+                if let Some(property) = all.iter_mut().find(|one| one.is(name)) {
+                    write_date(property, date, version);
+                } else {
+                    let mut property = Property::raw(name, "");
+                    write_date(&mut property, date, version);
+                    all.push(property);
+                }
             }
         }
     }

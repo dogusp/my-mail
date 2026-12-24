@@ -9,6 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use my_mail_auth::AccessToken;
 use my_mail_model::Timestamp;
+use my_mail_web::{Jitter, RetryPolicy};
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
@@ -22,7 +23,7 @@ use crate::budget::{Budget, Limiter, Priority, QuotaBudget};
 use crate::error::{GmailError, Limit, ServiceError};
 use crate::large_field::LargeField;
 use crate::multipart::{self, BatchAnswer, BatchRequest, MAX_BATCH};
-use crate::retry::{self, RetryPolicy};
+use crate::retry;
 use crate::tokens::AccessTokens;
 
 /// The largest ordinary answer read. A message whose body is in the answer is the largest of them:
@@ -73,7 +74,7 @@ impl Default for GmailConfig {
             connect_timeout: Duration::from_secs(15),
             request_timeout: Duration::from_mins(1),
             upload_timeout: Duration::from_mins(5),
-            retry: RetryPolicy::default(),
+            retry: retry::POLICY,
             budget: QuotaBudget::default(),
             max_concurrent_requests: 4,
             batch_size: 25,
@@ -493,7 +494,7 @@ impl<T: AccessTokens> GmailClient<T> {
         if !throttled && !failed {
             return Err(sorted());
         }
-        let backoff = policy.backoff(retry, retry::jitter());
+        let backoff = policy.backoff(retry, Jitter::Longer);
         let wait = retry_after.map_or(backoff, |asked| asked.max(backoff));
         if throttled || retry_after.is_some() {
             self.inner.limiter.pause(wait);

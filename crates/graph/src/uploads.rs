@@ -692,7 +692,7 @@ impl<T: AccessTokens> GraphClient<T> {
                 }
             };
             drop(slot);
-            let backoff = policy.backoff(retry, retry::jitter());
+            let backoff = retry::backoff(&policy, retry);
             let wait = asked.map_or(backoff, |asked| asked.max(backoff));
             if retry >= policy.max_retries || wait > policy.max_delay {
                 return Err(doubted(error, in_doubt));

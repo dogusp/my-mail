@@ -9,11 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use futures_util::{StreamExt as _, stream};
-use my_mail_graph::{
-    AttachmentId, BodyContent, GraphClient, GraphError, MessageId as GraphMessageId,
-};
 use my_mail_model::{Account, AccountKind, MessageId, ServerId};
 use my_mail_pictures::{MAX_PICTURE_BYTES, Picture, PictureRoom};
+use my_mail_provider::{Body, Client, ErrorKind, ProviderError};
 use my_mail_sanitize::{Policy, RemoteContent, Sanitized, draws, sanitize};
 use my_mail_store::{
     AttachmentKind, AttachmentRecord, BodyKind, Keeping, KeptBody, MessageToRead, Store, StoreError,
@@ -31,9 +29,6 @@ use crate::mail::Mailbox;
 
 /// The most bytes of inline pictures one message shows.
 const MAX_PARTS_BYTES: usize = 64 * 1024 * 1024;
-
-/// The most attached items whose kind is asked for, a request each.
-const MAX_ITEMS: usize = 20;
 
 /// How many pictures of a message are fetched at a time; the client holds the limit for its mailbox.
 const PICTURES_AT_A_TIME: usize = 4;
@@ -96,7 +91,7 @@ impl Locks {
 /// Reads messages of one account.
 pub(super) struct Reader<M> {
     pub(super) store: Store,
-    pub(super) client: GraphClient<M>,
+    pub(super) client: Client<M>,
     pub(super) mailbox: M,
     pub(super) locks: Locks,
     /// Where it reports; `None` when a message is only fetched ahead.
@@ -113,13 +108,13 @@ enum Fetched {
 }
 
 enum Failure {
-    Graph(GraphError),
+    Provider(ProviderError),
     Store(StoreError),
 }
 
-impl From<GraphError> for Failure {
-    fn from(error: GraphError) -> Self {
-        Self::Graph(error)
+impl From<ProviderError> for Failure {
+    fn from(error: ProviderError) -> Self {
+        Self::Provider(error)
     }
 }
 
@@ -132,7 +127,7 @@ impl From<StoreError> for Failure {
 impl Failure {
     fn problem(&self) -> Problem {
         match self {
-            Self::Graph(error) => Problem::from_graph(error),
+            Self::Provider(error) => Problem::from_provider(error),
             Self::Store(error) => Problem::from_store(error),
         }
     }
@@ -211,7 +206,7 @@ impl<M: Mailbox> Reader<M> {
             }
             Err(failure) => {
                 let problem = failure.problem();
-                if let Failure::Graph(error) = &failure
+                if let Failure::Provider(error) = &failure
                     && problem.reason == ProblemReason::SignInAgain
                 {
                     // The account's row says so at once, with what the next sign-in has to ask for.
@@ -246,48 +241,26 @@ impl<M: Mailbox> Reader<M> {
         let Some(now) = self.store.message_to_read(id).await? else {
             return Ok(Fetched::Gone);
         };
-        let Some(server_id) = GraphMessageId::from_stored(now.message.server_id.as_str()) else {
-            return Ok(Fetched::Gone);
-        };
+        let server_id = &now.message.server_id;
         // The files are asked for whatever the message says: Microsoft does not count those that call
         // themselves part of the text, and the text need not show them. What is kept as "no files"
         // has none, for a forward and for "Save all" too.
         let (answer, attachments) = tokio::join!(
-            self.client.message_body(&server_id),
-            self.attachments(&server_id)
+            self.client.body(server_id),
+            self.client.attachments(server_id)
         );
         let Some(answer) = answer? else {
             return Ok(Fetched::Gone);
         };
-        let (kind, content) = match answer.content {
-            BodyContent::Html(html) => (BodyKind::Html, html),
-            BodyContent::Text(text) => (BodyKind::Text, text),
-        };
         let (attachments, problem) = match attachments {
             Ok(attachments) => (attachments, None),
-            Err(GraphError::NotFound(_)) => return Ok(Fetched::Gone),
-            Err(error) => (Vec::new(), Some(Problem::from_graph(&error))),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Fetched::Gone),
+            Err(error) => (Vec::new(), Some(Problem::from_provider(&error))),
         };
-        let people = |people: Vec<my_mail_graph::Mailbox>| -> Vec<my_mail_model::Mailbox> {
-            people
-                .into_iter()
-                .map(|person| my_mail_model::Mailbox {
-                    name: my_mail_model::DisplayName::new(&person.name),
-                    address: my_mail_model::ClaimedAddress::new(&person.address),
-                })
-                .collect()
-        };
-        let body = Arc::new(KeptBody {
-            kind,
-            content,
-            reply_to: people(answer.reply_to),
-            bcc: people(answer.bcc),
-            web_link: answer.web_link.map(String::from),
-            attachments,
-            meeting: None,
-        });
-        // Without its attachments it is not whole: it is shown, and asked for again next time.
-        if problem.is_none() {
+        let is_whole = answer.is_whole;
+        let body = Arc::new(to_show(answer, attachments));
+        // Without its attachments or the rest of its text it is not whole: it is shown, and asked for again next time.
+        if problem.is_none() && is_whole {
             match self
                 .store
                 .keep_body(id, now.revision, Arc::clone(&body))
@@ -300,48 +273,6 @@ impl<M: Mailbox> Reader<M> {
             }
         }
         Ok(Fetched::Body(body, problem))
-    }
-
-    async fn attachments(
-        &self,
-        message: &GraphMessageId,
-    ) -> Result<Vec<AttachmentRecord>, GraphError> {
-        let mut records = Vec::new();
-        let mut items = 0;
-        for attachment in self.client.attachments(message).await? {
-            let Ok(server_id) = attachment.id.as_str().parse::<ServerId>() else {
-                tracing::warn!("an attachment's id cannot be used; it is left out");
-                continue;
-            };
-            let mut file_name = attachment.file_name();
-            if attachment.kind == my_mail_graph::AttachmentKind::Item && items < MAX_ITEMS {
-                items += 1;
-                // Only its name depends on it: a message's when it cannot be had.
-                match self.client.attached_item(message, &attachment.id).await {
-                    Ok(Some(item)) => file_name = item.file_name(&attachment),
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::debug!(kind = ?error.kind(), "what is attached is unknown");
-                    }
-                }
-            }
-            records.push(AttachmentRecord {
-                server_id,
-                kind: match attachment.kind {
-                    my_mail_graph::AttachmentKind::File => AttachmentKind::File,
-                    my_mail_graph::AttachmentKind::Item => AttachmentKind::Item,
-                    my_mail_graph::AttachmentKind::Link => AttachmentKind::Link,
-                    my_mail_graph::AttachmentKind::Other => AttachmentKind::Other,
-                },
-                name: attachment.name,
-                file_name,
-                media_type: attachment.media_type,
-                size: attachment.size,
-                is_inline: attachment.is_inline,
-                content_id: attachment.content_id,
-            });
-        }
-        Ok(records)
     }
 
     /// Shows a body: made safe first, then with its pictures.
@@ -449,19 +380,13 @@ impl<M: Mailbox> Reader<M> {
         parts: &mut HashMap<String, Picture>,
     ) -> bool {
         let id = job.message.message.id;
-        let Some(message) = GraphMessageId::from_stored(job.message.message.server_id.as_str())
-        else {
-            return false;
-        };
+        let message = &job.message.message.server_id;
         let mut left_out = false;
         let mut fetching = stream::iter(missing)
-            .map(|(content_id, record)| {
-                let message = &message;
-                async move {
-                    let bytes = self.fetch_part(message, &record).await?;
-                    let kept = Arc::new(bytes.clone());
-                    Some((content_id, record, kept, read(bytes).await?))
-                }
+            .map(|(content_id, record)| async move {
+                let bytes = self.fetch_part(message, &record).await?;
+                let kept = Arc::new(bytes.clone());
+                Some((content_id, record, kept, read(bytes).await?))
             })
             .buffer_unordered(PICTURES_AT_A_TIME);
         while let Some(got) = fetching.next().await {
@@ -481,17 +406,12 @@ impl<M: Mailbox> Reader<M> {
         left_out
     }
 
-    async fn fetch_part(
-        &self,
-        message: &GraphMessageId,
-        record: &AttachmentRecord,
-    ) -> Option<Vec<u8>> {
-        let attachment = AttachmentId::from_stored(record.server_id.as_str())?;
+    async fn fetch_part(&self, message: &ServerId, record: &AttachmentRecord) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         let limit = MAX_PICTURE_BYTES as u64;
         let got = self
             .client
-            .download_attachment(message, &attachment, &mut bytes, limit, |_| {})
+            .download(message, Some(&record.server_id), &mut bytes, limit, |_| {})
             .await;
         match got {
             Ok(_) => Some(bytes),
@@ -518,8 +438,9 @@ impl<M: Mailbox> Reader<M> {
         let message = &job.message.message;
         // Somebody's answer may propose another time, which only its own properties say.
         message.meeting?;
-        let server_id = GraphMessageId::from_stored(message.server_id.as_str())?;
-        let answer = match self.client.meeting_message(&server_id).await {
+        let server_id = my_mail_graph::MessageId::from_stored(message.server_id.as_str())?;
+        let calendar = self.client.calendar()?;
+        let answer = match calendar.meeting_message(&server_id).await {
             Ok(answer) => answer?,
             Err(error) => {
                 tracing::debug!(kind = ?error.kind(), "an invitation could not be read");
@@ -529,14 +450,14 @@ impl<M: Mailbox> Reader<M> {
         let new = Meeting::of(&answer, message.subject.as_str())?.following(old.as_ref());
         // Microsoft has proposals for accounts of work and school only.
         let account = self.store.account(message.account).await;
-        let personal = |account: Account| account.kind() == AccountKind::Personal;
-        let new = if account.ok().flatten().is_none_or(personal) {
+        let without = |account: Account| account.kind() != AccountKind::WorkOrSchool;
+        let new = if account.ok().flatten().is_none_or(without) {
             new.without_proposals()
         } else {
             new
         };
         if self.hub.is_some() {
-            let availability = meeting::availability(&self.client, &new).await;
+            let availability = meeting::availability(calendar, &new).await;
             self.tell(message.id, Told::Meeting(new.clone(), availability));
         }
         (old.as_ref() != Some(&new)).then_some(new)
@@ -656,5 +577,57 @@ async fn read(bytes: Vec<u8>) -> Option<Picture> {
             tracing::debug!(%error, "a part of a message is not shown as a picture");
             None
         }
+    }
+}
+
+/// Stands above a text of which the server gives only the beginning, in words of ours.
+const NOT_ALL: &str =
+    "[The mail server sent only part of this message. Open it again to try once more.]";
+
+/// What a provider answered, as it is shown and kept.
+fn to_show(answer: Body, attachments: Vec<AttachmentRecord>) -> KeptBody {
+    let content = match answer.kind {
+        _ if answer.is_whole => answer.content,
+        // Above it: what a text that ends in the middle leaves open would swallow anything below.
+        BodyKind::Html => format!("<p>{NOT_ALL}</p>{}", answer.content),
+        BodyKind::Text => format!("{NOT_ALL}\n\n{}", answer.content),
+    };
+    KeptBody {
+        kind: answer.kind,
+        content,
+        reply_to: answer.reply_to,
+        bcc: answer.bcc,
+        web_link: answer.web_link,
+        attachments,
+        meeting: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_that_is_not_all_says_so_above() {
+        let shown = |kind, content: &str, is_whole| {
+            let answer = Body {
+                kind,
+                content: content.to_owned(),
+                reply_to: Vec::new(),
+                bcc: Vec::new(),
+                web_link: None,
+                is_whole,
+            };
+            to_show(answer, Vec::new()).content
+        };
+        assert_eq!(shown(BodyKind::Text, "Words", true), "Words");
+        assert_eq!(
+            shown(BodyKind::Text, "Words", false),
+            format!("{NOT_ALL}\n\nWords")
+        );
+        assert_eq!(
+            shown(BodyKind::Html, "<div style=\"", false),
+            format!("<p>{NOT_ALL}</p><div style=\"")
+        );
     }
 }

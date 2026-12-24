@@ -1,0 +1,620 @@
+//! "This one and all later ones" at each of them: what is lost is said before, what was called off stays called off, nothing
+//! is ever missing or there twice, and people hear of it once, whichever call fails.
+
+use my_mail_model::{
+    CutPart, CutPlan, CutSince, CutStart, EventField, EventOutcome, EventSeen, EventWish,
+    EventWork, LinkLoss, NewItemKey, OccurrenceKey, RepeatEnd, RepeatOn, RepeatRule, Telling,
+    Weekday,
+};
+use my_mail_provider::calendar::{Attempt, Refusal};
+
+use crate::world::{BEN, Fake, Mishap, World, at, day, done, hour, key};
+use crate::{ben, titled, weekly, with_series};
+
+fn cut_at() -> OccurrenceKey {
+    key(4, 5, 9)
+}
+
+/// "Stand-up" on six Mondays from 15 March at nine, with Ben. Before 5 April the 22 March is called off and 29 March has
+/// another title; after it 12 April is at eleven and 19 April is called off.
+async fn furnish(world: &mut World) {
+    let says = EventWish {
+        repeats: Some(Some(weekly())),
+        people: Some(vec![ben()]),
+        ..titled("Stand-up")
+    };
+    let made = world.create(hour(3, 15, 9), says, Telling::People).await;
+    done(made.unwrap());
+    world.read().await;
+    for (on, wish) in [
+        (key(3, 29, 9), titled("Long stand-up")),
+        (key(4, 12, 9), at_eleven(4, 12)),
+    ] {
+        let seen = world.seen("Stand-up", Some(on));
+        let changed = world.change(seen, wish, Telling::People).await;
+        done(changed.unwrap());
+    }
+    for on in [key(3, 22, 9), key(4, 19, 9)] {
+        let seen = world.seen("Stand-up", Some(on));
+        done(world.delete(seen, Telling::People).await.unwrap());
+    }
+    world.read().await;
+    assert_eq!(
+        world.agenda_anew().await,
+        [
+            "03-15 09:00 Stand-up",
+            "03-29 09:00 Long stand-up",
+            "04-05 09:00 Stand-up",
+            "04-12 11:00 Stand-up",
+        ],
+        "{}",
+        world.name
+    );
+}
+
+fn at_eleven(month: u8, of: u8) -> EventWish {
+    EventWish {
+        time: Some(hour(month, of, 11)),
+        ..EventWish::default()
+    }
+}
+
+/// From 5 April on at ten, with another title.
+fn wish() -> EventWish {
+    EventWish {
+        time: Some(hour(4, 5, 10)),
+        ..titled("Short stand-up")
+    }
+}
+
+/// What the calendar shows afterwards. A file keeps what differs.
+///
+/// The fake Exchange gives up what was different before the cut too, once the rule changes. Whether the real one does is
+/// said nowhere, so that must not go unsaid: `is_named` looks for it.
+fn expected(world: &World) -> [&'static str; 4] {
+    let is_file = matches!(world.fake, Fake::Dav(_));
+    [
+        "03-15 09:00 Stand-up",
+        if world.is_microsoft() {
+            "03-29 09:00 Stand-up"
+        } else {
+            "03-29 09:00 Long stand-up"
+        },
+        "04-05 10:00 Short stand-up",
+        if is_file {
+            "04-12 11:00 Stand-up"
+        } else {
+            "04-12 10:00 Short stand-up"
+        },
+    ]
+}
+
+/// Whether what was lost before the cut is named, and only that.
+fn is_named(world: &World, since: &CutSince) -> bool {
+    match since {
+        CutSince::These(since) if world.is_microsoft() => {
+            let [lost] = since.put_back.as_slice() else {
+                return false;
+            };
+            lost.key == key(3, 29, 9) && lost.parts.contains(&CutPart::Title)
+        }
+        CutSince::Nothing => !world.is_microsoft(),
+        // Google's meetings are gone after the cut, and nobody can say whether somebody called one off in that moment.
+        _ => matches!(world.fake, Fake::Google(_)),
+    }
+}
+
+async fn plan(world: &World, wish: Option<&EventWish>) -> CutPlan {
+    match world.plan("Stand-up", cut_at(), wish).await.unwrap() {
+        CutStart::Cut(plan) => *plan,
+        other => panic!("{}: {other:?}", world.name),
+    }
+}
+
+fn work(world: &World, wish: EventWish) -> EventWork {
+    EventWork::Cut {
+        seen: world.seen("Stand-up", Some(cut_at())),
+        wish: Box::new(wish),
+        key: NewItemKey::random(at("2027-03-01T08:00:00Z")),
+    }
+}
+
+#[tokio::test]
+async fn what_is_lost_is_said_before_and_nothing_else_is_lost() {
+    for mut world in World::all().await {
+        furnish(&mut world).await;
+        let series = world.shelf.event("Stand-up").event.id.clone();
+        world.ben_accepts(&series);
+        world.read().await;
+        let writes = world.writes();
+        let plan = plan(&world, Some(&wish())).await;
+        assert_eq!(world.writes(), writes, "{}", world.name);
+        assert_eq!(plan.called_off, [key(4, 19, 9)], "{}", world.name);
+        let [answer] = plan.losses.answers.as_slice() else {
+            panic!("{}: {:?}", world.name, plan.losses.answers);
+        };
+        assert_eq!(answer.who.address.as_str(), BEN);
+        assert!(plan.losses.files.is_empty() && plan.losses.online.is_none());
+        if matches!(world.fake, Fake::Dav(_)) {
+            assert_eq!(plan.losses.changed, [], "{}", world.name);
+        } else {
+            let [lost] = plan.losses.changed.as_slice() else {
+                panic!("{}: {:?}", world.name, plan.losses.changed);
+            };
+            assert_eq!(lost.key, key(4, 12, 9), "{}", world.name);
+            assert!(lost.parts.contains(&CutPart::Time), "{}", world.name);
+            assert!(!lost.parts.contains(&CutPart::Title), "{}", world.name);
+        }
+        // Whoever is not invited any more is not asked again.
+        let alone = EventWish {
+            people: Some(Vec::new()),
+            ..wish()
+        };
+        let CutStart::Cut(plan) = world
+            .plan("Stand-up", cut_at(), Some(&alone))
+            .await
+            .unwrap()
+        else {
+            panic!("{}", world.name);
+        };
+        assert_eq!(plan.losses.answers, [], "{}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn a_series_is_cut_and_what_was_called_off_stays_so() {
+    for mut world in World::all().await {
+        furnish(&mut world).await;
+        let told = world.told();
+        let outcome = world
+            .cut("Stand-up", cut_at(), wish(), Telling::People)
+            .await;
+        let EventOutcome::Cut { saved, since } = outcome.unwrap() else {
+            panic!("{}", world.name);
+        };
+        assert!(saved.is_as_wished, "{}", world.name);
+        assert!(is_named(&world, &since), "{}: {since:?}", world.name);
+        // What the call said is what a reading says; Microsoft counts the meetings itself, in the next round.
+        if !world.is_microsoft() {
+            assert_eq!(world.agenda(), expected(&world), "{}", world.name);
+        }
+        assert_eq!(
+            world.agenda_anew().await,
+            expected(&world),
+            "{}",
+            world.name
+        );
+        assert_eq!(world.count(), 2, "{}", world.name);
+        if !matches!(world.name, "a plain server") {
+            assert!(world.told() > told, "{}", world.name);
+        }
+    }
+}
+
+/// The same with a failure at each single call, before and after it is done.
+async fn whichever_call_fails(which: usize) {
+    let mut world = World::gated(which).await;
+    furnish(&mut world).await;
+    let agreed = plan(&world, Some(&wish())).await;
+    let before = (world.requests(), world.told());
+    let work_ = work(&world, wish());
+    let cut = world
+        .act_from(work_, Telling::People, Some(agreed.kept))
+        .await;
+    assert!(matches!(cut.unwrap(), EventOutcome::Cut { .. }));
+    let calls = world.requests() - before.0;
+    let told = world.told() - before.1;
+    assert!(calls >= 2, "{}", world.name);
+    for call in 0..calls {
+        for mishap in [Mishap::Refused, Mishap::LostAnswer] {
+            let mut world = World::gated(which).await;
+            furnish(&mut world).await;
+            let agreed = plan(&world, Some(&wish())).await;
+            let before = world.told();
+            world.fail_after(call, mishap);
+            let work_ = work(&world, wish());
+            let cut = world
+                .act_from(work_, Telling::People, Some(agreed.kept))
+                .await;
+            let what = format!("{}, {mishap:?} at call {call} of {calls}", world.name);
+            let outcome = cut.unwrap_or_else(|error| panic!("{what}: {error}"));
+            let EventOutcome::Cut { since, .. } = outcome else {
+                panic!("{what}: {outcome:?}");
+            };
+            assert!(is_named(&world, &since), "{what}: {since:?}");
+            assert_eq!(world.agenda_anew().await, expected(&world), "{what}");
+            assert_eq!(world.count(), 2, "{what}");
+            // Google's fake counts requests and not mails: one that was lost is asked again.
+            if !matches!(world.fake, Fake::Google(_)) {
+                assert_eq!(world.told() - before, told, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn microsoft_loses_and_doubles_nothing_whichever_call_fails() {
+    whichever_call_fails(0).await;
+}
+
+#[tokio::test]
+async fn google_loses_and_doubles_nothing_whichever_call_fails() {
+    whichever_call_fails(1).await;
+}
+
+#[tokio::test]
+async fn a_scheduling_server_loses_and_doubles_nothing_whichever_call_fails() {
+    whichever_call_fails(2).await;
+}
+
+#[tokio::test]
+async fn a_plain_server_loses_and_doubles_nothing_whichever_call_fails() {
+    whichever_call_fails(3).await;
+}
+
+#[tokio::test]
+async fn a_series_that_changed_since_is_asked_about_anew() {
+    for mut world in World::all().await {
+        furnish(&mut world).await;
+        let agreed = plan(&world, Some(&wish())).await;
+        let series = world.shelf.event("Stand-up").event.id.clone();
+        world.rename_elsewhere(&series, "Daily");
+        let work = work(&world, wish());
+        let outcome = world
+            .act_from(work, Telling::People, Some(agreed.kept))
+            .await;
+        assert!(
+            matches!(outcome, Ok(EventOutcome::ChangedElsewhere(_))),
+            "{}: {outcome:?}",
+            world.name
+        );
+        assert_eq!(world.count(), 1, "{}", world.name);
+        world.agenda_anew().await;
+        assert!(world.shelf.has("Daily"), "{}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn from_the_first_on_it_is_the_whole_series() {
+    for mut world in World::all().await {
+        with_series(&mut world).await;
+        let wish = titled("Short stand-up");
+        let first = key(3, 15, 9);
+        let start = world.plan("Stand-up", first, Some(&wish)).await.unwrap();
+        assert_eq!(
+            start,
+            CutStart::Whole(Some(Box::new(wish))),
+            "{}",
+            world.name
+        );
+        let start = world.plan("Stand-up", first, None).await.unwrap();
+        assert_eq!(start, CutStart::Whole(None), "{}", world.name);
+        let start = world.plan("Stand-up", key(3, 16, 9), None).await.unwrap();
+        assert_eq!(start, CutStart::Gone, "{}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn when_all_before_is_called_off_the_time_is_said_of_the_first() {
+    for mut world in World::all().await {
+        with_series(&mut world).await;
+        let seen = world.seen("Stand-up", Some(key(3, 15, 9)));
+        done(world.delete(seen, Telling::Nobody).await.unwrap());
+        world.read().await;
+        let wish = EventWish {
+            time: Some(hour(3, 22, 10)),
+            ..EventWish::default()
+        };
+        let start = world.plan("Stand-up", key(3, 22, 9), Some(&wish)).await;
+        match start.unwrap() {
+            CutStart::Whole(Some(wish)) => {
+                assert!(!world.is_microsoft());
+                assert_eq!(wish.time, Some(hour(3, 15, 10)), "{}", world.name);
+            }
+            CutStart::Cut(plan) => {
+                assert!(world.is_microsoft(), "{}", world.name);
+                assert!(plan.losses.is_empty());
+            }
+            other => panic!("{}: {other:?}", world.name),
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_later_ones_are_deleted_and_the_earlier_stay_as_they_are() {
+    for mut world in World::all().await {
+        furnish(&mut world).await;
+        let plan = plan(&world, None).await;
+        assert!(plan.losses.is_empty(), "{}", world.name);
+        let seen = world.seen("Stand-up", Some(cut_at()));
+        let ended = world
+            .act_from(EventWork::End { seen }, Telling::People, Some(plan.kept))
+            .await;
+        match ended.unwrap() {
+            EventOutcome::Cut { since, .. } => {
+                assert!(world.is_microsoft() && is_named(&world, &since));
+            }
+            outcome => assert!(!world.is_microsoft() && done(outcome).is_as_wished),
+        }
+        let left = ["03-15 09:00 Stand-up", "03-29 09:00 Long stand-up"];
+        let is_put_back = world.is_microsoft();
+        let left = if is_put_back {
+            // The fake Exchange gives them up when a rule changes; what it was is said.
+            ["03-15 09:00 Stand-up", "03-29 09:00 Stand-up"]
+        } else {
+            left
+        };
+        if !is_put_back {
+            assert_eq!(world.agenda(), left, "{}", world.name);
+        }
+        assert_eq!(world.agenda_anew().await, left, "{}", world.name);
+        assert_eq!(world.count(), 1, "{}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn deleting_the_later_ones_is_done_once_whichever_call_fails() {
+    for which in 0..4 {
+        for mishap in [Mishap::Refused, Mishap::LostAnswer] {
+            let mut usual = None;
+            for call in 0.. {
+                let mut world = World::gated(which).await;
+                furnish(&mut world).await;
+                let plan = plan(&world, None).await;
+                let (told, asked) = (world.told(), world.requests());
+                world.fail_after(call, mishap);
+                let seen = world.seen("Stand-up", Some(cut_at()));
+                let ended = world
+                    .act_from(EventWork::End { seen }, Telling::People, Some(plan.kept))
+                    .await;
+                let what = format!("{}, {mishap:?} at call {call}", world.name);
+                let ended = ended.unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert!(
+                    matches!(ended, EventOutcome::Done(_) | EventOutcome::Cut { .. }),
+                    "{what}: {ended:?}"
+                );
+                let calls = world.requests() - asked;
+                world.recover();
+                assert_eq!(world.agenda_anew().await.len(), 2, "{what}");
+                if matches!(world.name, "Microsoft" | "a scheduling server") {
+                    let told = world.told() - told;
+                    assert_eq!(told, *usual.get_or_insert(told), "{what}");
+                }
+                if calls <= call {
+                    // It was done before that call: every one had its turn.
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_rule_keeps_what_was_called_off_where_it_has_that_day() {
+    for mut world in World::all().await {
+        furnish(&mut world).await;
+        let rule = RepeatRule {
+            every: 1,
+            on: RepeatOn::Weeks {
+                days: [Weekday::Monday, Weekday::Thursday].into_iter().collect(),
+                starts: Weekday::Monday,
+            },
+            ends: RepeatEnd::On(day(4, 23)),
+        };
+        let wish = EventWish {
+            repeats: Some(Some(rule)),
+            ..titled("Short stand-up")
+        };
+        let outcome = world.cut("Stand-up", cut_at(), wish, Telling::People).await;
+        assert!(matches!(outcome, Ok(EventOutcome::Cut { .. })));
+        let agenda = world.agenda_anew().await;
+        let has = |line: &str| agenda.iter().any(|one| one.starts_with(line));
+        assert!(has("04-05") && has("04-08") && has("04-12") && has("04-22"));
+        assert!(!has("04-19"), "{}: {agenda:?}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn the_later_ones_become_one_meeting() {
+    for mut world in World::all().await {
+        with_series(&mut world).await;
+        let wish = EventWish {
+            repeats: Some(None),
+            ..titled("Last stand-up")
+        };
+        let outcome = world.cut("Stand-up", cut_at(), wish, Telling::Nobody).await;
+        assert!(
+            matches!(outcome, Ok(EventOutcome::Cut { .. })),
+            "{}: {outcome:?}",
+            world.name
+        );
+        let agenda = world.agenda_anew().await;
+        assert_eq!(agenda.len(), 4, "{}", world.name);
+        assert_eq!(agenda[3], "04-05 09:00 Last stand-up", "{}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn what_cannot_be_cut_is_refused_before_anything_is_written() {
+    for mut world in World::all().await {
+        world.put_review(false);
+        with_series(&mut world).await;
+        let writes = world.writes();
+        let nothing = world.plan("Design review", cut_at(), None).await;
+        let refusal = nothing.unwrap_err();
+        assert_eq!(
+            refusal.refusal(),
+            Some(Refusal::Invalid("no series")),
+            "{}",
+            world.name
+        );
+        // A cut at no occurrence, and one with the event's kept text in place of the plan's.
+        let kept = world.kept(&world.seen("Stand-up", None));
+        for occurrence in [None, Some(cut_at())] {
+            let work = EventWork::Cut {
+                seen: EventSeen {
+                    occurrence,
+                    ..world.seen("Stand-up", None)
+                },
+                wish: Box::new(wish()),
+                key: NewItemKey::random(at("2027-03-01T08:00:00Z")),
+            };
+            let call = world.call(work, Telling::Nobody);
+            let sent = world.send(&call, Some(&kept), Attempt::First).await;
+            let is_file = matches!(world.fake, Fake::Dav(_));
+            if occurrence.is_none() || !is_file {
+                assert!(sent.unwrap_err().refusal().is_some(), "{}", world.name);
+                assert_eq!(world.writes(), writes, "{}", world.name);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn nobody_hears_of_a_cut_unasked() {
+    for mut world in World::all().await {
+        furnish(&mut world).await;
+        let (told, writes) = (world.told(), world.writes());
+        let refused = world
+            .cut("Stand-up", cut_at(), wish(), Telling::Nobody)
+            .await;
+        if matches!(world.name, "Microsoft" | "a scheduling server") {
+            let refusal = refused.unwrap_err();
+            assert_eq!(
+                refusal.refusal(),
+                Some(Refusal::WouldTell),
+                "{}",
+                world.name
+            );
+            assert_eq!(world.writes(), writes, "{}", world.name);
+        } else {
+            assert!(matches!(refused, Ok(EventOutcome::Cut { .. })));
+        }
+        assert_eq!(world.told(), told, "{}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn a_counted_rule_is_not_guessed_at_from_another_meeting() {
+    for mut world in World::all().await {
+        if world.is_microsoft() {
+            continue;
+        }
+        with_series(&mut world).await;
+        let seen = world.seen("Stand-up", Some(key(3, 15, 9)));
+        done(world.delete(seen, Telling::Nobody).await.unwrap());
+        world.read().await;
+        let wish = EventWish {
+            repeats: Some(Some(weekly())),
+            ..EventWish::default()
+        };
+        let start = world.plan("Stand-up", key(3, 22, 9), Some(&wish)).await;
+        let refusal = start.unwrap_err();
+        let expected = Refusal::Unsupported(EventField::Repeats);
+        assert_eq!(refusal.refusal(), Some(expected), "{}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn an_online_meeting_at_microsoft_gets_another_link() {
+    let mut world = World::microsoft().await;
+    let says = EventWish {
+        repeats: Some(Some(weekly())),
+        online: Some(true),
+        ..titled("Stand-up")
+    };
+    done(
+        world
+            .create(hour(3, 15, 9), says, Telling::Nobody)
+            .await
+            .unwrap(),
+    );
+    world.read().await;
+    let agreed = plan(&world, Some(&wish())).await;
+    assert!(matches!(agreed.losses.online, Some(LinkLoss::Another(_))));
+    let without = EventWish {
+        online: Some(false),
+        ..wish()
+    };
+    assert_eq!(plan(&world, Some(&without)).await.losses.online, None);
+}
+
+/// Exchange that never calls off a day of the new series: the cut is taken back, and says which days would be back.
+#[tokio::test]
+async fn what_cannot_be_called_off_again_is_not_cut_at_all() {
+    let mut world = World::gated(0).await;
+    furnish(&mut world).await;
+    let before = world.agenda_anew().await;
+    let agreed = plan(&world, Some(&wish())).await;
+    let Fake::Microsoft(fake) = &world.fake else {
+        unreachable!()
+    };
+    let told = world.told();
+    // The day is found, and taking it away is refused; taking back the whole new series is not.
+    fake.mailbox().write_fails(
+        "_2027-04-19",
+        1,
+        crate::graph::Trouble::Refused(403, "ErrorAccessDenied"),
+    );
+    let work = work(&world, wish());
+    let outcome = world
+        .act_from(work, Telling::People, Some(agreed.kept))
+        .await;
+    assert_eq!(
+        outcome.unwrap(),
+        EventOutcome::WouldComeBack(vec![key(4, 19, 9)])
+    );
+    assert_eq!(world.agenda_anew().await, before);
+    assert_eq!((world.count(), world.told()), (1, told));
+}
+
+/// What somebody does while the new series is being made is not run over: the new one is taken back.
+#[tokio::test]
+async fn a_change_in_the_middle_of_a_cut_takes_it_back() {
+    let mut world = World::gated(0).await;
+    furnish(&mut world).await;
+    let series = world.shelf.event("Stand-up").event.id.clone();
+    let agreed = plan(&world, Some(&wish())).await;
+    let work = work(&world, wish());
+    let call = world.call(work, Telling::People);
+    // Until the new series is made, and its answer lost.
+    let mut calls = 0;
+    while world.count() < 2 {
+        world.fail_after(calls, Mishap::LostAnswer);
+        let sent = world.send(&call, Some(&agreed.kept), Attempt::First).await;
+        assert!(sent.is_err());
+        calls += 1;
+    }
+    world.rename_elsewhere(&series, "Daily");
+    let sent = world.send(&call, Some(&agreed.kept), Attempt::Again).await;
+    assert!(
+        matches!(sent, Ok(EventOutcome::ChangedElsewhere(_))),
+        "{sent:?}"
+    );
+    assert_eq!(world.count(), 1);
+}
+
+/// Meetings before the cut that Exchange gives back, and will not have called off again, are named.
+#[tokio::test]
+async fn an_earlier_day_that_comes_back_for_good_is_named() {
+    let mut world = World::gated(0).await;
+    furnish(&mut world).await;
+    let agreed = plan(&world, Some(&wish())).await;
+    if let Fake::Microsoft(fake) = &world.fake {
+        let trouble = crate::graph::Trouble::Refused(403, "ErrorAccessDenied");
+        fake.mailbox().write_fails("_2027-03-22", 9, trouble);
+    }
+    let work = work(&world, wish());
+    let outcome = world
+        .act_from(work, Telling::People, Some(agreed.kept))
+        .await;
+    let Ok(EventOutcome::Cut {
+        since: CutSince::These(since),
+        ..
+    }) = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(since.came_back, [key(3, 22, 9)]);
+    assert_eq!(world.count(), 2);
+}

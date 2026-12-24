@@ -1,16 +1,10 @@
 #include "my-mail/shims/mail_view.h"
 
-#include <cerrno>
-#include <csignal>
-#include <sched.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <memory>
 #include <utility>
 
 #include <QtCore/QBuffer>
 #include <QtCore/QCoreApplication>
-#include <QtCore/QFile>
 #include <QtCore/QHash>
 #include <QtCore/QMetaObject>
 #include <QtCore/QMultiMap>
@@ -34,6 +28,7 @@
 #include <QtWebEngineCore/QWebEngineUrlSchemeHandler>
 #include <QtWebEngineQuick/QQuickWebEngineProfile>
 
+#include "my-mail/shims/mail_sandbox.h"
 #include "my-mail/src/bridge/mail_engine.cxxqt.h"
 
 namespace {
@@ -331,26 +326,6 @@ constexpr const char* settingsOn[] = {
     "webRTCPublicInterfacesOnly",
 };
 
-// Runs in a child that has nothing but this function: no memory is allocated and nothing locked.
-int trySandbox()
-{
-    // The kernel copies the caller, as `fork` does, into a user namespace of its own.
-    const long child = syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, nullptr, nullptr, nullptr, 0L);
-    if (child < 0)
-        return errno;
-    if (child == 0) {
-        // What the engine does next: leave the file system behind. Some systems hand out namespaces
-        // without the right to do anything in them.
-        _exit(chroot("/proc/self/fdinfo") == 0 ? 0 : 1);
-    }
-    int status = 0;
-    while (waitpid(static_cast<pid_t>(child), &status, 0) < 0) {
-        if (errno != EINTR)
-            return errno;
-    }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : EPERM;
-}
-
 } // namespace
 
 namespace mymail {
@@ -372,8 +347,7 @@ void prepareMailEngine()
 
 bool mailEngineSandboxWorks()
 {
-    static const bool works =
-        QFile::exists(QStringLiteral("/.flatpak-info")) || trySandbox() == 0;
+    static const bool works = trySandbox();
     return works;
 }
 
@@ -445,25 +419,33 @@ void lookAtMailView(QObject* view)
     auto* item = qobject_cast<QQuickItem*>(view);
     if (!item)
         return;
-    const auto say = [item](bool drawn) {
-        QMetaObject::invokeMethod(item, "looked", Qt::QueuedConnection, Q_ARG(bool, drawn));
+    const auto say = [view = QPointer<QQuickItem>(item)](bool drawn) {
+        if (view)
+            QMetaObject::invokeMethod(view, "looked", Qt::QueuedConnection, Q_ARG(bool, drawn));
     };
     // A few pixels tell as much as all.
-    QSharedPointer<QQuickItemGrabResult> grab =
+    const QSharedPointer<QQuickItemGrabResult> grab =
         // Without a window (the next message is shown already) there is nothing to look at.
         item->window() ? item->grabToImage(QSize(8, 8)) : QSharedPointer<QQuickItemGrabResult>();
     if (!grab) {
         say(false);
         return;
     }
-    QObject::connect(grab.data(), &QQuickItemGrabResult::ready, item, [item, grab, say]() mutable {
-        const QImage image = grab->image();
+    // Until Qt is done with it the grab is connected to the window's signals on the render thread, and
+    // Qt (6.12, QObject::~QObject and doActivate) does not bear that a receiver is destroyed while such
+    // a signal is on its way: the render thread then jumps to an address that is gone. So a grab
+    // outlives its view and goes when it is done, or with the window, whose render thread has ended.
+    const auto kept = std::make_shared<QSharedPointer<QQuickItemGrabResult>>(grab);
+    const auto letGo = [kept] { const auto last = std::exchange(*kept, {}); };
+    QObject::connect(item->window(), &QObject::destroyed, grab.data(), letGo);
+    QObject::connect(grab.data(), &QQuickItemGrabResult::ready, qApp, [kept, letGo, say] {
+        const QImage image = (*kept)->image();
         const auto solid = [&image](int x, int y) {
             return image.valid(x, y) && qAlpha(image.pixel(x, y)) == 255;
         };
         say(solid(1, 1) && solid(6, 6));
-        // Kept by its own connection until here, and let go when its signal is over.
-        QMetaObject::invokeMethod(item, [done = std::move(grab)] {}, Qt::QueuedConnection);
+        // Not before its own signal is over.
+        QMetaObject::invokeMethod(qApp, letGo, Qt::QueuedConnection);
     });
 }
 

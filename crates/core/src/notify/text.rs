@@ -144,6 +144,7 @@ pub(super) fn unsent(count: u32) -> Text {
 }
 
 /// The same text for a server that reads markup in it.
+#[cfg(any(not(any(windows, target_os = "macos")), test))] // Only that server reads markup.
 pub(super) fn escape_markup(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {

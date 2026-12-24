@@ -9,7 +9,12 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Events, contacts and what is to be written to them are stored as text with a version number.
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+# Only a real address is one of a meeting. In the tree already.
+url.workspace = true
 # GUIDs: formatting, and random version 4 ids for our own account ids (from the kernel's
 # getrandom). Parsing is ours and stricter than uuid's (only the hyphenated form).
 uuid = { workspace = true, features = ["std", "v4"] }

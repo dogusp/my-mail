@@ -520,3 +520,47 @@ fn a_zero_appearance_wait_does_not_wait() {
     );
     core.shutdown().unwrap();
 }
+
+/// The look the application tells is there for the first frame, and a change of it is an event.
+#[test]
+fn a_look_the_application_tells_is_waited_for_once() {
+    let (teller, facts) = my_mail_core::system_facts();
+    let (mut core, mut events) = Core::start(CoreConfig {
+        appearance: AppearanceSource::Application(facts),
+        appearance_wait: Duration::from_secs(20),
+        ..CoreConfig::default()
+    })
+    .expect("the core starts");
+    let look = |color_scheme| my_mail_core::SystemAppearance {
+        color_scheme,
+        ..my_mail_core::SystemAppearance::default()
+    };
+    teller.look(look(my_mail_core::ColorScheme::PreferDark));
+    core.wait_for_look();
+    assert!(core.appearance().current().dark);
+    // Nothing to wait for any more.
+    core.wait_for_look();
+    teller.look(look(my_mail_core::ColorScheme::PreferLight));
+    let changed = loop {
+        if let Event::Appearance(appearance) = events.blocking_recv().expect("the core runs") {
+            break appearance;
+        }
+    };
+    assert!(!changed.dark, "the first one was no event");
+    core.shutdown().unwrap();
+}
+
+/// An application that tells nothing keeps nobody waiting longer than was said.
+#[test]
+fn a_look_that_is_never_told_is_the_default() {
+    let (_teller, facts) = my_mail_core::system_facts();
+    let (mut core, _events) = Core::start(CoreConfig {
+        appearance: AppearanceSource::Application(facts),
+        appearance_wait: Duration::from_millis(10),
+        ..CoreConfig::default()
+    })
+    .expect("the core starts");
+    core.wait_for_look();
+    assert_eq!(core.appearance().current(), Appearance::default());
+    core.shutdown().unwrap();
+}

@@ -214,9 +214,12 @@ impl Desktop for Desk {
         self.answer()
     }
 
-    async fn open_file(&self, mut file: File, _window: ParentWindow) -> Result<(), BrowserError> {
-        use std::os::fd::AsRawFd as _;
-        let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+    async fn open_file(
+        &self,
+        path: &Path,
+        mut file: File,
+        _window: ParentWindow,
+    ) -> Result<(), BrowserError> {
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         let mode = file.metadata().unwrap().permissions().mode() & 0o777;
         let mut bytes = Vec::new();
@@ -526,17 +529,17 @@ pub(crate) async fn add_account(store: &Store, n: u8) -> AccountId {
 }
 
 async fn add_account_of(store: &Store, n: u8, tenant: &str) -> AccountId {
-    let new = NewAccount {
-        identity: IdentityKey {
+    let new = NewAccount::microsoft(
+        IdentityKey {
             tenant_id: tenant.parse().unwrap(),
             object_id: format!("00000000-0000-4000-8000-0000000000{n:02x}")
                 .parse()
                 .unwrap(),
         },
-        address: format!("me{n}@example.com").parse().unwrap(),
-        display_name: DisplayName::new("Test Person"),
-        registration: AppRegistration::MyMail,
-    };
+        format!("me{n}@example.com").parse().unwrap(),
+        DisplayName::new("Test Person"),
+        AppRegistration::MyMail,
+    );
     store.add_account(new).await.unwrap().id
 }
 

@@ -18,15 +18,21 @@ use my_mail_discover::{
 const FILE: &str = "autoconfig.example.org/mail/config-v1.1.xml";
 const WELL_KNOWN: &str = "example.org/.well-known/autoconfig/mail/config-v1.1.xml";
 
+/// Its limits are so long that a busy computer never reaches them.
 async fn discoverer(internet: &Internet) -> Discoverer {
+    discoverer_within(internet, Duration::from_secs(60)).await
+}
+
+/// For a test that waits until the time of a settings file is over.
+async fn discoverer_within(internet: &Internet, file: Duration) -> Discoverer {
     let network = TestNetwork {
         dns: internet.dns,
         ports: internet.ports.clone(),
         root: internet.root.der.clone(),
     };
     let mut limits = Limits::default();
-    limits.file = Duration::from_secs(2);
-    limits.look = Duration::from_secs(2);
+    limits.file = file;
+    limits.look = Duration::from_secs(60);
     Discoverer::for_tests(network, limits).await.unwrap()
 }
 
@@ -35,7 +41,11 @@ fn ann() -> Address {
 }
 
 async fn look_up(internet: &Internet) -> Outcome {
-    discoverer(internet)
+    look_up_within(internet, Duration::from_secs(60)).await
+}
+
+async fn look_up_within(internet: &Internet, file: Duration) -> Outcome {
+    discoverer_within(internet, file)
         .await
         .look_up(&ann(), Network::Unknown)
         .await
@@ -266,16 +276,18 @@ async fn a_redirect_reaches_no_private_server_however_it_is_written() {
 #[tokio::test]
 async fn redirects_share_the_time_of_one_file() {
     let internet = Internet::new().await;
-    let wait = Duration::from_millis(1500);
+    let wait = Duration::from_secs(3);
     for name in ["/mail/config-v1.1.xml", "/b", "/c", "/d"] {
         let page = Page::SlowlyTo("/b".to_owned(), wait);
         internet.page(&format!("autoconfig.example.org{name}"), page);
     }
-    let start = std::time::Instant::now();
-    not_found(look_up(&internet).await);
-    // Two seconds for the file; looking at the usual names takes no time here.
-    let took = start.elapsed();
-    assert!(took < Duration::from_millis(2900), "{took:?}");
+    not_found(look_up_within(&internet, Duration::from_millis(4500)).await);
+    // This time for all of them together has room for one redirect, with a second and a half to spare either way for a
+    // busy computer.
+    let state = internet.state();
+    let asked = |request: &&String| request.contains("autoconfig.example.org");
+    let asked: Vec<_> = state.requests.iter().filter(asked).collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
 }
 
 #[tokio::test]
@@ -340,8 +352,9 @@ async fn hostile_files_give_nothing() {
         let internet = Internet::new().await;
         internet.here("imap.example.net");
         internet.here("smtp.example.net");
+        let file = Duration::from_secs(if matches!(page, Page::Silent) { 1 } else { 60 });
         internet.page(FILE, page);
-        let nothing = not_found(look_up(&internet).await);
+        let nothing = not_found(look_up_within(&internet, file).await);
         assert_eq!((nothing.incoming, nothing.obstacle), (None, None));
     }
 }

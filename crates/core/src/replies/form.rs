@@ -58,34 +58,42 @@ impl From<Period> for KeptPeriod {
 /// Parts of the replies that are changed for themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Parts {
-    /// Whether they go out, and when.
-    pub(super) period: bool,
+    /// The start and the end. Both, when it is another thing that changed: whether they go out at all, or the zone.
+    // An earlier version wrote down only whether one of them changed; what is no change is found out.
+    #[serde(default = "both")]
+    pub(super) times: [bool; 2],
     pub(super) outside: bool,
     /// The text for colleagues, which is the only one of a personal account, and the one for everyone else.
     pub(super) texts: [bool; 2],
 }
 
+const fn both() -> [bool; 2] {
+    [true; 2]
+}
+
 impl Parts {
     pub(super) const NONE: Self = Self {
-        period: false,
+        times: [false; 2],
         outside: false,
         texts: [false; 2],
     };
     pub(super) const ALL: Self = Self {
-        period: true,
+        times: [true; 2],
         outside: true,
         texts: [true; 2],
     };
     pub(super) const PERIOD: Self = Self {
-        period: true,
+        times: [true; 2],
         ..Self::NONE
     };
 
     fn each(self, other: Self, of: impl Fn(bool, bool) -> bool) -> Self {
+        let both =
+            |own: [bool; 2], other: [bool; 2]| [0, 1].map(|which| of(own[which], other[which]));
         Self {
-            period: of(self.period, other.period),
+            times: both(self.times, other.times),
             outside: of(self.outside, other.outside),
-            texts: [0, 1].map(|which| of(self.texts[which], other.texts[which])),
+            texts: both(self.texts, other.texts),
         }
     }
 
@@ -95,6 +103,18 @@ impl Parts {
 
     pub(super) fn and(self, other: Self) -> Self {
         self.each(other, |one, other| one && other)
+    }
+
+    pub(super) fn has_period(self) -> bool {
+        self.times != [false; 2]
+    }
+
+    /// As they go to the server, which takes the start and the end only together.
+    pub(super) fn as_sent(self) -> Self {
+        Self {
+            times: [self.has_period(); 2],
+            ..self
+        }
     }
 
     pub(super) fn without(self, other: Self) -> Self {
@@ -158,7 +178,7 @@ impl Known {
     pub(super) fn to_send(&self, parts: Parts, one_text: bool) -> AutomaticRepliesChange {
         let [inside, outside] = parts.texts;
         AutomaticRepliesChange {
-            period: parts.period.then(|| match self.period {
+            period: parts.has_period().then(|| match self.period {
                 Period::Off => ReplyPeriod::Off,
                 Period::Always(_) => ReplyPeriod::Always,
                 Period::Between(from, until) => ReplyPeriod::Between {
@@ -264,17 +284,21 @@ fn from_editor(html: &str) -> Option<String> {
     Some(converted.fragment.html().to_owned())
 }
 
-/// Whether two texts of the editor say the same: it writes what it was given in its own way.
+/// Whether two texts of the editor say the same: it writes what it was given in its own way. Of one that is far too
+/// long only its letters can tell.
 fn same_text(one: &str, other: &str) -> bool {
-    one == other || from_editor(one) == from_editor(other)
+    one == other || from_editor(one).is_some_and(|one| from_editor(other) == Some(one))
 }
 
 /// In what `form` differs from `saved`, of what would be sent.
 pub(super) fn difference(form: &RepliesForm, saved: &RepliesForm, one_text: bool) -> Parts {
-    let times = |form: &RepliesForm| (form.from, form.until, form.zone.clone());
+    let has_dates = form.mode == RepliesMode::Between;
     Parts {
-        period: form.mode != saved.mode
-            || (form.mode == RepliesMode::Between && times(form) != times(saved)),
+        times: if form.mode != saved.mode || (has_dates && form.zone != saved.zone) {
+            [true; 2]
+        } else {
+            [form.from != saved.from, form.until != saved.until].map(|differs| has_dates && differs)
+        },
         outside: form.outside != saved.outside,
         texts: [
             !same_text(&form.organisation, &saved.organisation),
@@ -288,11 +312,29 @@ pub(super) fn differs(form: &RepliesForm, saved: &RepliesForm, one_text: bool) -
     difference(form, saved, one_text) != Parts::NONE
 }
 
-/// Gives `form` the `parts` of `other`.
+/// Gives `form` the `parts` of `other`. One end alone needs the other: where only `other` has dates it comes with all
+/// of them, and where only `form` has them they stay.
 pub(super) fn take(form: &mut RepliesForm, other: &RepliesForm, parts: Parts) {
-    if parts.period {
-        (form.mode, form.from, form.until) = (other.mode, other.from, other.until);
-        form.zone.clone_from(&other.zone);
+    let has_dates = |form: &RepliesForm| form.mode == RepliesMode::Between;
+    let one_end = (parts.times[0] != parts.times[1] && has_dates(form)).then(|| {
+        // The same moment, on the clock of `form`.
+        let at = if parts.times[0] {
+            other.from
+        } else {
+            other.until
+        };
+        zones::moved(at, &other.zone, &form.zone)
+    });
+    match one_end {
+        Some(_) if !has_dates(other) => {}
+        Some(Some(at)) if parts.times[0] => form.from = at,
+        Some(Some(at)) => form.until = at,
+        // Also where one of the zones is none that is known: `other` is right in itself.
+        None | Some(None) if parts.has_period() => {
+            (form.mode, form.from, form.until) = (other.mode, other.from, other.until);
+            form.zone.clone_from(&other.zone);
+        }
+        None | Some(None) => {}
     }
     if parts.outside {
         form.outside = other.outside;
@@ -382,24 +424,30 @@ pub(super) fn outcome(
     others: &[(&Known, Parts)],
     one_text: bool,
 ) -> Outcome {
-    if parts.period && !same_period(wanted.period, stored.period) {
+    if parts.has_period() && !same_period(wanted.period, stored.period) {
         return Outcome::NotMade;
     }
     let mut found = [Outcome::Made; 3];
     if parts.outside && wanted.outside != stored.outside {
         // "Nobody" may be what the organisation left of it, or what another device chose since: only the answer to the
-        // change itself could tell. Where nobody outside may have got one without this change too, the rest has to
-        // say which of them this is.
-        let texts = texts_of(wanted, one_text);
-        let is_other = |(other, sent): &(&Known, Parts)| {
-            sent.outside
-                && other.outside == Outside::Nobody
-                && (!parts.period || same_period(other.period, wanted.period))
-                && (0..2).all(|which| {
-                    !parts.texts[which] || texts_of(other, one_text)[which] == texts[which]
-                })
+        // change itself could tell. Where all that is there may have come without this change too, each part from
+        // any of the others, it is not made.
+        let any = |is: &dyn Fn(&Known, Parts) -> bool| {
+            others.iter().any(|(other, sent)| is(other, *sent))
         };
-        if stored.outside != Outside::Nobody || others.iter().any(is_other) {
+        let texts = texts_of(wanted, one_text);
+        let is_explained = any(&|other, sent| sent.outside && other.outside == Outside::Nobody)
+            && (!parts.has_period()
+                || any(&|other, sent| {
+                    sent.has_period() && same_period(other.period, wanted.period)
+                }))
+            && (0..2).all(|which| {
+                !parts.texts[which]
+                    || any(&|other, sent| {
+                        sent.texts[which] && texts_of(other, one_text)[which] == texts[which]
+                    })
+            });
+        if stored.outside != Outside::Nobody || is_explained {
             return Outcome::NotMade;
         }
         found[2] = Outcome::Unclear;
@@ -428,12 +476,12 @@ pub(super) fn is_ignored(
     now: Timestamp,
 ) -> bool {
     let is_off = |known: &Known| known.on(now) == RepliesOn::Off;
-    let period = parts.period
+    let period = parts.has_period()
         && !same_period(wanted.period, stored.period)
         && (is_off(wanted) != is_off(stored)
-            || others
-                .iter()
-                .any(|(other, sent)| sent.period && same_period(other.period, stored.period)));
+            || others.iter().any(|(other, sent)| {
+                sent.has_period() && same_period(other.period, stored.period)
+            }));
     let outside = parts.outside
         && ![wanted.outside, Outside::Nobody].contains(&stored.outside)
         && others
@@ -487,7 +535,7 @@ pub(super) fn read(
 ) -> Result<Known, Refused> {
     let period = match form.mode {
         // Dates that nobody chose now are no mistake of now.
-        _ if let Some((known, _)) = saved.filter(|_| !parts.period) => known.period,
+        _ if let Some((known, _)) = saved.filter(|_| !parts.has_period()) => known.period,
         RepliesMode::Off => Period::Off,
         RepliesMode::On => match saved.map(|(known, _)| known.period) {
             Some(Period::Always(since @ Some(_))) => Period::Always(since),
@@ -496,20 +544,18 @@ pub(super) fn read(
         RepliesMode::Between => {
             let (_, clock) = zones::known(&form.zone).ok_or(Refused::Impossible)?;
             let moment = |minute| zones::of_clock(minute, &clock).ok_or(Refused::Impossible);
-            let same_times = |shown: &RepliesForm| {
-                (form.from, form.until, &form.zone) == (shown.from, shown.until, &shown.zone)
+            // To the second, as it was.
+            let as_it_was = |which: usize| match saved? {
+                (known, shown) if !difference(form, shown, one_text).times[which] => {
+                    match known.period {
+                        Period::Between(from, until) => Some([from, until][which]),
+                        _ => None,
+                    }
+                }
+                _ => None,
             };
-            let (from, until) = match saved {
-                // To the second, as they were.
-                Some((
-                    Known {
-                        period: Period::Between(from, until),
-                        ..
-                    },
-                    shown,
-                )) if same_times(shown) => (*from, *until),
-                _ => (moment(form.from)?, moment(form.until)?),
-            };
+            let from = as_it_was(0).map_or_else(|| moment(form.from), Ok)?;
+            let until = as_it_was(1).map_or_else(|| moment(form.until), Ok)?;
             if until <= from {
                 return Err(Refused::Mistake(RepliesMistake::EndBeforeStart));
             }
@@ -657,6 +703,92 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_start_and_the_end_are_parts_of_their_own() {
+        let second = |text: &str| Timestamp::from_unix_millis(moment(text).unix_millis() + 7_000);
+        let before = known(Period::Between(
+            second("2026-12-24T15:00:00Z"),
+            second("2027-01-04T05:00:00Z"),
+        ));
+        let shown = before.form(now(), &home(), false);
+        let mut later = shown.clone();
+        later.from.day = 26;
+        let parts = difference(&later, &shown, false);
+        assert_eq!(parts.times, [true, false]);
+        // Both are sent, the one that was not touched to the second.
+        let sent = read(&later, parts, Some((&before, &shown)), now(), false).unwrap();
+        let until = second("2027-01-04T05:00:00Z");
+        assert_eq!(
+            sent.period,
+            Period::Between(moment("2026-12-26T15:00:00Z"), until)
+        );
+        assert_eq!(parts.as_sent(), Parts::PERIOD);
+        // Whether they go out, and where, are changes of the whole.
+        let on = RepliesForm {
+            mode: RepliesMode::On,
+            ..shown.clone()
+        };
+        let there = RepliesForm {
+            zone: "Europe/London".to_owned(),
+            ..shown.clone()
+        };
+        for other in [&on, &there] {
+            assert_eq!(difference(other, &shown, false), Parts::PERIOD);
+        }
+        let hidden = RepliesForm {
+            from: later.from,
+            ..on.clone()
+        };
+        assert!(!differs(&hidden, &on, false), "nobody sees them");
+    }
+
+    #[test]
+    fn one_end_is_taken_as_the_moment_it_is() {
+        let shown = away().form(now(), &home(), false);
+        let there = |zone: &str| RepliesForm {
+            zone: zone.to_owned(),
+            ..shown.clone()
+        };
+        let end = Parts {
+            times: [false, true],
+            ..Parts::NONE
+        };
+        let taken = |mut form: RepliesForm, other: &RepliesForm, parts| {
+            take(&mut form, other, parts);
+            form
+        };
+        let london = taken(there("Europe/London"), &shown, end);
+        assert_eq!(
+            (london.until.hour, london.zone.as_str()),
+            (5, "Europe/London"),
+            "eight in Istanbul"
+        );
+        assert_eq!(london.from, shown.from);
+        assert_eq!(taken(there("Nowhere/None"), &shown, end), shown);
+        // Where the form has no dates, one end brings the other along; where the other has none, they stay.
+        let off = RepliesForm {
+            mode: RepliesMode::Off,
+            until: shown.from,
+            ..shown.clone()
+        };
+        assert_eq!(taken(off.clone(), &shown, end), shown);
+        assert_eq!(taken(shown.clone(), &off, end), shown);
+        assert_eq!(taken(shown.clone(), &off, Parts::PERIOD), off);
+        assert_eq!(
+            taken(shown.clone(), &there("Europe/London"), Parts::NONE),
+            shown
+        );
+    }
+
+    #[test]
+    fn two_texts_that_are_far_too_long_are_two() {
+        let long = |end: &str| "a".repeat(my_mail_compose::MAX_EDITOR_BYTES) + end;
+        assert!(from_editor(&long("b")).is_none());
+        assert!(same_text(&long("b"), &long("b")));
+        assert!(!same_text(&long("b"), &long("c")));
+        assert!(!same_text(&long("b"), "b") && !same_text("b", &long("b")));
     }
 
     #[test]

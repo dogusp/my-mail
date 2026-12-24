@@ -387,7 +387,7 @@ impl Course {
                 self.outside_refused = false;
                 let saved = known.zip(self.shown.as_ref());
                 match form::read(form, *touched, saved, here.now, self.one_text) {
-                    Ok(wanted) => (wanted, *touched),
+                    Ok(wanted) => (wanted, touched.as_sent()),
                     Err(Refused::Mistake(mistake)) => {
                         last.stage = Stage::Mistaken(mistake);
                         return step;
@@ -454,9 +454,12 @@ impl Course {
         let mut read = self.seen != Seen::Now;
         match ended {
             Ended::Made(stored) => {
-                let sent = (&change.wanted, change.parts);
-                let others = self.others(&change);
-                let is_ignored = form::is_ignored(sent, &stored, &others, here.now);
+                let is_ignored = if matches!(change.wish, Wish::Save(_)) {
+                    let sent = (&change.wanted, change.parts);
+                    form::is_ignored(sent, &stored, &self.others(&change), here.now)
+                } else {
+                    self.verdict(&change, &stored, here) == Outcome::NotMade
+                };
                 // It may be an old answer. Else, without a connection they are read when it is back.
                 read = is_ignored;
                 if is_ignored {
@@ -813,9 +816,11 @@ impl Course {
         let differs = |other: &RepliesForm| form::difference(other, &form, self.one_text);
         // What the user did not change is as the server has it, on the page too.
         let is_another = if let Some(draft) = &mut self.draft {
+            let before = draft.form.clone();
             let changed = differs(&draft.form).without(draft.touched);
             form::take(&mut draft.form, &form, changed);
-            changed != Parts::NONE
+            // The other end of what the user chose stays while the server has no dates.
+            draft.form != before
         } else {
             self.shown
                 .as_ref()

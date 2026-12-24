@@ -140,11 +140,14 @@ impl FakeOpenUri {
 /// The fake `NetworkMonitor` portal: its connectivity (4 is a full network).
 struct FakeNetworkMonitor {
     connectivity: Arc<AtomicU32>,
+    /// How often it was asked.
+    asked: Arc<AtomicU32>,
 }
 
 #[zbus::interface(name = "org.freedesktop.portal.NetworkMonitor")]
 impl FakeNetworkMonitor {
     fn get_connectivity(&self) -> u32 {
+        self.asked.fetch_add(1, Ordering::SeqCst);
         self.connectivity.load(Ordering::SeqCst)
     }
 
@@ -186,6 +189,8 @@ struct Desk {
     opened: Arc<Mutex<Vec<(String, String)>>>,
     /// What the fake network monitor says (4, a full network, unless a test changes it).
     connectivity: Arc<AtomicU32>,
+    /// How often the fake network monitor was asked.
+    network_asked: Arc<AtomicU32>,
     /// The fake portal's connection, kept open while the desk lives.
     portal: Option<zbus::Connection>,
 }
@@ -227,6 +232,7 @@ impl Desk {
         let visits = Arc::new(Mutex::new(Vec::new()));
         let opened = Arc::new(Mutex::new(Vec::new()));
         let connectivity = Arc::new(AtomicU32::new(4));
+        let network_asked = Arc::new(AtomicU32::new(0));
         let mut desk = Self {
             runtime,
             folder,
@@ -237,6 +243,7 @@ impl Desk {
             visits: Arc::clone(&visits),
             opened: Arc::clone(&opened),
             connectivity: Arc::clone(&connectivity),
+            network_asked: Arc::clone(&network_asked),
             portal: None,
         };
         if keyring {
@@ -252,7 +259,10 @@ impl Desk {
                     )
                     .serve_at(
                         "/org/freedesktop/portal/desktop",
-                        FakeNetworkMonitor { connectivity },
+                        FakeNetworkMonitor {
+                            connectivity,
+                            asked: network_asked,
+                        },
                     )
                     .build(),
             );
@@ -318,6 +328,22 @@ impl Desk {
                 .await
                 .unwrap();
         });
+    }
+
+    /// Waits until the core knows what the network monitor says. It takes over an answer before it asks again, so
+    /// the second question proves that the first answer has arrived.
+    fn network_is_known(&self) {
+        self.wait_until_asked(1);
+        self.network(self.connectivity.load(Ordering::SeqCst));
+        self.wait_until_asked(2);
+    }
+
+    fn wait_until_asked(&self, times: u32) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while self.network_asked.load(Ordering::SeqCst) < times {
+            assert!(Instant::now() < end, "the network monitor wasn't asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn config(&self) -> CoreConfig {
@@ -746,6 +772,8 @@ fn a_sign_in_offline_starts_again_when_the_network_monitor_says_the_network_is_b
     .unwrap();
     assert_eq!(next(&mut events), status(Phase::Ready, 0));
     assert_eq!(next(&mut events), Event::Accounts(Vec::new()));
+    // Before the first answer my-mail can't promise to try again.
+    desk.network_is_known();
     core.commands()
         .send(Command::StartSignIn {
             target: SignInTarget::Ours,

@@ -411,7 +411,7 @@ async fn the_log_names_nobody() {
         .unwrap();
     let fetched = account
         .dav
-        .fetch::<my_mail_ical::Calendar>(&account.at, &changes.changed)
+        .fetch::<my_mail_ical::Calendar>(&account.at, &changes.changed, &[], jiff::Timestamp::now())
         .await
         .unwrap();
     account.fake.set_password("other");

@@ -16,6 +16,12 @@ futures-util.workspace = true
 my-mail-auth.workspace = true
 # Mail being written: drafts, recipients, quotes, signatures, and what may be sent.
 my-mail-compose.workspace = true
+# From an address to its servers, and whether they let the user in.
+my-mail-discover.workspace = true
+# The mailbox at a mail server: its connections and what they sign in with.
+my-mail-imap.workspace = true
+# Which certificate the user trusts.
+my-mail-net.workspace = true
 # The plain types: accounts, identities, addresses.
 my-mail-model.workspace = true
 # The pictures inside a message, recognised by their bytes before the interface gets them.
@@ -28,35 +34,41 @@ my-mail-search.workspace = true
 my-mail-store.workspace = true
 # Microsoft Graph's client, which the accounts' token services give access tokens.
 my-mail-graph.workspace = true
+# The mailbox of an account, whoever keeps it.
+my-mail-provider.workspace = true
+# Folders, private files, and what Windows and macOS do by themselves.
+my-mail-system.workspace = true
 # One sync engine per account.
 my-mail-sync.workspace = true
 # When a day starts where the user is, for meetings of whole days: the system's time zone and its
-# database, in pure Rust (Unlicense or MIT; the same version and features as my-mail-search).
-jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat"] }
-# Only to report a keyring bus that cannot be reached in auth's own error type (the same features
-# as auth, so nothing more is built).
-oo7 = { workspace = true, features = ["tokio", "native_crypto"] }
+# database, in pure Rust (Unlicense or MIT; the same version as my-mail-search). Windows has no database, so there one is built in.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "tzdb-bundle-platform"] }
+# Passwords on their way from the field to the keyring.
+secrecy.workspace = true
 # What is kept of an invitation.
 serde = { workspace = true, features = ["derive"] }
 # The settings file, and what is kept of an invitation.
 serde_json.workspace = true
 # Whether a draft was changed on another device since it was last read: the hash of what it said.
 sha2.workspace = true
-signal-hook.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal", "fs", "io-util"] }
 tracing.workspace = true
-# How much room there is on the disk (`fs`), and the agenda's alarm, a timer that follows the wall
-# clock through sleep and changes, without unsafe code here (Apache-2.0, Apache-2.0 with LLVM exception or MIT; already built for tempfile and others).
-rustix = { version = "1.1.6", default-features = false, features = ["std", "event", "fs", "time"] }
-# The freedesktop Settings portal (light/dark, contrast, reduced motion). Pure Rust, runs on the
-# core's Tokio runtime, no C library. `service`: `org.freedesktop.Application`, by which a second
-# start of my-mail reaches the running one.
-zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 # Checking links before they are opened.
 url.workspace = true
 # The random keys drafts are found by on the server. In the tree already through mail-model.
 uuid = { workspace = true, features = ["std", "v4"] }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook.workspace = true
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# The agenda's alarm, a timer that follows the wall clock through sleep and changes, without unsafe code here
+# (Apache-2.0, Apache-2.0 with LLVM exception or MIT; already built for tempfile and others).
+rustix = { workspace = true, features = ["event", "time"] }
+# The freedesktop portals (light/dark, links, files, network, notifications). Pure Rust, runs on the core's Tokio runtime,
+# no C library. `service`: `org.freedesktop.Application`, by which a second start of my-mail reaches the running one.
+zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 
 [build-dependencies]
 # Reads what Cargo says of the packages in this build, for the list of licences.
@@ -68,6 +80,16 @@ workspace = true
 [dev-dependencies]
 # The tests' identity platform is a fake one on this computer, which auth accepts only with this.
 my-mail-auth = { workspace = true, features = ["test-endpoints"] }
+# The tests' internet: a name server, a web server and mail servers on this computer, with certificates of their own.
+my-mail-discover = { workspace = true, features = ["test-endpoints"] }
+rcgen = "0.14.12"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+# Every other client that can reach a server: in a test build only one on this computer (`tests/guard.rs`).
+my-mail-dav = { workspace = true, features = ["test-endpoints"] }
+my-mail-gmail = { workspace = true, features = ["test-endpoints"] }
+my-mail-google = { workspace = true, features = ["test-endpoints"] }
+my-mail-pictures = { workspace = true, features = ["test-endpoints"] }
+my-mail-imap = { workspace = true, features = ["test-endpoints"] }
 # The same for the tests' Microsoft Graph.
 my-mail-graph = { workspace = true, features = ["test-endpoints"] }
 proptest.workspace = true
@@ -75,11 +97,15 @@ proptest.workspace = true
 rusqlite.workspace = true
 # The tests' browser: it follows Microsoft's redirect to the loopback listener.
 reqwest = { workspace = true, features = ["rustls"] }
-# The tests kill their own process.
-rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "process", "net", "io-util", "test-util"] }
 # The fake identity platform.
 wiremock.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+# The tests kill their own process.
+rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dev-dependencies]
 # The tests serve a fake portal on a private bus.
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }

@@ -28,7 +28,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 use super::super::*;
 use crate::{Event, Events};
 
-pub(super) const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_mins(3);
 
 pub(super) const PNG: &[u8] = &[
     0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0,
@@ -72,9 +72,6 @@ pub(super) struct Mail {
     /// What another device did that no request has asked for since.
     unseen: Unseen,
     looked: Looked,
-    /// The files that were there when those of an answer were listed right after it was made, again when that had no
-    /// answer: before anything else was asked about it.
-    at_first: Vec<String>,
 }
 
 /// Graph has no "only if unchanged", so what another device does between my-mail's last look and the
@@ -467,9 +464,6 @@ impl Served {
                 mail.looked.in_vain.clear();
             }
             ("GET", ["attachments"]) => {
-                if mail.answers.is_some() && mail.looked.text == 0 {
-                    mail.at_first = mail.files.iter().map(|file| file.id.clone()).collect();
-                }
                 mail.unseen.files = false;
                 mail.looked.files = token;
             }
@@ -478,14 +472,6 @@ impl Served {
         let Some(kind) = kind_of(method, rest) else {
             return;
         };
-        // An answer the server made a moment ago has files of the original that do not go along, and nobody can
-        // tell one from them that another device adds in that moment.
-        if let ("DELETE", ["attachments", gone]) = (method, rest)
-            && mail.at_first.iter().any(|file| file == gone)
-        {
-            let gone = mail.files.iter().filter(|file| file.id == *gone);
-            self.record.excused.extend(gone.map(Attached::text));
-        }
         // One that arrives late was right when it was asked for.
         let is_first = is_late || !mail.looked.in_vain.contains(&kind);
         let had_token = |look: usize| is_late || token <= look;
@@ -1001,6 +987,36 @@ pub(super) struct Tokens {
 /// How many tokens there were: each request says when it got its own.
 static TOKENS: AtomicUsize = AtomicUsize::new(1);
 
+/// Holds mails that are about to be written in the outbox, for as long as a test wants: what it says meanwhile is said
+/// during that write however busy the computer is.
+#[derive(Debug, Default)]
+pub(crate) struct OutboxGate {
+    left: AtomicUsize,
+    reached: Notify,
+    opened: Notify,
+}
+
+impl OutboxGate {
+    fn hold(&self, times: usize) {
+        self.left.store(times, Ordering::SeqCst);
+    }
+
+    pub(super) fn open(&self) {
+        self.opened.notify_one();
+    }
+
+    pub(crate) async fn pass(&self) {
+        let less = |left: usize| left.checked_sub(1);
+        let is_held = self
+            .left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, less);
+        if is_held.is_ok() {
+            self.reached.notify_one();
+            self.opened.notified().await;
+        }
+    }
+}
+
 /// Holds the next request that asks for a token until it is opened.
 #[derive(Default)]
 pub(super) struct Gate {
@@ -1096,15 +1112,15 @@ impl Mailbox for Tokens {
 
 pub(super) async fn add_account(store: &Store, n: u8) -> AccountId {
     let guid = |tail: u8| format!("00000000-0000-4000-8000-0000000000{tail:02x}");
-    let new = NewAccount {
-        identity: IdentityKey {
+    let new = NewAccount::microsoft(
+        IdentityKey {
             tenant_id: guid(0xaa).parse().unwrap(),
             object_id: guid(n).parse().unwrap(),
         },
-        address: format!("me{n}@example.com").parse().unwrap(),
-        display_name: DisplayName::new("Test Person"),
-        registration: AppRegistration::MyMail,
-    };
+        format!("me{n}@example.com").parse().unwrap(),
+        DisplayName::new("Test Person"),
+        AppRegistration::MyMail,
+    );
     store.add_account(new).await.unwrap().id
 }
 
@@ -1197,6 +1213,7 @@ fn quick() -> WritingConfig {
         look_holds: my_mail_graph::CHECK_HOLDS,
         undo_second: Duration::from_secs(1),
         quit_patience: Duration::from_secs(2),
+        outbox_gate: Arc::default(),
     }
 }
 
@@ -1525,10 +1542,62 @@ impl Bench {
 
     /// Does this to the database, beside my-mail.
     pub(super) fn execute(&self, sql: &str) {
-        rusqlite::Connection::open(self.data().join("mail.db"))
-            .unwrap()
-            .execute_batch(sql)
-            .unwrap();
+        self.database().execute_batch(sql).unwrap();
+    }
+
+    fn database(&self) -> rusqlite::Connection {
+        let database = rusqlite::Connection::open(self.data().join("mail.db")).unwrap();
+        // Longer than any write that is slow on purpose.
+        database.busy_timeout(PATIENCE).unwrap();
+        database
+    }
+
+    /// The next `times` that a mail is put in the outbox, the disk takes about `wait` for it.
+    pub(super) fn slow_outbox(&self, times: u32, wait: Duration) {
+        let count = |to: u64| {
+            format!(
+                "SELECT count(*) FROM (WITH RECURSIVE n(i) AS \
+                 (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {to}) SELECT i FROM n)"
+            )
+        };
+        let first = 200_000;
+        let begun = std::time::Instant::now();
+        self.execute(&count(first));
+        let each = begun.elapsed().as_nanos().max(1);
+        let to = u64::try_from(u128::from(first) * wait.as_nanos() / each).unwrap();
+        self.execute(&format!(
+            "CREATE TABLE IF NOT EXISTS slow (is_left INTEGER); \
+             DROP TRIGGER IF EXISTS slow_outbox; \
+             CREATE TRIGGER slow_outbox BEFORE INSERT ON outbox \
+             WHEN EXISTS (SELECT 1 FROM slow) \
+             AND NOT EXISTS (SELECT 1 FROM outbox WHERE draft_id = NEW.draft_id) \
+             BEGIN DELETE FROM slow WHERE rowid = (SELECT min(rowid) FROM slow); {}; END;",
+            count(to)
+        ));
+        for _ in 0..times {
+            self.execute("INSERT INTO slow VALUES (1)");
+        }
+    }
+
+    /// The next `times` that a mail is about to be written in the outbox, that waits for [`Self::outbox_goes_on`].
+    pub(super) fn hold_outbox(&self, times: usize) {
+        self.config.outbox_gate.hold(times);
+    }
+
+    /// Waits until a mail is held there.
+    pub(super) async fn outbox_is_held(&self) {
+        let held = tokio::time::timeout(PATIENCE, self.config.outbox_gate.reached.notified());
+        held.await.expect("it is put in the outbox");
+    }
+
+    /// Lets the mail that is held be written. What was sent to the hub before is heard before its window goes.
+    pub(super) fn outbox_goes_on(&self) {
+        self.config.outbox_gate.open();
+    }
+
+    /// How many more would be held.
+    pub(super) fn holds_left(&self) -> usize {
+        self.config.outbox_gate.left.load(Ordering::SeqCst)
     }
 
     /// Puts a message here that the server has.

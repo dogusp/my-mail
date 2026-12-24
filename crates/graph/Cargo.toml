@@ -15,10 +15,8 @@ base64.workspace = true
 bytes = "1.12.2"
 # `join_all`: the well-known folders are asked at once, within the mailbox's limit.
 futures-util = { workspace = true, features = ["alloc"] }
-# The jitter of the back-off comes from the operating system's random numbers.
+# The key a new event is created with comes from the operating system's random numbers.
 getrandom = { workspace = true, features = ["std"] }
-# `Retry-After` may be an HTTP date.
-httpdate.workspace = true
 # Only to tell a connection that broke in the middle of an answer from an answer that cannot be
 # decoded, in reqwest's error chain (`hyper::Error`); the hyper reqwest already uses.
 hyper.workspace = true
@@ -30,6 +28,8 @@ jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-sys
 my-mail-auth.workspace = true
 # Timestamps, and the test for invisible characters in text that reaches the interface.
 my-mail-model.workspace = true
+# When to try again.
+my-mail-web.workspace = true
 # rustls with its default provider and the platform's certificate verifier; no OpenSSL. System
 # proxies are honoured. gzip: Graph compresses its answers when asked, which makes the first
 # sync of a large mailbox several times smaller (Microsoft's own SDKs ask by default).
@@ -37,6 +37,8 @@ reqwest = { workspace = true, features = ["rustls", "http2", "system-proxy", "gz
 # Only to recognise a TLS failure in reqwest's error chain (`rustls::Error`); the same rustls
 # reqwest already uses, with no features of its own.
 rustls = { version = "0.23.49", default-features = false }
+# Events and contacts as text, to be stored beside what is shown of them.
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "io-util"] }

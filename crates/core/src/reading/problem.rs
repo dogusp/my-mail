@@ -1,6 +1,7 @@
 //! Errors as the reasons the interface has words for.
 
-use my_mail_graph::{ErrorKind, GraphError, TokenProblem};
+use my_mail_graph::{GraphError, TokenProblem};
+use my_mail_provider::{ErrorKind, ProviderError};
 use my_mail_store::StoreError;
 
 use super::view::{Problem, ProblemReason};
@@ -10,21 +11,35 @@ impl Problem {
     pub(crate) fn from_graph(error: &GraphError) -> Self {
         let keyring = matches!(error.underlying(), GraphError::Token(token)
             if token.problem() == TokenProblem::KeyringLocked);
-        let reason = match error.underlying().kind() {
+        let kind = error.underlying().kind().into();
+        Self::of(kind, keyring, error_details(error))
+    }
+
+    pub(crate) fn from_provider(error: &ProviderError) -> Self {
+        Self::of(
+            error.underlying_kind(),
+            error.is_keyring_locked(),
+            error_details(error),
+        )
+    }
+
+    fn of(kind: ErrorKind, keyring: bool, details: String) -> Self {
+        let reason = match kind {
             _ if keyring => ProblemReason::KeyringLocked,
             ErrorKind::SignInAgain => ProblemReason::SignInAgain,
             ErrorKind::Offline => ProblemReason::Offline,
             ErrorKind::Throttled => ProblemReason::Busy,
             ErrorKind::ServiceUnavailable => ProblemReason::NoAnswer,
             ErrorKind::NotFound => ProblemReason::NotFound,
-            ErrorKind::AccessDenied => ProblemReason::NotAllowed,
+            ErrorKind::AccessDenied | ErrorKind::BlockedByAdmin => ProblemReason::NotAllowed,
+            ErrorKind::PermissionMissing => ProblemReason::PermissionMissing,
+            ErrorKind::ApiDisabled => ProblemReason::ApiDisabled,
+            ErrorKind::PrivateServer => ProblemReason::PrivateServer,
+            ErrorKind::NotSecure => ProblemReason::NotSecure,
             ErrorKind::MailboxUnavailable => ProblemReason::MailboxUnavailable,
             _ => ProblemReason::Unexpected,
         };
-        Self {
-            reason,
-            details: error_details(error),
-        }
+        Self { reason, details }
     }
 
     pub(crate) fn from_store(error: &StoreError) -> Self {
@@ -70,7 +85,34 @@ impl Problem {
     pub(crate) const fn passes(&self) -> bool {
         matches!(
             self.reason,
-            ProblemReason::Offline | ProblemReason::Busy | ProblemReason::NoAnswer
+            ProblemReason::Offline
+                | ProblemReason::PrivateServer
+                | ProblemReason::Busy
+                | ProblemReason::NoAnswer
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_only_other_providers_say_has_its_own_reason() {
+        for (kind, reason, passes) in [
+            (ErrorKind::BlockedByAdmin, ProblemReason::NotAllowed, false),
+            (
+                ErrorKind::PermissionMissing,
+                ProblemReason::PermissionMissing,
+                false,
+            ),
+            (ErrorKind::ApiDisabled, ProblemReason::ApiDisabled, false),
+            (ErrorKind::PrivateServer, ProblemReason::PrivateServer, true),
+            (ErrorKind::NotSecure, ProblemReason::NotSecure, false),
+        ] {
+            let problem = Problem::of(kind, false, String::new());
+            assert_eq!(problem.reason, reason);
+            assert_eq!(problem.passes(), passes, "{reason:?}");
+        }
     }
 }

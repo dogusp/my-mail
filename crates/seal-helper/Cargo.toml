@@ -41,7 +41,7 @@ fuzzing = ["program"]
 my-mail-key-lookup = { workspace = true, features = ["test-endpoints"] }
 my-mail-layers.workspace = true
 my-mail-mime.workspace = true
-my-mail-trust = { workspace = true, features = ["test-roots"] }
+my-mail-trust = { workspace = true, features = ["test-endpoints", "test-roots"] }
 openssl = { version = "0.10.83", default-features = false }
 proptest.workspace = true
 # The small internet of crates/key-lookup, for whole searches with real keys.

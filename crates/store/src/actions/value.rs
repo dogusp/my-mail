@@ -144,6 +144,21 @@ impl Delta {
         merged
     }
 
+    /// What is left of it after `later` was done: no category it gives or takes that `later` took or gave.
+    pub(crate) fn overruled_by(&self, later: &Self) -> Self {
+        let without = |names: &[String], but: &[String]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| !has(but, name))
+                .cloned()
+                .collect()
+        };
+        Self {
+            add: without(&self.add, &later.remove),
+            remove: without(&self.remove, &later.add),
+        }
+    }
+
     pub(crate) fn undone(&self) -> Self {
         Self {
             add: self.remove.clone(),

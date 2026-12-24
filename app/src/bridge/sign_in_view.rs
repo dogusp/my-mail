@@ -109,12 +109,9 @@ pub(crate) fn organisation(client_id: &str, tenant: &str) -> Option<Start> {
         })
 }
 
-/// "Work" or "Personal" (DESIGN §6).
+/// "Work" or "Personal" (DESIGN §6), or "Mail server" where neither is known.
 pub(crate) fn kind_word(kind: AccountKind) -> &'static str {
-    match kind {
-        AccountKind::Personal => "Personal",
-        AccountKind::WorkOrSchool => "Work",
-    }
+    kind.word().unwrap_or("Mail server")
 }
 
 /// The message for the IT team (DESIGN §3.3), before the client id: its paragraph.
@@ -326,6 +323,7 @@ mod tests {
             address: address.to_owned(),
             initials: "AM".to_owned(),
             kind,
+            server: None,
             own_registration: false,
             needs_sign_in: false,
         }

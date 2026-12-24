@@ -355,6 +355,13 @@ impl Provider {
         table::by_pair(incoming, outgoing).and_then(Self::of_entry)
     }
 
+    /// The provider with this incoming server, for the name of an account that is there already. Who may be trusted with
+    /// what is never decided by it.
+    #[must_use]
+    pub fn of_incoming(host: &str) -> Option<Self> {
+        table::by_incoming_host(host).and_then(Self::of_entry)
+    }
+
     /// The provider an entry of the table belongs to.
     pub(crate) fn of_entry(entry: &table::Entry) -> Option<Self> {
         Some(match entry.incoming.host {

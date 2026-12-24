@@ -18,7 +18,8 @@
 //!   file, or belongs to someone else, is an error as well.
 //!
 //! Every check and change goes through one open descriptor (`fstat`, then `fchmod`), never by
-//! path twice, so nothing can be swapped in between.
+//! path twice, so nothing can be swapped in between. That is how it is on Linux and macOS; what Windows has in place
+//! of modes and owners is in `system/windows.rs`.
 //!
 //! The directory itself, and any on the way to it, may be a link (users move their home or data folders to
 //! another disk that way). It is resolved once, when it is there ([`DataDirectory`]), and everything is
@@ -26,19 +27,12 @@
 //! link that is changed while my-mail runs does not part the database from its files. Errors keep
 //! naming the path the store was given: the other one says where the user's disks are.
 
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::StoreError;
 use crate::paths::{DATA_DIRECTORY_NAME, DATABASE_FILE_NAME};
-
-/// The mode of directories my-mail creates.
-pub(crate) const DIRECTORY_MODE: u32 = 0o700;
-
-/// The mode of files my-mail creates.
-pub(crate) const FILE_MODE: u32 = 0o600;
+use crate::{StoreError, system};
 
 /// The files SQLite keeps beside the database, by their suffix.
 pub(crate) const SIDE_FILE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -105,17 +99,15 @@ pub(crate) fn prepare(directory: &Path) -> Result<DataDirectory, StoreError> {
 fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
     // Everything below is checked and changed through one open descriptor (`fstat`, `fchmod`),
     // never by path twice, so nothing can be swapped in between the check and the change.
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(directory)
-        .map_err(|error| StoreError::from_io(directory, error))?;
+    let opened =
+        system::open_directory(directory).map_err(|error| StoreError::from_io(directory, error))?;
     let metadata = opened
         .metadata()
         .map_err(|error| StoreError::from_io(directory, error))?;
     require_owner(directory, &metadata)?;
     if own {
-        tighten(&opened, metadata.mode()).map_err(|error| StoreError::from_io(directory, error))?;
+        system::tighten(&opened, &metadata)
+            .map_err(|error| StoreError::from_io(directory, error))?;
     }
     drop(opened);
 
@@ -124,31 +116,19 @@ fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
     // the moment before SQLite would have set its mode. Opening for writing also tells a
     // read-only file apart before SQLite would quietly open it read-only. `O_NOFOLLOW` refuses a
     // symbolic link in its place.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(FILE_MODE)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&database)
-        .map_err(|error| refuse_link(&database, error))?;
+    let file = system::open_or_create(&database).map_err(|error| refuse_link(&database, error))?;
     let file_metadata = file
         .metadata()
         .map_err(|error| StoreError::from_io(&database, error))?;
     require_owner(&database, &file_metadata)?;
-    tighten(&file, file_metadata.mode()).map_err(|error| StoreError::from_io(&database, error))?;
+    system::tighten(&file, &file_metadata)
+        .map_err(|error| StoreError::from_io(&database, error))?;
     drop(file);
 
     for suffix in SIDE_FILE_SUFFIXES {
         let side = side_file(&database, suffix);
-        // `O_NONBLOCK`: something that is not a file (a FIFO) must not hold the open up; it is
-        // refused below.
-        let opened = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(&side)
-        {
+        // Something that is not a file (a FIFO) does not hold the open up; it is refused below.
+        let opened = match system::open(&side) {
             Ok(opened) => opened,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(refuse_link(&side, error)),
@@ -163,27 +143,24 @@ fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
             ));
         }
         require_owner(&side, &side_metadata)?;
-        tighten(&opened, side_metadata.mode())
+        system::tighten(&opened, &side_metadata)
             .map_err(|error| StoreError::from_io(&side, error))?;
     }
     Ok(())
 }
 
-/// Creates `directory` and its missing parents with [`DIRECTORY_MODE`] and says whether
+/// Creates `directory` and its missing parents for the user alone and says whether
 /// `directory` itself was created now.
 fn create_directory(directory: &Path) -> Result<bool, StoreError> {
     let existed = fs::metadata(directory).is_ok();
-    DirBuilder::new()
-        .recursive(true)
-        .mode(DIRECTORY_MODE)
-        .create(directory)
+    system::create_directory(directory, true)
         .map_err(|error| StoreError::from_io(directory, error))?;
     Ok(!existed)
 }
 
 /// Fails unless `metadata` (of `path`) belongs to the user this process runs as.
 pub(crate) fn require_owner(path: &Path, metadata: &fs::Metadata) -> Result<(), StoreError> {
-    if metadata.uid() == rustix::process::geteuid().as_raw() {
+    if system::is_own(metadata) {
         Ok(())
     } else {
         Err(StoreError::NotOwned {
@@ -192,9 +169,9 @@ pub(crate) fn require_owner(path: &Path, metadata: &fs::Metadata) -> Result<(), 
     }
 }
 
-/// `ELOOP` from an `O_NOFOLLOW` open means the path is a symbolic link.
+/// The error of opening `path`: a link in its place has one of its own.
 pub(crate) fn refuse_link(path: &Path, error: io::Error) -> StoreError {
-    if error.raw_os_error() == Some(libc::ELOOP) {
+    if system::is_link(&error) {
         StoreError::SymbolicLink {
             path: path.to_path_buf(),
         }
@@ -210,24 +187,10 @@ pub(crate) fn side_file(database: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Removes the group's and others' access to the open `file`, whose current mode is `mode`, if
-/// it has any (`fchmod`).
-pub(crate) fn tighten(file: &fs::File, mode: u32) -> io::Result<()> {
-    match private_mode(mode) {
-        Some(private) => file.set_permissions(Permissions::from_mode(private)),
-        None => Ok(()),
-    }
-}
-
-/// The mode `mode` becomes without the group's and others' bits, or `None` when it has none.
-/// Only the owner's permission bits are kept; set-id and sticky bits mean nothing here.
-fn private_mode(mode: u32) -> Option<u32> {
-    (mode & 0o077 != 0).then_some(mode & 0o700)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::fs::Permissions;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
 
@@ -237,18 +200,6 @@ mod tests {
 
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
-    }
-
-    #[test]
-    fn private_modes_keep_only_the_owners_bits() {
-        assert_eq!(private_mode(0o100_644), Some(0o600));
-        assert_eq!(private_mode(0o040_755), Some(0o700));
-        assert_eq!(private_mode(0o104_755), Some(0o700));
-        assert_eq!(private_mode(0o100_400), None);
-        assert_eq!(private_mode(0o100_600), None);
-        assert_eq!(private_mode(0o040_700), None);
-        assert_eq!(private_mode(0o100_404), Some(0o400));
-        assert_eq!(private_mode(0o100_001), Some(0o000));
     }
 
     #[test]
@@ -300,7 +251,7 @@ mod tests {
         set_mode(&given, 0o750);
         prepare(&given).unwrap();
         assert_eq!(mode(&given), 0o750);
-        assert_eq!(mode(&given.join(DATABASE_FILE_NAME)), FILE_MODE);
+        assert_eq!(mode(&given.join(DATABASE_FILE_NAME)), 0o600);
     }
 
     #[test]

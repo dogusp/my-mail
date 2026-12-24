@@ -66,6 +66,29 @@ async fn both_kinds_are_found_and_kept_apart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_invites_says_where_invitations_arrive() {
+    let schedules = || Manner {
+        schedules: true,
+        ..Manner::default()
+    };
+    let account = calendars(schedules()).await;
+    let named = account.dav.invitations_calendar(&account.homes).await;
+    assert_eq!(named, Ok(Some(account.at.href.clone())));
+    let refused = account.dav.delete_collection(&account.at).await;
+    let Err(DavError::Refused { conditions, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(conditions, ["default-calendar-needed"]);
+    account.fake.set_main("work", false);
+    let named = account.dav.invitations_calendar(&account.homes).await;
+    assert_eq!(named, Ok(None));
+
+    let plain = calendars(Manner::default()).await;
+    let named = plain.dav.invitations_calendar(&plain.homes).await;
+    assert_eq!(named, Ok(None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rights_are_the_servers_word() {
     let account = calendars(Manner::default()).await;
     account.fake.set_privileges("work", &["read"]);

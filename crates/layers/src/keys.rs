@@ -22,6 +22,8 @@ pub struct OwnPgpKey {
     /// Every part of it that messages were encrypted for
     /// ([`PgpKey::subkeys`](my_mail_seal::facts::PgpKey::subkeys)).
     pub parts: Vec<Subkey>,
+    /// The parts that are not here ([`Looked::missing`](my_mail_seal::own::Looked::missing)).
+    pub missing: Vec<Subkey>,
 }
 
 /// One key of our own.

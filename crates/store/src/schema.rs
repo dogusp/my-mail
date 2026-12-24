@@ -1,7 +1,8 @@
 //! The database's schema: numbered migrations, and how a file is recognised as my-mail's.
 //!
 //! The schema version is SQLite's `user_version`: 0 for a new file, `n` after migration `n`.
-//! Migrations only ever add: a released migration is never edited, a change is a new migration.
+//! Migrations only ever add: a released migration is never edited, a change is a new migration. None may drop a table
+//! that others refer to: foreign keys are on, so its rows would take theirs with them.
 //! Each runs in its own transaction together with the version it sets, so a failure leaves the
 //! database at the previous version and a crash never leaves half a migration behind. A database
 //! whose version is newer than this build knows is refused without being touched.
@@ -624,10 +625,51 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         agreed_account = (SELECT account_id FROM drafts WHERE id = draft_id),
         agreed_files = coalesce((SELECT group_concat(id, ',') FROM (SELECT id FROM draft_files AS f
             WHERE f.draft_id = outbox.draft_id AND f.dropped = 0 ORDER BY id)), '');",
+    // 18: accounts of other providers. The table is changed where it stands: every row of mail hangs off
+    // `accounts(id)`, and dropping the table for a new one would delete them all. No row is written here, of this table
+    // or another; what is there is Microsoft's, which the default says.
+    //
+    // `provider` and `identity` are `Identity`'s two texts, but Microsoft's two ids stay in their own columns and
+    // `identity` is NULL there, so that nothing is said twice. The checks on those columns stand as they were: they let
+    // NULL pass, and `accounts_identity` says who may have it. `access` is how the mail is reached (`MailAccess`).
+    "ALTER TABLE accounts ALTER COLUMN kind DROP NOT NULL;
+    ALTER TABLE accounts ALTER COLUMN tenant_id DROP NOT NULL;
+    ALTER TABLE accounts ALTER COLUMN object_id DROP NOT NULL;
+    ALTER TABLE accounts ADD COLUMN provider TEXT NOT NULL DEFAULT 'microsoft'
+        CHECK (provider IN ('microsoft', 'google', 'mail_server'));
+    ALTER TABLE accounts ADD COLUMN identity TEXT CHECK (length(identity) BETWEEN 1 AND 1024);
+    ALTER TABLE accounts ADD COLUMN access TEXT NOT NULL DEFAULT 'graph'
+        CHECK (access IN ('graph', 'gmail', 'imap'));
+    ALTER TABLE accounts ADD CONSTRAINT accounts_identity CHECK (CASE provider
+        WHEN 'microsoft' THEN kind IS NOT NULL AND tenant_id IS NOT NULL AND object_id IS NOT NULL
+            AND identity IS NULL AND access = 'graph'
+        ELSE kind IS NULL AND tenant_id IS NULL AND object_id IS NULL AND identity IS NOT NULL
+            AND registration_client_id IS NULL AND access <> 'graph' END);
+    CREATE UNIQUE INDEX accounts_by_identity ON accounts (provider, identity)
+        WHERE identity IS NOT NULL;",
+    // 19: the servers of an account, what it can do and was permitted, and the folders the user confirmed
+    // (`providers.rs`, `dav_servers.rs`, `roles.rs`).
+    crate::providers::SCHEMA,
+    // 20: ids that change, and what an answer needs of the message it answers (`ids.rs`, `draft_answers.rs`).
+    crate::ids::SCHEMA,
+    // 21: one cursor for a mailbox that is followed as a whole (`mailbox_sync.rs`).
+    crate::mailbox_sync::SCHEMA,
+    // 22: by what a snoozed message is found again when it comes under another id (`actions/snooze.rs`); how often a message in doubt was
+    // looked for in vain, which is no failure of its changes (`actions/queue.rs`); where the server last had a message that it says it moved
+    // (`actions/steps.rs`); and which was the newest row when one got the id it has, so that two rows can be told to be one mail
+    // (`ids.rs`).
+    "ALTER TABLE snoozes ADD COLUMN internet_id TEXT;
+    ALTER TABLE snoozes ADD COLUMN received_at INTEGER;
+    ALTER TABLE snoozes ADD COLUMN size INTEGER;
+    UPDATE snoozes SET internet_id = m.internet_id, received_at = coalesce(m.arrived_at, m.received_at), size = m.size
+        FROM messages AS m WHERE m.account_id = snoozes.account_id AND m.server_id = snoozes.server_id;
+    ALTER TABLE message_shadows ADD COLUMN looks INTEGER NOT NULL DEFAULT 0 CHECK (looks >= 0);
+    ALTER TABLE message_arrivals ADD COLUMN came_from INTEGER REFERENCES folders (id) ON DELETE SET NULL;
+    ALTER TABLE messages ADD COLUMN named_after INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 17;
+pub const SCHEMA_VERSION: u32 = 22;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -725,7 +767,7 @@ pub(crate) fn migrate(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn memory() -> Connection {
@@ -886,6 +928,11 @@ mod tests {
             tables(&connection),
             [
                 "account_addresses",
+                "account_capabilities",
+                "account_dav_hosts",
+                "account_dav_servers",
+                "account_permissions",
+                "account_servers",
                 "accounts",
                 "action_steps",
                 "agenda_events",
@@ -895,7 +942,9 @@ mod tests {
                 "categories",
                 "collapsed_accounts",
                 "collapsed_folders",
+                "confirmed_folders",
                 "contents",
+                "draft_answers",
                 "draft_files",
                 "drafts",
                 "drafts_to_list",
@@ -904,6 +953,8 @@ mod tests {
                 "folder_list_sync",
                 "folders",
                 "loose_contents",
+                "mailbox_missing",
+                "mailbox_sync",
                 "meeting_answers",
                 "message_arrivals",
                 "message_attachments",
@@ -981,7 +1032,7 @@ mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    const ROWS: [&str; 17] = [
+    pub(crate) const ROWS: [&str; 22] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1008,14 +1059,14 @@ mod tests {
              INSERT INTO message_shadows (message_id, folder_id, is_read, flag, classification, \
                 categories) VALUES (9, 5, 0, 0, 0, '[]');
              INSERT INTO message_changes VALUES (9, 0, 3, '1');
-             INSERT INTO message_arrivals VALUES (9, 5, 0);
+             INSERT INTO message_arrivals (message_id, folder_id, rounds) VALUES (9, 5, 0);
              INSERT INTO message_deletions (account_id, server_id, was_in, shown_in, step_id) \
                 SELECT id, 'gone', 5, 5, 3 FROM accounts;
              INSERT INTO read_marks VALUES (5, 1, 3);
              INSERT INTO folder_changes (folder_id, step_id, server_name, server_hidden) \
                 VALUES (5, 3, 'Folder', 0);
              INSERT INTO snoozed_folders SELECT id, 5 FROM accounts;
-             INSERT INTO snoozes SELECT id, 'm', 9 FROM accounts;
+             INSERT INTO snoozes (account_id, server_id, until) SELECT id, 'm', 9 FROM accounts;
              INSERT INTO recent_folders VALUES (5, 1);
              INSERT INTO categories (account_id, name_key, name, wanted) \
                 SELECT id, 'trips', 'Trips', 1 FROM accounts;
@@ -1061,6 +1112,27 @@ mod tests {
             "INSERT INTO drafts_to_list (draft_id) VALUES (4) ON CONFLICT DO NOTHING;",
             "UPDATE drafts SET left_for = 4;",
             "UPDATE drafts SET version = 2;",
+            // Its columns belong to other providers' accounts (`migration_tests.rs`).
+            "",
+            "INSERT INTO account_servers SELECT id, 'typed', 'imap.example.com', 993, 'tls', 'me', NULL, \
+                'smtp.example.com', 587, 'start_tls', 'me', zeroblob(32) FROM accounts;
+             INSERT INTO account_capabilities SELECT id, 'folder', 0, 0, 0, 'none', 0, 1, 'parcel', 'ours', 0, 1, 0, \
+                0, 0 FROM accounts;
+             INSERT INTO account_dav_servers SELECT id, 'calendars', 'https://dav.example.com/', 'me', 'dns', 1 \
+                FROM accounts;
+             INSERT INTO account_dav_hosts SELECT account_id, service, 'cal.example.com', 443 FROM account_dav_servers;
+             INSERT INTO account_permissions SELECT id, 'openid' FROM accounts;
+             INSERT INTO confirmed_folders SELECT id, 'archive', 'folder' FROM accounts;",
+            "UPDATE folders SET address = 'Work/' || id;
+             UPDATE messages SET internet_id = id || '@example.com';
+             UPDATE message_deletions SET internet_id = 'gone@example.com', received_at = 5, size = 6;
+             INSERT INTO draft_answers SELECT id, account_id, 1, 'm', 'm@example.com', '<a@example.com>' FROM drafts;",
+            "INSERT INTO mailbox_sync SELECT id, 'done', 'history', 1, 0, 5 FROM accounts;
+             INSERT INTO mailbox_missing SELECT id, 'gone', 1, 5 FROM accounts;",
+            "UPDATE snoozes SET internet_id = 'asleep@example.com', received_at = 5, size = 6;
+             UPDATE message_shadows SET looks = 3;
+             UPDATE message_arrivals SET came_from = folder_id;
+             UPDATE messages SET named_after = 9;",
     ];
 
     /// What waits in the outbox from before is agreed to as it is, without the files that were taken out.
@@ -1214,7 +1286,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 48);
+        assert_eq!(tables.len(), 57);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

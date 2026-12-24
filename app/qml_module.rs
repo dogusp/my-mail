@@ -340,19 +340,31 @@ const BRIDGE_FILES: &[&str] = &[
     "src/bridge/sign_in.rs",
     "src/bridge/spelling.rs",
     "src/bridge/suggestions.rs",
+    "src/bridge/system_facts.rs",
     "src/bridge/time_choices.rs",
     "src/bridge/toasts.rs",
     "src/bridge/writing.rs",
 ];
 
-/// The C++ shims (ARCHITECTURE §2): compiled into the application, headers next to them.
+/// The C++ shims (ARCHITECTURE §2): compiled into the application, headers next to them. Those that are
+/// another file on each system are in [`system_shims`].
 #[allow(dead_code)]
 const SHIM_FILES: &[&str] = &[
     "shims/body_text.cpp",
-    "shims/crash.cpp",
     "shims/desktop.cpp",
     "shims/editor.cpp",
     "shims/engine_policy.cpp",
     "shims/mail_view.cpp",
     "shims/spelling.cpp",
+    "shims/system_facts.cpp",
 ];
+
+/// The shims that are another file on each system, by Cargo's name for it.
+#[allow(dead_code)]
+fn system_shims(system: &str) -> &'static [&'static str] {
+    match system {
+        "windows" => &["shims/crash_windows.cpp", "shims/mail_sandbox_windows.cpp"],
+        "macos" => &["shims/crash.cpp", "shims/mail_sandbox_macos.cpp"],
+        _ => &["shims/crash.cpp", "shims/mail_sandbox_linux.cpp"],
+    }
+}

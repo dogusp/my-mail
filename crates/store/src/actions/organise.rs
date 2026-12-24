@@ -26,6 +26,7 @@ use super::{Touched, steps};
 use crate::StoreError;
 use crate::db::Db;
 use crate::folders::role_to_column;
+use crate::roles;
 
 /// The name of the folder snoozed messages wait in.
 pub(crate) const SNOOZED: &str = "Snoozed";
@@ -661,7 +662,7 @@ fn become_real(
          (SELECT id FROM folders WHERE account_id = ?1)",
         [account, old, real],
     )?;
-    Ok(())
+    roles::renamed(db, account, old, real)
 }
 
 /// Folders `gone` are about to be deleted here because the server has them no more. What only the user
@@ -695,7 +696,7 @@ pub(crate) fn before_removal(
         }
         // What the server had in it and the user took out: where it is now has to be asked.
         db.run(
-            "UPDATE message_shadows SET folder_id = NULL, unsure = 1 WHERE folder_id = ?1",
+            "UPDATE message_shadows SET folder_id = NULL, unsure = 1, looks = 0 WHERE folder_id = ?1",
             [folder],
         )?;
     }

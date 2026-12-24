@@ -11,49 +11,18 @@
 
 use std::time::{Duration, SystemTime};
 
+use my_mail_web::{Jitter, RetryPolicy};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 
-/// How throttling (`429`, `509`) and transient failures (`500`, `502`, `503`, `504`) are retried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RetryPolicy {
-    /// How many times one request is sent again after its first attempt.
-    pub max_retries: u32,
-    /// The first back-off when the answer has no `Retry-After`; it doubles with each retry.
-    pub base_delay: Duration,
-    /// The longest wait this client sits through. A longer back-off is cut to it; a longer
-    /// `Retry-After` is not cut (that would ask again too early) but ends the request with the
-    /// wait reported.
-    pub max_delay: Duration,
-}
+/// Four retries, starting at one second, waiting at most a minute at a time. A longer `Retry-After` is not cut to that (it
+/// would ask again too early) but ends the request with the wait reported.
+pub(crate) const POLICY: RetryPolicy =
+    RetryPolicy::new(4, Duration::from_secs(1), Duration::from_mins(1));
 
-impl RetryPolicy {
-    /// A policy with these limits.
-    #[must_use]
-    pub const fn new(max_retries: u32, base_delay: Duration, max_delay: Duration) -> Self {
-        Self {
-            max_retries,
-            base_delay,
-            max_delay,
-        }
-    }
-
-    /// `base_delay × 2^retry`, scaled by `fraction` (kept within 0.5 to 1: "equal jitter").
-    pub(crate) fn backoff(&self, retry: u32, fraction: f64) -> Duration {
-        let factor = 2_u32.saturating_pow(retry);
-        self.base_delay
-            .saturating_mul(factor)
-            .mul_f64(fraction.clamp(0.5, 1.0))
-            .min(self.max_delay)
-    }
-}
-
-impl Default for RetryPolicy {
-    /// Four retries, starting at one second, waiting at most a minute at a time.
-    fn default() -> Self {
-        Self::new(4, Duration::from_secs(1), Duration::from_secs(60))
-    }
+/// The wait before retry number `retry` when the answer names none.
+pub(crate) fn backoff(policy: &RetryPolicy, retry: u32) -> Duration {
+    policy.backoff(retry, Jitter::Shorter)
 }
 
 /// Whether an answer with this status is worth sending again: throttling (`429`, and `509`
@@ -80,28 +49,15 @@ pub(crate) fn leaves_open(status: StatusCode) -> bool {
 /// any wait Microsoft asks for, and keeps the arithmetic far from overflowing.
 const MAX_RETRY_AFTER: Duration = Duration::from_hours(24);
 
-/// The `Retry-After` header: a number of seconds or an HTTP date (RFC 9110 §10.2.3).
+/// The `Retry-After` header: a number of seconds or an HTTP date.
 pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    let wait = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-        // Digits only: a number of seconds, however long.
-        value
-            .parse::<u64>()
-            .map_or(MAX_RETRY_AFTER, Duration::from_secs)
-    } else {
-        let when = httpdate::parse_http_date(value).ok()?;
-        when.duration_since(now).unwrap_or(Duration::ZERO)
-    };
-    Some(wait.min(MAX_RETRY_AFTER))
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    my_mail_web::retry_after(value, now, MAX_RETRY_AFTER)
 }
 
-/// A random fraction between 0.5 and 1. Without random numbers the back-off is simply not spread.
+/// A random fraction between 0.5 and 1.
 pub(crate) fn jitter() -> f64 {
-    let mut bytes = [0_u8; 4];
-    match getrandom::fill(&mut bytes) {
-        Ok(()) => 0.5 + f64::from(u32::from_le_bytes(bytes)) / f64::from(u32::MAX) / 2.0,
-        Err(_) => 1.0,
-    }
+    Jitter::Shorter.factor()
 }
 
 /// `Retry-After` plus a little spread (up to a tenth more, at most a second), so the requests a
@@ -155,30 +111,6 @@ mod tests {
         let mut not_text = HeaderMap::new();
         not_text.insert(RETRY_AFTER, HeaderValue::from_bytes(b"\xff").unwrap());
         assert_eq!(retry_after(&not_text, now), None);
-    }
-
-    #[test]
-    fn backoff_doubles_and_is_capped() {
-        let policy = RetryPolicy::new(5, Duration::from_secs(1), Duration::from_secs(10));
-        assert_eq!(policy.backoff(0, 1.0), Duration::from_secs(1));
-        assert_eq!(policy.backoff(1, 1.0), Duration::from_secs(2));
-        assert_eq!(policy.backoff(3, 1.0), Duration::from_secs(8));
-        assert_eq!(policy.backoff(4, 1.0), Duration::from_secs(10));
-        assert_eq!(policy.backoff(1, 0.5), Duration::from_secs(1));
-        assert_eq!(policy.backoff(1, 0.0), Duration::from_secs(1));
-        assert_eq!(policy.backoff(1, 7.0), Duration::from_secs(2));
-        assert_eq!(policy.backoff(1000, 1.0), Duration::from_secs(10));
-        assert_eq!(
-            RetryPolicy::default(),
-            RetryPolicy::new(4, Duration::from_secs(1), Duration::from_secs(60))
-        );
-    }
-
-    #[test]
-    fn jitter_stays_between_half_and_one() {
-        for _ in 0..1000 {
-            assert!((0.5..=1.0).contains(&jitter()));
-        }
     }
 
     #[test]

@@ -80,7 +80,7 @@ pub(crate) fn error_details(error: &dyn Error) -> String {
     with_time(text)
 }
 
-fn with_time(mut text: String) -> String {
+pub(crate) fn with_time(mut text: String) -> String {
     let _ = write!(text, "\nTime (UTC): {}", utc(SystemTime::now()));
     text
 }

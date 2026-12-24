@@ -13,18 +13,18 @@ mod core_dumps;
 mod decorations;
 mod dispatch;
 mod raise;
+mod system_facts;
 mod web_engine;
 
 use std::ffi::OsString;
 use std::io::{IsTerminal as _, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
 use std::process::Command;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQuickStyle, QString, QUrl};
-use my_mail_core::{AccountsConfig, AppConfig, AppearanceSource, Core, CoreConfig, CoreError};
+use my_mail_core::{AccountsConfig, AppConfig, Core, CoreConfig, CoreError};
 
 use crate::bridge::crash::ffi as crash;
 use crate::bridge::engine_policy::ffi as engine_policy;
@@ -232,21 +232,22 @@ fn run_app(options: &Options) -> Result<(), RunError> {
         .state_directory
         .as_deref()
         .map(my_mail_core::crash_file);
+    let (accounts, appearance, teller) = system_facts::sources(accounts_config()?);
     let config = CoreConfig {
         application,
         handle_signals: true,
         theme: options.theme,
-        appearance: AppearanceSource::SessionBus,
-        accounts: Some(accounts_config()?),
+        appearance,
+        accounts: Some(accounts),
         settings: my_mail_core::default_settings_directory(),
         ..CoreConfig::default()
     };
     #[cfg(feature = "test-endpoints")]
     test_pictures(std::env::var_os(TEST_PICTURES_VAR))?;
-    let (core, events) = Core::start(config).map_err(RunError::CoreStart)?;
+    let (mut core, events) = Core::start(config).map_err(RunError::CoreStart)?;
     // Only now: another my-mail that runs already has its own file.
     if let Some(file) = crash_file
-        && !crash::note_crashes_in(file.as_os_str().as_bytes())
+        && !crash::note_crashes_in(file.as_os_str().as_encoded_bytes())
     {
         tracing::warn!("a crash of this run could not be noted");
     }
@@ -263,7 +264,12 @@ fn run_app(options: &Options) -> Result<(), RunError> {
     })
     .map_err(|_| RunError::ContextInstalled)?;
 
-    let qt_result = run_qt();
+    let qt_result = run_qt(|| {
+        if let Some(teller) = teller {
+            system_facts::follow(teller);
+            core.wait_for_look();
+        }
+    });
 
     let shutdown = core.shutdown();
     let pumped = pump.join();
@@ -356,8 +362,8 @@ fn test_platform(
 
 /// Creates the Qt application, loads the window and runs the event loop until the window closes.
 /// Everything Qt is dropped before this returns, so the bridge objects are gone before the core
-/// shuts down.
-fn run_qt() -> Result<(), RunError> {
+/// shuts down. `ready` is called when Qt knows the system, before anything is drawn.
+fn run_qt(ready: impl FnOnce()) -> Result<(), RunError> {
     // Our controls draw everything; Basic is only the base under the few Qt Quick Controls
     // internals we use (popups' overlay), never a desktop's style.
     QQuickStyle::set_style(&QString::from("Basic"));
@@ -383,6 +389,7 @@ fn run_qt() -> Result<(), RunError> {
         "window system"
     );
 
+    ready();
     engine_policy::secure_engine(engine_ref.as_mut());
 
     let failed = Arc::new(AtomicBool::new(false));
@@ -412,7 +419,10 @@ fn run_qt() -> Result<(), RunError> {
 /// application's interface.
 #[doc(hidden)]
 pub mod test_support {
+    use std::time::{Duration, Instant};
+
     use cxx_qt_lib::{QByteArray, QGuiApplication, QQmlApplicationEngine, QString, QUrl};
+    use my_mail_core::{Appearance, AppearanceSource, Core, CoreConfig};
 
     use crate::bridge::engine_policy::ffi as engine_policy;
     use crate::bridge::mail_engine::ffi as mail_engine;
@@ -460,7 +470,7 @@ pub mod test_support {
         fetcher: my_mail_pictures::Fetcher,
         dark: bool,
     ) -> Option<SecuredRun> {
-        use my_mail_core::{Core, CoreConfig, ThemePreference};
+        use my_mail_core::ThemePreference;
         use my_mail_pictures::Picture;
         use my_mail_sanitize::{Policy, RemoteContent, sanitize};
 
@@ -522,6 +532,34 @@ pub mod test_support {
         drop(published);
         core.shutdown().ok()?;
         run
+    }
+
+    /// The look of the first frame when the core learns it from Qt, as on the systems without portals, and the
+    /// look after the system's accent colour became `accent` (`0xAARRGGBB`).
+    #[must_use]
+    pub fn follow_qt(accent: u32) -> Option<(Appearance, Appearance)> {
+        const PATIENCE: Duration = Duration::from_secs(20);
+        let (teller, facts) = my_mail_core::system_facts();
+        let config = CoreConfig {
+            appearance: AppearanceSource::Application(facts),
+            appearance_wait: PATIENCE,
+            ..CoreConfig::default()
+        };
+        let (mut core, _events) = Core::start(config).ok()?;
+        let look = core.appearance();
+        let app = QGuiApplication::new();
+        crate::system_facts::follow(teller);
+        core.wait_for_look();
+        let first = look.current();
+        crate::bridge::system_facts::ffi::change_accent(accent);
+        let began = Instant::now();
+        while look.current() == first && began.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = look.current();
+        drop(app);
+        core.shutdown().ok()?;
+        Some((first, second))
     }
 
     /// Runs `qml` (the text of a QML file, given the address `url`) in an engine secured exactly

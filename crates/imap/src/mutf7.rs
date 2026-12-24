@@ -10,7 +10,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 const MAX_LEN: usize = 4096;
 
 /// Base64 with `,` for `/` and without padding.
-const ENGINE: GeneralPurpose = GeneralPurpose::new(
+pub(crate) const ENGINE: GeneralPurpose = GeneralPurpose::new(
     &match Alphabet::new("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,") {
         Ok(alphabet) => alphabet,
         // The 64 characters above are all different; checked when this is compiled.

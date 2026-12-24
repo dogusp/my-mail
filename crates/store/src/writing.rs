@@ -531,6 +531,58 @@ fn write_outbox(db: Db<'_>, id: DraftId, row: &OutboxRow) -> Result<(), StoreErr
     Ok(())
 }
 
+/// The message `old` of the account keyed `account` has the id `new` from now on: a draft's copy on the server, the message a file is
+/// from, and the message a draft answers.
+pub(crate) fn renamed(db: Db<'_>, account: &str, old: &str, new: &str) -> Result<(), StoreError> {
+    let draft_of = |server_id: &str| {
+        db.first(
+            "SELECT id, EXISTS (SELECT 1 FROM outbox WHERE draft_id = id) FROM drafts \
+             WHERE account_id = ?1 AND server_id = ?2",
+            [account, server_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+        )
+    };
+    if let Some((ours, is_going)) = draft_of(old)? {
+        // Two drafts of one message on the server: one keeps it, and the other is a draft of its own. Not the one on its way out.
+        if let Some((theirs, theirs_is_going)) = draft_of(new)? {
+            let parted = if is_going && !theirs_is_going {
+                theirs
+            } else {
+                ours
+            };
+            let id = DraftId::from_raw(parted).ok_or_else(|| db.invalid("drafts", "id"))?;
+            part_with_new_key(db, id)?;
+        }
+        db.run(
+            "UPDATE drafts SET server_id = ?3 WHERE account_id = ?1 AND server_id = ?2",
+            [account, old, new],
+        )?;
+    }
+    db.run(
+        "UPDATE draft_files SET origin_message = ?3 WHERE origin_account = ?1 AND origin_message = ?2",
+        [account, old, new],
+    )?;
+    db.run(
+        "UPDATE draft_answers SET server_id = ?3 WHERE account_id = ?1 AND server_id = ?2",
+        [account, old, new],
+    )?;
+    // Where the draft itself still says it (core, `writing/record.rs`).
+    db.run(
+        "UPDATE drafts SET fields = json_set(fields, '$.answers.server_id', ?3) WHERE json_valid(fields) \
+         AND json_extract(fields, '$.answers.account') = ?1 \
+         AND json_extract(fields, '$.answers.server_id') = ?2",
+        [account, old, new],
+    )?;
+    Ok(())
+}
+
+/// As [`part_from_server`], with a key of its own that nobody else has.
+pub(crate) fn part_with_new_key(db: Db<'_>, id: DraftId) -> Result<(), StoreError> {
+    // The core's keys are 32 random digits too.
+    let key = AccountId::random().to_string().replace('-', "");
+    part_from_server(db, id, &key)
+}
+
 /// The draft is no longer the one on the server. What only the server has of its files is fetched
 /// from the old one. (The copy of a file that was taken out goes at the next start.)
 fn part_from_server(db: Db<'_>, id: DraftId, key: &str) -> Result<(), StoreError> {

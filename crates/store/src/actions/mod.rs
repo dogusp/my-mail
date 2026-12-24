@@ -22,6 +22,7 @@ use crate::StoreError;
 use crate::db::Db;
 use crate::draft_rows::ROWS_HERE;
 use crate::list;
+use crate::sync;
 
 mod bulk;
 pub(crate) mod deletions;
@@ -42,7 +43,7 @@ pub use organise::{
     CategoryResult, CategoryTask, CategoryWork, FolderProblem, FolderResult, FolderTask,
     FolderWork, ListedCategory, RemoteCategory, SenderResult, SenderWork,
 };
-pub use queue::{Answer, DeletionResult, MessageWork, Send, Sent, Work};
+pub use queue::{Answer, DeletionResult, MessageWork, MessagesReport, Send, Sent, Stopped, Work};
 pub use steps::{HISTORY, HistoryStep, StepFailure};
 
 /// How many senders one step can make a rule for.
@@ -927,9 +928,12 @@ fn mark_read(
     let mut waiting = false;
     for folder in folders {
         let more = db.exists(
-            "SELECT 1 FROM folders AS f LEFT JOIN message_sync AS s ON s.folder_id = f.id \
-             WHERE f.id = ?1 AND f.unread_count > 0 AND f.server_id NOT LIKE 'my-mail:new:%' \
-             AND (s.cursor IS NULL OR s.pass_open = 1)",
+            &format!(
+                "SELECT 1 FROM folders AS f JOIN {} AS s ON s.folder_id = f.id \
+                 WHERE f.id = ?1 AND f.unread_count > 0 AND f.server_id NOT LIKE 'my-mail:new:%' \
+                 AND (s.cursor IS NULL OR s.pass_open = 1)",
+                sync::OF_FOLDERS
+            ),
             [folder],
         )?;
         if more {
@@ -990,9 +994,12 @@ pub(crate) fn mark_read_if_asked(
 /// Whether all of `folder` is stored, so that what is in it is known.
 fn is_whole(db: Db<'_>, folder: i64) -> Result<bool, StoreError> {
     let empty_or_read = db.exists(
-        "SELECT 1 FROM folders AS f LEFT JOIN message_sync AS s ON s.folder_id = f.id \
-         WHERE f.id = ?1 AND (f.server_id LIKE 'my-mail:new:%' OR f.total_count = 0 \
-         OR (s.cursor IS NOT NULL AND s.pass_open = 0))",
+        &format!(
+            "SELECT 1 FROM folders AS f JOIN {} AS s ON s.folder_id = f.id \
+             WHERE f.id = ?1 AND (f.server_id LIKE 'my-mail:new:%' OR f.total_count = 0 \
+             OR (s.cursor IS NOT NULL AND s.pass_open = 0))",
+            sync::OF_FOLDERS
+        ),
         [folder],
     )?;
     Ok(empty_or_read)
@@ -1311,6 +1318,8 @@ pub(crate) fn undo(db: Db<'_>, step: Option<StepId>) -> Result<Option<Undone>, S
         organise::take_back(db, other, doing.step, &mut doing.touched)?;
     }
     let mut counted = BTreeSet::new();
+    // Messages that cannot go back to where they were. One in the Snoozed folder keeps its time: it would sleep there for ever.
+    let mut stay = BTreeSet::new();
     let (together, singly) = by_value(steps::done(db, step, false)?);
     for ((was, became), ids) in together {
         let was = Value::read(db, "step_changes", "was", &was)?;
@@ -1319,6 +1328,7 @@ pub(crate) fn undo(db: Db<'_>, step: Option<StepId>) -> Result<Option<Undone>, S
             && !overlay::is_folder(db, folder)?
         {
             for id in bulk::having(db, &ids, &became)? {
+                stay.insert(id);
                 doing.refuse(id, &was, FailureReason::FolderGone)?;
             }
             continue;
@@ -1338,7 +1348,11 @@ pub(crate) fn undo(db: Db<'_>, step: Option<StepId>) -> Result<Option<Undone>, S
         let Some(id) = done.message else {
             continue;
         };
+        if stay.contains(&id) && matches!(done.became, Value::Snooze { until: Some(_), .. }) {
+            continue;
+        }
         let Some(changed) = steps::take_back(db, id, &done.was, &done.became, doing.step)? else {
+            stay.insert(id);
             doing.refuse(id, &done.was, FailureReason::FolderGone)?;
             continue;
         };
@@ -1455,6 +1469,8 @@ pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acte
     }
     let mut last = None;
     let mut to_delete = Vec::new();
+    // Those that cannot go where they were to go: one in the Snoozed folder keeps its time.
+    let mut stay = BTreeSet::new();
     for done in failed {
         let Some(id) = done.message else {
             continue;
@@ -1483,15 +1499,33 @@ pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acte
             {
                 false
             }
+            Value::Snooze { .. } if stay.contains(&id) => false,
             value @ Value::Snooze { .. } => snooze::set(db, id, value, doing.step)?,
             Value::Place {
                 folder: Some(folder),
                 ..
             } if organise::folder(db, *folder)?.is_none() => {
+                stay.insert(id);
                 doing.refuse(id, &done.became, FailureReason::FolderGone)?;
                 false
             }
             Value::Place { folder: None } => false,
+            value @ Value::Place {
+                folder: Some(folder),
+            } => match snooze::moved_to(db, id, *folder, step.raw(), now)? {
+                snooze::MovedTo::Over => false,
+                snooze::MovedTo::Sleep(time) => {
+                    let has_moved = overlay::change(db, id, value, doing.step)?;
+                    snooze::set(db, id, &time, doing.step)? || has_moved
+                }
+                snooze::MovedTo::Folder => {
+                    // As when the user moves it: it is not snoozed any more.
+                    if !overlay::shown(db, id)?.is_none_or(|now| now.has(value)) {
+                        snooze::ends(db, id, doing.step)?;
+                    }
+                    overlay::change(db, id, value, doing.step)?
+                }
+            },
             value => overlay::change(db, id, value, doing.step)?,
         };
         if changed && last != Some(id) {

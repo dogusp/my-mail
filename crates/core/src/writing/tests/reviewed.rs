@@ -426,6 +426,51 @@ async fn a_discard_takes_the_copy_past_the_store_along() {
     bench.stop().await;
 }
 
+/// What goes wrong once does not leave a second one in Drafts, of which nobody would know.
+#[tokio::test]
+async fn a_copy_past_the_store_that_cannot_be_thrown_away_at_once_goes_later() {
+    for (what, fault) in [
+        (
+            "GET /messages",
+            Fault::Refused(409, "ErrorIrresolvableConflict"),
+        ),
+        ("/attachments", Fault::Refused(403, "ErrorAccessDenied")),
+        ("/move", Fault::Refused(409, "ErrorIrresolvableConflict")),
+        ("/move", Fault::NotDone),
+    ] {
+        let (mut bench, compose, _) = past_the_store().await;
+        bench.graph.fail(what, fault);
+        bench.send(WritingCommand::Discard { compose });
+        bench.send(body(compose, "first and last"));
+        bench.closed(compose).await;
+        bench
+            .until("it is thrown away", async || {
+                bench.graph.drafts().is_empty()
+            })
+            .await;
+        bench.stop().await;
+    }
+}
+
+/// The same without a connection: it goes when that is back.
+#[tokio::test]
+async fn a_copy_past_the_store_goes_when_the_connection_is_back() {
+    let (mut bench, compose, _) = past_the_store().await;
+    bench.network.send_replace(Connectivity::Offline);
+    bench.send(WritingCommand::Discard { compose });
+    bench.send(body(compose, "first and last"));
+    bench.closed(compose).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(bench.graph.drafts().len(), 1);
+    bench.network.send_replace(Connectivity::Online);
+    bench
+        .until("it is thrown away", async || {
+            bench.graph.drafts().is_empty()
+        })
+        .await;
+    bench.stop().await;
+}
+
 /// The same when another device changed or sent it: that version stays, and is said.
 #[tokio::test]
 async fn a_discard_leaves_what_another_device_made_of_the_copy() {
@@ -1140,6 +1185,48 @@ fn room(bench: &Bench) {
         .flat_map(|table| WRITES.map(|what| (table, what)))
     {
         bench.execute(&format!("DROP TRIGGER full_{table}_{what};"));
+    }
+}
+
+/// The server's answer to a sending is written down as soon as there is room, whatever it was.
+#[tokio::test]
+async fn the_end_of_a_sending_is_written_down_when_there_is_room_again() {
+    for (is_elsewhere, fault, stored) in [
+        (true, None, "failed:sent_elsewhere"),
+        (
+            false,
+            Some(Fault::Refused(403, "ErrorSendAsDenied")),
+            "failed:",
+        ),
+    ] {
+        let mut bench = Bench::new().await;
+        let compose = bench.written("mine").await;
+        bench.saved(compose).await;
+        bench.graph.slow("/send", Duration::from_millis(800));
+        if let Some(fault) = fault {
+            bench.graph.fail("/send", fault);
+        }
+        if is_elsewhere {
+            bench.graph.before("/send", |mail| {
+                mail.html = "<p>theirs</p>".to_owned();
+                mail.is_draft = false;
+            });
+            bench.graph.fail("/send", Fault::NotDone);
+        }
+        let draft = bench.sends(compose).await;
+        bench.outbox(|state| *state == OutboxState::Sending).await;
+        full(&bench);
+        bench
+            .notice(|notice| matches!(notice, Notice::AlreadySent { .. } | Notice::Failed { .. }))
+            .await;
+        room(&bench);
+        bench
+            .until("it is written down", async || {
+                let row = bench.store.draft(draft).await.unwrap().unwrap();
+                row.outbox.unwrap().state.starts_with(stored)
+            })
+            .await;
+        bench.stop().await;
     }
 }
 

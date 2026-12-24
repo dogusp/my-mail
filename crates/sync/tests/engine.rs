@@ -107,7 +107,7 @@ async fn later_rounds_bring_only_what_changed() {
         _ => None,
     });
     let changes = changes.unwrap();
-    assert_eq!(changes.folder, bench.folder("f-inbox").await);
+    assert_eq!(changes.folders, [bench.folder("f-inbox").await]);
     assert_eq!((changes.added.len(), changes.changed.len()), (1, 2));
     let mailbox = bench.fake.mailbox();
     assert_eq!(mailbox.asked("$select"), 0, "no round began from nothing");
@@ -400,7 +400,7 @@ async fn a_server_that_never_accepts_its_own_links_is_asked_less_and_less() {
         if let Notice::Messages(changes) = bench.notice().await
             && changes.completed
         {
-            break changes.folder;
+            break changes.folders[0];
         }
     };
     assert_ne!(sent, bench.folder("f-inbox").await);
@@ -458,7 +458,7 @@ async fn the_inbox_comes_first_and_an_opened_folder_jumps_the_queue() {
     bench.engine().open(Some(ListScope::Folder(zoo)));
     bench
         .until(|notice| {
-            matches!(notice, Notice::Messages(changes) if changes.folder == zoo && changes.completed)
+            matches!(notice, Notice::Messages(changes) if changes.folders == [zoo] && changes.completed)
         })
         .await;
     {
@@ -570,7 +570,7 @@ async fn regular_checks_stay_quiet_and_find_new_mail() {
     let mut found = Vec::new();
     while found.len() < 2 {
         match bench.notice().await {
-            Notice::Messages(changes) => found.push(changes.folder),
+            Notice::Messages(changes) => found.extend(changes.folders),
             Notice::Status(status) => assert_eq!(status.activity, Activity::UpToDate),
             _ => {}
         }

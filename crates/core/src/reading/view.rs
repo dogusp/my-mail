@@ -753,6 +753,14 @@ pub enum ProblemReason {
     NotFound,
     /// The organisation or the mailbox does not allow it.
     NotAllowed,
+    /// The sign-in did not include the permission for it.
+    PermissionMissing,
+    /// The interface my-mail uses is switched off in the user's own project at the provider.
+    ApiDisabled,
+    /// The server's name leads into the network the computer is in. It is tried again as when offline.
+    PrivateServer,
+    /// No secure connection could be made. Nothing was sent.
+    NotSecure,
     /// The organiser takes no other time for the meeting.
     NoProposals,
     /// The time that was proposed is over before it could be sent.

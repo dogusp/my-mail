@@ -898,6 +898,7 @@ mod tests {
             address: "alex.morgan@example.com".to_owned(),
             initials: "AM".to_owned(),
             kind: AccountKind::WorkOrSchool,
+            server: None,
             own_registration: false,
             needs_sign_in: true,
         }

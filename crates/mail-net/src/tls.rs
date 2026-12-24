@@ -50,6 +50,18 @@ impl Fingerprint {
     pub fn of(certificate: &[u8]) -> Self {
         Self(Sha256::digest(certificate).into())
     }
+
+    /// A fingerprint that was kept as its bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Its bytes, to keep them.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 impl fmt::Display for Fingerprint {
@@ -350,6 +362,8 @@ impl PlainStream {
 
 /// The addresses of a name, asked of the system.
 async fn look_up(name: String) -> io::Result<Vec<IpAddr>> {
+    #[cfg(feature = "test-endpoints")]
+    my_mail_auth::guard::local_name(&name)?;
     let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
     Ok(found.map(|address| address.ip()).collect())
 }
@@ -361,6 +375,8 @@ async fn first_of(found: Vec<SocketAddr>) -> Result<(TcpStream, SocketAddr), Net
     let mut last = None;
     loop {
         if let Some(address) = addresses.next() {
+            #[cfg(feature = "test-endpoints")]
+            my_mail_auth::guard::local_address(address.ip());
             attempts.spawn(async move { Ok((TcpStream::connect(address).await?, address)) });
         }
         let more = addresses.len() > 0;
@@ -565,7 +581,7 @@ mod tests {
         tokio::io::AsyncReadExt::read_to_end(&mut theirs, &mut heard)
             .await
             .unwrap();
-        assert_eq!(heard, []);
+        assert_eq!(heard, [0_u8; 0]);
     }
 
     #[test]

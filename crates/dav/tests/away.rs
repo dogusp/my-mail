@@ -17,7 +17,7 @@ use my_mail_dav::{
     Changes, Choice, DavError, Deleted, Fetched, Homes, Invitations, Kind, Known, Outcome, Problem,
     Split, Telling, Told, Waiting,
 };
-use my_mail_ical::{Answer, Calendar};
+use my_mail_ical::{Answer, Calendar, Contact};
 
 fn multi(inside: &str) -> Fault {
     Fault::body(format!(
@@ -69,7 +69,9 @@ async fn a_passing_404_loses_no_event() {
         for method in methods {
             account.fake.fail(method, "", Fault::status(404), 999);
         }
-        let fetched = account.dav.fetch(&account.at, &changes.changed);
+        let fetched = account
+            .dav
+            .fetch(&account.at, &changes.changed, &[], jiff::Timestamp::now());
         let fetched: Fetched<Calendar> = fetched.await.unwrap();
         let is_listed = !methods.contains(&"PROPFIND");
         if is_listed {
@@ -84,7 +86,7 @@ async fn a_passing_404_loses_no_event() {
         let later = jiff::Timestamp::now() + Duration::from_hours(1);
         let again = account
             .dav
-            .fetch_again::<Calendar>(&account.at, &fetched.unknown, later)
+            .fetch::<Calendar>(&account.at, &[], &fetched.unknown, later)
             .await
             .unwrap();
         assert_eq!(numbers(&again), [58, 2 - fetched.gone.len(), 0, 0]);
@@ -101,7 +103,9 @@ async fn many_that_are_gone_are_gone() {
         for number in 0..50 {
             account.fake.remove("work", &format!("{number}.ics"));
         }
-        let fetched = account.dav.fetch(&account.at, &changes.changed);
+        let fetched = account
+            .dav
+            .fetch(&account.at, &changes.changed, &[], jiff::Timestamp::now());
         assert_eq!(numbers(&fetched.await.unwrap()), [10, 50, 0, 0]);
     }
 }
@@ -162,7 +166,9 @@ async fn a_doubtful_list_proves_nothing() {
         let changes = round(&account, &Known::new()).await;
         account.fake.fail("GET", "", Fault::status(404), 9);
         account.fake.fail("PROPFIND", "", multi(&list), 9);
-        let fetched = account.dav.fetch(&account.at, &changes.changed);
+        let fetched = account
+            .dav
+            .fetch(&account.at, &changes.changed, &[], jiff::Timestamp::now());
         let fetched: Fetched<Calendar> = fetched.await.unwrap();
         assert_eq!(fetched.gone.len(), usize::from(is_gone), "{list}");
     }
@@ -252,7 +258,9 @@ async fn a_lone_error_is_tried_again() {
         account
             .fake
             .fail("GET", "1.ics", Fault::status(status), 999);
-        let fetched = account.dav.fetch(&account.at, &changes.changed);
+        let fetched = account
+            .dav
+            .fetch(&account.at, &changes.changed, &[], jiff::Timestamp::now());
         let mut fetched: Fetched<Calendar> = fetched.await.unwrap();
         assert_eq!(numbers(&fetched), [2, 0, 0, 1], "{status}");
         let mut now = jiff::Timestamp::now();
@@ -268,7 +276,7 @@ async fn a_lone_error_is_tried_again() {
             let waiting = std::slice::from_ref(&one);
             fetched = account
                 .dav
-                .fetch_again(&account.at, waiting, early)
+                .fetch(&account.at, &[], waiting, early)
                 .await
                 .unwrap();
             assert_eq!(account.fake.requests().len(), 0);
@@ -276,7 +284,7 @@ async fn a_lone_error_is_tried_again() {
             now = one.next;
             fetched = account
                 .dav
-                .fetch_again(&account.at, waiting, now)
+                .fetch(&account.at, &[], waiting, now)
                 .await
                 .unwrap();
         }
@@ -286,7 +294,7 @@ async fn a_lone_error_is_tried_again() {
         let next = fetched.unknown[0].next;
         let came = account
             .dav
-            .fetch_again::<Calendar>(&account.at, &fetched.unknown, next)
+            .fetch::<Calendar>(&account.at, &[], &fetched.unknown, next)
             .await
             .unwrap();
         assert_eq!(numbers(&came), [1, 0, 0, 0]);
@@ -302,13 +310,15 @@ async fn one_that_is_always_busy_keeps_no_other() {
     let changes = round(&account, &Known::new()).await;
     account.fake.fail("REPORT", "", Fault::status(403), 999);
     account.fake.fail("GET", "1.ics", Fault::status(503), 999);
-    let fetched = account.dav.fetch(&account.at, &changes.changed);
+    let fetched = account
+        .dav
+        .fetch(&account.at, &changes.changed, &[], jiff::Timestamp::now());
     let fetched: Fetched<Calendar> = fetched.await.unwrap();
     assert_eq!(numbers(&fetched), [2, 0, 0, 1]);
     account.fake.fail("PROPFIND", "", Fault::status(503), 999);
     let error = account
         .dav
-        .fetch::<Calendar>(&account.at, &changes.changed)
+        .fetch::<Calendar>(&account.at, &changes.changed, &[], jiff::Timestamp::now())
         .await;
     assert!(matches!(error.unwrap_err(), DavError::Busy { .. }));
 }
@@ -328,7 +338,9 @@ async fn who_was_not_asked_for_is_next() {
     let changes = round(&account, &Known::new()).await;
     account.fake.fail("REPORT", "", Fault::status(403), 999);
     account.fake.fail("GET", "", Fault::status(403), 999);
-    let fetched = account.dav.fetch(&account.at, &changes.changed);
+    let fetched = account
+        .dav
+        .fetch(&account.at, &changes.changed, &[], jiff::Timestamp::now());
     let fetched: Fetched<Calendar> = fetched.await.unwrap();
     let asked = |fetched: &Fetched<Calendar>, tries| {
         let all = fetched.unknown.iter();
@@ -338,7 +350,7 @@ async fn who_was_not_asked_for_is_next() {
     // It is time for these alone.
     let now = jiff::Timestamp::now();
     account.fake.clear_requests();
-    let again = account.dav.fetch_again(&account.at, &fetched.unknown, now);
+    let again = account.dav.fetch(&account.at, &[], &fetched.unknown, now);
     let again: Fetched<Calendar> = again.await.unwrap();
     assert_eq!(account.fake.count("GET"), 10);
     assert_eq!((asked(&again, 1), asked(&again, 0)), (30, 0));
@@ -398,12 +410,18 @@ async fn a_mark_of_another_calendar_is_not_taken() {
                     mark = now.mark;
                 }
                 account.fake.recover();
-                let taken: Fetched<Calendar> =
-                    account.dav.fetch(&account.at, &changed).await.unwrap();
+                let taken: Fetched<Calendar> = account
+                    .dav
+                    .fetch(&account.at, &changed, &[], jiff::Timestamp::now())
+                    .await
+                    .unwrap();
                 known.extend(common::known(&taken.items));
                 let later = account.dav.changes(&account.at, mark.as_ref(), &known);
                 let later = later.await.unwrap();
-                let more = account.dav.fetch(&account.at, &later.changed).await;
+                let more = account
+                    .dav
+                    .fetch(&account.at, &later.changed, &[], jiff::Timestamp::now())
+                    .await;
                 let more: Fetched<Calendar> = more.unwrap();
                 let mut all = taken.items.iter().chain(&more.items);
                 assert!(all.any(|item| summary(&item.file) == "New"), "{case}");
@@ -659,4 +677,534 @@ async fn what_was_made_is_taken_back_at_a_silent_server() {
     assert!(matches!(split.await.unwrap(), Split::ChangedElsewhere(_)));
     assert_eq!(fake.names("work"), ["a.ics"]);
     assert_eq!(fake.told(), [""; 0]);
+}
+
+/// A meeting was made while the server said that it invites people, and the answer was lost. The same call is made again
+/// when it doesn't say so any more, and the user has chosen what is done then.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_was_invited_already_is_not_invited_again() {
+    let marked = |ben: &str| {
+        let with = format!("PARTSTAT=NEEDS-ACTION{ben}:mailto:ben@");
+        text(
+            "a",
+            &MINE.replace("PARTSTAT=NEEDS-ACTION:mailto:ben@", &with),
+        )
+    };
+    let by_server = |not_reached: &[&str]| Told::ByServer {
+        not_reached: not_reached
+            .iter()
+            .map(|who| my_mail_ical::Address::mailbox(who))
+            .collect(),
+    };
+    let ben = "ben@example.com";
+    for is_lost_again in [false, true] {
+        for (there, by_mail, quiet) in [
+            // The server says nothing about them: it may have told them, or it doesn't do so.
+            (None, Told::Unknown, Told::Unknown),
+            (Some(marked("")), Told::Unknown, Told::Unknown),
+            (
+                Some(marked(";SCHEDULE-AGENT=NONE")),
+                Told::Unknown,
+                Told::Unknown,
+            ),
+            (
+                Some(marked(";SCHEDULE-STATUS=\"1.1;Sent\"")),
+                by_server(&[]),
+                by_server(&[]),
+            ),
+            (
+                Some(marked(";SCHEDULE-STATUS=5.1")),
+                by_server(&[ben]),
+                by_server(&[ben]),
+            ),
+            // It was left alone, whatever stands beside it.
+            (
+                Some(marked(";SCHEDULE-AGENT=CLIENT")),
+                Told::ByMail,
+                Told::Nobody,
+            ),
+            (
+                Some(marked(";SCHEDULE-AGENT=CLIENT;SCHEDULE-STATUS=1.1")),
+                Told::ByMail,
+                Told::Nobody,
+            ),
+        ] {
+            for (choice, told) in [(MAIL, by_mail), (QUIET, quiet)] {
+                let account = calendars(Manner {
+                    schedules: true,
+                    ..Manner::default()
+                })
+                .await;
+                let (dav, fake, at) = (&account.dav, &account.fake, &account.at);
+                fake.fail("PUT", "a.ics", Fault::LostAnswer, 1);
+                fake.fail("GET", "a.ics", Fault::status(500), 9);
+                let new = event("a", MINE);
+                let error = dav.create(&account.homes, at, "a.ics", &new, Telling::People);
+                assert_eq!(error.await.unwrap_err(), DavError::OutcomeUnknown);
+                assert_eq!(fake.told(), ["REQUEST ben@example.com"]);
+                fake.recover();
+                if let Some(there) = &there {
+                    fake.put("work", "a.ics", there.clone());
+                }
+                fake.fail("OPTIONS", "", Fault::status(405), 9);
+                dav.homes().await.unwrap();
+                let homes = dav.homes().await.unwrap();
+                assert_eq!(homes.abilities().invitations, Invitations::Undecided);
+                if is_lost_again {
+                    fake.fail("PUT", "a.ics", Fault::LostRequest, 1);
+                }
+                let again = dav.create(&homes, at, "a.ics", &new, choice).await;
+                assert_eq!(saved(again.unwrap()).told, told, "{there:?}");
+                assert_eq!(fake.told().len(), 1);
+            }
+        }
+    }
+}
+
+/// Marks that came with a file from another server prove nothing about this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_marks_tell_nobody() {
+    let (fake, dav, homes, at) = silent().await;
+    let marked = event(
+        "a",
+        &MINE.replace("=NEEDS-ACTION", "=NEEDS-ACTION;SCHEDULE-STATUS=1.1"),
+    );
+    let made = dav.create(&homes, &at, "a.ics", &marked, MAIL).await;
+    assert_eq!(saved(made.unwrap()).told, Told::ByMail);
+    let account = calendars(Manner::default()).await;
+    account.fake.put("work", "b.ics", marked.to_text());
+    let there = account.only().await;
+    let later = with(&there, |event| event.set_summary("Later"));
+    let sent = account
+        .dav
+        .change(&account.homes, &account.at, &there, &later, Telling::People)
+        .await;
+    assert_eq!(saved(sent.unwrap()).told, Told::ByMail);
+    assert_eq!(fake.told(), [""; 0]);
+}
+
+/// The new half of a series that was cut, made by an earlier call and changed since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_half_that_is_there_says_who_was_told() {
+    for (mark, told) in [
+        ("", Told::Unknown),
+        (";SCHEDULE-AGENT=CLIENT", Told::ByMail),
+        (
+            ";SCHEDULE-STATUS=1.1",
+            Told::ByServer {
+                not_reached: Vec::new(),
+            },
+        ),
+    ] {
+        let (fake, dav, homes, at) = silent().await;
+        let series =
+            |id: &str, more: &str| event(id, &format!("RRULE:FREQ=DAILY;COUNT=6\r\n{more}{MINE}"));
+        let old = dav
+            .create(&homes, &at, "a.ics", &series("a", ""), MAIL)
+            .await;
+        let old = saved(old.unwrap());
+        let before = with(&old.item, |event| event.set_summary("Until Friday"));
+        let after = series("b", "SUMMARY:From Saturday\r\n");
+        let theirs = series("b", "SUMMARY:Theirs\r\n").to_text();
+        let theirs = theirs
+            .replace("20261201T000000Z", "20261203T000000Z")
+            .replace("=NEEDS-ACTION", &format!("=NEEDS-ACTION{mark}"));
+        fake.put("work", "b.ics", theirs);
+        let split = dav.split(&homes, &at, &old.item, &before, &after, "b.ics", MAIL);
+        let Split::Done { after, .. } = split.await.unwrap() else {
+            panic!("nobody changed the old one")
+        };
+        assert_eq!(after.told, told, "{mark}");
+    }
+}
+
+/// Every way in which a server can fail with `one` alone, and what is said of it.
+fn troubles(one: &str) -> Vec<(&'static str, Fault, Option<Problem>)> {
+    let with = |status: u16, name: &str, value: &str| Fault::Answer {
+        status,
+        headers: vec![(name.into(), value.into())],
+        body: Vec::new(),
+    };
+    let fails = Some(Problem::ServerFails);
+    vec![
+        (
+            "another host",
+            Fault::redirect(302, "https://example.net/"),
+            Some(Problem::Elsewhere),
+        ),
+        ("a circle", Fault::redirect(302, one), fails),
+        ("nowhere", Fault::status(301), None),
+        ("full", Fault::status(507), fails),
+        ("busy", with(503, "retry-after", "3600"), fails),
+        ("too many", with(429, "retry-after", "3600"), fails),
+        ("busy for ever", with(503, "retry-after", "99999999"), fails),
+        ("unsupported", Fault::status(501), fails),
+        ("too large", Fault::status(413), fails),
+        ("no sign-in", Fault::status(401), Some(Problem::NotAllowed)),
+        ("lost", Fault::LostRequest, fails),
+    ]
+}
+
+fn one_of(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Calendars => "1.ics",
+        Kind::Contacts => "1.vcf",
+    }
+}
+
+/// Three of a kind, and how to reach the second.
+async fn three(kind: Kind, manner: Manner) -> (Account, &'static str) {
+    let account = common::account(kind, manner).await;
+    for id in ["0", "1", "2"] {
+        if kind == Kind::Calendars {
+            account.fake.put("work", &name(id), text(id, ""));
+        } else {
+            let card = format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{id}\r\nFN:Ann\r\nN:;Ann;;;\r\nEND:VCARD\r\n"
+            );
+            account.fake.put("people", &format!("{id}.vcf"), card);
+        }
+    }
+    (account, one_of(kind))
+}
+
+/// Whatever the server says about one, the others come, and that one is stuck in the end, also where each round names
+/// everything because there are no versions.
+async fn one_keeps_back_only_itself<F: my_mail_dav::File>(kind: Kind, has_versions: bool) {
+    for (what, fault, problem) in troubles(one_of(kind)) {
+        let manner = Manner {
+            has_versions,
+            syncs: has_versions,
+            has_ctag: has_versions,
+            ..Manner::default()
+        };
+        let (account, one) = three(kind, manner).await;
+        // Asked for together with the others it fails in the same way.
+        account.fake.fail("REPORT", "", fault.clone(), 9999);
+        account.fake.fail("GET", one, fault, 9999);
+        let mut known = Known::new();
+        let mut waiting: Vec<Waiting> = Vec::new();
+        let start = jiff::Timestamp::now();
+        let mut now = start;
+        let mut stuck = None;
+        for number in 1..=7 {
+            let changes = round(&account, &known).await;
+            let fetched = account
+                .dav
+                .fetch::<F>(&account.at, &changes.changed, &waiting, now);
+            let fetched = fetched
+                .await
+                .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            let items = if number == 1 || !has_versions { 2 } else { 0 };
+            assert_eq!(fetched.items.len(), items, "{what}");
+            assert_eq!(
+                (fetched.gone.len(), fetched.unreadable.len()),
+                (0, 0),
+                "{what}"
+            );
+            assert_eq!(fetched.unknown.len(), 1, "{what}");
+            waiting = fetched.unknown;
+            let waits = &waiting[0];
+            assert_eq!(
+                (waits.problem, waits.tries, waits.since),
+                (problem, number, start),
+                "{what}"
+            );
+            known = changes
+                .changed
+                .into_iter()
+                .map(|one| (one.href, one.listed))
+                .chain(known)
+                .collect();
+            let pause = waits.next.duration_since(now).as_mins();
+            let least = match what {
+                "busy" | "too many" => 60,
+                "busy for ever" => 1440,
+                _ => 1,
+            };
+            assert_eq!(pause, least.max(4_i64.pow(number - 1)).min(1440), "{what}");
+            if waits.is_stuck() {
+                stuck.get_or_insert(now.duration_since(start).as_hours());
+            }
+
+            // A round before its time asks for it no more, though it is named again.
+            account.fake.clear_requests();
+            let changes = round(&account, &known).await;
+            assert_eq!(changes.changed.len(), if has_versions { 0 } else { 3 });
+            let early = waits.next - Duration::from_secs(1);
+            let fetched = account
+                .dav
+                .fetch::<F>(&account.at, &changes.changed, &waiting, early);
+            assert_eq!(fetched.await.unwrap().unknown, waiting, "{what}");
+            let asked = account.fake.requests();
+            assert!(
+                !asked
+                    .iter()
+                    .any(|request| request.method == "GET" && request.path.ends_with(one)),
+                "{what}"
+            );
+            now = waiting[0].next;
+        }
+        assert!(stuck.is_some_and(|hours| hours <= 24), "{what}: {stuck:?}");
+        account.fake.recover();
+        let came = account
+            .dav
+            .fetch::<F>(&account.at, &[], &waiting, now)
+            .await
+            .unwrap();
+        assert_eq!((came.items.len(), came.unknown.len()), (1, 0), "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_event_keeps_back_only_itself() {
+    one_keeps_back_only_itself::<Calendar>(Kind::Calendars, true).await;
+    one_keeps_back_only_itself::<Calendar>(Kind::Calendars, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_contact_keeps_back_only_itself() {
+    one_keeps_back_only_itself::<Contact>(Kind::Contacts, true).await;
+    one_keeps_back_only_itself::<Contact>(Kind::Contacts, false).await;
+}
+
+/// The same trouble with everything is the server's, and is said so.
+#[tokio::test(flavor = "multi_thread")]
+async fn trouble_with_everything_is_the_servers() {
+    for (what, fault, problem) in troubles("1.ics") {
+        let (account, _) = three(Kind::Calendars, Manner::default()).await;
+        let changes = round(&account, &Known::new()).await;
+        for method in ["REPORT", "GET", "PROPFIND"] {
+            account.fake.fail(method, "", fault.clone(), 9999);
+        }
+        let now = jiff::Timestamp::now();
+        let fetched = account
+            .dav
+            .fetch::<Calendar>(&account.at, &changes.changed, &[], now);
+        match fetched.await {
+            Err(_) => {}
+            Ok(fetched) => {
+                // A stranger's answers: they say nothing about anything.
+                assert_eq!(problem, None, "{what}");
+                assert_eq!(numbers(&fetched), [0, 0, 0, 3], "{what}");
+            }
+        }
+    }
+}
+
+/// A new version is asked for at once, and what it failed before still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_does_not_wait() {
+    let account = with_events(1).await;
+    account.fake.fail("GET", "", Fault::status(507), 99);
+    let mut waiting: Vec<Waiting> = Vec::new();
+    let now = jiff::Timestamp::now();
+    for tries in 1..=5 {
+        account.fake.put("work", "0.ics", text("0", ""));
+        let changes = round(&account, &Known::new()).await;
+        let named = &changes.changed;
+        let fetched = account
+            .dav
+            .fetch::<Calendar>(&account.at, named, &waiting, now);
+        waiting = fetched.await.unwrap().unknown;
+        assert_eq!((waiting.len(), waiting[0].tries), (1, tries));
+        assert_eq!(waiting[0].entry, named[0]);
+    }
+    assert!(waiting[0].is_stuck());
+}
+
+/// Those that failed most are asked for last: twenty of them in a row keep no new one from coming.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_one_comes_before_those_that_fail() {
+    let account = with_events(25).await;
+    account.fake.behave(|manner| manner.multiget = false);
+    account.fake.fail("GET", "", Fault::status(403), 9999);
+    let mut now = jiff::Timestamp::now();
+    let changes = round(&account, &Known::new()).await;
+    let mut waiting: Vec<Waiting> = Vec::new();
+    for _ in 0..3 {
+        let named = &changes.changed;
+        let fetched = account
+            .dav
+            .fetch::<Calendar>(&account.at, named, &waiting, now);
+        waiting = fetched.await.unwrap().unknown;
+        now = waiting.iter().map(|one| one.next).max().unwrap();
+    }
+    account.fake.recover();
+    account.fake.fail("GET", "", Fault::status(403), 9999);
+    account.fake.put("work", "new.ics", text("new", ""));
+    let changes = round(&account, &Known::new()).await;
+    // Whichever is named last.
+    let mut named = changes.changed.clone();
+    named.sort_by_key(|entry| entry.href.as_str().ends_with("new.ics"));
+    account.fake.clear_requests();
+    let fetched = account
+        .dav
+        .fetch::<Calendar>(&account.at, &named, &waiting, now);
+    fetched.await.unwrap();
+    let asked = account.fake.requests();
+    let first = asked
+        .iter()
+        .find(|request| request.method == "GET")
+        .unwrap();
+    assert!(first.path.ends_with("new.ics"));
+}
+
+/// The same in a round: one that the list left out and that fails by its own address is open, and the round goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_fails_does_not_end_a_round() {
+    for kind in [Kind::Calendars, Kind::Contacts] {
+        for (what, fault, _) in troubles(one_of(kind)) {
+            let (account, one) = three(kind, Manner::default()).await;
+            let there = round(&account, &Known::new()).await.changed;
+            let known: Known = there
+                .into_iter()
+                .map(|one| (one.href, one.listed))
+                .collect();
+            account.fake.behave(|manner| {
+                manner.syncs = false;
+                manner.hides.insert(one.into());
+            });
+            let (at, new) = if kind == Kind::Calendars {
+                ("work", "2.ics")
+            } else {
+                ("people", "2.vcf")
+            };
+            let now = account.fake.text(at, new).unwrap();
+            account.fake.put(at, new, now);
+            account.fake.fail("REPORT", "", fault.clone(), 9);
+            account.fake.fail("PROPFIND", one, fault.clone(), 99);
+            let changes = account.dav.changes(&account.at, None, &known).await;
+            let changes = changes.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_eq!(
+                (changes.changed.len(), changes.gone.len()),
+                (1, 0),
+                "{what}"
+            );
+            assert_eq!((changes.doubtful, changes.mark), (1, None), "{what}");
+
+            // With everything it is the server's.
+            account.fake.recover();
+            account.fake.fail("REPORT", "", fault.clone(), 9);
+            account.fake.fail("PROPFIND", "", fault, 99);
+            assert!(
+                account
+                    .dav
+                    .changes(&account.at, None, &known)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
+/// "Come back in an hour" for one event that is written keeps nothing else from being written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_has_to_wait_keeps_no_other() {
+    let account = with_events(2).await;
+    let items = account.read().await;
+    let busy = Fault::Answer {
+        status: 503,
+        headers: vec![("retry-after".into(), "3600".into())],
+        body: Vec::new(),
+    };
+    let (dav, homes, at) = (&account.dav, &account.homes, &account.at);
+    account.fake.fail(
+        "PUT",
+        items[0].href.as_str().rsplit('/').next().unwrap(),
+        busy.clone(),
+        9,
+    );
+    for (item, is_busy) in [(&items[0], true), (&items[1], false)] {
+        let new = with(item, |event| event.set_summary("New"));
+        match dav.change(homes, at, item, &new, Telling::Nobody).await {
+            Err(DavError::Busy { retry_after }) => {
+                assert!(is_busy);
+                assert_eq!(retry_after, Some(Duration::from_hours(1)));
+            }
+            other => assert!(!is_busy && summary(&saved(other.unwrap()).item.file) == "New"),
+        }
+    }
+    // Said about the calendar it holds for all of the server.
+    account.fake.recover();
+    account.fake.fail("PROPFIND", "/work/", busy, 1);
+    assert!(dav.changes(at, None, &Known::new()).await.is_err());
+    account.fake.clear_requests();
+    let new = with(&items[1], |event| event.set_summary("Newer"));
+    let error = dav
+        .change(homes, at, &items[1], &new, Telling::Nobody)
+        .await;
+    assert!(matches!(error.unwrap_err(), DavError::Busy { .. }));
+    assert_eq!(account.fake.requests().len(), 0);
+}
+
+/// What the server fails with one after another is not asked for without an end, and when the calendar goes away in the
+/// middle, that is no doubt about single events.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_gives_up_in_time() {
+    let account = with_events(30).await;
+    let known = known(&account.read().await);
+    account.fake.behave(|manner| {
+        manner.syncs = false;
+        manner
+            .hides
+            .extend((0..30).map(|number| format!("{number}.ics")));
+    });
+    account.fake.fail("REPORT", "", Fault::status(403), 9);
+    account
+        .fake
+        .fail("PROPFIND", ".ics", Fault::status(500), 999);
+    account.fake.clear_requests();
+    let changes = round(&account, &known).await;
+    assert_eq!((changes.doubtful, changes.mark), (30, None));
+    let asked = account.fake.requests();
+    let asked = asked.iter().filter(|request| !request.path.ends_with('/'));
+    assert_eq!(asked.count(), 20);
+
+    let account = with_events(1).await;
+    let known = common::known(&account.read().await);
+    account.fake.behave(|manner| manner.syncs = false);
+    let itself = multi(
+        "<D:response><D:href>/calendars/ann@example.org/work/</D:href><D:propstat><D:prop><D:resourcetype>\
+         <D:collection/><C:calendar/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>\
+         </D:response>",
+    );
+    account.fake.fail("REPORT", "", multi(""), 1);
+    account.fake.fail("PROPFIND", ".ics", Fault::status(500), 9);
+    account.fake.fail("PROPFIND", "/work/", itself, 2);
+    account
+        .fake
+        .fail("PROPFIND", "/work/", Fault::status(502), 9);
+    let error = account.dav.changes(&account.at, None, &known).await;
+    assert_eq!(error.unwrap_err(), DavError::Server(500));
+}
+
+/// A clock that was years ahead and is put right: what waits is asked for now and not in years.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_that_jumps_back_makes_nothing_wait() {
+    let day = jiff::SignedDuration::from_hours(24);
+    let right = jiff::Timestamp::now();
+    for (ahead, is_asked) in [
+        (day * 1460, true),
+        (day * 2, true),
+        (jiff::SignedDuration::from_hours(23), false),
+    ] {
+        let account = with_events(1).await;
+        let changes = round(&account, &Known::new()).await;
+        account.fake.fail("GET", "", Fault::status(403), 99);
+        let named = &changes.changed;
+        let first = account
+            .dav
+            .fetch::<Calendar>(&account.at, named, &[], right + ahead);
+        let waiting = first.await.unwrap().unknown;
+        account.fake.recover();
+        account.fake.clear_requests();
+        let again = account
+            .dav
+            .fetch::<Calendar>(&account.at, &[], &waiting, right)
+            .await
+            .unwrap();
+        let came = usize::from(is_asked);
+        assert_eq!(numbers(&again), [came, 0, 0, 1 - came], "{ahead}");
+    }
 }

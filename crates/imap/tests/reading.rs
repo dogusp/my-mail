@@ -302,7 +302,7 @@ async fn a_portion_that_was_not_asked_for_is_refused() {
             .await
             .unwrap_err();
         assert!(matches!(error, ImapError::Protocol(_)), "{error:?}");
-        assert_eq!(target, []);
+        assert_eq!(target, [0_u8; 0]);
     }
 }
 
@@ -440,4 +440,60 @@ async fn one_message_is_found_by_its_exact_id() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn the_beginning_of_a_content_is_enough() {
+    let fake = Fake::with_mails(EVERYTHING, 1);
+    let mut connection = fake.connect().await;
+    let inbox = inbox();
+    let folder = at(&inbox);
+    let raw = mail(1);
+    let start = connection
+        .beginning(folder, uid(1), Content::Whole, 10)
+        .await
+        .unwrap();
+    assert_eq!(start, raw[..10]);
+    let all = connection
+        .beginning(folder, uid(1), Content::Whole, 200_000)
+        .await
+        .unwrap();
+    assert_eq!(all, raw);
+    let error = connection
+        .beginning(folder, uid(9), Content::Whole, 10)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ImapError::NoContent), "{error:?}");
+}
+
+/// A server that describes another message than the one asked for: that one is not taken, neither for the one asked for nor as one
+/// that was found.
+#[tokio::test]
+async fn a_description_of_another_message_is_not_taken() {
+    let fake = Fake::with_mails(PLAIN, 3);
+    let mut connection = fake.connect().await;
+    let inbox = inbox();
+    connection.open(&inbox).await.unwrap();
+    fake.trick("UID FETCH", Trick::Swap("(UID 2 ", "(UID 9 "));
+    let batch = connection
+        .messages(at(&inbox), &uids([1, 2]))
+        .await
+        .unwrap();
+    // The second was asked for once more, by itself.
+    let found: Vec<u32> = batch.found.iter().map(|one| one.uid.get()).collect();
+    assert_eq!(found, [1, 2]);
+    assert!(batch.gone.is_empty() && batch.unreadable.is_empty());
+    // Another that exists, which nobody asked about.
+    for _ in 0..8 {
+        fake.trick("UID FETCH", Trick::Swap("(UID 2 ", "(UID 3 "));
+    }
+    let batch = connection.messages(at(&inbox), &uids([2])).await.unwrap();
+    assert_eq!(batch.found.len(), 0, "{batch:?}");
+    assert_eq!(batch.unreadable, uids([2]));
+    fake.state().tricks.clear();
+    for _ in 0..8 {
+        fake.trick("UID FETCH", Trick::Swap("(UID 2 ", "(UID 3 "));
+    }
+    let batch = connection.flags(at(&inbox), &uids([2])).await.unwrap();
+    assert_eq!(batch.found.len(), 0, "{batch:?}");
 }

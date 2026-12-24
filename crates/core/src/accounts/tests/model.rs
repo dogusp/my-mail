@@ -141,12 +141,12 @@ async fn run(accounts: usize, ops: Vec<Op>) {
     for n in 0..accounts {
         let person = Person::work(u32::try_from(n).unwrap() + 1);
         let row = store
-            .add_account(NewAccount {
-                identity: person.key(),
-                address: person.address().parse().unwrap(),
-                display_name: DisplayName::new("Someone"),
-                registration: AppRegistration::MyMail,
-            })
+            .add_account(NewAccount::microsoft(
+                person.key(),
+                person.address().parse().unwrap(),
+                DisplayName::new("Someone"),
+                AppRegistration::MyMail,
+            ))
             .await
             .unwrap();
         vault.put(person.key(), "FAKE-REFRESH-TOKEN-0");
@@ -540,12 +540,12 @@ async fn run_mixed(present: usize, steps: Vec<Step>) {
     for n in 0..present {
         let someone = person(n);
         let row = store
-            .add_account(NewAccount {
-                identity: someone.key(),
-                address: someone.address().parse().unwrap(),
-                display_name: DisplayName::new("Someone"),
-                registration: AppRegistration::MyMail,
-            })
+            .add_account(NewAccount::microsoft(
+                someone.key(),
+                someone.address().parse().unwrap(),
+                DisplayName::new("Someone"),
+                AppRegistration::MyMail,
+            ))
             .await
             .unwrap();
         vault.put(someone.key(), "FAKE-REFRESH-TOKEN-0");

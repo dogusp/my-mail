@@ -20,7 +20,7 @@
 //! for calendar in dav.collections(&homes, &[]).await?.list {
 //!     // Everything the first time; later with the mark and the versions that were stored.
 //!     let changes = dav.changes(&calendar, None, &HashMap::new()).await?;
-//!     let fetched = dav.fetch::<Calendar>(&calendar, &changes.changed).await?;
+//!     let fetched = dav.fetch::<Calendar>(&calendar, &changes.changed, &[], jiff::Timestamp::now()).await?;
 //!     for item in &fetched.items {
 //!         let mut changed = item.file.clone();
 //!         if let Some(event) = changed.series.first_mut().and_then(|series| series.master_mut()) {

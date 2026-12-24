@@ -21,8 +21,7 @@ use sequoia_openpgp::types::{
 };
 use sequoia_openpgp::{Cert, Packet, Profile};
 
-use super::check::name;
-use super::keys::{is_affordable, is_elsewhere, pair, stored, unlocked};
+use super::keys::{is_affordable, is_elsewhere, is_here, pair, stored, subkey, unlocked};
 use super::policy;
 use crate::smime::time;
 
@@ -98,10 +97,7 @@ pub(crate) fn take(own: &Locked, passphrase: &Secret, now: i64) -> Result<PgpOwn
             continue;
         }
         if !key.pk_algo().is_supported() {
-            left_out.extend(name(&key.fingerprint()).map(|name| Subkey {
-                name,
-                algorithm: key.pk_algo().into(),
-            }));
+            left_out.extend(subkey(key.parts_as_unspecified()));
             continue;
         }
         let open = match key.secret() {
@@ -184,9 +180,9 @@ fn renew(cert: Cert, own: &Locked, until: SystemTime, now: SystemTime) -> Result
             signatures.push(signed.map_err(|_| Why::Library)?);
         }
         let parts = || valid.keys().subkeys().map(Now::from);
-        let is_here = |one: &Now<'_>| {
-            one.key().has_secret()
-                && !matches!(one.revocation_status(), RevocationStatus::Revoked(_))
+        // Of one that is kept elsewhere the end stays: whoever has it says so there, and one that signs would have to do it.
+        let is_ours = |one: &Now<'_>| {
+            is_here(one.key()) && !matches!(one.revocation_status(), RevocationStatus::Revoked(_))
         };
         let newest = |is_signing: bool| {
             let is_for = |one: &Now<'_>| {
@@ -197,7 +193,7 @@ fn renew(cert: Cert, own: &Locked, until: SystemTime, now: SystemTime) -> Result
                 }
             };
             parts()
-                .filter(|one| is_for(one) && is_here(one))
+                .filter(|one| is_for(one) && is_ours(one))
                 .max_by_key(|one| one.key().creation_time())
                 .map(|one| one.key().fingerprint())
         };
@@ -205,7 +201,7 @@ fn renew(cert: Cert, own: &Locked, until: SystemTime, now: SystemTime) -> Result
         for one in parts() {
             let name = Some(one.key().fingerprint());
             let is_meant = one.key_expiration_time().is_some()
-                && is_here(&one)
+                && is_ours(&one)
                 && (one.alive().is_ok() || newest.contains(&name));
             if !is_meant {
                 continue;
@@ -338,11 +334,9 @@ fn finish(
     }
     let passphrase = Password::from(&passphrase[..]);
     let primary = cert.fingerprint();
-    let mut is_whole = false;
     let mut packets: Vec<Packet> = Vec::new();
     for part in parts {
         packets.push(if part.fingerprint() == primary {
-            is_whole = true;
             locked(part.role_into_primary(), &passphrase, form)?.into()
         } else {
             locked(part.role_into_subordinate(), &passphrase, form)?.into()
@@ -355,7 +349,6 @@ fn finish(
     Ok(PgpOwn {
         secret: secret.map_err(|_| Why::Library)?.into(),
         left_out,
-        is_whole,
     })
 }
 

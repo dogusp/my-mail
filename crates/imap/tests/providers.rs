@@ -223,11 +223,23 @@ async fn icloud() {
                  * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Draft \\Deleted \\Seen \\*)]\n\
                  {tag} OK [READ-WRITE] SELECT completed (took 2 ms)\n",
             ),
+            ("NOOP", "{tag} OK NOOP completed\n"),
+            // What it is, and what comes next in the other folder.
+            ("UID FETCH 3 ", "* 1 FETCH (UID 3 FLAGS (\\Seen) INTERNALDATE \"01-Dec-2026 10:00:00 +0000\" RFC822.SIZE 900 BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1) BODY[HEADER.FIELDS (DATE FROM SENDER REPLY-TO TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID IMPORTANCE CONTENT-TYPE)] {31}\nMessage-ID: <a@example.org>\n\n)\n{tag} OK FETCH completed\n"),
+            ("SELECT \"Deleted Messages\"", "* FLAGS (\\Deleted \\Seen)\n* 0 EXISTS\n* OK [UIDVALIDITY 12]\n* OK [UIDNEXT 77]\n{tag} OK [READ-WRITE] SELECT completed (took 2 ms)\n"),
+            ("SELECT \"INBOX\"", "* FLAGS (\\Deleted \\Seen)\n* 2 EXISTS\n* OK [UIDVALIDITY 7]\n* OK [UIDNEXT 9]\n{tag} OK [READ-WRITE] SELECT completed (took 2 ms)\n"),
             (
                 "UID COPY 3 \"Deleted Messages\"",
                 "{tag} OK [COPYUID 12 3 77] COPY completed (took 9 ms)\n",
             ),
-            ("UID STORE 3 +FLAGS.SILENT (\\Deleted)", "{tag} OK STORE completed\n"),
+            // The copy is there before the original goes.
+            ("SELECT \"Deleted Messages\"", "* FLAGS (\\Deleted \\Seen)\n* 1 EXISTS\n* OK [UIDVALIDITY 12]\n* OK [UIDNEXT 78]\n{tag} OK [READ-WRITE] SELECT completed (took 2 ms)\n"),
+            ("UID FETCH 77 ", "* 1 FETCH (UID 77 FLAGS (\\Seen) INTERNALDATE \"01-Dec-2026 10:00:00 +0000\" RFC822.SIZE 900 BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1) BODY[HEADER.FIELDS (DATE FROM SENDER REPLY-TO TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES LIST-ID IMPORTANCE CONTENT-TYPE)] {31}\nMessage-ID: <a@example.org>\n\n)\n{tag} OK FETCH completed\n"),
+            ("SELECT \"INBOX\"", "* FLAGS (\\Deleted \\Seen)\n* 2 EXISTS\n* OK [UIDVALIDITY 7]\n* OK [UIDNEXT 9]\n{tag} OK [READ-WRITE] SELECT completed (took 2 ms)\n"),
+            (
+                "UID STORE 3 +FLAGS (\\Deleted)",
+                "* 1 FETCH (UID 3 FLAGS (\\Seen \\Deleted))\n{tag} OK STORE completed\n",
+            ),
             ("UID EXPUNGE 3", "* 1 EXPUNGE\n* 1 EXISTS\n{tag} OK EXPUNGE completed\n"),
         ],
     )

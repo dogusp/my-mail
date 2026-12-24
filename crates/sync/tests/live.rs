@@ -116,12 +116,12 @@ impl Live {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).await.unwrap();
         let account = store
-            .add_account(NewAccount {
+            .add_account(NewAccount::microsoft(
                 identity,
-                address: "live-test@example.com".parse().unwrap(),
-                display_name: DisplayName::new(""),
-                registration: AppRegistration::MyMail,
-            })
+                "live-test@example.com".parse().unwrap(),
+                DisplayName::new(""),
+                AppRegistration::MyMail,
+            ))
             .await
             .unwrap()
             .id;
@@ -129,7 +129,9 @@ impl Live {
         let (sender, notices) = mpsc::unbounded_channel();
         let engine = Engine::start(Parts {
             account,
-            graph: GraphClient::new(GraphConfig::default(), Arc::clone(&tokens)).unwrap(),
+            mailbox: GraphClient::new(GraphConfig::default(), Arc::clone(&tokens))
+                .unwrap()
+                .into(),
             store: store.clone(),
             network: network.subscribe(),
             notices: sender,

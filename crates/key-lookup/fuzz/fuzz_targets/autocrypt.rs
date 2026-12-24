@@ -3,7 +3,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use my_mail_key_lookup::autocrypt::{gossip, sender, write};
-use my_mail_seal::facts::Address;
+use my_mail_seal::facts::{Address, PgpKey};
 
 fuzz_target!(|field: &str| {
     // Half of the inputs stand behind a good beginning.
@@ -21,7 +21,24 @@ fuzz_target!(|field: &str| {
     assert_eq!(found.is_some(), others.len() == 1);
     let Some(key) = found else { return };
     let own = key.only_for(&mara);
-    match write("mara@example.org", &key) {
+    // A key of a kind that is not known has no name.
+    let [Some(name)] = key.names()[..] else {
+        return;
+    };
+    let facts = PgpKey {
+        name,
+        names: vec![],
+        addresses: vec![],
+        made: 0,
+        ended: None,
+        withdrawn: None,
+        signs: true,
+        encrypts: true,
+        encrypts_until: None,
+        said: None,
+        subkeys: vec![],
+    };
+    match write("mara@example.org", &key, &facts) {
         Some(again) => assert_eq!(sender([&again[..]], &mara), Some(own)),
         None => assert!(own.all().is_empty() || again_is_long(&own)),
     }

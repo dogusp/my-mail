@@ -2,30 +2,30 @@
 //! wall clock.
 //!
 //! "10:00" is a time of the wall clock, and the usual timers do not follow it: they stand still
-//! while the computer sleeps and know nothing of a clock that is set. [`SystemClock`] waits with a
-//! `timerfd` on `CLOCK_REALTIME` that is cancelled when the clock is set
-//! (`TFD_TIMER_CANCEL_ON_SET`; `timerfd_create(2)`), which the kernel also does when the computer
-//! wakes. Nothing runs in between.
+//! while the computer sleeps and know nothing of a clock that is set. On Linux [`SystemClock`] waits
+//! with a timer that does (`clock/timerfd.rs`). Elsewhere, and where that cannot be had, it looks at the clock every
+//! 20 seconds: what waits for a moment is then late by that much at most, and only after the computer slept or the clock
+//! was set.
 //!
 //! The time zone has no such notice that works on every desktop and inside Flatpak. It is read again
 //! each time the agenda wakes, which is every few minutes for the calendar anyway, and whenever the
 //! window becomes active.
 
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "clock/none.rs"]
+mod alarm;
+#[cfg(not(any(windows, target_os = "macos")))]
+#[path = "clock/timerfd.rs"]
+mod alarm;
+
 use std::future::Future;
-use std::io;
-use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
 use jiff::tz::TimeZone;
 use my_mail_model::Timestamp;
-use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
-use rustix::io::Errno;
-use rustix::time::{
-    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
-    timerfd_settime,
-};
-use tokio::sync::Notify;
+
+use self::alarm::Alarm;
 
 /// How much the wall clock may drift from the steady one between two looks before it was set, or
 /// the computer slept.
@@ -78,7 +78,9 @@ impl SystemClock {
     pub(crate) fn new() -> Self {
         let alarm = Alarm::new()
             .inspect_err(|error| {
-                tracing::warn!(%error, "no timer follows the wall clock; looking at it now and then");
+                if error.kind() != ErrorKind::Unsupported {
+                    tracing::warn!(%error, "no timer follows the wall clock; looking at it now and then");
+                }
             })
             .ok();
         Self {
@@ -119,107 +121,17 @@ impl Clock for SystemClock {
         {
             return;
         }
-        let left = time
-            .unix_millis()
-            .saturating_sub(Timestamp::now().unix_millis());
-        let left = Duration::from_millis(u64::try_from(left).unwrap_or(0));
-        tokio::time::sleep(left.min(FALLBACK)).await;
+        look(time).await;
     }
 }
 
-/// A timer on the wall clock, and a thread that waits for it: Tokio takes a timer's descriptor only
-/// through unsafe code, which my-mail has none of. The thread sleeps in the kernel all the time.
-#[derive(Debug)]
-struct Alarm {
-    timer: Arc<OwnedFd>,
-    /// Written to when the alarm goes, to end the thread.
-    stop: Arc<OwnedFd>,
-    rang: Arc<Notify>,
-}
-
-impl Alarm {
-    fn new() -> io::Result<Self> {
-        let timer = Arc::new(timerfd_create(
-            TimerfdClockId::Realtime,
-            TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
-        )?);
-        let stop = Arc::new(eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)?);
-        let rang = Arc::new(Notify::new());
-        let alarm = Self {
-            timer: Arc::clone(&timer),
-            stop: Arc::clone(&stop),
-            rang: Arc::clone(&rang),
-        };
-        std::thread::Builder::new()
-            .name("my-mail-alarm".to_owned())
-            .spawn(move || wait_for(&timer, &stop, &rang))?;
-        Ok(alarm)
-    }
-
-    /// Waits until the wall clock shows `time` or is set. One waits at a time; what is left of a
-    /// wait that was given up can end the next one early, which is no harm.
-    async fn until(&self, time: Timestamp) -> io::Result<()> {
-        // A timer at 0 would never fire; everything before 1970 has passed as well.
-        let millis = time.unix_millis().max(1);
-        let set = timerfd_settime(
-            &self.timer,
-            TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET,
-            &Itimerspec {
-                it_interval: Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-                it_value: Timespec {
-                    tv_sec: millis.div_euclid(1000),
-                    tv_nsec: millis.rem_euclid(1000) * 1_000_000,
-                },
-            },
-        );
-        match set {
-            Ok(_) => {
-                self.rang.notified().await;
-                Ok(())
-            }
-            // The clock was set a moment ago.
-            Err(Errno::CANCELED) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-}
-
-impl Drop for Alarm {
-    fn drop(&mut self) {
-        // An eventfd takes a number of eight bytes; the first always fits.
-        let _ = rustix::io::write(&self.stop, &1_u64.to_ne_bytes());
-    }
-}
-
-/// The alarm's thread: rings whenever the timer fires, or is cancelled because the clock was set.
-fn wait_for(timer: &OwnedFd, stop: &OwnedFd, rang: &Notify) {
-    loop {
-        let mut both = [
-            PollFd::new(timer, PollFlags::IN),
-            PollFd::new(stop, PollFlags::IN),
-        ];
-        match poll(&mut both, None) {
-            Ok(_) => {}
-            Err(Errno::INTR) => continue,
-            Err(error) => {
-                tracing::error!(%error, "the alarm has stopped; the agenda is late from now on");
-                return;
-            }
-        }
-        if !both[1].revents().is_empty() {
-            return;
-        }
-        // Reading makes it quiet again. It was set anew in between when there is nothing to read.
-        let mut fired = [0_u8; 8];
-        match rustix::io::read(timer, &mut fired) {
-            Err(Errno::AGAIN | Errno::INTR) => {}
-            // `CANCELED` says that the clock was set.
-            Ok(_) | Err(_) => rang.notify_one(),
-        }
-    }
+/// Waits for `time`, but no longer than until the clock is to be looked at again.
+async fn look(time: Timestamp) {
+    let left = time
+        .unix_millis()
+        .saturating_sub(Timestamp::now().unix_millis());
+    let left = Duration::from_millis(u64::try_from(left).unwrap_or(0));
+    tokio::time::sleep(left.min(FALLBACK)).await;
 }
 
 #[cfg(test)]
@@ -245,6 +157,19 @@ mod tests {
         assert!(given_up.is_err());
         // The system has some time zone, or UTC.
         let _ = clock.zone().await;
+    }
+
+    /// Where no timer follows the clock.
+    #[tokio::test(start_paused = true)]
+    async fn otherwise_it_looks_at_the_clock_every_20_seconds() {
+        let now = Timestamp::now().unix_millis();
+        for (from_now, waits) in [(-5_000, 0), (0, 0), (5_000, 5), (3_600_000, 20)] {
+            let begun = tokio::time::Instant::now();
+            look(Timestamp::from_unix_millis(now + from_now)).await;
+            // The wall clock goes on by itself meanwhile.
+            let off = begun.elapsed().abs_diff(Duration::from_secs(waits));
+            assert!(off < Duration::from_secs(1), "{from_now}: {off:?}");
+        }
     }
 
     #[test]

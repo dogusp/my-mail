@@ -21,15 +21,15 @@ struct Bench {
 }
 
 async fn add_account(store: &Store, number: u8) -> AccountId {
-    let new = NewAccount {
-        identity: IdentityKey {
+    let new = NewAccount::microsoft(
+        IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: ObjectId::from_bytes([number; 16]).unwrap(),
         },
-        address: format!("user{number}@example.com").parse().unwrap(),
-        display_name: DisplayName::new("User"),
-        registration: AppRegistration::MyMail,
-    };
+        format!("user{number}@example.com").parse().unwrap(),
+        DisplayName::new("User"),
+        AppRegistration::MyMail,
+    );
     store.add_account(new).await.unwrap().id
 }
 
@@ -695,6 +695,38 @@ async fn no_action_takes_it_and_the_facts_name_it() {
         bench.store.act(only.clone(), action).await.unwrap();
     }
     assert_eq!(bench.rows().await.len(), 2);
+}
+
+/// Where the mailbox is followed as a whole, no server names a draft of this computer alone, and nobody is asked about it.
+#[tokio::test]
+async fn a_pass_over_the_mailbox_does_not_doubt_the_drafts_of_this_computer() {
+    let bench = Bench::new().await;
+    bench.draft("mine").await;
+    for pass in 0..2 {
+        let page = crate::MailboxPage {
+            changes: vec![],
+            cursor: DeltaCursor::Done("mailbox".parse().unwrap()),
+        };
+        let applied = bench
+            .store
+            .apply_mailbox_page(bench.account, page)
+            .await
+            .unwrap();
+        assert!(applied.completed_full_pass && !applied.asks, "{pass}");
+        let count = |sql: &'static str| {
+            bench
+                .store
+                .call(move |connection, path| Db::new(connection, path).count(sql, []))
+        };
+        let doubts = count("SELECT count(*) FROM message_shadows").await.unwrap();
+        assert_eq!(doubts, 0);
+        assert_eq!(count("SELECT count(*) FROM messages").await.unwrap(), 1);
+        bench
+            .store
+            .restart_mailbox_sync(bench.account)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

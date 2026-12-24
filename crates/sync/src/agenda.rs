@@ -12,15 +12,16 @@
 //! not keep new mail away. A job reads one page, so a folder the user opens waits for one page at
 //! most, however large the folder being read.
 //!
+//! **A mailbox with one cursor for all of it** ([`SyncScope::Mailbox`]) is one thing to read instead of
+//! one for each folder. It has the Inbox and whatever is open, so it is as pressing as they are.
+//!
 //! **Failures.** What is wrong with one folder makes only that folder wait. What is wrong with
 //! the account (offline, throttled, refused, no space) holds every job of this account, and only
 //! of this one: every account has its own agenda.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
-use my_mail_graph as graph;
-use my_mail_model::{FolderId, FolderRole, ListScope, Timestamp};
+use my_mail_model::{FolderId, FolderRole, ListScope, ServerId, SyncScope, Timestamp};
 use tokio::time::Instant;
 
 use crate::config::{SyncConfig, jitter};
@@ -62,10 +63,9 @@ pub(crate) enum Job {
     /// The folder list's round.
     Folders,
     /// One page of a folder's messages.
-    Messages {
-        folder: FolderId,
-        server: graph::FolderId,
-    },
+    Messages { folder: FolderId, server: ServerId },
+    /// One page of the messages of the whole mailbox.
+    Mailbox,
     /// The account's own addresses.
     Addresses,
     /// The mailbox's list of categories.
@@ -80,6 +80,7 @@ impl Job {
         match self {
             Self::Folders => "folders",
             Self::Messages { .. } => "messages",
+            Self::Mailbox => "mailbox",
             Self::Addresses => "addresses",
             Self::Categories => "categories",
             Self::Changes => "changes",
@@ -130,6 +131,8 @@ pub(crate) enum Fault {
     SignInAgain,
     /// Microsoft cannot be reached.
     Offline,
+    /// The server's name leads into the network the computer is in. As [`Fault::Offline`], but the user is told so.
+    PrivateServer { details: String },
     /// The server wants no requests from this account for a while: throttled, or it said when to
     /// come back.
     Busy { wait: Option<Duration> },
@@ -154,7 +157,7 @@ pub(crate) enum Fault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Listed {
     pub(crate) id: FolderId,
-    pub(crate) server: graph::FolderId,
+    pub(crate) server: ServerId,
     pub(crate) role: FolderRole,
     pub(crate) unread: u32,
     pub(crate) total: u32,
@@ -184,7 +187,7 @@ struct Check {
     /// Not before this, after a failure.
     retry: Option<Now>,
     problem: Option<(ProblemKind, String)>,
-    /// When to look because of what was written there, the first one first.
+    /// When to look because of what was written there or what the server said, the first one first.
     looks: Vec<Instant>,
     /// When it was last looked at because of that.
     looked: Option<Instant>,
@@ -229,6 +232,13 @@ impl Check {
         );
     }
 
+    /// It is looked at now, and once more when it is being looked at already.
+    fn look_now(&mut self, now: Instant) {
+        if self.looks.first().is_none_or(|at| *at > now) {
+            self.looks.insert(0, now);
+        }
+    }
+
     /// It is being looked at. What is written from now on needs another look.
     fn looking(&mut self, now: Instant) {
         let before = self.looks.len();
@@ -257,12 +267,13 @@ impl Check {
     }
 }
 
-/// A folder being kept in sync.
+/// A folder being kept in sync, or the mailbox with all of them.
 #[derive(Debug, Clone)]
 struct Item {
-    id: FolderId,
-    server: graph::FolderId,
-    role: FolderRole,
+    /// What reads a page of it: [`Job::Messages`] or [`Job::Mailbox`].
+    job: Job,
+    /// The folders read with it, in the folder pane's order.
+    holds: Vec<(FolderId, FolderRole)>,
     unread: u32,
     total: u32,
     stored: Stored,
@@ -271,6 +282,61 @@ struct Item {
     /// The folder list says that something happened in it since it was read.
     moved: bool,
     check: Check,
+}
+
+impl Item {
+    fn new(job: Job, folders: &[Listed]) -> Self {
+        let stored = Stored {
+            whole: !folders.is_empty() && folders.iter().all(|folder| folder.stored.whole),
+            started: folders.iter().any(|folder| folder.stored.started),
+            messages: sum(folders, |folder| folder.stored.messages),
+        };
+        let mut item = Self {
+            job,
+            holds: Vec::new(),
+            unread: 0,
+            total: 0,
+            stored,
+            in_round: false,
+            moved: false,
+            check: Check::default(),
+        };
+        item.take(folders);
+        item
+    }
+
+    /// Takes what the folder list says; `true` when a count moved.
+    fn take(&mut self, folders: &[Listed]) -> bool {
+        let before = (self.unread, self.total);
+        self.holds = folders
+            .iter()
+            .map(|folder| (folder.id, folder.role))
+            .collect();
+        self.unread = sum(folders, |folder| folder.unread);
+        self.total = sum(folders, |folder| folder.total);
+        before != (self.unread, self.total)
+    }
+
+    /// Whether `job` reads a page of it.
+    fn is_read_by(&self, job: &Job) -> bool {
+        match (&self.job, job) {
+            (Job::Messages { folder, .. }, Job::Messages { folder: other, .. }) => folder == other,
+            (own, job) => own == job,
+        }
+    }
+
+    fn has_role(&self, role: FolderRole) -> bool {
+        self.holds.iter().any(|(_, held)| *held == role)
+    }
+
+    /// New mail comes in here.
+    fn has_the_inbox(&self) -> bool {
+        self.job == Job::Mailbox || self.has_role(FolderRole::Inbox)
+    }
+}
+
+fn sum(folders: &[Listed], count: impl Fn(&Listed) -> u32) -> u32 {
+    folders.iter().map(count).fold(0, u32::saturating_add)
 }
 
 /// What holds the whole account back, besides the server's own pause.
@@ -313,6 +379,7 @@ struct Running {
 #[derive(Debug)]
 pub(crate) struct Agenda {
     config: SyncConfig,
+    scope: SyncScope,
     /// In the folder pane's order.
     items: Vec<Item>,
     folders: Check,
@@ -344,9 +411,10 @@ pub(crate) struct Agenda {
 impl Agenda {
     /// An agenda with everything to be checked now. `synced_at` is when the account was last
     /// found up to date in an earlier run.
-    pub(crate) fn new(config: SyncConfig, synced_at: Option<Timestamp>) -> Self {
+    pub(crate) fn new(config: SyncConfig, scope: SyncScope, synced_at: Option<Timestamp>) -> Self {
         Self {
             config,
+            scope,
             items: Vec::new(),
             folders: Check::default(),
             listed: false,
@@ -378,7 +446,7 @@ impl Agenda {
     // ----- What it is told -----
 
     /// The folders stored by an earlier run: they can be read before the folder list is checked.
-    pub(crate) fn restore(&mut self, folders: Vec<Listed>) {
+    pub(crate) fn restore(&mut self, folders: &[Listed]) {
         self.listed = true;
         self.first_load = folders.iter().any(|folder| !folder.stored.whole);
         self.list(folders);
@@ -386,37 +454,32 @@ impl Agenda {
 
     /// Takes the folder list, in the folder pane's order. A folder whose counts moved is checked
     /// soon.
-    fn list(&mut self, folders: Vec<Listed>) {
-        let mut known: HashMap<FolderId, Item> = std::mem::take(&mut self.items)
-            .into_iter()
-            .map(|item| (item.id, item))
-            .collect();
-        self.items = folders
-            .into_iter()
-            .map(|listed| match known.remove(&listed.id) {
-                Some(mut item) => {
-                    if (item.unread, item.total) != (listed.unread, listed.total) {
-                        item.check.asap = true;
-                        item.moved = true;
-                    }
-                    item.role = listed.role;
-                    item.unread = listed.unread;
-                    item.total = listed.total;
-                    item
-                }
-                None => Item {
-                    id: listed.id,
-                    server: listed.server,
-                    role: listed.role,
-                    unread: listed.unread,
-                    total: listed.total,
-                    stored: listed.stored,
-                    in_round: false,
-                    moved: false,
-                    check: Check::default(),
-                },
-            })
-            .collect();
+    fn list(&mut self, folders: &[Listed]) {
+        let mut known = std::mem::take(&mut self.items);
+        let mut item = |job: &Job, folders: &[Listed]| {
+            let at = known.iter().position(|item| item.is_read_by(job));
+            let Some(mut item) = at.map(|at| known.swap_remove(at)) else {
+                return Item::new(job.clone(), folders);
+            };
+            if item.take(folders) {
+                item.check.asap = true;
+                item.moved = true;
+            }
+            item
+        };
+        self.items = match self.scope {
+            SyncScope::Mailbox => vec![item(&Job::Mailbox, folders)],
+            SyncScope::Folder => folders
+                .iter()
+                .map(|listed| {
+                    let job = Job::Messages {
+                        folder: listed.id,
+                        server: listed.server.clone(),
+                    };
+                    item(&job, std::slice::from_ref(listed))
+                })
+                .collect(),
+        };
     }
 
     /// The user opened a list (`None`: closed it). Its folders are checked at once, unless they
@@ -459,9 +522,25 @@ impl Agenda {
     /// message sent. A wait after a failure still holds.
     pub(crate) fn wrote(&mut self, roles: &[FolderRole], now: Now) {
         for item in &mut self.items {
-            if roles.contains(&item.role) {
+            if roles.iter().any(|role| item.has_role(*role)) {
                 item.check.written(&self.config, now.at);
             }
+        }
+    }
+
+    /// The server says that something changed: in these folders, and in the list of them. A wait after a failure still holds.
+    pub(crate) fn heard(&mut self, folders: &[ServerId], list: bool, now: Now) {
+        for item in &mut self.items {
+            let is_meant = match &item.job {
+                Job::Messages { server, .. } => folders.contains(server),
+                _ => !folders.is_empty(),
+            };
+            if is_meant {
+                item.check.look_now(now.at);
+            }
+        }
+        if list {
+            self.folders.look_now(now.at);
         }
     }
 
@@ -496,7 +575,11 @@ impl Agenda {
         if self.is_signed_out() {
             return;
         }
-        let offline = matches!(&self.hold, Some(hold) if hold.why == Why::Offline);
+        // Both end with another network.
+        let offline = matches!(&self.hold, Some(hold) if matches!(
+            hold.why,
+            Why::Offline | Why::Problem(ProblemKind::PrivateServer, _)
+        ));
         match network {
             // What waits for the user goes on waiting: trying it again when the network is back
             // would ask them once more (a locked keyring shows its prompt).
@@ -599,10 +682,7 @@ impl Agenda {
         let categories = self.categories.is_due(self.config.categories_every, now);
         match messages {
             Some(((rank, ..), item)) if !(addresses || categories) || rank < Rank::Addresses => {
-                Some(Job::Messages {
-                    folder: item.id,
-                    server: item.server.clone(),
-                })
+                Some(item.job.clone())
             }
             _ if addresses => Some(Job::Addresses),
             _ => categories.then_some(Job::Categories),
@@ -628,7 +708,7 @@ impl Agenda {
         // The user expects to find there what they just wrote.
         let written = item.check.looks.first().is_some_and(|at| *at <= now);
         let open = written || is_open(self.opened, item);
-        let inbox = item.role == FolderRole::Inbox;
+        let inbox = item.has_the_inbox();
         match (item.stored.whole, open, inbox) {
             (true, true, _) | (true, _, true) => Rank::Watched,
             (false, _, true) if !item.stored.started => Rank::InboxStart,
@@ -667,14 +747,14 @@ impl Agenda {
             .min()
     }
 
-    /// Nothing is due: the account is up to date, unless something it watches is failing.
+    /// Nothing is due: the account is up to date, unless something it watches could not be read.
     fn settled(&mut self, now: Now) {
         self.catching_up = false;
         if self.done == 0 {
             return;
         }
         self.done = 0;
-        if self.problem().is_none() {
+        if self.problem().is_none() && !self.is_failing() {
             self.synced_at = Some(now.wall);
         }
     }
@@ -711,12 +791,12 @@ impl Agenda {
             Job::Addresses => Some(&mut self.addresses),
             Job::Categories => Some(&mut self.categories),
             Job::Changes => Some(&mut self.changes.check),
-            Job::Messages { folder, .. } => self
-                .items
-                .iter_mut()
-                .find(|item| item.id == *folder)
-                .map(|item| &mut item.check),
+            Job::Messages { .. } | Job::Mailbox => self.item(job).map(|item| &mut item.check),
         }
+    }
+
+    fn item(&mut self, job: &Job) -> Option<&mut Item> {
+        self.items.iter_mut().find(|item| item.is_read_by(job))
     }
 
     /// How the running job went.
@@ -741,7 +821,7 @@ impl Agenda {
             Outcome::Folders(folders) => {
                 self.listed = true;
                 self.folders.finished(now);
-                self.list(folders);
+                self.list(&folders);
             }
             Outcome::Addresses => self.addresses.finished(now),
             Outcome::Categories => self.categories.finished(now),
@@ -774,10 +854,7 @@ impl Agenda {
     }
 
     fn page(&mut self, job: &Job, added: usize, more: bool, now: Now) {
-        let Job::Messages { folder, .. } = job else {
-            return;
-        };
-        let Some(item) = self.items.iter_mut().find(|item| item.id == *folder) else {
+        let Some(item) = self.item(job) else {
             return;
         };
         item.stored.started = true;
@@ -800,9 +877,7 @@ impl Agenda {
     /// asked less and less often.
     fn restarted(&mut self, job: &Job, now: Now) {
         let backoff = self.config.backoff;
-        if let Job::Messages { folder, .. } = job
-            && let Some(item) = self.items.iter_mut().find(|item| item.id == *folder)
-        {
+        if let Some(item) = self.item(job) {
             item.stored.whole = false;
             item.in_round = false;
         }
@@ -835,6 +910,15 @@ impl Agenda {
                     why: Why::Offline,
                     // The portal will say when the network is back, if it said that it is gone.
                     until: (self.network != Connectivity::Offline).then(|| now.after(wait)),
+                });
+            }
+            Fault::PrivateServer { details } => {
+                self.failures = self.failures.saturating_add(1);
+                self.catching_up = true;
+                let wait = config.offline_backoff.wait(self.failures, jitter());
+                self.hold = Some(Hold {
+                    why: Why::Problem(ProblemKind::PrivateServer, details),
+                    until: Some(now.after(wait)),
                 });
             }
             Fault::Busy { wait } => {
@@ -924,17 +1008,27 @@ impl Agenda {
             .map(|since| since + self.config.slow_after)
     }
 
-    /// What is wrong with the folder list or a folder the user watches.
-    fn problem(&self) -> Option<(&ProblemKind, &String, Option<Now>)> {
-        self.items
-            .iter()
+    /// Whether the last try to read the folder list or a folder the user watches failed. It may be passing, and is no problem yet; but
+    /// nobody knows what is new there.
+    fn is_failing(&self) -> bool {
+        self.watched().any(|check| check.failures > 0)
+    }
+
+    /// The folder list and the folders the user watches.
+    fn watched(&self) -> impl Iterator<Item = &Check> {
+        let items = self.items.iter();
+        items
             .filter(|item| is_watched(self.opened, item))
             .map(|item| &item.check)
             .chain([&self.folders])
-            .find_map(|check| {
-                let (kind, details) = check.problem.as_ref()?;
-                Some((kind, details, check.retry))
-            })
+    }
+
+    /// What is wrong with the folder list or a folder the user watches.
+    fn problem(&self) -> Option<(&ProblemKind, &String, Option<Now>)> {
+        self.watched().find_map(|check| {
+            let (kind, details) = check.problem.as_ref()?;
+            Some((kind, details, check.retry))
+        })
     }
 
     /// How the account's sync stands.
@@ -1004,8 +1098,11 @@ impl Agenda {
             } else {
                 item.stored.messages
             };
-            load.folders += 1;
-            load.folders_done += u32::from(item.stored.whole);
+            let folders = u32::try_from(item.holds.len()).unwrap_or(u32::MAX);
+            load.folders = load.folders.saturating_add(folders);
+            if item.stored.whole {
+                load.folders_done = load.folders_done.saturating_add(folders);
+            }
             load.messages = load.messages.saturating_add(there);
             load.messages_done = load.messages_done.saturating_add(stored);
         }
@@ -1028,16 +1125,16 @@ enum Rank {
 
 fn is_open(opened: Option<ListScope>, item: &Item) -> bool {
     match opened {
-        Some(ListScope::Folder(id)) => item.id == id,
-        Some(ListScope::AllInboxes) => item.role == FolderRole::Inbox,
-        Some(ListScope::Drafts) => item.role == FolderRole::Drafts,
+        Some(ListScope::Folder(id)) => item.holds.iter().any(|(held, _)| *held == id),
+        Some(ListScope::AllInboxes) => item.has_role(FolderRole::Inbox),
+        Some(ListScope::Drafts) => item.has_role(FolderRole::Drafts),
         // Flagged messages are in any folder; none of them is more pressing for it.
         Some(ListScope::Flagged) | None => false,
     }
 }
 
 fn is_watched(opened: Option<ListScope>, item: &Item) -> bool {
-    item.role == FolderRole::Inbox || is_open(opened, item)
+    item.has_the_inbox() || is_open(opened, item)
 }
 
 #[cfg(test)]

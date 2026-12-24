@@ -19,6 +19,7 @@ mod view;
 
 use my_mail_graph::{AccessTokens, GraphConfig};
 use my_mail_model::{AccountId, FolderRole};
+use my_mail_provider::imap::AnyCredentials;
 use my_mail_store::{Store, Touched};
 use my_mail_sync::{Connectivity, SyncConfig};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -35,7 +36,7 @@ pub use view::{
 };
 
 use crate::Event;
-use crate::accounts::tokens::Mailboxes;
+use crate::accounts::tokens::{Mailboxes, Reached};
 use crate::driver::Work;
 use crate::event::EventSink;
 use crate::notify;
@@ -94,6 +95,32 @@ pub(crate) trait Mailbox: AccessTokens + Clone {
 
     /// Microsoft refuses the account's sign-in; `claims` is what the next one has to ask for.
     fn refused(&self, claims: Option<String>);
+
+    /// Where the mail is.
+    fn at(&self) -> At {
+        At::Microsoft
+    }
+}
+
+/// Where an account's mail is.
+#[derive(Debug)]
+pub(crate) enum At {
+    /// Behind Microsoft Graph.
+    Microsoft,
+    /// At a mail server, with what it is signed in with.
+    Server(Box<Reached>, AnyCredentials),
+    /// Nowhere for the moment: the account's servers are being changed.
+    Paused,
+    /// Nowhere any more: another speaks for the account now, or it was removed.
+    Over,
+    /// At a mail server that can't be reached: the database can't say where it is, or this computer knows no certificates.
+    Unknown,
+}
+
+impl At {
+    pub(crate) const fn is_microsoft(&self) -> bool {
+        matches!(self, Self::Microsoft)
+    }
 }
 
 /// What the hub is told.

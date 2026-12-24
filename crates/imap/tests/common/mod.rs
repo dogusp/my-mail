@@ -35,12 +35,29 @@ pub const BARE: &str = "IMAP4rev1";
 pub const USER: &str = "ann@example.org";
 pub const PASSWORD: &str = "correct horse";
 
+/// When every message arrived that no test says something else of.
+pub const RECEIVED: &str = "01-Mar-2026 10:00:00 +0000";
+
 #[derive(Debug, Clone)]
 pub struct Mail {
     pub uid: u32,
     pub flags: BTreeSet<String>,
     pub modseq: u64,
     pub raw: Vec<u8>,
+    /// When it arrived.
+    pub received: String,
+    /// What its parts are, where it is more than a line of text.
+    pub parts: Option<Parts>,
+    /// The size the server names, where it is another than the real one.
+    pub said_size: Option<usize>,
+}
+
+/// How the server describes a mail with parts, and what it gives for each section.
+#[derive(Debug, Clone, Default)]
+pub struct Parts {
+    /// The `BODYSTRUCTURE`.
+    pub structure: String,
+    pub sections: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +95,9 @@ impl Folder {
             flags: BTreeSet::new(),
             modseq: self.modseq,
             raw: raw.to_vec(),
+            received: RECEIVED.to_owned(),
+            parts: None,
+            said_size: None,
         });
         uid
     }
@@ -713,13 +733,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
             }
             "RENAME" => {
                 let mut state = self.fake.state();
-                match state.folders.remove(&args[0].text()) {
-                    Some(folder) => {
-                        state.folders.insert(args[1].text(), folder);
-                        ok
-                    }
-                    None => format!("{tag} NO [NONEXISTENT] none\r\n"),
+                let (from, to) = (args[0].text(), args[1].text());
+                if state.folders.contains_key(&to) {
+                    return format!("{tag} NO [ALREADYEXISTS] it is there\r\n");
                 }
+                let Some(folder) = state.folders.remove(&from) else {
+                    return format!("{tag} NO [NONEXISTENT] none\r\n");
+                };
+                state.folders.insert(to.clone(), folder);
+                // With everything in it.
+                let below = format!("{from}/");
+                let inside: Vec<String> = state
+                    .folders
+                    .keys()
+                    .filter(|name| name.starts_with(&below))
+                    .cloned()
+                    .collect();
+                for name in inside {
+                    let folder = state.folders.remove(&name).unwrap();
+                    state.folders.insert(name.replacen(&from, &to, 1), folder);
+                }
+                ok
             }
             "DELETE" => {
                 assert_ne!(Some(args[0].text()), self.open, "deleting the open folder");
@@ -917,20 +951,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
                     write!(said, " MODSEQ ({})", mail.modseq).unwrap();
                 }
                 if items.contains("RFC822.SIZE") {
-                    write!(said, " RFC822.SIZE {}", mail.raw.len()).unwrap();
+                    let size = mail.said_size.unwrap_or(mail.raw.len());
+                    write!(said, " RFC822.SIZE {size}").unwrap();
                 }
                 if items.contains("INTERNALDATE") {
-                    said.push_str(" INTERNALDATE \"01-Mar-2026 10:00:00 +0000\"");
+                    write!(said, " INTERNALDATE \"{}\"", mail.received).unwrap();
                 }
                 if items.contains("BODYSTRUCTURE") {
-                    said.push_str(
-                        " BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 18 1 NIL NIL NIL NIL)",
-                    );
+                    let line = "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 18 1 NIL NIL NIL NIL)";
+                    let structure = mail.parts.as_ref().map_or(line, |parts| &parts.structure);
+                    write!(said, " BODYSTRUCTURE {structure}").unwrap();
                 }
                 if let Some(at) = items.find("BODY.PEEK[") {
                     let rest = &items[at + 10..];
                     let (section, after) = rest.split_once(']').unwrap();
-                    let content = content(&mail.raw, section);
+                    let own = mail
+                        .parts
+                        .as_ref()
+                        .filter(|_| section.starts_with(|first: char| first.is_ascii_digit()));
+                    let content = match own.map(|parts| parts.sections.get(section)) {
+                        Some(Some(part)) => part.clone(),
+                        Some(None) => {
+                            write!(said, " BODY[{section}] NIL)\r\n").unwrap();
+                            continue;
+                        }
+                        None => content(&mail.raw, section),
+                    };
                     let (origin, content) = portion(after, &content);
                     write!(
                         said,
@@ -965,35 +1011,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
         }
         let code = self.limited(&mut all);
         let mut found: Vec<u32> = self.with_open(|folder| {
-            let last = folder.mails.last().map_or(0, |mail| mail.uid);
-            let all = folder.uids();
-            match args[0].as_str() {
-                "ALL" => all,
-                "UID" => pick(&args[1], last, &all),
-                "HEADER" | "TEXT" | "SUBJECT" => {
-                    let text = args.last().unwrap();
-                    folder
-                        .mails
-                        .iter()
-                        .filter(|mail| String::from_utf8_lossy(&mail.raw).contains(text.as_str()))
-                        .map(|mail| mail.uid)
-                        .collect()
-                }
-                "UNSEEN" => folder
-                    .mails
-                    .iter()
-                    .filter(|mail| !mail.flags.contains("\\Seen"))
-                    .map(|mail| mail.uid)
-                    .collect(),
-                places => {
-                    let count = u32::try_from(all.len()).unwrap();
-                    let places = pick(places, count, &(1..=count).collect::<Vec<_>>());
-                    places
-                        .iter()
-                        .map(|place| all[*place as usize - 1])
-                        .collect()
-                }
+            let mut keys = args.clone();
+            keys.reverse();
+            let mut found = folder.uids();
+            while !keys.is_empty() {
+                let right = matching(folder, &mut keys);
+                found.retain(|uid| right.contains(uid));
             }
+            found
         });
         found.retain(|uid| all.contains(uid));
         let list: Vec<String> = found.iter().map(ToString::to_string).collect();
@@ -1013,19 +1038,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
         let mut wanted = self.set(&args[0].text());
         let code = self.limited(&mut wanted);
         let how = args[1].text();
-        assert!(
-            how.ends_with("FLAGS.SILENT") && !how.starts_with('F'),
-            "{how}"
-        );
+        assert!(["+FLAGS", "-FLAGS"].contains(&how.as_str()), "{how}");
         let flags = args[2].text();
-        self.with_open(|folder| {
+        let shown = self.with_open(|folder| {
+            let mut shown = String::new();
             for uid in wanted {
                 for flag in flags.trim_matches(['(', ')']).split(' ') {
                     folder.flag(uid, flag, how.starts_with('+'));
                 }
+                let at = folder.mails.iter().position(|mail| mail.uid == uid);
+                let place = at.unwrap();
+                let flags = joined(&folder.mails[place].flags);
+                write!(
+                    shown,
+                    "* {} FETCH (UID {uid} FLAGS ({flags}))\r\n",
+                    place + 1
+                )
+                .unwrap();
             }
+            shown
         });
-        format!("{tag} OK {code}stored\r\n")
+        format!("{shown}{tag} OK {code}stored\r\n")
     }
 
     fn transfer(&mut self, tag: &str, args: &[Token], moves: bool) -> String {
@@ -1047,7 +1080,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
             let mail = mail.unwrap();
             let folder = state.folders.get_mut(&target).unwrap();
             let new = folder.add(&mail.raw);
-            folder.mails.last_mut().unwrap().flags = mail.flags;
+            let copy = folder.mails.last_mut().unwrap();
+            copy.flags = mail.flags;
+            copy.received = mail.received;
             pairs.push((uid, new));
         }
         let validity = state.folders[&target].validity;
@@ -1124,6 +1159,90 @@ impl std::fmt::Write for StringOf<'_> {
         self.0.extend_from_slice(text.as_bytes());
         Ok(())
     }
+}
+
+/// The messages for which the next key of a search is true. The keys stand in reverse.
+fn matching(folder: &Folder, keys: &mut Vec<String>) -> BTreeSet<u32> {
+    let all = folder.uids();
+    let last = all.last().copied().unwrap_or(0);
+    let by = |is: &dyn Fn(&Mail) -> bool| -> BTreeSet<u32> {
+        let found = folder.mails.iter().filter(|mail| is(mail));
+        found.map(|mail| mail.uid).collect()
+    };
+    let key = keys.pop().unwrap();
+    let mut value = || keys.pop().unwrap().to_lowercase();
+    let has = |mail: &Mail, text: &str| {
+        String::from_utf8_lossy(&mail.raw)
+            .to_lowercase()
+            .contains(text)
+    };
+    let in_field = |mail: &Mail, field: &str, text: &str| {
+        String::from_utf8_lossy(&content(&mail.raw, "HEADER"))
+            .to_lowercase()
+            .lines()
+            .any(|line| {
+                line.strip_prefix(field)
+                    .is_some_and(|line| line.contains(text))
+            })
+    };
+    let flagged = |flag: &str, yes: bool| by(&|mail| mail.flags.contains(flag) == yes);
+    match key.as_str() {
+        "ALL" => all.into_iter().collect(),
+        "UID" => pick(&value(), last, &all).into_iter().collect(),
+        "HEADER" => {
+            let (field, text) = (value() + ":", value());
+            by(&|mail| in_field(mail, &field, &text))
+        }
+        "TEXT" => {
+            let text = value();
+            by(&|mail| has(mail, &text))
+        }
+        "SUBJECT" | "FROM" | "TO" | "CC" => {
+            let text = value();
+            let field = key.to_lowercase() + ":";
+            by(&|mail| in_field(mail, &field, &text))
+        }
+        "SEEN" => flagged("\\Seen", true),
+        "UNSEEN" => flagged("\\Seen", false),
+        "FLAGGED" => flagged("\\Flagged", true),
+        "UNFLAGGED" => flagged("\\Flagged", false),
+        "LARGER" => {
+            let size: usize = value().parse().unwrap();
+            by(&|mail| mail.raw.len() > size)
+        }
+        "SINCE" | "BEFORE" => {
+            let day = sortable(&value());
+            let since = key == "SINCE";
+            by(&|mail| (sortable(&mail.received) >= day) == since)
+        }
+        "NOT" => {
+            let without = matching(folder, keys);
+            by(&|mail| !without.contains(&mail.uid))
+        }
+        "OR" => {
+            let one = matching(folder, keys);
+            one.union(&matching(folder, keys)).copied().collect()
+        }
+        places => {
+            let count = u32::try_from(all.len()).unwrap();
+            let places = pick(places, count, &(1..=count).collect::<Vec<_>>());
+            places
+                .iter()
+                .map(|place| all[*place as usize - 1])
+                .collect()
+        }
+    }
+}
+
+/// The day of a date such as `01-Mar-2026`, so that later ones are larger.
+fn sortable(date: &str) -> (String, usize, String) {
+    let day = date.trim_matches('"').split(' ').next().unwrap();
+    let mut parts = day.split('-');
+    let number = format!("{:0>2}", parts.next().unwrap());
+    let month = parts.next().unwrap().to_lowercase();
+    let months = "janfebmaraprmayjunjulaugsepoctnovdec";
+    let month = months.find(&month).unwrap();
+    (parts.next().unwrap().to_owned(), month, number)
 }
 
 fn joined(flags: &BTreeSet<String>) -> String {

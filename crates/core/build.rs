@@ -145,6 +145,9 @@ fn text(package: &Value, here: &Path) -> Result<String, Failure> {
     if files.is_empty() && name.starts_with("cxx-qt") {
         files.insert(here.join("licences/cxx-qt.txt"));
     }
+    if files.is_empty() && package["repository"] == "https://github.com/madsmtm/objc2" {
+        files.insert(here.join("licences/objc2.txt"));
+    }
     if files.is_empty() {
         return Err(format!(
             "{name} ships no licence text: put it into crates/core/licences and name it in build.rs"

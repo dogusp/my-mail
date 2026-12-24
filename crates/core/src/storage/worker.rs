@@ -76,7 +76,7 @@ impl<M: Mailbox> Worker<M> {
                 // The text comes first, then the files it names, in the next round.
                 while !skipped.contains(&what.message()) {
                     self.clear().await;
-                    let Ok(client) = self.clients.get(self.account, &self.mailbox) else {
+                    let Ok(client) = self.clients.mailbox(self.account, &self.mailbox) else {
                         return Ok(false);
                     };
                     let done =

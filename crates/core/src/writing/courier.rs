@@ -40,6 +40,7 @@ use my_mail_graph::{
     NewAttachment, SavedDraft, SendState, WellKnownFolder,
 };
 use my_mail_model::{AccountId, DraftId, FolderRole, ServerId, Timestamp};
+use my_mail_provider::ProviderError;
 use my_mail_store::{DraftFile, DraftRow, ServerCopy, Store, StoreError, Touched};
 
 use sha2::{Digest as _, Sha256};
@@ -84,6 +85,21 @@ pub(super) enum Trouble {
     /// What is stored of a draft cannot be read whole.
     #[error("the draft on this computer cannot be read whole")]
     Unreadable,
+    /// A provider other than Microsoft, or the way to it.
+    #[error(transparent)]
+    Provider(ProviderError),
+    /// The server ended the text of a message early.
+    #[error("the server sent only part of the message")]
+    Partial,
+}
+
+impl From<ProviderError> for Trouble {
+    fn from(error: ProviderError) -> Self {
+        match error {
+            ProviderError::Graph(error) => Self::Graph(error),
+            error => Self::Provider(error),
+        }
+    }
 }
 
 /// What can be done about a [`Trouble`].
@@ -109,7 +125,9 @@ impl Trouble {
             | Self::Restless
             | Self::NotMadeYet
             | Self::MayArrive
-            | Self::Unreadable => Remedy::Later(None),
+            | Self::Unreadable
+            | Self::Provider(_)
+            | Self::Partial => Remedy::Later(None),
             Self::File(FileFault::TooLarge) => Remedy::None(FailureReason::TooLarge),
             Self::File(_) => Remedy::None(FailureReason::AttachmentFailed),
         }
@@ -119,6 +137,11 @@ impl Trouble {
         match self {
             Self::Graph(error) => Problem::from_graph(error),
             Self::Store(error) => Problem::from_store(error),
+            Self::Provider(error) => Problem::from_provider(error),
+            Self::Partial => Problem {
+                reason: crate::ProblemReason::NoAnswer,
+                details: crate::accounts::error_details(self),
+            },
             Self::File(_)
             | Self::Restless
             | Self::NotMadeYet
@@ -283,7 +306,7 @@ pub(super) enum End<M> {
     },
     Looked(Result<Found, Trouble>),
     /// With what became of it on the server that the user has to hear, and what of the mail lists changed.
-    Discarded(Result<(Left, Touched), Trouble>),
+    Discarded(Result<Discarded, Trouble>),
 }
 
 /// What is left on the server of a draft that is thrown away.
@@ -297,6 +320,17 @@ pub(super) enum Left {
     SentBefore(DraftId),
     /// It was sent after all, by an attempt of ours that had no answer.
     Sent,
+}
+
+/// A draft that was thrown away on the server.
+#[derive(Debug)]
+pub(super) struct Discarded {
+    pub(super) left: Left,
+    /// What of the lists it touched that its row is gone. `None` while the row is there: the hub says first what is
+    /// left, and only then the last trace here is given up, for my-mail may end in between.
+    pub(super) touched: Option<Touched>,
+    /// Its message on the server, unless that stays in Drafts.
+    pub(super) gone: Option<ServerId>,
 }
 
 /// What came of throwing a draft of the server's away.
@@ -884,8 +918,8 @@ impl<M: Mailbox> Courier<M> {
     /// Finds the files Exchange put into the answer `id` among ours, and takes out those the user does not
     /// send: pictures of a quote that is not ours, too, or they would go along unseen.
     ///
-    /// `is_late`: that was not done right after it was made. Somebody may have added a file since, so only those
-    /// that the original has, too, are taken out.
+    /// Somebody may have added a file since it was made, so only those that the original has, too, are taken out.
+    /// `is_late`: that is not done right after it was made, and nothing but their content tells.
     async fn adopt(&self, row: &DraftRow, id: &MessageId, is_late: bool) -> Result<(), Trouble> {
         let Ok(server_id) = id.as_str().parse::<ServerId>() else {
             return Err(GraphError::InvalidInput("the draft's id cannot be kept").into());
@@ -900,16 +934,17 @@ impl<M: Mailbox> Courier<M> {
         let mut taken = HashSet::new();
         let mut found = Vec::new();
         for file in copies {
-            if let Some(attachment) = matching(&there, file, &taken) {
-                taken.insert(attachment.id.clone());
-                self.attached(file.id, &attachment.id, Some(&server_id))
+            if let Some(attachment) = self.copy_of(id, &there, file, &taken).await? {
+                taken.insert(attachment.clone());
+                self.attached(file.id, &attachment, Some(&server_id))
                     .await?;
-                found.push((file.id, attachment.id.clone()));
+                found.push((file.id, attachment));
             }
         }
-        there.retain(|attachment| !taken.contains(&attachment.id));
-        if is_late && !there.is_empty() {
-            there = self.of_original(row, id, there).await?;
+        if there.len() > taken.len() {
+            there = self.of_original(row, id, there, &taken, is_late).await?;
+        } else {
+            there.clear();
         }
         let mut to_remove: Vec<_> = there.into_iter().map(|one| one.id).collect();
         // The user may have taken one out since `row` was read, and then nothing here says any more that the
@@ -941,12 +976,39 @@ impl<M: Mailbox> Courier<M> {
         Ok(())
     }
 
-    /// Those of the attachments `there` of the answer `id` that its original has, by their content.
+    /// The attachment of the answer `id` that Exchange made of `file`. Among several that look like it, its content
+    /// tells: another device may have added one of the same name since.
+    async fn copy_of(
+        &self,
+        id: &MessageId,
+        there: &[Attachment],
+        file: &DraftFile,
+        taken: &HashSet<AttachmentId>,
+    ) -> Result<Option<AttachmentId>, Trouble> {
+        let Some(first) = matching(there, file, taken) else {
+            return Ok(None);
+        };
+        let mut others = taken.clone();
+        others.insert(first.id.clone());
+        let found = if matching(there, file, &others).is_some() {
+            self.recognise(id, there, file, taken.clone()).await?
+        } else {
+            None
+        };
+        // An attached message has no content to compare.
+        Ok(Some(found.unwrap_or_else(|| first.id.clone())))
+    }
+
+    /// Those of the attachments `there` of the answer `id`, but for the ones that are `taken`, that its original has,
+    /// too: by their name, and by their content when it `is_late` or when there are more of that name than the
+    /// original has.
     async fn of_original(
         &self,
         row: &DraftRow,
         id: &MessageId,
         there: Vec<Attachment>,
+        taken: &HashSet<AttachmentId>,
+        is_late: bool,
     ) -> Result<Vec<Attachment>, Trouble> {
         let Some(original) = original_of(row, &Fields::read(&row.fields)) else {
             return Ok(Vec::new());
@@ -956,11 +1018,23 @@ impl<M: Mailbox> Courier<M> {
             given => given?,
         };
         let mut same = Vec::new();
-        for attachment in there {
+        let count = |files: &[Attachment], name: &str| {
+            let of_name = files.iter().filter(|one| one.name == name);
+            of_name.count()
+        };
+        for attachment in there.iter().filter(|one| !taken.contains(&one.id)) {
+            let name = &attachment.name;
+            if count(&given, name) == 0 {
+                continue;
+            }
+            if !is_late && count(&there, name) <= count(&given, name) {
+                same.push(attachment.clone());
+                continue;
+            }
             for one in given.iter().filter(|one| one.name == attachment.name) {
                 let content = self.content(&original, &one.id).await?;
                 if content.is_some() && content == self.content(id, &attachment.id).await? {
-                    same.push(attachment);
+                    same.push(attachment.clone());
                     break;
                 }
             }
@@ -1058,6 +1132,12 @@ impl<M: Mailbox> Courier<M> {
             .map(Some)?
         } else if let Some(own) = own.and_then(|own| AttachmentId::from_stored(own.as_str())) {
             self.content(message, &own).await?
+        } else if let Some(origin) = &file.origin
+            && origin.account == self.account
+            && let Some((message, attachment)) =
+                graph_id(&origin.message).zip(AttachmentId::from_stored(origin.attachment.as_str()))
+        {
+            self.content(&message, &attachment).await?
         } else {
             None
         };
@@ -1391,7 +1471,7 @@ impl<M: Mailbox> Courier<M> {
         &self,
         row: &DraftRow,
         is_last: bool,
-    ) -> Result<(Left, Touched), Trouble> {
+    ) -> Result<Discarded, Trouble> {
         let mut row = row.clone();
         if row.server.is_none()
             && row.asked
@@ -1470,12 +1550,22 @@ impl<M: Mailbox> Courier<M> {
             wait_to_discard(error, &mut attempt).await?;
         };
         // The hub keeps the one that took its place from going first.
-        if let (Left::Other(Other { id: None, .. }), Some(next)) = (&left, row.left_for) {
-            return Ok((Left::SentBefore(next), Touched::default()));
-        }
+        let left = match (left, row.left_for) {
+            (Left::Other(Other { id: None, .. }), Some(next)) => Left::SentBefore(next),
+            (left, _) => left,
+        };
         let gone = row.server.filter(|_| !stays).map(|copy| copy.id);
-        let touched = self.store.finish_discard(self.draft, gone).await?;
-        Ok((left, touched))
+        let touched = if left == Left::Nothing {
+            let gone = gone.clone();
+            Some(self.store.finish_discard(self.draft, gone).await?)
+        } else {
+            None
+        };
+        Ok(Discarded {
+            left,
+            touched,
+            gone,
+        })
     }
 
     /// Whether an attachment is one of ours, even one that was taken out, whose upload had no answer.

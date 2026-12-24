@@ -98,6 +98,14 @@ pub enum StoreError {
         supported: u32,
     },
 
+    /// my-mail was built with an SQLite of its system that is too old (`LIBSQLITE3_SYS_USE_PKG_CONFIG`), in place of the
+    /// one it brings. The database was not opened.
+    #[error("SQLite {found} is too old for my-mail, which needs 3.53 or later")]
+    SqliteTooOld {
+        /// The version there is.
+        found: &'static str,
+    },
+
     /// Another process held the database locked for longer than the store waits.
     #[error("the mail database is busy in another process")]
     Busy {
@@ -151,6 +159,37 @@ pub enum StoreError {
     #[error("there is no such account")]
     NotFound {
         /// The id that was asked for.
+        id: AccountId,
+    },
+
+    /// The account is not reached through mail servers, so it cannot be given any.
+    #[error("the account has no mail servers of its own")]
+    NoMailServers {
+        /// The account.
+        id: AccountId,
+    },
+
+    /// The account would be another mailbox, and something of the one it is would be lost. Nothing was changed.
+    #[error("something of the account's mailbox would be lost: {losses:?}")]
+    MailboxNotDone {
+        /// The account.
+        id: AccountId,
+        /// How much of what.
+        losses: crate::Losses,
+    },
+
+    /// A calendar or contacts server was said to be the mail server, which somebody on the network named, and to be allowed into the user's
+    /// own network, which that mail server is not.
+    #[error("the calendar server would be trusted more than the mail server it was found by")]
+    TrustedTooMuch {
+        /// The account.
+        id: AccountId,
+    },
+
+    /// The user's inbox was named as the folder for something else.
+    #[error("the inbox cannot be the folder for something else")]
+    InboxStaysInbox {
+        /// The account.
         id: AccountId,
     },
 
@@ -220,6 +259,11 @@ impl StoreError {
             Self::NoDataDirectory
             | Self::AlreadyAdded { .. }
             | Self::NotFound { .. }
+            | Self::SqliteTooOld { .. }
+            | Self::NoMailServers { .. }
+            | Self::MailboxNotDone { .. }
+            | Self::TrustedTooMuch { .. }
+            | Self::InboxStaysInbox { .. }
             | Self::OrderMismatch
             | Self::FolderNotFound { .. }
             | Self::WindowTooLarge { .. }
@@ -248,6 +292,11 @@ impl StoreError {
             Self::NoDataDirectory
             | Self::AlreadyAdded { .. }
             | Self::NotFound { .. }
+            | Self::SqliteTooOld { .. }
+            | Self::NoMailServers { .. }
+            | Self::MailboxNotDone { .. }
+            | Self::TrustedTooMuch { .. }
+            | Self::InboxStaysInbox { .. }
             | Self::OrderMismatch
             | Self::FolderNotFound { .. }
             | Self::WindowTooLarge { .. }
@@ -442,6 +491,9 @@ mod tests {
             StoreError::Thread(io::Error::other("no threads")),
             StoreError::Closed,
             StoreError::Interrupted,
+            StoreError::NoMailServers { id },
+            StoreError::InboxStaysInbox { id },
+            StoreError::SqliteTooOld { found: "3.52.0" },
         ];
         for error in &errors {
             let message = error.to_string();

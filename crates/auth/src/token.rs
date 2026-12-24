@@ -3,6 +3,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use my_mail_web::{Jitter, RetryPolicy, retry_after};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, HeaderMap, RETRY_AFTER};
 use secrecy::zeroize::Zeroizing;
@@ -21,73 +22,13 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// 28 hours with continuous access evaluation; a week means the answer is wrong.
 const MAX_LIFETIME: Duration = Duration::from_hours(7 * 24);
 
-/// How the token endpoint's throttling and transient failures are retried: `429`, `500`, `502`,
-/// `503` and `504` are tried again after the `Retry-After` the answer gives (seconds or an HTTP
-/// date) or, without one, after an exponential back-off with jitter; never longer than
-/// `max_delay`. Network failures are not retried: they are reported at once, so the interface can
-/// say the computer is offline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RetryPolicy {
-    /// How many times a request is retried after the first attempt.
-    pub max_retries: u32,
-    /// The first back-off when the answer has no `Retry-After`; it doubles each retry.
-    pub base_delay: Duration,
-    /// The longest wait before a retry, whatever the answer asks for.
-    pub max_delay: Duration,
-}
-
-impl RetryPolicy {
-    /// A policy with these limits.
-    #[must_use]
-    pub const fn new(max_retries: u32, base_delay: Duration, max_delay: Duration) -> Self {
-        Self {
-            max_retries,
-            base_delay,
-            max_delay,
-        }
-    }
-
-    /// The wait before retry number `retry` (0 for the first), given the answer's headers.
-    fn delay(&self, retry: u32, headers: &HeaderMap) -> Duration {
-        retry_after(headers, SystemTime::now())
-            .unwrap_or_else(|| self.backoff(retry, jitter()))
-            .min(self.max_delay)
-    }
-
-    /// `base_delay × 2^retry`, scaled by `fraction` (0.5 to 1: "equal jitter").
-    fn backoff(&self, retry: u32, fraction: f64) -> Duration {
-        let factor = 2_u32.saturating_pow(retry);
-        self.base_delay
-            .saturating_mul(factor)
-            .mul_f64(fraction.clamp(0.5, 1.0))
-    }
-}
-
-impl Default for RetryPolicy {
-    /// Two retries, starting at one second, waiting at most a minute.
-    fn default() -> Self {
-        Self::new(2, Duration::from_secs(1), Duration::from_secs(60))
-    }
-}
-
-/// A random fraction between 0.5 and 1. Without randomness the back-off is simply not spread.
-fn jitter() -> f64 {
-    let mut bytes = [0_u8; 4];
-    match getrandom::fill(&mut bytes) {
-        Ok(()) => 0.5 + f64::from(u32::from_le_bytes(bytes)) / f64::from(u32::MAX) / 2.0,
-        Err(_) => 1.0,
-    }
-}
-
-/// The `Retry-After` header: a number of seconds or an HTTP date (RFC 9110 §10.2.3).
-pub(crate) fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let when = httpdate::parse_http_date(value).ok()?;
-    Some(when.duration_since(now).unwrap_or(Duration::ZERO))
+/// The wait before retry number `retry` (0 for the first), given the answer's headers.
+fn delay(policy: &RetryPolicy, retry: u32, headers: &HeaderMap) -> Duration {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| retry_after(value, SystemTime::now(), policy.max_delay))
+        .unwrap_or_else(|| policy.backoff(retry, Jitter::Shorter))
 }
 
 fn is_retryable(status: StatusCode) -> bool {
@@ -177,7 +118,7 @@ impl TokenEndpoint {
                 .map_err(transport_error)?;
             let status = response.status();
             if is_retryable(status) && retry < self.retry.max_retries {
-                let delay = self.retry.delay(retry, response.headers());
+                let delay = delay(&self.retry, retry, response.headers());
                 tracing::debug!(
                     status = status.as_u16(),
                     delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
@@ -360,62 +301,25 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_seconds_or_a_date() {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        assert_eq!(
-            retry_after(&headers("7"), now),
-            Some(Duration::from_secs(7))
-        );
-        assert_eq!(retry_after(&headers(" 0 "), now), Some(Duration::ZERO));
-        // 2001-09-09T01:46:50Z is 1_000_000_010.
-        assert_eq!(
-            retry_after(&headers("Sun, 09 Sep 2001 01:46:50 GMT"), now),
-            Some(Duration::from_secs(10))
-        );
-        // A date in the past means now.
-        assert_eq!(
-            retry_after(&headers("Sun, 09 Sep 2001 01:40:00 GMT"), now),
-            Some(Duration::ZERO)
-        );
-        for bad in ["-1", "soon", "1.5", ""] {
-            assert_eq!(retry_after(&headers(bad), now), None, "{bad:?}");
-        }
-        assert_eq!(retry_after(&HeaderMap::new(), now), None);
-    }
-
-    #[test]
-    fn backoff_doubles_and_is_capped() {
+    fn the_answers_own_wait_wins_and_none_is_longer_than_the_longest() {
         let policy = RetryPolicy::new(5, Duration::from_secs(1), Duration::from_secs(10));
-        assert_eq!(policy.backoff(0, 1.0), Duration::from_secs(1));
-        assert_eq!(policy.backoff(1, 1.0), Duration::from_secs(2));
-        assert_eq!(policy.backoff(3, 1.0), Duration::from_secs(8));
-        assert_eq!(policy.backoff(1, 0.5), Duration::from_secs(1));
-        // The fraction never leaves 0.5..=1.
-        assert_eq!(policy.backoff(1, 0.0), Duration::from_secs(1));
-        assert_eq!(policy.backoff(1, 7.0), Duration::from_secs(2));
-        // Huge retry numbers saturate instead of overflowing.
-        assert!(policy.backoff(1000, 1.0) >= Duration::from_secs(1));
-        // The answer's Retry-After wins and the cap applies to both.
-        assert_eq!(policy.delay(0, &headers("3")), Duration::from_secs(3));
-        assert_eq!(policy.delay(0, &headers("3600")), Duration::from_secs(10));
-        assert_eq!(policy.delay(10, &HeaderMap::new()), Duration::from_secs(10));
-        let first = policy.delay(0, &HeaderMap::new());
-        assert!(
-            first >= Duration::from_millis(500) && first <= Duration::from_secs(1),
-            "{first:?}"
-        );
+        assert_eq!(delay(&policy, 0, &headers("3")), Duration::from_secs(3));
+        assert_eq!(delay(&policy, 0, &headers("3600")), Duration::from_secs(10));
         assert_eq!(
-            RetryPolicy::default(),
+            delay(&policy, 10, &HeaderMap::new()),
+            Duration::from_secs(10)
+        );
+        for headers in [HeaderMap::new(), headers("soon"), headers("-1")] {
+            let first = delay(&policy, 0, &headers);
+            assert!(
+                first >= Duration::from_millis(500) && first <= Duration::from_secs(1),
+                "{first:?}"
+            );
+        }
+        assert_eq!(
+            AuthConfig::default().retry,
             RetryPolicy::new(2, Duration::from_secs(1), Duration::from_secs(60))
         );
-    }
-
-    #[test]
-    fn jitter_stays_between_half_and_one() {
-        for _ in 0..1000 {
-            let fraction = jitter();
-            assert!((0.5..=1.0).contains(&fraction), "{fraction}");
-        }
     }
 
     #[test]

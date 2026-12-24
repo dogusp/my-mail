@@ -261,6 +261,12 @@ fn problem(kind: ProblemKind, name: &str) -> String {
         ProblemKind::AccessDenied => {
             format!("{name} doesn't let my-mail read its mail: your organisation decides that")
         }
+        ProblemKind::PermissionMissing => {
+            format!("{name}: my-mail needs one more permission")
+        }
+        ProblemKind::ApiDisabled => format!("{name}: the Gmail API is off"),
+        ProblemKind::PrivateServer => format!("{name}: the server leads into this network"),
+        ProblemKind::NotSecure => format!("{name}: no secure connection to the server"),
         ProblemKind::QuotaExceeded => format!("{name}'s mailbox is full"),
         ProblemKind::KeyringLocked => format!("Unlock your system's keyring to update {name}"),
         ProblemKind::Token => format!("Couldn't use the sign-in of {name}"),
@@ -459,6 +465,19 @@ mod tests {
         for (kind, words) in [
             (ProblemKind::MailboxUnavailable, "no mailbox"),
             (ProblemKind::AccessDenied, "organisation"),
+            (
+                ProblemKind::PermissionMissing,
+                "Work: my-mail needs one more permission",
+            ),
+            (ProblemKind::ApiDisabled, "Work: the Gmail API is off"),
+            (
+                ProblemKind::PrivateServer,
+                "Work: the server leads into this network",
+            ),
+            (
+                ProblemKind::NotSecure,
+                "Work: no secure connection to the server",
+            ),
             (ProblemKind::QuotaExceeded, "full"),
             (ProblemKind::KeyringLocked, "keyring"),
             (ProblemKind::Token, "sign-in"),

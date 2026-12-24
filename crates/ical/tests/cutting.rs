@@ -729,3 +729,21 @@ fn the_first_of_all_later_ones_beside_a_rule_without_an_end() {
         }
     }
 }
+
+#[test]
+fn a_series_that_stops_repeating_is_its_first_meeting_alone() {
+    let mut weekly = series(
+        "DTSTART:20270315T090000Z\nDTEND:20270315T100000Z\nRRULE:FREQ=WEEKLY\nRDATE:20270317T090000Z\n\
+         EXDATE:20270322T090000Z\nSUMMARY:Stand-up\n--\nRECURRENCE-ID:20270329T090000Z\n\
+         DTSTART:20270329T110000Z\nDTEND:20270329T120000Z\nSUMMARY:Later",
+    );
+    assert!(weekly.repeats());
+    assert!(weekly.stop_repeating());
+    assert!(!weekly.repeats());
+    assert_eq!(weekly.events().count(), 1);
+    let text = weekly.to_calendar().to_text();
+    for gone in ["RRULE", "RDATE", "EXDATE", "Later"] {
+        assert!(!text.contains(gone), "{gone}");
+    }
+    assert!(text.contains("DTSTART:20270315T090000Z") && text.contains("Stand-up"));
+}

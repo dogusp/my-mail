@@ -12,8 +12,8 @@ use my_mail_trust::Judge;
 
 use crate::shell::{Around, Shell, shell};
 use crate::{
-    Closed, Encryption, Inline, Layers, Own, OwnKeys, Place, Signed, Source, Unchecked, Unlock,
-    Unlocked,
+    Closed, Encryption, Inline, Layers, Own, OwnKeys, OwnPgpKey, Place, Signed, Source, Unchecked,
+    Unlock, Unlocked,
 };
 
 /// Everything there is for opening one message.
@@ -330,7 +330,7 @@ impl<U: Unlock> Reader<'_, U> {
             .unzip();
         let (name, part, header, chosen) = match message.pick(&parts).map_err(outside_of_pgp)? {
             Pick::Ours { key, header } => (names[key], parts[key].name, header, None),
-            Pick::Others => return Err(Closed::NotForUs),
+            Pick::Others => return Err(self.not_here(message)),
             Pick::Hidden(may) => {
                 let mut keys: Vec<_> = may.into_iter().map(|part| names[part]).collect();
                 keys.dedup();
@@ -368,6 +368,21 @@ impl<U: Unlock> Reader<'_, U> {
             Unlocked::Key(key) => Ok(key),
             Unlocked::Ask => Err(Closed::Locked(own.clone())),
             Unlocked::Unavailable => Err(Closed::KeyUnavailable(own.clone())),
+        }
+    }
+
+    /// Why none of the parts that are here opens a message.
+    fn not_here(&self, message: &Message) -> Closed {
+        let missing = |key: &&OwnPgpKey| key.missing.iter().any(|part| message.names(part));
+        let Some(key) = self.own.pgp.iter().find(missing) else {
+            return Closed::NotForUs;
+        };
+        let mut its = key.missing.iter().filter(|part| message.names(part));
+        // ElGamal, old and older: its secret may have been in the file it came from, and is of no use here.
+        if its.all(|part| matches!(part.algorithm, 16 | 20)) {
+            Closed::Unsupported
+        } else {
+            Closed::PartElsewhere(key.name)
         }
     }
 

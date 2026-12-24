@@ -115,15 +115,15 @@ async fn add_account(store: &Store, number: u8) -> AccountId {
     use my_mail_model::{AppRegistration, IdentityKey, NewAccount, ObjectId};
     let mut bytes = [0x44; 16];
     bytes[15] = number;
-    let new = NewAccount {
-        identity: IdentityKey {
+    let new = NewAccount::microsoft(
+        IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: ObjectId::from_bytes(bytes).unwrap(),
         },
-        address: format!("User{number}@example.com").parse().unwrap(),
-        display_name: DisplayName::new("User"),
-        registration: AppRegistration::MyMail,
-    };
+        format!("User{number}@example.com").parse().unwrap(),
+        DisplayName::new("User"),
+        AppRegistration::MyMail,
+    );
     store.add_account(new).await.unwrap().id
 }
 

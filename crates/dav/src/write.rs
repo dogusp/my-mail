@@ -155,7 +155,7 @@ impl Dav {
 
     fn found<F: File>(item: Item<F>, plan: &Plan<F>, base: Option<&F>, wished: &F) -> Outcome<F> {
         Outcome::Saved(Box::new(Saved {
-            told: plan.told(Some(&item.file)),
+            told: plan.told(Some(&item.file), Some(wished)),
             is_as_wished: has_all(base, wished, &item.file),
             item,
         }))
@@ -192,6 +192,7 @@ impl Dav {
         let text = wished.write();
         Self::check_size(Some(at), &text)?;
         let call = Call::new("PUT", href.url())
+            .lone()
             .header("if-none-match", "*")
             .body(text, F::MEDIA);
         let mut last = DavError::OutcomeUnknown;
@@ -367,7 +368,9 @@ impl Dav {
         let mut version = item.version.clone();
         let mut last = DavError::NoVersion;
         for _ in 0..MAX_TRIES {
-            let call = Call::new("PUT", item.href.url()).body(text.clone(), F::MEDIA);
+            let call = Call::new("PUT", item.href.url())
+                .lone()
+                .body(text.clone(), F::MEDIA);
             if let Some(call) = version
                 .as_deref()
                 .and_then(|version| call.if_match(version))
@@ -416,11 +419,11 @@ impl Dav {
         telling: Telling,
     ) -> Result<Deleted<F>> {
         let plan = plan(homes, Some(&item.file), None, telling)?;
-        let done = || Ok(Deleted::Done(plan.told(None)));
+        let done = || Ok(Deleted::Done(plan.told(None, None)));
         let mut version = item.version.clone();
         let mut last = DavError::NoVersion;
         for _ in 0..MAX_TRIES {
-            let call = Call::new("DELETE", item.href.url());
+            let call = Call::new("DELETE", item.href.url()).lone();
             if let Some(mut call) = version
                 .as_deref()
                 .and_then(|version| call.if_match(version))
@@ -484,6 +487,7 @@ impl Dav {
         let mut last = DavError::NoVersion;
         for _ in 0..MAX_TRIES {
             let call = Call::new("MOVE", item.href.url())
+                .lone()
                 .header("destination", target.as_str())
                 .header("overwrite", "F");
             if let Some(call) = version
@@ -669,7 +673,7 @@ impl Dav {
             return Err(DavError::NotReadWhole);
         }
         plan(homes, Some(&item.file), Some(before), telling)?;
-        plan(homes, None, Some(after), telling)?;
+        let later = plan(homes, None, Some(after), telling)?;
         let second = place(at, name).ok_or(DavError::Unsupported)?;
         let now = match self.get::<Calendar>(&item.href, CALENDAR).await {
             Ok(Ok(now)) => Some(now),
@@ -702,8 +706,8 @@ impl Dav {
             }
             // It was made by an earlier call, and somebody changed it since. It is there.
             Outcome::ChangedElsewhere(item) => Box::new(Saved {
+                told: later.told(Some(&item.file), Some(later.file.as_ref().unwrap_or(after))),
                 item: *item,
-                told: Told::Nobody,
                 is_as_wished: false,
             }),
             Outcome::Gone => return Err(DavError::NotFound),

@@ -24,6 +24,7 @@ use crate::calendars::TransactionId;
 use crate::client::{Call, GraphClient, IMMUTABLE_IDS, Repeat, unexpected};
 use crate::drafts::in_doubt;
 use crate::error::GraphError;
+use crate::text;
 use crate::tokens::AccessTokens;
 
 /// The named property a new contact's name is kept in: a string in my-mail's own property set.
@@ -172,6 +173,9 @@ impl<T: AccessTokens> GraphClient<T> {
             let mut goal = wanted.clone();
             goal.groups = regrouped(&known.card.groups, &now.card.groups, &wanted.groups);
             let mut body = written(&goal, &fields);
+            if let Some(groups) = body.get_mut(ContactField::Groups.graph_name()) {
+                *groups = as_written(&goal.groups, &now.groups_as_written);
+            }
             if !fields.contains(&ContactField::DisplayName) && !now.card.display_name.is_empty() {
                 let shown = now.card.value(ContactField::DisplayName);
                 body.insert(ContactField::DisplayName.graph_name().to_owned(), shown);
@@ -205,6 +209,16 @@ impl<T: AccessTokens> GraphClient<T> {
         let url = self.contacts_url(place, &[id.as_str()]);
         self.gone(&Call::delete(url).prefer(IMMUTABLE_IDS)).await
     }
+}
+
+/// The names of groups, those that were there as they were written.
+fn as_written(groups: &[String], before: &[String]) -> Value {
+    let name = |group: &String| {
+        let mut before = before.iter();
+        let written = before.find(|written| text::one_line(written, usize::MAX / 8) == *group);
+        written.unwrap_or(group).clone()
+    };
+    groups.iter().map(name).collect()
 }
 
 /// These fields as Graph takes them.
@@ -256,6 +270,16 @@ fn regrouped(known: &[String], now: &[String], wanted: &[String]) -> Vec<String>
         .filter(|group| !has(known, group) || has(wanted, group))
         .cloned()
         .collect();
+    // Written in another way, "Board" for "board", by the user: they are to see what they wrote.
+    for group in &mut groups {
+        let is_same = |other: &&String| other.to_lowercase() == group.to_lowercase();
+        if let Some(wanted) = wanted.iter().find(is_same)
+            && known.contains(group)
+            && !known.contains(wanted)
+        {
+            group.clone_from(wanted);
+        }
+    }
     for group in wanted {
         if !has(known, group) && !has(&groups, group) {
             groups.push(group.clone());
@@ -281,10 +305,24 @@ mod tests {
             ("a", "A x", "", "x"),
             ("", "C", "c", "C"),
             ("a", "a", "a", "a"),
+            // The user wrote it anew; somebody else did.
+            ("a b", "a b", "A b", "A b"),
+            ("a", "A", "a c", "A c"),
         ] {
             let result = regrouped(&groups(known), &groups(now), &groups(wanted));
             assert_eq!(result, groups(after), "{known} | {now} | {wanted}");
         }
+    }
+
+    #[test]
+    fn a_group_that_stays_is_written_as_it_was() {
+        let before = ["Board  A".to_owned(), "x\ty".to_owned()];
+        let names = ["Board A", "x y", "New"].map(str::to_owned);
+        assert_eq!(
+            as_written(&names, &before),
+            json!(["Board  A", "x\ty", "New"])
+        );
+        assert_eq!(as_written(&[], &before), json!([]));
     }
 
     #[test]

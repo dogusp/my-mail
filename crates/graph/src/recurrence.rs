@@ -5,6 +5,7 @@
 //! read 2026-12-22, which list what each type needs).
 
 use my_mail_model::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::pages::string;
@@ -29,6 +30,11 @@ impl CalendarDate {
         Self {
             days: self.days.saturating_add(days),
         }
+    }
+
+    /// 1970-01-01, which days are counted from when they are stored.
+    pub(crate) const fn epoch() -> Self {
+        Self { days: 0 }
     }
 
     /// How many days it is from `earlier` to this one.
@@ -71,7 +77,7 @@ impl CalendarDate {
 const MILLIS_PER_DAY: i64 = 86_400_000;
 
 /// A day of the week.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[allow(missing_docs, reason = "the names say it")]
 pub enum Weekday {
     Sunday,
@@ -113,7 +119,7 @@ impl Weekday {
 }
 
 /// Which of a month's matching days (`weekIndex`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs, reason = "the names say it")]
 pub enum WeekOfMonth {
     First,
@@ -124,7 +130,7 @@ pub enum WeekOfMonth {
 }
 
 /// On which days a meeting takes place.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecurrencePattern {
     /// Every so many days.
     Daily,
@@ -165,7 +171,7 @@ pub enum RecurrencePattern {
 }
 
 /// When a series ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecurrenceEnd {
     /// It does not.
     Never,
@@ -176,7 +182,7 @@ pub enum RecurrenceEnd {
 }
 
 /// How a meeting repeats.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recurrence {
     /// The days.
     pub pattern: RecurrencePattern,

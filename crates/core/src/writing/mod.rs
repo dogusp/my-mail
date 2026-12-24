@@ -86,6 +86,9 @@ pub struct WritingConfig {
     pub undo_second: Duration,
     /// How long quitting waits for messages on their way.
     pub quit_patience: Duration,
+    /// Where a test holds a mail that is about to be written in the outbox, as a slow disk does.
+    #[cfg(test)]
+    pub(crate) outbox_gate: std::sync::Arc<tests::OutboxGate>,
 }
 
 impl Default for WritingConfig {
@@ -108,6 +111,8 @@ impl Default for WritingConfig {
             undo_second: Duration::from_secs(1),
             // The core's whole shutdown has five.
             quit_patience: Duration::from_millis(2_500),
+            #[cfg(test)]
+            outbox_gate: std::sync::Arc::default(),
         }
     }
 }

@@ -10,6 +10,7 @@ use my_mail_confine::Secret;
 use serde::{Deserialize, Serialize};
 
 use crate::facts::{ChainFacts, PgpKey, PgpSignature, SmimeSignature};
+use crate::passphrase::Easy;
 use crate::pgp;
 
 /// The length of every ticket for S/MIME.
@@ -72,7 +73,8 @@ pub enum KeyWork {
         /// The time now, in seconds since 1970.
         now: i64,
     },
-    /// Looks at one of our own keys, tries the passphrase, and gives the public key as content.
+    /// Looks at one of our own keys, tries the passphrase, and gives the public key as content. The answer is an
+    /// [`Answer::OwnKey`].
     LookAtOwn {
         /// Whose.
         own: Locked,
@@ -316,6 +318,14 @@ pub enum Answer {
     Made,
     /// One key; there is an answer for each that was given, in their order.
     Key(Option<PgpKey>),
+    /// One of our own keys was looked at.
+    OwnKey {
+        /// What it is, and what can be done with it **here**: it signs with what is here, and is encrypted for only if
+        /// everything can be opened that others would encrypt for it.
+        key: PgpKey,
+        /// Every part of it whose secret is not here, or of no use here.
+        missing: Vec<pgp::Subkey>,
+    },
     /// A key of OpenPGP of our own was made, taken or changed.
     Own(Box<PgpOwn>),
     /// Keys for S/MIME were taken out of a file, or one was changed.
@@ -338,8 +348,6 @@ pub struct PgpOwn {
     pub secret: Secret,
     /// Parts of the file's key that were left out, as my-mail can do nothing with their kind.
     pub left_out: Vec<pgp::Subkey>,
-    /// Whether the part is here that can renew the key and take it back. Some people keep it elsewhere.
-    pub is_whole: bool,
 }
 
 /// A key for S/MIME of our own.
@@ -415,6 +423,9 @@ pub enum Why {
     /// There is more in it than in any mail or key file, or trying the passphrase would take far too long.
     #[error("there is more in it than in any mail or key file")]
     TooLarge,
+    /// The new passphrase is easy to guess. Said by my-mail itself, before any helper is started.
+    #[error("the new passphrase is easy to guess: {0}")]
+    Easy(Easy),
     /// The library could not do it.
     #[error("the library could not do it")]
     Library,

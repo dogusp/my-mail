@@ -6,90 +6,57 @@
 //!   without permission to run or to write it: what is changed in the application is saved
 //!   elsewhere, as with any mail client. The copies go at the next start, a day later, or with their
 //!   account.
+//! - Both are marked as from the internet, where the system has such a mark.
 //! - A program is never opened, by its name or by what it is: the first bytes are looked at too.
 
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use my_mail_graph::{AttachmentId, DownloadError, DownloadProgress, GraphClient, MessageId};
 use my_mail_model::{SafeFileName, ServerId};
+use my_mail_provider::{Client, DownloadError, DownloadProgress};
+use my_mail_system::folders;
+use my_mail_system::private::{self, Readers};
 use tokio::io::AsyncWriteExt as _;
 
 use super::view::{FileProblem, Problem};
 use crate::mail::Mailbox;
 
-/// The extensions of programs, scripts, and of what installs them: on Linux, and where a file may
-/// be carried to.
+/// The extensions of what does something when it is opened, on any system, as a file may be carried from one to
+/// another: programs, scripts, installers, disk images, settings, and links that start a program.
+///
+/// From three lists, all looked at in December 2026: what Outlook blocks (Microsoft, "Blocked attachments in
+/// Outlook", every entry); what Firefox never opens from a download or knows as a script, an installer, a disk
+/// image or settings (`ApplicationReputation.cpp`, where the Mac's are marked; Apple gives out no list of the
+/// types macOS calls unsafe); and what Linux runs. `rdp`, `wsl` and `cjs` are ours: a connection to somebody's
+/// computer, a Linux for Windows, a script. A file with one of these is saved, not opened.
+#[rustfmt::skip]
 const PROGRAMS: &[&str] = &[
-    "apk",
-    "appimage",
-    "application",
-    "appx",
-    "bash",
-    "bat",
-    "bin",
-    "cmd",
-    "com",
-    "command",
-    "cpl",
-    "csh",
-    "deb",
-    "desktop",
-    "dll",
-    "dmg",
-    "elf",
-    "exe",
-    "fish",
-    "flatpak",
-    "flatpakref",
-    "flatpakrepo",
-    "gadget",
-    "hta",
-    "inf",
-    "jar",
-    "jnlp",
-    "js",
-    "jse",
-    "ksh",
-    "lnk",
-    "lua",
-    "mjs",
-    "msi",
-    "msix",
-    "msp",
-    "php",
-    "pif",
-    "pkg",
-    "pl",
-    "ps1",
-    "psm1",
-    "py",
-    "pyc",
-    "pyw",
-    "rb",
-    "reg",
-    "rpm",
-    "run",
-    "scf",
-    "scr",
-    "service",
-    "sh",
-    "snap",
-    "so",
-    "tcl",
-    "url",
-    "vb",
-    "vbe",
-    "vbs",
-    "ws",
-    "wsf",
-    "wsh",
-    "xpi",
-    "zsh",
+    "action", "ad", "ade", "adp", "afploc", "air", "apk", "app", "appcontent-ms", "appimage",
+    "appinstaller", "applescript", "application", "appref-ms", "appx", "appxbundle", "asp", "aspx",
+    "asx", "atloc", "bas", "bash", "bat", "bgi", "bin", "cab", "caction", "cdr", "cdxml", "cer",
+    "chm", "cjs", "class", "cmd", "cnt", "com", "command", "configprofile", "cpi", "cpl", "crt",
+    "crx", "csh", "dart", "dc42", "deb", "definition", "der", "deskthemepack", "desktop", "dex",
+    "dhtm", "dhtml", "diagcab", "diskcopy42", "dll", "dmg", "dmgpart", "drv", "dvdr", "dylib",
+    "efi", "elf", "exe", "fileloc", "fish", "flatpak", "flatpakref", "flatpakrepo", "ftploc", "fxp",
+    "gadget", "grp", "hfs", "hlp", "hpj", "hta", "htc", "htt", "img", "imgpart", "inetloc", "inf",
+    "ins", "internetconnect", "iso", "isp", "its", "jar", "jnlp", "job", "js", "jse", "kext", "ksh",
+    "library-ms", "lnk", "lua", "mad", "maf", "mag", "mam", "maq", "mar", "mas", "mat", "mau",
+    "mav", "maw", "mcf", "mda", "mdb", "mde", "mdt", "mdw", "mdz", "mht", "mhtml", "mjs",
+    "mobileconfig", "mof", "mpkg", "msc", "msh", "msh1", "msh1xml", "msh2", "msh2xml", "mshxml",
+    "msi", "msix", "msixbundle", "msp", "mst", "msu", "ndif", "networkconnect", "ocx", "ops",
+    "osas", "osax", "osd", "oxt", "pcd", "pet", "php", "pif", "pkg", "pl", "plg", "prefpane", "prf",
+    "prg", "printerexport", "ps1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2", "psd1", "psdm1",
+    "psm1", "pssc", "pst", "pup", "py", "pyc", "pyd", "pyo", "pyw", "pyz", "pyzw", "qlgenerator",
+    "rb", "rdp", "reg", "rpm", "run", "saver", "scf", "scpt", "scptd", "scr", "sct", "search-ms",
+    "searchconnector-ms", "seplugin", "service", "settingcontent-ms", "sh", "shar", "shb", "shs",
+    "slp", "smi", "snap", "so", "sparsebundle", "sparseimage", "swm", "sys", "tcl", "tcsh",
+    "terminal", "theme", "themepack", "tmp", "tool", "udif", "udl", "url", "vb", "vbe", "vbp",
+    "vbs", "vbscript", "vhd", "vhdx", "vmdk", "vsmacros", "vsw", "webloc", "webpnp", "website",
+    "wflow", "wim", "workflow", "ws", "wsb", "wsc", "wsf", "wsh", "wsl", "xbap", "xip", "xll",
+    "xnk", "xpi", "xrm-ms", "zsh",
 ];
 
 /// What programs start with: ELF (an `AppImage` too), Windows' `MZ`, a script's interpreter, a
@@ -168,10 +135,9 @@ impl FileProblem {
 
     fn from_download(error: &DownloadError) -> Self {
         match error {
-            DownloadError::Graph(error) => Self::Fetch(Problem::from_graph(error)),
+            DownloadError::Provider(error) => Self::Fetch(Problem::from_provider(error)),
             DownloadError::TooLarge { .. } => Self::TooLarge,
             DownloadError::Write(error) => Self::from_io(error),
-            _ => Self::Write(error.to_string()),
         }
     }
 }
@@ -193,12 +159,10 @@ struct Partial {
 }
 
 impl Partial {
-    fn create(path: PathBuf, mode: u32) -> io::Result<(Self, File)> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&path)?;
+    fn create(path: PathBuf, readers: Readers) -> io::Result<(Self, File)> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let file = private::open(&path, &mut options, readers)?;
         Ok((Self { path, kept: false }, file))
     }
 
@@ -220,19 +184,13 @@ impl Drop for Partial {
 
 /// Fetches `wanted` into a new file at `path`, whole and on the disk when this returns.
 async fn fetch<M: Mailbox>(
-    client: &GraphClient<M>,
+    client: &Client<M>,
     wanted: &Wanted,
     path: PathBuf,
-    mode: u32,
+    readers: Readers,
     progress: &(impl Fn(u64, u64) + Sync),
 ) -> Result<Partial, FileProblem> {
-    let not_found = || FileProblem::Fetch(Problem::not_found());
-    let message = MessageId::from_stored(wanted.message.as_str()).ok_or_else(not_found)?;
-    let attachment = match &wanted.attachment {
-        Some(id) => Some(AttachmentId::from_stored(id.as_str()).ok_or_else(not_found)?),
-        None => None,
-    };
-    let (partial, file) = blocking(move || Partial::create(path, mode))
+    let (partial, file) = blocking(move || Partial::create(path, readers))
         .await
         .map_err(|error| FileProblem::from_io(&error))?;
     let mut file = tokio::fs::File::from_std(file);
@@ -242,7 +200,10 @@ async fn fetch<M: Mailbox>(
             .map_err(|error| FileProblem::from_io(&error))?;
         return Ok(partial);
     }
-    let limit = most_bytes(wanted.size);
+    let limit = match &wanted.attachment {
+        Some(_) => most_bytes(wanted.size),
+        None => MAX_MESSAGE_BYTES,
+    };
     let mut told = tokio::time::Instant::now();
     progress(0, wanted.size);
     let tell = |now: DownloadProgress| {
@@ -252,18 +213,10 @@ async fn fetch<M: Mailbox>(
             progress(now.received, total.max(now.received));
         }
     };
-    let done = match &attachment {
-        Some(attachment) => {
-            client
-                .download_attachment(&message, attachment, &mut file, limit, tell)
-                .await
-        }
-        None => {
-            client
-                .download_message(&message, &mut file, MAX_MESSAGE_BYTES, tell)
-                .await
-        }
-    };
+    let attachment = wanted.attachment.as_ref();
+    let done = client
+        .download(&wanted.message, attachment, &mut file, limit, tell)
+        .await;
     done.map_err(|error| FileProblem::from_download(&error))?;
     file.sync_all()
         .await
@@ -293,7 +246,7 @@ pub(super) enum Place {
 
 /// Saves an attachment and says where.
 pub(super) async fn save<M: Mailbox>(
-    client: &GraphClient<M>,
+    client: &Client<M>,
     wanted: &Wanted,
     place: Place,
     progress: impl Fn(u64, u64) + Sync,
@@ -311,17 +264,18 @@ pub(super) async fn save<M: Mailbox>(
         return Err(FileProblem::NoFolder);
     };
     let beside = folder.join(format!(".my-mail-{}.part", unique()));
-    // The user's own file: who may read it is up to the user's umask.
-    let partial = fetch(client, wanted, beside, 0o666, &progress).await?;
+    // The user's own file: who may read it is as with all of them.
+    let partial = fetch(client, wanted, beside, Readers::AsUsual, &progress).await?;
     let target = to.clone();
     blocking(move || {
+        private::mark_from_the_internet(&partial.path);
         fs::rename(&partial.path, &target)?;
         partial.keep();
         if let Some(reserved) = reserved {
             reserved.keep();
         }
         // The name is on the disk with its folder.
-        File::open(&folder)?.sync_all()
+        private::flush_folder(&folder)
     })
     .await
     .map_err(|error| FileProblem::from_io(&error))?;
@@ -340,7 +294,7 @@ fn reserve(folder: &Path, name: &SafeFileName) -> io::Result<Partial> {
             1 => name.to_owned(),
             number => format!("{stem} ({number}){extension}"),
         });
-        match Partial::create(path, 0o666) {
+        match Partial::create(path, Readers::AsUsual) {
             Ok((reserved, _)) => return Ok(reserved),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -356,20 +310,11 @@ pub(super) struct Copies {
 }
 
 impl Copies {
-    /// Below `cache`, or the user's cache directory (`$XDG_CACHE_HOME/my-mail`).
+    /// Below `cache`, or my-mail's own folder for what can go ([`folders::cache`]).
     pub(super) fn new(cache: Option<PathBuf>) -> Self {
-        let user = || {
-            let absolute = |name: &str| {
-                std::env::var_os(name)
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-            };
-            let caches = absolute("XDG_CACHE_HOME")
-                .or_else(|| absolute("HOME").map(|home| home.join(".cache")))?;
-            Some(caches.join("my-mail"))
-        };
+        let cache = cache.or_else(folders::cache);
         Self {
-            directory: cache.or_else(user).map(|cache| cache.join("opened")),
+            directory: cache.map(|cache| cache.join("opened")),
         }
     }
 
@@ -379,15 +324,14 @@ impl Copies {
             return Err(ErrorKind::NotFound.into());
         };
         blocking(move || {
-            let mut builder = DirBuilder::new();
-            builder.recursive(true).mode(0o700).create(&all)?;
+            private::create_folder(&all)?;
             // It may be there from before, or be somebody's link: neither may let others in.
             if !fs::symlink_metadata(&all)?.is_dir() {
                 return Err(ErrorKind::NotADirectory.into());
             }
-            fs::set_permissions(&all, Permissions::from_mode(0o700))?;
+            private::close_folder(&all)?;
             let one = all.join(unique());
-            DirBuilder::new().mode(0o700).create(&one)?;
+            private::create_new_folder(&one)?;
             Ok(one)
         })
         .await
@@ -434,7 +378,7 @@ impl Copies {
     /// Fetches an attachment to be opened. Its copy is there until it is cleaned up.
     pub(super) async fn fetch<M: Mailbox>(
         &self,
-        client: &GraphClient<M>,
+        client: &Client<M>,
         wanted: &Wanted,
         name: &SafeFileName,
         progress: impl Fn(u64, u64) + Sync,
@@ -454,12 +398,12 @@ impl Copies {
 
     async fn fetch_to<M: Mailbox>(
         &self,
-        client: &GraphClient<M>,
+        client: &Client<M>,
         wanted: &Wanted,
         path: PathBuf,
         progress: &(impl Fn(u64, u64) + Sync),
     ) -> Result<(), FileProblem> {
-        let partial = fetch(client, wanted, path, 0o600, progress).await?;
+        let partial = fetch(client, wanted, path, Readers::User, progress).await?;
         let program = blocking(move || {
             let mut start = Vec::new();
             File::open(&partial.path)?
@@ -468,7 +412,8 @@ impl Copies {
             if starts_like_a_program(&start) {
                 return Ok(true);
             }
-            fs::set_permissions(&partial.path, Permissions::from_mode(0o400))?;
+            private::mark_from_the_internet(&partial.path);
+            private::read_only(&partial.path)?;
             partial.keep();
             Ok(false)
         })
@@ -501,6 +446,8 @@ pub(super) async fn open_copy(path: PathBuf) -> Option<File> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
@@ -541,6 +488,54 @@ mod tests {
         }
         for start in [&b"%PDF-1.7"[..], b"", b"# Notes", b"  #!x", b"PK\x03\x04"] {
             assert!(!starts_like_a_program(start));
+        }
+    }
+
+    #[test]
+    fn every_kind_of_program_is_known_however_it_is_written() {
+        assert!(PROGRAMS.is_sorted(), "one is found when they are sorted");
+        // Those that were missing once.
+        for kind in [
+            "msc",
+            "chm",
+            "xll",
+            "appinstaller",
+            "settingcontent-ms",
+            "terminal",
+            "inetloc",
+        ] {
+            assert!(PROGRAMS.contains(&kind), "{kind}");
+        }
+        for kind in PROGRAMS {
+            assert_eq!(*kind, kind.to_ascii_lowercase());
+            let mixed: String = kind
+                .char_indices()
+                .map(|(at, c)| {
+                    if at % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            for name in [
+                format!("a.{kind}"),
+                format!("a.{}", kind.to_uppercase()),
+                format!("a.{mixed}"),
+                format!("invoice.pdf.{kind}"),
+                format!("a.{kind}."),
+                format!("a.{kind} . ."),
+                format!("a.{kind}\u{a0}"),
+                // Longer than a name may be: it is cut before its extension.
+                format!("{}.{kind}", "a".repeat(500)),
+                format!("{}.pdf.{kind}", "\u{e9} ".repeat(150)),
+                // Drawn from right to left it would end in another extension.
+                format!("a\u{202e}fdp.{kind}"),
+                format!("a.\u{200f}{kind}\u{200e}"),
+                format!("a.{kind}\u{2069}"),
+            ] {
+                assert!(is_program(&SafeFileName::new(&name)), "{name:?}");
+            }
         }
     }
 

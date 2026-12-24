@@ -1,0 +1,176 @@
+//! Where my-mail keeps what is the user's: each a folder of its own, `None` where the system names no place.
+//!
+//! | | Linux | Windows | macOS |
+//! | --- | --- | --- | --- |
+//! | [`data`] | `$XDG_DATA_HOME/my-mail` | `%LOCALAPPDATA%\my-mail` | `~/Library/Application Support/my-mail` |
+//! | [`settings`] | `$XDG_CONFIG_HOME/my-mail` | the same | the same |
+//! | [`state`] | `$XDG_STATE_HOME/my-mail` | the same | the same |
+//! | [`cache`] | `$XDG_CACHE_HOME/my-mail` | `%LOCALAPPDATA%\my-mail\cache` | `~/Library/Caches/my-mail` |
+//!
+//! Linux follows the XDG Base Directory specification; Flatpak sets the variables to the sandbox's folders. On Windows
+//! nothing is in the part of the profile that follows the user to other computers: a database must not.
+
+use std::path::PathBuf;
+
+// Each is compiled for the tests everywhere: they only put names together.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod macos;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows;
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+mod xdg;
+
+#[cfg(target_os = "macos")]
+use macos as here;
+#[cfg(windows)]
+use windows as here;
+#[cfg(not(any(windows, target_os = "macos")))]
+use xdg as here;
+
+/// The name of my-mail's folder in the system's.
+const NAME: &str = "my-mail";
+
+/// What a folder is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Data,
+    Settings,
+    State,
+    Cache,
+}
+
+/// The folder an environment variable names.
+fn absolute(variable: &str) -> Option<PathBuf> {
+    usable(PathBuf::from(std::env::var_os(variable)?))
+}
+
+/// A folder named by a relative path, or by nothing, does not count.
+fn usable(folder: PathBuf) -> Option<PathBuf> {
+    folder.is_absolute().then_some(folder)
+}
+
+/// The database and the files that belong to it.
+#[must_use]
+pub fn data() -> Option<PathBuf> {
+    here::folder(Purpose::Data, absolute)
+}
+
+/// The settings file.
+#[must_use]
+pub fn settings() -> Option<PathBuf> {
+    here::folder(Purpose::Settings, absolute)
+}
+
+/// What my-mail remembers of its own runs.
+#[must_use]
+pub fn state() -> Option<PathBuf> {
+    here::folder(Purpose::State, absolute)
+}
+
+/// What can go at any time.
+#[must_use]
+pub fn cache() -> Option<PathBuf> {
+    here::folder(Purpose::Cache, absolute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Folder = fn(Purpose, fn(&str) -> Option<PathBuf>) -> Option<PathBuf>;
+
+    const ALL: [Purpose; 4] = [
+        Purpose::Data,
+        Purpose::Settings,
+        Purpose::State,
+        Purpose::Cache,
+    ];
+
+    fn found(folder: Folder, variables: fn(&str) -> Option<PathBuf>) -> [Option<PathBuf>; 4] {
+        ALL.map(|purpose| folder(purpose, variables))
+    }
+
+    /// `parts` below each other, with this system's separator.
+    #[allow(clippy::unnecessary_wraps)] // As the functions it is compared with.
+    fn path(parts: &[&str]) -> Option<PathBuf> {
+        Some(parts.iter().collect())
+    }
+
+    #[test]
+    fn xdg_has_a_variable_for_each_and_a_default_below_home() {
+        let all = found(xdg::folder, |name| Some(PathBuf::from(name)));
+        assert_eq!(
+            all,
+            [
+                path(&["XDG_DATA_HOME", "my-mail"]),
+                path(&["XDG_CONFIG_HOME", "my-mail"]),
+                path(&["XDG_STATE_HOME", "my-mail"]),
+                path(&["XDG_CACHE_HOME", "my-mail"]),
+            ]
+        );
+        let home = found(xdg::folder, |name| {
+            (name == "HOME").then(|| PathBuf::from("me"))
+        });
+        assert_eq!(
+            home,
+            [
+                path(&["me", ".local", "share", "my-mail"]),
+                path(&["me", ".config", "my-mail"]),
+                path(&["me", ".local", "state", "my-mail"]),
+                path(&["me", ".cache", "my-mail"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_has_one_place_that_stays_on_this_computer() {
+        let all = found(windows::folder, |name| {
+            (name == "LOCALAPPDATA").then(|| PathBuf::from("local"))
+        });
+        let one = path(&["local", "my-mail"]);
+        assert_eq!(all[..3], [one.clone(), one.clone(), one]);
+        assert_eq!(all[3], path(&["local", "my-mail", "cache"]));
+        // A program started without its variables.
+        let profile = windows::folder(Purpose::Data, |name| {
+            (name == "USERPROFILE").then(|| PathBuf::from("me"))
+        });
+        assert_eq!(profile, path(&["me", "AppData", "Local", "my-mail"]));
+    }
+
+    #[test]
+    fn macos_has_the_library() {
+        let all = found(macos::folder, |name| {
+            (name == "HOME").then(|| PathBuf::from("me"))
+        });
+        let support = path(&["me", "Library", "Application Support", "my-mail"]);
+        assert_eq!(all[..3], [support.clone(), support.clone(), support]);
+        assert_eq!(all[3], path(&["me", "Library", "Caches", "my-mail"]));
+    }
+
+    #[test]
+    fn only_a_whole_path_counts() {
+        for folder in ["", "relative/data", "./data", "~/data"] {
+            assert_eq!(usable(folder.into()), None, "{folder}");
+        }
+        let whole = std::env::temp_dir();
+        assert_eq!(usable(whole.clone()), Some(whole));
+    }
+
+    #[test]
+    fn without_a_home_there_is_no_folder() {
+        for folder in [xdg::folder as Folder, windows::folder, macos::folder] {
+            assert_eq!(found(folder, |_| None), [None, None, None, None]);
+        }
+    }
+
+    #[test]
+    fn this_process_gets_absolute_folders_of_its_own_name() {
+        for folder in [data(), settings(), state(), cache()].into_iter().flatten() {
+            assert!(folder.is_absolute());
+            assert!(folder.components().any(|part| part.as_os_str() == NAME));
+        }
+    }
+}

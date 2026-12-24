@@ -106,6 +106,8 @@ impl Net {
         if let Some(test) = &self.test {
             return Dns(Dns::at(test.dns));
         }
+        #[cfg(feature = "test-endpoints")]
+        my_mail_auth::guard::no_system_dns();
         // It reads a file, or asks the system.
         let resolver = tokio::task::spawn_blocking(|| {
             tracing::subscriber::with_default(NoSubscriber::default(), || {
@@ -137,6 +139,8 @@ impl Net {
                 _ => Vec::new(),
             });
         }
+        #[cfg(feature = "test-endpoints")]
+        my_mail_auth::guard::local_name(name)?;
         let found = tokio::net::lookup_host((name, 0)).await?;
         Ok(found.map(|address| address.ip()).collect())
     }
@@ -155,6 +159,30 @@ impl Net {
             return address == IpAddr::V4(Ipv4Addr::LOCALHOST);
         }
         is_public_address(address)
+    }
+
+    /// Where a test's own name server says that a host is; `None` outside of tests. `localhost` and addresses of this
+    /// computer need nobody to say so.
+    #[cfg(feature = "test-endpoints")]
+    pub(crate) async fn test_addresses(&self, host: &Host) -> Option<Vec<IpAddr>> {
+        if !self.is_test() || host.is_this_computer() {
+            return None;
+        }
+        let addresses = self.addresses_of(host).await;
+        Some(self.may_connect(addresses))
+    }
+
+    /// The addresses that may be connected to: in a test only those on this computer.
+    #[cfg_attr(
+        not(feature = "test-endpoints"),
+        allow(clippy::unused_self, reason = "only tests are kept from connecting")
+    )]
+    pub(crate) fn may_connect(&self, addresses: Vec<IpAddr>) -> Vec<IpAddr> {
+        #[cfg(feature = "test-endpoints")]
+        if self.is_test() {
+            return addresses.into_iter().filter(IpAddr::is_loopback).collect();
+        }
+        addresses
     }
 
     /// The addresses of any host.

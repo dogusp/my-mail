@@ -25,9 +25,9 @@ pub const OLD_KERNEL: &str = env!("CARGO_BIN_EXE_confine-test-old-kernel");
 /// Where the prisoner may panic.
 pub const PRISONERS_SOURCES: &[Source] = &[Source::new(
     PRISONERS_SOURCE,
-    include_str!("../helpers/linux/prisoner.rs"),
+    include_str!("../helpers/shared/prisoner.rs"),
 )];
-pub const PRISONERS_SOURCE: &str = "crates/confine/tests/helpers/linux/prisoner.rs";
+pub const PRISONERS_SOURCE: &str = "crates/confine/tests/helpers/shared/prisoner.rs";
 
 /// Runs a test on a thread of its own and gives up after so many seconds, even if that thread is blocked.
 pub fn within<F: Future<Output = ()>>(seconds: u64, test: impl FnOnce() -> F + Send + 'static) {
@@ -109,17 +109,164 @@ pub async fn ask(helper: &mut Helper, what: &Do) -> Result<Say, Error> {
     Ok(got.answers.remove(0))
 }
 
-/// A file with this in it, open for reading only.
-pub fn file(bytes: &[u8]) -> File {
+/// A file, open for reading only. It has its name as long as this lives: macOS opens a file anew only by its name.
+pub struct Named {
+    file: File,
+    name: tempfile::TempPath,
+}
+
+impl Named {
+    /// Puts something into it, which whoever has it open can read then.
+    pub fn fill(&self, bytes: &[u8]) {
+        let mut file = File::options().append(true).open(&self.name).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+}
+
+impl std::ops::Deref for Named {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl std::ops::DerefMut for Named {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+}
+
+/// A file with this in it.
+pub fn file(bytes: &[u8]) -> Named {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(bytes).unwrap();
-    File::open(file.path()).unwrap()
+    let name = file.into_temp_path();
+    Named {
+        file: File::open(&name).unwrap(),
+        name,
+    }
 }
 
 /// The state of a process as the kernel names it (`R`, `S`, `Z`…), or `None` if there is none.
+#[cfg(target_os = "linux")]
 pub fn state(process: u64) -> Option<char> {
     let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
     stat.rsplit_once(") ")?.1.chars().next()
+}
+
+/// `R` while there is a process, or `Z` when it has ended and is not collected.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn state(process: u64) -> Option<char> {
+    let process = i32::try_from(process).unwrap();
+    // SAFETY: a structure of numbers, for which zeros are as good as any.
+    let mut about: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = i32::try_from(size_of_val(&about)).unwrap();
+    let place = (&raw mut about).cast();
+    // SAFETY: a place of the size that is said.
+    let written = unsafe { libc::proc_pidinfo(process, libc::PROC_PIDTBSDINFO, 0, place, size) };
+    if written == size {
+        return Some(if about.pbi_status == libc::SZOMB {
+            'Z'
+        } else {
+            'R'
+        });
+    }
+    // One that has ended tells nothing about itself, but still has its number.
+    let process = rustix::process::Pid::from_raw(process).unwrap();
+    rustix::process::test_kill_process(process)
+        .is_ok()
+        .then_some('Z')
+}
+
+/// A process by its number.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn process(number: u64, access: u32) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    let number = u32::try_from(number).unwrap();
+    // SAFETY: takes three numbers.
+    let handle = unsafe { windows_sys::Win32::System::Threading::OpenProcess(access, 0, number) };
+    // SAFETY: made just now, for us alone.
+    (!handle.is_null())
+        .then(|| unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) })
+}
+
+/// `R` while a process runs, or `None`. A number is not used again at once.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn state(number: u64) -> Option<char> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let process = process(number, access)?;
+    // SAFETY: an open process, which is only looked at.
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+    (waited != 0).then_some('R')
+}
+
+/// Ends a process from outside.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn kill(number: u64) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
+    let process = process(number, PROCESS_TERMINATE).unwrap();
+    // SAFETY: an open process that may be ended.
+    assert_ne!(unsafe { TerminateProcess(process.as_raw_handle(), 9) }, 0);
+}
+
+#[cfg(unix)]
+pub fn kill(number: u64) {
+    send(number, rustix::process::Signal::KILL);
+}
+
+#[cfg(unix)]
+pub fn send(process: u64, signal: rustix::process::Signal) {
+    let process = rustix::process::Pid::from_raw(i32::try_from(process).unwrap()).unwrap();
+    rustix::process::kill_process(process, signal).unwrap();
+}
+
+/// How a process ended that did this.
+#[derive(Debug, Clone, Copy)]
+pub enum End {
+    Aborted,
+    /// It read where nothing is.
+    Crashed,
+    /// [`kill`].
+    Killed,
+}
+
+impl End {
+    pub fn died(self) -> my_mail_confine::Died {
+        #[cfg(unix)]
+        return my_mail_confine::Died::Signal(match self {
+            Self::Aborted => libc::SIGABRT,
+            Self::Crashed => libc::SIGSEGV,
+            Self::Killed => libc::SIGKILL,
+        });
+        // Windows' own names: STATUS_STACK_BUFFER_OVERRUN, which every quick end has, and STATUS_ACCESS_VIOLATION.
+        #[cfg(windows)]
+        return my_mail_confine::Died::Code(match self {
+            Self::Aborted => 0xC000_0409_u32.cast_signed(),
+            Self::Crashed => 0xC000_0005_u32.cast_signed(),
+            Self::Killed => 9,
+        });
+    }
+}
+
+/// Waits until a process has ended, collected or not.
+pub async fn over(process: u64) {
+    let since = Instant::now();
+    while state(process).is_some_and(|state| state != 'Z') {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "{process} goes on"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Waits until a process is gone altogether, not even waiting to be collected.

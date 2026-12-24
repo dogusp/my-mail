@@ -40,15 +40,15 @@ pub(super) const QUICK: indexer::Pace = indexer::Pace {
 pub(super) async fn add_account(store: &Store, number: u8) -> AccountId {
     let mut bytes = [0x44; 16];
     bytes[15] = number;
-    let new = NewAccount {
-        identity: IdentityKey {
+    let new = NewAccount::microsoft(
+        IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: ObjectId::from_bytes(bytes).unwrap(),
         },
-        address: format!("user{number}@example.com").parse().unwrap(),
-        display_name: DisplayName::new(&format!("User {number}")),
-        registration: AppRegistration::MyMail,
-    };
+        format!("user{number}@example.com").parse().unwrap(),
+        DisplayName::new(&format!("User {number}")),
+        AppRegistration::MyMail,
+    );
     store.add_account(new).await.unwrap().id
 }
 

@@ -32,7 +32,7 @@ impl Store {
             .unwrap();
         let fetched = account
             .dav
-            .fetch::<Calendar>(&account.at, &changes.changed)
+            .fetch::<Calendar>(&account.at, &changes.changed, &[], jiff::Timestamp::now())
             .await
             .unwrap();
         for item in &fetched.items {
@@ -529,7 +529,7 @@ async fn one_that_goes_while_it_is_fetched_is_gone() {
         account.fake.remove("work", "a.ics");
         let fetched = account
             .dav
-            .fetch::<Calendar>(&account.at, &changes.changed)
+            .fetch::<Calendar>(&account.at, &changes.changed, &[], jiff::Timestamp::now())
             .await
             .unwrap();
         assert_eq!(fetched.gone.iter().map(last).collect::<Vec<_>>(), ["a.ics"]);
@@ -555,7 +555,7 @@ async fn every_entry_is_accounted_for() {
         .fail("REPORT", "/work/", Fault::body(nothing), 1);
     let fetched = account
         .dav
-        .fetch::<Calendar>(&account.at, &changes.changed)
+        .fetch::<Calendar>(&account.at, &changes.changed, &[], jiff::Timestamp::now())
         .await
         .unwrap();
     assert_eq!(fetched.items.len(), 3);
@@ -576,7 +576,7 @@ async fn a_server_that_fails_with_everything_marks_nothing_unreadable() {
     }
     let error = account
         .dav
-        .fetch::<Calendar>(&account.at, &changes.changed)
+        .fetch::<Calendar>(&account.at, &changes.changed, &[], jiff::Timestamp::now())
         .await
         .unwrap_err();
     assert_eq!(error, DavError::Server(500));
@@ -669,7 +669,7 @@ async fn contacts_come_the_same_way() {
         .unwrap();
     let fetched = account
         .dav
-        .fetch::<Contact>(&account.at, &changes.changed)
+        .fetch::<Contact>(&account.at, &changes.changed, &[], jiff::Timestamp::now())
         .await
         .unwrap();
     assert_eq!(fetched.items.len(), 2);
@@ -677,7 +677,7 @@ async fn contacts_come_the_same_way() {
     // The one kind is never read as the other.
     let error = account
         .dav
-        .fetch::<Calendar>(&account.at, &changes.changed)
+        .fetch::<Calendar>(&account.at, &changes.changed, &[], jiff::Timestamp::now())
         .await
         .unwrap_err();
     assert_eq!(error, DavError::Unsupported);

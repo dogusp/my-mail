@@ -39,7 +39,7 @@ impl Member {
                 .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
         };
         if is(URN) || !value.contains(':') {
-            Self::Card(without_urn(value).to_owned())
+            Self::Card(identity(value))
         } else if is("mailto:") {
             Self::Mailbox(value[7..].to_owned())
         } else {
@@ -57,10 +57,26 @@ impl Member {
 }
 
 /// A name without `urn:uuid:`, which some write before it and some do not.
-pub(super) fn without_urn(uid: &str) -> &str {
+fn without_urn(uid: &str) -> &str {
     match uid.get(..URN.len()) {
         Some(start) if start.eq_ignore_ascii_case(URN) => &uid[URN.len()..],
         _ => uid,
+    }
+}
+
+/// A name as names are compared. A UUID is the same in large and small letters (RFC 9562 4), and one program writes it in small
+/// ones into a group where another has large ones in the card.
+pub(super) fn identity(uid: &str) -> String {
+    let uid = without_urn(uid.trim());
+    let is_uuid = uid.len() == 36
+        && uid.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        });
+    if is_uuid {
+        uid.to_ascii_lowercase()
+    } else {
+        uid.to_owned()
     }
 }
 

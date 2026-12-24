@@ -2,10 +2,9 @@
 
 use jiff::tz::{TimeZone, TimeZoneDatabase};
 use my_mail_graph::WallTime;
-use my_mail_model::Timestamp;
+use my_mail_model::{Timestamp, iana_zone};
 
 use super::view::{LocalMinute, Zone};
-use super::windows_zones;
 
 /// How many zones are offered at a time.
 const MOST: usize = 20;
@@ -27,7 +26,8 @@ const AREAS: &[&str] = &[
 
 /// The zone called `name`, by IANA or by Windows, and its IANA name.
 pub(super) fn known(name: &str) -> Option<(String, TimeZone)> {
-    let name = windows_zones::iana(name).unwrap_or(match name {
+    let name = iana_zone(name).unwrap_or(match name {
+        "UTC" => "Etc/UTC",
         "tzone://Microsoft/Utc" => "UTC",
         name => name,
     });
@@ -75,6 +75,15 @@ pub(super) fn of_clock(minute: LocalMinute, zone: &TimeZone) -> Option<Timestamp
     Some(Timestamp::from_unix_millis(
         moment.timestamp().as_millisecond(),
     ))
+}
+
+/// What the clocks of the zone `to` say when those of `from` say `minute`.
+pub(super) fn moved(minute: LocalMinute, from: &str, to: &str) -> Option<LocalMinute> {
+    if from == to {
+        return Some(minute);
+    }
+    let ((_, from), (_, to)) = (known(from)?, known(to)?);
+    on_clock(of_clock(minute, &from)?, &to)
 }
 
 /// Finds zones for `text` in `database`: those whose city starts with it first, then those with a word

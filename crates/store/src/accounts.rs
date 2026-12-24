@@ -9,20 +9,23 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::str::FromStr;
 
 use my_mail_model::{
-    Account, AccountId, AccountKind, AppRegistration, ClaimedAddress, DisplayName, EmailAddress,
-    IdentityKey, NewAccount, Timestamp,
+    Account, AccountId, AccountKind, AppRegistration, ClaimedAddress, ConfirmedFolders,
+    DisplayName, EmailAddress, Identity, IdentityKey, IdentityProvider, MailAccess, NewAccess,
+    NewAccount, ParseIdentityError, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use tracing::warn;
 
-use crate::StoreError;
+use crate::{StoreError, dav_servers, providers, roles};
 
 const TABLE: &str = "accounts";
 
 const SELECT: &str = "SELECT id, kind, tenant_id, object_id, address, display_name, \
-     registration_client_id, registration_tenant_id, added_at, position, removal_pending \
-     FROM accounts";
+     registration_client_id, registration_tenant_id, added_at, position, removal_pending, \
+     provider, identity, access FROM accounts";
 
 /// The order the list is read in. Positions are unique; the rest only makes the order total
 /// should a hand-edited file ever repeat one.
@@ -31,9 +34,9 @@ const ORDER: &str = " ORDER BY position, added_at, id";
 /// An `accounts` row as SQLite returns it, before its values are checked.
 struct RawRow {
     id: String,
-    kind: String,
-    tenant_id: String,
-    object_id: String,
+    kind: Option<String>,
+    tenant_id: Option<String>,
+    object_id: Option<String>,
     address: String,
     display_name: String,
     registration_client_id: Option<String>,
@@ -41,6 +44,9 @@ struct RawRow {
     added_at: i64,
     position: i64,
     removal_pending: i64,
+    provider: String,
+    identity: Option<String>,
+    access: String,
 }
 
 impl RawRow {
@@ -57,7 +63,38 @@ impl RawRow {
             added_at: row.get(8)?,
             position: row.get(9)?,
             removal_pending: row.get(10)?,
+            provider: row.get(11)?,
+            identity: row.get(12)?,
+            access: row.get(13)?,
         })
+    }
+
+    /// Whether this version can say who this is. Microsoft's ids are looked at with the rest of the row.
+    fn is_readable(&self) -> bool {
+        self.provider == IdentityProvider::Microsoft.as_str() || self.other_identity().is_ok()
+    }
+
+    /// Who an account is that is not at Microsoft.
+    fn other_identity(&self) -> Result<Identity, ParseIdentityError> {
+        let key = self.identity.as_deref().unwrap_or_default();
+        Identity::from_parts(&self.provider, key)
+    }
+
+    /// Who an account at Microsoft is.
+    fn microsoft_identity(&self) -> Result<IdentityKey, &'static str> {
+        fn id<T: FromStr>(value: Option<&String>, column: &'static str) -> Result<T, &'static str> {
+            value.and_then(|text| text.parse().ok()).ok_or(column)
+        }
+        let identity = IdentityKey {
+            tenant_id: id(self.tenant_id.as_ref(), "tenant_id")?,
+            object_id: id(self.object_id.as_ref(), "object_id")?,
+        };
+        // The kind follows from the tenant; a row that says otherwise was not written by us.
+        if self.kind.as_deref() == kind_column(identity.kind()) {
+            Ok(identity)
+        } else {
+            Err("kind")
+        }
     }
 
     fn into_account(self, path: &Path) -> Result<Account, StoreError> {
@@ -66,6 +103,14 @@ impl RawRow {
             table: TABLE,
             column,
         };
+        let identity = if self.provider == IdentityProvider::Microsoft.as_str() {
+            self.microsoft_identity()
+                .map(Identity::from)
+                .map_err(invalid)?
+        } else {
+            self.other_identity().map_err(|_| invalid("identity"))?
+        };
+        let access = MailAccess::from_name(&self.access).ok_or_else(|| invalid("access"))?;
         let registration = match (self.registration_client_id, self.registration_tenant_id) {
             (None, None) => AppRegistration::MyMail,
             (Some(client_id), Some(tenant_id)) => AppRegistration::Organisation {
@@ -79,14 +124,6 @@ impl RawRow {
             (None, Some(_)) => return Err(invalid("registration_client_id")),
             (Some(_), None) => return Err(invalid("registration_tenant_id")),
         };
-        let identity = IdentityKey {
-            tenant_id: self.tenant_id.parse().map_err(|_| invalid("tenant_id"))?,
-            object_id: self.object_id.parse().map_err(|_| invalid("object_id"))?,
-        };
-        // The kind follows from the tenant; a row that says otherwise was not written by us.
-        if kind_from_column(&self.kind) != Some(identity.kind()) {
-            return Err(invalid("kind"));
-        }
         let removal_pending = match self.removal_pending {
             0 => false,
             1 => true,
@@ -98,6 +135,7 @@ impl RawRow {
             address: self.address.parse().map_err(|_| invalid("address"))?,
             display_name: DisplayName::new(&self.display_name),
             registration,
+            access,
             added_at: Timestamp::from_unix_millis(self.added_at),
             position: u32::try_from(self.position).map_err(|_| invalid("position"))?,
             removal_pending,
@@ -105,18 +143,12 @@ impl RawRow {
     }
 }
 
-fn kind_to_column(kind: AccountKind) -> &'static str {
+/// The word for the two kinds Microsoft has. The others follow from the identity and the address, and have none.
+fn kind_column(kind: AccountKind) -> Option<&'static str> {
     match kind {
-        AccountKind::WorkOrSchool => "work_or_school",
-        AccountKind::Personal => "personal",
-    }
-}
-
-fn kind_from_column(text: &str) -> Option<AccountKind> {
-    match text {
-        "work_or_school" => Some(AccountKind::WorkOrSchool),
-        "personal" => Some(AccountKind::Personal),
-        _ => None,
+        AccountKind::WorkOrSchool => Some("work_or_school"),
+        AccountKind::Personal => Some("personal"),
+        AccountKind::Gmail | AccountKind::GoogleWorkspace | AccountKind::MailServer => None,
     }
 }
 
@@ -130,7 +162,10 @@ fn registration_columns(registration: AppRegistration) -> (Option<String>, Optio
     }
 }
 
-/// Runs `write` with `synchronous = FULL` on the connection, then goes back to `NORMAL`: for what
+/// SQLite's number for `synchronous = FULL`. `NORMAL` is 1 and `EXTRA` 3.
+const FULL: i64 = 2;
+
+/// Runs `write` with at least `synchronous = FULL` on the connection, then goes back to what it had: for what
 /// nobody else can say again after a power cut. A `FULL` commit also flushes every commit before it.
 ///
 /// What the user did (a message moved, a time to snooze to) is only here until the server has it, and
@@ -140,21 +175,30 @@ fn registration_columns(registration: AppRegistration) -> (Option<String>, Optio
 /// WAL mode with `NORMAL`, a power cut may undo the last commits, which would separate the two: an
 /// account confirmed after its refresh token was saved could come back hidden, or a removal could
 /// come back after its keyring entry was deleted. `FULL` syncs the log at the commit, so what the
-/// caller was told is on the disk before it touches the keyring. A failure to go back to
-/// `NORMAL` is ignored: the connection then stays safer than needed, and the next durable write
-/// sets it again.
+/// caller was told is on the disk before it touches the keyring. Without a write-ahead log the connection has `EXTRA`
+/// already (`database::flush_as_needed`), and stays with it. A failure to go back is ignored: the connection then
+/// stays safer than needed.
 pub(crate) fn durably<T>(
     connection: &mut Connection,
     path: &Path,
     write: impl FnOnce(&mut Connection) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    connection
-        .pragma_update(None, "synchronous", "FULL")
-        .map_err(|error| StoreError::from_sqlite(path, error))?;
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let before: i64 = connection
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .map_err(sqlite)?;
+    let is_enough = before >= FULL;
+    if !is_enough {
+        connection
+            .pragma_update(None, "synchronous", FULL)
+            .map_err(sqlite)?;
+    }
     #[cfg(test)]
     record_synchronous(connection);
     let result = write(connection);
-    let _ = connection.pragma_update(None, "synchronous", "NORMAL");
+    if !is_enough {
+        let _ = connection.pragma_update(None, "synchronous", before);
+    }
     result
 }
 
@@ -181,7 +225,8 @@ fn write_transaction<'c>(
         .map_err(|error| StoreError::from_sqlite(path, error))
 }
 
-/// Every account, in the user's order.
+/// Every account, in the user's order. One this version cannot read ([`RawRow::is_readable`]) is left out and stays as
+/// it is, with its place and its mail: it must not take the others with it.
 pub(crate) fn list(connection: &Connection, path: &Path) -> Result<Vec<Account>, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let mut statement = connection
@@ -192,10 +237,32 @@ pub(crate) fn list(connection: &Connection, path: &Path) -> Result<Vec<Account>,
         .map_err(sqlite)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite)?;
-    rows.into_iter().map(|row| row.into_account(path)).collect()
+    let all = rows.len();
+    let readable: Vec<_> = rows.into_iter().filter(RawRow::is_readable).collect();
+    if readable.len() < all {
+        warn!(
+            count = all - readable.len(),
+            "accounts of a provider this version does not know are left out"
+        );
+    }
+    readable
+        .into_iter()
+        .map(|row| row.into_account(path))
+        .collect()
 }
 
-/// The account with `id`, if there is one.
+/// The ids of all accounts in order, also of those [`list`] leaves out: they have positions too.
+fn every_id(connection: &Connection, path: &Path) -> Result<Vec<AccountId>, StoreError> {
+    let db = crate::db::Db::new(connection, path);
+    db.all(&format!("SELECT id FROM accounts{ORDER}"), [], |row| {
+        row.get::<_, String>(0)
+    })?
+    .into_iter()
+    .map(|id| id.parse().map_err(|_| db.invalid(TABLE, "id")))
+    .collect()
+}
+
+/// The account with `id`, if there is one that [`list`] has.
 pub(crate) fn get(
     connection: &Connection,
     path: &Path,
@@ -208,6 +275,7 @@ pub(crate) fn get(
         .query_row([id.to_string()], RawRow::read)
         .optional()
         .map_err(sqlite)?
+        .filter(RawRow::is_readable)
         .map(|row| row.into_account(path))
         .transpose()
 }
@@ -239,16 +307,22 @@ fn insert(
 ) -> Result<Account, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let transaction = write_transaction(connection, path)?;
+    // One with a password is who its servers say, whatever else was given.
+    let identity = match (&new.identity, &new.access) {
+        (Identity::Mailbox(_), NewAccess::Imap { mail, .. }) => mail.mailbox().into(),
+        (identity, _) => identity.clone(),
+    };
+    let provider = identity.provider().as_str();
+    let ids = identity.microsoft();
+    let tenant_id = ids.map(|ids| ids.tenant_id.to_string());
+    let object_id = ids.map(|ids| ids.object_id.to_string());
+    let key = ids.is_none().then(|| identity.key());
     let existing: Option<String> = transaction
-        .prepare_cached("SELECT id FROM accounts WHERE tenant_id = ?1 AND object_id = ?2")
-        .map_err(sqlite)?
-        .query_row(
-            params![
-                new.identity.tenant_id.to_string(),
-                new.identity.object_id.to_string()
-            ],
-            |row| row.get(0),
+        .prepare_cached(
+            "SELECT id FROM accounts WHERE provider = ?1 AND identity IS ?2 AND tenant_id IS ?3 AND object_id IS ?4",
         )
+        .map_err(sqlite)?
+        .query_row(params![provider, key, tenant_id, object_id], |row| row.get(0))
         .optional()
         .map_err(sqlite)?;
     if let Some(existing) = existing {
@@ -271,10 +345,11 @@ fn insert(
     })?;
     let account = Account {
         id: AccountId::random(),
-        identity: new.identity,
+        identity,
         address: new.address,
         display_name: new.display_name,
         registration: new.registration,
+        access: new.access.access(),
         added_at,
         position,
         removal_pending: pending,
@@ -284,14 +359,15 @@ fn insert(
         .prepare_cached(
             "INSERT INTO accounts (id, kind, tenant_id, object_id, address, display_name, \
              registration_client_id, registration_tenant_id, added_at, position, \
-             removal_pending) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             removal_pending, provider, identity, access) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )
         .map_err(sqlite)?
         .execute(params![
             account.id.to_string(),
-            kind_to_column(account.kind()),
-            account.identity.tenant_id.to_string(),
-            account.identity.object_id.to_string(),
+            kind_column(account.kind()),
+            tenant_id,
+            object_id,
             account.address.as_str(),
             account.display_name.as_str(),
             client_id,
@@ -299,8 +375,28 @@ fn insert(
             account.added_at.unix_millis(),
             account.position,
             i64::from(account.removal_pending),
+            provider,
+            key,
+            account.access.as_str(),
         ])
         .map_err(sqlite)?;
+    let db = crate::db::Db::new(&transaction, path);
+    if let NewAccess::Imap { mail, dav } = &new.access {
+        providers::write_servers(db, account.id, mail)?;
+        if let Some(capabilities) = &new.capabilities {
+            providers::write_capabilities(db, account.id, capabilities)?;
+        }
+        // Last: whether it has a calendar and contacts follows from these servers alone.
+        dav_servers::write(db, account.id, dav)?;
+    } else if let Some(capabilities) = &new.capabilities {
+        providers::write_capabilities(db, account.id, capabilities)?;
+    }
+    if !new.permissions.is_empty() {
+        providers::write_permissions(db, account.id, &new.permissions)?;
+    }
+    if new.folders != ConfirmedFolders::default() {
+        roles::write(db, account.id, &new.folders)?;
+    }
     insert_address(&transaction, path, account.id, &account.address)?;
     transaction.commit().map_err(sqlite)?;
     Ok(account)
@@ -451,7 +547,8 @@ pub(crate) fn set_sorts_focused(
     Ok(())
 }
 
-/// Puts the accounts in the order of `order`, which must name every account exactly once.
+/// Puts the accounts in the order of `order`, which must name every account of [`list`] exactly once. Those it leaves out
+/// come after them, in the order they had.
 pub(crate) fn reorder(
     connection: &mut Connection,
     path: &Path,
@@ -467,7 +564,13 @@ pub(crate) fn reorder(
     if wanted.len() != order.len() || wanted != current {
         return Err(StoreError::OrderMismatch);
     }
-    set_positions(&transaction, path, order)?;
+    let mut all = order.to_vec();
+    all.extend(
+        every_id(&transaction, path)?
+            .into_iter()
+            .filter(|id| !wanted.contains(id)),
+    );
+    set_positions(&transaction, path, &all)?;
     let accounts = list(&transaction, path)?;
     transaction.commit().map_err(sqlite)?;
     Ok(accounts)
@@ -492,10 +595,7 @@ fn delete(connection: &mut Connection, path: &Path, id: AccountId) -> Result<Acc
         .map_err(sqlite)?
         .execute([id.to_string()])
         .map_err(sqlite)?;
-    let remaining: Vec<AccountId> = list(&transaction, path)?
-        .into_iter()
-        .map(|account| account.id)
-        .collect();
+    let remaining = every_id(&transaction, path)?;
     set_positions(&transaction, path, &remaining)?;
     transaction.commit().map_err(sqlite)?;
     Ok(removed)
@@ -559,9 +659,13 @@ fn set_positions(
 
 #[cfg(test)]
 mod tests {
-    use my_mail_model::{ClientId, EmailAddress, ObjectId, TenantId};
+    use my_mail_model::{
+        Capabilities, ClientId, DavOrigin, DavServer, DavServers, EmailAddress, FolderRole,
+        MailboxLogin, ObjectId, Origin, Permissions, ServerId, TenantId,
+    };
 
     use super::*;
+    use crate::providers::tests::some_servers;
     use crate::schema;
 
     const PATH: &str = "/data/my-mail/mail.db";
@@ -575,15 +679,15 @@ mod tests {
     fn new_account(object: u8) -> NewAccount {
         let mut bytes = [0x11; 16];
         bytes[15] = object;
-        NewAccount {
-            identity: IdentityKey {
+        NewAccount::microsoft(
+            IdentityKey {
                 tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
                 object_id: ObjectId::from_bytes(bytes).unwrap(),
             },
-            address: format!("user{object}@example.com").parse().unwrap(),
-            display_name: DisplayName::new(&format!("User {object}")),
-            registration: AppRegistration::MyMail,
-        }
+            format!("user{object}@example.com").parse().unwrap(),
+            DisplayName::new(&format!("User {object}")),
+            AppRegistration::MyMail,
+        )
     }
 
     fn path() -> &'static Path {
@@ -592,18 +696,30 @@ mod tests {
 
     #[test]
     fn kinds_have_stable_names() {
-        for kind in [AccountKind::WorkOrSchool, AccountKind::Personal] {
-            assert_eq!(kind_from_column(kind_to_column(kind)), Some(kind));
+        assert_eq!(
+            kind_column(AccountKind::WorkOrSchool),
+            Some("work_or_school")
+        );
+        assert_eq!(kind_column(AccountKind::Personal), Some("personal"));
+        for other in [
+            AccountKind::Gmail,
+            AccountKind::GoogleWorkspace,
+            AccountKind::MailServer,
+        ] {
+            assert_eq!(kind_column(other), None);
         }
-        assert_eq!(kind_from_column("Personal"), None);
-        assert_eq!(kind_from_column(""), None);
     }
 
     #[test]
     fn every_field_is_stored_and_read_back() {
         let mut connection = database();
         let mut new = new_account(1);
-        new.identity.tenant_id = TenantId::PERSONAL_ACCOUNTS;
+        let key = *new.identity.microsoft().unwrap();
+        new.identity = IdentityKey {
+            tenant_id: TenantId::PERSONAL_ACCOUNTS,
+            ..key
+        }
+        .into();
         new.registration = AppRegistration::Organisation {
             client_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
                 .parse::<ClientId>()
@@ -635,11 +751,189 @@ mod tests {
         assert_eq!(list(&connection, path()).unwrap(), [added]);
     }
 
+    /// An account with a password, whose servers have calendars beside them, and all that can be known when it is added.
+    fn mailbox_account(login: &str) -> NewAccount {
+        let mail = some_servers(login, Origin::Dns);
+        let calendars = DavServer::new("https://dav.example.com/", "ann", DavOrigin::Dns).unwrap();
+        NewAccount {
+            identity: mail.mailbox().into(),
+            access: NewAccess::Imap {
+                mail: Box::new(mail),
+                dav: Box::new(DavServers {
+                    calendars: Some(calendars),
+                    contacts: None,
+                }),
+            },
+            capabilities: Some(Capabilities {
+                push: true,
+                // Not for the mail server to say.
+                contacts: true,
+                ..Capabilities::of(MailAccess::Imap)
+            }),
+            permissions: Permissions::new("one two"),
+            folders: ConfirmedFolders::new([(
+                FolderRole::SentItems,
+                "Gesendet".parse::<ServerId>().unwrap(),
+            )])
+            .unwrap(),
+            ..new_account(1)
+        }
+    }
+
+    #[test]
+    fn an_account_of_another_provider_is_filed_with_everything_at_once() {
+        let mut connection = database();
+        let new = mailbox_account("ann");
+        let added = add(&mut connection, path(), new.clone(), Timestamp::now(), true).unwrap();
+        assert_eq!(added.kind(), AccountKind::MailServer);
+        assert_eq!(
+            (&added.identity, added.access),
+            (&new.identity, MailAccess::Imap)
+        );
+        assert_eq!(
+            list(&connection, path()).unwrap(),
+            std::slice::from_ref(&added)
+        );
+        let NewAccess::Imap { mail, dav } = new.access else {
+            unreachable!()
+        };
+        let db = crate::db::Db::new(&connection, path());
+        assert_eq!(providers::servers(db, added.id).unwrap(), Some(*mail));
+        assert_eq!(dav_servers::read(db, added.id).unwrap(), *dav);
+        let can = providers::capabilities(db, added.id).unwrap();
+        assert!(can.push && can.calendar && !can.contacts, "{can:?}");
+        assert_eq!(
+            providers::permissions(db, added.id).unwrap(),
+            new.permissions
+        );
+        assert_eq!(roles::read(db, added.id).unwrap(), new.folders);
+        // It goes with everything too.
+        assert_eq!(remove(&mut connection, path(), added.id).unwrap(), added);
+        for table in [
+            "account_servers",
+            "account_dav_servers",
+            "account_capabilities",
+            "account_permissions",
+            "confirmed_folders",
+        ] {
+            let left: i64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(left, 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn a_google_account_is_known_by_its_id_whichever_way_it_is_reached() {
+        let mut connection = database();
+        let google = |subject: &str, access| NewAccount {
+            identity: Identity::Google(subject.parse().unwrap()),
+            address: "ann@gmail.com".parse().unwrap(),
+            access,
+            ..new_account(1)
+        };
+        let imap = NewAccess::Imap {
+            mail: Box::new(some_servers("ann", Origin::Table)),
+            dav: Box::default(),
+        };
+        let now = Timestamp::now;
+        let first = add(
+            &mut connection,
+            path(),
+            google("1", NewAccess::Gmail),
+            now(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (first.kind(), first.access),
+            (AccountKind::Gmail, MailAccess::Gmail)
+        );
+        let second = add(
+            &mut connection,
+            path(),
+            google("2", imap.clone()),
+            now(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(second.identity, Identity::Google("2".parse().unwrap()));
+        assert_eq!(second.access, MailAccess::Imap);
+        assert_eq!(list(&connection, path()).unwrap(), [first.clone(), second]);
+        let error = add(&mut connection, path(), google("1", imap), now(), false).unwrap_err();
+        assert!(matches!(error, StoreError::AlreadyAdded { existing } if existing == first.id));
+    }
+
+    #[test]
+    fn a_mailbox_is_who_its_servers_say_and_is_there_once() {
+        let mut connection = database();
+        let first = add(
+            &mut connection,
+            path(),
+            mailbox_account("ann"),
+            Timestamp::now(),
+            false,
+        )
+        .unwrap();
+        let mut again = mailbox_account("ann");
+        again.identity = MailboxLogin::new("other.example.com", "somebody")
+            .unwrap()
+            .into();
+        let error = add(&mut connection, path(), again, Timestamp::now(), false).unwrap_err();
+        assert!(matches!(error, StoreError::AlreadyAdded { existing } if existing == first.id));
+        let other = add(
+            &mut connection,
+            path(),
+            mailbox_account("Ann"),
+            Timestamp::now(),
+            false,
+        )
+        .unwrap();
+        assert_ne!(other.identity, first.identity);
+    }
+
+    #[test]
+    fn an_account_that_cannot_be_filed_whole_is_not_filed_at_all() {
+        let mut connection = database();
+        // Servers are of no use to who is at Microsoft, and the table says so.
+        let mut mixed = mailbox_account("ann");
+        mixed.identity = new_account(1).identity;
+        add(&mut connection, path(), mixed, Timestamp::now(), false).unwrap_err();
+        // An organisation's registration with Microsoft is no way to sign in to Google.
+        let mut registered = mailbox_account("ann");
+        registered.registration = AppRegistration::Organisation {
+            client_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".parse().unwrap(),
+            tenant_id: "99999999-8888-4777-8666-555555555555".parse().unwrap(),
+        };
+        add(&mut connection, path(), registered, Timestamp::now(), false).unwrap_err();
+        // And one whose last part fails leaves nothing of the first.
+        connection
+            .execute_batch("CREATE TEMP TRIGGER stop BEFORE INSERT ON main.confirmed_folders BEGIN SELECT RAISE(ABORT, 'no'); END")
+            .unwrap();
+        add(
+            &mut connection,
+            path(),
+            mailbox_account("ann"),
+            Timestamp::now(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(list(&connection, path()).unwrap().len(), 0);
+        let servers: i64 = connection
+            .query_row("SELECT count(*) FROM account_servers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(servers, 0);
+    }
+
     /// Writes a row directly, bypassing the checks of `add`, as a hand-edited file would.
     fn insert_raw(connection: &Connection, column: &str, value: &dyn rusqlite::ToSql) {
         connection
             .execute(
-                "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
+                "INSERT INTO accounts (id, kind, tenant_id, object_id, address, display_name, registration_client_id, \
+                 registration_tenant_id, added_at, position, removal_pending, sorts_focused) \
+                 VALUES ('00000000-0000-4000-8000-000000000001', \
                  'work_or_school', '11111111-2222-4333-8444-555555555555', \
                  '11111111-2222-4333-8444-555555555556', 'user@example.com', 'User', NULL, NULL, \
                  0, 0, 0, 1)",
@@ -657,7 +951,7 @@ mod tests {
     #[test]
     fn values_my_mail_never_writes_are_invalid_rows() {
         let guid_like = "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz";
-        let cases: [(&str, &dyn rusqlite::ToSql); 12] = [
+        let cases: [(&str, &dyn rusqlite::ToSql); 13] = [
             ("id", &guid_like),
             ("kind", &"robot"),
             // A kind the tenant contradicts.
@@ -666,6 +960,7 @@ mod tests {
             ("removal_pending", &-1_i64),
             ("tenant_id", &guid_like),
             ("object_id", &guid_like),
+            ("object_id", &rusqlite::types::Null),
             ("address", &"not an address"),
             ("position", &-1_i64),
             ("registration_client_id", &guid_like),
@@ -698,6 +993,65 @@ mod tests {
             );
             assert!(error.suggests_moving_aside());
         }
+    }
+
+    #[test]
+    fn an_account_this_version_cannot_read_takes_no_other_with_it() {
+        let mut connection = database();
+        let added = |connection: &mut Connection, number| {
+            add(
+                connection,
+                path(),
+                new_account(number),
+                Timestamp::from_unix_millis(0),
+                false,
+            )
+            .unwrap()
+        };
+        let first = added(&mut connection, 1);
+        let unknown = AccountId::random();
+        connection
+            .execute(
+                "INSERT INTO accounts (id, address, display_name, added_at, position, provider, identity, access) \
+                 VALUES (?1, 'me@example.com', '', 0, 1, 'mail_server', 'no server', 'imap')",
+                [unknown.to_string()],
+            )
+            .unwrap();
+        // One that is added takes no place that is taken.
+        let last = added(&mut connection, 2);
+        assert_eq!(last.position, 2);
+        assert_eq!(
+            list(&connection, path()).unwrap(),
+            [first.clone(), last.clone()]
+        );
+        assert_eq!(get(&connection, path(), unknown).unwrap(), None);
+        let error = remove(&mut connection, path(), unknown).unwrap_err();
+        assert!(matches!(error, StoreError::NotFound { id } if id == unknown));
+        assert!(!error.suggests_moving_aside());
+
+        // The order is of those the user sees, and the other keeps a place of its own.
+        let places = |connection: &Connection| {
+            let mut statement = connection
+                .prepare("SELECT id FROM accounts ORDER BY position, id")
+                .unwrap();
+            let ids = statement.query_map([], |row| row.get::<_, String>(0));
+            ids.unwrap().map(Result::unwrap).collect::<Vec<_>>()
+        };
+        reorder(&mut connection, path(), &[last.id, first.id]).unwrap();
+        let expected = [last.id, first.id, unknown].map(|id| id.to_string());
+        assert_eq!(places(&connection), expected);
+        let error = reorder(&mut connection, path(), &[last.id, first.id, unknown]).unwrap_err();
+        assert!(matches!(error, StoreError::OrderMismatch));
+        remove(&mut connection, path(), last.id).unwrap();
+        assert_eq!(places(&connection), expected[1..]);
+        let numbers: Vec<i64> = connection
+            .prepare("SELECT position FROM accounts ORDER BY position")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(numbers, [0, 1]);
     }
 
     #[test]
@@ -809,6 +1163,23 @@ mod tests {
     }
 
     #[test]
+    fn a_durable_write_is_never_a_step_down_and_leaves_things_as_they_were() {
+        let mut connection = database();
+        // OFF, NORMAL, FULL, EXTRA.
+        for (before, during) in [(0, 2), (1, 2), (2, 2), (3, 3)] {
+            connection
+                .pragma_update(None, "synchronous", before)
+                .unwrap();
+            durably(&mut connection, path(), |_| Ok(())).unwrap();
+            assert_eq!(SYNCHRONOUS.with(std::cell::Cell::take), Some(during));
+            let after: i64 = connection
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
     fn removal_pending_of_an_unknown_account_is_not_found() {
         let mut connection = database();
         let id = AccountId::random();
@@ -843,7 +1214,8 @@ mod tests {
         new.identity = IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: "11111111-2222-4333-8444-555555555556".parse().unwrap(),
-        };
+        }
+        .into();
         let error = add(&mut connection, path(), new, Timestamp::now(), false).unwrap_err();
         assert!(
             matches!(error, StoreError::InvalidRow { column: "id", .. }),

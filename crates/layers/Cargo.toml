@@ -18,6 +18,8 @@ tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
+# In a test build it reaches only this computer (`crates/core/tests/guard.rs`).
+my-mail-trust = { workspace = true, features = ["test-endpoints"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

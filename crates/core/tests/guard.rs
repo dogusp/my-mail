@@ -12,7 +12,7 @@ use std::process::Command;
 use serde_json::Value;
 
 /// The crates that make requests; their `test-endpoints` feature builds the guard in.
-const CLIENTS: [&str; 9] = [
+const CLIENTS: [&str; 12] = [
     "my-mail-auth",
     "my-mail-graph",
     "my-mail-gmail",
@@ -22,6 +22,9 @@ const CLIENTS: [&str; 9] = [
     "my-mail-smtp",
     "my-mail-discover",
     "my-mail-dav",
+    "my-mail-provider",
+    "my-mail-pictures",
+    "my-mail-trust",
 ];
 
 fn workspace() -> PathBuf {
@@ -115,7 +118,9 @@ fn no_file_sends_requests_around_the_guard() {
             continue;
         }
         let text = fs::read_to_string(&path).unwrap();
-        if !text.contains("reqwest::Client") && !text.contains("reqwest::get") {
+        // Named in full or brought in by a `use`.
+        let builds = text.contains("reqwest") && text.contains("Client::builder()");
+        if !builds && !text.contains("reqwest::Client") && !text.contains("reqwest::get") {
             continue;
         }
         clients += 1;
@@ -129,4 +134,64 @@ fn no_file_sends_requests_around_the_guard() {
         );
     }
     assert!(clients >= 8, "the clients were found: {clients}");
+}
+
+/// Whether a name is looked up or a connection made outside of the tests' own code: such a file asks the guard first.
+#[test]
+fn no_file_looks_up_or_connects_around_the_guard() {
+    let mut files = Vec::new();
+    for directory in ["crates", "app"] {
+        rust_files(&workspace().join(directory), &mut files);
+    }
+    let mut found = 0;
+    for path in files {
+        let shown = path.display().to_string().replace('\\', "/");
+        // Tests and the fakes they start speak to ports they opened themselves.
+        if !shown.contains("/src/") || shown.contains("/tests/") || shown.contains("/fake") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let code = text.split("\nmod tests {").next().unwrap();
+        for (way, guard) in [
+            ("lookup_host(", "guard::local_name("),
+            ("builder_tokio()", "guard::no_system_dns("),
+            ("TcpStream::connect(", "guard::local_address("),
+        ] {
+            let ways = code.matches(way).count();
+            found += ways;
+            assert!(
+                code.matches(guard).count() >= ways,
+                "{shown}: `{way}` without `{guard}`"
+            );
+        }
+    }
+    assert!(found >= 8, "the places were found: {found}");
+}
+
+/// The crates whose tests reach servers through others build every client below them with the guard.
+#[test]
+fn core_and_app_build_every_client_with_the_guard() {
+    let metadata = metadata();
+    let packages = metadata["packages"].as_array().unwrap();
+    for name in ["my-mail-core", "my-mail"] {
+        let package = packages.iter().find(|package| package["name"] == name);
+        let dependencies = package.unwrap()["dependencies"].as_array().unwrap();
+        for client in [
+            "my-mail-auth",
+            "my-mail-graph",
+            "my-mail-gmail",
+            "my-mail-google",
+            "my-mail-discover",
+            "my-mail-dav",
+        ] {
+            assert!(
+                dependencies.iter().any(|dependency| {
+                    dependency["name"] == client
+                        && dependency["kind"] == "dev"
+                        && names(&dependency["features"]).contains(&"test-endpoints")
+                }),
+                "{name} builds {client} without the guard"
+            );
+        }
+    }
 }

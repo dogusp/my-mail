@@ -8,6 +8,9 @@
 //! Which version is written is the one that was read: Apple's and Google's servers take only 3.0. Cards in 2.1,
 //! which Outlook and older phones export, are read and become 3.0.
 //!
+//! Of what a card can say several times, such as notes, the first is shown and changed. The others stay as they are written and
+//! are read by themselves ([`Contact::other_notes`] and its like).
+//!
 //! **Pictures are not looked at.** They stay where they are; [`Contact::picture`] says that there is one.
 
 mod date;
@@ -15,6 +18,7 @@ mod group;
 mod label;
 mod list;
 mod old;
+mod several;
 mod version;
 
 use jiff::Timestamp;
@@ -183,7 +187,7 @@ impl Contact {
     #[must_use]
     pub fn to_text(&self) -> String {
         let mut card = self.clone();
-        if card.component.text("FN").is_none() {
+        if card.full_name().is_empty() {
             // It must not be empty; what it is shown as is what others would write.
             let name = card.display_name();
             card.component.set(Property::text("FN", &name));
@@ -203,11 +207,11 @@ impl Contact {
         CardVersion::of(&self.component)
     }
 
-    /// The name it has at its server and in groups, without `urn:uuid:`; empty for none.
+    /// The name it has at its server and in groups, without `urn:uuid:` and a UUID in small letters; empty for none.
     #[must_use]
     pub fn uid(&self) -> String {
         let uid = self.component.text("UID").unwrap_or_default();
-        group::without_urn(uid.trim()).to_owned()
+        group::identity(&uid)
     }
 
     /// When it last changed.
@@ -233,11 +237,7 @@ impl Contact {
     /// The name as it is to be shown (`FN`); empty where the card has none.
     #[must_use]
     pub fn full_name(&self) -> String {
-        self.component
-            .text("FN")
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
+        self.shown("FN").trim().to_owned()
     }
 
     /// The name in its parts.
@@ -279,47 +279,30 @@ impl Contact {
     /// Names it. The name that is shown is written as the parts say it.
     pub fn set_name(&mut self, name: &Name) {
         if self.name() != *name {
-            let parts = [
-                &name.family,
-                &name.given,
-                &name.middle,
-                &name.prefix,
-                &name.suffix,
-            ];
-            let parts: Vec<String> = parts.iter().map(|part| text::escape(part)).collect();
+            self.write_name(name);
             // How the old one is sorted does not hold for the new one.
-            self.component.set(Property::raw("N", parts.join(";")));
             self.component.remove("SORT-STRING");
-            self.component.set(Property::text("FN", &name.full()));
+            self.write_full_name(&name.full());
         }
     }
 
     /// Sets the name that is shown alone: that of a group, or of a company.
     pub fn set_full_name(&mut self, name: &str) {
         if self.full_name() != name {
-            self.component.set(Property::text("FN", name));
+            self.write_full_name(name);
         }
     }
 
     /// What friends call them; the first where there are more.
     #[must_use]
     pub fn nickname(&self) -> String {
-        self.component
-            .property("NICKNAME")
-            .and_then(|property| text::list(property.value()).next())
-            .unwrap_or_default()
+        self.nicknames().next().unwrap_or_default()
     }
 
     /// The company, and the department in it.
     #[must_use]
     pub fn company(&self) -> (String, String) {
-        let Some(property) = self.component.property("ORG") else {
-            return Default::default();
-        };
-        let mut parts = text::split(property.value(), ';').map(|part| text::unescape(part.trim()));
-        let company = parts.next().unwrap_or_default();
-        let departments: Vec<String> = parts.filter(|part| !part.is_empty()).collect();
-        (company, departments.join(", "))
+        self.companies().next().unwrap_or_default()
     }
 
     /// Says for whom they work.
@@ -327,57 +310,36 @@ impl Contact {
         if self.company() == (company.to_owned(), department.to_owned()) {
             return;
         }
-        if company.is_empty() && department.is_empty() {
-            self.component.remove("ORG");
-            return;
-        }
-        let mut value = text::escape(company);
-        if !department.is_empty() {
-            value.push(';');
-            value.push_str(&text::escape(department));
-        }
-        self.component.set(Property::raw("ORG", value));
+        self.write_company(company, department);
     }
 
     /// What they are there.
     #[must_use]
     pub fn title(&self) -> String {
-        self.single("TITLE")
+        self.shown("TITLE")
     }
 
     /// Says what they are there.
     pub fn set_title(&mut self, title: &str) {
-        self.set_single("TITLE", title);
+        self.set_shown("TITLE", title);
     }
 
     /// Sets the nickname.
     pub fn set_nickname(&mut self, name: &str) {
         if self.nickname() != name {
-            self.set_single("NICKNAME", name);
+            self.write_nickname(name);
         }
     }
 
     /// What is written about them.
     #[must_use]
     pub fn note(&self) -> String {
-        self.single("NOTE")
+        self.shown("NOTE")
     }
 
     /// Writes about them.
     pub fn set_note(&mut self, note: &str) {
-        self.set_single("NOTE", note);
-    }
-
-    fn single(&self, name: &str) -> String {
-        self.component.text(name).unwrap_or_default()
-    }
-
-    fn set_single(&mut self, name: &str, text: &str) {
-        if text.is_empty() {
-            self.component.remove(name);
-        } else if self.single(name) != text {
-            self.component.set(Property::text(name, text));
-        }
+        self.set_shown("NOTE", note);
     }
 
     /// The names of the groups it is in, where a server keeps them so.

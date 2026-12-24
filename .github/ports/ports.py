@@ -98,15 +98,17 @@ def crates(name, *arguments):
     # One that was renamed must not keep Cargo from all the others.
     unknown = [package for package in packages if package not in known]
     packages = [package for package in packages if package in known]
-    features = ["--features", given["features"]] if "features" in given else []
-    chosen = [word for package in packages for word in ("-p", package)]
+    # `package/feature` is refused where that package is not asked for.
+    feature = given.get("features", "/").split("/")
+
+    def cargo(*first, chosen):
+        words = ["cargo", *first, *(word for package in chosen for word in ("-p", package))]
+        return words + (["--features", "/".join(feature)] if feature[0] in chosen else [])
 
     # Without the tests first: what only the tests need must not hide a fault of the crate.
-    part.run(["cargo", "build", "--locked", "--keep-going", *features, *chosen])
+    part.run(cargo("build", "--locked", "--keep-going", chosen=packages))
     _, text = part.run(
-        ["cargo", "build", "--locked", "--keep-going", "--tests", "--message-format=json-render-diagnostics"]
-        + features
-        + chosen,
+        cargo("build", "--locked", "--keep-going", "--tests", "--message-format=json-render-diagnostics", chosen=packages),
         catch=True,
     )
     built = defaultdict(set)
@@ -128,18 +130,18 @@ def crates(name, *arguments):
         elif there:
             some[package] = sorted(name for _, name in targets - there)
             flags = [("--lib",) if kind == "lib" else (f"--{kind}", target) for kind, target in sorted(there)]
-            runs.append(["-p", package, *(word for flag in flags for word in flag)])
+            runs.append(([package], [word for flag in flags for word in flag]))
         else:
             none.append(package)
     if whole:
-        runs.insert(0, [word for package in whole for word in ("-p", package)])
+        runs.insert(0, (whole, []))
 
     good = not (some or none or unknown)
     ran = "built"
     if "no-run" not in given:
         ran = "built, tests run"
-        for run in runs:
-            code, _ = part.run(["cargo", "test", "--locked", "--no-fail-fast", *features, *run])
+        for some_packages, targets in runs:
+            code, _ = part.run(cargo("test", "--locked", "--no-fail-fast", chosen=some_packages) + targets)
             good = good and code == 0
     notes = [f"{ran}: {', '.join(whole)}"] if whole else []
     notes += [f"{package}: not built: {', '.join(missing)}" for package, missing in some.items()]
@@ -196,7 +198,12 @@ def shims(name, qt):
         # A module without a library is no framework.
         command += [f"-I{folder}" for folder in (qt / "include", *(qt / "include" / module for module in modules))]
     failed = []
-    files = sorted((ROOT / "app" / "shims").glob("*.cpp"))
+    # A shim of one system alone has its name at the end; crash.cpp is for those with signals.
+    others = {"win32": ("_linux", "_macos"), "darwin": ("_linux", "_windows")}[sys.platform]
+    files = sorted(
+        file for file in (ROOT / "app" / "shims").glob("*.cpp")
+        if not file.stem.endswith(others) and not (sys.platform == "win32" and file.stem == "crash")
+    )
     for file in files:
         code, _ = part.run([*command, file], env=env)
         if code:
@@ -254,14 +261,14 @@ CAUSES = [
     ("OpenSSL", r"openssl|libcrypto|libssl"),
     ("libclang or bindgen", r"libclang|bindgen"),
     ("A C or C++ header that is not there", r"C1083|file not found|No such file or directory"),
-    ("Linking", r"LNK\d+|linking with|Undefined symbols|ld: "),
+    ("Linking", r"LNK\d+|linking with|Undefined symbols|\bld: "),
     ("The compiler takes our C++ otherwise", r"error C\d+|\.(cpp|h)[:(]"),
 ]
 RUST = re.compile(r"^error(?:\[(E\d+)\])?: (.+)$")
 PLACE = re.compile(r"^\s*--> (.+?):(\d+):\d+$")
 CLANG = re.compile(r"([^\s:]+\.(?:c|cc|cpp|h|hpp|mm|S)):(\d+):\d+: (?:fatal )?error: (.+)$")
 CL = re.compile(r"([^\s(][^(]*\.(?:c|cc|cpp|h|hpp|asm))\((\d+)\): (?:fatal )?error (.+)$")
-LINK = re.compile(r"((?:fatal )?error LNK\d+: .+|Undefined symbols for .+|ld: (?!warning).+)$")
+LINK = re.compile(r"((?:fatal )?error LNK\d+: .+|Undefined symbols for .+|(?<![\w-])ld: (?!warning).+)$")
 TEST = re.compile(r"^test (.+?) \.\.\. FAILED$")
 SLOW = re.compile(r"^test (.+?) has been running for over")
 PANIC = re.compile(r"^thread '(.+?)'.* panicked at (.+?):(\d+):\d+:$")

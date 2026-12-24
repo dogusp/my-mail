@@ -288,11 +288,12 @@ async fn a_throttled_deletion_is_looked_at_again_before_it_is_sent_again() {
     let patient = RetryPolicy::new(4, Duration::from_secs(1), Duration::from_secs(60));
     let engine = Engine::start(Parts {
         account: bench.account,
-        graph: GraphClient::new(
+        mailbox: GraphClient::new(
             bench.fake.config().with_retry(patient),
             Arc::clone(&bench.tokens),
         )
-        .unwrap(),
+        .unwrap()
+        .into(),
         store: bench.store.clone(),
         network: bench.network.subscribe(),
         notices: sender,

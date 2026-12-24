@@ -1,6 +1,6 @@
 //! Lists of ids, page after page, and the inventory of a mailbox: what a full resync reads.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use my_mail_model::Timestamp;
 use serde_json::Value;
@@ -282,6 +282,26 @@ impl Inventory {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.is_complete
+    }
+
+    /// Every message with the labels it was listed under, the newest first: for a store that compares by itself. A label that is
+    /// not there is in doubt, as in [`Inventory::compare`].
+    #[must_use]
+    pub fn into_messages(self) -> Vec<(MessageId, Vec<LabelId>)> {
+        let mut labels: HashMap<MessageId, Vec<LabelId>> =
+            HashMap::with_capacity(self.messages.len());
+        for (label, messages) in self.by_label {
+            for id in messages {
+                labels.entry(id).or_default().push(label.clone());
+            }
+        }
+        self.messages
+            .into_iter()
+            .map(|listed| {
+                let labels = labels.remove(&listed.id).unwrap_or_default();
+                (listed.id, labels)
+            })
+            .collect()
     }
 
     /// Compares it with the messages that are stored and their labels. Labels the inventory was not
@@ -624,5 +644,15 @@ mod tests {
             [(id("a"), labels(&[SystemLabel::Inbox]))]
         );
         assert_eq!(difference.doubtful, Doubtful(vec![id("b"), id("x")]));
+        let inbox = vec![SystemLabel::Inbox.id()];
+        assert_eq!(
+            inventory.into_messages(),
+            [
+                (id("c"), inbox.clone()),
+                (id("b"), Vec::new()),
+                (id("a"), inbox.clone()),
+                (id("d"), inbox),
+            ]
+        );
     }
 }

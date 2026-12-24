@@ -29,8 +29,8 @@ use tokio::task::{AbortHandle, Id};
 use tokio::time::Instant;
 
 use super::courier::{
-    CheckEnd, Cleared, Courier, End, Found, Leave, Left, Other, Remedy, TextEnd, Thrown, Trouble,
-    later, new_key, outcome, throw_away,
+    CheckEnd, Cleared, Courier, Discarded, End, Found, Leave, Left, Other, Remedy, TextEnd, Thrown,
+    Trouble, later, new_key, outcome, throw_away,
 };
 use super::hub::{DISCARDED, Hub, Report, SAVED, SENT};
 use super::record::{Fields, graph_id, read_outbox, reason_of, reason_word, write_outbox};
@@ -122,9 +122,14 @@ pub(super) struct Parcel<M> {
     other: Option<Other>,
     /// When it is deleted on the server.
     discard_at: Option<Instant>,
+    /// It was thrown away, and there is something to say of it that nobody would see any more: my-mail is ending.
+    waits_for_start: bool,
+    /// What the user heard already of one that was thrown away, while the store refuses to delete it.
+    told_left: Option<Left>,
     /// Since when the server's copy of one that was thrown away is looked for, which may not be made yet.
     missing_since: Option<Instant>,
-    /// When it is written down once more that it is not to be sent, which the store refused.
+    /// When it is written down once more what became of it in the outbox, which the store refused. Without an `item`
+    /// that is that it was taken out again.
     unwritten: Option<Instant>,
     told: Option<Notice>,
 }
@@ -170,6 +175,8 @@ impl<M> Parcel<M> {
             partings: 0,
             other: None,
             discard_at: row.dropped.then(Instant::now),
+            waits_for_start: false,
+            told_left: None,
             missing_since: None,
             unwritten: None,
             told: None,
@@ -389,6 +396,22 @@ impl<M> Parcel<M> {
         files
     }
 
+    /// The pictures that a waiting message goes without, for its text does not show them: my-mail ended before they
+    /// were deleted. None when anything else is there that was not agreed to, which the user is asked about.
+    fn unused_pictures(&self) -> Vec<i64> {
+        let refused = self.refused_files();
+        let is_unused = |id: &i64| {
+            let file = self.row.files.iter().find(|file| file.id == *id);
+            let picture = file.and_then(|file| file.content_id.as_deref());
+            picture.is_some_and(|picture| !self.row.fields.contains(picture))
+        };
+        if refused.iter().all(is_unused) {
+            refused
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Whether the user did not want it to go along any more, or it is not with Microsoft.
     fn is_not_to_go(&self, file: &DraftFile) -> bool {
         file.server_id.is_none() || self.refused_files().contains(&file.id)
@@ -445,6 +468,10 @@ impl<M> Parcel<M> {
 
     /// What is noted when the store refuses to write down that it is not to be sent, or not with every file.
     fn notes(&self) -> Vec<String> {
+        if self.item.is_none() {
+            // It was taken out, and is a draft: after a restart it waits for the user, as one that was not sent.
+            return vec![reason_word(FailureReason::Refused).to_owned()];
+        }
         let Some(State::Failed(reason)) = self.item.map(|item| item.state()) else {
             return Vec::new();
         };
@@ -486,6 +513,7 @@ impl<M> Parcel<M> {
     /// Whether anything is left to do or to show.
     fn is_done(&self) -> bool {
         self.item.is_none()
+            && self.unwritten.is_none()
             && !self.row.dropped
             && self.job.is_none()
             && self.file.is_none()
@@ -706,7 +734,10 @@ impl<M: Mailbox> Hub<M> {
         if parcel.row.dropped {
             if parcel.file.is_some() {
                 parcel.stop_file();
-            } else if !is_paused && parcel.discard_at.is_none_or(|at| at <= now) {
+            } else if !is_paused
+                && !parcel.waits_for_start
+                && parcel.discard_at.is_none_or(|at| at <= now)
+            {
                 self.begin(id, What::Discard);
             }
             return;
@@ -758,19 +789,28 @@ impl<M: Mailbox> Hub<M> {
                 return;
             };
             parcel.item = Some(item);
+            let unwritten = parcel.unwritten;
             if self.write_item(id).await.is_ok() {
                 self.begin_with(id, What::Send(attempt), Some(*cleared));
             } else if let Some(parcel) = self.parcels.get_mut(&id) {
                 // Nothing goes out that is not written down.
                 parcel.item = Some(before);
+                parcel.unwritten = unwritten;
                 parcel.put_off(now, Some(STORE_AGAIN), &pauses);
             }
         }
     }
 
-    /// Writes down where a message of the outbox is.
+    /// Writes down where a message of the outbox is. What the store refuses is offered to it again until it takes it,
+    /// whoever asked; a caller that takes the state back on an error takes that back, too.
     async fn write_item(&mut self, id: DraftId) -> Result<(), Problem> {
         let Some(row) = self.parcels.get(&id).and_then(Parcel::outbox_row) else {
+            let parcel = self.parcels.get(&id);
+            let is_out =
+                parcel.is_some_and(|parcel| parcel.item.is_none() && parcel.unwritten.is_some());
+            if is_out {
+                self.take_out(id).await;
+            }
             return Ok(());
         };
         match self.store.write_outbox(id, row).await {
@@ -782,6 +822,9 @@ impl<M: Mailbox> Hub<M> {
             }
             Err(error) => {
                 tracing::error!(%error, "the outbox could not be written");
+                if let Some(parcel) = self.parcels.get_mut(&id) {
+                    parcel.unwritten = Some(Instant::now() + STORE_AGAIN);
+                }
                 Err(Problem::from_store(&error))
             }
         }
@@ -1086,28 +1129,7 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
             End::Looked(result) => self.look_ended(id, result, now).await,
-            End::Discarded(Ok((Left::SentBefore(next), _))) => {
-                self.sent_before(id, next, now).await;
-            }
-            End::Discarded(Ok((left, touched))) => {
-                self.lists_changed(touched);
-                let Some(parcel) = self.parcels.remove(&id) else {
-                    return;
-                };
-                match left {
-                    Left::Nothing | Left::SentBefore(_) => {}
-                    Left::Other(other) => self.emit(WritingEvent::Notice(Notice::OtherKept {
-                        draft: id,
-                        subject: parcel.fields.subject,
-                        was_sent: other.id.is_none(),
-                        changed_at: other.changed_at,
-                    })),
-                    Left::Sent => {
-                        self.wrote(account, SENT);
-                        self.emit(WritingEvent::Notice(Notice::Sent { draft: id }));
-                    }
-                }
-            }
+            End::Discarded(Ok(discarded)) => self.discarded(id, discarded, now).await,
             End::Discarded(Err(Trouble::NotMadeYet)) => {
                 let pauses = self.config.pauses;
                 if let Some(parcel) = self.parcels.get_mut(&id) {
@@ -1120,12 +1142,83 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
+    /// The draft was thrown away on the server. What the user has to hear is said before the last trace of it is
+    /// given up here, once. While my-mail ends there is no window to say it in: the trace stays, and the next start
+    /// looks again and says it.
+    async fn discarded(&mut self, id: DraftId, discarded: Discarded, now: Instant) {
+        let Discarded {
+            left,
+            touched,
+            gone,
+        } = discarded;
+        if let Some(touched) = touched {
+            self.lists_changed(touched);
+            self.parcels.remove(&id);
+            return;
+        }
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        let is_told = parcel.told_left.as_ref() == Some(&left);
+        if self.stop_at.is_some() && !is_told {
+            let is_in_outbox = match left {
+                Left::SentBefore(next) => {
+                    self.sent_before(id, next, true).await;
+                    self.was_sent_elsewhere(next)
+                }
+                _ => false,
+            };
+            let Some(parcel) = self.parcels.get_mut(&id) else {
+                return;
+            };
+            if !is_in_outbox {
+                parcel.waits_for_start = true;
+                return;
+            }
+            return self.finish_discard(id, gone, now).await;
+        }
+        let account = parcel.row.account;
+        let subject = parcel.fields.subject.clone();
+        parcel.told_left = Some(left.clone());
+        match left {
+            Left::SentBefore(next) => self.sent_before(id, next, is_told).await,
+            Left::Other(other) if !is_told => {
+                self.emit(WritingEvent::Notice(Notice::OtherKept {
+                    draft: id,
+                    subject,
+                    was_sent: other.id.is_none(),
+                    changed_at: other.changed_at,
+                }));
+            }
+            Left::Sent if !is_told => {
+                self.wrote(account, SENT);
+                self.emit(WritingEvent::Notice(Notice::Sent { draft: id }));
+            }
+            Left::Nothing | Left::Other(_) | Left::Sent => {}
+        }
+        self.finish_discard(id, gone, now).await;
+    }
+
+    async fn finish_discard(&mut self, id: DraftId, gone: Option<ServerId>, now: Instant) {
+        match self.store.finish_discard(id, gone).await {
+            Ok(touched) => {
+                self.lists_changed(touched);
+                self.parcels.remove(&id);
+            }
+            Err(error) => self.troubled(id, &Trouble::from(error), now).await,
+        }
+    }
+
+    /// Whether the outbox says that it was sent from another device.
+    fn was_sent_elsewhere(&self, id: DraftId) -> bool {
+        let item = self.parcels.get(&id).and_then(|parcel| parcel.item);
+        item.map(|item| item.state()) == Some(State::Failed(FailureReason::SentElsewhere))
+    }
+
     /// What was left behind of the draft `next` was sent from another device, and nobody is to get it twice unasked.
-    /// First `next` is kept from going, and only then the last trace of the other is given up.
-    async fn sent_before(&mut self, id: DraftId, next: DraftId, now: Instant) {
-        let item = self.parcels.get(&next).and_then(|parcel| parcel.item);
-        let is_known =
-            item.map(|item| item.state()) == Some(State::Failed(FailureReason::SentElsewhere));
+    /// `next` is kept from going. What there is to say of it alone is said once (`is_told`).
+    async fn sent_before(&mut self, id: DraftId, next: DraftId, is_told: bool) {
+        let is_known = self.was_sent_elsewhere(next);
         if self.is_waiting(next) {
             self.failed(next, FailureReason::SentElsewhere).await;
         } else if self.sending_window(next).is_some() {
@@ -1141,23 +1234,8 @@ impl<M: Mailbox> Hub<M> {
                 changed_at: None,
             }));
             self.send_no_more(next).await;
-        } else if !is_known {
+        } else if !is_known && !is_told {
             self.other_kept(id, true, None);
-        }
-        let on_server = self
-            .parcels
-            .get(&id)
-            .and_then(|parcel| parcel.row.server.clone());
-        match self
-            .store
-            .finish_discard(id, on_server.map(|copy| copy.id))
-            .await
-        {
-            Ok(touched) => {
-                self.lists_changed(touched);
-                self.parcels.remove(&id);
-            }
-            Err(error) => self.troubled(id, &Trouble::from(error), now).await,
         }
     }
 
@@ -1818,8 +1896,12 @@ impl<M: Mailbox> Hub<M> {
 
     // ----- The outbox -----
 
-    /// The user pressed Send, and the draft is stored.
-    pub(super) async fn put_in_outbox(&mut self, id: DraftId) -> Result<(), Problem> {
+    /// The user pressed Send, and the draft is stored. It goes without the files that are `unused`.
+    pub(super) async fn put_in_outbox(
+        &mut self,
+        id: DraftId,
+        unused: &[i64],
+    ) -> Result<(), Problem> {
         let undo = self.undo_window();
         let time_to_undo = self.time_to_undo(undo);
         if !self.withheld.is_prepared && self.is_restored {
@@ -1833,16 +1915,20 @@ impl<M: Mailbox> Hub<M> {
         let now = Timestamp::now();
         let item = OutboxItem::new(now, undo, waits);
         parcel.item = Some(item);
-        parcel.agreed = Some(parcel.row.as_it_is());
+        parcel.agreed = Some(parcel.agreed_without(unused));
         parcel.queued_at = now;
+        let unwritten = parcel.unwritten;
         parcel.quiet = false;
         parcel.looked = false;
         parcel.leave.sent = false;
         parcel.partings = 0;
         parcel.told = None;
+        #[cfg(test)]
+        self.config.outbox_gate.pass().await;
         if let Err(problem) = self.write_item(id).await {
             if let Some(parcel) = self.parcels.get_mut(&id) {
                 (parcel.item, parcel.agreed) = (None, None);
+                parcel.unwritten = unwritten;
             }
             return Err(problem);
         }
@@ -1852,6 +1938,58 @@ impl<M: Mailbox> Hub<M> {
                 .then(|| Instant::now() + time_to_undo);
         }
         Ok(())
+    }
+
+    /// Something came for a mail that was just put in the outbox: it is a draft again. What the store refuses is
+    /// offered to it again, and noted beside it until then.
+    pub(super) async fn take_out(&mut self, id: DraftId) {
+        let result = self.store.leave_outbox(id).await;
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        (parcel.item, parcel.agreed) = (None, None);
+        (parcel.hold, parcel.told) = (None, None);
+        parcel.unwritten = None;
+        if let Err(error) = result {
+            tracing::error!(%error, "a mail could not be taken out of the outbox again");
+            parcel.unwritten = Some(Instant::now() + STORE_AGAIN);
+            self.withhold().await;
+        }
+    }
+
+    /// The pictures `files` of a message that has just been put in the outbox are not in its text. They were not
+    /// agreed to, so it does not go with them whatever happens here.
+    pub(super) async fn leave_behind_unused(&mut self, id: DraftId, files: Vec<i64>) {
+        for file in &files {
+            self.stop_file(id, *file);
+        }
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        let (Some(mut item), Some(agreed)) = (parcel.item, parcel.agreed.clone()) else {
+            return;
+        };
+        // The time to undo begins when they are gone.
+        item.set_uploads_pending(true);
+        let row = write_outbox(&item, parcel.queued_at, agreed);
+        if let Err(error) = self.store.write_outbox_without(id, row, files).await {
+            tracing::error!(%error, "the unused pictures could not be taken out of a message");
+            return self.failed(id, FailureReason::NotAsAgreed).await;
+        }
+        (parcel.item, parcel.hold) = (Some(item), None);
+        self.reload(id).await;
+    }
+
+    /// The same for the messages that wait since before this start, when my-mail ended before it was done.
+    pub(super) async fn leave_behind_known(&mut self) {
+        let ids: Vec<_> = self.parcels.keys().copied().collect();
+        for id in ids {
+            let parcel = self.parcels.get(&id);
+            let files = parcel.map(Parcel::unused_pictures).unwrap_or_default();
+            if self.is_waiting(id) && !files.is_empty() {
+                self.leave_behind_unused(id, files).await;
+            }
+        }
     }
 
     /// The files `rows` of a message in the outbox were still being copied when my-mail ended.

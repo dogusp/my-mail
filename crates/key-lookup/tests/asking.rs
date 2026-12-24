@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use common::{Internet, Name, Page, header};
 use my_mail_key_lookup::{Place, Problem, Publication, Search};
 use my_mail_seal::Seals;
+use my_mail_seal::facts::{PgpKey, WhyWithdrawn, Withdrawn};
 use my_mail_seal::pgp::{Fingerprint, PublicKeys};
 
 const ADDRESS: &str = "Joe.Doe@Example.org";
@@ -276,6 +277,24 @@ fn key(name: &str) -> Vec<u8> {
     .concat()
 }
 
+/// What the helper would say of it.
+fn facts(public: &PublicKeys) -> PgpKey {
+    PgpKey {
+        name: public.names()[0].unwrap(),
+        names: vec![],
+        addresses: vec![],
+        made: 0,
+        ended: None,
+        withdrawn: None,
+        signs: true,
+        encrypts: true,
+        encrypts_until: None,
+        said: None,
+        is_unclear: false,
+        subkeys: vec![],
+    }
+}
+
 #[test]
 fn our_own_key_is_published_with_one_address() {
     within(60, async {
@@ -285,20 +304,20 @@ fn our_own_key_is_published_with_one_address() {
             &key("Joe <joe@example.net>")[9..],
         ];
         let public = PublicKeys::read(&names.concat()).unwrap();
-        let name = Fingerprint::V4([0xab; 20]);
+        let own = facts(&public);
+        let hex = own.name.to_string();
         let answer = |key: &str, address: &str, state: &str| {
             let text = format!(
                 "{{\"token\":\"t\",\"key_fpr\":\"{key}\",\"status\":{{\"{address}\":\"{state}\"}},\"new\":1}}"
             );
             Page::File(text.into_bytes())
         };
-        let own = "AB".repeat(20);
         let publish = async |upload: Page, verify: Page| {
             internet.put(UPLOAD, upload);
             internet.put(VERIFY, verify);
-            internet.lookup().publish(ADDRESS, &public, &name).await
+            internet.lookup().publish(ADDRESS, &public, &own).await
         };
-        let good = |state| answer(&own, "joe.doe@example.org", state);
+        let good = |state| answer(&hex, "joe.doe@example.org", state);
         let done = publish(good("unpublished"), good("pending")).await;
         assert_eq!(done, Ok(Publication::Asked));
         let requests = internet.requests();
@@ -334,7 +353,7 @@ fn our_own_key_is_published_with_one_address() {
             (good("revoked"), Page::Silent, Problem::Unexpected),
             (other, Page::Silent, Problem::Unexpected),
             (
-                answer(&own, "eve@example.org", "published"),
+                answer(&hex, "eve@example.org", "published"),
                 Page::Silent,
                 Problem::Unexpected,
             ),
@@ -363,14 +382,37 @@ fn our_own_key_is_published_with_one_address() {
         internet.requests();
         let lookup = internet.lookup();
         assert_eq!(
-            lookup.publish("eve@example.org", &public, &name).await,
+            lookup.publish("eve@example.org", &public, &own).await,
             Err(Problem::Unexpected)
         );
         let two = PublicKeys::read(&key("joe.doe@example.org").repeat(2)).unwrap();
         assert_eq!(
-            lookup.publish(ADDRESS, &two, &name).await,
+            lookup.publish(ADDRESS, &two, &own).await,
             Err(Problem::Unexpected)
         );
         assert_eq!(internet.requests().len(), 0);
+    });
+}
+
+#[test]
+fn another_key_than_the_one_that_was_meant_never_goes_out() {
+    within(60, async {
+        let internet = Internet::usual().await;
+        let public = PublicKeys::read(&key("Joe <joe.doe@example.org>")).unwrap();
+        let mut other = facts(&public);
+        other.name = Fingerprint::V4([0xab; 20]);
+        // One that mail for it cannot be read with here, and the same after it was taken back.
+        let mut closed = facts(&public);
+        closed.encrypts = false;
+        let mut back = closed.clone();
+        back.withdrawn = Some(Withdrawn {
+            when: None,
+            why: WhyWithdrawn::Unsafe,
+        });
+        for (own, sent) in [(other, 0), (closed, 0), (back, 1)] {
+            let done = internet.lookup().publish(ADDRESS, &public, &own).await;
+            assert_eq!(done, Err(Problem::Unexpected));
+            assert_eq!(internet.requests().len(), sent);
+        }
     });
 }

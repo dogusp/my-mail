@@ -21,12 +21,13 @@ mod reminders;
 mod rule;
 mod series;
 mod settings;
-mod windows_zones;
 mod write;
 mod zones;
 
 #[cfg(feature = "fuzzing")]
 pub(crate) use range::parse_change;
+#[cfg(test)]
+pub(crate) use record::parse_record;
 
 pub use abilities::{CalendarAbilities, UsedPlace, places_used};
 pub use draft::{EventChanges, EventDraft, Invitee, TransactionId};
@@ -46,4 +47,4 @@ pub use rule::{SeriesDates, SeriesRule, SeriesSplit};
 pub use series::SeriesCut;
 pub use settings::WorkingHours;
 pub use write::{ChangeOutcome, EventDeletion, EventProblem, Settled};
-pub use zones::{Zone, iana_zone, windows_zone};
+pub use zones::Zone;

@@ -1,7 +1,7 @@
 //! Tests of the user's side and of the rules a random history does not name: selections, folders,
 //! categories, senders, snoozing, deleting for good, undo and failures.
 
-use my_mail_model::{Day, DeltaCursor, FlagChange, ListFilter, RemoteFolder};
+use my_mail_model::{Day, DeltaCursor, FlagChange, ListFilter, RemoteFolder, Whereabouts};
 
 use super::*;
 use crate::folders::{self, FolderChange, FolderPage};
@@ -130,7 +130,7 @@ impl Bench {
                 (work, outcomes)
             })
             .collect();
-        self.db(|db| queue::sent(db, &report, NOW, &mut Touched::default()));
+        self.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
         report.len()
     }
 
@@ -447,7 +447,10 @@ fn categories_are_sent_over_a_fresh_list() {
     let mut elsewhere = remote_message("b", 40);
     elsewhere.categories = vec![name("Finance")];
     let (account, id) = (bench.account, ids[0].clone());
-    let answer = Answer::There(Box::new(elsewhere), "inbox".parse().unwrap());
+    let answer = Answer::There(
+        Box::new(elsewhere),
+        Whereabouts::Folder("inbox".parse().unwrap()),
+    );
     bench.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
     let Some(Work::Messages(work)) = bench.work(NOW) else {
         panic!("nothing to send");
@@ -476,7 +479,7 @@ fn a_refused_change_goes_back_and_is_told_once() {
         .zip([vec![Sent::Done], vec![refused]])
         .collect();
     let failed = report[1].0.server_id.as_str().to_owned();
-    bench.db(|db| queue::sent(db, &report, NOW, &mut Touched::default()));
+    bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
     assert_eq!(bench.message(&failed).folder, bench.inbox);
     let failures = bench.failures();
     let [failure] = &failures[..] else {
@@ -504,7 +507,7 @@ fn a_change_made_while_the_last_one_is_under_way_is_not_lost() {
     bench.act(&["b"], &MailAction::Read(false));
     let refused = Sent::Refused(FailureReason::NotAllowed, None);
     let report = vec![(work[0].clone(), vec![Sent::Done])];
-    bench.db(|db| queue::sent(db, &report, NOW, &mut Touched::default()));
+    bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
     assert!(!bench.message("b").read);
     let Some(Work::Messages(work)) = bench.work(NOW) else {
         panic!("the second has to be sent too");
@@ -513,7 +516,7 @@ fn a_change_made_while_the_last_one_is_under_way_is_not_lost() {
     // And the refusal of an old one does not touch a newer one.
     bench.act(&["b"], &MailAction::Read(true));
     let report = vec![(work[0].clone(), vec![refused])];
-    bench.db(|db| queue::sent(db, &report, NOW, &mut Touched::default()));
+    bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
     assert!(bench.message("b").read);
 }
 
@@ -529,14 +532,17 @@ fn a_message_the_server_keeps_failing_at_is_refused_in_the_end() {
             Some(Work::Messages(work)) => {
                 sent += 1;
                 let report = vec![(work[0].clone(), vec![Sent::Failing])];
-                bench.db(|db| queue::sent(db, &report, now, &mut Touched::default()));
+                bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
                 let key = account.to_string();
                 assert!(bench.db(|db| queue::next_retry(db, &key)).is_some());
             }
             Some(Work::Ask(ids)) => {
                 let mut there = remote_message("b", 40);
                 there.read = false;
-                let answer = Answer::There(Box::new(there), "inbox".parse().unwrap());
+                let answer = Answer::There(
+                    Box::new(there),
+                    Whereabouts::Folder("inbox".parse().unwrap()),
+                );
                 bench.db(|db| {
                     queue::learn(db, account, &ids[0], &answer, now, &mut Touched::default())
                 });
@@ -591,7 +597,7 @@ fn junk_is_moved_and_comes_back() {
         [Send::Move { folder, .. }] if folder == bench.junk
     ));
     let report = vec![(work[0].clone(), vec![Sent::Done])];
-    bench.db(|db| queue::sent(db, &report, NOW, &mut Touched::default()));
+    bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
     bench.undo().unwrap();
     let Some(Work::Messages(work)) = bench.work(NOW) else {
         panic!("nothing to send");
@@ -744,7 +750,12 @@ fn deleting_in_deleted_items_asks_and_a_refusal_brings_it_back() {
     let done = bench.db(|db| delete_forever(db, &asked)).done.unwrap();
     assert_eq!(done.subject.unwrap().as_str(), "Subject b");
     let (account, id) = (bench.account, "b".parse().unwrap());
-    let there = || Answer::There(Box::new(remote_message("b", 40)), "trash".parse().unwrap());
+    let there = || {
+        Answer::There(
+            Box::new(remote_message("b", 40)),
+            Whereabouts::Folder("trash".parse().unwrap()),
+        )
+    };
     // The server fails for a while, then says no.
     let failing = DeletionResult::Failing(Some(there()));
     bench.db(|db| queue::deleted(db, account, &id, &failing, NOW, &mut Touched::default()));
@@ -852,7 +863,10 @@ fn work_in(parent: &str) -> RemoteFolder {
 }
 
 fn there(id: &str, folder: &str) -> Answer {
-    Answer::There(Box::new(remote_message(id, 40)), folder.parse().unwrap())
+    Answer::There(
+        Box::new(remote_message(id, 40)),
+        Whereabouts::Folder(folder.parse().unwrap()),
+    )
 }
 
 #[test]
@@ -946,7 +960,7 @@ fn only_what_can_pass_is_tried_again_in_a_step_with_several_reasons() {
             (one, vec![Sent::Refused(reason, None)])
         })
         .collect::<Vec<_>>();
-    bench.db(|db| queue::sent(db, &report, NOW, &mut Touched::default()));
+    bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
     let failure = bench.failures().remove(0);
     let acted = bench.db(|db| try_again(db, failure.step, NOW));
     assert_eq!(acted.done.unwrap().messages, 1);
@@ -1633,11 +1647,144 @@ fn a_time_outlives_the_row_and_ends_when_the_message_is_taken_out() {
     add_messages(&mut bench.connection, folder, vec![remote_message("b", 40)]);
     assert_eq!(bench.message("b").snoozed_until, Some(later(60_000)));
     // Another device moves it to the Inbox.
-    let answer = Answer::There(Box::new(remote_message("b", 40)), "inbox".parse().unwrap());
+    let answer = Answer::There(
+        Box::new(remote_message("b", 40)),
+        Whereabouts::Folder("inbox".parse().unwrap()),
+    );
     bench.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
     assert_eq!(bench.message("b").snoozed_until, None);
     assert!(bench.db(|db| snooze::wake(db, later(61_000))).is_empty());
     assert_eq!(bench.db(snooze::next), None);
+}
+
+/// `a1` is snoozed, and the server knows. Answers the Snoozed folder.
+fn asleep(bench: &mut Bench) -> FolderId {
+    bench.act(&["a1"], &MailAction::Snooze(later(60_000)));
+    bench.db(|db| {
+        db.run("DELETE FROM folder_changes", [])?;
+        db.run("DELETE FROM message_changes", [])?;
+        db.run("DELETE FROM message_shadows", [])
+    });
+    bench.folder("Snoozed").id
+}
+
+/// Nothing sleeps for ever: a message the server did not delete is snoozed as before, also when it was in Deleted Items here already.
+#[test]
+fn a_snoozed_message_that_is_not_deleted_after_all_still_comes_back() {
+    for in_bin_first in [false, true] {
+        for is_refused in [false, true] {
+            let mut bench = Bench::new();
+            let folder = asleep(&mut bench);
+            if in_bin_first {
+                // Two moves, neither of them sent.
+                bench.act(&["a1"], &MailAction::Archive);
+                bench.act(&["a1"], &MailAction::Delete);
+            }
+            let asked = bench.act(&["a1"], &MailAction::DeleteForever).ask.unwrap();
+            bench.db(|db| delete_forever(db, &asked));
+            let account = bench.account;
+            let server_folder = bench.db(|db| {
+                db.first(
+                    "SELECT server_id FROM folders WHERE id = ?1",
+                    [folder.raw()],
+                    |row| row.get::<_, String>(0),
+                )
+            });
+            let there = Answer::There(
+                Box::new(remote_message("a1", 10)),
+                Whereabouts::Folder(server_folder.unwrap().parse().unwrap()),
+            );
+            let result = if is_refused {
+                DeletionResult::Refused(FailureReason::NotAllowed, None, there)
+            } else {
+                DeletionResult::Gone
+            };
+            let id = "a1".parse().unwrap();
+            bench.db(|db| queue::deleted(db, account, &id, &result, NOW, &mut Touched::default()));
+            if is_refused {
+                assert_eq!(bench.message("a1").snoozed_until, Some(later(60_000)));
+            } else {
+                assert_eq!(bench.db(snooze::next), None, "nothing is left of it");
+            }
+        }
+    }
+}
+
+/// The answer to the move was lost, and the server gave the mail a new id. Under the old one it is gone, and that says nothing: when it
+/// comes, it has its time.
+#[test]
+fn a_time_waits_for_a_mail_that_went_from_under_its_id() {
+    for is_here_first in [false, true] {
+        let mut bench = Bench::new();
+        let folder = asleep(&mut bench);
+        let row = bench.message("a1").id.raw();
+        bench.db(|db| overlay::doubt(db, row));
+        let asked = bench.act(&["a1"], &MailAction::DeleteForever).ask.unwrap();
+        bench.db(|db| delete_forever(db, &asked));
+        let (account, id) = (bench.account, "a1".parse().unwrap());
+        for is_page in [is_here_first, !is_here_first] {
+            if is_page {
+                let page = MessagePage {
+                    changes: vec![MessageChange::UpsertNamed(remote_message("new", 10), None)],
+                    cursor: DeltaCursor::Done("m".parse().unwrap()),
+                };
+                messages::apply(&mut bench.connection, path(), folder, page, NOW).unwrap();
+            } else {
+                let gone = DeletionResult::Gone;
+                bench
+                    .db(|db| queue::deleted(db, account, &id, &gone, NOW, &mut Touched::default()));
+            }
+        }
+        assert_eq!(bench.message("new").snoozed_until, Some(later(60_000)));
+    }
+}
+
+/// The folder it was in before is gone, so it stays in the Snoozed folder, and still comes back.
+#[test]
+fn undoing_a_snooze_that_cannot_go_back_leaves_its_time() {
+    let mut bench = Bench::new();
+    bench.act(&["a1"], &MailAction::MoveTo(bench.work));
+    bench.act(&["a1"], &MailAction::Snooze(later(60_000)));
+    let work = bench.work;
+    bench.db(|db| db.run("DELETE FROM folders WHERE id = ?1", [work.raw()]));
+    bench.undo().unwrap();
+    let message = bench.message("a1");
+    assert_eq!(message.folder, bench.folder("Snoozed").id);
+    assert_eq!(message.snoozed_until, Some(later(60_000)));
+}
+
+/// While it waits to be deleted, it is a change and nothing that sleeps.
+#[test]
+fn what_is_to_be_deleted_is_not_counted_as_snoozed() {
+    let mut bench = Bench::new();
+    let folder = asleep(&mut bench);
+    // Its folder is being read.
+    bench.db(|db| {
+        db.run(
+            "INSERT OR REPLACE INTO message_sync (folder_id, cursor_kind, cursor, pass, pass_open) \
+             VALUES (?1, 'done', 'c', 1, 1)",
+            [folder.raw()],
+        )
+    });
+    let account = bench.account.to_string();
+    let asked = bench.act(&["a1"], &MailAction::DeleteForever).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    let lost = bench.db(|db| crate::losses::of(db, &account));
+    assert_eq!((lost.changes, lost.snoozed), (1, 0));
+}
+
+/// Two moves out of the Snoozed folder, and the server refuses: the first of them had ended the snooze.
+#[test]
+fn a_message_that_has_to_stay_in_the_snoozed_folder_keeps_its_time() {
+    let mut bench = Bench::new();
+    let folder = asleep(&mut bench);
+    bench.act(&["a1"], &MailAction::MoveTo(bench.work));
+    bench.act(&["a1"], &MailAction::Delete);
+    let sent = bench.send_all(&Sent::Refused(FailureReason::NotAllowed, None));
+    assert_eq!(sent, 1);
+    let message = bench.message("a1");
+    assert_eq!(message.folder, folder);
+    assert_eq!(message.snoozed_until, Some(later(60_000)));
 }
 
 // ----- Categories and senders -----
@@ -1781,6 +1928,540 @@ fn a_sender_s_mail_goes_there_from_now_on_until_it_is_undone() {
     assert_eq!(bench.failures().len(), 1);
 }
 
+/// A server that says OK and does nothing, or says nothing at all: whatever it is, the change is sent a few times, each later than the one
+/// before in the end, and then the user hears that it was not done.
+#[test]
+fn a_change_the_server_never_does_comes_to_an_end() {
+    for outcome in [Sent::Unknown, Sent::Failing, Sent::Done] {
+        let mut bench = Bench::new();
+        let (work, inbox, account) = (bench.work, bench.inbox, bench.account);
+        bench.act(&["b"], &MailAction::MoveTo(work));
+        let (mut now, mut sent, mut last) = (NOW, 0, NOW);
+        let mut waits = Vec::new();
+        for _ in 0..200 {
+            match bench.work(now) {
+                Some(Work::Messages(all)) => {
+                    sent += 1;
+                    if sent > 1 {
+                        waits.push(now.unix_millis() - last.unix_millis());
+                    }
+                    last = now;
+                    let report: Vec<_> = all
+                        .into_iter()
+                        .map(|one| {
+                            let outcomes = vec![outcome.clone(); one.sends.len()];
+                            (one, outcomes)
+                        })
+                        .collect();
+                    bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
+                }
+                Some(Work::Ask(ids)) => {
+                    let there = Answer::There(
+                        Box::new(remote_message("b", 40)),
+                        Whereabouts::Folder("inbox".parse().unwrap()),
+                    );
+                    for id in ids {
+                        bench.db(|db| {
+                            queue::learn(db, account, &id, &there, now, &mut Touched::default())
+                        });
+                    }
+                }
+                Some(other) => panic!("{other:?}"),
+                None => {
+                    now = Timestamp::from_unix_millis(now.unix_millis() + 10_000);
+                    // Its new folder is read, and names nothing.
+                    let page = MessagePage {
+                        changes: vec![],
+                        cursor: DeltaCursor::Done("m".parse().unwrap()),
+                    };
+                    messages::apply(&mut bench.connection, path(), work, page, now).unwrap();
+                }
+            }
+        }
+        // What nobody can say is sent some times at the pace of the engine first.
+        let (expected, at_once) = match outcome {
+            Sent::Done => (1, 0),
+            Sent::Unknown => (15, 10),
+            _ => (5, 0),
+        };
+        assert_eq!(sent, expected, "{outcome:?}");
+        assert!(
+            waits.iter().skip(at_once).all(|wait| *wait >= 30_000),
+            "{waits:?}"
+        );
+        assert!(waits.is_sorted(), "{waits:?}");
+        assert_eq!(bench.message("b").folder, inbox);
+        let told = bench.failures();
+        assert_eq!(told.len(), 1, "{outcome:?}");
+        assert_eq!(told[0].reason, FailureReason::NoAnswer);
+        assert_eq!(bench.db(steps::waiting), 0);
+    }
+}
+
+/// The server is too busy, or away, for a whole day: that says nothing about the change, which goes through afterwards.
+#[test]
+fn a_day_of_a_busy_server_ends_no_change() {
+    for outcome in [Sent::Unknown, Sent::Failing] {
+        for wait in [None, Some(600_000)] {
+            let mut bench = Bench::new();
+            let (work, account) = (bench.work, bench.account);
+            bench.act(&["b"], &MailAction::MoveTo(work));
+            let until = |now: Timestamp| {
+                wait.map(|wait| Timestamp::from_unix_millis(now.unix_millis() + wait))
+            };
+            let (mut now, mut asked, mut due) = (NOW, 0, NOW);
+            while now.unix_millis() < NOW.unix_millis() + 24 * 3_600_000 {
+                match bench.work(now) {
+                    Some(Work::Messages(all)) => {
+                        asked += 1;
+                        assert!(now >= due, "before the server said to come back");
+                        due = until(now).unwrap_or(now);
+                        let report = [(all[0].clone(), vec![outcome.clone()])];
+                        let stopped = Some(Stopped { until: until(now) });
+                        bench.db(|db| {
+                            queue::sent(db, &report, stopped, now, &mut Touched::default())
+                        });
+                    }
+                    Some(Work::Ask(ids)) => {
+                        let there = there("b", "inbox");
+                        bench.db(|db| {
+                            queue::learn(db, account, &ids[0], &there, now, &mut Touched::default())
+                        });
+                    }
+                    Some(other) => panic!("{other:?}"),
+                    None => {}
+                }
+                now = Timestamp::from_unix_millis(now.unix_millis() + 60_000);
+                assert_eq!(bench.message("b").folder, work);
+            }
+            assert!(asked > 20, "{asked}");
+            assert_eq!(bench.failures(), []);
+            // It is there again.
+            for _ in 0..20 {
+                match bench.work(now) {
+                    Some(Work::Messages(all)) => {
+                        let report = [(all[0].clone(), vec![Sent::Done])];
+                        bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
+                    }
+                    Some(Work::Ask(ids)) => {
+                        let there = there("b", "inbox");
+                        bench.db(|db| {
+                            queue::learn(db, account, &ids[0], &there, now, &mut Touched::default())
+                        });
+                    }
+                    _ => {}
+                }
+                now = Timestamp::from_unix_millis(now.unix_millis() + 60_000);
+            }
+            assert_eq!(bench.db(steps::waiting), 0);
+            assert_eq!(bench.failures(), []);
+            assert_eq!(bench.message("b").folder, work);
+        }
+    }
+}
+
+/// The same for everything else that is sent: work that ends without a report, as the server is busy or away, is handed out again for as long as
+/// that lasts, and what the user did stays.
+#[test]
+fn a_day_without_a_report_ends_no_work_of_any_kind() {
+    type Begin = fn(&mut Bench);
+    type IsIt = fn(&Work) -> bool;
+    let kinds: [(&str, Begin, IsIt); 4] = [
+        (
+            "folder",
+            |bench| {
+                bench.create("New", None);
+            },
+            |work| matches!(work, Work::Folder(_)),
+        ),
+        (
+            "category",
+            |bench| {
+                bench.category("New", 3).unwrap();
+            },
+            |work| matches!(work, Work::Category(_)),
+        ),
+        (
+            "sender",
+            |bench| {
+                let to = MailAction::Focus(Classification::Other);
+                let step = bench.act(&["b"], &to).done.unwrap().step;
+                bench.send_all(&Sent::Done);
+                bench.db(|db| always_for_sender(db, step));
+            },
+            |work| matches!(work, Work::Sender(_)),
+        ),
+        (
+            "deletion",
+            |bench| {
+                bench.act(&["b"], &MailAction::Delete);
+                bench.send_all(&Sent::Done);
+                let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+                bench.db(|db| delete_forever(db, &asked));
+            },
+            |work| matches!(work, Work::Deletions(_)),
+        ),
+    ];
+    for (what, begin, is_it) in kinds {
+        let mut bench = Bench::new();
+        begin(&mut bench);
+        let mut now = NOW;
+        for _ in 0..24 * 12 {
+            let work = bench.work(now);
+            assert!(work.as_ref().is_some_and(is_it), "{what}: {work:?}");
+            now = Timestamp::from_unix_millis(now.unix_millis() + 300_000);
+        }
+        assert_eq!(bench.failures(), [], "{what}");
+        assert_eq!(bench.db(steps::waiting), 1, "{what}");
+        // One answer that says that it failed is the first one, as if there had been no such day.
+        let key = bench.account.to_string();
+        match bench.work(now).unwrap() {
+            Work::Folder(work) => {
+                bench.folder_sent(work.folder, FolderResult::Failing);
+            }
+            Work::Category(work) => bench.db(|db| {
+                organise::category_done(db, &key, &work.name, CategoryResult::Failing, now)
+            }),
+            Work::Sender(work) => {
+                bench.db(|db| organise::sender_done(db, &key, &work, SenderResult::Failing, now));
+            }
+            Work::Deletions(_) => {
+                bench.deleted("b", &DeletionResult::Failing(Some(there("b", "trash"))));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(bench.failures(), [], "{what}");
+        now = Timestamp::from_unix_millis(now.unix_millis() + 60_000);
+        assert!(bench.work(now).as_ref().is_some_and(is_it), "{what}");
+    }
+}
+
+/// Some of it was done after all: the server listens, and what is left has all its tries.
+#[test]
+fn what_is_left_of_a_change_that_was_done_in_part_has_all_its_tries() {
+    /// Sends what waits of `b` until it is given up, and answers how often. The server has it `read` or not, and never flags it.
+    fn until_given_up(bench: &mut Bench, read: bool, at_most: usize) -> usize {
+        let account = bench.account;
+        let (mut now, mut sent) = (NOW, 0);
+        for _ in 0..500 {
+            match bench.work(now) {
+                Some(Work::Messages(all)) => {
+                    if sent == at_most {
+                        return sent;
+                    }
+                    sent += 1;
+                    let report = [(all[0].clone(), vec![Sent::Unknown; all[0].sends.len()])];
+                    bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
+                }
+                Some(Work::Ask(ids)) => {
+                    let mut message = remote_message("b", 40);
+                    message.read = read;
+                    let there = Answer::There(
+                        Box::new(message),
+                        Whereabouts::Folder("inbox".parse().unwrap()),
+                    );
+                    bench.db(|db| {
+                        queue::learn(db, account, &ids[0], &there, now, &mut Touched::default())
+                    });
+                }
+                Some(other) => panic!("{other:?}"),
+                None => {}
+            }
+            now = Timestamp::from_unix_millis(now.unix_millis() + 600_000);
+        }
+        sent
+    }
+    let mut bench = Bench::new();
+    bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
+    let all = until_given_up(&mut bench, false, usize::MAX);
+    assert!(all > 3, "{all}");
+    assert_eq!(bench.failures().len(), 1);
+
+    let mut bench = Bench::new();
+    bench.act(&["b"], &MailAction::Flag(FlagChange::Set));
+    bench.act(&["b"], &MailAction::Read(true));
+    assert_eq!(until_given_up(&mut bench, false, all - 1), all - 1);
+    assert_eq!(bench.failures(), []);
+    // The one sending that was given out and the answer after it: it is read now.
+    assert_eq!(until_given_up(&mut bench, true, usize::MAX), all);
+    assert_eq!(bench.failures().len(), 1);
+}
+
+impl Bench {
+    /// A round of `folder` ends, and names `there` in it.
+    fn round(&mut self, folder: FolderId, there: Vec<RemoteMessage>) {
+        let page = MessagePage {
+            changes: there.into_iter().map(MessageChange::Upsert).collect(),
+            cursor: DeltaCursor::Done("m".parse().unwrap()),
+        };
+        messages::apply(&mut self.connection, path(), folder, page, NOW).unwrap();
+    }
+
+    /// The server said that it moved `b` into `folder`, no round of that names it, and then the server says that it is in `real`.
+    fn is_still_in(&mut self, folder: FolderId, real: &str) {
+        assert_eq!(self.send_all(&Sent::Done), 1);
+        self.round(folder, Vec::new());
+        let account = self.account;
+        let answer = there("b", real);
+        let id = "b".parse().unwrap();
+        self.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
+    }
+
+    /// `b` is snoozed until `until`. The folder for it is at the server, as `asleep`.
+    fn snooze(&mut self, until: Timestamp) -> FolderId {
+        self.act(&["b"], &MailAction::Snooze(until));
+        let folder = self.folder("Snoozed").id;
+        let remote = RemoteFolder {
+            name: FolderName::new("Snoozed"),
+            ..placed("asleep", FolderRole::Regular, "top")
+        };
+        assert!(matches!(self.work(NOW), Some(Work::Folder(_))));
+        self.folder_sent(folder, FolderResult::Now(remote));
+        folder
+    }
+
+    /// `b` sleeps until `until`, at the server too.
+    fn asleep(&mut self, until: Timestamp) -> FolderId {
+        let folder = self.snooze(until);
+        assert_eq!(self.send_all(&Sent::Done), 1);
+        self.round(folder, vec![remote_message("b", 40)]);
+        folder
+    }
+
+    fn time_of_b(&mut self) -> Option<Timestamp> {
+        let id = self.id("b").raw();
+        self.db(|db| snooze::time_of(db, id))
+    }
+
+    fn try_again(&mut self, now: Timestamp) -> Acted {
+        let told = self.failures();
+        assert_eq!(told.len(), 1);
+        self.db(|db| try_again(db, told[0].step, now))
+    }
+}
+
+/// The server said that it moved a mail into the Snoozed folder and did not: it is not snoozed. Tried again it is, with its time, and not when that
+/// has passed.
+#[test]
+fn a_snooze_that_was_not_done_sleeps_with_its_time_or_not_at_all() {
+    let until = later(60_000);
+    for has_passed in [false, true] {
+        let mut bench = Bench::new();
+        let folder = bench.snooze(until);
+        bench.is_still_in(folder, "inbox");
+        let message = bench.message("b");
+        assert_eq!(message.folder, bench.inbox);
+        assert_eq!((message.snoozed_until, message.woken_at), (None, None));
+        assert_eq!(bench.db(snooze::next), None, "nothing sleeps");
+        let now = if has_passed { later(61_000) } else { NOW };
+        bench.db(|db| snooze::wake(db, now));
+        bench.try_again(now);
+        let (at, time) = if has_passed {
+            (bench.inbox, None)
+        } else {
+            (folder, Some(until))
+        };
+        assert_eq!(bench.message("b").folder, at);
+        assert_eq!(bench.time_of_b(), time);
+    }
+}
+
+/// The same when the server refuses to snooze it.
+#[test]
+fn a_refused_snooze_is_not_tried_again_after_its_time() {
+    let mut bench = Bench::new();
+    bench.snooze(later(60_000));
+    bench.send_all(&Sent::Refused(FailureReason::NotAllowed, None));
+    let told = bench.try_again(later(61_000));
+    assert_eq!(told.done, None);
+    assert_eq!(bench.message("b").folder, bench.inbox);
+    assert_eq!(bench.db(snooze::next), None);
+}
+
+/// A mail that is moved out of the Snoozed folder and is still there keeps its time, whether the server refused or said that it did it. When the
+/// time has passed meanwhile, it comes back at once.
+#[test]
+fn a_mail_that_did_not_leave_the_snoozed_folder_wakes_all_the_same() {
+    let until = later(60_000);
+    for is_refused in [false, true] {
+        for has_passed in [false, true] {
+            let mut bench = Bench::new();
+            let (work, inbox) = (bench.work, bench.inbox);
+            let folder = bench.asleep(until);
+            bench.act(&["b"], &MailAction::MoveTo(work));
+            assert_eq!(bench.time_of_b(), None);
+            if is_refused {
+                let now = if has_passed { later(61_000) } else { NOW };
+                let Some(Work::Messages(all)) = bench.work(NOW) else {
+                    panic!("nothing");
+                };
+                let refused = Sent::Refused(FailureReason::NotAllowed, None);
+                let report = [(all[0].clone(), vec![refused])];
+                bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
+            } else {
+                bench.is_still_in(work, "asleep");
+            }
+            assert_eq!(bench.message("b").folder, folder);
+            assert_eq!(bench.time_of_b(), Some(until));
+            assert_eq!(bench.failures().len(), 1);
+            bench.db(|db| snooze::wake(db, later(61_000)));
+            assert_eq!(bench.message("b").folder, inbox);
+        }
+    }
+}
+
+/// The server does not let a mail out of the Snoozed folder when its time comes: the user is told, and it is tried again a day later, and not in a
+/// loop.
+#[test]
+fn a_mail_that_could_not_wake_wakes_the_next_day() {
+    const DAY: i64 = 24 * 3_600_000;
+    let until = later(-1000);
+    for is_refused in [false, true] {
+        let mut bench = Bench::new();
+        let inbox = bench.inbox;
+        let folder = bench.asleep(until);
+        bench.db(|db| snooze::wake(db, NOW));
+        assert_eq!(bench.message("b").folder, inbox);
+        if is_refused {
+            bench.send_all(&Sent::Refused(FailureReason::NotAllowed, None));
+        } else {
+            bench.is_still_in(inbox, "asleep");
+        }
+        assert_eq!(bench.message("b").folder, folder);
+        assert_eq!(bench.time_of_b(), Some(later(DAY)));
+        let told = bench.failures();
+        assert_eq!((told.len(), &told[0].kind), (1, &ActionKind::Woke));
+        bench.db(|db| snooze::wake(db, later(DAY)));
+        assert_eq!(bench.message("b").folder, inbox);
+    }
+}
+
+/// The folder a mail was to be moved to out of the Snoozed one is gone: tried again, it stays asleep, and its time with it.
+#[test]
+fn a_mail_with_nowhere_to_go_keeps_its_time_when_it_is_tried_again() {
+    let until = later(60_000);
+    let mut bench = Bench::new();
+    let work = bench.work;
+    let folder = bench.asleep(until);
+    bench.act(&["b"], &MailAction::MoveTo(work));
+    bench.send_all(&Sent::Refused(FailureReason::NotAllowed, None));
+    assert_eq!(bench.time_of_b(), Some(until));
+    bench.db(|db| db.run("DELETE FROM folders WHERE id = ?1", [work.raw()]));
+    bench.try_again(NOW);
+    assert_eq!(bench.message("b").folder, folder);
+    assert_eq!(bench.time_of_b(), Some(until));
+}
+
+/// The lists were read anew between bringing a mail back and Undo: it sleeps again with its time.
+#[test]
+fn an_undone_waking_has_its_time_though_the_mail_came_in_anew() {
+    let until = later(60_000);
+    let mut bench = Bench::new();
+    let folder = bench.asleep(until);
+    bench.act(&["b"], &MailAction::Unsnooze);
+    bench.send_all(&Sent::Done);
+    let id = bench.id("b").raw();
+    bench.db(|db| {
+        db.run(
+            "UPDATE messages SET stands_at = NULL, received_at = coalesce(arrived_at, received_at), arrived_at = NULL WHERE id = ?1",
+            [id],
+        )
+    });
+    bench.undo().unwrap();
+    assert_eq!(bench.message("b").folder, folder);
+    assert_eq!(bench.time_of_b(), Some(until));
+}
+
+/// How often it was sent says nothing about how often it is looked for, once it left its folder.
+#[test]
+fn a_change_that_failed_does_not_shorten_the_search() {
+    let mut bench = Bench::new();
+    let (inbox, account) = (bench.inbox, bench.account);
+    bench.act(&["b"], &MailAction::Flag(my_mail_model::FlagChange::Set));
+    bench.send_all(&Sent::Failing);
+    let page = MessagePage {
+        changes: vec![MessageChange::Remove("b".parse().unwrap())],
+        cursor: DeltaCursor::Done("m".parse().unwrap()),
+    };
+    messages::apply(&mut bench.connection, path(), inbox, page, NOW).unwrap();
+    let id = "b".parse().unwrap();
+    for _ in 0..5 {
+        bench.db(|db| queue::not_found(db, account, &id, NOW, &mut Touched::default()));
+    }
+    assert!(bench.find("b").is_some());
+    assert_eq!(bench.failures(), []);
+    // Found in time, it is changed there, with all its tries.
+    let answer = there("b", "work");
+    bench.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
+    assert_eq!(bench.failures(), []);
+    assert_eq!(bench.send_all(&Sent::Done), 1);
+    assert_eq!(bench.message("b").flag, my_mail_model::FlagStatus::Flagged);
+    assert_eq!(bench.db(steps::waiting), 0);
+}
+
+/// A round of the new folder does not name it, and the server has it there all the same: nothing failed.
+#[test]
+fn a_move_that_was_done_is_not_told_as_failed() {
+    let mut bench = Bench::new();
+    let (work, account) = (bench.work, bench.account);
+    bench.act(&["b"], &MailAction::MoveTo(work));
+    bench.send_all(&Sent::Done);
+    let page = MessagePage {
+        changes: vec![],
+        cursor: DeltaCursor::Done("m".parse().unwrap()),
+    };
+    messages::apply(&mut bench.connection, path(), work, page, NOW).unwrap();
+    let id = "b".parse().unwrap();
+    for folder in ["work", "trash"] {
+        // In the second place another device put it, which is not where it was before.
+        let there = there("b", folder);
+        bench.db(|db| queue::learn(db, account, &id, &there, NOW, &mut Touched::default()));
+        assert_eq!(bench.failures().len(), 0);
+    }
+}
+
+/// Another device flagged it before our move, and no page of its old folder told. The page of the new folder says only what changed since
+/// its own cursor, which is no word about the flag.
+#[test]
+fn part_of_a_moved_message_is_not_taken_for_all_of_it() {
+    let mut bench = Bench::new();
+    let work = bench.work;
+    bench.act(&["b"], &MailAction::MoveTo(work));
+    assert_eq!(bench.send_all(&Sent::Done), 1);
+    let part = |read: bool| MessageChange::Update {
+        server_id: "b".parse().unwrap(),
+        patch: my_mail_model::MessagePatch {
+            read: Some(read),
+            ..Default::default()
+        },
+    };
+    let page = |bench: &mut Bench, changes: Vec<MessageChange>| {
+        let page = MessagePage {
+            changes,
+            cursor: DeltaCursor::Done("m".parse().unwrap()),
+        };
+        messages::apply(&mut bench.connection, path(), work, page, NOW).unwrap()
+    };
+    let applied = page(&mut bench, vec![part(false)]);
+    assert!(applied.asks);
+    assert!(!bench.message("b").read);
+    let id: ServerId = "b".parse().unwrap();
+    assert_eq!(bench.work(NOW), Some(Work::Ask(vec![id.clone()])));
+    let mut whole = remote_message("b", 40);
+    whole.read = false;
+    whole.flag = my_mail_model::FlagStatus::Flagged;
+    let answer = Answer::There(
+        Box::new(whole),
+        Whereabouts::Folder("work".parse().unwrap()),
+    );
+    let account = bench.account;
+    bench.db(|db| queue::learn(db, account, &id, &answer, NOW, &mut Touched::default()));
+    assert_eq!(bench.message("b").flag, my_mail_model::FlagStatus::Flagged);
+    // From here on the pages of this folder tell all of it.
+    assert!(!page(&mut bench, vec![part(true)]).asks);
+    assert_eq!(bench.work(NOW), None);
+}
+
 #[test]
 fn a_page_of_an_unanswered_change_waits_for_the_question() {
     let mut bench = Bench::new();
@@ -1803,7 +2484,7 @@ fn a_page_of_an_unanswered_change_waits_for_the_question() {
     // It is in a folder nobody here knows: it goes until that folder is read.
     let answer = Answer::There(
         Box::new(remote_message("b", 40)),
-        "unknown".parse().unwrap(),
+        Whereabouts::Folder("unknown".parse().unwrap()),
     );
     bench.undo();
     let mut touched = Touched::default();

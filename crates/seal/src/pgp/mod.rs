@@ -16,6 +16,7 @@ mod message;
 mod packets;
 mod signatures;
 
+pub(crate) use keys::name_of;
 pub use keys::{Fingerprint, KeyName, PublicKeys, SecretKey, kind_name};
 pub use message::{Aead, Cipher, Entry, KeyHeader, Lock, Message, Pick, Subkey, Values};
 pub use signatures::Signatures;
