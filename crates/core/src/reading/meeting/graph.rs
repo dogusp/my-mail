@@ -63,13 +63,7 @@ impl Meeting {
                 .and_then(|event| answer_of(event.response))
                 .map(Answer::from),
             asks_answer: event.is_some_and(|event| event.asks.response_requested),
-            // Outlook has no proposals for a series or a meeting of one, and Microsoft Graph no way to
-            // say whole days in one.
-            takes_proposals: event.is_some_and(|event| {
-                event.asks.allows_proposals
-                    && event.kind == EventKind::Single
-                    && matches!(event.time, MeetingTime::Timed(_))
-            }),
+            takes_proposals: event.is_some_and(CalendarEvent::takes_proposals),
             proposed: None,
             instead_of: None,
             from_mail: None,

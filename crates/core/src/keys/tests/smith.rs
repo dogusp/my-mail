@@ -1,16 +1,19 @@
 //! How long a passphrase stays, who gets a helper, and what is given out for opening a message.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use my_mail_auth::{Ask, CredentialStoreError};
 use my_mail_layers::{Own, Unlock as _, Unlocked};
 use my_mail_seal::pgp::Fingerprint;
-use my_mail_store::{AskPassphrase, OwnKeyId};
+use my_mail_store::{AskPassphrase, KeyAddress, OwnKeyId};
 
 use super::bench::{DAY, ME, Made, Step, WORDS, World, file, secret, today};
 use crate::accounts::tests::support::{Door, Op};
 use crate::keys::entries::NoStore;
-use crate::keys::locksmith::{For, NoKey, NoPassphrase};
+use crate::keys::locksmith::{
+    For, NoKey, NoPassphrase, facts_of_certificate, is_kind, name_and_address, pem,
+    whose_certificates,
+};
 use crate::keys::own::{Came, NotDone};
 use crate::keys::workshop::Fault;
 
@@ -363,4 +366,146 @@ async fn an_unreadable_entry_is_a_lost_passphrase_and_a_locked_store_is_not() {
     assert!(world.keys.list().await.unwrap()[0].is_gone);
     world.vault.fail(Op::Load, CredentialStoreError::Locked);
     assert!(!world.keys.list().await.unwrap()[0].is_gone);
+}
+
+/// Anybody can write any name into a certificate. It turns no text around, breaks no line and fills no screen.
+#[test]
+fn names_in_a_certificate_are_one_plain_line() {
+    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+
+    let facts = |name: &str| {
+        let mut params = CertificateParams::new(vec!["mateo.example".to_owned()]).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, name);
+        let key = KeyPair::generate().unwrap();
+        // It made itself, so this is the name of its issuer too.
+        let certificate = params.self_signed(&key).unwrap();
+        let facts = facts_of_certificate(certificate.der(), SystemTime::now()).unwrap();
+        let issuer = facts.issuer.unwrap().as_str().to_owned();
+        (facts.names[0].as_str().to_owned(), issuer)
+    };
+    for (written, shown) in [
+        ("Example Ltd", "Example Ltd"),
+        ("Good\u{202E}dtL\u{202C}", "GooddtL"),
+        (
+            "Good\r\nYour keys\u{2028}were\tstolen",
+            "Good Your keys were stolen",
+        ),
+        ("Go\u{200B}od\u{2066}\u{0}\u{7}", "Good"),
+    ] {
+        let (name, issuer) = facts(written);
+        assert_eq!(
+            (name.as_str(), issuer.as_str()),
+            (shown, shown),
+            "{written:?}"
+        );
+    }
+    let (name, issuer) = facts(&"a".repeat(5000));
+    assert!(name.len() < 1000 && issuer.len() < 1000);
+}
+
+#[test]
+fn the_kind_of_a_key_in_a_file_is_a_number_or_nothing() {
+    assert!(is_kind("1.2.840.10040.4.1"));
+    for text in ["", "1.2\n3", "\u{202E}1.2", "DSA", "http://example.org"] {
+        assert!(!is_kind(text), "{text:?}");
+    }
+    assert!(!is_kind(&"1.".repeat(40)));
+}
+
+#[test]
+fn a_name_of_a_key_is_a_name_and_an_address() {
+    for (written, name, address) in [
+        (
+            "Mara Vogel <mara@example.org>",
+            "Mara Vogel",
+            "mara@example.org",
+        ),
+        (
+            "\"Vogel, Mara\" <mara@example.org>",
+            "Vogel, Mara",
+            "mara@example.org",
+        ),
+        ("mara@example.org", "", "mara@example.org"),
+        ("<mara@example.org>", "", "mara@example.org"),
+        // Anybody can write anything there.
+        (
+            "Ma\u{202E}ra\n <mara@example.org>",
+            "Mara",
+            "mara@example.org",
+        ),
+        (
+            "Paul <paul@example.com> <mara@example.org>",
+            "Paul <paul@example.com>",
+            "mara@example.org",
+        ),
+    ] {
+        let (read, whose) = name_and_address(written).expect(written);
+        assert_eq!(
+            (read.as_str(), whose.as_str()),
+            (name, address),
+            "{written:?}"
+        );
+    }
+    for nobody in [
+        "",
+        "Mara Vogel",
+        "Mara <>",
+        "Mara mara@example.org>",
+        "Mara <mara>",
+    ] {
+        assert!(name_and_address(nobody).is_none(), "{nobody:?}");
+    }
+}
+
+/// A file from a company: whoever may vouch for others is asked about, and only the highest of a chain.
+#[test]
+fn a_file_of_certificates_says_who_is_in_it() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair,
+        KeyUsagePurpose, SanType,
+    };
+
+    let params = |name: &str, is_company: bool| {
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, name);
+        if is_company {
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        }
+        params
+    };
+    let key = || KeyPair::generate().unwrap();
+    let root = CertifiedIssuer::self_signed(params("Example Ltd", true), key()).unwrap();
+    let below = CertifiedIssuer::signed_by(params("Example Mail", true), key(), &root).unwrap();
+    let mut paul = params("Paul Novak", false);
+    let address = "paul@example.org".try_into().unwrap();
+    paul.subject_alt_names = vec![SanType::Rfc822Name(address)];
+    let paul = paul.signed_by(&key(), &below).unwrap();
+    let file = |all: &[&[u8]]| -> Vec<u8> { all.iter().flat_map(|one| pem(one)).collect() };
+    let now = SystemTime::now();
+
+    let all = whose_certificates(&file(&[paul.der(), below.der(), root.der()]), now).unwrap();
+    assert!(all.are_certificates);
+    let people: Vec<_> = all.people.iter().map(KeyAddress::as_str).collect();
+    assert_eq!(people, ["paul@example.org"]);
+    let names: Vec<_> = all
+        .authorities
+        .iter()
+        .map(|one| one.name.as_str())
+        .collect();
+    assert_eq!(names, ["Example Ltd"]);
+    let company = &all.authorities[0];
+    assert_eq!((company.groups.len(), company.over), (64, None));
+    assert_eq!(company.certificate, root.der().to_vec());
+
+    // Alone, the one below is asked about itself; long after its end, that is said.
+    let later = now + Duration::from_hours(5000 * 365 * 24);
+    let alone = whose_certificates(&file(&[below.der()]), later).unwrap();
+    assert_eq!(alone.authorities[0].name.as_str(), "Example Mail");
+    assert!(alone.authorities[0].over.is_some());
+    assert!(matches!(
+        whose_certificates(b"nothing", now),
+        Err(Fault::BadFile)
+    ));
 }

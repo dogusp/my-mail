@@ -1,4 +1,4 @@
-//! Writes the first inputs of `pst_open`: a small file in every layout and encoding.
+//! Writes the first inputs of `pst_open`, a small file in every layout and encoding, and of `pst_item`, whole values.
 
 mod common;
 #[path = "../tests/maker/mod.rs"]
@@ -19,6 +19,14 @@ fn main() -> std::io::Result<()> {
                 file.make().bytes,
             )?;
         }
+    }
+    let folder = folder.with_file_name("pst_item");
+    std::fs::create_dir_all(&folder)?;
+    for (index, (which, value)) in common::packed().into_iter().enumerate() {
+        std::fs::write(
+            folder.join(index.to_string()),
+            [&[which], &value[..]].concat(),
+        )?;
     }
     Ok(())
 }

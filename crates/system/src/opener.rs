@@ -59,6 +59,15 @@ pub fn open_file(path: &Path) -> Result<(), OpenError> {
     here::open_file(path)
 }
 
+/// Shows the folder that `path`, which must be absolute, is in.
+///
+/// # Errors
+///
+/// When the system does not show it.
+pub fn open_folder_of(path: &Path) -> Result<(), OpenError> {
+    open_file(path.parent().ok_or(OpenError::Refused)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +98,12 @@ mod tests {
     #[test]
     fn a_file_has_its_whole_path() {
         assert_eq!(open_file(Path::new("a.txt")), Err(OpenError::Refused));
+        for path in ["", "a.txt", "folder/a.txt"] {
+            assert_eq!(
+                open_folder_of(Path::new(path)),
+                Err(OpenError::Refused),
+                "{path}"
+            );
+        }
     }
 }

@@ -54,16 +54,21 @@ pub(crate) fn place(id: CommandId, front: Front) -> Option<Where> {
         C::About
             | C::OpenSettings
             | C::AutomaticReplies
+            | C::ImportExport
+            | C::OpenSharedCalendar
             | C::NewVersion
             | C::AddAccount
             | C::Search
             | C::ShowMail
             | C::ShowCalendar
+            | C::ShowContacts
             | C::GoToInbox
             | C::GoToFolder
             | C::CommandPalette
             | C::Shortcuts
             | C::SyncNow
+            | C::NewEvent
+            | C::NewContact
     );
     match front {
         Front::Main => Some(Where::Here),
@@ -225,13 +230,18 @@ pub(crate) fn menus(acting: &Acting, around: Around) -> Vec<Menu> {
             grouped([
                 vec![
                     ours(C::NewMail, "New Mail"),
+                    ours(C::NewEvent, "New Event"),
+                    ours(C::NewContact, "New Contact"),
                     ours(C::NewFolder, "New Folder…"),
                 ],
                 vec![
                     ours(C::OpenWindow, "Open in Its Own Window"),
                     system(System::Close, "Close"),
                 ],
-                vec![ours(C::SaveAs, "Save Message as File…")],
+                vec![
+                    ours(C::SaveAs, "Save Message as File…"),
+                    ours(C::ImportExport, "Import and Export…"),
+                ],
             ]),
         ),
         plain(
@@ -293,7 +303,11 @@ pub(crate) fn menus(acting: &Acting, around: Around) -> Vec<Menu> {
         plain(
             "Go",
             grouped([
-                vec![ours(C::ShowMail, "Mail"), ours(C::ShowCalendar, "Calendar")],
+                vec![
+                    ours(C::ShowMail, "Mail"),
+                    ours(C::ShowCalendar, "Calendar"),
+                    ours(C::ShowContacts, "Contacts"),
+                ],
                 vec![
                     ours(C::GoToInbox, "Inbox"),
                     ours(C::GoToFolder, "Folder…"),

@@ -14,6 +14,17 @@ Column {
 
     signal menuRequested(Item button, bool byKeyboard)
 
+    // The bars that stand there and were said: each is made anew when one of them comes or goes, and is heard once.
+    property var heard: ({})
+    readonly property var standing: calendar.bars
+    onStandingChanged: heard = Object.fromEntries(standing.filter(one => heard[one.id] === one.text).map(one => [one.id, one.text]))
+    function say(bar: var) {
+        if (heard[bar.id] === bar.text)
+            return
+        heard = Object.assign({}, heard, { [bar.id]: bar.text })
+        Accessible.announce(bar.text)
+    }
+
     visible: calendar.bars.length > 0
 
     Repeater {
@@ -33,7 +44,7 @@ Column {
                             : Math.max(Theme.controlXl, words.height + 2 * Theme.space10)
             color: Theme.pane
 
-            Component.onCompleted: Accessible.announce(modelData.text)
+            Component.onCompleted: bars.say(modelData)
 
             Icon {
                 id: icon

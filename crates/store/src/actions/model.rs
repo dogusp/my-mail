@@ -290,10 +290,16 @@ impl World {
     }
 
     /// Moves `mail` into `folder`, as the server does.
-    fn put_into(&self, mail: &mut Mail, folder: &str) {
+    fn put_into(&self, mail: &mut Mail, folder: &str, exactly: Option<Places>) {
         folder.clone_into(&mut mail.folder);
         if let Some(places) = mail.places {
-            let moved = places.moved_into(Self::place_of(folder));
+            let moved = exactly.map_or_else(
+                || places.moved_into(Self::place_of(folder)),
+                |exactly| {
+                    let (on, off) = Places::of_return(exactly);
+                    places.without(off).with(on)
+                },
+            );
             mail.places = Some(moved);
             mail.folder = self.folder_of(moved);
         }
@@ -401,10 +407,10 @@ impl World {
     }
 
     /// The server moves message `name`. Answers its new id, when it has one.
-    fn moved(&mut self, name: &str, folder: &str) -> Option<String> {
+    fn moved(&mut self, name: &str, folder: &str, exactly: Option<Places>) -> Option<String> {
         let mut mail = self.mails.get(name)?.clone();
         let changes = mail.folder != folder;
-        self.put_into(&mut mail, folder);
+        self.put_into(&mut mail, folder, exactly);
         self.mails.insert(name.to_owned(), mail);
         (changes && self.renames).then(|| self.name_anew(name))
     }
@@ -742,7 +748,7 @@ impl World {
                 let name = &name;
                 let message = Self::message(&id, &mail.1);
                 changes.push(if self.renames {
-                    MessageChange::UpsertNamed(message, Some(internet_id(name)))
+                    MessageChange::UpsertNamed(message, Some(internet_id(name)).into())
                 } else {
                     MessageChange::Upsert(message)
                 });
@@ -934,6 +940,17 @@ impl World {
             let mut all = BTreeMap::new();
             for (id, server_id, folder) in rows {
                 let state = overlay::shown(db, id)?.unwrap();
+                // A move that waits is shown as it will be at the server.
+                if let Some(shadow) = overlay::shadow(db, id)?
+                    && let Some(change) = overlay::changes(db, id)?
+                        .into_iter()
+                        .find(|change| change.value.field() == Field::Place)
+                    && shadow.state.folder.is_some()
+                {
+                    let mut then = shadow.state;
+                    then.set(&change.value);
+                    assert_eq!(state.labels, then.labels, "{server_id}");
+                }
                 let mail = Mail {
                     folder,
                     places: state.labels.map(|labels| labels.places),
@@ -1300,14 +1317,14 @@ impl World {
                 let first = work.iter().position(|one| self.is_busy(&one.server_id));
                 self.too_busy(work, first.filter(|_| fate == Fate::Done).unwrap_or(0));
             }
-            Work::Ask(ids) if ids.iter().any(|id| self.is_busy(id)) => {}
+            Work::Ask(ids) | Work::Check(ids) if ids.iter().any(|id| self.is_busy(id)) => {}
             Work::Deletions(mut work) if work.iter().any(|one| self.is_busy(&one.server_id)) => {
                 let first = work.iter().position(|one| self.is_busy(&one.server_id));
                 work.truncate(first.unwrap_or(0));
                 self.delete(work, fate, arrives, answered);
             }
             Work::Folder(_) if self.is_busy_with_folders => {}
-            Work::Ask(ids) => {
+            Work::Ask(ids) | Work::Check(ids) => {
                 for id in ids {
                     if !answered {
                         continue;
@@ -1482,7 +1499,9 @@ impl World {
                 Send::Categories { .. } => said.categories.clone_from(&mail.categories),
                 // One that is not done says nothing of where the message is: another device can have moved it before, unheard of.
                 Send::Move { .. } if self.stubborn.contains_key(&name) => {}
-                Send::Move { server_id, .. } => self.put_into(&mut said, server_id.as_str()),
+                Send::Move {
+                    server_id, places, ..
+                } => self.put_into(&mut said, server_id.as_str(), *places),
             }
         }
         self.last_said.insert(name, said);
@@ -1577,8 +1596,10 @@ impl World {
                         mail.categories = texts(all);
                     }
                 }
-                Send::Move { server_id, .. } => {
-                    if let Some(new) = self.moved(&name, server_id.as_str()) {
+                Send::Move {
+                    server_id, places, ..
+                } => {
+                    if let Some(new) = self.moved(&name, server_id.as_str(), *places) {
                         if fate == Fate::AnswerLost {
                             self.lost_track.insert(name);
                         }
@@ -1886,7 +1907,7 @@ impl World {
                 _ => Some("inbox"),
             };
             if let Some(to) = to
-                && self.moved(&id, to).is_some()
+                && self.moved(&id, to, None).is_some()
             {
                 self.lost_track.insert(id.clone());
             }

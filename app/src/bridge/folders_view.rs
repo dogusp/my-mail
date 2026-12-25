@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use my_mail_core::{
-    AccountId, CountShown, Event, FolderId, FolderRole, ListScope, MailCommand, MailEvent, PaneRow,
+    AccountId, CountShown, Event, FolderId, FolderRole, LabelId, ListScope, MailCommand, MailEvent,
+    PaneRow, category_colour_id, nest,
 };
 
 use super::list_rows::common;
@@ -24,6 +25,9 @@ pub(crate) enum Key {
     Favourite(FolderId),
     Account(AccountId),
     Folder(FolderId),
+    /// The heading over an account's labels.
+    Labels(AccountId),
+    Label(LabelId),
     /// The placeholders of an account whose folders are not here yet.
     Loading(AccountId),
     /// A new folder of the account whose name is being typed.
@@ -38,7 +42,10 @@ impl Key {
             Self::Flagged => Some(ListScope::Flagged),
             Self::Drafts => Some(ListScope::Drafts),
             Self::Favourite(folder) | Self::Folder(folder) => Some(ListScope::Folder(folder)),
-            Self::Outbox | Self::Account(_) | Self::Loading(_) | Self::New(_) => None,
+            Self::Label(label) => Some(ListScope::Label(label)),
+            Self::Outbox | Self::Account(_) | Self::Labels(_) | Self::Loading(_) | Self::New(_) => {
+                None
+            }
         }
     }
 
@@ -49,6 +56,8 @@ impl Key {
             }
             Self::Account(_) => "account",
             Self::Folder(_) | Self::New(_) => "folder",
+            Self::Labels(_) => "heading",
+            Self::Label(_) => "label",
             Self::Loading(_) => "loading",
         }
     }
@@ -62,6 +71,8 @@ pub(crate) struct Row {
     pub(crate) kind: &'static str,
     pub(crate) name: String,
     pub(crate) provider: &'static str,
+    /// The colour of a label's dot; empty without one.
+    pub(crate) colour: &'static str,
     pub(crate) depth: i32,
     pub(crate) count: String,
     pub(crate) count_unread: bool,
@@ -156,6 +167,7 @@ impl FoldersView {
     fn gone(&self) -> bool {
         match self.open.and_then(Key::scope) {
             Some(ListScope::Folder(id)) => self.data.folder(id).is_none(),
+            Some(ListScope::Label(id)) => self.data.label(id).is_none(),
             _ => false,
         }
     }
@@ -196,13 +208,13 @@ impl FoldersView {
         self.start()
     }
 
-    /// "Go to Inbox": the Inbox of the account whose folder is open, else of the first that has
+    /// "Go to Inbox": the Inbox of the account whose folder or label is open, else of the first that has
     /// one.
     pub(crate) fn go_to_inbox(&mut self) -> Vec<Effect> {
-        let here = match self.open.and_then(Key::scope) {
-            Some(ListScope::Folder(id)) => self.data.folder(id).map(|(account, _)| account),
-            _ => None,
-        };
+        let here = self
+            .open
+            .and_then(Key::scope)
+            .and_then(|scope| self.data.account_of(scope));
         let others = self.data.accounts().iter().map(|account| account.id);
         let Some(inbox) = here
             .into_iter()
@@ -303,6 +315,23 @@ impl FoldersView {
         let mut effects = self.uncover(folder);
         effects.extend(self.open_row(Key::Folder(folder)));
         effects.push(Effect::Reveal);
+        effects
+    }
+
+    /// Opens a label. One that is not shown in the pane has no row to bring on screen.
+    pub(crate) fn show_label(&mut self, label: LabelId) -> Vec<Effect> {
+        let Some((account, one)) = self.data.label(label) else {
+            return Vec::new();
+        };
+        let shown = one.shown;
+        let mut effects = Vec::new();
+        if shown {
+            effects.extend(self.set_expanded(Key::Account(account), true));
+        }
+        effects.extend(self.open_row(Key::Label(label)));
+        if shown {
+            effects.push(Effect::Reveal);
+        }
         effects
     }
 
@@ -433,7 +462,10 @@ impl FoldersView {
                 continue;
             }
             match tree {
-                Some(tree) if !tree.rows.is_empty() => self.add_folders(tree, &mut rows),
+                Some(tree) if !tree.rows.is_empty() => {
+                    self.add_folders(tree, &mut rows);
+                    self.add_labels(account.id, &mut rows);
+                }
                 _ => rows.push(Row {
                     account: Some(account.id),
                     ..row(
@@ -504,6 +536,39 @@ impl FoldersView {
             row.spoken_name = format!("{}, {account}", row.spoken_name);
             row.account = Some(folder.account);
             rows.push(row);
+        }
+    }
+
+    /// The labels the user wants to see here, nested as at Gmail (DESIGN §3.36).
+    fn add_labels(&self, account: AccountId, rows: &mut Vec<Row>) {
+        if !self.data.has_labels(account) {
+            return;
+        }
+        let labels: Vec<_> = self
+            .data
+            .categories(account)
+            .iter()
+            .filter(|label| label.shown)
+            .collect();
+        if labels.is_empty() {
+            return;
+        }
+        rows.push(Row {
+            account: Some(account),
+            ..named(Key::Labels(account), "Labels", Count::default())
+        });
+        let names: Vec<&str> = labels.iter().map(|label| label.name.as_str()).collect();
+        for nested in nest(&names) {
+            let label = labels[nested.index];
+            let count = counted(CountShown::Unread, label.unread, label.messages);
+            rows.push(Row {
+                // By ear it is told with what it is in.
+                name: nested.name,
+                depth: i32::try_from(nested.depth).unwrap_or(i32::MAX),
+                colour: category_colour_id(label.colour),
+                account: Some(account),
+                ..named(Key::Label(label.id), label.name.as_str(), count)
+            });
         }
     }
 
@@ -581,6 +646,7 @@ fn row(key: Key, count: Count, spoken_name: String) -> Row {
         kind: key.kind(),
         name: String::new(),
         provider: "",
+        colour: "",
         depth: 0,
         count: count.shown,
         count_unread: count.unread,
@@ -638,16 +704,17 @@ pub(crate) fn plan(old: &[Row], new: &[Row]) -> Vec<Step> {
     steps
 }
 
-/// The row `row` is under: the folder or the account before it, one level up.
+/// The row `row` is under: the folder, the label or the account before it, one level up.
 pub(crate) fn parent(rows: &[Row], row: usize) -> Option<usize> {
     let this = rows.get(row)?;
     let above = rows[..row].iter().enumerate().rev();
     match this.key {
-        Key::Folder(_) | Key::Loading(_) | Key::New(_) => above
+        Key::Folder(_) | Key::Label(_) | Key::Loading(_) | Key::New(_) => above
             .take_while(|(_, other)| other.account == this.account)
             .find(|(_, other)| match other.key {
                 Key::Account(_) => true,
-                Key::Folder(_) => other.depth < this.depth,
+                Key::Folder(_) if matches!(this.key, Key::Label(_)) => false,
+                Key::Folder(_) | Key::Label(_) => other.depth < this.depth,
                 _ => false,
             })
             .map(|(at, _)| at),
@@ -663,7 +730,7 @@ pub(crate) fn next(rows: &[Row], row: i32, step: i32) -> Option<usize> {
     let mut at = row.checked_add(step.signum())?;
     loop {
         let index = usize::try_from(at).ok()?;
-        if !matches!(rows.get(index)?.key, Key::Loading(_)) {
+        if !matches!(rows.get(index)?.key, Key::Loading(_) | Key::Labels(_)) {
             return Some(index);
         }
         at += step.signum();
@@ -677,7 +744,7 @@ mod tests {
     };
 
     use super::super::mail_data::tests::{
-        account, activity, favourites, folder, folder_id, sync, tree,
+        account, activity, favourites, folder, folder_id, label, labels_of, sync, tree,
     };
     use super::*;
 
@@ -1190,5 +1257,101 @@ mod tests {
     fn parent_key(view: &FoldersView, row: usize) -> Option<Key> {
         let rows = view.rows();
         parent(&rows, row).map(|at| rows[at].key)
+    }
+
+    /// The home account is at Gmail: Travel with Norway in it, Receipts is hidden.
+    fn with_labels() -> Pane {
+        let mut pane = pane();
+        let mut norway = label(33, "Travel/Norway", true);
+        norway.unread = 4;
+        norway.colour = my_mail_core::CategoryColour::preset(0).expect("a preset");
+        let labels = vec![
+            label(31, "Travel", true),
+            label(32, "Receipts", false),
+            norway,
+        ];
+        pane.view.apply(&labels_of(pane.home.id, labels));
+        pane
+    }
+
+    fn label_key(id: i64) -> Key {
+        Key::Label(LabelId::from_raw(id).expect("a label's id"))
+    }
+
+    #[test]
+    fn labels_are_listed_under_their_account_s_folders() {
+        let mut pane = with_labels();
+        let rows = pane.view.rows();
+        let at = rows.len() - 4;
+        assert_eq!(names(&rows[at..]), ["Inbox", "Labels", "Travel", "Norway"]);
+        let kinds: Vec<_> = rows[at..].iter().map(|row| (row.kind, row.depth)).collect();
+        assert_eq!(
+            kinds,
+            [("folder", 0), ("heading", 0), ("label", 0), ("label", 1)]
+        );
+        let norway = &rows[at + 3];
+        assert_eq!((norway.count.as_str(), norway.count_unread), ("4", true));
+        assert_eq!(norway.spoken_name, "Travel/Norway, 4 unread");
+        assert_eq!((rows[at + 2].colour, norway.colour), ("", "red"));
+        assert!(
+            rows.iter()
+                .all(|row| row.account != Some(pane.work.id) || row.kind != "label")
+        );
+
+        // The heading is no place to stop at.
+        let next = |row: usize, step| next(&rows, i32::try_from(row).unwrap(), step);
+        assert_eq!(next(at, 1), Some(at + 2));
+        assert_eq!(next(at + 2, -1), Some(at));
+        assert_eq!(parent(&rows, at + 3), Some(at + 2));
+        let home = rows
+            .iter()
+            .position(|row| row.key == Key::Account(pane.home.id));
+        assert_eq!(parent(&rows, at + 2), home);
+        assert_eq!(pane.view.open_row(Key::Labels(pane.home.id)), []);
+
+        // Closed, or with none to show, there is no heading either.
+        pane.view.set_expanded(Key::Account(pane.home.id), false);
+        assert_eq!(names(&pane.view.rows()).last(), Some(&"Personal"));
+        pane.view.set_expanded(Key::Account(pane.home.id), true);
+        pane.view
+            .apply(&labels_of(pane.home.id, vec![label(32, "Receipts", false)]));
+        assert!(!names(&pane.view.rows()).contains(&"Labels"));
+    }
+
+    #[test]
+    fn a_label_opens_and_its_list_goes_with_it() {
+        let mut pane = with_labels();
+        let label_33 = LabelId::from_raw(33).expect("a label's id");
+        pane.view.set_expanded(Key::Account(pane.home.id), false);
+        let effects = pane.view.show_label(label_33);
+        assert!(
+            effects.contains(&Effect::Open(ListScope::Label(label_33))),
+            "{effects:?}"
+        );
+        assert!(effects.contains(&Effect::Reveal));
+        let rows = pane.view.rows();
+        let current: Vec<_> = rows.iter().filter(|row| row.current).collect();
+        assert_eq!(current[0].key, label_key(33));
+        // The Inbox of the account it is of.
+        let effects = pane.view.go_to_inbox();
+        assert!(
+            effects.contains(&Effect::Open(ListScope::Folder(folder_id(20)))),
+            "{effects:?}"
+        );
+        // One that has no row is opened all the same, and nothing is scrolled to.
+        let hidden = LabelId::from_raw(32).expect("a label's id");
+        let effects = pane.view.show_label(hidden);
+        assert!(effects.contains(&Effect::Open(ListScope::Label(hidden))));
+        assert!(!effects.contains(&Effect::Reveal));
+        assert_eq!(
+            pane.view.show_label(LabelId::from_raw(99).expect("an id")),
+            []
+        );
+        // Deleted: something else is opened.
+        let effects = pane
+            .view
+            .apply(&labels_of(pane.home.id, vec![label(31, "Travel", true)]));
+        assert_ne!(effects, [], "its list is gone");
+        assert!(pane.view.rows().iter().all(|row| row.key != label_key(32)));
     }
 }

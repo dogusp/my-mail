@@ -73,6 +73,16 @@ impl Value {
         Some(text)
     }
 
+    /// The value as several texts; one alone is one of them.
+    pub(crate) fn texts(self, page: Option<u32>) -> Vec<String> {
+        let all = match self {
+            Self::ManyTexts(all) => all,
+            one => vec![one],
+        };
+        let all = all.into_iter().filter_map(|text| text.text(page));
+        all.filter(|text| !text.trim().is_empty()).collect()
+    }
+
     /// The value as a number.
     pub(crate) const fn number(&self) -> Option<i64> {
         match self {
@@ -157,6 +167,11 @@ mod tests {
             Value::Text8("ş".into()).text(Some(1200)).as_deref(),
             Some("ş")
         );
+        let some = [b"a".to_vec(), b" ".to_vec(), b"b\0".to_vec()];
+        let some = Value::ManyTexts(some.into_iter().map(Value::Text8).collect());
+        assert_eq!(some.texts(None), ["a", "b"]);
+        assert_eq!(Value::Text8(b"a".to_vec()).texts(None), ["a"]);
+        assert_eq!(Value::Number(1).texts(None), [""; 0]);
         assert_eq!(Value::Number(1).text(None), None);
         assert_eq!(Value::Number(1).number(), Some(1));
         assert_eq!(Value::Yes(true).number(), None);

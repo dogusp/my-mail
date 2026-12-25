@@ -1,5 +1,6 @@
 //! What `SearchDates` shows (DESIGN §3.16, ARCHITECTURE §9.10): a month to pick the two days in that are
-//! searched between. Only today and the days before it can be chosen. Plain Rust, tested without Qt.
+//! searched between. Among mail only today and the days before it can be chosen, among events a year back and ahead
+//! (§3.30). Plain Rust, tested without Qt.
 
 use my_mail_core::{Day, times};
 
@@ -15,6 +16,17 @@ pub(crate) enum Bound {
     First,
     Last,
 }
+
+/// What is searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Among {
+    #[default]
+    Mail,
+    Events,
+}
+
+/// How far a search among the events goes at most, in months, back and ahead (`calendar::EventDates`).
+const EVENT_MONTHS: i32 = 12;
 
 impl Bound {
     const fn name(self) -> &'static str {
@@ -60,6 +72,7 @@ pub(crate) struct Face {
 /// The two days and the month.
 #[derive(Debug)]
 pub(crate) struct DatesView {
+    among: Among,
     end: Bound,
     first: Option<Day>,
     last: Option<Day>,
@@ -91,9 +104,26 @@ fn today(calendar: &Calendar) -> Day {
 }
 
 impl DatesView {
+    /// The first and the last day that can be chosen; mail has no first one.
+    fn reach(&self, calendar: &Calendar) -> (Option<Day>, Day) {
+        let today = today(calendar);
+        match self.among {
+            Among::Mail => (None, today),
+            Among::Events => (
+                Some(times::plus_months(today, -EVENT_MONTHS)),
+                times::plus_months(today, EVENT_MONTHS),
+            ),
+        }
+    }
+
+    pub(crate) const fn among(&self) -> Among {
+        self.among
+    }
+
     pub(crate) fn new(calendar: &Calendar) -> Self {
         let today = today(calendar);
         Self {
+            among: Among::Mail,
             end: Bound::First,
             first: None,
             last: None,
@@ -103,12 +133,12 @@ impl DatesView {
     }
 
     /// Starts with the days that are set, or with today.
-    pub(crate) fn open(&mut self, set: Option<(Day, Day)>, calendar: &Calendar) {
-        let today = today(calendar);
+    pub(crate) fn open(&mut self, among: Among, set: Option<(Day, Day)>, calendar: &Calendar) {
+        self.among = among;
         self.end = Bound::First;
         self.first = set.map(|(first, _)| first);
         self.last = set.map(|(_, last)| last);
-        self.go(self.first.unwrap_or(today), today);
+        self.go(self.first.unwrap_or_else(|| today(calendar)), calendar);
     }
 
     pub(crate) fn set_end(&mut self, end: &str, calendar: &Calendar) {
@@ -122,25 +152,27 @@ impl DatesView {
             Bound::Last => self.last,
         };
         if let Some(day) = chosen {
-            self.go(day, today(calendar));
+            self.go(day, calendar);
         }
     }
 
-    /// The keyboard goes to `day`, or to today when that is still to come.
-    fn go(&mut self, day: Day, today: Day) {
-        self.at = day.min(today);
+    /// The keyboard goes to `day`, or to the nearest one that can be chosen.
+    fn go(&mut self, day: Day, calendar: &Calendar) {
+        let (first, last) = self.reach(calendar);
+        self.at = first.map_or(day, |first| day.max(first)).min(last);
         self.month = self.at;
     }
 
     pub(crate) fn step_month(&mut self, step: i32, calendar: &Calendar) {
         let month = times::plus_months(first_of_month(self.month), step);
-        if month <= today(calendar) {
+        let (first, last) = self.reach(calendar);
+        if month <= last && first.is_none_or(|first| first_of_month(first) <= month) {
             self.month = month;
         }
     }
 
     pub(crate) fn move_date(&mut self, days: i32, calendar: &Calendar) {
-        self.go(self.at.plus(days), today(calendar));
+        self.go(self.at.plus(days), calendar);
     }
 
     /// To the first day of the week, or to its last.
@@ -150,7 +182,7 @@ impl DatesView {
     }
 
     pub(crate) fn move_month(&mut self, step: i32, calendar: &Calendar) {
-        self.go(times::plus_months(self.at, step), today(calendar));
+        self.go(times::plus_months(self.at, step), calendar);
     }
 
     /// Chooses a day; false when it cannot be.
@@ -162,11 +194,11 @@ impl DatesView {
     }
 
     fn take(&mut self, day: Day, calendar: &Calendar) -> bool {
-        let today = today(calendar);
-        if day > today {
+        let (first, last) = self.reach(calendar);
+        if day > last || first.is_some_and(|first| day < first) {
             return false;
         }
-        self.go(day, today);
+        self.go(day, calendar);
         match self.end {
             Bound::First => {
                 self.first = Some(day);
@@ -200,6 +232,8 @@ impl DatesView {
 
     pub(crate) fn face(&self, calendar: &Calendar) -> Face {
         let today = today(calendar);
+        let (from, until) = self.reach(calendar);
+        let shown = first_of_month(self.month);
         let (year, month, _) = self.month.date();
         let days = times::month(self.month);
         let with = |word: &str, day: Option<Day>| match day {
@@ -218,14 +252,14 @@ impl DatesView {
                         spoken: calendar.date(*day),
                         today: *day == today,
                         outside: of != month,
-                        available: *day <= today,
+                        available: *day <= until && from.is_none_or(|from| from <= *day),
                     }
                 })
                 .collect(),
             date: iso(self.at),
             date_spoken: calendar.date(self.at),
-            can_go_back: true,
-            can_go_forward: times::plus_months(first_of_month(self.month), 1) <= today,
+            can_go_back: from.is_none_or(|from| first_of_month(from) < shown),
+            can_go_forward: times::plus_months(shown, 1) <= until,
             end: self.end.name(),
             first_text: with("From", self.first),
             last_text: with("To", self.last),
@@ -247,7 +281,7 @@ mod tests {
         // Thursday 17 December 2026.
         let calendar = calendar(NOW);
         let mut view = DatesView::new(&calendar);
-        view.open(None, &calendar);
+        view.open(Among::Mail, None, &calendar);
         (view, calendar)
     }
 
@@ -328,7 +362,7 @@ mod tests {
     fn it_opens_with_the_days_that_are_set() {
         let (mut view, _) = view();
         let calendar = american(NOW);
-        view.open(Some((day(3, 31), day(4, 2))), &calendar);
+        view.open(Among::Mail, Some((day(3, 31), day(4, 2))), &calendar);
         let face = view.face(&calendar);
         assert_eq!(face.month_title, "March 2026");
         assert_eq!(
@@ -342,7 +376,51 @@ mod tests {
         assert_eq!(view.face(&calendar).month_title, "December 2025");
         assert_eq!(view.at, day(2, 28), "only the month turned");
         // A search may be for days that are still to come.
-        view.open(Some((day(12, 20), day(12, 24))), &calendar);
+        view.open(Among::Mail, Some((day(12, 20), day(12, 24))), &calendar);
         assert_eq!(view.at, day(12, 17));
+    }
+
+    /// Events are looked for a year back and ahead, and no further.
+    #[test]
+    fn among_the_events_a_year_back_and_ahead() {
+        let (mut view, calendar) = view();
+        view.open(Among::Events, None, &calendar);
+        assert_eq!(view.among(), Among::Events);
+        let face = view.face(&calendar);
+        assert_eq!(face.date, "2026-12-17");
+        assert!(face.can_go_back && face.can_go_forward);
+        assert!(face.days.iter().all(|day| day.available));
+        view.step_month(12, &calendar);
+        let face = view.face(&calendar);
+        assert_eq!(face.month_title, "December 2027");
+        assert!(face.can_go_back && !face.can_go_forward);
+        let at = |face: &Face, date: &str| {
+            let day = face.days.iter().find(|day| day.date == date);
+            day.expect("a day of the month").available
+        };
+        assert!(at(&face, "2027-12-17") && !at(&face, "2027-12-18"));
+        view.step_month(1, &calendar);
+        assert_eq!(view.face(&calendar).month_title, "December 2027");
+        view.step_month(-24, &calendar);
+        let face = view.face(&calendar);
+        assert_eq!(face.month_title, "December 2025");
+        assert!(!face.can_go_back && face.can_go_forward);
+        assert!(at(&face, "2025-12-17") && !at(&face, "2025-12-16"));
+        view.step_month(-1, &calendar);
+        assert_eq!(view.face(&calendar).month_title, "December 2025");
+        assert!(!view.choose("2025-12-16", &calendar));
+        assert!(!view.choose("2027-12-18", &calendar));
+        // The keyboard stops at both ends.
+        view.move_month(-30, &calendar);
+        assert_eq!(view.face(&calendar).date, "2025-12-17");
+        view.move_month(30, &calendar);
+        assert_eq!(view.face(&calendar).date, "2027-12-17");
+        assert!(view.choose("2027-01-08", &calendar));
+        assert!(view.choose("2026-12-01", &calendar));
+        let ahead = Day::new(2027, 1, 8).expect("a day");
+        assert_eq!(view.chosen(), Some((day(12, 1), ahead)));
+        // Mail's own days again.
+        view.open(Among::Mail, None, &calendar);
+        assert!(!view.choose("2027-01-08", &calendar));
     }
 }

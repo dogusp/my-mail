@@ -269,6 +269,13 @@ impl CredentialStore {
         self.system.is_locked().await
     }
 
+    /// Whether the store itself is open, and the system asks the user first whether this version of my-mail may read what an earlier one
+    /// kept there: macOS does, after every update. To be asked when the store counts as locked; it asks the user nothing.
+    /// [`CredentialStore::unlock`] brings that question up.
+    pub async fn asks_about_new_version(&self) -> bool {
+        self.system.asks_about_new_version().await
+    }
+
     /// Unlocks the store if it is locked, and makes one where there is none; the system asks the user in a window of its own. For the button "Unlock…"
     /// (`docs/DESIGN.md` §3.48).
     ///

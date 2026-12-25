@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use proptest::prelude::*;
 
 use super::super::choices::{Always, Asks, Chosen, NameHash};
+use super::super::companies::{CompanyId, Trusted, id_of};
 use super::super::own::{Birth, KeyEntryId, OwnKeyId};
 use super::super::peers::Word;
 use super::super::records::{
@@ -168,6 +169,7 @@ type Choices = (
     BTreeMap<(OwnKeyId, Birth), Chosen>,
     Option<Asks>,
     BTreeMap<NameHash, Always>,
+    BTreeMap<CompanyId, Trusted>,
 );
 
 fn choices() -> impl Strategy<Value = Choices> {
@@ -189,6 +191,15 @@ fn choices() -> impl Strategy<Value = Choices> {
         is_on,
         address: is_on.then(person),
     });
+    let trusted =
+        proptest::collection::vec((0..2_u8, 1..4_i64, proptest::option::of(0..3_i64)), 0..3)
+            .prop_map(|all| {
+                let all = all.into_iter().map(|(no, number, since)| {
+                    let company = since.map(|since| (certificate(no), since));
+                    (id_of(&certificate(no)), Trusted { number, company })
+                });
+                all.collect()
+            });
     (
         proptest::collection::btree_map(
             (0..6_u8).prop_map(|birth| (id(birth % 2), Birth(number(birth)))),
@@ -197,6 +208,7 @@ fn choices() -> impl Strategy<Value = Choices> {
         ),
         proptest::option::of(asks),
         proptest::collection::btree_map((0..2_u8).prop_map(|one| [one; 32]), always, 0..3),
+        trusted,
     )
 }
 
@@ -246,7 +258,7 @@ fn all() -> impl Strategy<Value = All> {
     (own, choices(), withdrawals(), words(), doubts, passed).prop_map(
         |(
             (keys, removed, addresses, uses, forms, gone, entries),
-            (choices, asks, always),
+            (choices, asks, always, trusted),
             withdrawn,
             records,
             doubts,
@@ -259,6 +271,7 @@ fn all() -> impl Strategy<Value = All> {
                 choices,
                 asks,
                 always,
+                trusted,
                 uses,
                 forms,
                 gone,
@@ -325,6 +338,8 @@ enum Act {
     /// "Always encrypt" to this one of two, or no longer.
     Always(u8, bool),
     Ask(AskPassphrase),
+    /// This one of two may vouch for others, or no longer.
+    Trust(u8, bool),
     /// Another start, with what is to be done then.
     Start,
 }
@@ -345,11 +360,22 @@ fn act() -> impl Strategy<Value = Act> {
         1 => (key(), any::<bool>()).prop_map(|(key, along)| Act::Choose(key, along)),
         2 => (0..2_u8, any::<bool>()).prop_map(|(who, is_always)| Act::Always(who, is_always)),
         1 => some(&AskPassphrase::ALL).prop_map(Act::Ask),
+        2 => (0..2_u8, any::<bool>()).prop_map(|(who, is_trusted)| Act::Trust(who, is_trusted)),
         2 => Just(Act::Start),
     ]
 }
 
 const OTHERS: u8 = 4;
+
+async fn trusts(store: &KeyStore, who: u8, is_trusted: bool, version: u32) {
+    let company = certificate(who);
+    if is_trusted {
+        let since = at(version.into());
+        store.trust_company(company, since).await.unwrap();
+    } else {
+        store.distrust_company(id_of(&company)).await.unwrap();
+    }
+}
 
 /// Does it, if it can be done. Every form has a version of its own.
 async fn does(world: &mut World, act: &Act, version: u32) {
@@ -438,6 +464,7 @@ async fn does(world: &mut World, act: &Act, version: u32) {
             store.always_encrypt(who, *is_always).await.unwrap();
         }
         Act::Ask(asks) => store.ask_for_passphrase(*asks).await.unwrap(),
+        Act::Trust(who, is_trusted) => trusts(&store, *who, *is_trusted, version).await,
         Act::Start => {
             let folder = world.folder();
             store.close().await.unwrap();
@@ -537,6 +564,14 @@ fn assert_kept(world: &World, before: &[All], after: &All) {
         assert!(after.asks >= one.asks);
         for (who, always) in &one.always {
             assert!(after.always[who] >= *always, "mail may go out readable");
+        }
+        for (who, trusted) in &one.trusted {
+            let now = &after.trusted[who];
+            assert_eq!(
+                *now,
+                now.clone().join(trusted.clone()),
+                "an older word counts"
+            );
         }
         for (key, one) in &one.withdrawn {
             assert!(

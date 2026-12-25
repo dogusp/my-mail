@@ -1,20 +1,18 @@
-//! The agenda (milestone D1): today and the next 7 days of every account's calendar, read only, and
-//! the next-meeting card (`docs/ARCHITECTURE.md` §9.9).
+//! The agenda (milestone D1): today and the next 7 days of every account's calendar, read only
+//! (`docs/ARCHITECTURE.md` §9.9). The card of the next meeting is the calendar's ([`crate::calendar`]).
 //!
 //! - **the hub** ([`hub`]), one task that reads the calendars now and then, keeps them in the store
 //!   and tells what changed, also when only time went by;
-//! - **the days, the details** ([`days`]) **and the card** ([`card`]): pure functions of what is
-//!   kept, the time and the time zone;
+//! - **the days and the details** ([`days`]): pure functions of what is kept, the time and the time zone;
 //! - **the clock** ([`clock`]): the wall clock and the time zone, which follow sleep and changes;
 //! - **join links** ([`join`]): which are known and safe to open;
 //! - **from Microsoft Graph to the store** ([`map`]);
 //! - **the values** the interface sends and receives ([`view`]).
 
-mod card;
 pub(crate) mod clock;
 mod days;
 mod hub;
-mod join;
+pub(crate) mod join;
 mod map;
 mod view;
 
@@ -25,20 +23,20 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub use my_mail_model::MeetingService;
 pub use view::{
-    AccountTrouble, Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, AsOf, Card,
-    CardContent, CardMeeting, Countdown, EventDetails, EventKey, Known, LinkText, MonthDay,
-    Participant, Phase, Phase as EventPhase, Place, RepeatPattern, Repeats, Trouble, Upcoming,
+    AccountTrouble, Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, AsOf, Countdown,
+    EventDetails, EventKey, Known, LinkText, MonthDay, Participant, Phase, Phase as EventPhase,
+    Place, RepeatPattern, Repeats, Trouble, Upcoming,
 };
 
 use self::clock::Clock;
-pub(crate) use self::days::JOIN_EARLY;
+pub(crate) use self::days::{JOIN_EARLY, Span, countdown, next_tick};
+use crate::Event;
 use crate::accounts::tokens::Mailboxes;
 use crate::driver::Work;
 use crate::event::EventSink;
 use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
 use crate::reading::Desktop;
-use crate::{Event, Settings};
 
 /// What the hub is told.
 #[derive(Debug)]
@@ -68,7 +66,6 @@ pub(crate) struct Parts<M, D, C> {
     pub(crate) clients: Clients<M>,
     pub(crate) mailboxes: watch::Receiver<Mailboxes<M>>,
     pub(crate) network: watch::Receiver<Connectivity>,
-    pub(crate) settings: watch::Receiver<Settings>,
     pub(crate) desktop: D,
     pub(crate) clock: C,
     pub(crate) events: EventSink,
@@ -105,20 +102,14 @@ pub(crate) fn answer_without_mail(command: &AgendaCommand, events: &EventSink) {
         event: event.clone(),
     };
     let answer = match command {
-        AgendaCommand::Query => {
-            events.emit(Event::Agenda(AgendaEvent::Agenda(Agenda {
-                known: Known::NoCalendar,
-                troubles: Vec::new(),
-                days: Vec::new(),
-                begun: 0,
-                meetings_today: 0,
-                upcoming: None,
-            })));
-            AgendaEvent::Card(Card {
-                content: CardContent::Hidden,
-                as_of: None,
-            })
-        }
+        AgendaCommand::Query => AgendaEvent::Agenda(Agenda {
+            known: Known::NoCalendar,
+            troubles: Vec::new(),
+            days: Vec::new(),
+            begun: 0,
+            meetings_today: 0,
+            upcoming: None,
+        }),
         AgendaCommand::OpenDetails { event }
         | AgendaCommand::Join { event, .. }
         | AgendaCommand::OpenInBrowser { event, .. } => gone(event),

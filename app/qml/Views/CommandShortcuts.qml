@@ -11,6 +11,8 @@ Instantiator {
 
     required property var commands
     property bool listening: true
+    // Keys that mean something else where the keyboard is now.
+    property list<string> taken: []
 
     // The key of a command was pressed.
     signal used(string commandId)
@@ -22,7 +24,7 @@ Instantiator {
         required property bool ready
 
         sequences: [keys]
-        enabled: ready && shortcuts.listening
+        enabled: ready && shortcuts.listening && !shortcuts.taken.includes(keys)
         onActivated: {
             shortcuts.used(commandId)
             shortcuts.commands.run(commandId)

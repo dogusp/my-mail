@@ -1180,3 +1180,29 @@ async fn an_event_is_found_by_the_name_everybody_has_for_it() {
         Err(DavError::Unsupported) | Ok(_)
     ));
 }
+
+/// A card can be at another address by now: it is found by its `UID`, and written there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_is_found_where_it_is_now() {
+    let account = common::account(Kind::Contacts, Manner::default()).await;
+    for (file, uid) in [("a.vcf", "one-more"), ("b.vcf", "one")] {
+        let card = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:Ann\r\nN:;Ann;;;\r\nEND:VCARD\r\n"
+        );
+        account.fake.put("people", file, card);
+    }
+    let find = async |uid: &str| account.dav.card_with_uid(&account.at, uid).await;
+    let one = find("one").await.unwrap().unwrap();
+    assert!(one.href.as_str().ends_with("b.vcf"));
+    let more = find("one-more").await.unwrap().unwrap();
+    assert!(more.href.as_str().ends_with("a.vcf"));
+    assert!(find("on").await.unwrap().is_none());
+    account.fake.fail("REPORT", "", Fault::status(403), 1);
+    assert_eq!(find("one").await.unwrap_err(), DavError::Unsupported);
+
+    // What was read elsewhere goes along, and no version: that one was of the other address.
+    let file = one.file.clone();
+    let moved = one.at(more.href.clone());
+    assert_eq!(moved.href, more.href);
+    assert_eq!(moved.file, file);
+}

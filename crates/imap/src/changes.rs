@@ -66,7 +66,7 @@ pub struct FolderChanges {
     /// can be stored. The next check looks again. With a server that always miscounts, compare the
     /// folder now and then with [`Connection::flags`]: what it calls gone was asked for by its UID.
     pub removed_complete: bool,
-    /// Messages whose flags changed, or may have.
+    /// Messages whose flags, or at Gmail whose labels, changed, or may have.
     pub flags: Vec<MessageFlags>,
     /// Whether `flags` is everything. If not, the flags of the folder have to be compared.
     pub flags_complete: bool,
@@ -233,7 +233,7 @@ impl Connection {
             let command = self
                 .command("UID FETCH")
                 .uids(&UidSet::range(first, last))
-                .word("(UID FLAGS)")
+                .word(self.flag_items())
                 .word(format!("(CHANGEDSINCE {})", modseq.get()))
                 .expecting(MOST_ANSWERS, 0);
             let line = self

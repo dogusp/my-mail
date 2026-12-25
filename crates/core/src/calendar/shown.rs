@@ -5,17 +5,21 @@ use std::collections::HashMap;
 use my_mail_model::{
     AccountId, Answer, CalendarId, Day, EventId, OccurrenceTime, Privacy, ShowAs, Timestamp,
 };
+use my_mail_provider::calendar::whose;
 use my_mail_store::{
     CalendarAnswer, CalendarMonth, CalendarTime, CalendarView, ShownCalendar, ViewRow, Waits,
 };
 
 use super::days::{Direction, Stretch, View, Wall, WorkHours, WorkWeek, week_number};
 use super::drag::all_overlapping;
+use super::form::WrittenEvent;
 use super::layout::{self, DayCounts, MARKS, Room};
 use super::look::{Look, SHAPES, SWATCHES, looks, nearest_swatch};
+use super::pane::Offers;
+use super::preferences::Second;
 use super::view::{
     AgendaDays, DayList, Fits, Key, ListedCalendar, ListedDay, Meaning, NowLine, Row, Saving,
-    ShownDay, ShownView, Title, ViewBody,
+    SecondClock, ShownDay, ShownView, Title, ViewBody,
 };
 use crate::agenda::{AccountTrouble, JOIN_EARLY, KeptEvent, Known, Phase, Place};
 
@@ -26,11 +30,26 @@ pub(super) struct Here {
     pub(super) wall: Wall,
     pub(super) week: WorkWeek,
     pub(super) work: WorkHours,
+    /// The numbers of the weeks are shown.
+    pub(super) has_week_numbers: bool,
+    /// The clock of a second column of hours.
+    pub(super) second: Option<Second>,
 }
 
 impl Here {
     pub(super) fn today(&self) -> Day {
         self.wall.day_of(self.now)
+    }
+
+    /// The second column of hours beside those of `days`.
+    fn second_clock(&self, days: &Stretch) -> Option<SecondClock> {
+        let second = self.second.as_ref()?;
+        let (here, there) = second.names.clone();
+        matches!(days.view, View::Day | View::WorkWeek | View::Week).then(|| SecondClock {
+            here,
+            there,
+            hours: self.wall.hours_in(days.first(), &second.wall),
+        })
     }
 }
 
@@ -87,21 +106,25 @@ impl Listed {
                     is_hidden: one.is_hidden,
                     is_main: remote.is_main,
                     is_opened: one.is_opened,
+                    colleague: one.is_opened.then(|| whose(&remote.id)).flatten(),
                     waits: one.waits,
                     is_going: one.is_going,
                     rights: remote.rights,
+                    // These depend on more than the calendar alone, and are said when it is told.
+                    is_closed: false,
+                    offers: Offers::default(),
                 }
             })
             .collect();
         (Self { all }, to_store)
     }
 
-    fn get(&self, id: CalendarId) -> Option<&ListedCalendar> {
+    pub(super) fn get(&self, id: CalendarId) -> Option<&ListedCalendar> {
         self.all.iter().find(|one| one.id == id)
     }
 
     /// The look of what was kept of an account before its calendars were read: that of its main one, where that is known.
-    fn main_look(&self, account: AccountId, place: usize) -> Look {
+    pub(super) fn main_look(&self, account: AccountId, place: usize) -> Look {
         let main = self
             .all
             .iter()
@@ -123,8 +146,11 @@ pub(super) struct Stored {
     /// Of a month: what is known of each day, one after the other from the first.
     days: Option<Vec<DayCounts>>,
     pub(super) not_here: Vec<CalendarId>,
-    is_cut_off: bool,
+    pub(super) is_cut_off: bool,
     first_day_only: Vec<EventId>,
+    untold: Vec<EventId>,
+    /// What was written and not sent, which only this computer has.
+    pub(super) written: Vec<WrittenEvent>,
 }
 
 impl From<CalendarView> for Stored {
@@ -135,6 +161,8 @@ impl From<CalendarView> for Stored {
             not_here: view.not_here,
             is_cut_off: view.is_cut_off,
             first_day_only: view.first_day_only,
+            untold: view.untold,
+            written: Vec::new(),
         }
     }
 }
@@ -151,6 +179,8 @@ impl From<CalendarMonth> for Stored {
             not_here: month.not_here,
             is_cut_off: month.is_cut_off,
             first_day_only: month.first_day_only,
+            untold: month.untold,
+            written: Vec::new(),
         }
     }
 }
@@ -163,7 +193,7 @@ pub(super) fn most(room: Room) -> usize {
     }
 }
 
-fn phase(time: OccurrenceTime, here: &Here) -> Phase {
+pub(super) fn phase(time: OccurrenceTime, here: &Here) -> Phase {
     let (from, until) = match time {
         OccurrenceTime::Timed(from, until) => (from, until),
         OccurrenceTime::AllDay(first, until) => {
@@ -179,16 +209,26 @@ fn phase(time: OccurrenceTime, here: &Here) -> Phase {
     }
 }
 
-/// Whether "Join" is offered: shortly before it begins, and until it is over.
-fn joins(is_online: bool, meaning: Meaning, time: OccurrenceTime, now: Timestamp) -> bool {
+/// Whether "Join" is offered: with a link that is opened, shortly before it begins, and until it is over.
+pub(super) fn joins(
+    can_join: bool,
+    meaning: Meaning,
+    time: OccurrenceTime,
+    now: Timestamp,
+) -> bool {
     let OccurrenceTime::Timed(from, until) = time else {
         return false;
     };
     let early = from.unix_millis().saturating_sub(JOIN_EARLY);
-    is_online && meaning != Meaning::Cancelled && now.unix_millis() >= early && now < until
+    can_join && meaning != Meaning::Cancelled && now.unix_millis() >= early && now < until
 }
 
-fn stored_row(row: &ViewRow, first_only: &[EventId], listed: &Listed, here: &Here) -> Option<Row> {
+pub(super) fn stored_row(
+    row: &ViewRow,
+    first_only: &[EventId],
+    listed: &Listed,
+    here: &Here,
+) -> Option<Row> {
     let calendar = listed.get(row.calendar)?;
     let signs = row.signs;
     let meaning = Meaning::of(
@@ -223,13 +263,14 @@ fn stored_row(row: &ViewRow, first_only: &[EventId], listed: &Listed, here: &Her
         is_private: row.privacy != Privacy::Normal,
         repeats: signs.repeats,
         has_people: signs.has_people,
-        joins: joins(signs.is_online, meaning, row.time, here.now),
+        joins: joins(signs.can_join, meaning, row.time, here.now),
+        is_untold: false,
         is_first_only: first_only.contains(&row.event),
         overlaps: None,
     })
 }
 
-fn old_row(kept: &KeptEvent, look: Look, here: &Here) -> Row {
+pub(super) fn old_row(kept: &KeptEvent, look: Look, here: &Here) -> Row {
     let (entry, facts) = (&kept.entry, kept.entry.facts);
     let time = match entry.time {
         CalendarTime::Timed { start, end } => OccurrenceTime::Timed(start, end),
@@ -265,6 +306,42 @@ fn old_row(kept: &KeptEvent, look: Look, here: &Here) -> Row {
         repeats: facts.repeats,
         has_people: !entry.people.is_empty(),
         joins: joins(is_online, meaning, time, here.now),
+        is_untold: false,
+        is_first_only: false,
+        overlaps: None,
+    }
+}
+
+/// A new event that was written and not sent, where it would be. `place` is that of its account.
+fn draft_row(written: &WrittenEvent, listed: &Listed, place: usize, here: &Here) -> Row {
+    // What is written can end before it begins.
+    let time = match written.time {
+        OccurrenceTime::Timed(from, until) => OccurrenceTime::Timed(from, until.max(from)),
+        OccurrenceTime::AllDay(first, until) => {
+            OccurrenceTime::AllDay(first, until.max(first.plus(1)))
+        }
+    };
+    let calendar = written.calendar.and_then(|id| listed.get(id));
+    Row {
+        key: Key::Draft(written.id),
+        account: written.account,
+        calendar: calendar.map(|one| one.id),
+        look: calendar.map_or_else(|| listed.main_look(written.account, place), |one| one.look),
+        title: written.title.clone(),
+        place: Place {
+            room: written.place.clone(),
+            online: None,
+        },
+        is_online: written.is_online,
+        time,
+        meaning: Meaning::Draft,
+        phase: phase(time, here),
+        saving: Saving::Saved,
+        is_private: written.is_private,
+        repeats: written.repeats,
+        has_people: written.has_people,
+        joins: false,
+        is_untold: false,
         is_first_only: false,
         overlaps: None,
     }
@@ -318,22 +395,27 @@ fn gather(
     let mut found: Vec<(Option<usize>, Row)> = Vec::new();
     for (place, row) in stored.rows.iter().enumerate() {
         if is_shown(row.time)
-            && let Some(row) = stored_row(row, &stored.first_day_only, listed, here)
+            && let Some(shown) = stored_row(row, &stored.first_day_only, listed, here)
         {
-            found.push((Some(place), row));
+            let shown = Row {
+                is_untold: stored.untold.contains(&row.event),
+                ..shown
+            };
+            found.push((Some(place), shown));
+        }
+    }
+    let place_of = |id: AccountId| accounts.iter().position(|account| *account == id);
+    for one in &stored.written {
+        let row = draft_row(one, listed, place_of(one.account).unwrap_or(0), here);
+        if is_shown(row.time) {
+            found.push((None, row));
         }
     }
     // Nobody goes to what they declined; the store leaves those out as well.
     let kept = kept.iter();
     for one in kept.filter(|one| one.entry.answer != CalendarAnswer::Declined) {
-        let account = accounts
-            .iter()
-            .position(|account| *account == one.id.account);
-        let row = old_row(
-            one,
-            listed.main_look(one.id.account, account.unwrap_or(0)),
-            here,
-        );
+        let place = place_of(one.id.account).unwrap_or(0);
+        let row = old_row(one, listed.main_look(one.id.account, place), here);
         if is_shown(row.time) {
             found.push((None, row));
         }
@@ -496,13 +578,14 @@ pub(super) fn view(
     };
     let week = shown_days.first().map(|day| day.week).filter(|week| {
         let is_one = shown_days.iter().all(|day| day.week == *week);
-        is_one && !matches!(stretch.view, View::Month | View::Agenda)
+        is_one && here.has_week_numbers && !matches!(stretch.view, View::Month | View::Agenda)
     });
     ShownView {
         request: *request,
         view: stretch.view,
         title: title(stretch),
         week,
+        week_numbers: here.has_week_numbers,
         earlier: stretch.next(Direction::Earlier, &here.week),
         later: stretch.next(Direction::Later, &here.week),
         days: shown_days,
@@ -512,7 +595,7 @@ pub(super) fn view(
         chosen: None,
         work: here.work,
         now: NowLine::on(days, here.now, &here.wall),
-        second_clock: None,
+        second_clock: here.second_clock(stretch),
         known: standing.known,
         troubles: standing.troubles,
         not_here: stored.not_here.clone(),

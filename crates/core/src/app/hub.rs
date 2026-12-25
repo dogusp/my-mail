@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::file_link::path_of;
 use super::instance::{Arrived, Instance};
 use super::newest::{self, Ask, NewVersion};
 use super::note::Note;
@@ -20,6 +21,7 @@ use super::{Input, LateAppearance, Parts, details};
 use crate::accounts::{Bus, ParentWindow, portal};
 use crate::appearance::AppearanceReader;
 use crate::event::EventSink;
+use crate::reading::is_from_file;
 use crate::status::AccountKinds;
 use crate::{Event, Settings};
 
@@ -46,6 +48,8 @@ pub(super) struct Hub {
     events: EventSink,
     /// The interface takes events.
     ready: bool,
+    /// Somebody shows how old this version is.
+    tells_age: bool,
     /// The link my-mail was started with, until the interface is ready.
     started_with: Option<String>,
     /// What came before the interface was ready.
@@ -73,6 +77,7 @@ impl Hub {
             appearance: parts.appearance,
             events: parts.events,
             ready: false,
+            tells_age: false,
             started_with: parts.link,
             early: VecDeque::new(),
             waiting: Vec::new(),
@@ -109,11 +114,11 @@ impl Hub {
                     self.emit(AppEvent::NewVersion(answer.unwrap_or(NewVersion::NoAnswer)));
                 }
                 // A month can end while nothing happens.
-                () = tokio::time::sleep(LOOK_AGAIN), if self.ready && self.released.is_some() => {}
+                () = tokio::time::sleep(LOOK_AGAIN), if self.tells_age && self.released.is_some() => {}
                 () = tokio::time::sleep_until(ask_at.unwrap_or_else(Instant::now)),
                     if ask_at.is_some() => self.ask(),
             }
-            if self.ready {
+            if self.tells_age {
                 self.tell_age();
             }
             self.save().await;
@@ -165,7 +170,14 @@ impl Hub {
                     self.early.push_back(arrived);
                 }
             }
-            AppCommand::WindowsOpen { drafts, messages } => self.note.windows(&drafts, &messages),
+            AppCommand::WindowsOpen {
+                drafts,
+                mut messages,
+            } => {
+                // One that is a file is known by its number in this run only.
+                messages.retain(|message| !is_from_file(*message));
+                self.note.windows(&drafts, &messages);
+            }
             AppCommand::TryMailLink { window } => {
                 self.open(TRIAL.to_owned(), window, AppEvent::TryMailLinkFailed);
             }
@@ -185,6 +197,8 @@ impl Hub {
                 }
             }
             AppCommand::AskForNewVersion => self.ask_for_new_version(),
+            // It is told right after this, as after anything else that happens.
+            AppCommand::TellAge => self.tells_age = true,
             AppCommand::StopAsking => self.asking = JoinSet::new(),
             AppCommand::QueryDetails { qt, window_system } => {
                 let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
@@ -210,11 +224,12 @@ impl Hub {
             return;
         }
         let link = self.started_with.take();
+        let reads = link.as_deref().is_some_and(|link| path_of(link).is_some());
         let writes = link.as_deref().is_some_and(|link| {
             Task::of(link) == Some(Task::NewMail) || MailLink::parse(link).is_ok()
         });
         let started = Started {
-            only_writing: writes && self.has_accounts(),
+            only_writing: (writes || reads) && self.has_accounts(),
             stopped: self.stopped.take(),
             teach_keys: self.note.teaches_keys(),
         };
@@ -271,6 +286,10 @@ impl Hub {
             } else {
                 AppEvent::Raise { activation }
             });
+            return;
+        }
+        if let Some(path) = path_of(&link) {
+            self.emit(AppEvent::OpenFile { path, activation });
             return;
         }
         match MailLink::parse(&link) {

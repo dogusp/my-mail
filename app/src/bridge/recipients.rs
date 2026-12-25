@@ -7,6 +7,7 @@ use cxx_qt_lib::{QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant
 use my_mail_core::writing::{ComposeId, Field, RecipientEntry};
 
 use super::compose::{draft_of, run};
+use super::draft_protection_view::Mark;
 use super::hub;
 use super::reading_text::clean;
 use super::row_steps::{FIRST_ROLE, qt_index, replay, role_names, steps};
@@ -127,7 +128,7 @@ pub mod qobject {
     impl cxx_qt::Initialize for Recipients {}
 }
 
-const ROLES: [&str; 4] = ["name", "address", "invalid", "spokenName"];
+const ROLES: [&str; 5] = ["name", "address", "invalid", "spokenName", "readable"];
 
 /// The Rust side of `Recipients`.
 #[derive(Default)]
@@ -136,7 +137,7 @@ pub struct RecipientsRust {
     field: QString,
     count: i32,
     of: Option<(ComposeId, Field)>,
-    rows: Vec<RecipientEntry>,
+    rows: Vec<(RecipientEntry, Mark)>,
 }
 
 impl cxx_qt::Initialize for qobject::Recipients {
@@ -174,7 +175,7 @@ impl qobject::Recipients {
             .of
             .and_then(|(id, field)| desk::with(|desk| desk.entries(id, field)));
         if let Some(next) = next {
-            let steps = steps(&self.rows, &next, entry_text);
+            let steps = steps(&self.rows, &next, |(entry, _)| entry_text(entry));
             replay!(self, steps);
             let count = qt_index(self.rows.len());
             if self.count != count {
@@ -220,7 +221,7 @@ impl qobject::Recipients {
 
     fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
         let row = usize::try_from(index.row()).ok();
-        let Some(entry) = row.and_then(|row| self.rows.get(row)) else {
+        let Some((entry, mark)) = row.and_then(|row| self.rows.get(row)) else {
             return QVariant::default();
         };
         let person = entry.recipient();
@@ -228,7 +229,8 @@ impl qobject::Recipients {
             0 => text(&clean(entry.label())),
             1 => text(&person.map_or_else(String::new, |person| clean(person.address().as_str()))),
             2 => QVariant::from(&person.is_none()),
-            3 => text(&spoken_entry(entry)),
+            3 => text(&format!("{}{}", spoken_entry(entry), mark.spoken())),
+            4 => text(mark.icon()),
             _ => QVariant::default(),
         }
     }

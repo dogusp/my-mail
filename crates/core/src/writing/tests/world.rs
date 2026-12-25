@@ -1,5 +1,5 @@
 //! What the stories need of a provider: its servers with what is on them, another device that is busy there, and what
-//! goes wrong on the way. Each provider's fake is one: [`super::graph`], and
+//! goes wrong on the way. Each provider's fake is one: [`super::graph`], [`super::google`], and
 //! [`super::office`] for servers of any provider (IMAP and SMTP).
 
 use std::time::Duration;
@@ -50,8 +50,8 @@ pub(super) enum Wrong {
 }
 
 pub(super) trait World: Sized {
-    /// Whether a mail that is written is saved as a draft there, too.
-    const SAVES_DRAFTS: bool;
+    /// Whether the server gets what this computer cannot store any more, as Microsoft does.
+    const SAVES_PAST_STORE: bool;
 
     /// The world, and a bench at it with one account.
     async fn open() -> (Self, Bench);
@@ -80,6 +80,11 @@ pub(super) trait World: Sized {
 
     /// From now on its servers put copies into Sent by themselves, some time later, or not, where that is not the same for all.
     fn keeps(&self, _how: u8) {}
+
+    /// Whether nothing of ours lies at these servers that is not wanted any more. `rows` is what is here.
+    fn is_tidy(&self, _rows: &[DraftRow]) -> bool {
+        true
+    }
 
     /// What holds at the end of every story at these servers besides, and is broken loudly. `is_doubled`: the user wanted a
     /// mail to go although it may have gone.

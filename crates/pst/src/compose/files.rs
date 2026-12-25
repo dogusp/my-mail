@@ -61,6 +61,9 @@ enum Method {
     Object,
 }
 
+/// The name of an attachment as the table has it, and the node it is in.
+pub(super) type Attached = (Option<Value>, Option<Node>);
+
 /// A type a file can have in a message. Those that say how the message itself is built are none for a file
 /// ([MS-OXCMAIL] 2.1.3.4.2).
 fn media_type(written: Option<&str>, name: &str) -> MediaType {
@@ -88,19 +91,7 @@ impl<R: Read + Seek> Composer<'_, R> {
         flags: i64,
         depth: usize,
     ) -> Result<Vec<Part>, Fault> {
-        let nodes = if let Ok(nodes) = whole(self.attachments(props.sub))? {
-            nodes
-        } else {
-            // The table is broken, but the files may be there: each is a node of its own in the message ([MS-PST] 2.4.6).
-            self.lose(LossKind::File, None);
-            let nodes = whole(self.ndb.sub_nodes(props.sub, ATTACHMENT, MAX_PARTS))?;
-            let nodes = nodes.unwrap_or_default().into_iter();
-            nodes.map(|(_, node)| (None, Some(node))).collect()
-        };
-        // `mfHasAttach` ([MS-PST] 2.4.6)
-        if nodes.is_empty() && flags & 0x10 != 0 {
-            self.lose(LossKind::File, None);
-        }
+        let nodes = self.attached(props, flags)?;
         let mut parts = Vec::new();
         for (row_name, node) in nodes {
             self.parts += 1;
@@ -123,6 +114,24 @@ impl<R: Read + Seek> Composer<'_, R> {
         Ok(parts)
     }
 
+    /// What the message has attached, with the name that stands in its table where there is nothing else.
+    pub(super) fn attached(&mut self, props: &Props, flags: i64) -> Result<Vec<Attached>, Fault> {
+        let nodes = if let Ok(nodes) = whole(self.attachments(props.sub))? {
+            nodes
+        } else {
+            // The table is broken, but the files may be there: each is a node of its own in the message ([MS-PST] 2.4.6).
+            self.lose(LossKind::File, None);
+            let nodes = whole(self.ndb.sub_nodes(props.sub, ATTACHMENT, MAX_PARTS))?;
+            let nodes = nodes.unwrap_or_default().into_iter();
+            nodes.map(|(_, node)| (None, Some(node))).collect()
+        };
+        // `mfHasAttach` ([MS-PST] 2.4.6)
+        if nodes.is_empty() && flags & 0x10 != 0 {
+            self.lose(LossKind::File, None);
+        }
+        Ok(nodes)
+    }
+
     /// Remembers what is not in the message, so that two that differ only in it have different numbers. The names in the
     /// list of losses are cut.
     fn absent(&mut self, what: LossKind, place: Option<&str>, name: Option<&str>) {
@@ -132,8 +141,7 @@ impl<R: Read + Seek> Composer<'_, R> {
     }
 
     /// The attachments the table names, with the name that stands there.
-    #[expect(clippy::type_complexity, reason = "used once")]
-    fn attachments(&mut self, sub: u64) -> Result<Vec<(Option<Value>, Option<Node>)>, Fault> {
+    fn attachments(&mut self, sub: u64) -> Result<Vec<Attached>, Fault> {
         let mut found = Vec::new();
         let Some(node) = self.ndb.sub_node(sub, ATTACHMENTS)? else {
             // Without a table there may still be some.
@@ -170,7 +178,7 @@ impl<R: Read + Seek> Composer<'_, R> {
     }
 
     /// One attachment.
-    fn file(
+    pub(super) fn file(
         &mut self,
         props: Props,
         page: Option<u32>,
@@ -244,6 +252,21 @@ impl<R: Read + Seek> Composer<'_, R> {
         }))
     }
 
+    /// The message in an attachment; `None` when it cannot be read.
+    pub(super) fn message_in(&mut self, props: &Props) -> Result<Option<(Node, Props)>, Fault> {
+        let node = match self.get(props, DATA, LossKind::Details)? {
+            Some(Value::Object(nid)) => {
+                whole(self.ndb.sub_node(props.sub, nid))?.unwrap_or_default()
+            }
+            _ => None,
+        };
+        let Some(node) = node else {
+            return Ok(None);
+        };
+        let inside = whole(Props::open(self.ndb, node))?.ok();
+        Ok(inside.map(|inside| (node, inside)))
+    }
+
     /// A message that is attached.
     fn attached_message(
         &mut self,
@@ -252,17 +275,12 @@ impl<R: Read + Seek> Composer<'_, R> {
         name: Option<String>,
         depth: usize,
     ) -> Result<Option<Part>, Fault> {
-        let node = match self.get(props, DATA, LossKind::Details)? {
-            Some(Value::Object(nid)) => {
-                whole(self.ndb.sub_node(props.sub, nid))?.unwrap_or_default()
-            }
-            _ => None,
+        let inside = if depth < MAX_DEPTH {
+            self.message_in(props)?
+        } else {
+            None
         };
-        let inside = match node {
-            Some(node) if depth < MAX_DEPTH => whole(Props::open(self.ndb, node))?.ok(),
-            _ => None,
-        };
-        let (Some(node), Some(inside)) = (node, inside) else {
+        let Some((node, inside)) = inside else {
             self.absent(LossKind::Message, None, name.as_deref());
             self.lose_one(LossKind::Message, name);
             return Ok(None);

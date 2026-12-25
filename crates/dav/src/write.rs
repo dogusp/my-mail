@@ -13,13 +13,13 @@
 //! So every call can be made again with the same arguments, after a crash too, and that is how
 //! [`DavError::OutcomeUnknown`] is settled.
 
-use my_mail_ical::Calendar;
+use my_mail_ical::{Calendar, Contact};
 
 use crate::answer::{Reasons, problem};
 use crate::client::Dav;
 use crate::collections::Collection;
 use crate::error::{BadAnswer, DavError, Result};
-use crate::file::{CALENDAR, File, Item, has_all, is_done, is_same, uid};
+use crate::file::{CALENDAR, File, Item, card_form, has_all, is_done, is_same, uid};
 use crate::homes::Homes;
 use crate::href::Href;
 use crate::http::{Answer, Call};
@@ -319,12 +319,29 @@ impl Dav {
         at: &Collection,
         uid: &str,
     ) -> Result<Option<Item<Calendar>>> {
-        match self.look_for_uid(at, uid, CALENDAR).await {
+        self.with_this_uid(at, uid, CALENDAR).await
+    }
+
+    async fn with_this_uid<F: File>(
+        &self,
+        at: &Collection,
+        uid: &str,
+        accept: &'static str,
+    ) -> Result<Option<Item<F>>> {
+        match self.look_for_uid(at, uid, accept).await {
             Ok((None, Some(error))) => Err(error),
             Ok((found, _)) => Ok(found),
             Err(DavError::Refused { .. } | DavError::Forbidden(_)) => Err(DavError::Unsupported),
             Err(error) => Err(error),
         }
+    }
+
+    /// The card with this `UID`, whatever its name: [`event_with_uid`](Self::event_with_uid) for address books.
+    ///
+    /// # Errors
+    /// As [`event_with_uid`](Self::event_with_uid).
+    pub async fn card_with_uid(&self, at: &Collection, uid: &str) -> Result<Option<Item<Contact>>> {
+        self.with_this_uid(at, uid, card_form(false)).await
     }
 
     /// The one with this `UID`, and what kept one that matches from being read.

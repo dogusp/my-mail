@@ -9,10 +9,12 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use my_mail_core::{AccountId, AccountSummary, Command, Event, SignInState};
+use my_mail_core::{AccountId, AccountSummary, Command, Event, SignInAttempt, SignInState};
 
 use super::desktop::{ffi::copy_to_clipboard, parent_window};
 use super::hub;
+use super::import_text;
+use super::shared_calendar_view::Handed;
 use super::sign_in_view::{
     CONSENT_ASKS, CONSENT_CLOSE, CONSENT_ID_LABEL, CONSENT_LEAD, Finished, SignInView, Start,
     client_id_problem, organisation, state, tenant_problem,
@@ -64,6 +66,10 @@ pub mod qobject {
         /// "Sign in again" for the account with this id (a row of Settings → Accounts).
         #[qinvokable]
         fn sign_in_again(self: Pin<&mut SignIn>, account_id: &QString);
+
+        /// Asks this account of Microsoft in the browser whether old mail may be brought into it.
+        #[qinvokable]
+        fn allow_import(self: Pin<&mut SignIn>, account_id: &QString, what: &QString);
 
         /// Sign in with the organisation's own registration (both fields already checked).
         #[qinvokable]
@@ -138,6 +144,8 @@ pub struct SignInRust {
     consent_id_label: QString,
     consent_close: QString,
     view: SignInView,
+    /// The account that was asked for a permission, until the core says that the browser opens.
+    unanswered: Option<AccountId>,
     /// The core's last list, for "Sign in again" to name its account.
     accounts: Vec<AccountSummary>,
 }
@@ -164,6 +172,7 @@ impl Default for SignInRust {
             consent_id_label: QString::from(CONSENT_ID_LABEL),
             consent_close: QString::from(CONSENT_CLOSE),
             view,
+            unanswered: None,
             accounts: Vec::new(),
         }
     }
@@ -172,12 +181,16 @@ impl Default for SignInRust {
 impl cxx_qt::Initialize for qobject::SignIn {
     fn initialize(self: Pin<&mut Self>) {
         let thread = self.qt_thread();
+        hub::attach_sign_in(thread.clone());
         let Some(context) = context::get() else {
             tracing::error!("SignIn created without an application context; it stays empty");
             return;
         };
         context.dispatcher.attach(Box::new(move |event: &Event| {
-            if !matches!(event, Event::SignIn(_) | Event::Accounts(_)) {
+            if !matches!(
+                event,
+                Event::SignIn { .. } | Event::Accounts(_) | Event::Permissions(_)
+            ) {
                 return Delivery::Delivered;
             }
             let event = event.clone();
@@ -205,7 +218,16 @@ pub(crate) fn send(command: Command) {
 impl qobject::SignIn {
     fn apply(mut self: Pin<&mut Self>, event: &Event) {
         match event {
-            Event::SignIn(next) => {
+            Event::SignIn {
+                attempt,
+                state: next,
+            } => {
+                // What is late for a sign-in that another one took the place of.
+                if hub::read(|shared| !shared.is_latest(*attempt)) {
+                    tracing::debug!("news of a sign-in that is over");
+                    return;
+                }
+                self.as_mut().rust_mut().unanswered = None;
                 let (view, finished) = self.view.after(next);
                 self.as_mut().show(&view);
                 match finished {
@@ -213,6 +235,13 @@ impl qobject::SignIn {
                     Some(Finished::Nothing) => self.over(None),
                     None => {}
                 }
+            }
+            // Allowed already: no browser opens, and this is all the core says.
+            Event::Permissions(told) if self.unanswered == Some(told.account) => {
+                self.as_mut().rust_mut().unanswered = None;
+                let (view, _) = self.view.after(&SignInState::Idle);
+                self.as_mut().show(&view);
+                self.over(None);
             }
             Event::Accounts(list) => {
                 self.as_mut().rust_mut().accounts.clone_from(list);
@@ -239,12 +268,31 @@ impl qobject::SignIn {
     }
 
     /// Starts `start`: state 1, without its links, shows before this returns.
-    fn begin(self: Pin<&mut Self>, start: Start) {
-        let command = start.command(parent_window());
+    fn begin(mut self: Pin<&mut Self>, start: Start) {
+        self.as_mut().rust_mut().unanswered = match &start {
+            Start::Further(account, _) => Some(account.id),
+            _ => None,
+        };
+        let attempt = SignInAttempt::next();
+        let command = start.command(attempt, parent_window());
         let view = self.view.starting(start.account());
-        hub::change(|shared| shared.started(start));
+        hub::change(|shared| shared.started(attempt, start));
         self.show(&view);
         send(command);
+    }
+
+    /// Goes on with a sign-in that something else began, from where it is: "Try again" asks for the same permission once more.
+    pub(crate) fn take_over(mut self: Pin<&mut Self>, handed: Handed) {
+        let Handed {
+            attempt,
+            account,
+            permission,
+            state,
+        } = handed;
+        let view = self.view.starting(Some(&account));
+        hub::change(|shared| shared.started(attempt, Start::Further(account, permission)));
+        self.as_mut().show(&view);
+        self.apply(&Event::SignIn { attempt, state });
     }
 
     fn start(self: Pin<&mut Self>) {
@@ -270,6 +318,23 @@ impl qobject::SignIn {
         self.begin(Start::Again(account));
     }
 
+    fn allow_import(self: Pin<&mut Self>, account_id: &QString, what: &QString) {
+        let Some(permission) = import_text::permission(&what.to_string()) else {
+            tracing::debug!("an import needs no such permission");
+            return;
+        };
+        let id = account_id.to_string();
+        let account = self
+            .accounts
+            .iter()
+            .find(|account| account.id.to_string() == id);
+        let Some(account) = account.cloned() else {
+            tracing::debug!("a permission for an account that is not listed");
+            return;
+        };
+        self.begin(Start::Further(account, permission));
+    }
+
     fn start_with(self: Pin<&mut Self>, client_id: &QString, tenant: &QString) {
         if let Some(start) = organisation(&client_id.to_string(), &tenant.to_string()) {
             self.begin(start);
@@ -292,7 +357,9 @@ impl qobject::SignIn {
             let (view, _) = self.view.after(&SignInState::Idle);
             self.show(&view);
         }
-        send(Command::CancelSignIn);
+        send(Command::CancelSignIn {
+            attempt: hub::read(hub::Shared::attempt),
+        });
     }
 
     fn open_again(self: Pin<&mut Self>) {

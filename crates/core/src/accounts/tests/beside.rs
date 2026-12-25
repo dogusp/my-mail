@@ -25,6 +25,7 @@ use crate::accounts::{
     LocalProblem, ServerName,
 };
 use crate::calendar::clients::{CalendarsAt, NoCalendars};
+use crate::contacts::clients::{ContactsAt, NoContacts};
 use crate::mail::Mailbox;
 use crate::{Command, Event};
 
@@ -55,7 +56,7 @@ async fn world_that_waits(
     }
     world.dav = Some(Davs {
         finder: Finder::for_tests(fake.network()).await.unwrap(),
-        network: fake.network(),
+        network: Some(fake.network()),
         first_pause,
     });
     world.restart().await;
@@ -960,6 +961,55 @@ async fn the_server_is_changed_when_nobody_works_with_the_old_one() {
     let soon = Duration::from_millis(50);
     let unwanted = tokio::time::timeout(soon, working.is_unwanted()).await;
     assert!(unwanted.is_err());
+}
+
+/// The same for the contacts, which are another place: the calendars stay where they are, and whoever works there goes on.
+#[tokio::test]
+async fn the_contacts_are_reached_and_change_places_by_themselves() {
+    let (mut world, fake, account, _) = added(Manner::default(), true).await;
+    let server = stored(&world, account).await.contacts.unwrap();
+    let mailbox = calendars_of(&world, account);
+    let none = mailbox.contacts_at(None).await;
+    assert!(matches!(none, Err(NoContacts::Nowhere)));
+    let Ok(ContactsAt::Server(client)) = mailbox.contacts_at(Some(&server)).await else {
+        panic!("the server is known")
+    };
+    let before = signed_in(&fake);
+    client.homes().await.unwrap();
+    assert!(signed_in(&fake) > before);
+    let vault = world.bench.vault.clone();
+    vault.fail(Op::Load, CredentialStoreError::Locked);
+    let locked = mailbox.contacts_at(Some(&server)).await;
+    assert!(matches!(locked, Err(NoContacts::KeyringLocked)));
+    vault.fail(Op::Load, failed());
+    let broken = mailbox.contacts_at(Some(&server)).await;
+    assert!(matches!(broken, Err(NoContacts::Other(_))));
+    vault.fail(Op::Load, CredentialStoreError::Corrupt);
+    let corrupt = mailbox.contacts_at(Some(&server)).await;
+    assert!(matches!(corrupt, Err(NoContacts::SignInAgain)));
+
+    fake.set_password(OWN);
+    let shared = world.bench.shared.clone();
+    let mut calendars = shared.places.work(account).await;
+    let mut contacts = shared.address_books.work(account).await;
+    let other = enter(account, Contacts, "dav.example.org", Some(OWN));
+    press(&world, other);
+    tokio::time::timeout(PATIENCE, contacts.is_unwanted())
+        .await
+        .unwrap();
+    assert_eq!(stored(&world, account).await.contacts, Some(server));
+    drop(contacts);
+    assert_eq!(
+        settled(&mut world).await.contacts,
+        there_with_its_own("dav.", "example.org")
+    );
+    let soon = Duration::from_millis(50);
+    let unwanted = tokio::time::timeout(soon, calendars.is_unwanted()).await;
+    assert!(unwanted.is_err());
+
+    world.restart().await;
+    let old = mailbox.contacts_at(None).await;
+    assert!(matches!(old, Err(NoContacts::Changing)));
 }
 
 #[tokio::test]

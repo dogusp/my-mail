@@ -53,6 +53,7 @@ pub(in crate::bridge) fn row(number: i64, title: &str, time: OccurrenceTime) -> 
         repeats: false,
         has_people: false,
         joins: false,
+        is_untold: false,
         is_first_only: false,
         overlaps: None,
     }
@@ -110,6 +111,7 @@ pub(in crate::bridge) fn shown(view: View, days: &[Day], rows: Vec<Row>, room: R
         chosen: None,
         work: WorkHours::default(),
         now: NowLine::on(days, now, &wall()),
+        week_numbers: true,
         second_clock: None,
         known: Known::Current,
         troubles: Vec::new(),
@@ -163,6 +165,15 @@ fn an_event_is_a_block_in_its_day() {
         "Waiting to be saved. Stand-up. Tuesday 15 December, 10:00 to 11:00. Room 4 and online. Repeats."
     );
     assert!(!block.crowded && !block.over);
+
+    // Nobody can work out when it repeats.
+    let mut odd = row(1, "Rotation", timed(15, 10, 1));
+    (odd.repeats, odd.is_first_only) = (true, true);
+    let view = shown(View::WorkWeek, &week(), vec![odd], Room::Lines(3));
+    assert_eq!(
+        self::drawn(&view, false)[0].spoken,
+        "Rotation. Tuesday 15 December, 10:00 to 11:00. Repeats, only the first day is known."
+    );
 }
 
 #[test]
@@ -365,6 +376,16 @@ fn an_event_that_is_said_begins_with_its_state() {
         "Over. Not saved. Private. Supplier call. Tuesday 15 December, 23:00 to Wednesday 16 December, 02:00."
     );
     assert_eq!(drawn[1].signs, "lock error");
+    // It is saved, but the server's answer was lost.
+    let mut offsite = row(3, "Offsite", timed(15, 13, 1));
+    offsite.is_untold = true;
+    let view = shown(View::WorkWeek, &week(), vec![offsite], Room::Lines(3));
+    let untold = self::drawn(&view, false);
+    assert_eq!(
+        untold[0].spoken,
+        "Not sure the others were told. Offsite. Tuesday 15 December, 13:00 to 14:00."
+    );
+    assert_eq!(untold[0].signs, "warning");
     // Past midnight it is a piece of the next day as well.
     assert_eq!(
         (drawn[1].goes_on, drawn[2].from_earlier, drawn[2].day),

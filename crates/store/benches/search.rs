@@ -138,6 +138,7 @@ fn message(words: &[String], number: u64) -> (RemoteMessage, KeptBody) {
         meeting: None,
         classification: Classification::Focused,
         size: None,
+        protection: None,
     };
     let body = KeptBody {
         kind: BodyKind::Html,

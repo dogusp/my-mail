@@ -20,6 +20,11 @@ SelectButton {
 
     signal chosen(int index)
 
+    // Its menu with the keyboard on the first line, for a list whose rows have the keys.
+    function openMenu() {
+        menu.openFromKeyboard()
+    }
+
     text: choices[currentIndex] ?? ""
     spokenName: name + ": " + text
     onClicked: visualFocus ? menu.openFromKeyboard() : menu.open()

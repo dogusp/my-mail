@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use my_mail_model::{AccountId, DraftId, FolderId, SortBy};
+use my_mail_model::{AccountId, DraftId, FolderId, LabelId, SortBy};
 use rusqlite::{ErrorCode, ffi};
 
 /// The underlying error of a file-system or database failure.
@@ -169,6 +169,13 @@ pub enum StoreError {
         id: AccountId,
     },
 
+    /// Who signed in has another mailbox than the account's, so the account can't be reached that way. Nothing was changed.
+    #[error("this is another mailbox than the account's")]
+    AnotherMailbox {
+        /// The account.
+        id: AccountId,
+    },
+
     /// The account would be another mailbox, and something of the one it is would be lost. Nothing was changed.
     #[error("something of the account's mailbox would be lost: {losses:?}")]
     MailboxNotDone {
@@ -200,6 +207,17 @@ pub enum StoreError {
         draft: DraftId,
     },
 
+    /// This mail to the guests of a meeting was thrown away, and what it says was settled in another way since. Nothing was changed.
+    #[error("another mail says this already")]
+    Overtaken {
+        /// The mail.
+        draft: DraftId,
+    },
+
+    /// The text of this draft is encrypted, and was asked for as if it could be read here.
+    #[error("the draft is encrypted")]
+    DraftIsSealed,
+
     /// A new order of the accounts does not name every account exactly once; the accounts
     /// changed since the list was read. Nothing was changed.
     #[error("the new order does not match the accounts")]
@@ -211,6 +229,17 @@ pub enum StoreError {
         /// The id that was asked for.
         id: FolderId,
     },
+
+    /// No label has this number (any more): it was deleted, or its account is not shown.
+    #[error("there is no such label")]
+    LabelNotFound {
+        /// The number that was asked for.
+        id: LabelId,
+    },
+
+    /// An account was to be reached by the user's own Google client, and what was said to be Gmail's folders has no "All Mail".
+    #[error("the folders that were said to be Gmail's have no \"All Mail\"")]
+    NoAllMail,
 
     /// A window of the message list was asked for with more rows than
     /// [`MAX_WINDOW`](crate::MAX_WINDOW).
@@ -294,12 +323,17 @@ impl StoreError {
             | Self::NotFound { .. }
             | Self::SqliteTooOld { .. }
             | Self::NoMailServers { .. }
+            | Self::AnotherMailbox { .. }
             | Self::MailboxNotDone { .. }
             | Self::TrustedTooMuch { .. }
             | Self::InboxStaysInbox { .. }
             | Self::MayBeOut { .. }
+            | Self::Overtaken { .. }
+            | Self::DraftIsSealed
             | Self::OrderMismatch
+            | Self::NoAllMail
             | Self::FolderNotFound { .. }
+            | Self::LabelNotFound { .. }
             | Self::WindowTooLarge { .. }
             | Self::RowKeyMismatch { .. }
             | Self::KeyNotFound
@@ -334,12 +368,17 @@ impl StoreError {
             | Self::NotFound { .. }
             | Self::SqliteTooOld { .. }
             | Self::NoMailServers { .. }
+            | Self::AnotherMailbox { .. }
             | Self::MailboxNotDone { .. }
             | Self::TrustedTooMuch { .. }
             | Self::InboxStaysInbox { .. }
             | Self::MayBeOut { .. }
+            | Self::Overtaken { .. }
+            | Self::DraftIsSealed
             | Self::OrderMismatch
+            | Self::NoAllMail
             | Self::FolderNotFound { .. }
+            | Self::LabelNotFound { .. }
             | Self::WindowTooLarge { .. }
             | Self::RowKeyMismatch { .. }
             | Self::KeyNotFound
@@ -617,8 +656,13 @@ mod tests {
             StoreError::Closed,
             StoreError::Interrupted,
             StoreError::NoMailServers { id },
+            StoreError::AnotherMailbox { id },
             StoreError::InboxStaysInbox { id },
             StoreError::SqliteTooOld { found: "3.52.0" },
+            StoreError::NoAllMail,
+            StoreError::LabelNotFound {
+                id: LabelId::from_raw(4).unwrap(),
+            },
         ];
         for error in &errors {
             let message = error.to_string();
@@ -653,6 +697,9 @@ mod tests {
             StoreError::OrderMismatch,
             StoreError::FolderNotFound {
                 id: FolderId::from_raw(4).unwrap(),
+            },
+            StoreError::LabelNotFound {
+                id: LabelId::from_raw(4).unwrap(),
             },
             StoreError::WindowTooLarge {
                 asked: 5000,

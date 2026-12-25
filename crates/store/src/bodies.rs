@@ -22,8 +22,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use my_mail_model::{
-    AccountId, ClaimedAddress, ConversationKey, DisplayName, FolderRole, Mailbox, MeetingMessage,
-    MessageId, MessageSummary, SafeFileName, ServerId, Timestamp,
+    AccountId, ClaimedAddress, ConversationKey, ConversationPlace, DisplayName, FolderRole,
+    Mailbox, MeetingMessage, MessageId, MessageSummary, SafeFileName, ServerId, Timestamp,
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::contents::{Contents, Hash};
 use crate::db::Db;
 use crate::messages::meeting_to_column;
-use crate::{Store, StoreError, folders, messages};
+use crate::{Store, StoreError, folders, labels, messages, opened_texts, protected};
 
 /// A month on average, in milliseconds.
 pub(crate) const MONTH: i64 = 2_629_746_000;
@@ -129,7 +129,7 @@ impl fmt::Debug for KeptBody {
 
 /// How often the server's news of a message may have changed its body. Read it before asking for the
 /// body, and keep the body with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BodyRevision(i64);
 
 /// Everything the database knows about a message to be read, but its body.
@@ -348,22 +348,50 @@ impl Store {
         revision: BodyRevision,
         body: Arc<KeptBody>,
     ) -> Result<Keeping, StoreError> {
+        self.keep_with_source(id, revision, body, None).await
+    }
+
+    /// As [`keep_body`](Self::keep_body), with the message as it came if something in it is signed or encrypted.
+    pub(crate) async fn keep_with_source(
+        &self,
+        id: MessageId,
+        revision: BodyRevision,
+        body: Arc<KeptBody>,
+        source: Option<Arc<Vec<u8>>>,
+    ) -> Result<Keeping, StoreError> {
         let contents = Arc::clone(self.contents());
         let written = Arc::clone(&body);
-        let (hash, incoming) = blocking(move || {
+        let (hash, incoming, source) = blocking(move || {
             let content = written.content.as_bytes();
-            Ok((Hash::of(content), contents.write(content)?))
+            let incoming = contents.write(content)?;
+            let source = source
+                .map(|source| Ok::<_, StoreError>((Hash::of(&source), contents.write(&source)?)));
+            Ok((Hash::of(content), incoming, source.transpose()?))
         })
         .await?;
         let contents = Arc::clone(self.contents());
+        let mut placed = vec![hash];
+        placed.extend(source.as_ref().map(|(hash, _)| *hash));
         self.call(move |connection, path| {
-            changing(connection, path, &contents, Some(hash), |db| {
+            changing(connection, path, &contents, &placed, |db| {
                 if !db.exists("SELECT 1 FROM messages WHERE id = ?1", [id.raw()])? {
                     return Ok(Keeping::Gone);
                 }
                 add_content(db, hash, incoming.size)?;
                 contents.place(incoming, hash)?;
+                // What was inside of it goes with the body before, and is the same when this is the same message.
+                let sums = (hash.0, source.as_ref().map(|(hash, _)| hash.0));
+                let inside = opened_texts::of_the_same(db, id, sums)?;
+                // The source of the body before goes with it, too.
                 write_body(db, id, revision, &body, hash, Timestamp::now())?;
+                if let Some((hash, incoming)) = source {
+                    add_content(db, hash, incoming.size)?;
+                    contents.place(incoming, hash)?;
+                    protected::write_source(db, id, hash)?;
+                }
+                if let Some(inside) = inside {
+                    opened_texts::write(db, id, &inside)?;
+                }
                 Ok(Keeping::Kept)
             })
         })
@@ -452,7 +480,7 @@ impl Store {
             blocking(move || Ok((Hash::of(&content), contents.write(&content)?))).await?;
         let contents = Arc::clone(self.contents());
         self.call(move |connection, path| {
-            changing(connection, path, &contents, Some(hash), |db| {
+            changing(connection, path, &contents, &[hash], |db| {
                 let of = params![id.raw(), attachment.as_str()];
                 let before: Option<Option<[u8; 32]>> = db.first(
                     "SELECT content FROM message_attachments WHERE message_id = ?1 AND \
@@ -497,12 +525,14 @@ impl Store {
             let db = Db::new(connection, path);
             require_account(db, account)?;
             if !sender.address.is_empty() {
+                // Kept as it is written, as the list of them shows it.
                 db.run(
-                    "INSERT OR IGNORE INTO picture_senders (account_id, address_key, name, \
-                     allowed_at) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO picture_senders (account_id, address_key, name, allowed_at) \
+                     SELECT ?1, lower(?2), ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM picture_senders \
+                       WHERE account_id = ?1 AND address_key(address_key) = address_key(?2))",
                     params![
                         account.to_string(),
-                        sender.address.key(),
+                        sender.address.as_str(),
                         sender.name.as_str(),
                         Timestamp::now().unix_millis()
                     ],
@@ -525,7 +555,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.call(move |connection, path| {
             Db::new(connection, path).run(
-                "DELETE FROM picture_senders WHERE account_id = ?1 AND address_key = ?2",
+                "DELETE FROM picture_senders WHERE account_id = ?1 AND address_key(address_key) = ?2",
                 [account.to_string(), address.key()],
             )?;
             Ok(())
@@ -544,7 +574,7 @@ impl Store {
             // SQLite takes the other columns from the row that has the maximum.
             Db::new(connection, path).all(
                 "SELECT address_key, name, max(allowed_at) FROM picture_senders \
-                 GROUP BY address_key ORDER BY max(allowed_at) DESC, address_key",
+                 GROUP BY address_key(address_key) ORDER BY max(allowed_at) DESC, address_key",
                 [],
                 |row| {
                     Ok(PictureSender {
@@ -570,7 +600,7 @@ impl Store {
     ) -> Result<BlockedSender, StoreError> {
         self.call(move |connection, path| {
             let rows = Db::new(connection, path).all(
-                "DELETE FROM picture_senders WHERE address_key = ?1 \
+                "DELETE FROM picture_senders WHERE address_key(address_key) = ?1 \
                  RETURNING account_id, address_key, name, allowed_at",
                 [address.key()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -671,7 +701,7 @@ impl Store {
         }
     }
 
-    async fn read_content(&self, hash: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+    pub(crate) async fn read_content(&self, hash: Hash) -> Result<Option<Vec<u8>>, StoreError> {
         let contents = Arc::clone(self.contents());
         blocking(move || contents.read(hash)).await
     }
@@ -680,7 +710,7 @@ impl Store {
     async fn forget_body(&self, id: MessageId, hash: Hash) -> Result<(), StoreError> {
         let contents = Arc::clone(self.contents());
         self.call(move |connection, path| {
-            changing(connection, path, &contents, None, |db| {
+            changing(connection, path, &contents, &[], |db| {
                 db.run(
                     "DELETE FROM message_bodies WHERE message_id = ?1 AND content = ?2",
                     params![id.raw(), hash.0],
@@ -712,24 +742,24 @@ pub(crate) fn begin<'c>(
 
 /// Runs `change` in a transaction and drops the contents nobody uses after it.
 ///
-/// `placed` is the content whose file `change` puts in its place: when nothing is changed after all, a
+/// `placed` are the contents whose files `change` puts in their places: when nothing is changed after all, a
 /// file without a row goes too.
 fn changing(
     connection: &mut Connection,
     path: &Path,
     contents: &Contents,
-    placed: Option<Hash>,
+    placed: &[Hash],
     change: impl FnOnce(Db<'_>) -> Result<Keeping, StoreError>,
 ) -> Result<Keeping, StoreError> {
     let outcome = change_and_sweep(connection, path, contents, change);
-    if !matches!(outcome, Ok(Keeping::Kept))
-        && let Some(placed) = placed
-        && matches!(
-            Db::new(connection, path).exists("SELECT 1 FROM contents WHERE hash = ?1", [placed.0]),
-            Ok(false)
-        )
-    {
-        remove_files(contents, &[placed]);
+    if !matches!(outcome, Ok(Keeping::Kept)) {
+        let db = Db::new(connection, path);
+        for placed in placed {
+            let is_named = db.exists("SELECT 1 FROM contents WHERE hash = ?1", [placed.0]);
+            if matches!(is_named, Ok(false)) {
+                remove_files(contents, &[*placed]);
+            }
+        }
     }
     outcome
 }
@@ -779,9 +809,11 @@ fn sweep(db: Db<'_>) -> Result<Dropped, StoreError> {
         let unused = db.run(
             "DELETE FROM contents WHERE hash = ?1 \
              AND NOT EXISTS (SELECT 1 FROM message_bodies WHERE content = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM message_sources WHERE content = ?1) \
              AND NOT EXISTS (SELECT 1 FROM message_attachments WHERE content = ?1) \
              AND NOT EXISTS (SELECT 1 FROM event_texts WHERE kept_file = ?1) \
              AND NOT EXISTS (SELECT 1 FROM contact_texts WHERE kept_file = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM import_made WHERE kept_file = ?1) \
              AND NOT EXISTS (SELECT 1 FROM change_kept WHERE file = ?1) \
              AND NOT EXISTS (SELECT 1 FROM change_own WHERE file = ?1)",
             [hash],
@@ -898,7 +930,7 @@ fn to_read(
     let from = message.from.as_ref().map(|from| from.address.key());
     let pictures_allowed = match from.filter(|key| !key.is_empty()) {
         Some(key) => db.exists(
-            "SELECT 1 FROM picture_senders WHERE account_id = ?1 AND address_key = ?2",
+            "SELECT 1 FROM picture_senders WHERE account_id = ?1 AND address_key(address_key) = ?2",
             [&account, &key],
         )?,
         None => false,
@@ -916,7 +948,7 @@ fn to_read(
         ),
         role: folder.role,
         own: db.all(
-            "SELECT address_key FROM account_addresses WHERE account_id = ?1",
+            "SELECT DISTINCT address_key(address_key) FROM account_addresses WHERE account_id = ?1",
             [&account],
             |row| row.get(0),
         )?,
@@ -926,13 +958,21 @@ fn to_read(
 }
 
 fn conversation(db: Db<'_>, key: &ConversationKey) -> Result<Vec<ConversationPart>, StoreError> {
+    let (own, account) = match key.place {
+        ConversationPlace::Folder(folder) => (folder.raw(), None),
+        ConversationPlace::Label(label) => match labels::get(db, label)? {
+            // No folder has this number.
+            Some(label) => (0, Some(label.account.to_string())),
+            None => return Ok(Vec::new()),
+        },
+    };
     // The folders first, then a seek per folder in `messages_by_conversation`.
     let mut found: Vec<(i64, i64, bool, bool, Option<Mailbox>)> = Vec::new();
     let folders: Vec<i64> = db.all(
-        "SELECT f.id FROM folders f JOIN folders own ON own.account_id = f.account_id \
-         WHERE own.id = ?1 AND (f.id = ?1 OR f.role NOT IN ('drafts', 'deleted_items', \
-         'junk_email'))",
-        [key.folder.raw()],
+        "SELECT f.id FROM folders f \
+         WHERE f.account_id = coalesce(?2, (SELECT account_id FROM folders WHERE id = ?1)) \
+         AND (f.id = ?1 OR f.role NOT IN ('drafts', 'deleted_items', 'junk_email'))",
+        params![own, account],
         |row| row.get(0),
     )?;
     for folder in folders {
@@ -966,6 +1006,41 @@ fn conversation(db: Db<'_>, key: &ConversationKey) -> Result<Vec<ConversationPar
             })
         })
         .collect())
+}
+
+/// Two rows are one message, and `from` is about to go: what was read of it is `to`'s, unless that has its own. Only what is current is of use.
+pub(crate) fn hand_over(db: Db<'_>, from: i64, to: i64) -> Result<(), StoreError> {
+    let has_own = db.exists(
+        "SELECT 1 FROM message_bodies AS b JOIN messages AS m ON m.id = b.message_id \
+         WHERE m.id = ?1 AND b.revision = m.body_revision",
+        [to],
+    )?;
+    if has_own {
+        return Ok(());
+    }
+    // An older one goes first, so that its contents are noted as of no use.
+    db.run("DELETE FROM message_bodies WHERE message_id = ?1", [to])?;
+    let taken = db.run(
+        "INSERT INTO message_bodies (message_id, revision, kind, content, reply_to, bcc, web_link, meeting, used_at) \
+         SELECT t.id, t.body_revision, b.kind, b.content, b.reply_to, b.bcc, b.web_link, b.meeting, b.used_at \
+         FROM message_bodies AS b JOIN messages AS m ON m.id = b.message_id AND b.revision = m.body_revision \
+         JOIN messages AS t ON t.id = ?2 WHERE b.message_id = ?1",
+        [from, to],
+    )?;
+    if taken > 0 {
+        db.run(
+            "INSERT INTO message_attachments (message_id, position, server_id, kind, name, file_name, media_type, size, \
+             is_inline, content_id, content) \
+             SELECT ?2, position, server_id, kind, name, file_name, media_type, size, is_inline, content_id, content \
+             FROM message_attachments WHERE message_id = ?1",
+            [from, to],
+        )?;
+        db.run(
+            "INSERT INTO opened_texts (message_id, key_name, text) SELECT ?2, key_name, text FROM opened_texts WHERE message_id = ?1",
+            [from, to],
+        )?;
+    }
+    Ok(())
 }
 
 /// The body of `id` without its content, whether it is current, and the content's hash.

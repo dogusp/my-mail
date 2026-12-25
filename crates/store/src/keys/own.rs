@@ -110,6 +110,12 @@ number! {
 }
 
 impl OwnKeyId {
+    /// The key with this number, as [`as_bytes`](Self::as_bytes) gave it.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
     pub(super) fn of(key: &KeyRef) -> Self {
         let sum = check_sum(&[
             b"own key",

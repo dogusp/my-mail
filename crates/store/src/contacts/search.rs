@@ -9,6 +9,7 @@ use rusqlite::params;
 
 use super::list::{self, ContactRow};
 use super::rows;
+use crate::address;
 use crate::calendars::rows::print_of;
 use crate::db::Db;
 use crate::{Store, StoreError};
@@ -351,7 +352,7 @@ fn rank(
     let mut rank: Option<Rank> = None;
     for contact in matches.of_person(person) {
         db.each(
-            "SELECT c.is_favourite OR c.is_star_here, a.address_key FROM contacts AS c \
+            "SELECT c.is_favourite OR c.is_star_here, address_key(a.address_key) FROM contacts AS c \
                JOIN contact_addresses AS a ON a.contact_id = c.id WHERE c.id = ?1",
             [contact],
             |row| {
@@ -401,11 +402,14 @@ fn ranked(
         if count < least {
             break;
         }
-        let holders: Vec<(i64, i64)> = db.all(
-            "SELECT c.person, c.id FROM contact_addresses AS a JOIN contacts AS c ON c.id = a.contact_id WHERE a.address_key = ?1",
-            [key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let mut holders: Vec<(i64, i64)> = Vec::new();
+        for key in address::written(key) {
+            holders.extend(db.all(
+                "SELECT c.person, c.id FROM contact_addresses AS a JOIN contacts AS c ON c.id = a.contact_id WHERE a.address_key = ?1",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?);
+        }
         for (person, contact) in holders {
             if take(person, contact)? >= most && least == 0 {
                 least = count;
@@ -476,7 +480,7 @@ fn addresses(
     written: &HashMap<String, u32>,
 ) -> Result<Vec<String>, StoreError> {
     let mut all: Vec<(String, String)> = db.all(
-        "SELECT a.address, a.address_key FROM contacts AS c JOIN contact_addresses AS a ON a.contact_id = c.id \
+        "SELECT a.address, address_key(a.address_key) FROM contacts AS c JOIN contact_addresses AS a ON a.contact_id = c.id \
          WHERE c.person = ?1 ORDER BY c.id, a.position",
         [person],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -507,7 +511,7 @@ fn groups(
             continue;
         }
         let keys: Vec<Option<String>> = db.all(
-            "SELECT min(a.address_key) FROM group_members AS m JOIN contacts AS c ON c.id = m.contact_id AND c.person > 0 \
+            "SELECT min(address_key(a.address_key)) FROM group_members AS m JOIN contacts AS c ON c.id = m.contact_id AND c.person > 0 \
              LEFT JOIN contact_addresses AS a ON a.contact_id = c.id WHERE m.group_id = ?1 GROUP BY c.id",
             [group.id.raw()],
             |row| row.get(0),

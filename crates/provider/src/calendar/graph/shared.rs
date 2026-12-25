@@ -26,7 +26,7 @@ fn or_no<T>(answer: Result<T, GraphError>) -> Result<Option<T>, GraphError> {
         Err(error)
             if matches!(
                 ErrorKind::from(error.kind()),
-                ErrorKind::NotFound | ErrorKind::AccessDenied
+                ErrorKind::NotFound | ErrorKind::AccessDenied | ErrorKind::MailboxUnavailable
             ) =>
         {
             Ok(None)
@@ -134,6 +134,7 @@ impl<M: AccessTokens> Microsoft<M> {
                 name: who.to_string(),
                 colour: None,
                 is_main: false,
+                is_own: false,
                 rights: CalendarRights {
                     see_details: false,
                     see_private: false,
@@ -205,6 +206,7 @@ fn theirs(
                 .filter(|name| !name.is_empty())
                 .map_or_else(|| who.to_string(), str::to_owned),
             is_main: false,
+            is_own: false,
             rights: CalendarRights {
                 rename: false,
                 remove: false,

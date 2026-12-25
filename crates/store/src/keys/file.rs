@@ -26,17 +26,18 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use my_mail_system::ours::Precious;
 use rusqlite::{Connection, OpenFlags, Row};
+use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 
 use super::records::{All, Dropped, Found};
-use super::{KeyRef, MIGRATIONS, split};
+use super::{DamagedFile, KeyRef, MIGRATIONS, split};
 use crate::database::{self, BUSY_TIMEOUT};
 use crate::db::Db;
 use crate::files::{self, DataDirectory};
@@ -415,11 +416,65 @@ pub(super) fn damaged(data: &DataDirectory) -> Result<Vec<PathBuf>, StoreError> 
     Ok(found.into_iter().map(|(path, _)| path).collect())
 }
 
-pub(super) fn delete_damaged(data: &DataDirectory) -> Result<(), StoreError> {
+/// The same, as they are now.
+pub(super) fn look_at_damaged(data: &DataDirectory) -> Result<Vec<DamagedFile>, StoreError> {
+    let mut found = Vec::new();
     for path in damaged(data)? {
+        match DamagedFile::look(&path) {
+            Ok(file) => found.push(file),
+            // It went since the folder was read.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(data.name(StoreError::from_io(&path, error))),
+        }
+    }
+    Ok(found)
+}
+
+/// Deletes these, if they are all that is kept and still what they were. False when they aren't: nothing was deleted then.
+pub(super) fn delete_damaged(
+    data: &DataDirectory,
+    files: &[DamagedFile],
+) -> Result<bool, StoreError> {
+    if look_at_damaged(data)? != files {
+        return Ok(false);
+    }
+    for file in files {
+        let path = data.join(&file.name);
         fs::remove_file(&path).map_err(|error| data.name(StoreError::from_io(&path, error)))?;
     }
-    flush(data)
+    flush(data)?;
+    Ok(true)
+}
+
+impl DamagedFile {
+    fn look(path: &Path) -> io::Result<Self> {
+        let about = fs::symlink_metadata(path)?;
+        let print = about.is_file().then(|| print_of(path).ok()).flatten();
+        Ok(Self {
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            size: about.len(),
+            changed_at: about.modified().ok(),
+            print,
+        })
+    }
+}
+
+fn print_of(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut part = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut part) {
+            Ok(0) => return Ok(hash.finalize().into()),
+            Ok(read) => hash.update(&part[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn flush(data: &DataDirectory) -> Result<(), StoreError> {

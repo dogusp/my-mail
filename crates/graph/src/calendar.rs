@@ -257,6 +257,19 @@ impl CalendarEvent {
         self.takes_place() && !matches!(self.show_as, ShowAs::Free | ShowAs::WorkingElsewhere)
     }
 
+    /// Whether the user can propose another time for it with their answer. Its organiser may not want that, Outlook has no
+    /// proposals for a series or a meeting of one, and Microsoft Graph no way to say whole days in one. Whether the account has
+    /// proposals at all is [`CalendarAbilities::propose_time`](crate::CalendarAbilities::propose_time).
+    #[must_use]
+    pub fn takes_proposals(&self) -> bool {
+        !self.is_organizer
+            && !self.is_cancelled
+            && self.asks.response_requested
+            && self.asks.allows_proposals
+            && self.kind == EventKind::Single
+            && matches!(self.time, MeetingTime::Timed(_))
+    }
+
     /// Whether it still takes place for the user: neither cancelled nor declined.
     fn takes_place(&self) -> bool {
         !self.is_cancelled && self.response != ResponseState::Declined
@@ -623,6 +636,37 @@ mod tests {
         assert_eq!((event.subject.as_str(), event.location.as_str()), ("", ""));
         assert_eq!(event.join_link, None);
         assert_eq!(event.organizer, None);
+    }
+
+    #[test]
+    fn another_time_is_taken_only_for_somebody_elses_single_meeting() {
+        let takes = |change: &Value| {
+            let mut event = json!({
+                "id": "e",
+                "start": {"dateTime": "2026-12-17T00:00:00", "timeZone": "UTC"},
+                "end": {"dateTime": "2026-12-18T00:00:00", "timeZone": "UTC"}
+            });
+            for (name, value) in change.as_object().unwrap() {
+                event[name] = value.clone();
+            }
+            parse_event(&event).unwrap().takes_proposals()
+        };
+        assert!(takes(&json!({})));
+        assert!(takes(
+            &json!({"type": "singleInstance", "allowNewTimeProposals": true})
+        ));
+        for change in [
+            json!({"allowNewTimeProposals": false}),
+            json!({"responseRequested": false}),
+            json!({"isOrganizer": true}),
+            json!({"isCancelled": true}),
+            json!({"type": "seriesMaster"}),
+            json!({"type": "occurrence"}),
+            json!({"type": "exception"}),
+            json!({"isAllDay": true}),
+        ] {
+            assert!(!takes(&change), "{change}");
+        }
     }
 
     #[test]

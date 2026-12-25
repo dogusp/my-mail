@@ -25,7 +25,8 @@ pub(super) enum Step {
     UndoDiscard,
     /// The same, and my-mail is killed, or quits, when that is done and nobody has heard it.
     UndoUnheard(bool),
-    /// However long it takes, there is a draft of the mail; or its window is closed.
+    /// However long it takes, a mail is open; there is a draft of it; or its window is closed.
+    UntilOpened,
     UntilKept,
     UntilClosed,
     /// The mail is opened again: from this computer, from the list, or both at once.
@@ -462,7 +463,7 @@ pub(super) fn story_here() -> impl Strategy<Value = Vec<Step>> {
 pub(super) fn cases_here() -> Vec<Vec<Step>> {
     use Step::{
         Attach, Discard, Kill, Quit, Run, Send, TakeBack, Type, UndoTime, UndoUnheard, UntilClosed,
-        UntilKept,
+        UntilKept, UntilOpened,
     };
     vec![
         // It ends while Send can still be undone, and at the next start nothing has to be written down.
@@ -472,6 +473,7 @@ pub(super) fn cases_here() -> Vec<Vec<Step>> {
         vec![Type, Attach, Send, Run(60), TakeBack, Kill],
         // It ends before it is heard that a mail is not thrown away after all.
         vec![
+            UntilOpened,
             Type,
             Attach,
             UntilKept,
@@ -480,6 +482,7 @@ pub(super) fn cases_here() -> Vec<Vec<Step>> {
             UndoUnheard(true),
         ],
         vec![
+            UntilOpened,
             Type,
             Attach,
             UntilKept,
@@ -502,6 +505,26 @@ pub(super) fn cases() -> Vec<Vec<Step>> {
     };
     vec![
         vec![Type, Quit, Open(4), Quit, Open(73)],
+        // A request is lost and its draft then deleted elsewhere; it is agreed to that the mail may arrive twice, and all of that comes
+        // again: so does the question. Without a file nothing is done alike, which lets the look right before a sending pass.
+        vec![
+            Type,
+            Run(250),
+            Type,
+            Saved,
+            Trouble(Moment::Send, Wrong::NotDone),
+            Around(Moment::Look, true, Alike),
+            Around(Moment::Look, true, Deleted),
+            Send,
+            Run(250),
+            Run(250),
+            Trouble(Moment::Send, Wrong::NotDone),
+            Around(Moment::Look, true, Alike),
+            Around(Moment::Look, true, Deleted),
+            SendAgain,
+            Run(250),
+            SendAgain,
+        ],
         vec![
             Type,
             Open(85),

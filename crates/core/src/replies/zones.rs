@@ -25,7 +25,7 @@ const AREAS: &[&str] = &[
 ];
 
 /// The zone called `name`, by IANA or by Windows, and its IANA name.
-pub(super) fn known(name: &str) -> Option<(String, TimeZone)> {
+pub(crate) fn known(name: &str) -> Option<(String, TimeZone)> {
     let name = iana_zone(name).unwrap_or(match name {
         "UTC" => "Etc/UTC",
         "tzone://Microsoft/Utc" => "UTC",
@@ -86,26 +86,34 @@ pub(super) fn moved(minute: LocalMinute, from: &str, to: &str) -> Option<LocalMi
     on_clock(of_clock(minute, &from)?, &to)
 }
 
+/// The zone with this IANA name, as it is offered; `None` when `database` has none.
+pub(crate) fn named(
+    database: &TimeZoneDatabase,
+    id: &str,
+    at: Timestamp,
+    computers: Option<&str>,
+    mailboxes: Option<&str>,
+) -> Option<Zone> {
+    let found = database.get(id).ok()?;
+    let at = jiff::Timestamp::from_millisecond(at.unix_millis()).ok()?;
+    Some(Zone {
+        city: city(id),
+        offset_minutes: found.to_offset(at).seconds() / 60,
+        is_computers: computers == Some(id),
+        is_mailboxes: mailboxes == Some(id),
+        id: id.to_owned(),
+    })
+}
+
 /// Finds zones for `text` in `database`: those whose city starts with it first, then those with a word
 /// that does, then those of an area or a longer name. `computers` and `mailboxes` always come, first.
-pub(super) fn find(
+pub(crate) fn find(
     database: &TimeZoneDatabase,
     text: &str,
     at: Timestamp,
     computers: Option<&str>,
     mailboxes: Option<&str>,
 ) -> Vec<Zone> {
-    let zone = |id: &str| -> Option<Zone> {
-        let found = database.get(id).ok()?;
-        let at = jiff::Timestamp::from_millisecond(at.unix_millis()).ok()?;
-        Some(Zone {
-            city: city(id),
-            offset_minutes: found.to_offset(at).seconds() / 60,
-            is_computers: computers == Some(id),
-            is_mailboxes: mailboxes == Some(id),
-            id: id.to_owned(),
-        })
-    };
     let mut ids: Vec<String> = Vec::new();
     for own in [computers, mailboxes].into_iter().flatten() {
         if !ids.iter().any(|id| id == own) {
@@ -141,7 +149,8 @@ pub(super) fn find(
         let found: Vec<String> = found.filter(|id| !ids.contains(id)).collect();
         ids.extend(found);
     }
-    ids.iter().filter_map(|id| zone(id)).take(MOST).collect()
+    let zone = |id: &String| named(database, id, at, computers, mailboxes);
+    ids.iter().filter_map(zone).take(MOST).collect()
 }
 
 /// The city in a zone's name.

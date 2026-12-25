@@ -63,7 +63,24 @@ impl Person {
 
     /// With this as the value that says what its key is for.
     pub fn with_usage(&self, usage: &[u8]) -> Vec<u8> {
+        self.with_usage_and(usage, &[])
+    }
+
+    /// The same, with this as the value that says whether it makes certificates, if there is one.
+    pub fn with_usage_and(&self, usage: &[u8], constraints: &[u8]) -> Vec<u8> {
         let nothing = der(0x30, &[]);
+        let constraints = if constraints.is_empty() {
+            Vec::new()
+        } else {
+            der(
+                0x30,
+                &[
+                    &der(6, &[&[0x55, 0x1d, 0x13]]),
+                    &[1, 1, 0xff],
+                    &der(4, &[constraints]),
+                ],
+            )
+        };
         let usage = der(
             0x30,
             &[
@@ -85,7 +102,7 @@ impl Person {
                 &nothing,
                 &nothing,
                 &nothing,
-                &der(0xa3, &[&der(0x30, &[&usage, &key_id])]),
+                &der(0xa3, &[&der(0x30, &[&usage, &constraints, &key_id])]),
             ],
         );
         der(0x30, &[&fields, &nothing, &der(3, &[&[0, 1]])])

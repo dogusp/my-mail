@@ -60,6 +60,7 @@ impl Bench {
             metered: metered.subscribe(),
             waited_for: waited_for.subscribe(),
             locks: Locks::default(),
+            calendars: None,
             settings: settings.subscribe(),
             free_space,
             pace: Pace {

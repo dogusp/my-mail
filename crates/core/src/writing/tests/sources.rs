@@ -71,9 +71,11 @@ async fn draft_with(bench: &mut Bench, origin: Origin) -> (DraftId, DraftFile) {
         media_type: "image/png".to_owned(),
         size: PNG.len() as u64,
         content_id: None,
+        sealed_for: None,
         copy: None,
         server_id: None,
         origin: Some(origin),
+        hidden: None,
     };
     bench.store.add_draft_file(draft, file).await.unwrap();
     let row = bench.store.draft(draft).await.unwrap().unwrap();
@@ -91,6 +93,7 @@ fn courier(
         sources: Sources {
             store: bench.store.clone(),
             clients: sources,
+            closer: None,
         },
         draft,
         account: bench.account(),
@@ -157,7 +160,7 @@ async fn a_picture_from_a_mail_server_is_shown() {
     let (fake, client, origin) = message_with(other, PNG).await;
     let picture = |client| {
         let at = PictureAt::Server(origin.clone());
-        open::picture(bench.store.clone(), client, at)
+        open::picture(bench.store.clone(), client, None, at)
     };
     assert!(picture(Some(client.clone())).await.is_some());
     // Its account is away.

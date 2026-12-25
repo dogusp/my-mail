@@ -45,7 +45,7 @@ const KNOWN: [&str; 27] = [
 ];
 
 /// What of a series has no word here, by the names in the file.
-fn other(series: &Series) -> Vec<String> {
+pub(in crate::calendar) fn other(series: &Series) -> Vec<String> {
     let mut names: Vec<String> = series
         .events()
         .map(Event::component)
@@ -63,7 +63,7 @@ fn other(series: &Series) -> Vec<String> {
     names
 }
 
-fn lengths(event: &Event) -> [(EventField, usize, usize); 2] {
+pub(in crate::calendar) fn lengths(event: &Event) -> [(EventField, usize, usize); 2] {
     let length = |text: String| text.chars().count();
     [
         (
@@ -130,7 +130,8 @@ impl CalDav {
         let reader = Reader {
             id: &id,
             series,
-            item: now,
+            version: now.version(),
+            is_whole: now.is_whole(),
             me,
             own: &self.own,
         };

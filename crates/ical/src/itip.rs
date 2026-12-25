@@ -910,11 +910,12 @@ fn into_shell_of(held: &Series, came: &mut Series) -> Arc<Shell> {
     let (shell, renamed) = held.shell.with_zones_of(&came.shell);
     let shell = Arc::new(shell);
     if !renamed.is_empty() {
+        let before = Arc::clone(&came.shell);
         for event in came.events_mut() {
             for property in event.component.properties_mut() {
                 let new = property
                     .parameter("TZID")
-                    .and_then(|name| renamed.get(name.trim()));
+                    .and_then(|name| renamed.get(before.zones.name_of(&name)));
                 if let Some(new) = new {
                     property.set_parameter("TZID", Some(new));
                 }

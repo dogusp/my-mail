@@ -94,6 +94,32 @@ async fn free_times_come_for_everybody_asked_about_in_their_order() {
 }
 
 #[tokio::test]
+async fn one_address_written_in_two_ways_is_asked_about_once() {
+    let busy = value!({"value": [{
+        "scheduleId": "jonas@xn--mnchen-3ya.example", "availabilityView": "2",
+        "scheduleItems": []
+    }]});
+    let server = schedules(json(200, busy.to_string())).await;
+    let people = [
+        address("Jonas@m\u{fc}nchen.example"),
+        address("jonas@xn--mnchen-3ya.example"),
+        address("jonas@munchen.example"),
+    ];
+    let known = client(&server)
+        .free_busy(&people, span(8, 9))
+        .await
+        .unwrap();
+    let is_known: Vec<_> = known.iter().map(|known| known.busy.is_some()).collect();
+    assert_eq!(is_known, [true, true, false]);
+    let request = &server.received_requests().await.unwrap()[0];
+    let body: Value = request.body_json().unwrap();
+    assert_eq!(
+        body["schedules"],
+        value!(["Jonas@m\u{fc}nchen.example", "jonas@munchen.example"])
+    );
+}
+
+#[tokio::test]
 async fn more_than_twenty_people_are_asked_about_in_parts() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

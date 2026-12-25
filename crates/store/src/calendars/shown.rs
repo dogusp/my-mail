@@ -139,6 +139,12 @@ impl Root {
             EventWork::Answer { reply, .. } => self.event = self.event.answered(reply),
             EventWork::Delete { .. } => self.is_deleted = true,
             EventWork::Cut { .. } | EventWork::End { .. } => self.end(work.ends_before()),
+            // What else is in the mail is shown when the calendar has it.
+            EventWork::Take { answer, .. } => {
+                if let Some(reply) = answer {
+                    self.event = self.event.answered(reply);
+                }
+            }
             EventWork::Create { .. } => {}
         }
     }
@@ -189,6 +195,19 @@ pub(super) fn root(
         let id = rows::remote(db, &row.remote)?;
         let made = match (&call.work, maker.as_ref().and_then(|maker| maker.event)) {
             (EventWork::Create { draft, .. }, _) => plain(EventRecord::of_draft(id, draft, usual)),
+            (
+                EventWork::Take {
+                    shown: Some(draft),
+                    answer,
+                    ..
+                },
+                _,
+            ) => plain(EventRecord {
+                is_own: false,
+                answer: answer.as_ref().map(|reply| reply.answer),
+                changeable: my_mail_model::Changeable::OwnPart,
+                ..EventRecord::of_draft(id, draft, usual)
+            }),
             (EventWork::Cut { seen, wish, .. }, Some(from)) => {
                 let Some(key) = seen.occurrence else {
                     return Ok(None);
@@ -343,7 +362,11 @@ pub(super) fn part_before(
         };
         match &call.work {
             EventWork::Change { wish, .. } => event = event.with(wish, usual),
-            EventWork::Answer { reply, .. } => event = event.answered(reply),
+            EventWork::Answer { reply, .. }
+            | EventWork::Take {
+                answer: Some(reply),
+                ..
+            } => event = event.answered(reply),
             EventWork::Delete { .. } => is_deleted = true,
             _ => {}
         }
@@ -587,7 +610,13 @@ pub(super) fn chain(
             return Ok(None);
         };
         match (&call.work, maker.event) {
-            (EventWork::Create { draft, .. }, _) => (
+            (
+                EventWork::Create { draft, .. }
+                | EventWork::Take {
+                    shown: Some(draft), ..
+                },
+                _,
+            ) => (
                 Base::New(draft.time.clone(), draft.says.repeats.flatten()),
                 Vec::new(),
             ),

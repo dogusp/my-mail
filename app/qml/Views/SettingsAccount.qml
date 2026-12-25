@@ -15,7 +15,18 @@ SettingsPage {
     // Before it is closed: what was typed is kept.
     signal leaving()
 
-    function press(action: string, title: string) {
+    function press(action: string, title: string, button: Item) {
+        if (action === "labels") {
+            labelsPanel.openUnder(button, (button as Button)?.visualFocus ?? false)
+            return
+        }
+        if (action === "own-client" && page.account.question.text.length > 0) {
+            if ((button as Button)?.visualFocus ?? false)
+                leaving.openFromKeyboard()
+            else
+                leaving.openFromPointer()
+            return
+        }
         page.cardRequested(action, title)
         page.account.press(action)
     }
@@ -79,7 +90,7 @@ SettingsPage {
                 objectName: "noticeButton"
                 size: Button.Small
                 text: page.account.notice.button
-                onClicked: page.press(page.account.notice.action, page.account.notice.title)
+                onClicked: page.press(page.account.notice.action, page.account.notice.title, this)
             }
         }
 
@@ -108,7 +119,7 @@ SettingsPage {
                 name: modelData.title
                 note: modelData.warning ? "" : modelData.line
                 warning: modelData.warning ? modelData.line : ""
-                last: index === rows.count - 1
+                last: index === rows.count - 1 && !contactsRow.visible
 
                 Loader {
                     sourceComponent: row.modelData.control === "text" ? nameField
@@ -120,12 +131,14 @@ SettingsPage {
                     id: changeButton
 
                     Button {
+                        id: changer
+
                         objectName: "change-" + row.modelData.action
                         focus: true
                         size: Button.Small
                         text: row.modelData.button
                         Accessible.name: row.modelData.button + " " + row.modelData.title
-                        onClicked: page.press(row.modelData.action, row.modelData.title)
+                        onClicked: page.press(row.modelData.action, row.modelData.title, changer)
                     }
                 }
 
@@ -176,6 +189,73 @@ SettingsPage {
                     }
                 }
             }
+        }
+    }
+
+    // The account's own servers for the calendar and contacts would leave it (DESIGN §3.35).
+    ConfirmDialog {
+        id: leaving
+
+        objectName: "leavingQuestion"
+        title: page.account.question.title
+        message: page.account.question.text
+        actionText: page.account.question.act
+        onConfirmed: {
+            page.cardRequested("own-client", page.account.notice.title)
+            page.account.press("own-client-anyway")
+        }
+    }
+
+    // Which labels the folder list shows: each holds at once, and the panel stays for the next one.
+    PickerPopup {
+        id: labelsPanel
+
+        objectName: "labelsPanel"
+        name: "Labels in the folder list"
+        width: Theme.pickerWidth
+        padding: Theme.menuPadding
+        initialFocusItem: labelsList.field
+        onAboutToShow: labelsList.start()
+        onClosed: page.account.findLabels("")
+
+        contentItem: PickersLabels {
+            id: labelsList
+
+            name: labelsPanel.name
+            boxes: true
+            rows: page.account.labels
+            emptyText: page.account.labelsEmpty
+            maximumHeight: Math.min(Theme.pickerRows * (Theme.menuRowHeight + Theme.menuGap), labelsPanel.roomBelow)
+            onSearched: (text) => page.account.findLabels(text)
+            onChosen: (row) => page.account.toggleLabel(row)
+            onAllChosen: (shown) => page.account.showLabels(shown)
+        }
+
+        // What the window leaves the list between the field and the two buttons.
+        readonly property real roomBelow: {
+            const window = parent ? parent.Window.window : null
+            return window ? Math.max(3 * Theme.menuRowHeight, window.height - 2 * margins - 5 * Theme.menuRowHeight)
+                          : Number.MAX_VALUE
+        }
+    }
+
+    SettingRow {
+        id: contactsRow
+
+        objectName: "accountContacts"
+        visible: page.account.contactsOffered ?? false
+        width: parent.width
+        settingId: "contacts"
+        name: "Contacts"
+        note: "Show this account's contacts in my-mail. When this is off, they stay on the server."
+        last: true
+
+        Switch {
+            objectName: "showContacts"
+            text: "Contacts"
+            note: contactsRow.note
+            on: page.account.contactsShown ?? false
+            onToggleRequested: (on) => page.account.setContactsShown(on)
         }
     }
 

@@ -6,10 +6,13 @@
 //! What the user wants stays a folder ("into the archive"), and what that does to the set is [`Places::moved_into`]: an archived mail that
 //! was sent is shown in Sent afterwards, and to find out later that it was archived the set is needed.
 
-use my_mail_model::{FolderRole, Place, Places};
+use my_mail_model::{FolderRole, Place, Places, Timestamp};
 
-use super::organise;
+use rusqlite::params;
+
+use super::{organise, snooze};
 use crate::StoreError;
+use crate::actions::Touched;
 use crate::db::Db;
 use crate::folders::role_from_column;
 
@@ -77,6 +80,68 @@ impl Shown {
     }
 }
 
+/// `folder` is about to be deleted here: its label is gone from a mailbox that has labels, or was never made. **The label went, and its messages did
+/// not**, so they are not deleted with it. Only the label of snoozed messages has any: every other folder a mailbox with labels shows is its own, and
+/// what becomes of one that is not concerns nobody who sleeps.
+///
+/// Those that sleep are woken by a step like any other, which puts them into the Inbox at the server too: there they had left it, and without the
+/// label nothing would bring them back.
+pub(crate) fn keep_messages(
+    db: Db<'_>,
+    folder: i64,
+    now: Timestamp,
+    touched: &mut Touched,
+) -> Result<(), StoreError> {
+    let account: Option<String> = db.first(
+        "SELECT account_id FROM folders WHERE id = ?1",
+        [folder],
+        |row| row.get(0),
+    )?;
+    let Some(account) = account else {
+        return Ok(());
+    };
+    if organise::snoozed_place(db, &account)? != Some(folder) {
+        return Ok(());
+    }
+    let gone = Places::from_iter([Place::Snoozed]);
+    let asleep = db.all(
+        "SELECT id FROM messages WHERE folder_id = ?1 AND places IS NOT NULL ORDER BY id",
+        [folder],
+        |row| row.get::<_, i64>(0),
+    )?;
+    snooze::wake_all(db, &account, &asleep, now, touched)?;
+    // Those in the bin have the label too, and are shown there; so is, where its other places say, what could not be woken.
+    let with_it = db.all(
+        "SELECT id, places FROM messages WHERE account_id = ?1 AND places & ?2 <> 0",
+        params![account, gone.bits()],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<u8>>(1)?)),
+    )?;
+    for (id, bits) in with_it {
+        let Some(labels) = Labels::read(db, "messages", &account, bits)? else {
+            continue;
+        };
+        let left = Labels {
+            places: labels.places.without(gone),
+            ..labels
+        };
+        let Some(into) = left.folder().filter(|into| *into != folder) else {
+            continue;
+        };
+        db.run(
+            "UPDATE messages SET folder_id = ?2, places = ?3 WHERE id = ?1",
+            params![id, into, left.places.bits()],
+        )?;
+        snooze::write(db, id, None, None)?;
+        touched.message(db, id)?;
+    }
+    db.run(
+        "UPDATE message_shadows SET places = places & ~?2 WHERE places IS NOT NULL \
+         AND message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+        params![account, gone.bits()],
+    )?;
+    Ok(())
+}
+
 /// What a folder shows: what is in this place, or in none (the archive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Showing(pub(crate) Option<Place>);
@@ -127,6 +192,18 @@ impl Labels {
         let Showing(place) = self.shown.by(folder)?;
         Some(Self {
             places: self.places.moved_into(place),
+            ..*self
+        })
+    }
+
+    /// As [`Self::moved_into`], but back into exactly `places` where they are said.
+    pub(crate) fn placed(&self, folder: i64, places: Option<u8>) -> Option<Self> {
+        let Some(places) = places.and_then(Places::from_bits) else {
+            return self.moved_into(folder);
+        };
+        let (on, off) = Places::of_return(places);
+        Some(Self {
+            places: self.places.without(off).with(on),
             ..*self
         })
     }

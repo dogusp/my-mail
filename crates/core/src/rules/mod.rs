@@ -24,7 +24,8 @@ use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use view::{
-    RuleChecked, RuleHome, RuleMistake, RuleRow, RulesCommand, RulesEvent, RulesPage, RulesState,
+    RuleChecked, RuleFound, RuleHome, RuleLike, RuleMistake, RuleRow, RulesCommand, RulesEvent,
+    RulesPage, RulesState,
 };
 
 use crate::Event;
@@ -124,7 +125,12 @@ pub(crate) fn answer_without_mail(command: &RulesCommand, events: &EventSink) {
         RulesCommand::Find { request, .. } => RulesEvent::Found {
             request: *request,
             messages: Vec::new(),
+            first: Vec::new(),
             unread: 0,
+        },
+        RulesCommand::Like { request, .. } => RulesEvent::Like {
+            request: *request,
+            like: None,
         },
         RulesCommand::Close | RulesCommand::Stop | RulesCommand::ConfirmWarning { .. } => return,
         _ => RulesEvent::Gone,

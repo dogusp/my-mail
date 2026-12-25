@@ -219,6 +219,8 @@ fn turn_both_off(app: &mut App) {
     app.focus("showNotifications");
     app.press(&[keysym::SPACE]);
     app.press(&[keysym::TAB]);
+    app.focus("showReminders");
+    app.press(&[keysym::TAB]);
     app.focus("showNextMeeting");
     app.press(&[keysym::SPACE]);
     app.expect("next meeting shown state=\"hidden\"");

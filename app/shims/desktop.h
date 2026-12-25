@@ -42,6 +42,9 @@ void allowNewWindow(const QString& token);
 QString systemDateFormat();
 QString systemTimeFormat();
 
+// What the system writes between the thousands of a number (LC_NUMERIC): "," or "." or a space, or nothing.
+QString systemGroupSeparator();
+
 // Where a window can be on the screen that `window` opens on, beside the taskbar and the like, in its own pixels; empty where
 // there is no screen.
 QRectF windowRoom(QObject* window);

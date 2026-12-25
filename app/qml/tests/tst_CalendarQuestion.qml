@@ -44,6 +44,7 @@ TestCase {
         const host = createTemporaryObject(hostComponent, testCase, { width: 700, height: 620 })
         host.question.show(kind)
         tryCompare(host.ask.dialog, "opened", true)
+        tryCompare(host.ask.dialog, "settled", true)
         return host
     }
     function part(owner: var, name: string): var {
@@ -51,6 +52,24 @@ TestCase {
         const found = findChild(owner, name) ?? (owner.contentItem ? findChild(owner.contentItem, name) : null)
         verify(found, name)
         return found
+    }
+
+    // A form that is sent is asked about in its own window, and nowhere else.
+    function test_a_form_s_question_stands_in_its_own_window() {
+        const host = createTemporaryObject(hostComponent, testCase, { width: 700, height: 620 })
+        host.question.owner = "5"
+        host.question.show("cancel")
+        waitForRendering(host)
+        verify(!host.ask.engaged)
+        compare(host.question.calls, [])
+        host.ask.owner = "5"
+        host.question.show("cancel")
+        tryCompare(host.ask.dialog, "opened", true)
+        // The calendar's next one takes it away and answers nothing.
+        host.question.owner = ""
+        host.question.show("cancel")
+        tryCompare(host.ask.dialog, "visible", false)
+        compare(host.question.calls, [])
     }
 
     // One sentence and two ways: Escape is the one that does nothing.
@@ -93,6 +112,67 @@ TestCase {
         compare(field.text, "")
     }
 
+    // The core asks again at once, while the first question still fades away: the new number stands there, what was written too, and a
+    // second Enter agrees to nothing.
+    function test_a_question_that_comes_again_begins_at_the_way_back() {
+        const host = make("cancel")
+        const dialog = host.ask.dialog
+        const field = part(dialog, "questionMessage")
+        tryCompare(field, "activeFocus", true)
+        for (const key of "Later")
+            keyClick(key)
+        keyClick(Qt.Key_Return, Qt.ControlModifier)
+        host.question.show("cancelAgain")
+        tryCompare(dialog, "opened", true)
+        tryCompare(part(dialog, "questionBack"), "activeFocus", true)
+        compare(field.text, "Later")
+        compare(host.question.calls, ["act Later"])
+        keyClick(Qt.Key_Return)
+        tryCompare(dialog, "visible", false)
+        compare(host.question.calls, ["act Later", "back"])
+    }
+
+    // The next question waited, and stands where the one before was: the rest of a double click, or a key that is still held, answers
+    // nothing.
+    function test_the_next_question_takes_no_answer_at_once_data(): var {
+        return [{ tag: "the mouse", name: "questionAct", press: (button) => mouseClick(button), call: "act " },
+                { tag: "Enter", name: "questionAct", press: (button) => { button.forceActiveFocus(Qt.TabFocusReason); keyClick(Qt.Key_Return) }, call: "act " },
+                { tag: "Ctrl+Enter", name: "questionAct", press: () => keyClick(Qt.Key_Return, Qt.ControlModifier), call: "act " },
+                { tag: "the button beside it", name: "questionOther", press: (button) => mouseClick(button), call: "other" }]
+    }
+    function test_the_next_question_takes_no_answer_at_once(data: var) {
+        const host = make("again")
+        const dialog = host.ask.dialog
+        mouseClick(part(dialog, "questionAct"))
+        compare(host.question.calls, ["act "])
+        host.question.show("losses")
+        verify(!dialog.settled)
+        tryCompare(dialog, "opened", true)
+        const button = part(dialog, data.name)
+        waitForRendering(dialog.contentItem)
+        // However slow this machine is, the time is not over yet.
+        dialog.begin()
+        data.press(button)
+        compare(host.question.calls, ["act "])
+        verify(dialog.opened)
+        tryCompare(dialog, "settled", true)
+        data.press(button)
+        tryCompare(dialog, "visible", false)
+        compare(host.question.calls, ["act ", data.call])
+    }
+
+    // The way back changes nothing, and is there at once.
+    function test_the_way_back_is_there_at_once() {
+        const host = make("again")
+        host.question.show("cancel")
+        verify(!host.ask.dialog.settled)
+        tryCompare(host.ask.dialog, "opened", true)
+        host.ask.dialog.begin()
+        mouseClick(part(host.ask.dialog, "questionBack"))
+        tryCompare(host.ask.dialog, "visible", false)
+        compare(host.question.calls, ["back"])
+    }
+
     function test_every_way_out_is_the_way_back_data(): var {
         return [{ tag: "Escape" }, { tag: "the button" }]
     }
@@ -123,6 +203,65 @@ TestCase {
         mouseClick(part(dialog, "questionOther"))
         tryCompare(dialog, "visible", false)
         compare(host.question.calls, ["other"])
+    }
+
+    // After a series was cut its days lead to their meetings; what Microsoft did stands under words of its own.
+    function test_what_happened_while_a_series_was_cut() {
+        const host = make("since")
+        const dialog = host.ask.dialog
+        compare(dialog.width, Theme.questionLarge)
+        tryCompare(part(dialog, "questionAct"), "activeFocus", true)
+        compare(part(dialog, "questionAct").text, "Show the new series")
+        compare(part(dialog, "questionBack").text, "Got it")
+        const off = part(dialog, "questionLine1")
+        compare(part(off, "lossTitle").Accessible.name, "4 meetings were called off, but are in the new series. Tue 12 January. Tue 26 January. Tue 9 February."
+                + " Tue 23 February")
+        verify(!findChild(off, "lossDayLink3"))
+        verify(!part(off, "lossAbove").visible)
+        // Without a meeting to open there is no link.
+        verify(!part(dialog, "questionLine0").loss.opens)
+        verify(!part(part(dialog, "questionLine0"), "lossAct").visible)
+        const back = part(dialog, "questionLine5")
+        const above = part(back, "lossAbove")
+        verify(above.visible && above.y + above.height < part(back, "lossTitle").mapToItem(back, 0, 0).y)
+        compare(above.Accessible.name, "Microsoft changed earlier meetings too:")
+        // The keyboard comes to a day below, and it comes into sight.
+        const middle = part(dialog, "questionMiddle")
+        verify(middle.interactive)
+        const day = part(part(dialog, "questionLine6"), "lossDayLink0")
+        compare(day.Accessible.name, "Tue 1 December")
+        compare(day.Accessible.description, "Its own title and time are gone. Open it to change it again.")
+        day.forceActiveFocus(Qt.TabFocusReason)
+        const y = day.mapToItem(middle, 0, 0).y
+        verify(y >= 0 && y + day.height <= middle.height + 1, y)
+        const first = part(off, "lossDayLink0")
+        first.forceActiveFocus(Qt.BacktabFocusReason)
+        verify(first.mapToItem(middle, 0, 0).y >= 0)
+        keyClick(Qt.Key_Space)
+        tryCompare(dialog, "visible", false)
+        compare(host.question.calls, ["openDay 1 0"])
+    }
+
+    function test_the_button_of_a_line() {
+        const host = make("since")
+        const button = part(part(host.ask.dialog, "questionLine1"), "lossAct")
+        compare(button.text, "Cancel them there…")
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryCompare(host.ask.dialog, "visible", false)
+        compare(host.question.calls, ["actLine 1"])
+    }
+
+    // Nothing brings back what goes too: the way back has the keyboard.
+    function test_others_that_go_too_are_not_let_go_by_a_second_press() {
+        const host = make("goesWith")
+        const dialog = host.ask.dialog
+        compare(dialog.width, Theme.questionSmall)
+        tryCompare(part(dialog, "questionBack"), "activeFocus", true)
+        verify(part(dialog, "questionAct").destructive)
+        keyClick(Qt.Key_Space)
+        tryCompare(dialog, "visible", false)
+        compare(host.question.calls, ["back"])
     }
 
     function test_neither_way_is_chosen_at_first() {

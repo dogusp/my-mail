@@ -4,6 +4,9 @@
 //! Such a move is three commands, and my-mail can end between any two of them. What was begun is written down before the copy is made
 //! ([`MoveLog`]), so that the next start knows which copy is whose: it is finished instead of made again, a move the user wants to
 //! somewhere else begins at the copy, and **how the original was marked meanwhile is passed on before it goes**.
+//!
+//! At Gmail a deletion for good is one too: into the bin, and out of it. There the message's number at Gmail is written down, which is the same in
+//! every folder, so that the next try finds it wherever the first one left it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -106,6 +109,8 @@ pub(super) struct Moving {
     pub(super) flags: Option<Flags>,
     /// The copy is there, and the original has to go.
     pub(super) copied: Option<ServerId>,
+    /// The message's number at Gmail: it goes into the bin to be deleted there for good.
+    pub(super) number: Option<u64>,
 }
 
 impl Moving {
@@ -115,10 +120,19 @@ impl Moving {
             since,
             flags,
             copied: None,
+            number: None,
         }
     }
 
-    /// To be written down for the message that had the id `of`: the version, that id, the target, from which number on, the flags, the keywords. None of them has a line's end in it.
+    /// The first half of a deletion for good: the message `number` goes into `bin`.
+    pub(super) const fn to_delete(bin: ServerId, number: u64) -> Self {
+        let mut moving = Self::new(bin, None, None);
+        moving.number = Some(number);
+        moving
+    }
+
+    /// To be written down for the message that had the id `of`: the version, that id, the target, from which number on, the flags, the keywords,
+    /// and for a deletion the number at Gmail. None of them has a line's end in it.
     pub(super) fn write(&self, of: &ServerId) -> String {
         let since = self
             .since
@@ -136,15 +150,17 @@ impl Moving {
                 (marks.map(|(_, mark)| *mark).collect(), keywords.join(" "))
             },
         );
-        [
+        let number = self.number.map(|number| number.to_string());
+        let mut lines = vec![
             VERSION,
             of.as_str(),
             self.target.as_str(),
             &since,
             &marks,
             &keywords,
-        ]
-        .join("\n")
+        ];
+        lines.extend(number.as_deref());
+        lines.join("\n")
     }
 
     /// Reads [`Self::write`] back for the message that has the id `of` now; `None` for anything else, which says as little as nothing, and for
@@ -177,7 +193,14 @@ impl Moving {
             keywords: keywords.collect(),
             ..Flags::default()
         });
-        Some(Self::new(target, since, flags))
+        let number = match lines.next() {
+            None => None,
+            Some(number) => Some(number.parse().ok()?),
+        };
+        Some(Self {
+            number,
+            ..Self::new(target, since, flags)
+        })
     }
 }
 
@@ -315,8 +338,12 @@ mod tests {
                 assert_eq!(read.since.is_some(), since.is_some());
             }
         }
+        let deletion = Moving::to_delete("f-1".parse().unwrap(), u64::MAX);
+        let read = Moving::read(&deletion.write(&of), &of).unwrap();
+        assert_eq!(read.number, Some(u64::MAX));
+        assert_eq!(read.target, deletion.target);
         let good = "1\nf-0.7.4\nf-1\n7.12\ns\n";
-        assert!(Moving::read(good, &of).is_some());
+        assert_eq!(Moving::read(good, &of).unwrap().number, None);
         // Numbered anew it is the same message. Under another number, in another folder or where it was to go it is not.
         for (id, is_it) in [
             ("f-0.8.1", true),
@@ -340,6 +367,8 @@ mod tests {
             "1\nf-0.7.4\nf-1\n7\ns\n",
             "1\nf-0.7.4\nf-1\n7.x\ns\n",
             "1\nf-0.7.4\nf-1\n7.12\ns",
+            "1\nf-0.7.4\nf-1\n-\n-\n\n",
+            "1\nf-0.7.4\nf-1\n-\n-\n\nx",
         ] {
             assert!(Moving::read(bad, &of).is_none(), "{bad:?}");
         }

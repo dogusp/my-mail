@@ -31,6 +31,7 @@ pub(super) fn to(folder: &ServerId) -> Send {
     Send::Move {
         folder: FolderId::from_raw(1).unwrap(),
         server_id: folder.clone(),
+        places: None,
     }
 }
 
@@ -716,6 +717,7 @@ pub(super) fn deletion(
             folder: folder.clone(),
             bin: bin.cloned(),
         }],
+        facts: None,
     }
 }
 

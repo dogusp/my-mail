@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -10,12 +10,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::archive::{Archive, End, Enough, Is, sniff};
+use crate::archive::{Archive, End, Enough, Is, is_packed, sniff};
 use crate::damage::Remains;
 use crate::error::{OpenError, ReadError};
-use crate::found::{Ended, Found, Given, Key, Labels, Losses, Step};
+use crate::found::{Ended, Found, Given, GivenItem, Key, Labels, Losses, Step};
+use crate::items::Shelf;
+use crate::items::find::{begins_like_one, is_one};
 use crate::outlook::{self, Outlook};
 use crate::record::Record;
+use crate::shelves::ItemNow;
 use crate::system;
 
 /// How much a look may be ahead of who hears it.
@@ -124,6 +127,11 @@ async fn on_files<T: Send + 'static>(
         .map_err(|error| OpenError::Read(std::io::Error::other(error)))
 }
 
+/// Whether a file with such a name is a calendar or contacts whose first line does not say so.
+fn is_a_shelf(place: &Path, file: &File) -> std::io::Result<bool> {
+    Ok(is_one(place.as_os_str()) && Shelf::open("", file.try_clone()?)?.is_some())
+}
+
 impl Source {
     /// Opens what a person chose: files, folders, or several of them; an Outlook file alone. Links are followed here,
     /// and nowhere inside.
@@ -139,13 +147,18 @@ impl Source {
                 if std::fs::metadata(place)?.is_dir() {
                     continue;
                 }
-                let (file, _) = system::open_chosen(place)?;
+                let (mut file, _) = system::open_chosen(place)?;
+                if begins_like_one(&mut file)? {
+                    continue;
+                }
                 match sniff(&file, &AtomicBool::new(false))? {
                     Is::Mbox(_) | Is::Message(_) | Is::Damaged(Remains::Mbox(_)) => {}
                     // An empty mailbox is one, any other empty file is not.
+                    _ if is_a_shelf(place, &file)? => {}
                     Is::Empty if place.extension().is_some_and(|end| end == "mbox") => {}
                     Is::Outlook => is_outlook = true,
                     Is::Damaged(Remains::Header) => return Err(OpenError::Damaged),
+                    Is::Other if is_packed(&file)? => return Err(OpenError::Packed),
                     Is::Empty | Is::Other => return Err(OpenError::Unknown),
                 }
             }
@@ -193,11 +206,13 @@ impl Source {
             }
             Kind::Files => {
                 let is_checked = record.files.len() <= MANY;
-                let archive = Archive::new(places, record.files, options.message, record.labels);
+                let archive = Archive::new(places, record.files, options.message, record.labels)
+                    .with_shelves(record.shelves);
                 let archive = Arc::new(Mutex::new(archive));
                 if is_checked {
                     on_files(&archive, |archive, _| archive.check()).await??;
                 }
+                on_files(&archive, |archive, _| archive.open_shelves()).await??;
                 Inner::Files(archive)
             }
         };
@@ -281,6 +296,29 @@ impl Source {
             Inner::Outlook(outlook) => outlook.read(key, out).await,
         }
     }
+
+    /// Reads an event or a contact: the one at `at` of the calendar or address book with this number ([`Found::Items`]). Every event is as
+    /// [`Item::event`](crate::items::Item::event) leaves it.
+    ///
+    /// # Errors
+    /// As [`Source::read`].
+    pub async fn read_item(
+        &mut self,
+        number: u32,
+        at: u64,
+        now: &ItemNow,
+    ) -> Result<GivenItem, ReadError> {
+        match &mut self.inner {
+            Inner::Files(archive) => {
+                let now = now.clone();
+                on_files(archive, move |archive, _| {
+                    archive.read_item(number, at, &now)
+                })
+                .await?
+            }
+            Inner::Outlook(outlook) => outlook.read_item(at, now).await,
+        }
+    }
 }
 
 /// A first look that is going on ([`Source::look`]).
@@ -322,12 +360,15 @@ impl Look<'_> {
     }
 
     async fn go_on(&mut self) -> Result<Step, OpenError> {
-        let (kind, (roots, files), (labels, notes), losses) = match &mut self.going {
+        let (kind, (roots, files, shelves), (labels, notes), losses) = match &mut self.going {
             Going::Outlook(source, look) => match look.next(source).await? {
                 outlook::Next::Found(found) => return Ok(Step::Found(found)),
                 outlook::Next::End(losses) => (
                     Kind::Outlook,
-                    source.files(),
+                    {
+                        let (roots, files) = source.files();
+                        (roots, files, Vec::new())
+                    },
                     (Labels::default(), Vec::new()),
                     losses,
                 ),
@@ -352,7 +393,7 @@ impl Look<'_> {
                     Err(End::Enough) => return Err(OpenError::Over),
                 };
                 let files = on_files(archive, |archive, _| {
-                    let files = (archive.roots(), archive.files());
+                    let files = (archive.roots(), archive.files(), archive.shelves());
                     (files, (archive.answers(), archive.notes()))
                 });
                 let (files, labels) = files.await?;
@@ -365,6 +406,7 @@ impl Look<'_> {
             files,
             labels,
             notes,
+            shelves,
         };
         Ok(Step::End(Ended::new(record, losses)))
     }

@@ -37,6 +37,9 @@ TestCase {
     function cleanup() {
         window = null
         Session.reset()
+        EventForms.clear()
+        EventWindows.clear()
+        EventWindows.calls = []
         Compose.clear()
         Compose.calls = []
         Compose.empty = true
@@ -46,7 +49,15 @@ TestCase {
         AddAccount.calls = []
         FolderRoles.shown = false
         FolderRoles.calls = []
+        SharedCalendar.close()
+        SharedCalendar.calls = []
+        MailFiles.show("")
+        MailFiles.calls = []
+        MailFiles.lists = ({})
+        MailSaving.show("")
+        MailSaving.calls = []
         AccountPage.shown = false
+        AccountPage.calls = []
         Toasts.showing = false
         Accounts.fill()
         Settings.section = 0
@@ -55,6 +66,8 @@ TestCase {
         Commands.calls = []
         Notices.mainWindow = true
         Notices.waitingText = ""
+        Notices.warnsOfQuestion = false
+        Notices.keyringText = ""
         OpenMessages.clear()
     }
 
@@ -342,6 +355,69 @@ TestCase {
         tryCompare(window, "visible", false)
     }
 
+    // Nothing that was typed for a key waits behind a closed window.
+    function test_a_closed_window_leaves_the_step_for_a_key() {
+        KeyPage.calls = []
+        window.showMinimized()
+        compare(KeyPage.calls, [])
+        window.close()
+        tryVerify(() => !window.visible)
+        compare(KeyPage.calls, ["close"])
+        KeyPage.calls = []
+    }
+
+    // A button at a message, in this window or in one of its own (§3.39).
+    function test_a_message_needs_something_of_the_keys_data() {
+        return [{ tag: "settings", section: "Encryption", page: "" },
+                { tag: "person", section: "Encryption", page: "person" },
+                { tag: "find", section: "", page: "" },
+                { tag: "key", section: "", page: "" }]
+    }
+    function test_a_message_needs_something_of_the_keys(data) {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen !== null)
+        window.showMinimized()
+        if (Qt.platform.pluginName === "offscreen") {
+            // Settings raises the window once more.
+            for (let once = data.tag === "settings" ? 2 : 1; once > 0; --once)
+                ignoreWarning("This plugin does not support raise()")
+        }
+        window.reading.keyHelpRequested(data.tag, "mateo.ortiz@example.net", "Mateo Ortiz")
+        tryVerify(() => window.visibility !== Window.Minimized)
+        const settings = window.settingsDialog
+        if (data.section.length > 0) {
+            tryVerify(() => settings.opened)
+            compare(settings.settings.sections[settings.settings.section], data.section)
+            tryCompare(settings, "subPage", data.page)
+        } else {
+            verify(!settings.visible)
+        }
+        const finder = findChild(window, "keyFinder")
+        compare(finder.visible, data.tag === "find")
+    }
+
+    // "Show it", from a key that can't be removed yet: over the main window, too, where Settings isn't open.
+    function test_a_damaged_file_with_keys_is_shown_in_settings() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        KeyPage.damagedFiles = 1
+        KeyPage.show("blocked")
+        const steps = find("keySteps")
+        tryVerify(() => steps.opened)
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
+        mouseClick(findChild(steps.contentItem, "keyShowDamaged"))
+        const popup = window.settingsDialog
+        tryVerify(() => popup.opened)
+        compare(popup.section, "Encryption")
+        const bring = findChild(popup.contentItem, "damagedBringIn")
+        tryVerify(() => bring.activeFocus)
+        popup.close()
+        tryVerify(() => !popup.visible)
+        KeyPage.damagedFiles = 0
+        KeyPage.calls = []
+    }
+
     function test_close_from_the_keyboard() {
         const close = find("closeButton")
         close.forceActiveFocus(Qt.TabFocusReason)
@@ -365,6 +441,31 @@ TestCase {
         compare(Compose.calls, ["leave"], "asked once")
     }
 
+    // What a mail that is encrypted needs is done in the main window (DESIGN §3.40).
+    function test_a_mail_that_is_written_asks_for_help_with_keys() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        Compose.append({ draftId: "4" })
+        const protection = window.writingWindows.objectAt(0).parts.protection
+        compare(protection.draftId, "4")
+        PeopleKeys.calls = []
+        protection.act("compare")
+        compare(PeopleKeys.calls, ["compare paul.novak@example.com a1b2"])
+        PeopleKeys.step = ""
+        protection.act("find")
+        tryVerify(() => window.keyFinder.visible)
+        window.keyFinder.close()
+        tryVerify(() => !window.keyFinder.visible)
+        // Too many files: that is done where it is written.
+        const settings = window.settingsDialog
+        protection.act("files")
+        verify(!settings.visible)
+        protection.act("settings")
+        tryVerify(() => settings.visible)
+        settings.close()
+        tryVerify(() => !settings.visible)
+    }
+
     function test_quitting_hands_over_every_mail_and_asks_nothing() {
         Compose.empty = false
         Compose.append({ draftId: "4" })
@@ -383,6 +484,70 @@ TestCase {
             verify(!draft.calls.includes("close"), "the core keeps it by itself")
         }
         compare(Compose.calls, [])
+    }
+
+    function test_every_event_that_is_written_has_a_window() {
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
+        EventForms.append({ formId: "7" })
+        EventForms.append({ formId: "8" })
+        const windows = window.eventWindows
+        compare(windows.count, 2)
+        const opened = [0, 1].map(at => windows.objectAt(at))
+        opened.forEach(one => verify(one.visible))
+        compare(opened.map(one => one.parts.form.formId), ["7", "8"])
+        compare(opened.map(one => one.owner), ["7", "8"])
+        const parts = opened[0].parts
+        for (const one of [parts.repeat, parts.startDay, parts.endDay, parts.untilDay, parts.zones, parts.people, parts.optionalPeople, parts.words])
+            compare(one.formId, "7")
+        compare([parts.startDay.end, parts.endDay.end, parts.untilDay.end], ["start", "end", "until"])
+        compare([parts.people.field, parts.optionalPeople.field], ["people", "optional"])
+        opened[1].requestActivate()
+        tryVerify(() => opened[1].active)
+        EventForms.raiseRequested("7")
+        tryVerify(() => opened[0].active)
+
+        // The core let the first one go; the other one stays as it is.
+        EventForms.remove(0)
+        compare(windows.count, 1)
+        compare(windows.objectAt(0), opened[1])
+
+        const second = opened[1].parts
+        Session.quitRequested()
+        tryCompare(window, "visible", false)
+        verify(!opened[1].visible)
+        verify(second.words.calls.some(call => call.startsWith("setContent")))
+        verify(!second.form.calls.includes("close"), "the core keeps it by itself")
+    }
+
+    function test_every_event_that_is_opened_has_a_window() {
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
+        EventWindows.append({ windowId: "event-2" })
+        EventWindows.append({ windowId: "event-3" })
+        const windows = window.openedEventWindows
+        compare(windows.count, 2)
+        const opened = [0, 1].map(at => windows.objectAt(at))
+        opened.forEach(one => verify(one.visible))
+        compare(opened.map(one => one.owner), ["event-2", "event-3"])
+        // Each looks at its own, and none at what the quick look has.
+        compare(opened.map(one => one.details.windowId), ["event-2", "event-3"])
+        compare(window.eventDetails.windowId, "")
+        verify(opened[0].details !== opened[1].details)
+        opened[1].requestActivate()
+        tryVerify(() => opened[1].active)
+        EventWindows.raiseRequested("event-2")
+        tryVerify(() => opened[0].active)
+
+        opened[0].close()
+        compare(EventWindows.calls, ["close event-2"])
+        compare(windows.count, 1)
+        compare(windows.objectAt(0), opened[1])
+
+        Session.quitRequested()
+        tryCompare(window, "visible", false)
+        verify(!opened[1].visible)
+        compare(EventWindows.calls, ["close event-2"], "the core ends with it")
     }
 
     function test_the_signatures_of_a_writing_window_open_in_the_settings() {
@@ -625,6 +790,22 @@ TestCase {
         tryCompare(window, "visibility", Window.Windowed)
     }
 
+    // Windows tells of a click on its Maximise through the window's `chrome`, which both headers hear.
+    function test_a_click_on_windows_maximise_is_answered_once_data() {
+        return [{ tag: "first start", screen: "first-start" }, { tag: "main screen", screen: "accounts" }]
+    }
+
+    function test_a_click_on_windows_maximise_is_answered_once(data) {
+        Session.system = "windows"
+        Session.screen = data.screen
+        if (data.screen === "accounts")
+            tryVerify(() => window.mainScreen)
+        window.chrome.maximiseClicked()
+        tryCompare(window, "visibility", Window.Maximized)
+        window.chrome.maximiseClicked()
+        tryCompare(window, "visibility", Window.Windowed)
+    }
+
     function test_a_single_click_on_the_header_changes_nothing() {
         const drag = find("dragArea")
         mouseClick(drag, 100, drag.height / 2)
@@ -739,6 +920,49 @@ TestCase {
         compare(Commands.calls, ["sync-now"])
     }
 
+    // "Account settings…" in the folder list, for an account or something of it (DESIGN §3.35).
+    function test_account_settings_open_at_the_accounts_own_page() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        window.mainScreen.accountSettingsRequested("a2")
+        tryVerify(() => window.settingsDialog.opened)
+        tryCompare(AccountPage, "calls", ["open a2"])
+        compare(window.settingsDialog.section, "Accounts")
+        tryCompare(window.settingsDialog, "subPage", "account")
+        tryVerify(() => window.settingsDialog.page.backButton.activeFocus, 1000, "the keyboard is on the page")
+        // Settings was last at another section.
+        window.settingsDialog.close()
+        tryVerify(() => !window.settingsDialog.visible)
+        Settings.section = Settings.sections.indexOf("Accounts") === 0 ? 1 : 0
+        window.mainScreen.accountSettingsRequested("a1")
+        tryVerify(() => window.settingsDialog.opened)
+        compare(window.settingsDialog.section, "Accounts")
+        tryCompare(window.settingsDialog, "subPage", "account")
+        compare(AccountPage.calls[AccountPage.calls.length - 1], "open a1")
+    }
+
+    // A colleague's calendar (DESIGN §3.27): the keys are the dialog's, and what only the sign-in card can say goes on there.
+    function test_a_colleague_s_calendar_is_opened_over_the_main_window() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        SharedCalendar.show("form")
+        const dialog = window.sharedDialog
+        tryVerify(() => dialog.opened)
+        verify(!window.mainScreenListens)
+        tryVerify(() => dialog.input.activeFocus)
+        SharedCalendar.close()
+        tryVerify(() => !dialog.visible)
+        verify(window.mainScreenListens)
+        SignIn.state = "needs-consent"
+        SharedCalendar.cardWanted()
+        tryVerify(() => window.signInDialog.opened)
+        compare(window.signInDialog.title, "Open a shared calendar")
+        verify(!window.signInDialog.newAccount)
+        SignIn.finished("a1")
+        tryVerify(() => !window.signInDialog.visible)
+        compare(Folders.calls, [], "it was there before")
+    }
+
     function test_a_finished_sign_in_shows_its_account_in_settings() {
         Session.screen = "accounts"
         tryVerify(() => window.mainScreen)
@@ -823,6 +1047,75 @@ TestCase {
         tryVerify(() => !window.folderRolesDialog.visible)
         verify(window.mainScreenListens)
         tryVerify(() => findChild(window.mainScreen, "messageList").activeFocus, 1000, "the list has it now")
+    }
+
+    // Mail from files (DESIGN §3.43): from the menu to the page, a row's sign-in over it, and back to the folder.
+    function test_mail_from_files() {
+        if (Qt.platform.pluginName === "offscreen")
+            ignoreWarning("This plugin does not support raise()")
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        tryVerify(() => findChild(window.mainScreen, "messageList").activeFocus)
+        Commands.requested("import-export")
+        const settings = window.settingsDialog
+        tryVerify(() => settings.opened)
+        compare(settings.section, "Import and export")
+        // A step stands over it, and Esc closes only that.
+        MailFiles.show("what")
+        tryVerify(() => window.filesDialog.opened)
+        verify(!window.mainScreenListens)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !window.filesDialog.visible)
+        verify(settings.visible)
+        // "Sign in" keeps its place: the accounts don't come up in front of it.
+        MailFiles.signInRequested("a1")
+        compare(SignIn.calls, ["signInAgain a1"])
+        tryVerify(() => settings.signInDialog.opened)
+        SignIn.finished("a1")
+        tryVerify(() => !settings.signInDialog.visible)
+        compare(settings.section, "Import and export")
+        MailFiles.permissionRequested("a1", "contacts")
+        compare(SignIn.calls.slice(-1), ["allowImport a1 contacts"])
+        tryVerify(() => settings.signInDialog.opened)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !settings.signInDialog.visible)
+        compare(settings.section, "Import and export")
+        // "Open the folder": what stands over the window closes.
+        MailFiles.folderOpened()
+        tryVerify(() => !settings.visible)
+        verify(window.mainScreenListens)
+        // Files dropped on a folder begin without the page.
+        MailFiles.show("where")
+        tryVerify(() => window.filesDialog.opened)
+        verify(!settings.visible)
+        MailFiles.show("asking")
+        SignIn.finished("a1")
+        verify(!settings.visible, "the step goes on, and nothing else opens")
+    }
+
+    function test_mail_is_saved_from_settings() {
+        ignoreWarning("This plugin does not support raise()")
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        Commands.requested("import-export")
+        const settings = window.settingsDialog
+        tryVerify(() => settings.opened)
+        mouseClick(findChild(settings.contentItem, "saveFiles"))
+        compare(MailSaving.calls, ["act save"])
+        MailSaving.show("what")
+        tryVerify(() => window.saveFilesDialog.opened)
+        verify(!window.mainScreenListens)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !window.saveFilesDialog.visible)
+        compare(MailSaving.step, "")
+        verify(settings.visible)
+        // What could not be saved is shown where the end of an import is.
+        MailFiles.show("result")
+        tryVerify(() => window.filesDialog.opened)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !window.filesDialog.visible)
+        settings.close()
+        tryVerify(() => !settings.visible)
     }
 
     // The search ended under Settings, with the results that had the keyboard: it goes to the list, right
@@ -1065,8 +1358,9 @@ TestCase {
             tryVerify(() => window.settingsDialog.opened)
             compare(window.settingsDialog.section, section)
             const control = { "Accounts": "accountList", "Appearance": "themeCards", "Mail": "conversations",
-                              "Writing": "undoTimes", "Automatic replies": "replyMode",
-                              "Notifications": "showNotifications", "Keyboard": "keyField",
+                              "Rules": "newRule", "Writing": "undoTimes", "Automatic replies": "replyMode",
+                              "Notifications": "showNotifications", "Encryption": "askPassphrase",
+                              "Import and export": "chooseFiles", "Keyboard": "keyField",
                               "About": "copyDetails" }[section]
             tryVerify(() => findChild(window.settingsDialog.contentItem, control)?.visible, 1000, section)
         }
@@ -1080,7 +1374,36 @@ TestCase {
         window.settingsDialog.paletteRequested()
         tryVerify(() => !window.settingsDialog.visible)
         compare(Commands.calls, ["command-palette"])
-        window.settingsDialog.close()
+        // The contacts as well, from the replies that go to them only.
+        window.openSetting("Automatic replies")
+        tryVerify(() => window.settingsDialog.opened)
+        window.settingsDialog.contactsRequested()
+        tryVerify(() => !window.settingsDialog.visible)
+        compare(Commands.calls.slice(-1), ["show-contacts"])
+        verify(window.mainScreen.contactsShown)
+        window.mainScreen.show("mail")
+    }
+
+    // The short form of a rule, over the message it was asked for (DESIGN §3.42 and §3.44).
+    function test_a_rule_stays_open_while_the_window_changes() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        const list = find("messageList")
+        list.forceActiveFocus(Qt.TabFocusReason)
+        RuleEditor.show("like")
+        const like = window.ruleDialogs.likeDialog
+        tryVerify(() => like.opened)
+        verify(!window.mainScreenListens)
+        const at = window.activeFocusItem
+        for (const width of [Theme.windowMinWidth, 1200, Theme.windowMinWidth]) {
+            resizeWindow(width, 700)
+            wait(20)
+            verify(like.opened && window.activeFocusItem === at, "it has the keyboard")
+            verify(find("messageListPane").visible, "the list is behind it")
+        }
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !like.visible && list.activeFocus)
+        verify(window.mainScreenListens)
     }
 
     function test_the_help_for_mail_links() {
@@ -1100,6 +1423,19 @@ TestCase {
         tryVerify(() => help.opened, 1000, "over the settings")
         help.close()
         window.settingsDialog.close()
+    }
+
+    function test_the_card_before_macos_asks() {
+        Session.screen = "accounts"
+        tryVerify(() => window.mainScreen)
+        Notices.warnsOfQuestion = true
+        const card = window.keychainCard
+        tryVerify(() => card.opened)
+        verify(!window.mainScreenListens, "the list's keys rest")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !card.visible)
+        verify(window.mainScreenListens)
+        verify(find("keyringBar").visible)
     }
 
     // A link that waits for an account, under the sign-in card.

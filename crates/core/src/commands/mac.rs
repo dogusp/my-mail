@@ -16,6 +16,8 @@ pub(super) const fn keys(id: CommandId) -> Option<&'static [&'static str]> {
         C::MarkRead => &["Ctrl+T"],
         C::MarkUnread => &["Ctrl+Shift+T"],
         C::NewMail => &["Ctrl+N"],
+        // Apple has these two itself. The menu bar has the commands, and each place its ⌘N.
+        C::NewEvent | C::NewContact => &[],
         C::Forward => &["Ctrl+J"],
         C::Search => &["Ctrl+Alt+F"],
         C::NextMessage => &["Meta+]"],

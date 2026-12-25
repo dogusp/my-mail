@@ -6,22 +6,39 @@ import MyMail
 
 // "Open a shared calendar…" (DESIGN §3.27): whose calendar, and what comes of asking for it. The core (`SharedCalendar`) knows at
 // which step it is: the question (`form`), the permission in the browser (`waiting`), only busy times (`busy`) or no way in
-// (`refused`), and writes every word but the fixed ones of the form.
-//
-// Nothing in the app opens it yet: it waits for the core to ask for a colleague's calendar.
+// (`refused`), and writes every word but the fixed ones of the form. It opens and closes the dialog.
 Dialog {
     id: dialog
 
-    // `SharedCalendar` and the `Suggestions` for its field.
+    // `SharedCalendar`, whose rows are the people under the field.
     required property var shared
-    required property var suggestions
 
-    readonly property bool asks: shared.state === "form"
+    // Only the later steps have a title of their own, which stays while it closes.
+    readonly property bool asks: shared.title.length === 0
     readonly property bool wanted: shared.state.length > 0
 
     function choose(row: int) {
-        suggestions.accept(row)
+        const kind = completion.kindOf(row)
+        if (kind === "searching" || kind === "nobody")
+            return
+        // The company's directory answers in this list.
+        if (kind === "ask-directory")
+            completion.goTo(row)
+        shared.accept(row)
         input.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
+    Connections {
+        target: dialog.shared
+
+        function onAnnouncement(text: string) {
+            dialog.contentItem.Accessible.announce(text)
+        }
+        // The later steps are read out as they come.
+        function onWaitingTextChanged() {
+            if (dialog.visible && dialog.asks && dialog.shared.waitingText.length > 0)
+                dialog.contentItem.Accessible.announce(dialog.shared.waitingText)
+        }
     }
 
     onWantedChanged: {
@@ -40,6 +57,7 @@ Dialog {
     function goOn() {
         if (!visible || !wanted)
             return
+        initialHold?.rest()
         (asks ? input : answers.first ?? closeButton).forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.OtherFocusReason)
         if (!asks)
             contentItem.Accessible.announce([shared.title, shared.words].join(" "))
@@ -53,6 +71,7 @@ Dialog {
     topPadding: Theme.space16
     bottomPadding: Theme.space20
     initialFocusItem: asks ? input : answers.first
+    initialHold: asks ? null : answers.firstHold
 
     readonly property alias input: whose.input
     readonly property alias completion: completion
@@ -140,22 +159,24 @@ Dialog {
                     text: dialog.shared.address
                     input.onTextEdited: {
                         dialog.shared.setAddress(input.text)
-                        dialog.suggestions.search("calendar", input.text)
-                        completion.marked = 0
+                        completion.restart()
                     }
 
                     Keys.onPressed: (event) => {
                         const plain = (event.modifiers & ~Qt.KeypadModifier) === 0
                         const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
                         event.accepted = true
-                        if (plain && completion.visible && event.key === Qt.Key_Down)
-                            completion.mark(completion.marked + 1)
+                        if (plain && completion.takes && enter)
+                            dialog.choose(completion.marked)
+                        else if (plain && enter && completion.waits)
+                            // The answer is on its way: what was typed stays until it is here.
+                            return
+                        else if (plain && completion.visible && event.key === Qt.Key_Down)
+                            completion.mark(completion.takes ? completion.marked + 1 : completion.marked)
                         else if (plain && completion.visible && event.key === Qt.Key_Up)
                             completion.mark(completion.marked - 1)
                         else if (plain && completion.visible && event.key === Qt.Key_Escape)
-                            dialog.suggestions.clear()
-                        else if (plain && completion.visible && enter)
-                            completion.take(completion.marked)
+                            dialog.shared.clear()
                         else if (plain && enter)
                             dialog.shared.open()
                         else
@@ -166,16 +187,18 @@ Dialog {
                         id: completion
 
                         input: whose.input
-                        people: dialog.suggestions
-                        moreText: dialog.shared.directoryText
+                        people: dialog.shared
                         onTaken: (row) => dialog.choose(row)
-                        onMoreRequested: dialog.shared.searchDirectory()
                     }
                 }
                 CalendarNotice {
                     width: parent.width
                     onPane: true
                     notice: ({ icon: "lock", text: dialog.shared.permissionText })
+                }
+                Waiting {
+                    objectName: "sharedAsking"
+                    text: dialog.shared.waitingText
                 }
                 Flow {
                     width: parent.width
@@ -263,20 +286,9 @@ Dialog {
                     text: dialog.shared.words
                     wrapMode: Text.Wrap
                 }
-                Row {
-                    visible: dialog.shared.waitingText.length > 0
-                    spacing: Theme.space10
-
-                    Spinner {
-                        id: spinner
-
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                    Label {
-                        objectName: "sharedWaiting"
-                        tone: Label.Muted
-                        text: dialog.shared.waitingText
-                    }
+                Waiting {
+                    objectName: "sharedWaiting"
+                    text: dialog.shared.waitingText
                 }
                 CalendarActions {
                     id: answers
@@ -287,6 +299,24 @@ Dialog {
                     onChosen: (id) => dialog.shared.act(id)
                 }
             }
+        }
+    }
+
+    // The server, or the browser, has not answered.
+    component Waiting: Row {
+        id: line
+
+        property string text
+
+        visible: text.length > 0
+        spacing: Theme.space10
+
+        Spinner {
+            anchors.verticalCenter: parent.verticalCenter
+        }
+        Label {
+            tone: Label.Muted
+            text: line.text
         }
     }
 }

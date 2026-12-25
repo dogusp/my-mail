@@ -1297,6 +1297,19 @@ impl Series {
         is_there
     }
 
+    /// Writes down that nothing takes place at `time`, on whatever clock it is, though the rule may have nothing then or cannot be read: a
+    /// program that reads it leaves that time out. Where it can be told which occurrence is meant, [`Series::leave_out`] is right.
+    /// `false`, and nothing written, when only single ones are known.
+    pub fn leave_out_time(&mut self, time: &CalendarTime) -> bool {
+        let Some(master) = &mut self.master else {
+            return false;
+        };
+        if !master.repeats().except.contains(time) {
+            master.component.push(time.to_property("EXDATE"));
+        }
+        true
+    }
+
     /// Moves the whole series, or a single event: `start` and `end` are for its first occurrence. What was
     /// left out, changed and set to end moves with it by as much, on the clock, so that the same ones are meant; the
     /// ones that were changed keep the times they were given. A rule for the day the series was on follows it

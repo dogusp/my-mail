@@ -60,7 +60,7 @@ pub mod qobject {
         #[qproperty(QString, page, READ, NOTIFY)]
         type FolderPicker = super::FolderPickerRust;
 
-        /// Starts: `move` or `go-to`.
+        /// Starts: `move`, `go-to`, or `choose` for the rule editor.
         #[qinvokable]
         fn open(self: Pin<&mut FolderPicker>, purpose: &QString);
 
@@ -141,7 +141,16 @@ pub mod qobject {
     impl cxx_qt::Initialize for FolderPicker {}
 }
 
-const ROLES: [&str; 6] = ["heading", "name", "marks", "place", "depth", "spokenName"];
+const ROLES: [&str; 8] = [
+    "heading",
+    "name",
+    "marks",
+    "place",
+    "depth",
+    "spokenName",
+    "label",
+    "colour",
+];
 const FIRST_ROLE: i32 = 256;
 
 /// The Rust side of `FolderPicker`.
@@ -182,10 +191,11 @@ impl qobject::FolderPicker {
     }
 
     fn open(self: Pin<&mut Self>, purpose: &QString) {
-        let purpose = if purpose.to_string() == "go-to" {
-            Purpose::GoTo
-        } else {
-            Purpose::Move
+        let purpose = match purpose.to_string().as_str() {
+            "go-to" => Purpose::GoTo,
+            "choose" => Purpose::Choose,
+            "copy" => Purpose::Copy,
+            _ => Purpose::Move,
         };
         self.with(|view, acting| view.open(purpose, acting));
     }
@@ -243,6 +253,18 @@ impl qobject::FolderPicker {
                 hub::go_to_folder(folder);
                 self.finished();
             }
+            Some(Does::Chosen(folder, name)) => {
+                hub::rule_editor(move |editor| editor.folder_chosen(folder, &name));
+            }
+            Some(Does::OpenLabel(label)) => {
+                hub::go_to_label(label);
+            }
+            Some(Does::Copy(file, folder)) => {
+                hub::mail_files(move |files| files.bring(file, folder));
+                // What becomes of it is said there.
+                hub::notices(super::notices::qobject::Notices::show_main_window);
+                self.finished();
+            }
             // It closes when the core has made it.
             Some(Does::Send(command)) => send(act(command)),
         }
@@ -254,8 +276,9 @@ impl qobject::FolderPicker {
         request: u64,
         result: &Result<FolderId, FolderProblem>,
     ) {
-        if self.as_mut().with(|view, _| view.answered(request, result)) {
-            self.finished();
+        match self.as_mut().with(|view, _| view.answered(request, result)) {
+            (true, None) => self.finished(),
+            (_, chosen) => self.carry_out(chosen),
         }
     }
 
@@ -346,6 +369,8 @@ impl qobject::FolderPicker {
             3 => text(&row.place),
             4 => QVariant::from(&row.depth),
             5 => text(&row.spoken_name),
+            6 => QVariant::from(&row.colour.is_some()),
+            7 => text(row.colour.unwrap_or_default()),
             _ => QVariant::default(),
         }
     }

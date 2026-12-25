@@ -233,14 +233,20 @@ impl Desk {
                         actions.extend([button.name(), button.label()]);
                     }
                 }
-                let hints = HashMap::from([
+                let mut hints = HashMap::from([
                     ("desktop-entry", Variant::from(APP_ID)),
                     ("category", Variant::from(note.category)),
                 ]);
+                let before = self.number_of(note.key).filter(|_| note.is_quiet);
+                if note.is_quiet {
+                    hints.insert("suppress-sound", Variant::from(true));
+                    // Low: what is already on the screen changes, and servers show no banner for it.
+                    hints.insert("urgency", Variant::from(0_u8));
+                }
                 let number = server
                     .notify(
                         crate::APP_NAME,
-                        0,
+                        before.unwrap_or(0),
                         APP_ID,
                         &note.title,
                         &body,
@@ -249,6 +255,7 @@ impl Desk {
                         -1,
                     )
                     .await?;
+                self.forget(note.key);
                 self.numbers.insert(number, note.key);
             }
             Way::Portal => {
@@ -270,6 +277,10 @@ impl Desk {
                 if !buttons.is_empty() {
                     notification.insert("buttons", Variant::from(buttons));
                 }
+                // One with the same id takes the place of the earlier one.
+                if note.is_quiet {
+                    notification.insert("priority", Variant::from("low"));
+                }
                 PortalNotificationProxy::new(connection)
                     .await?
                     .add_notification(&self.portal_id(note.key), notification)
@@ -279,13 +290,17 @@ impl Desk {
         Ok(())
     }
 
+    /// The server's number of what it shows for `key`.
+    fn number_of(&self, key: u64) -> Option<u32> {
+        let mut numbers = self.numbers.iter();
+        numbers
+            .find(|(_, known)| **known == key)
+            .map(|(number, _)| *number)
+    }
+
     /// Takes a notification away, if it is still there.
     pub(super) async fn withdraw(&mut self, key: u64) {
-        let number = self
-            .numbers
-            .iter()
-            .find(|(_, known)| **known == key)
-            .map(|(number, _)| *number);
+        let number = self.number_of(key);
         let Some(connection) = self.link.as_ref().map(|link| link.connection.clone()) else {
             return;
         };

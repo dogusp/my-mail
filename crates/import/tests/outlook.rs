@@ -9,8 +9,10 @@ mod maker;
 use std::fs::File as DiskFile;
 use std::io::Write as _;
 
-use common::{DAY, everything, look, open, options, put, read};
+use common::{DAY, everything, look, now, open, options, put, read, title};
+use maker::outlook::{appointment, contact, with_names};
 use maker::{Coding, File, Folder, Layout, Message, Val, props, text, ticks};
+use my_mail_import::items::ItemKind;
 use my_mail_import::{Kind, OpenError, Options, ReadError, Record, Source, Step, What, Why};
 use my_mail_model::Timestamp;
 
@@ -72,14 +74,14 @@ async fn it_is_a_source_like_any_other() {
     assert_eq!(count("Calendar|Mail about it"), 1);
     assert_eq!(count("INBOX (2)"), 0);
     assert!(!folders.iter().any(|(name, _)| name.contains("Contacts")));
-    assert_eq!(
-        seen.left_out(),
-        [
-            (What::Calendar, Some(1), String::new()),
-            (What::Tasks, Some(1), String::new())
-        ]
-    );
-    assert!(seen.done == seen.of && seen.of == 704);
+    assert_eq!(seen.left_out(), [(What::Tasks, Some(1), String::new())]);
+    assert!(seen.done == seen.of && seen.of == 705);
+
+    let shelves = [
+        ("Calendar".to_owned(), ItemKind::Calendar, 1),
+        ("Contacts".to_owned(), ItemKind::Contacts, 0),
+    ];
+    assert_eq!(seen.shelves(), shelves);
 
     let sum = seen.overview.sum_of(|_| true);
     assert_eq!((sum.messages, sum.bytes), (703, 703 * 1234));
@@ -111,13 +113,69 @@ async fn it_is_a_source_like_any_other() {
     let error = source.read(seen.entries[0].key, &full).await;
     assert!(matches!(error, Err(ReadError::Output(_))));
 
-    // Outlook wrote into it meanwhile.
+    // Touched, in the time between two runs.
     let mut file = DiskFile::options().append(true).open(&path).unwrap();
+    let was = file.metadata().unwrap().modified().unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let error = Source::resume(record.clone(), options()).await.unwrap_err();
+    assert!(matches!(error, OpenError::Changed));
+    file.set_modified(was).unwrap();
+    Source::resume(record.clone(), options()).await.unwrap();
+
+    // Outlook wrote into it meanwhile.
     file.write_all(b"more").unwrap();
     let error = source.read(seen.entries[1].key, &out).await;
     assert!(matches!(error, Err(ReadError::Source(OpenError::Changed))));
     let error = Source::resume(record, options()).await.unwrap_err();
     assert!(matches!(error, OpenError::Changed));
+}
+
+#[tokio::test]
+async fn appointments_and_contacts_come_out_of_it_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let calendar = Folder::new(0x502, "Calendar")
+        .class("IPF.Appointment")
+        .messages([appointment("Regatta"), mail("Task", "IPM.Task")]);
+    let contacts = Folder::new(0x504, "Contacts")
+        .class("IPF.Contact")
+        .messages([contact("Mara", "Weber", "mara@example.com")]);
+    let inbox = Folder::new(0x500, "Inbox").messages([appointment("Lost here")]);
+    let file = File::new(Layout::Unicode, Coding::Permute).folders([calendar, contacts, inbox]);
+    let path = put(folder.path(), "old.pst", with_names(file).make().bytes);
+    let mut source = open(&[&path]).await;
+    let seen = look(&mut source).await;
+    assert_eq!(
+        seen.shelves(),
+        [
+            ("Calendar".to_owned(), ItemKind::Calendar, 1),
+            ("Contacts".to_owned(), ItemKind::Contacts, 1),
+        ]
+    );
+    // What lies in a folder of another kind is named.
+    let left_out = seen.left_out();
+    assert!(left_out.contains(&(What::Tasks, Some(1), String::new())));
+    assert!(left_out.contains(&(What::Calendar, Some(1), String::new())));
+    let names = ["Regatta", "Mara Weber"];
+    for (item, name) in seen.items.iter().zip(names) {
+        assert_eq!(title(&mut source, *item).await, name);
+    }
+    drop(source);
+    let mut source = Source::resume(seen.record.clone(), options())
+        .await
+        .unwrap();
+    assert_eq!(title(&mut source, seen.items[1]).await, "Mara Weber");
+    let error = source.read_item(0, u64::MAX, &now()).await;
+    assert!(matches!(error, Err(ReadError::Damaged)));
+    // Somebody wrote into it.
+    DiskFile::options()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"more")
+        .unwrap();
+    let (shelf, at) = seen.items[0];
+    let error = source.read_item(shelf, at, &now()).await;
+    assert!(matches!(error, Err(ReadError::Source(OpenError::Changed))));
 }
 
 #[tokio::test]

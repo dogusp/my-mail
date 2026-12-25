@@ -7,6 +7,7 @@ mod asking;
 mod colleagues;
 mod counting;
 mod cutting;
+mod files;
 mod gate;
 #[path = "../../../sync/tests/common/fake.rs"]
 mod graph;
@@ -15,6 +16,8 @@ mod managing;
 mod missing;
 mod moving;
 mod own_ways;
+mod saving;
+mod taking;
 mod world;
 
 use my_mail_model::{
@@ -190,7 +193,14 @@ async fn the_same_call_is_the_same_call() {
         let kept = world.shelf.event("Design review").kept.clone();
         let seen = world.seen("Design review", None);
         let wish = Box::new(titled("Review"));
-        let change = world.call(EventWork::Change { seen, wish }, Telling::Nobody);
+        let change = world.call(
+            EventWork::Change {
+                seen,
+                wish,
+                loses: Box::default(),
+            },
+            Telling::Nobody,
+        );
         for attempt in [Attempt::First, Attempt::Again] {
             let saved = world.send(&change, kept.as_ref(), attempt).await;
             let saved = done(saved.unwrap());
@@ -358,7 +368,14 @@ async fn a_lost_answer_is_found_out_though_somebody_answered_since() {
         let kept = world.shelf.event("Design review").kept.clone();
         let seen = world.seen("Design review", None);
         let wish = Box::new(titled("Review"));
-        let call = world.call(EventWork::Change { seen, wish }, Telling::People);
+        let call = world.call(
+            EventWork::Change {
+                seen,
+                wish,
+                loses: Box::default(),
+            },
+            Telling::People,
+        );
         done(
             world
                 .send(&call, kept.as_ref(), Attempt::First)
@@ -767,7 +784,14 @@ async fn what_makes_no_sense_or_is_not_the_users_is_refused_before_anything_is_s
         // What was kept of one event is not good for another.
         let kept = world.shelf.event("Planning").kept.clone();
         let wish = Box::new(titled("Review"));
-        let call = world.call(EventWork::Change { seen: review, wish }, Telling::Nobody);
+        let call = world.call(
+            EventWork::Change {
+                seen: review,
+                wish,
+                loses: Box::default(),
+            },
+            Telling::Nobody,
+        );
         for from in [
             kept.as_ref(),
             Some(&my_mail_model::Kept::new("{}".to_owned())),
@@ -898,7 +922,14 @@ async fn another_providers_cursor_and_kept_text_are_not_taken() {
             }
             let seen = world.seen("Design review", None);
             let wish = Box::new(titled("Review"));
-            let call = world.call(EventWork::Change { seen, wish }, Telling::Nobody);
+            let call = world.call(
+                EventWork::Change {
+                    seen,
+                    wish,
+                    loses: Box::default(),
+                },
+                Telling::Nobody,
+            );
             let error = world.send(&call, kept.as_ref(), Attempt::First).await;
             assert_eq!(error.unwrap_err().refusal(), Some(Refusal::Kept), "{name}");
             let round = world

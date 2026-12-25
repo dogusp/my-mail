@@ -1122,7 +1122,8 @@ async fn what_another_device_wrote_stays_when_the_mail_moves() {
             })
             .await;
         let old = &bench.graph.mails()[0];
-        assert_eq!(old.is_deleted, how == "nothing", "{how}");
+        assert_eq!(old.is_gone, how == "nothing", "{how}");
+        assert!(!old.is_deleted, "{how}");
         bench.stop().await;
     }
 }

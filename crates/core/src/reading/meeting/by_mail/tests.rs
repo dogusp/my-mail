@@ -7,9 +7,13 @@ use my_mail_model::Timestamp;
 use my_mail_provider::{CalendarText, Names};
 use my_mail_store::{AttachmentKind, BodyKind, InvitationAnswer};
 
+mod google;
+
 use super::*;
 use crate::reading::meeting::reply::{CannotAnswer, Press, answer};
-use crate::reading::view::{AnswerProgress, Availability, Invitation, InvitationState};
+use crate::reading::view::{
+    AnswerProgress, Availability, CalendarOffer, Invitation, InvitationState,
+};
 
 const PRIYA: &str = "priya@example.com";
 const ME: &str = "me@example.org";
@@ -118,8 +122,63 @@ fn an_invitation_says_what_it_is() {
     assert_eq!(end.unix_millis() - start.unix_millis(), 3_600_000);
     assert!(!card.repeats && card.notes.is_empty());
     assert!(asks && proposes);
-    // Nothing sends an answer yet, so there is no button that would do nothing.
+    // By itself it has no buttons: whether somebody sends the answer is the hub's to know.
     assert!(!card.can_answer && !card.can_propose);
+}
+
+fn key(event: &str) -> MeetingKey {
+    mail("REQUEST", event).key(&priya()).expect("a key")
+}
+
+#[test]
+fn an_answer_is_one_to_a_meeting_at_a_time() {
+    let first = key(EVENT);
+    assert_eq!((first.uid.as_str(), first.occurrence.as_str()), ("m1", ""));
+    // Another room, title or version leaves it as it was answered.
+    let words = with(&[
+        ("LOCATION:Room 4", "LOCATION:Room 2"),
+        ("SUMMARY:Q1 planning", "SUMMARY:Planning"),
+        ("SEQUENCE:1", "SEQUENCE:5"),
+    ]);
+    assert!(key(&words) == first);
+    // The same moment, on another clock.
+    let there = with(&[(
+        "DTSTART:20261217T130000Z",
+        "DTSTART;TZID=Europe/Berlin:20261217T140000",
+    )]);
+    assert!(key(&there) == first);
+    let others = [
+        with(&LATER),
+        with(&[("DTEND:20261217T140000Z", "DTEND:20261217T150000Z")]),
+        with(&[
+            ("DTSTART:20261217T130000Z", "DTSTART;VALUE=DATE:20261217"),
+            ("DTEND:20261217T140000Z", "DTEND;VALUE=DATE:20261218"),
+        ]),
+        format!("{EVENT}RRULE:FREQ=WEEKLY;COUNT=4\r\n"),
+        format!("{EVENT}RRULE:FREQ=WEEKLY;COUNT=5\r\n"),
+    ];
+    for (at, one) in others.iter().enumerate() {
+        let other = key(one);
+        assert!(other.uid == "m1" && other.about != first.about, "{at}");
+        assert!(
+            others[..at].iter().all(|before| key(before) != other),
+            "{at}"
+        );
+    }
+    // One day of a series is something else than the series.
+    let day = |at: &str| key(&format!("{EVENT}RECURRENCE-ID:{at}\r\n"));
+    let one = day("20261217T130000Z");
+    assert_eq!(one.occurrence, "20261217T130000Z");
+    assert!(one != day("20261224T130000Z") && one != first);
+}
+
+#[test]
+fn what_has_no_name_or_time_has_no_key() {
+    let nameless = with(&[("UID:m1\r\n", "")]);
+    let timeless = with(&[("DTSTART:20261217T130000Z\r\n", "")]);
+    for event in [nameless, timeless] {
+        assert!(mail("REQUEST", &event).key(&priya()).is_none());
+    }
 }
 
 #[test]
@@ -437,7 +496,9 @@ fn a_known_number_is_no_known_meeting() {
         let (card, asks, _) = seen(&mail("REQUEST", &event), &priya(), Held::There(held));
         assert_eq!(card.state, InvitationState::Open, "{event}");
         assert_eq!(card.answer, None, "{event}");
-        assert!(asks, "{event}");
+        // What was answered holds for another room or title, and for nothing else.
+        let holds = event.contains("Room 9") || event.contains("Wire transfer");
+        assert_eq!(asks, !holds, "{event}");
         assert_eq!(notes(&card), expected, "{event}");
         assert_eq!(card.instead_of.is_some(), is_other_time, "{event}");
         // From a proven sender it is a change all the same.
@@ -510,7 +571,7 @@ fn what_is_shown_is_what_is_answered() {
 }
 
 #[test]
-fn an_answer_the_calendar_has_already_has_no_card() {
+fn an_answer_the_calendar_has_already_says_so_where_the_user_wrote_it_down() {
     let lena = from("Lena", "lena@example.com");
     let reply = of_lena("REPLY", "ACCEPTED");
     let InMail::One(message) = reply.message() else {
@@ -527,7 +588,17 @@ fn an_answer_the_calendar_has_already_has_no_card() {
         again.verdict(),
         Some(Verdict::Ignore(Ignored::Known))
     ));
-    assert!(judged(&reply, &lena, Held::There(&after)).is_none());
+    let (found, offers) = reply.judge_all(&lena, Held::There(&after));
+    let Found::Card(card) = found else {
+        panic!("a card");
+    };
+    assert_eq!(shown(&card).state, InvitationState::Guest);
+    let guest = offers.guest.unwrap();
+    assert!(guest.is_on_list && offers.offer.is_none() && !offers.is_by_itself);
+    // Where it is certain, my-mail wrote it down, and the mail says the rest.
+    let mut proven = reply.clone();
+    proven.sender = Sender::Checked;
+    assert!(judged(&proven, &lena, Held::There(&after)).is_none());
 }
 
 #[test]
@@ -617,11 +688,13 @@ fn a_guest_proposes_another_time() {
 }
 
 #[test]
-fn a_plain_answer_has_no_card() {
+fn a_plain_answer_has_a_card_only_where_it_can_be_written_down() {
     let lena = from("Lena", "lena@example.com");
     let own = known(&with(&[(PRIYA, ME)]));
-    for held in [Held::NotAsked, Held::There(&own)] {
+    for held in [Held::NotAsked, Held::Unsure, Held::Remembered(&own)] {
         assert!(judged(&of_lena("REPLY", "ACCEPTED"), &lena, held).is_none());
+    }
+    for held in [Held::NotAsked, Held::There(&own)] {
         assert!(judged(&of_lena("REFRESH", "NEEDS-ACTION"), &lena, held).is_none());
     }
     let theirs = known(EVENT);
@@ -688,6 +761,7 @@ fn body(parts: &[(&str, String)], sender: SenderCheck) -> Body {
             is_whole: true,
         }),
         is_whole: true,
+        is_protected: false,
     }
 }
 
@@ -883,6 +957,231 @@ fn what_offers_no_answer_gets_none() {
     }
 }
 
+// ----- What a mail does to the calendar -----
+
+fn offered(mail: &ByMail, reading: &Reading, held: Held<'_>) -> (Option<Meeting>, Offers) {
+    match mail.judge_all(reading, held) {
+        (Found::Card(card), offers) => (Some(card), offers),
+        (Found::Nothing, offers) => (None, offers),
+        (Found::Several(count), _) => panic!("{count}"),
+    }
+}
+
+/// What is left to do: by itself, with the answer, and by a button.
+fn does(offers: &Offers) -> (bool, bool, Option<CalendarOffer>) {
+    (offers.is_by_itself, offers.takes_answer, offers.offer)
+}
+
+fn proven(mail: &ByMail) -> ByMail {
+    let mut mail = mail.clone();
+    mail.sender = Sender::Checked;
+    mail
+}
+
+const ACCEPTED: (&str, &str) = ("RSVP=TRUE;PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED");
+
+#[test]
+fn an_invitation_is_put_nowhere_until_it_is_answered() {
+    let invitation = mail("REQUEST", EVENT);
+    for mail in [&invitation, &proven(&invitation)] {
+        let (card, offers) = offered(mail, &priya(), Held::NotThere);
+        assert!(card.unwrap().asks_answer && !offers.is_looking);
+        assert_eq!(does(&offers), (false, true, None));
+        // Without a calendar the answer is a mail, and nothing else.
+        for held in [Held::NotAsked, Held::Remembered(&known(EVENT))] {
+            let (card, offers) = offered(mail, &priya(), held);
+            assert!(card.unwrap().asks_answer);
+            assert_eq!(does(&offers), (false, false, None));
+        }
+    }
+}
+
+#[test]
+fn the_buttons_wait_until_it_is_clear_what_is_there() {
+    let off = with(&[("SEQUENCE:1", "SEQUENCE:2")]);
+    for mail in [mail("REQUEST", EVENT), mail("CANCEL", &off)] {
+        let (card, offers) = offered(&mail, &priya(), Held::Unsure);
+        let card = card.unwrap();
+        assert!(offers.is_looking && !card.asks_answer && !card.takes_proposals);
+        assert_eq!(does(&offers), (false, false, None));
+    }
+}
+
+#[test]
+fn only_a_proven_change_is_taken_by_itself() {
+    let there = known(&with(&[ACCEPTED]));
+    let later = mail("REQUEST", &with(&LATER));
+    let (card, offers) = offered(&later, &priya(), Held::There(&there));
+    assert!(card.unwrap().asks_answer);
+    assert_eq!(does(&offers), (false, true, None));
+    let (_, offers) = offered(&proven(&later), &priya(), Held::There(&there));
+    assert_eq!(does(&offers), (true, true, None));
+    // From somebody else than the organiser it is nothing, proven or not, and also with a name that shows another address.
+    let doubted = [
+        (proven(&later), from("Sam Lee", SAM)),
+        (later.clone(), from("Sam Lee", SAM)),
+        (proven(&later), from("boss@example.com", PRIYA)),
+    ];
+    for (mail, reading) in doubted {
+        let (card, offers) = offered(&mail, &reading, Held::There(&there));
+        assert!(!card.unwrap().asks_answer);
+        assert_eq!(does(&offers), (false, false, None));
+        assert!(offers.learned.is_none());
+    }
+    let mut failed = later.clone();
+    failed.sender = Sender::Failed;
+    let (_, offers) = offered(&failed, &priya(), Held::There(&there));
+    assert_eq!(does(&offers), (false, false, None));
+    // What was thrown away does nothing.
+    let mut junk = priya();
+    junk.is_thrown_away = true;
+    let (_, offers) = offered(&proven(&later), &junk, Held::There(&there));
+    assert_eq!(does(&offers), (false, false, None));
+}
+
+#[test]
+fn another_room_leaves_the_answer_and_is_brought_in_by_a_button() {
+    let there = known(&with(&[ACCEPTED]));
+    let room = mail(
+        "REQUEST",
+        &with(&[("SEQUENCE:1", "SEQUENCE:2"), ("Room 4", "Room 2")]),
+    );
+    let (card, offers) = offered(&room, &priya(), Held::There(&there));
+    let card = card.unwrap();
+    assert!(!card.asks_answer && !card.takes_proposals);
+    assert_eq!(offers.stays, Some(InvitationAnswer::Accepted));
+    assert_eq!(does(&offers), (false, false, Some(CalendarOffer::Update)));
+    // Whoever has not answered yet is asked, and the answer brings the room along.
+    let open = known(EVENT);
+    let (card, offers) = offered(&room, &priya(), Held::There(&open));
+    assert!(card.unwrap().asks_answer && offers.stays.is_none());
+    assert_eq!(does(&offers), (false, true, None));
+}
+
+#[test]
+fn a_cancelled_meeting_is_taken_out_by_the_user() {
+    let there = known(&with(&[ACCEPTED]));
+    let off = mail("CANCEL", &with(&[("SEQUENCE:1", "SEQUENCE:2")]));
+    let remove = Some(CalendarOffer::Remove);
+    let (card, offers) = offered(&off, &priya(), Held::There(&there));
+    assert_eq!(
+        shown(&card.unwrap()).state,
+        InvitationState::Cancelled { in_calendar: false }
+    );
+    assert_eq!(does(&offers), (false, false, remove));
+    // By itself it is only marked.
+    let (_, offers) = offered(&proven(&off), &priya(), Held::There(&there));
+    assert_eq!(does(&offers), (true, false, remove));
+    let (_, offers) = offered(&off, &from("Sam Lee", SAM), Held::There(&there));
+    assert_eq!(does(&offers), (false, false, None));
+    let (_, offers) = offered(&off, &priya(), Held::NotThere);
+    assert_eq!(does(&offers), (false, false, None));
+}
+
+#[test]
+fn a_meeting_nobody_can_be_told_about_can_be_added() {
+    let nobody = with(&[("ORGANIZER;CN=Priya Raman:mailto:priya@example.com\r\n", "")]);
+    let invitation = mail("REQUEST", &nobody);
+    let (card, offers) = offered(&invitation, &priya(), Held::NotThere);
+    assert!(!card.unwrap().asks_answer);
+    assert_eq!(does(&offers), (false, false, Some(CalendarOffer::Add)));
+    let (_, offers) = offered(&invitation, &priya(), Held::NotAsked);
+    assert_eq!(does(&offers), (false, false, None));
+}
+
+#[test]
+fn another_meeting_of_the_same_number_stays_as_it_is() {
+    let party = known(&with(&[("Q1 planning", "Winter party"), (PRIYA, SAM)]));
+    for mail in [mail("REQUEST", EVENT), proven(&mail("REQUEST", EVENT))] {
+        let (card, offers) = offered(&mail, &priya(), Held::There(&party));
+        // The answer goes by mail alone.
+        assert!(card.unwrap().asks_answer);
+        assert_eq!(does(&offers), (false, false, None));
+        // What a mail said before is no calendar: whoever wrote first under the number keeps nobody out.
+        let (card, _) = offered(&mail, &priya(), Held::Remembered(&party));
+        let card = card.unwrap();
+        assert!(card.asks_answer && shown(&card).notes.is_empty());
+    }
+}
+
+#[test]
+fn a_guests_answer_is_written_down_by_the_user_or_when_it_is_proven() {
+    let lena = from("Lena", "lena@example.com");
+    let own = known(&with(&[(PRIYA, ME)]));
+    let there = Held::There(&own);
+    for (word, given) in [
+        ("ACCEPTED", InvitationAnswer::Accepted),
+        ("TENTATIVE", InvitationAnswer::Tentative),
+        ("DECLINED", InvitationAnswer::Declined),
+    ] {
+        let reply = of_lena("REPLY", word);
+        let (card, offers) = offered(&reply, &lena, there);
+        assert_eq!(shown(&card.unwrap()).state, InvitationState::Guest);
+        assert_eq!(
+            does(&offers),
+            (false, false, Some(CalendarOffer::GuestList))
+        );
+        let guest = offers.guest.unwrap();
+        assert_eq!((guest.answer, guest.is_on_list), (given, false));
+        assert_eq!(guest.person.address.as_str(), "lena@example.com");
+        // Proven it needs nobody.
+        let (card, offers) = offered(&proven(&reply), &lena, there);
+        assert!(card.is_none());
+        assert_eq!(does(&offers), (true, false, None));
+        // From another address there is a warning, and no button.
+        let (card, offers) = offered(&reply, &from("Sam", SAM), there);
+        assert_eq!(notes(&shown(&card.unwrap())), ["FromSomebodyElse"]);
+        assert_eq!(does(&offers), (false, false, None));
+        assert!(offers.guest.is_none());
+        let mut failed = reply.clone();
+        failed.sender = Sender::Failed;
+        let (card, offers) = offered(&failed, &lena, there);
+        assert_eq!(notes(&shown(&card.unwrap())), ["SenderFailed"]);
+        assert_eq!(does(&offers), (false, false, None));
+        let mut junk = from("Lena", "lena@example.com");
+        junk.is_thrown_away = true;
+        let (card, offers) = offered(&proven(&reply), &junk, there);
+        assert!(card.is_none() && does(&offers) == (false, false, None));
+    }
+}
+
+#[test]
+fn a_time_that_is_not_taken_is_the_organisers_to_say() {
+    let there = known(&with(&[ACCEPTED]));
+    let no = mail("DECLINECOUNTER", EVENT);
+    let (card, offers) = offered(&no, &priya(), Held::There(&there));
+    assert!(card.is_none() && !offers.is_proposal_declined);
+    let (_, offers) = offered(&proven(&no), &priya(), Held::There(&there));
+    assert!(offers.is_proposal_declined && !offers.is_by_itself);
+    let (_, offers) = offered(&proven(&no), &from("Sam", SAM), Held::There(&there));
+    assert!(!offers.is_proposal_declined);
+}
+
+#[test]
+fn what_is_learned_says_when_it_can_be_forgotten() {
+    let learned = |event: &str| {
+        let (_, offers) = offered(&mail("REQUEST", event), &priya(), Held::NotAsked);
+        offers.learned.unwrap()
+    };
+    let one = learned(EVENT);
+    assert_eq!(
+        one.last_at,
+        Some(Timestamp::from_unix_millis(1_797_516_000_000))
+    );
+    assert!(!one.is_checked && one.delegates.is_empty());
+    let read = Calendar::read(one.series.as_bytes()).unwrap();
+    assert_eq!(read.series[0].uid(), "m1");
+    let weekly = learned(&format!("{EVENT}RRULE:FREQ=WEEKLY\r\n"));
+    assert_eq!(weekly.last_at, None);
+    // Who may send for the organiser reads back as it was.
+    let delegate = Delegate {
+        who: SAM.to_owned(),
+        them: PRIYA.to_owned(),
+    };
+    let again = Delegate::of(&delegate.read()).unwrap();
+    assert_eq!((again.who.as_str(), again.them.as_str()), (SAM, PRIYA));
+}
+
 proptest::proptest! {
     /// Whatever a stranger writes: nothing breaks, and whoever did not pass the check gets no answer out of the user.
     #[test]
@@ -902,7 +1201,11 @@ proptest::proptest! {
         let there = known(EVENT);
         let held = if is_there { Held::There(&there) } else { Held::NotAsked };
         let mut mail = mail(method, &event);
-        let _ = mail.judge(&priya(), held);
+        let (_, offers) = mail.judge_all(&priya(), held);
+        proptest::prop_assert!(!offers.is_by_itself && !offers.is_proposal_declined);
+        // In the name of whoever holds the meeting, from an address of their own.
+        let (_, offers) = proven(&mail).judge_all(&from("Priya Raman", SAM), held);
+        proptest::prop_assert!(!offers.is_by_itself, "{method}");
         mail.sender = Sender::Failed;
         if let Found::Card(card) = mail.judge(&priya(), held) {
             proptest::prop_assert!(!card.asks_answer && !card.takes_proposals);

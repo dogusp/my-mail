@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -77,6 +78,8 @@ pub enum Fault {
     LostRequest,
     /// It is done, and the connection ends without an answer.
     LostAnswer,
+    /// The connection ends without an answer, and it is done only after this time.
+    Late(Duration),
     /// It is done, but slower.
     Slow(Duration),
     /// It is done, but the batch it is in has no answer to it.
@@ -105,6 +108,18 @@ impl Fault {
             retry_after: Some(seconds),
         }
     }
+}
+
+/// Hears of every request, as `METHOD path`, and can hold it for as long as it wants. Those inside a batch are not told of.
+pub trait Listener: Send + Sync + 'static {
+    /// One has come. What goes wrong with it, if nothing else was [planned](FakeGmail::fail) before.
+    fn comes<'a>(
+        &'a self,
+        request: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<Fault>> + Send + 'a>>;
+
+    /// It is over, and its answer comes next, if there is one.
+    fn goes<'a>(&'a self, request: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
 /// A request the fake got. Those inside a batch follow the batch.
@@ -167,10 +182,12 @@ struct State {
     refresh: HashMap<String, String>,
     rotates: bool,
     keeps_message_ids: bool,
+    puts_together: bool,
     faults: Vec<(String, usize, Fault)>,
     /// Texts of this many bytes or more are given only when they are asked for.
     apart_from: usize,
     asked: Vec<Asked>,
+    listener: Option<Arc<dyn Listener>>,
 }
 
 /// The fake. It ends when it is dropped.
@@ -258,9 +275,11 @@ impl FakeGmail {
             refresh: HashMap::from([("made-up-refresh-0".to_owned(), String::new())]),
             rotates: false,
             keeps_message_ids: false,
+            puts_together: false,
             faults: Vec::new(),
             apart_from: usize::MAX,
             asked: Vec::new(),
+            listener: None,
         }));
         let server = tokio::spawn(serve(listener, Arc::clone(&state)));
         Self { state, server }
@@ -270,7 +289,8 @@ impl FakeGmail {
         lock(&self.state)
     }
 
-    fn url(&self) -> Url {
+    /// Where it is, for its sign-in and its mail.
+    pub fn url(&self) -> Url {
         self.state().base.parse().unwrap()
     }
 
@@ -384,6 +404,28 @@ impl FakeGmail {
         self.state().keeps_message_ids = keeps;
     }
 
+    /// Whether a message that is inserted and is there already in every byte becomes no second one, and the answer names the first. Google
+    /// says nothing about that.
+    pub fn puts_together(&self, puts: bool) {
+        self.state().puts_together = puts;
+    }
+
+    /// A message comes into the conversation of `to`.
+    pub fn deliver_answer(&self, to: &MessageId, raw: &[u8], labels: &[&str]) -> MessageId {
+        let labels = labels.iter().map(|&label| label.to_owned()).collect();
+        let mut state = self.state();
+        let thread = state.messages[to.as_str()].thread.clone();
+        let id = state.add(raw.to_vec(), labels, Some(&thread), None);
+        MessageId::new(&id).unwrap()
+    }
+
+    /// The date Gmail has of a message.
+    pub fn date(&self, id: &MessageId, date: my_mail_model::Timestamp) {
+        if let Some(message) = self.state().messages.get_mut(id.as_str()) {
+            message.date = date.unix_millis();
+        }
+    }
+
     /// A list has at most so many items a page from now on.
     pub fn page_size(&self, size: usize) {
         self.state().page = size.max(1);
@@ -398,6 +440,30 @@ impl FakeGmail {
     /// batch counts as one of its own; the batch itself is `POST batch`.
     pub fn fail(&self, what: &str, times: usize, fault: Fault) {
         self.state().faults.push((what.to_owned(), times, fault));
+    }
+
+    /// From now on `listener` hears of the requests.
+    pub fn listen(&self, listener: Arc<dyn Listener>) {
+        self.state().listener = Some(listener);
+    }
+
+    /// Another device writes a draft anew. Its message, which has another id from then on; `None` when the draft is gone.
+    pub fn rewrite_draft(&self, id: &DraftId, raw: &[u8]) -> Option<MessageId> {
+        let mut state = self.state();
+        let old = state.drafts.get(id.as_str()).cloned()?;
+        let thread = state.messages.get(&old)?.thread.clone();
+        let labels = BTreeSet::from(["DRAFT".to_owned()]);
+        let new = state.add(raw.to_vec(), labels, Some(&thread), None);
+        state.remove(&old);
+        state.drafts.insert(id.as_str().to_owned(), new.clone());
+        MessageId::new(&new)
+    }
+
+    /// Another device sends a draft. The message in Sent; `None` when the draft is gone.
+    pub fn send_draft(&self, id: &DraftId) -> Option<MessageId> {
+        let sent = self.state().send(&json!({"id": id.as_str()}));
+        let sent: Value = serde_json::from_str(&sent.body).ok()?;
+        MessageId::new(sent["id"].as_str()?)
     }
 
     /// Everything works again.
@@ -644,7 +710,7 @@ async fn serve(listener: TcpListener, state: Arc<Mutex<State>>) {
 }
 
 async fn answer(
-    state: &Mutex<State>,
+    state: &Arc<Mutex<State>>,
     request: Request<hyper::body::Incoming>,
 ) -> Result<Response<Full<Bytes>>, io::Error> {
     let lost = || io::Error::other("the fake loses the connection");
@@ -659,9 +725,47 @@ async fn answer(
         headers: head.headers,
         body: body.collect().await.map_err(|_| lost())?.to_bytes(),
     };
-    let fault = lock(state).fault(&ask);
-    let reply = match fault {
+    let listener = lock(state).listener.clone();
+    let line = format!("{} {}", ask.method, ask.path);
+    let mut fault = lock(state).fault(&ask);
+    if let Some(listener) = &listener {
+        let planned = listener.comes(&line).await;
+        fault = fault.or(planned);
+    }
+    let reply = done(state, ask, fault).await;
+    if let Some(listener) = &listener {
+        listener.goes(&line).await;
+    }
+    let reply = reply?;
+    let mut response = Response::builder()
+        .status(StatusCode::from_u16(reply.status).unwrap())
+        .header("content-type", "application/json; charset=UTF-8");
+    for (name, value) in reply.headers {
+        response
+            .headers_mut()
+            .unwrap()
+            .insert(name, value.parse().unwrap());
+    }
+    Ok(response.body(Full::new(Bytes::from(reply.body))).unwrap())
+}
+
+/// Does what is asked for, as far as `fault` lets it.
+async fn done(
+    state: &Arc<Mutex<State>>,
+    ask: Ask,
+    fault: Option<Fault>,
+) -> Result<Reply, io::Error> {
+    let lost = || io::Error::other("the fake loses the connection");
+    Ok(match fault {
         Some(Fault::LostRequest) => return Err(lost()),
+        Some(Fault::Late(wait)) => {
+            let state = Arc::clone(state);
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let _ = lock(&state).handle(&ask);
+            });
+            return Err(lost());
+        }
         Some(Fault::LostAnswer | Fault::LeftOut) => {
             let _ = lock(state).handle(&ask);
             return Err(lost());
@@ -673,17 +777,7 @@ async fn answer(
         }
         Some(fault) => fault_reply(&fault),
         None => lock(state).handle(&ask),
-    };
-    let mut response = Response::builder()
-        .status(StatusCode::from_u16(reply.status).unwrap())
-        .header("content-type", "application/json; charset=UTF-8");
-    for (name, value) in reply.headers {
-        response
-            .headers_mut()
-            .unwrap()
-            .insert(name, value.parse().unwrap());
-    }
-    Ok(response.body(Full::new(Bytes::from(reply.body))).unwrap())
+    })
 }
 
 fn fault_reply(fault: &Fault) -> Reply {
@@ -731,7 +825,7 @@ fn units(ask: &Ask, segments: &[&str]) -> u32 {
         ("POST", ["messages", "batchModify"]) => 50,
         ("POST", ["messages"] | ["messages", "import"]) => 25,
         ("POST", ["drafts", "send"]) => 100,
-        ("POST", ["drafts"]) => 10,
+        ("POST", ["drafts"]) | ("DELETE", ["drafts", _]) => 10,
         ("PUT", ["drafts", _]) => 15,
         ("GET", ["messages" | "drafts"]) => 5,
         ("GET", ["history"]) => 2,
@@ -1149,7 +1243,14 @@ impl State {
             .then(|| Mime::read(raw.clone()).ok()?.message().date())
             .flatten()
             .map(my_mail_model::Timestamp::unix_millis);
-        let id = self.add(raw, labels, about["threadId"].as_str(), date);
+        let twin = self.messages.values().find(|one| one.raw == raw);
+        let twin = twin.map(|one| one.id.as_str().to_owned());
+        let id = if let Some(twin) = twin.filter(|_| self.puts_together) {
+            self.relabel(&twin, &labels, &BTreeSet::from(["TRASH".to_owned()]));
+            twin
+        } else {
+            self.add(raw, labels, about["threadId"].as_str(), date)
+        };
         self.message_json(&id, "minimal", &[]).unwrap_or_default()
     }
 
@@ -1251,6 +1352,13 @@ impl State {
             }
             ("GET", ["drafts", id]) => match self.drafts.get(*id) {
                 Some(message) => Reply::json(&self.draft_json(id, message)),
+                None => Reply::not_found(),
+            },
+            ("DELETE", ["drafts", id]) => match self.drafts.get(*id).cloned() {
+                Some(message) => {
+                    self.remove(&message);
+                    Reply::empty(204)
+                }
                 None => Reply::not_found(),
             },
             ("POST", ["drafts", "send"]) => self.send(&ask.json()),

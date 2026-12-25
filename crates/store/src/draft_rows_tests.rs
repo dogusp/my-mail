@@ -246,9 +246,11 @@ async fn filters_and_orders_hold_it() {
         media_type: String::new(),
         size: 4,
         content_id: None,
+        sealed_for: None,
         copy: None,
         server_id: None,
         origin: None,
+        hidden: None,
     };
     let file = bench.store.add_draft_file(with_file, file).await.unwrap();
     bench.list().await;
@@ -321,7 +323,7 @@ async fn it_is_in_the_conversation_it_answers_but_not_in_the_reading_pane() {
     assert_eq!(window.rows[0].conversation.as_ref().unwrap().count, 2);
     let row = &window.rows[0].message;
     let key = my_mail_model::ConversationKey {
-        folder: bench.drafts,
+        place: bench.drafts.into(),
         conversation: row.conversation.clone().unwrap(),
     };
     let parts = bench.store.conversation_to_read(key).await.unwrap();
@@ -519,7 +521,10 @@ async fn in_the_outbox_it_is_no_draft_until_it_is_taken_back() {
         queued_at: Timestamp::from_unix_millis(9),
         agreed: bench.store.draft(draft).await.unwrap().unwrap().as_it_is(),
     };
+    bench.store.draft_was_held_back(draft).await.unwrap();
     bench.store.write_outbox(draft, outbox).await.unwrap();
+    let there = bench.store.draft(draft).await.unwrap().unwrap();
+    assert!(!there.held_back, "it goes now: nothing is left to be said");
     assert_eq!(bench.list().await.removed, [row]);
     assert_eq!(bench.rows().await, []);
     bench.store.leave_outbox(draft).await.unwrap();

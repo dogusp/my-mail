@@ -11,14 +11,17 @@ use std::future::Future;
 use std::time::Duration;
 
 use my_mail_compose::{FailureReason, Outcome, Wait};
+use my_mail_graph::GraphError;
 use my_mail_model::{EmailAddress, Timestamp};
 use my_mail_provider::ErrorKind;
+use my_mail_provider::gmail_post::GmailPostError;
 use my_mail_provider::post::{
     Delivery, Envelope, MarkError, Next, Post, PostError, Refusal, Sealed as Handing,
 };
 use my_mail_store::{Store, StoreError};
 
 use super::seal::{Look, NotSealed, look};
+use super::server_draft::{Remedy, later, remedy};
 
 /// How long is waited before the next attempt, each time longer; the last one again and again.
 #[derive(Debug, Clone, Copy)]
@@ -56,12 +59,21 @@ pub(super) enum NotHanded {
     /// The way there, or the server.
     #[error(transparent)]
     Post(#[from] PostError),
+    /// The same at Gmail.
+    #[error(transparent)]
+    Gmail(#[from] GmailPostError),
+    /// The same at Microsoft.
+    #[error(transparent)]
+    Microsoft(#[from] GraphError),
     /// The bytes here are not those that were sealed. The server heard nothing of them.
     #[error("the sealed mail is damaged")]
     Damaged,
     /// They could not be read, which may pass.
     #[error("the sealed mail could not be read")]
     Unread(#[source] NotSealed),
+    /// It could not be written down that it goes now.
+    #[error("the mark was not written")]
+    NotMarked,
     /// my-mail ends, or nobody wants it any more.
     #[error("the sending was stopped")]
     Stopped,
@@ -161,13 +173,41 @@ impl NotHanded {
         let next = match self {
             // The next start, or whoever stopped it, says when.
             Self::Stopped => return Outcome::NotMade(Wait::Nothing),
-            Self::Unread(_) => return Outcome::NotMade(Wait::Until(pause(pauses.passing))),
+            Self::Unread(_) | Self::NotMarked => {
+                return Outcome::NotMade(Wait::Until(pause(pauses.passing)));
+            }
             Self::Damaged => return Outcome::Refused(FailureReason::NotAsAgreed),
             // The disk did not take the mark.
             Self::Post(error) if error.is_not_marked() => {
                 return Outcome::NotMade(Wait::Until(pause(pauses.passing)));
             }
             Self::Post(error) => error.next(),
+            Self::Gmail(GmailPostError::NotMarked(_)) => {
+                return Outcome::NotMade(Wait::Until(pause(pauses.passing)));
+            }
+            Self::Microsoft(error) => {
+                return match remedy(error) {
+                    Remedy::Connection => Outcome::NotAccepted(Wait::Connection),
+                    Remedy::SignIn => Outcome::NotAccepted(Wait::SignIn),
+                    Remedy::Later(least) => {
+                        let asked = later(now, least);
+                        let until = pause(pauses.passing).max(asked);
+                        Outcome::NotAccepted(Wait::Until(until))
+                    }
+                    Remedy::Soon(_) => Outcome::NotAccepted(Wait::Until(pause(pauses.passing))),
+                    Remedy::None(reason) => Outcome::Refused(reason),
+                };
+            }
+            // A draft that is not what it was is looked at anew by the next attempt.
+            Self::Gmail(error) => match error.next().unwrap_or(Next::Later) {
+                Next::Later => {
+                    let least = error.retry_after().unwrap_or_default();
+                    let until = pause(pauses.passing);
+                    let asked = super::server_draft::later(now, Some(least));
+                    return Outcome::NotAccepted(Wait::Until(until.max(asked)));
+                }
+                next => next,
+            },
         };
         match next {
             Next::Later => Outcome::NotAccepted(Wait::Until(pause(pauses.passing))),

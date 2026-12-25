@@ -3,7 +3,7 @@
 //! was removed comes back or stays in a file, and nobody else may read any. From the review of 2026-12-24.
 
 use super::super::records::{self, All};
-use super::damage::stopped_after;
+use super::damage::{delete_all_damaged, stopped_after};
 use super::joined::{id, now};
 use super::restored::{files, lay};
 use super::*;
@@ -269,7 +269,7 @@ async fn history(seed: u64) {
         let last = now(world).await;
         has_all(&last, &after, &format!("{when}, after a start"));
         if dice.throw(2) == 0 {
-            world.store.delete_damaged_files().await.unwrap();
+            delete_all_damaged(&world.store).await;
         }
         let texts = last
             .forms

@@ -2,8 +2,8 @@
 //! once, from the core's message.
 
 use my_mail_core::{
-    ConversationSummary, FlagStatus, FolderRole, Importance, Mailbox, MessageSummary, Subject,
-    initials,
+    ConversationSummary, FlagStatus, FolderRole, HIDDEN_SUBJECT, Importance, Mailbox,
+    MessageProtection, MessageSummary, Subject, address_key, initials,
 };
 
 use super::when::Calendar;
@@ -28,6 +28,12 @@ pub(crate) struct Shown {
     pub(crate) invitation: bool,
     pub(crate) attachments: bool,
     pub(crate) flagged: bool,
+    /// Something of it is signed or encrypted: it has a lock.
+    pub(crate) locked: bool,
+    /// Which way, as it is read aloud; empty without a lock.
+    pub(crate) protected: &'static str,
+    /// It is encrypted, its subject too, and it has not been opened: the words in place of both are ours.
+    pub(crate) sealed: bool,
     /// Its first category, and how many others it has.
     pub(crate) category: String,
     pub(crate) category_others: i32,
@@ -104,14 +110,15 @@ fn of(message: &MessageSummary, calendar: &Calendar) -> Shown {
         .flag_dates
         .filter(|_| message.flag == FlagStatus::Flagged)
         .map(|dates| dates.due);
+    let sealed = is_sealed(message.protection, &message.subject);
     Shown {
         // What is snoozed says when it comes back.
         time: message.snoozed_until.map_or_else(
             || calendar.time(message.received_at),
             |until| calendar.ahead_short(until),
         ),
-        subject: subject(&message.subject),
-        preview: message.preview.as_str().to_owned(),
+        subject: subject_of(&message.subject, sealed),
+        preview: preview_of(message.preview.as_str(), sealed),
         count: 1,
         unread: !message.read,
         draft: message.draft,
@@ -120,6 +127,9 @@ fn of(message: &MessageSummary, calendar: &Calendar) -> Shown {
         invitation: message.is_invitation(),
         attachments: message.has_attachments,
         flagged: message.flag == FlagStatus::Flagged,
+        locked: is_locked(message.protection),
+        protected: protected(message.protection),
+        sealed,
         due: due.map_or_else(String::new, |day| calendar.due_short(day)),
         overdue: due.is_some_and(|day| calendar.is_past(day)),
         category: message
@@ -129,6 +139,56 @@ fn of(message: &MessageSummary, calendar: &Calendar) -> Shown {
         category_others: i32::try_from(message.categories.len().saturating_sub(1)).unwrap_or(0),
         ..Shown::default()
     }
+}
+
+/// What programs write in place of a subject that is hidden inside: Thunderbird, Enigmail and those that follow RFC 9788.
+const HIDDEN: [&str; 5] = ["", "...", "…", "[...]", "encrypted message"];
+
+/// Whether a message has a lock in the list.
+pub(crate) fn is_locked(protection: Option<MessageProtection>) -> bool {
+    !protected(protection).is_empty()
+}
+
+/// What the lock stands for.
+fn protected(protection: Option<MessageProtection>) -> &'static str {
+    match protection {
+        Some(MessageProtection::Signed) => "signed",
+        Some(MessageProtection::Encrypted) => "encrypted",
+        Some(MessageProtection::Partly) => "partly encrypted",
+        Some(MessageProtection::None) | None => "",
+    }
+}
+
+/// Whether nobody knows here yet what an encrypted message is about. Once it was opened, the core gives its real subject.
+pub(crate) fn is_sealed(protection: Option<MessageProtection>, subject: &Subject) -> bool {
+    let subject = subject.as_str().trim();
+    protection == Some(MessageProtection::Encrypted)
+        && HIDDEN
+            .iter()
+            .any(|hidden| subject.eq_ignore_ascii_case(hidden))
+}
+
+/// The subject for a mail about this message, or the name of its file: never one that is hidden inside.
+pub(crate) fn subject_outside(message: &MessageSummary) -> &str {
+    if is_sealed(message.protection, &message.subject) {
+        HIDDEN_SUBJECT
+    } else {
+        message.subject_outside()
+    }
+}
+
+/// The subject as the list has it.
+pub(crate) fn subject_of(own: &Subject, sealed: bool) -> String {
+    if sealed {
+        HIDDEN_SUBJECT.to_owned()
+    } else {
+        subject(own)
+    }
+}
+
+/// The first words as the list has them.
+pub(crate) fn preview_of(own: &str, sealed: bool) -> String {
+    if sealed { "Open it to read it" } else { own }.to_owned()
 }
 
 pub(crate) fn subject(subject: &Subject) -> String {
@@ -176,10 +236,11 @@ pub(crate) fn recipients(to: &[Mailbox], count: u32) -> String {
 
 /// "Mara, Jonas, You": people by their first names, in the order they come.
 fn participants(people: &[Mailbox], own: &str) -> String {
+    let own = address_key(own);
     let names: Vec<&str> = people
         .iter()
         .map(|who| {
-            if who.address.as_str().eq_ignore_ascii_case(own) {
+            if who.address.key() == own {
                 "You"
             } else {
                 first_name(who)
@@ -196,15 +257,16 @@ fn participants(people: &[Mailbox], own: &str) -> String {
 
 /// "Mara" of "Mara Lindqvist" and of "Lindqvist, Mara"; an address stays whole.
 pub(crate) fn first_name(who: &Mailbox) -> &str {
-    let name = who.name.as_str();
+    given_name(who.name.as_str()).unwrap_or_else(|| who.label())
+}
+
+/// The same of a name alone; `None` where there is none.
+pub(crate) fn given_name(name: &str) -> Option<&str> {
     let given = match name.split_once(',') {
         Some((_, given)) if !given.trim().is_empty() => given,
         _ => name,
     };
-    given
-        .split_whitespace()
-        .next()
-        .unwrap_or_else(|| who.label())
+    given.split_whitespace().next()
 }
 
 /// The row in one sentence for each thing it says: state, sender, subject, time, then the marks.
@@ -230,6 +292,8 @@ pub(crate) fn spoken(shown: &Shown, subject: Option<&str>) -> String {
         (shown.invitation, "meeting invitation"),
         (shown.attachments, "has attachments"),
         (shown.flagged, "flagged"),
+        // The words in place of the subject say it already.
+        (shown.locked && !shown.sealed, shown.protected),
     ]
     .iter()
     .filter_map(|(on, words)| on.then_some(*words))
@@ -312,6 +376,8 @@ pub(crate) mod tests {
             size: None,
             snoozed_until: None,
             woken_at: None,
+            protection: None,
+            hides_subject: false,
         }
     }
 
@@ -364,6 +430,60 @@ pub(crate) mod tests {
             shown(&message, FolderRole::Inbox).spoken_name,
             "Unread. Priya Raman. Lunch? 09:58."
         );
+    }
+
+    #[test]
+    fn a_row_has_a_lock_and_says_what_it_stands_for() {
+        use my_mail_core::MessageProtection as P;
+        let mut one = plain();
+        for (protection, word) in [
+            (P::Signed, "signed"),
+            (P::Encrypted, "encrypted"),
+            (P::Partly, "partly encrypted"),
+        ] {
+            one.protection = Some(protection);
+            let row = shown(&one, FolderRole::Inbox);
+            assert!(row.locked && !row.sealed, "{word}");
+            assert_eq!(row.subject, "Q1 planning");
+            let mark = format!("Q1 planning. 09:58. {}.", capital(word));
+            assert!(row.spoken_name.ends_with(&mark), "{}", row.spoken_name);
+        }
+        one.protection = Some(P::None);
+        assert!(!shown(&one, FolderRole::Inbox).locked);
+    }
+
+    fn capital(word: &str) -> String {
+        word[..1].to_ascii_uppercase() + &word[1..]
+    }
+
+    #[test]
+    fn an_encrypted_message_nobody_opened_says_so_in_place_of_its_subject() {
+        let mut one = plain();
+        one.protection = Some(MessageProtection::Encrypted);
+        one.preview = Preview::new("-----BEGIN PGP MESSAGE-----");
+        for hidden in ["", "...", " \u{2026} ", "[...]", "Encrypted Message"] {
+            one.subject = Subject::new(hidden);
+            let row = shown(&one, FolderRole::Inbox);
+            assert!(row.sealed && row.locked, "{hidden}");
+            assert_eq!(row.subject, "Encrypted message");
+            assert_eq!(row.preview, "Open it to read it");
+            assert_eq!(row.spoken_name, "Priya Raman. Encrypted message. 09:58.");
+        }
+        assert_eq!(subject_outside(&one), "Encrypted message");
+        // Once it was opened the list has its subject, and nobody else.
+        one.subject = Subject::new("Board minutes");
+        assert_eq!(subject_outside(&one), "Board minutes");
+        one.hides_subject = true;
+        assert_eq!(shown(&one, FolderRole::Inbox).subject, "Board minutes");
+        assert_eq!(subject_outside(&one), "Encrypted message");
+        one.hides_subject = false;
+        // One that only looks like it, and one that is only signed.
+        one.subject = Subject::new("Encrypted messages");
+        assert!(!shown(&one, FolderRole::Inbox).sealed);
+        one.subject = Subject::new("...");
+        one.protection = Some(MessageProtection::Signed);
+        let row = shown(&one, FolderRole::Inbox);
+        assert_eq!((row.sealed, &*row.subject), (false, "..."));
     }
 
     #[test]
@@ -451,6 +571,10 @@ pub(crate) mod tests {
             who("", "bot@example.org"),
         ]);
         assert_eq!(shown.sender, "Mara, Jonas, You, bot@example.org");
+        let own = |own: &str, address: &str| participants(&[who("Alex Morgan", address)], own);
+        let written = "alex@m\u{fc}nchen.example";
+        assert_eq!(own(written, "Alex@xn--mnchen-3ya.example"), "You");
+        assert_eq!(own(written, "alex@munchen.example"), "Alex");
         assert_eq!(shown.count, 3);
         assert!(shown.unread, "one of them is");
         assert!(shown.flagged);

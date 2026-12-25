@@ -109,6 +109,7 @@ impl Mailbox {
                 meeting: None,
                 classification: Classification::Focused,
                 size: None,
+                protection: None,
             },
             place: Some(Whereabouts::Places(marks.places)),
             internet_id: None,

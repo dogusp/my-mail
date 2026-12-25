@@ -53,13 +53,13 @@ ListModel {
         bars = [{ id: "often", icon: "info", text: "3 series aren't shown in full, because they repeat very often.",
                   actions: [{ id: "which", text: "Show which", kind: "secondary", opens: true }] },
                 { id: "split", icon: "warning", text: "“Design review” was changed by somebody else while the series was split.",
-                  actions: [{ id: "show", text: "Show what", kind: "secondary" }, { id: "dismiss", text: "Dismiss", kind: "link" }] }]
+                  actions: [{ id: "what", text: "Show what", kind: "secondary" }, { id: "dismiss", text: "Dismiss", kind: "link" }] }]
     }
     function barActed(bar: string, action: string) {
         record("barActed " + bar + " " + action)
         if (action === "which")
             menu = ["Backup check", "Water the plants", "Ping"].map((text, at) => ({ command: "series-" + at, text: text, keys: "", destructive: false, group: "1" }))
-        else
+        else if (action !== "what")
             bars = bars.filter(one => one.id !== bar)
     }
 
@@ -103,6 +103,8 @@ ListModel {
     function letGoTime() { record("letGoTime") }
     function pressDay(day: int) { record("pressDay " + day) }
     function openDay(day: int) { record("openDay " + day) }
+    function newEvent() { record("newEvent") }
+    function newMeeting() { record("newMeeting") }
     function typeTitle(text: string): bool {
         const begins = /^[A-Za-z0-9]$/.test(text)
         if (begins)

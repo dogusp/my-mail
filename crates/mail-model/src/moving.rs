@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AccountId, CalendarRecord, CutLosses, EventField, EventNews, Kept, NewItemKey, OccurrenceKey,
-    RemoteId, Rgb, Telling, Timestamp, Told,
+    RemoteId, Rgb, Telling, TellingChoice, Timestamp, Told,
 };
 
 /// An event or a whole series that is to go to another calendar.
@@ -32,8 +32,56 @@ pub struct MoveCall {
     /// Whether people hear of it. When it is made anew there, they are invited to the new one and hear that the old one is
     /// called off, each once.
     pub telling: Telling,
+    /// Whether they hear that the old one is called off, where another account's server says that and something else holds for it. `None`: as
+    /// `telling` says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called_off: Option<Telling>,
     /// When the user asked for it.
     pub at: Timestamp,
+}
+
+impl MoveCall {
+    /// Whether people hear that the event is gone from where it was.
+    #[must_use]
+    pub fn telling_here(&self) -> Telling {
+        self.called_off.unwrap_or(self.telling)
+    }
+
+    /// Whether anybody hears of anything.
+    #[must_use]
+    pub fn tells_people(&self) -> bool {
+        self.telling.is_wanted() || self.telling_here().is_wanted()
+    }
+
+    /// The same call with what the user says now to "Who should tell the others?". "Nobody" is about the whole move: no mail goes from
+    /// either calendar, but where something else always holds for its account. Otherwise what was chosen for one of the two before was not
+    /// asked about, and stays. An account that is silent for good but for its server stays that too.
+    ///
+    /// `is_always` says for the calendar it goes to, and for the one it is in, whether "Always do this" was said of its account.
+    #[must_use]
+    pub fn told_by(&self, choice: TellingChoice, is_always: [bool; 2]) -> Self {
+        let is_chosen = |telling| matches!(telling, Telling::Chosen(_));
+        let is_new = is_chosen(self.telling) && is_chosen(self.telling_here());
+        let said = |telling, is_always| {
+            let stays = match choice {
+                TellingChoice::Nobody => is_always,
+                TellingChoice::ByMail => !is_new,
+            };
+            if telling == Telling::ByServerOnly || (is_chosen(telling) && stays) {
+                telling
+            } else {
+                Telling::Chosen(choice)
+            }
+        };
+        let [always_there, always_here] = is_always;
+        let there = said(self.telling, always_there);
+        let here = said(self.telling_here(), always_here);
+        Self {
+            telling: there,
+            called_off: (here != there).then_some(here),
+            ..self.clone()
+        }
+    }
 }
 
 /// What does not come along. With nothing in it nothing is asked.
@@ -223,6 +271,7 @@ mod tests {
             to: id("c-club"),
             key: NewItemKey::from_stored("00000000000000000000000000000007", at(7)).unwrap(),
             telling: Telling::People,
+            called_off: None,
             at: at(11),
         }
     }
@@ -232,6 +281,7 @@ mod tests {
         let other = MoveCall {
             account: Some(AccountId::random()),
             telling: Telling::Nobody,
+            called_off: Some(Telling::Chosen(TellingChoice::ByMail)),
             ..moving()
         };
         for call in [moving(), other] {
@@ -283,6 +333,75 @@ mod tests {
             call.to_stored().unwrap(),
             r#"{"form":1,"what":"calendar call","value":{"work":{"change":{"calendar":"c-club","name":"Club","colour":[1,2,255]}},"at":11}}"#
         );
+    }
+
+    #[test]
+    fn each_of_two_mails_has_an_answer_of_its_own() {
+        use Telling::{Chosen, Nobody, People};
+        use TellingChoice::ByMail;
+        let silent = Chosen(TellingChoice::Nobody);
+        let call = |telling, called_off| MoveCall {
+            telling,
+            called_off,
+            ..moving()
+        };
+        assert_eq!(call(People, None).telling_here(), People);
+        assert_eq!(call(People, Some(Nobody)).telling_here(), Nobody);
+        for (told, call) in [
+            (true, call(People, Some(silent))),
+            (true, call(silent, Some(People))),
+            (true, call(People, None)),
+            (false, call(silent, None)),
+            (false, call(Nobody, Some(silent))),
+        ] {
+            assert_eq!(call.tells_people(), told, "{call:?}");
+        }
+        // The answer is for what nobody had chosen yet.
+        for (before, after) in [
+            (call(People, None), call(Chosen(ByMail), None)),
+            (
+                call(People, Some(silent)),
+                call(Chosen(ByMail), Some(silent)),
+            ),
+            (
+                call(silent, Some(People)),
+                call(silent, Some(Chosen(ByMail))),
+            ),
+            (call(People, Some(Nobody)), call(Chosen(ByMail), None)),
+            // Asked again, it is said anew.
+            (call(silent, None), call(Chosen(ByMail), None)),
+        ] {
+            assert_eq!(before.told_by(ByMail, [false; 2]), after);
+            assert_eq!(before.told_by(ByMail, [true; 2]), after);
+        }
+        // What is only for a server that can't keep quiet is no answer to who tells people elsewhere, whatever is said now.
+        for choice in [ByMail, TellingChoice::Nobody] {
+            for before in [
+                call(People, Some(Telling::ByServerOnly)),
+                call(silent, Some(Telling::ByServerOnly)),
+            ] {
+                let after = before.told_by(choice, [false, true]);
+                let told = [after.telling, after.telling_here()];
+                assert_eq!(told, [Chosen(choice), Telling::ByServerOnly]);
+            }
+            let after = call(Telling::ByServerOnly, Some(People)).told_by(choice, [true, false]);
+            let told = [after.telling, after.telling_here()];
+            assert_eq!(told, [Telling::ByServerOnly, Chosen(choice)]);
+        }
+        // "Nobody" is about the whole move, but for what always holds of one of the two accounts.
+        let by_mail = Chosen(ByMail);
+        for (before, is_always, there, here) in [
+            (call(People, None), [false; 2], silent, silent),
+            (call(People, Some(by_mail)), [false; 2], silent, silent),
+            (call(by_mail, Some(People)), [false; 2], silent, silent),
+            (call(People, Some(by_mail)), [false, true], silent, by_mail),
+            (call(by_mail, Some(People)), [true, false], by_mail, silent),
+            // Nothing was chosen here yet, whatever holds: it is what was asked about.
+            (call(People, Some(by_mail)), [true, false], silent, silent),
+        ] {
+            let after = before.told_by(TellingChoice::Nobody, is_always);
+            assert_eq!([after.telling, after.telling_here()], [there, here]);
+        }
     }
 
     #[test]

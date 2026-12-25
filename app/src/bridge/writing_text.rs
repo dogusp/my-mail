@@ -2,14 +2,17 @@
 //! toasts and the outbox say. Names, addresses, subjects and file names are untrusted: a line composed
 //! here has no control characters and nothing that turns text around. Plain Rust, tested without Qt.
 
+use my_mail_core::calendar::Answer;
 use my_mail_core::writing::{
-    FailureReason, Field, FileFault, FileProgress, FileRow, MailTask, Notice, OutboxMessage,
-    OutboxState, OutboxTask, Question, RecipientEntry, SaveState, SendBlocker,
+    AboutMeeting, FailureReason, Field, FileFault, FileProgress, FileRow, HiddenFate, HiddenIn,
+    MailTask, MeetingMailKind, Notice, OutboxMessage, OutboxState, OutboxTask, Question,
+    RecipientEntry, SaveState, SendBlocker,
 };
-use my_mail_core::{Mailbox, Problem, ProblemReason, Recipient, SafeFileName};
+use my_mail_core::{InvitationAnswer, Mailbox, Problem, ProblemReason, Recipient, SafeFileName};
 
+use super::calendar_change_text::{self, Doing};
 use super::message_text::{first_name, letters};
-use super::reading_text::{clean, reason, size};
+use super::reading_text::{clean, quoted, reason, size};
 use super::when::Calendar;
 
 /// How much of a subject a sentence holds: "Re: Deploy window moved to…".
@@ -37,10 +40,15 @@ pub(crate) fn saved(save: &SaveState, calendar: &Calendar) -> Saved {
     match save {
         SaveState::Nothing => Saved::default(),
         SaveState::Saving => Saved::new("saving", "Saving…", "Saving…"),
-        SaveState::Saved { at, uploading } => {
+        SaveState::Saved {
+            at,
+            uploading,
+            held,
+        } => {
             let time = calendar.time(*at);
             let more = match uploading {
-                0 => "also in Outlook on your phone".to_owned(),
+                0 => waiting_for_answer(*held)
+                    .unwrap_or_else(|| "also in Outlook on your phone".to_owned()),
                 1 => "1 file still uploading".to_owned(),
                 files => format!("{files} files still uploading"),
             };
@@ -49,6 +57,19 @@ pub(crate) fn saved(save: &SaveState, calendar: &Calendar) -> Saved {
                 &format!("Draft saved {time} · {more}"),
                 &format!("Saved {time}"),
             )
+        }
+        SaveState::SavedThere { at, held } => {
+            let time = calendar.time(*at);
+            let more = waiting_for_answer(*held);
+            let more = more.map_or_else(String::new, |more| format!(" · {more}"));
+            Saved::new(
+                "saved",
+                &format!("Draft saved {time}{more}"),
+                &format!("Saved {time}"),
+            )
+        }
+        SaveState::Here { .. } => {
+            Saved::new("local", "Saved on this computer", "Saved on this computer")
         }
         SaveState::Local { .. } => Saved::new(
             "local",
@@ -66,6 +87,15 @@ pub(crate) fn saved(save: &SaveState, calendar: &Calendar) -> Saved {
             "Couldn't save · the text is too long for a message",
             "The text is too long",
         ),
+    }
+}
+
+/// The files that aren't in the saved draft yet, as the bar about their Bcc isn't answered. `None` for none.
+fn waiting_for_answer(files: usize) -> Option<String> {
+    match files {
+        0 => None,
+        1 => Some("1 file waits for your answer".to_owned()),
+        files => Some(format!("{files} files wait for your answer")),
     }
 }
 
@@ -145,7 +175,6 @@ pub(crate) fn stop(
         SendBlocker::TooLong => Stop::Said(
             "The text is too long for a message. Shorten it, or attach it as a file.".to_owned(),
         ),
-        SendBlocker::NoWay => Stop::Said("Couldn't send this message.".to_owned()),
         SendBlocker::NotKept(problem) => Stop::Said(format!(
             "my-mail couldn't put this message in the Outbox. {}",
             reason(problem.reason)
@@ -201,6 +230,123 @@ pub(crate) fn quote_intro(
     }
 }
 
+// ----- People in the Bcc of an attached message -----
+
+/// The bar that asks what becomes of them (DESIGN §3.2). Nobody to ask about: all of it is empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HiddenBar {
+    /// "Not sent yet.", once Send was stopped.
+    pub(crate) lead: &'static str,
+    /// "offer.eml names", what leads to who they are, and "in Bcc.".
+    pub(crate) before: String,
+    pub(crate) who: String,
+    pub(crate) after: &'static str,
+    /// What that means.
+    pub(crate) text: &'static str,
+    /// The buttons that there are.
+    pub(crate) take: &'static str,
+    pub(crate) leave: &'static str,
+    pub(crate) remove: &'static str,
+}
+
+/// The files the bar is about: those that aren't signed, and when there are none, those that are.
+pub(crate) fn asked_about(files: &[FileRow]) -> (Vec<&FileRow>, bool) {
+    let that = |wanted: HiddenFate| -> Vec<&FileRow> {
+        let is_it = |file: &&FileRow| file.hidden.is_some_and(|hidden| hidden.fate == wanted);
+        files.iter().filter(is_it).collect()
+    };
+    let asked = that(HiddenFate::Asks);
+    if asked.is_empty() {
+        (that(HiddenFate::AsksSigned), true)
+    } else {
+        (asked, false)
+    }
+}
+
+pub(crate) fn hidden_bar(files: &[FileRow], is_stopped: bool) -> HiddenBar {
+    let (asked, is_signed) = asked_about(files);
+    let still = if is_stopped { " still" } else { "" };
+    let (before, who, is_one_person) = match &asked[..] {
+        [] => return HiddenBar::default(),
+        [file] => {
+            let count = file.hidden.map_or(1, |hidden| hidden.count as usize);
+            let name = clean(file.name.as_str());
+            (format!("{name}{still} names"), so_many(count), count == 1)
+        }
+        several => {
+            let files = format!("{} files{still} name", several.len());
+            (files, "people".to_owned(), false)
+        }
+    };
+    let text = match (is_signed, is_stopped) {
+        (true, _) if asked.len() > 1 => {
+            "They are signed, so nobody can be taken out without breaking the signatures."
+        }
+        (true, _) if is_one_person => {
+            "It is signed, so the address can't be taken out without breaking the signature."
+        }
+        (true, _) => "It is signed, so they can't be taken out without breaking the signature.",
+        (false, true) => "",
+        (false, false) if is_one_person => "Whoever gets this mail could read the address.",
+        (false, false) => "Whoever gets this mail could read their addresses.",
+    };
+    HiddenBar {
+        lead: if is_stopped { "Not sent yet." } else { "" },
+        before,
+        who,
+        after: "in Bcc.",
+        text,
+        take: match (is_signed, is_stopped) {
+            (true, _) => "",
+            (false, true) => "Take them out and send",
+            (false, false) => "Take them out",
+        },
+        leave: match (is_stopped, asked.len()) {
+            (true, 1) => "Send as it is",
+            (true, _) => "Send as they are",
+            (false, _) => "Leave them in",
+        },
+        remove: match (is_signed, asked.len()) {
+            (false, _) => "",
+            (true, 1) => "Remove the file",
+            (true, _) => "Remove the files",
+        },
+    }
+}
+
+/// "In the Bcc of offer.eml", and who that is: a name with an address, or the one there is.
+pub(crate) fn hidden_people(file: &HiddenIn) -> (String, Vec<(String, String)>) {
+    let who = |person: &Mailbox| {
+        let label = clean(person.label());
+        let address = clean(person.address.as_str());
+        if label == address {
+            (label, String::new())
+        } else {
+            (label, address)
+        }
+    };
+    (
+        format!("In the Bcc of {}", clean(file.name.as_str())),
+        file.people.iter().map(who).collect(),
+    )
+}
+
+pub(crate) const fn taken_out(files: usize) -> &'static str {
+    if files == 1 {
+        "Took Bcc out of the copy you send. The file on your computer is unchanged."
+    } else {
+        "Took Bcc out of the copies you send. The files on your computer are unchanged."
+    }
+}
+
+fn so_many(count: usize) -> String {
+    if count == 1 {
+        "1 person".to_owned()
+    } else {
+        format!("{count} people")
+    }
+}
+
 // ----- Files -----
 
 /// A card of the tray.
@@ -242,7 +388,18 @@ pub(crate) fn card(file: &FileRow) -> Card {
         progress,
     };
     match &file.progress {
-        FileProgress::Ready => card("ready", 1.0, whole.clone(), whole),
+        // That it waits for the answer is said where the draft is said to be saved.
+        FileProgress::Ready | FileProgress::Held => match file.hidden {
+            None => card("ready", 1.0, whole.clone(), whole),
+            Some(hidden) => {
+                let bcc = match hidden.fate {
+                    HiddenFate::TakenOut => "without Bcc".to_owned(),
+                    _ => format!("names {} in Bcc", so_many(hidden.count as usize)),
+                };
+                let short = format!("{whole} · {bcc}");
+                card("ready", 1.0, format!("A message · {short}"), short)
+            }
+        },
         FileProgress::Waiting => card(
             "uploading",
             0.0,
@@ -437,8 +594,19 @@ pub(crate) fn named(subject: &str) -> String {
     format!("“{}…”", kept.trim_end())
 }
 
+/// What takes the mail of an account without a server of its own ([`AtServer`]).
+pub(crate) const MICROSOFT: &str = "Microsoft";
+
+/// Whether the words for it name who refused.
+const fn is_refusal(reason: FailureReason) -> bool {
+    matches!(
+        reason,
+        FailureReason::Refused | FailureReason::TriedTooOften
+    )
+}
+
 /// Why a message was not sent, after "Couldn't send …: ".
-fn why(reason: FailureReason, account: &str) -> String {
+fn why(reason: FailureReason, account: &str, place: &str) -> String {
     match reason {
         FailureReason::RecipientRefused => "one of its addresses was refused".to_owned(),
         FailureReason::TooLarge => format!("it is too large for {account}"),
@@ -446,10 +614,20 @@ fn why(reason: FailureReason, account: &str) -> String {
         FailureReason::FromRefused => format!("{account} may not send from this address"),
         FailureReason::AttachmentFailed => "a file couldn't be uploaded".to_owned(),
         FailureReason::FileDamaged => damaged(&[]),
-        FailureReason::Refused => "Microsoft refused it".to_owned(),
-        FailureReason::TriedTooOften => "Microsoft didn't take it after many tries".to_owned(),
+        FailureReason::Refused => format!("{place} refused it"),
+        FailureReason::TriedTooOften => format!("{place} didn't take it after many tries"),
         FailureReason::SentElsewhere => "it was already sent from another device".to_owned(),
         FailureReason::DeletedElsewhere => "it was deleted on another device".to_owned(),
+        FailureReason::GoneFromServer => "its draft is no longer on the server".to_owned(),
+        FailureReason::KeyringLocked => "your system's keyring is locked".to_owned(),
+        FailureReason::NoKeyring => "no keyring is running".to_owned(),
+        FailureReason::KeyLocked => "your key is locked".to_owned(),
+        FailureReason::KeyUnusable => "your key can't be unlocked".to_owned(),
+        FailureReason::KeyOver => "your key or certificate has ended".to_owned(),
+        FailureReason::RecipientKey => {
+            "someone this goes to can't get encrypted mail at the moment".to_owned()
+        }
+        FailureReason::NoEncryption => "encryption doesn't work on this computer".to_owned(),
         FailureReason::NotAsAgreed => "something unexpected went wrong".to_owned(),
         _ => {
             tracing::warn!("a message failed for a reason that has no words");
@@ -534,13 +712,17 @@ pub(crate) fn not_done(task: MailTask, why: ProblemReason) -> String {
         MailTask::PictureAsFile => ("attach the picture as a file", ""),
         MailTask::RemoveFile => ("remove the file", " It is still attached."),
         MailTask::TryFileAgain => ("upload the file again", ""),
+        MailTask::AlwaysEncrypt => ("change who you always encrypt to", ""),
+        MailTask::TakeHiddenOut => ("take Bcc out", " The people are still in it."),
+        MailTask::LeaveHiddenIn => ("keep your answer", " Please choose again."),
+        MailTask::ShowHidden => ("show who is in Bcc", ""),
         _ => return reason(why).to_owned(),
     };
     format!("Couldn't {what}{}.{after}", cause(why))
 }
 
-/// What a toast says about a message on its way.
-pub(crate) fn notice(notice: &Notice, account: &str) -> String {
+/// What a toast says about a message on its way. `place` is what takes its mail: [`MICROSOFT`], or [`AtServer::place`].
+pub(crate) fn notice(notice: &Notice, account: &str, place: &str) -> String {
     match notice {
         Notice::Sending {
             subject, left: 0, ..
@@ -564,12 +746,35 @@ pub(crate) fn notice(notice: &Notice, account: &str) -> String {
         } => {
             let why = match reason {
                 FailureReason::FileDamaged => damaged(files),
-                reason => why(*reason, account),
+                reason => why(*reason, account, place),
             };
             format!("Couldn't send {}: {why}.", named(subject))
         }
         Notice::Unsure { subject, .. } => {
             format!("my-mail isn't sure {} was sent.", named(subject))
+        }
+        Notice::MeetingSending { about, left, .. } => {
+            let seconds = (*left > 0).then_some(*left);
+            calendar_change_text::done(&doing(about), &about.title, about.to.len(), false, seconds)
+        }
+        Notice::MeetingWaits { .. } => "Will send when you're back online".to_owned(),
+        Notice::MeetingFailed { about, reason, .. } => {
+            let what = match about.kind {
+                MeetingMailKind::Answer(_) => format!("your answer{}", quoted(&about.title)),
+                _ => named(&about.title),
+            };
+            format!("Couldn't send {what}: {}.", why(*reason, account, place))
+        }
+        Notice::MeetingUnsure { about, .. } => {
+            let title = quoted(&about.title);
+            let what = match about.kind {
+                MeetingMailKind::Answer(_) if title.is_empty() => "your answer".to_owned(),
+                MeetingMailKind::Answer(_) => format!("your answer to{title}"),
+                MeetingMailKind::Invitation => format!("the invitation{title}"),
+                MeetingMailKind::Change if !title.is_empty() => format!("the change to{title}"),
+                _ => named(&about.title),
+            };
+            format!("my-mail isn't sure {what} was sent.")
         }
         Notice::AlreadySent { subject, .. } => {
             format!(
@@ -616,7 +821,35 @@ pub(crate) fn notice(notice: &Notice, account: &str) -> String {
             "{} was changed on another device too. Both versions are in Drafts.",
             upper(&named(subject))
         ),
+        Notice::HeldBack { subject, .. } => {
+            let what = if clean(subject).is_empty() {
+                "A message".to_owned()
+            } else {
+                named(subject)
+            };
+            format!(
+                "{what} wasn't sent: my-mail was closed before it knew whether to encrypt it. It is in Drafts."
+            )
+        }
         _ => String::new(),
+    }
+}
+
+/// What a mail about a meeting does, for the words of the calendar's toasts (DESIGN §3.29).
+fn doing(about: &AboutMeeting) -> Doing {
+    match about.kind {
+        MeetingMailKind::Answer(answer) => {
+            let answer = match answer {
+                InvitationAnswer::Accepted => Answer::Accepted,
+                InvitationAnswer::Tentative => Answer::Tentative,
+                InvitationAnswer::Declined => Answer::Declined,
+            };
+            let organiser = about.to.first().map(|who| clean(who.label()));
+            Doing::Answer(answer, organiser.unwrap_or_default())
+        }
+        MeetingMailKind::Invitation => Doing::Make(String::new()),
+        MeetingMailKind::Cancellation => Doing::Delete,
+        _ => Doing::Change,
     }
 }
 
@@ -641,6 +874,10 @@ fn told_apart(state: &OutboxState) -> &OutboxState {
             reason: FailureReason::DeletedElsewhere,
             ..
         } => &OutboxState::DeletedElsewhere,
+        OutboxState::Failed {
+            reason: FailureReason::GoneFromServer,
+            ..
+        } => &OutboxState::GoneFromServer,
         state => state,
     }
 }
@@ -659,11 +896,17 @@ pub(crate) fn outbox_state(
         OutboxState::DeletedElsewhere => {
             ("unsure", "Deleted on another device, not sent".to_owned())
         }
+        OutboxState::GoneFromServer => {
+            ("unsure", "This draft is no longer on the server".to_owned())
+        }
         OutboxState::Failed { reason, files } => {
+            if let Some(waits) = waits_for_key(*reason) {
+                return ("sign-in", waits.0.to_owned());
+            }
             let why = match reason {
                 FailureReason::FileDamaged => damaged(files),
                 FailureReason::TooLarge => format!("too large for {account}"),
-                reason => why(*reason, account),
+                reason => why(*reason, account, MICROSOFT),
             };
             ("failed", format!("Couldn't send: {why}"))
         }
@@ -711,6 +954,9 @@ pub(crate) fn outbox_state_at(
         OutboxState::Unsure => "We don't know if this was sent".to_owned(),
         OutboxState::Checking => "Finding out if this was sent…".to_owned(),
         OutboxState::SignIn => server.needs.clone(),
+        OutboxState::Failed { reason, .. } if is_refusal(*reason) => {
+            format!("Couldn't send: {}", why(*reason, account, &server.place))
+        }
         _ => words,
     };
     (kind, words)
@@ -776,6 +1022,9 @@ pub(crate) fn explained_at(
             card.title.clone_from(needs);
             card.actions = vec![("sign-in", "Enter password")];
         }
+        OutboxState::Failed { reason, files } if is_refusal(*reason) => {
+            card.text = not_sent(*reason, files, account, place);
+        }
         OutboxState::Later { at } => {
             card.text = format!(
                 "{} didn't take it yet. my-mail tries again at {}.",
@@ -812,6 +1061,11 @@ fn say(title: &str, text: &str, actions: &[(&'static str, &'static str)]) -> Exp
 }
 
 pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar) -> Explained {
+    if let OutboxState::Failed { reason, .. } = state
+        && let Some(card) = protection_failed(*reason)
+    {
+        return card;
+    }
     match told_apart(state) {
         OutboxState::Unsure => say(
             "my-mail isn't sure this was sent",
@@ -843,9 +1097,14 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
             "It was deleted there while it waited here. Nobody has received it.",
             &[("again", "Send anyway"), ("edit", "Edit and send")],
         ),
+        OutboxState::GoneFromServer => say(
+            "This draft is no longer on the server",
+            "It may have been sent or deleted on another device. If it was sent, sending it here delivers it twice.",
+            &[("again", "Send anyway"), ("edit", "Open as a draft")],
+        ),
         OutboxState::Failed { reason, files } => say(
             "Couldn't send this message",
-            &not_sent(*reason, files, account),
+            &not_sent(*reason, files, account, MICROSOFT),
             &[("edit", "Edit and send"), ("again", "Try again")],
         ),
         OutboxState::SignIn => say(
@@ -897,8 +1156,68 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
     }
 }
 
+/// A message that goes by itself once our key can be used: what the user does for that, and why.
+fn waits_for_key(reason: FailureReason) -> Option<(&'static str, &'static str)> {
+    match reason {
+        FailureReason::KeyringLocked => Some((
+            "Unlock your system's keyring to send this",
+            "It was to go out encrypted, and the keyring with the passphrase of your key is locked. Once it is open, the message goes \
+             by itself.",
+        )),
+        FailureReason::NoKeyring => Some((
+            "No keyring is running, so this can't be sent",
+            "It was to go out encrypted, and your key needs the keyring. Start GNOME Keyring, KWallet or KeePassXC, and the message \
+             goes by itself.",
+        )),
+        FailureReason::KeyLocked => Some((
+            "Unlock your key to send this",
+            "It was to go out encrypted. Once your key is open, the message goes by itself.",
+        )),
+        _ => None,
+    }
+}
+
+/// What stands over a message that could not be signed or encrypted as it was to be. It is never sent readable instead.
+fn protection_failed(reason: FailureReason) -> Option<Explained> {
+    const EDIT: (&str, &str) = ("edit", "Edit");
+    const AGAIN: (&str, &str) = ("again", "Try again");
+    if let Some((title, text)) = waits_for_key(reason) {
+        let actions: &[_] = match reason {
+            FailureReason::KeyringLocked => &[("unlock", "Unlock…")],
+            FailureReason::NoKeyring => &[AGAIN],
+            // The passphrase is asked for in the card.
+            _ => &[],
+        };
+        return Some(say(title, text, actions));
+    }
+    Some(match reason {
+        FailureReason::NoEncryption => say(
+            "Encryption doesn't work on this computer, so this can't be sent",
+            "The message is kept as it is.",
+            &[AGAIN, EDIT],
+        ),
+        FailureReason::KeyUnusable => say(
+            "Your key can't be unlocked, so this can't be sent",
+            "Its passphrase is no longer in your system's keyring. Bring the key in again, from its backup or from another program that \
+             has it.",
+            &[("bring-in", "Bring in a key…"), EDIT],
+        ),
+        FailureReason::KeyOver => say(
+            "Not sent: your key or certificate has ended",
+            "It was to go out signed or encrypted. Get a new one, or send this without it.",
+            &[EDIT, ("settings", "Encryption settings…")],
+        ),
+        FailureReason::RecipientKey => say(
+            "Someone this goes to can't get encrypted mail at the moment",
+            "A key changed or ended after you pressed Send. Edit shows whose it is.",
+            &[EDIT, AGAIN],
+        ),
+        _ => return None,
+    })
+}
+
 /// Why nobody has it, and what helps.
-fn not_sent(reason: FailureReason, names: &[SafeFileName], account: &str) -> String {
+fn not_sent(reason: FailureReason, names: &[SafeFileName], account: &str, place: &str) -> String {
     if reason == FailureReason::FileDamaged {
         return format!(
             "{}, so the message wasn't sent. Attach the {} again.",
@@ -908,7 +1227,7 @@ fn not_sent(reason: FailureReason, names: &[SafeFileName], account: &str) -> Str
     }
     format!(
         "{} Nobody has received it yet.{}",
-        failed(reason, names, account),
+        failed(reason, names, account, place),
         advice(reason, names)
     )
 }
@@ -936,12 +1255,12 @@ fn refused_again(reason: FailureReason) -> Explained {
     }
 }
 
-fn failed(reason: FailureReason, names: &[SafeFileName], account: &str) -> String {
+fn failed(reason: FailureReason, names: &[SafeFileName], account: &str, place: &str) -> String {
     match (reason, names) {
         (FailureReason::AttachmentFailed, [_, ..]) => {
             format!("{} couldn't be uploaded.", files(names))
         }
-        _ => format!("{}.", upper(&why(reason, account))),
+        _ => format!("{}.", upper(&why(reason, account, place))),
     }
 }
 

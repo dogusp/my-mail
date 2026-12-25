@@ -298,6 +298,9 @@ pub struct RemoteCalendar {
     pub colour: Option<Rgb>,
     /// It is the account's main one, where invitations land.
     pub is_main: bool,
+    /// It is the user's own: neither somebody else's that is shared with them, whatever they may do in it, nor one they subscribed to. Only
+    /// their own remind them.
+    pub is_own: bool,
     /// What the user may do in it.
     pub rights: CalendarRights,
 }
@@ -308,6 +311,7 @@ impl fmt::Debug for RemoteCalendar {
         formatter
             .debug_struct("RemoteCalendar")
             .field("is_main", &self.is_main)
+            .field("is_own", &self.is_own)
             .field("rights", &self.rights)
             .finish_non_exhaustive()
     }
@@ -434,6 +438,7 @@ mod tests {
             name: "Ann".to_owned(),
             colour: Some(Rgb([15, 108, 189])),
             is_main: true,
+            is_own: true,
             rights: CalendarRights::default(),
         };
         let shown = format!("{calendar:?}").to_lowercase();

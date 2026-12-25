@@ -7,7 +7,9 @@ use my_mail_model::{
     AccountKind, Changeable, Description, EventNews, EventRecord, RemoteId, ShowAs, StoredEvent,
 };
 use my_mail_provider::ErrorKind;
-use my_mail_provider::calendar::{CalendarRound, Calendars, Opened, Refusal, colleague};
+use my_mail_provider::calendar::{
+    CalendarRound, Calendars, Colleague, Opened, Refusal, colleague, whose,
+};
 use serde_json::json;
 
 use crate::graph::{FakeGraph, FakeTokens};
@@ -61,6 +63,11 @@ async fn a_shared_calendar_is_opened_with_its_events() {
         };
         let calendar = &record.calendar;
         assert_eq!(calendar.id, colleague(&who).unwrap());
+        let theirs = Colleague {
+            who: who.clone(),
+            only_busy: false,
+        };
+        assert_eq!(whose(&calendar.id), Some(theirs));
         // Their name: every main calendar is called "Calendar".
         assert_eq!(calendar.name, who.as_str());
         let rights = calendar.rights;
@@ -97,6 +104,11 @@ async fn where_only_busy_times_are_shared_they_are_the_calendar() {
         };
         let calendar = &record.calendar;
         assert_eq!(calendar.name, LENA);
+        let theirs = Colleague {
+            who: LENA.parse().unwrap(),
+            only_busy: true,
+        };
+        assert_eq!(whose(&calendar.id), Some(theirs));
         let rights = calendar.rights;
         assert!(!rights.see_details && !rights.see_private && !rights.add && !rights.change);
         assert!(!rights.delete && !rights.rename && !rights.remove && !calendar.is_main);
@@ -165,6 +177,36 @@ async fn who_shares_nothing_is_nobody() {
         .round(&record.calendar.id, None, spring())
         .await;
     assert_eq!(round.unwrap_err().refusal(), Some(Refusal::NotShared));
+}
+
+/// A colleague whose mailbox Microsoft Graph doesn't reach, as in a company that keeps some at home, shares nothing with its events; when
+/// they are busy can be known all the same.
+#[tokio::test]
+async fn a_mailbox_that_is_kept_elsewhere_can_still_say_when_they_are_busy() {
+    let world = World::microsoft().await;
+    let elsewhere = || {
+        let error = json!({"error": {"code": "MailboxNotEnabledForRESTAPI", "message": "A made-up message."}});
+        wiremock::ResponseTemplate::new(404).set_body_json(error)
+    };
+    fake(&world).mailbox().fail("/users/", 100, elsewhere());
+    let who = LENA.parse().unwrap();
+    assert_eq!(world.client.open(&who).await.unwrap(), Opened::No);
+    make_lena_busy(&world);
+    let opened = world.client.open(&who).await.unwrap();
+    assert!(matches!(opened, Opened::OnlyBusy(_)), "{opened:?}");
+}
+
+#[test]
+fn no_other_calendar_is_anybodys() {
+    for id in [
+        "AAMkAD-made-up",
+        "colleague:",
+        "colleague:nobody",
+        "busy:",
+        "lena@example.com",
+    ] {
+        assert_eq!(whose(&id.parse::<RemoteId>().unwrap()), None, "{id}");
+    }
 }
 
 /// A server in trouble has not said that nothing is shared.

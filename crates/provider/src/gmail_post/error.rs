@@ -20,6 +20,9 @@ pub enum GmailPostError {
     /// The draft is gone: sent or deleted elsewhere.
     #[error("the draft at Gmail is gone")]
     Gone,
+    /// Another device sent it, from a draft that was asked for and never heard of: nothing is left to do.
+    #[error("the message was sent from another device")]
+    SentElsewhere,
     /// It could not be written down, so nothing was asked for.
     #[error("what is about to happen could not be written down")]
     NotMarked(#[source] MarkError),
@@ -40,11 +43,11 @@ pub enum GmailPostError {
 
 impl GmailPostError {
     /// What is done about it; `None` when the draft is not what it was, and the user or a look at it decides
-    /// ([`GmailPostError::ChangedElsewhere`], [`GmailPostError::Gone`]).
+    /// ([`GmailPostError::ChangedElsewhere`], [`GmailPostError::Gone`]), or when nothing is to be done.
     #[must_use]
     pub fn next(&self) -> Option<Next> {
         Some(match self {
-            Self::ChangedElsewhere | Self::Gone => return None,
+            Self::ChangedElsewhere | Self::Gone | Self::SentElsewhere => return None,
             Self::NotMarked(_) | Self::Stopped => Next::Later,
             Self::Damaged | Self::WrongPeople | Self::NotLaid => Next::Never(Refusal::Damaged),
             Self::Gmail(error) => match error.kind() {
@@ -94,7 +97,7 @@ impl GmailPostError {
         match self {
             Self::Gmail(GmailError::Tls(_)) => ErrorKind::NotSecure,
             Self::Gmail(error) => error.kind().into(),
-            Self::ChangedElsewhere => ErrorKind::Changed,
+            Self::ChangedElsewhere | Self::SentElsewhere => ErrorKind::Changed,
             Self::Gone => ErrorKind::NotFound,
             Self::Stopped => ErrorKind::Cancelled,
             Self::NotMarked(_) | Self::Damaged | Self::WrongPeople | Self::NotLaid => {

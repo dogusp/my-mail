@@ -1,11 +1,17 @@
 //! Choosing a folder to move to or to go to, and making one (DESIGN §3.13). Plain Rust, tested
 //! without Qt; the folders and how they are found are the core's (`palette::Places`).
 
-use my_mail_core::palette::FolderHit;
-use my_mail_core::{AccountId, ActionCommand, FolderId, FolderProblem, MailAction, utf16_marks};
+use std::path::PathBuf;
+
+use my_mail_core::palette::{FolderHit, LabelHit};
+use my_mail_core::{
+    AccountId, ActionCommand, CategoryName, FolderId, FolderProblem, FolderRole, LabelId,
+    ListScope, MailAction, category_colour_id, utf16_marks,
+};
 
 use super::acting::Acting;
 use super::actions_text::folder_problem;
+use super::import_view::may_take;
 use super::shortcuts_view::heard;
 
 /// More folders than anybody looks through; typing finds the others.
@@ -16,6 +22,10 @@ pub(crate) enum Purpose {
     #[default]
     Move,
     GoTo,
+    /// For the rule editor: nothing happens to it.
+    Choose,
+    /// A copy of the message shown, which is a file.
+    Copy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,11 +36,21 @@ enum Page {
     Inside,
 }
 
+/// What a row stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum To {
+    /// The top of the account.
+    Top,
+    Folder(FolderId),
+    Label(LabelId, CategoryName),
+}
+
 /// A row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Line {
-    /// `None` is the top of the account.
-    folder: Option<FolderId>,
+    to: To,
+    /// The dot of a label; empty without a colour, `None` for a folder.
+    pub(crate) colour: Option<&'static str>,
     pub(crate) heading: String,
     pub(crate) name: String,
     pub(crate) marks: String,
@@ -60,7 +80,12 @@ pub(crate) struct Face {
 pub(crate) enum Does {
     Act(MailAction),
     Open(FolderId),
+    /// It was chosen, by this name.
+    Chosen(FolderId, String),
+    OpenLabel(LabelId),
     Send(ActionCommand),
+    /// This file goes into this folder.
+    Copy(PathBuf, FolderId),
 }
 
 #[derive(Debug, Default)]
@@ -90,10 +115,16 @@ impl FolderPickerView {
     pub(crate) fn open(&mut self, purpose: Purpose, acting: &Acting) {
         *self = Self {
             purpose,
-            account: acting.account(purpose == Purpose::Move),
+            account: match purpose {
+                Purpose::Choose => acting.chooses_for,
+                Purpose::Move | Purpose::GoTo | Purpose::Copy => {
+                    acting.account(purpose == Purpose::Move)
+                }
+            },
             only: match purpose {
                 Purpose::Move => acting.facts().account,
-                Purpose::GoTo => None,
+                Purpose::GoTo | Purpose::Copy => None,
+                Purpose::Choose => acting.chooses_for,
             },
             ..Self::default()
         };
@@ -108,26 +139,30 @@ impl FolderPickerView {
     fn fill(&mut self, acting: &Acting) {
         let inside = self.page == Page::Inside;
         let without = match (inside, self.purpose) {
-            (true, _) => None,
+            (true, _) | (false, Purpose::Choose | Purpose::Copy) => None,
             // They are there already.
             (false, Purpose::Move) => acting.facts().folder,
             (false, Purpose::GoTo) => match acting.list.scope {
-                Some(my_mail_core::ListScope::Folder(folder)) => Some(folder),
+                Some(ListScope::Folder(folder)) => Some(folder),
                 _ => None,
             },
         };
         let only = if inside { self.account } else { self.only };
         let asked = !self.query.trim().is_empty();
         let to_open = !inside && self.purpose == Purpose::GoTo;
-        let hits = acting
-            .places()
-            .pick(only, without, to_open, &self.query, MOST);
+        let places = acting.places();
+        let hits = places.pick(only, without, to_open, &self.query, MOST);
         self.lines.clear();
         if inside && !asked {
-            self.lines.push(line(None, top(acting, self.account)));
+            self.lines.push(line(To::Top, top(acting, self.account)));
         }
         let mut before: Option<(bool, AccountId)> = None;
-        for hit in hits.iter().filter(|hit| !(inside && hit.recent)) {
+        let takes = |hit: &FolderHit| {
+            let role = acting.data.folder(hit.folder).map(|(_, row)| row.role);
+            self.purpose != Purpose::Copy || role.is_some_and(may_take)
+        };
+        let hits = hits.iter().filter(|hit| takes(hit));
+        for hit in hits.filter(|hit| !(inside && hit.recent)) {
             let group = (hit.recent, hit.account);
             let new = before.replace(group).is_none_or(|before| {
                 // Those used last are one group, whatever their accounts.
@@ -138,10 +173,59 @@ impl FolderPickerView {
                 (false, true) => "Recent",
                 (false, false) => acting.data.name(hit.account),
             };
-            self.lines.push(of_hit(hit, heading, asked, only.is_some()));
+            let mut line = of_hit(hit, heading, asked, only.is_some());
+            if !inside
+                && self.purpose == Purpose::Move
+                && hit.role == FolderRole::Archive
+                && acting.data.has_labels(hit.account)
+            {
+                // At Gmail all of it is there already: what changes is the Inbox (DESIGN §3.36).
+                line.name.push_str(OUT_OF_INBOX);
+                line.spoken_name.push_str(OUT_OF_INBOX);
+            }
+            self.lines.push(line);
         }
-        self.create_marked = self.lines.is_empty() && self.page == Page::Folders;
+        let has_labels = match self.purpose {
+            // A label is of one account: mail of several has none in common to go to.
+            Purpose::Move => only.is_some(),
+            Purpose::GoTo => true,
+            Purpose::Choose | Purpose::Copy => false,
+        };
+        if !inside && has_labels {
+            self.add_labels(only, acting, asked);
+        }
+        self.create_marked = self.lines.is_empty() && self.can_create();
         self.marked = (!self.lines.is_empty()).then_some(0);
+    }
+
+    /// The labels, which one can go to, and which messages can get in place of the Inbox.
+    fn add_labels(&mut self, only: Option<AccountId>, acting: &Acting, asked: bool) {
+        let open = match (self.purpose, acting.list.scope) {
+            (Purpose::GoTo, Some(ListScope::Label(label))) => Some(label),
+            _ => None,
+        };
+        let mut before: Option<AccountId> = None;
+        for hit in acting.places().pick_labels(only, open, &self.query, MOST) {
+            let account = hit.label.account;
+            let new = before.replace(account) != Some(account);
+            let heading = match (new && !asked, only.is_some()) {
+                (false, _) => String::new(),
+                (true, true) => "Labels".to_owned(),
+                (true, false) => format!("Labels in {}", acting.data.name(account)),
+            };
+            let place = if asked && only.is_none() {
+                format!("in {}", acting.data.name(account))
+            } else {
+                String::new()
+            };
+            self.lines
+                .push(of_label(hit, heading, place, asked, acting));
+        }
+    }
+
+    /// Whether the line that makes a folder is under the others. A copy goes into one that is there.
+    fn can_create(&self) -> bool {
+        self.page == Page::Folders && self.purpose != Purpose::Copy
     }
 
     /// Moves the mark; the line that makes a folder is under the last.
@@ -149,7 +233,7 @@ impl FolderPickerView {
         let Some(last) = self.lines.len().checked_sub(1) else {
             return;
         };
-        let foot = self.page == Page::Folders;
+        let foot = self.can_create();
         let end = if foot { last + 1 } else { last };
         let at = self.marked.unwrap_or(end);
         let step = isize::try_from(step).unwrap_or(0);
@@ -164,20 +248,33 @@ impl FolderPickerView {
 
     /// A row was chosen: what it does, if that is all; the picker is done then.
     pub(crate) fn choose(&mut self, row: usize, acting: &Acting) -> Option<Does> {
-        let folder = self.lines.get(row)?.folder;
-        match (self.page, self.purpose, folder) {
-            (Page::Inside, _, folder) => {
-                self.parent = folder;
+        let to = self.lines.get(row)?.to.clone();
+        match (self.page, self.purpose, to) {
+            (Page::Inside, _, to) => {
+                self.parent = match to {
+                    To::Folder(folder) => Some(folder),
+                    To::Top | To::Label(..) => None,
+                };
                 self.page = Page::Create;
                 self.problem.clear();
                 self.query.clear();
                 self.fill(acting);
                 None
             }
-            (Page::Folders, Purpose::Move, Some(folder)) => {
+            (Page::Folders, Purpose::Move, To::Folder(folder)) => {
                 Some(Does::Act(MailAction::MoveTo(folder)))
             }
-            (Page::Folders, Purpose::GoTo, Some(folder)) => Some(Does::Open(folder)),
+            (Page::Folders, Purpose::GoTo, To::Folder(folder)) => Some(Does::Open(folder)),
+            (Page::Folders, Purpose::Move, To::Label(_, name)) => {
+                Some(Does::Act(MailAction::MoveToLabel(name)))
+            }
+            (Page::Folders, Purpose::GoTo, To::Label(label, _)) => Some(Does::OpenLabel(label)),
+            (Page::Folders, Purpose::Choose, To::Folder(folder)) => {
+                Some(Does::Chosen(folder, self.lines[row].name.clone()))
+            }
+            (Page::Folders, Purpose::Copy, To::Folder(folder)) => {
+                Some(Does::Copy(acting.file()?.path.clone(), folder))
+            }
             _ => None,
         }
     }
@@ -223,30 +320,38 @@ impl FolderPickerView {
             name: name.to_owned(),
             then_move: match self.purpose {
                 Purpose::Move => acting.selection(),
-                Purpose::GoTo => None,
+                Purpose::GoTo | Purpose::Choose | Purpose::Copy => None,
             },
         }))
     }
 
-    /// The core's answer; true when the picker is done.
+    /// The core's answer: whether the picker is done, and the folder that was made when it is chosen with that.
     pub(crate) fn answered(
         &mut self,
         request: u64,
         result: &Result<FolderId, FolderProblem>,
-    ) -> bool {
+    ) -> (bool, Option<Does>) {
         let Some((_, name)) = self.asked.take_if(|(asked, _)| *asked == request) else {
-            return false;
+            return (false, None);
         };
-        if let Err(problem) = result {
-            self.problem = folder_problem(problem, &name);
+        match result {
+            Ok(folder) => {
+                let is_chosen = self.purpose == Purpose::Choose;
+                let name = name.trim().to_owned();
+                (true, is_chosen.then_some(Does::Chosen(*folder, name)))
+            }
+            Err(problem) => {
+                self.problem = folder_problem(problem, &name);
+                (false, None)
+            }
         }
-        result.is_ok()
     }
 
     pub(crate) fn face(&self, acting: &Acting) -> Face {
         let query = self.query.trim();
         let create_text = match (self.page, query.is_empty()) {
             (Page::Inside, _) => String::new(),
+            _ if self.purpose == Purpose::Copy => String::new(),
             (_, true) => "New folder…".to_owned(),
             (_, false) => format!("Create “{query}”…"),
         };
@@ -265,6 +370,8 @@ impl FolderPickerView {
             title: match self.purpose {
                 Purpose::Move => "Move to a folder",
                 Purpose::GoTo => "Go to a folder",
+                Purpose::Choose => "Choose a folder",
+                Purpose::Copy => "Copy to a folder",
             },
             marked_row: self
                 .marked
@@ -280,7 +387,7 @@ impl FolderPickerView {
             create_text,
             create_action_text: match self.purpose {
                 Purpose::Move => "Create and move",
-                Purpose::GoTo => "Create",
+                Purpose::GoTo | Purpose::Choose | Purpose::Copy => "Create",
             },
             new_name: self.new_name.clone(),
             new_place: self
@@ -295,16 +402,49 @@ impl FolderPickerView {
     }
 }
 
+const OUT_OF_INBOX: &str = ", out of the Inbox";
+
+/// `asked` as in [`of_hit`]: its whole name then.
+fn of_label(hit: LabelHit, heading: String, place: String, asked: bool, acting: &Acting) -> Line {
+    let LabelHit { label, marks } = hit;
+    let colour = acting.data.label(label.id);
+    let colour = colour.map_or("", |(_, one)| category_colour_id(one.colour));
+    let whole = label.name.as_str();
+    Line {
+        colour: Some(colour),
+        heading,
+        marks: utf16_marks(whole, &marks),
+        depth: if asked {
+            0
+        } else {
+            i32::try_from(label.depth).unwrap_or(i32::MAX)
+        },
+        spoken_name: if place.is_empty() {
+            whole.to_owned()
+        } else {
+            format!("{whole}, {place}")
+        },
+        name: if asked {
+            whole.to_owned()
+        } else {
+            label.nested
+        },
+        place,
+        to: To::Label(label.id, label.name),
+    }
+}
+
 /// "Work (top level)".
-fn top(acting: &Acting, account: Option<AccountId>) -> String {
+pub(crate) fn top(acting: &Acting, account: Option<AccountId>) -> String {
     account.map_or_else(String::new, |account| {
         format!("{} (top level)", acting.data.name(account))
     })
 }
 
-fn line(folder: Option<FolderId>, name: String) -> Line {
+fn line(to: To, name: String) -> Line {
     Line {
-        folder,
+        to,
+        colour: None,
         heading: String::new(),
         marks: String::new(),
         place: String::new(),
@@ -323,7 +463,8 @@ fn of_hit(hit: &FolderHit, heading: &str, asked: bool, one_account: bool) -> Lin
         String::new()
     };
     Line {
-        folder: Some(hit.folder),
+        to: To::Folder(hit.folder),
+        colour: None,
         heading: heading.to_owned(),
         marks: utf16_marks(&hit.name, &hit.marks),
         depth: if flat {
@@ -343,8 +484,8 @@ fn of_hit(hit: &FolderHit, heading: &str, asked: bool, one_account: bool) -> Lin
 
 #[cfg(test)]
 mod tests {
-    use super::super::acting::tests::{acting, choose};
-    use super::super::mail_data::tests::folder_id;
+    use super::super::acting::tests::{acting, choose, label_id, with_labels};
+    use super::super::mail_data::tests::{folder, folder_id, tree};
     use super::*;
 
     fn names(view: &FolderPickerView) -> Vec<&str> {
@@ -389,6 +530,64 @@ mod tests {
         assert!(names(&view).contains(&"Snoozed"), "it can be looked at");
         let to = row(&view, "Travel");
         assert_eq!(view.choose(to, &acting), Some(Does::Open(folder_id(23))));
+    }
+
+    #[test]
+    fn the_rule_editor_gets_a_folder_of_its_account() {
+        let (mut acting, work, home) = acting();
+        // Whatever is selected.
+        choose(&mut acting, work.id, 1, 1);
+        acting.chooses_for = Some(home.id);
+        let mut view = FolderPickerView::default();
+        view.open(Purpose::Choose, &acting);
+        assert_eq!(view.face(&acting).title, "Choose a folder");
+        assert!(!names(&view).contains(&"Projects"), "another account's");
+        let to = row(&view, "Travel");
+        assert_eq!(
+            view.choose(to, &acting),
+            Some(Does::Chosen(folder_id(23), "Travel".to_owned()))
+        );
+        // A new one is chosen when it is made.
+        view.start_create();
+        assert_eq!(view.face(&acting).create_action_text, "Create");
+        assert!(matches!(
+            view.create("Trips ", 5, &acting),
+            Some(Does::Send(ActionCommand::CreateFolder { account, then_move: None, .. }))
+                if account == home.id
+        ));
+        assert_eq!(view.answered(4, &Ok(folder_id(40))), (false, None));
+        assert_eq!(
+            view.answered(5, &Ok(folder_id(40))),
+            (true, Some(Does::Chosen(folder_id(40), "Trips".to_owned())))
+        );
+    }
+
+    #[test]
+    fn a_file_is_copied_into_a_folder_that_is_there() {
+        let (mut acting, ..) = acting();
+        let message = my_mail_core::MessageId::from_raw(7).unwrap();
+        acting.in_window = true;
+        acting.reading = Some(my_mail_core::ReadingTarget::Message(message));
+        acting.files = vec![super::super::acting::OpenFile {
+            message,
+            path: "/files/offer.eml".into(),
+            name: "offer.eml".to_owned(),
+        }];
+        let mut view = FolderPickerView::default();
+        view.open(Purpose::Copy, &acting);
+        let face = view.face(&acting);
+        assert_eq!((face.title, &*face.create_text), ("Copy to a folder", ""));
+        assert!(names(&view).contains(&"Clients") && names(&view).contains(&"Travel"));
+        let to = row(&view, "Clients");
+        assert_eq!(
+            view.choose(to, &acting),
+            Some(Does::Copy("/files/offer.eml".into(), folder_id(7)))
+        );
+        view.search("nothing like it", &acting);
+        let face = view.face(&acting);
+        assert!(view.lines().is_empty() && !face.create_marked);
+        view.move_mark(1);
+        assert!(!view.face(&acting).create_marked);
     }
 
     #[test]
@@ -471,14 +670,21 @@ mod tests {
         assert_eq!(parent, Some(folder_id(7)));
         assert_eq!(then_move, acting.selection());
         assert_eq!(view.create("Offsite", 3, &acting), None, "once");
-        assert!(!view.answered(9, &Ok(folder_id(30))), "another's");
-        assert!(!view.answered(2, &Err(FolderProblem::NameTaken)));
+        assert_eq!(
+            view.answered(9, &Ok(folder_id(30))),
+            (false, None),
+            "another's"
+        );
+        assert_eq!(
+            view.answered(2, &Err(FolderProblem::NameTaken)),
+            (false, None)
+        );
         assert_eq!(
             view.face(&acting).problem,
             "There is already a folder called Offsite here."
         );
         view.create("Offsite 2", 4, &acting);
-        assert!(view.answered(4, &Ok(folder_id(30))));
+        assert_eq!(view.answered(4, &Ok(folder_id(30))), (true, None));
         view.back(&acting);
         assert_eq!(view.face(&acting).page, "folders");
     }
@@ -497,5 +703,93 @@ mod tests {
         else {
             panic!("nothing is moved");
         };
+    }
+
+    #[test]
+    fn labels_come_after_the_folders() {
+        let (mut acting, home) = with_labels();
+        choose(&mut acting, home.id, 21, 1);
+        let mut view = FolderPickerView::default();
+        view.open(Purpose::Move, &acting);
+        let first = view
+            .lines()
+            .iter()
+            .position(|line| line.heading == "Labels");
+        let first = first.expect("the labels have a heading");
+        assert_eq!(names(&view)[first..], ["Receipts", "Travel"]);
+        assert!(
+            view.lines()[..first]
+                .iter()
+                .all(|line| line.colour.is_none())
+        );
+        assert_eq!(view.lines()[first].colour, Some(""));
+        let travel = CategoryName::new("Travel").expect("a name");
+        assert_eq!(
+            view.choose(first + 1, &acting),
+            Some(Does::Act(MailAction::MoveToLabel(travel)))
+        );
+        view.search("rec", &acting);
+        let at = row(&view, "Receipts");
+        assert_eq!(
+            (view.lines()[at].marks.as_str(), &*view.lines()[at].place),
+            ("0+3", "")
+        );
+
+        // Somewhere to go: with the account in the heading, and not the one that is open.
+        view.open(Purpose::GoTo, &acting);
+        let heading = format!("Labels in {}", acting.data.name(home.id));
+        let first = view.lines().iter().position(|line| line.heading == heading);
+        let first = first.expect("the labels have a heading");
+        assert_eq!(names(&view)[first..], ["Receipts"]);
+        assert_eq!(
+            view.choose(first, &acting),
+            Some(Does::OpenLabel(label_id(32)))
+        );
+        view.search("rec", &acting);
+        let at = row(&view, "Receipts");
+        assert!(view.lines()[at].spoken_name.starts_with("Receipts, in "));
+        // A new folder goes into a folder.
+        view.start_create();
+        view.choose_place(&acting);
+        assert!(!names(&view).contains(&"Receipts"));
+    }
+
+    #[test]
+    fn mail_of_several_accounts_is_offered_no_label() {
+        let (mut acting, home) = with_labels();
+        choose(&mut acting, home.id, 21, 2);
+        let mut choice = acting.choice().clone();
+        choice.selection = None;
+        choice.known.account = None;
+        choice.known.folder = None;
+        acting.choose(choice);
+        assert_eq!(acting.facts().account, None);
+        let mut view = FolderPickerView::default();
+        let is_label = |line: &Line| line.colour.is_some();
+        view.open(Purpose::Move, &acting);
+        assert!(!view.lines().is_empty(), "the folders are there");
+        assert!(!view.lines().iter().any(is_label));
+        view.search("receipts", &acting);
+        assert!(!view.lines().iter().any(is_label), "nor is one found");
+        // Going to one has nothing to do with what is selected.
+        view.open(Purpose::GoTo, &acting);
+        assert!(view.lines().iter().any(is_label));
+    }
+
+    #[test]
+    fn at_gmail_the_archive_only_takes_out_of_the_inbox() {
+        let (mut acting, home) = with_labels();
+        let all_mail = vec![
+            folder(21, "Inbox", FolderRole::Inbox, 3),
+            folder(24, "All Mail", FolderRole::Archive, 0),
+        ];
+        acting.apply(&tree(&home, all_mail));
+        choose(&mut acting, home.id, 21, 1);
+        let mut view = FolderPickerView::default();
+        view.open(Purpose::Move, &acting);
+        assert_eq!(view.lines()[0].name, "All Mail, out of the Inbox");
+        assert_eq!(view.lines()[0].spoken_name, "All Mail, out of the Inbox");
+        view.open(Purpose::GoTo, &acting);
+        assert!(names(&view).contains(&"All Mail"));
     }
 }

@@ -4,7 +4,7 @@
 //! It hangs on what guests would get and not on the change that wants it: which meeting (the name it has in everybody's calendar, and
 //! the server's id), what kind of mail, and which occurrence. A change can be given another plan, be let go and be made anew; what was
 //! handed out for it stays. A row is written before anything goes out, in the same transaction, and **only a certain end of the same
-//! takes it away** ([`settle`]).
+//! takes it away** ([`settle`]), or that nothing went out ([`not_sent`]).
 
 use std::fmt::Write as _;
 
@@ -121,7 +121,7 @@ fn sent(db: Db<'_>, change: &ChangeRow) -> Result<Vec<Sent>, StoreError> {
         ItemCall::Event(call) => match &call.work {
             EventWork::Cut { .. } | EventWork::End { .. } => &[INVITED, CALLED_OFF],
             EventWork::Create { .. } | EventWork::Change { .. } => &[INVITED],
-            EventWork::Answer { .. } => &[ANSWERED],
+            EventWork::Answer { .. } | EventWork::Take { .. } => &[ANSWERED],
             EventWork::Delete { .. } => &[CALLED_OFF],
         },
     };
@@ -234,6 +234,20 @@ pub(crate) fn not_counted(
         "UPDATE handed_out SET at = ?4 WHERE change_id = ?1 AND plan = ?2 AND stage = ?3",
         params![change.id, change.plan, change.stage, last_at.unix_millis()],
     )?;
+    Ok(())
+}
+
+/// The change was refused on this computer, before anything went out, when it was handed out for the first time: it is as if it had not been.
+/// **For nothing else**: what a server was asked for stays, whatever it answered.
+///
+/// The table keeps what belongs to a change that is there, so that nothing is forgotten by mistake. Here the record belongs to no change: it says
+/// what never was.
+pub(crate) fn not_sent(db: Db<'_>, change: &ChangeRow) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE handed_out SET change_id = 0 WHERE change_id = ?1 AND plan = ?2 AND stage = ?3",
+        params![change.id, change.plan, change.stage],
+    )?;
+    db.run("DELETE FROM handed_out WHERE change_id = 0", [])?;
     Ok(())
 }
 

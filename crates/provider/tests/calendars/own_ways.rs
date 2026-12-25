@@ -1,15 +1,17 @@
 //! What only one of the three does, or can do.
 
 use my_mail_dav::fake::Fault;
+use my_mail_gmail::sign_in::scope::GrantedScopes;
+use my_mail_google::CalendarClient;
 use my_mail_google::fake::ADDRESS;
 use my_mail_model::{
     Answer, Changeable, Description, EventField, EventKind, EventNews, EventWish, EventWork,
     Online, Reply, ShowAs, Telling, Told,
 };
-use my_mail_provider::calendar::{Refusal, colleague};
+use my_mail_provider::calendar::{Refusal, colleague, meeting_in};
 use serde_json::json;
 
-use crate::world::{BEN, BERLIN, Fake, LENA, World, at, done, hour, key, spring, titled};
+use crate::world::{BEN, BERLIN, Client, Fake, LENA, World, at, done, hour, key, spring, titled};
 use crate::{ben, weekly, with_series};
 
 fn dav(world: &World) -> &my_mail_dav::fake::FakeDav {
@@ -260,6 +262,116 @@ async fn files_have_no_words_for_some_things() {
     assert_eq!(world.writes(), 0);
 }
 
+/// Where my-mail writes the mails, they have room for a word.
+#[tokio::test]
+async fn a_meeting_is_called_off_with_a_message_where_the_mail_is_ours() {
+    for key in [None, Some(key(3, 22, 9))] {
+        let mut world = World::dav(false).await;
+        assert!(world.client.abilities().await.unwrap().cancel_message);
+        with_series(&mut world).await;
+        let seen = world.seen("Stand-up", None);
+        let wish = EventWish {
+            people: Some(vec![ben()]),
+            ..EventWish::default()
+        };
+        done(world.change(seen, wish, Telling::People).await.unwrap());
+        let work = EventWork::Delete {
+            seen: world.seen("Stand-up", key),
+            note: "Sorry".to_owned(),
+        };
+        let saved = done(world.act(work, Telling::People).await.unwrap());
+        assert_eq!(saved.told, Told::ByMail);
+    }
+    // A server that tells people itself has no words for it.
+    let world = World::dav(true).await;
+    assert!(!world.client.abilities().await.unwrap().cancel_message);
+}
+
+fn sequence(series: &my_mail_ical::Series) -> u32 {
+    series.master().unwrap().sequence()
+}
+
+/// What Ben said was about the other time, and his program takes the new one only with a new version.
+#[tokio::test]
+async fn a_new_time_asks_everybody_again_in_what_is_saved() {
+    let mut world = World::dav(false).await;
+    let id = world.put_review(true);
+    world.ben_accepts(&id);
+    world.read().await;
+    let present = |world: &World| {
+        let kept = world.shelf.event("Design review").kept.clone().unwrap();
+        meeting_in(&kept).unwrap()
+    };
+    let ben_said = |world: &World| {
+        let people = &world.shelf.event("Design review").event.people;
+        people[0].answer
+    };
+    let first = sequence(&present(&world));
+    // Other words are no reason to ask again.
+    let seen = world.seen("Design review", None);
+    let words = EventWish {
+        description: Some(Description::Plain("Bring nothing".to_owned())),
+        ..EventWish::default()
+    };
+    done(world.change(seen, words, Telling::People).await.unwrap());
+    assert_eq!(
+        (sequence(&present(&world)), ben_said(&world)),
+        (first, Answer::Accepted)
+    );
+    let to = |time| EventWish {
+        time: Some(time),
+        ..EventWish::default()
+    };
+    let seen = world.seen("Design review", None);
+    let later = to(hour(3, 16, 15));
+    done(world.change(seen, later, Telling::People).await.unwrap());
+    assert!(sequence(&present(&world)) > first);
+    assert_ne!(ben_said(&world), Answer::Accepted);
+}
+
+#[tokio::test]
+async fn whoever_is_uninvited_makes_a_new_version() {
+    let mut world = World::dav(false).await;
+    world.put_review(true);
+    world.read().await;
+    let present = |world: &World| {
+        let kept = world.shelf.event("Design review").kept.clone().unwrap();
+        meeting_in(&kept).unwrap()
+    };
+    let first = sequence(&present(&world));
+    let nobody = EventWish {
+        people: Some(Vec::new()),
+        ..EventWish::default()
+    };
+    let seen = world.seen("Design review", None);
+    done(world.change(seen, nobody, Telling::People).await.unwrap());
+    assert!(present(&world).master().unwrap().organizer().is_none());
+    assert_eq!(sequence(&present(&world)), first + 1);
+}
+
+/// Only a server of files keeps calendar text, and only there my-mail has to know who the user is.
+#[tokio::test]
+async fn what_is_kept_is_read_as_calendar_text() {
+    for mut world in World::all().await {
+        world.put_review(true);
+        world.read().await;
+        let kept = world.shelf.event("Design review").kept.clone();
+        let is_file = matches!(world.fake, Fake::Dav(_));
+        if let Some(kept) = kept {
+            assert_eq!(meeting_in(&kept).is_some(), is_file, "{}", world.name);
+        }
+        let own = world.client.own_addresses().await.unwrap();
+        assert_eq!(
+            own.first().and_then(my_mail_ical::Address::email),
+            is_file.then(|| world.me.to_owned()),
+            "{}",
+            world.name
+        );
+    }
+    let broken = my_mail_model::Kept::new("nothing".to_owned());
+    assert!(meeting_in(&broken).is_none());
+}
+
 #[tokio::test]
 async fn microsoft_takes_a_series_with_people_back_from_all_of_them() {
     let mut world = World::microsoft().await;
@@ -302,7 +414,8 @@ async fn microsoft_carries_words_and_another_time_to_the_organiser() {
     world.read().await;
     let reply = Reply {
         note: "Could we start later?".to_owned(),
-        proposes: Some((at("2027-03-17T10:00:00Z"), at("2027-03-17T11:00:00Z"))),
+        // A proposal for a time that is over is not sent, so it is far ahead.
+        proposes: Some((at("2099-03-17T10:00:00Z"), at("2099-03-17T11:00:00Z"))),
         ..Reply::new(Answer::Tentative)
     };
     let error = world
@@ -321,6 +434,50 @@ async fn microsoft_carries_words_and_another_time_to_the_organiser() {
         (mail.to.as_str(), mail.comment.as_str()),
         (LENA, "Could we start later?")
     );
+    let proposed = &mailbox.calendar().proposed;
+    let start = proposed[0]["start"]["dateTime"].as_str().unwrap();
+    assert!(start.starts_with("2099-03-17T10:00:00"), "{start}");
+}
+
+/// Nothing is written then, not even the answer: the organiser would hear it without what the user wanted to say.
+#[tokio::test]
+async fn microsoft_is_not_asked_for_a_proposal_it_cannot_take() {
+    let ahead = (at("2099-03-17T10:00:00Z"), at("2099-03-17T11:00:00Z"));
+    let over = (at("2020-03-17T10:00:00Z"), at("2020-03-17T11:00:00Z"));
+    let unsupported = Refusal::Unsupported(EventField::Proposal);
+    let whole_day = json!({
+        "isAllDay": true,
+        "start": {"dateTime": "2027-03-17T00:00:00", "timeZone": BERLIN},
+        "end": {"dateTime": "2027-03-18T00:00:00", "timeZone": BERLIN},
+    });
+    for (changes, proposes, refusal) in [
+        (json!({"allowNewTimeProposals": false}), ahead, unsupported),
+        (whole_day, ahead, unsupported),
+        (json!({}), over, Refusal::ProposalPassed),
+    ] {
+        let mut world = World::microsoft().await;
+        let id = world.put_invitation();
+        microsoft(&world)
+            .mailbox()
+            .calendar()
+            .change_elsewhere(id.as_str(), &changes);
+        world.read().await;
+        let reply = Reply {
+            proposes: Some(proposes),
+            ..Reply::new(Answer::Declined)
+        };
+        let error = world.answer("Planning", reply, Telling::People).await;
+        assert_eq!(error.unwrap_err().refusal(), Some(refusal), "{changes}");
+        let mut mailbox = microsoft(&world).mailbox();
+        let book = mailbox.calendar();
+        assert!(
+            book.mails.is_empty() && book.proposed.is_empty(),
+            "{changes}"
+        );
+        drop(mailbox);
+        world.read().await;
+        assert_eq!(world.agenda().len(), 1, "{changes}");
+    }
 }
 
 #[tokio::test]
@@ -543,4 +700,62 @@ async fn a_server_that_did_not_say_who_invites_is_asked_once_more() {
     let choice = Telling::Chosen(my_mail_model::TellingChoice::ByMail);
     let saved = done(world.create(hour(3, 19, 12), says, choice).await.unwrap());
     assert_eq!((saved.told, world.told()), (Told::ByMail, 0));
+}
+
+/// When the user works comes from the mailbox where it says it: Microsoft's with one time for all days, Google's from the first
+/// hour to the last. No `CalDAV` server says it.
+#[tokio::test]
+async fn the_mailbox_says_when_the_user_works() {
+    let to_friday = |days: my_mail_model::Weekdays| {
+        use my_mail_model::Weekday::{Friday, Monday, Saturday, Sunday};
+        days.has(Monday) && days.has(Friday) && !days.has(Saturday) && !days.has(Sunday)
+    };
+    let world = World::microsoft().await;
+    let hours = json!({
+        "daysOfWeek": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+        "startTime": "07:30:00.0000000", "endTime": "16:00:00.0000000",
+        "timeZone": {"name": "W. Europe Standard Time"}
+    });
+    let serve = |hours: &serde_json::Value| {
+        let answer = wiremock::ResponseTemplate::new(200).set_body_json(hours);
+        let mut mailbox = microsoft(&world).mailbox();
+        mailbox.serve("GET /mailboxSettings/workingHours", answer);
+    };
+    serve(&hours);
+    let times = world.client.work_times().await.unwrap().unwrap();
+    assert!(to_friday(times.days));
+    assert_eq!((times.from, times.until), (450, 960));
+    assert_eq!(times.zone.as_deref(), Some(BERLIN));
+    // Somebody who works through the night has no such day here.
+    let mut nights = hours;
+    nights["startTime"] = json!("22:00:00.0000000");
+    nights["endTime"] = json!("06:00:00.0000000");
+    serve(&nights);
+    assert_eq!(world.client.work_times().await.unwrap(), None);
+
+    let world = World::google().await;
+    assert_eq!(world.client.work_times().await.unwrap(), None);
+    let time = |day: &str, from: u16, until: u16| json!({"dayOfWeek": day, "periodStart": from, "periodEnd": until});
+    google(&world).describe_calendar(
+        ADDRESS,
+        &json!({"workingHours": {"workingHoursEnabled": true, "availableTimes": [
+            time("monday", 540, 720), time("monday", 780, 1_020), time("friday", 480, 840)
+        ]}}),
+    );
+    let times = world.client.work_times().await.unwrap().unwrap();
+    assert!(to_friday(times.days));
+    assert_eq!((times.from, times.until), (480, 1_020));
+
+    // Without the permission nobody is asked, and nobody is told to sign in again.
+    let client = CalendarClient::new(google(&world).calendar_config(), google(&world).tokens());
+    let some = GrantedScopes::new(
+        "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+    );
+    let client = Client::google(client.unwrap(), &some).unwrap();
+    google(&world).take_asked();
+    assert_eq!(client.work_times().await.unwrap(), None);
+    assert!(google(&world).asked().is_empty());
+
+    let world = World::dav(true).await;
+    assert_eq!(world.client.work_times().await.unwrap(), None);
 }

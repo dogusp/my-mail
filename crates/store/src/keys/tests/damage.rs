@@ -13,6 +13,7 @@ const OWN: [Version; 2] = [FIRST, Version { key: 1, ..FIRST }];
 const UNSAFE: u8 = 4;
 const RETIRED: u8 = 5;
 const NOT_THEIRS: u8 = 2;
+const COMPANY: u8 = 40;
 
 pub(super) fn person() -> KeyAddress {
     address("mateo@example.com")
@@ -58,6 +59,8 @@ async fn filled() -> World {
         .unwrap();
     let keys = &world.store;
     keys.always_encrypt(person(), true).await.unwrap();
+    let company = certificate(COMPANY);
+    keys.trust_company(company, at(8)).await.unwrap();
     let asks = AskPassphrase::AtStart;
     keys.ask_for_passphrase(asks).await.unwrap();
     keys.choose_for_own_key(key, |choices| *choices = chosen())
@@ -107,6 +110,12 @@ async fn assert_all_is_there(world: &mut World, when: &str) {
     assert_eq!(all, [person()], "{when}");
     let asks = world.store.asks_for_passphrase().await.unwrap();
     assert_eq!(asks, AskPassphrase::AtStart, "{when}");
+    let trusted = world.store.trusted_companies().await.unwrap();
+    let trusted: Vec<_> = trusted
+        .iter()
+        .map(|one| (&one.certificate, one.since))
+        .collect();
+    assert_eq!(trusted, [(&certificate(COMPANY), at(8))], "{when}");
     assert_eq!(own.iter().filter(|own| own.choices == chosen()).count(), 1);
     assert!(world.is_copy_right().await, "{when}");
     world.assert_no_loose_ends().await;
@@ -394,6 +403,65 @@ async fn a_stop_while_the_copy_is_written_leaves_two_whole_files() {
     }
 }
 
+/// All that are kept, as after a user who was asked about each.
+pub(super) async fn delete_all_damaged(store: &KeyStore) {
+    let files = store.look_at_damaged_files().await.unwrap();
+    assert!(store.delete_damaged_files(files).await.unwrap());
+}
+
+/// What the user agreed to are the files he was asked about. One that is another by now, or has another beside it, is not deleted.
+#[tokio::test]
+async fn only_the_damaged_files_that_were_asked_about_are_deleted() {
+    let mut world = filled().await;
+    let folder = world.folder();
+    damage(&folder.join(file::FILE), 1, How::Zeros);
+    world.store = KeyStore::open_in(&folder).await.unwrap();
+    let store = world.store.clone();
+    let first = folder.join("keys.damaged-1.db");
+    let second = folder.join("keys.damaged-2.db");
+    std::fs::write(&second, "what is left of another").unwrap();
+    let asked = store.look_at_damaged_files().await.unwrap();
+    let names: Vec<&str> = asked.iter().map(|file| &file.name[..]).collect();
+    assert_eq!(names, ["keys.damaged-1.db", "keys.damaged-2.db"]);
+    assert_eq!(store.look_at_damaged_files().await.unwrap(), asked);
+    let before = std::fs::read(&first).unwrap();
+    let time = std::fs::metadata(&first).unwrap().modified().unwrap();
+
+    // Repaired: as large as before, and with its old time.
+    let mut repaired = before.clone();
+    repaired[5000] ^= 1;
+    std::fs::write(&first, &repaired).unwrap();
+    let opened = std::fs::File::options().write(true).open(&first).unwrap();
+    opened.set_modified(time).unwrap();
+    drop(opened);
+    assert!(!store.delete_damaged_files(asked.clone()).await.unwrap());
+    assert_eq!(std::fs::read(&first).unwrap(), repaired);
+    assert!(second.exists());
+
+    // As it was again, but another came.
+    std::fs::write(&first, &before).unwrap();
+    let asked = store.look_at_damaged_files().await.unwrap();
+    let third = folder.join("keys.damaged-3.db");
+    std::fs::write(&third, "found just now").unwrap();
+    assert!(!store.delete_damaged_files(asked.clone()).await.unwrap());
+    assert!(first.exists() && second.exists() && third.exists());
+
+    // One went, and with the new one there are as many as before.
+    std::fs::remove_file(&second).unwrap();
+    assert!(!store.delete_damaged_files(asked.clone()).await.unwrap());
+    assert!(first.exists() && third.exists());
+    std::fs::remove_file(&third).unwrap();
+    assert!(!store.delete_damaged_files(asked).await.unwrap());
+    assert!(first.exists());
+
+    // Asked anew.
+    let asked = store.look_at_damaged_files().await.unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(store.delete_damaged_files(asked).await.unwrap());
+    let left = store.damaged_files().await.unwrap();
+    assert_eq!(left, [] as [std::path::PathBuf; 0]);
+}
+
 /// While a damaged file is kept, nobody is told that a key is gone.
 #[tokio::test]
 async fn a_key_is_removed_when_no_damaged_file_is_left() {
@@ -411,8 +479,8 @@ async fn a_key_is_removed_when_no_damaged_file_is_left() {
     let refused = store.remove_own_key(key).await;
     assert!(matches!(refused, Err(StoreError::KeyInDamagedFile)));
     assert!(world.look(0).await.is_some());
-    store.delete_damaged_files().await.unwrap();
-    store.delete_damaged_files().await.unwrap();
+    delete_all_damaged(&store).await;
+    delete_all_damaged(&store).await;
     store.remove_own_key(key).await.unwrap();
     assert!(world.look(0).await.is_none() && !world.is_in_a_file(&FIRST.text()));
 }
@@ -471,6 +539,11 @@ async fn what_only_a_check_sum_notices_is_mended() {
         "UPDATE peer_choices SET is_always = 0",
         "UPDATE peer_choices SET number = number + 1",
         "UPDATE peer_choices SET address = NULL",
+        "UPDATE trusted_companies SET certificate = CAST(certificate || x'00' AS BLOB)",
+        "UPDATE trusted_companies SET since = since + 1",
+        "UPDATE trusted_companies SET number = number + 1",
+        "UPDATE trusted_companies SET id = zeroblob(32)",
+        "UPDATE trusted_companies SET certificate = NULL, since = NULL",
         "UPDATE peer_records SET said = said + 1 WHERE said > 0",
         "UPDATE peer_records SET found = 'same' WHERE said > 0",
         "UPDATE withdrawn_keys SET withdrawn_at = withdrawn_at + 1",
@@ -588,7 +661,7 @@ async fn a_file_that_was_written_wrong_takes_no_place() {
             Ok(())
         }
     };
-    world.store.delete_damaged_files().await.unwrap();
+    delete_all_damaged(&world.store).await;
     world.store.call(is_wrong(true)).await.unwrap();
     let copy = std::fs::read(folder.join(file::COPY)).unwrap();
     asked(&world.store, Version { key: 6, ..FIRST }).await;
@@ -686,7 +759,7 @@ async fn a_key_goes_on_as_what_it_was_before() {
     assert!(opens && version == FIRST);
     assert_eq!(world.keyring.kept.len(), 2);
     // It goes with the key.
-    world.store.delete_damaged_files().await.unwrap();
+    delete_all_damaged(&world.store).await;
     world.remove(key).await.unwrap();
     assert_eq!(world.keyring.kept.len(), 0);
     world.assert_no_loose_ends().await;

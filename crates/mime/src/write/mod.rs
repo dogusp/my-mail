@@ -632,6 +632,26 @@ impl Outgoing {
         self.entity().write(out, true)
     }
 
+    /// The line of the header that names everybody in Bcc, to stand before a message of [`Covered`](covered::Covered) that names none: for the
+    /// copy in the sender's own Sent, or for a provider that reads the recipients there and takes the line out. Empty without any.
+    ///
+    /// # Errors
+    /// When an address cannot be written.
+    pub fn bcc_line(&self) -> Result<String, WriteError> {
+        if self.bcc.is_empty() {
+            return Ok(String::new());
+        }
+        let words = field::addresses(&self.bcc, self.needs_international_server())?;
+        Ok(write_fields(&[Field { name: "Bcc", words }]))
+    }
+
+    /// Another number for the same message, which is one of its own then.
+    #[must_use]
+    pub fn with_seed(mut self, seed: Seed) -> Self {
+        self.seed = seed;
+        self
+    }
+
     /// The fields that say who, when and what about, and `MIME-Version`.
     fn header(&self, options: &WriteOptions) -> Result<String, WriteError> {
         let named = Named {

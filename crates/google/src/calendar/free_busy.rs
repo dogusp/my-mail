@@ -3,7 +3,7 @@
 //! <https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query> (read 2026-12-23).
 
 use my_mail_gmail::AccessTokens;
-use my_mail_model::{EmailAddress, Timestamp};
+use my_mail_model::{EmailAddress, Timestamp, address_key};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -87,7 +87,8 @@ impl<T: AccessTokens> CalendarClient<T> {
                 let calendar = calendars.and_then(|calendars| {
                     // Google may write the address its own way.
                     let mut all = calendars.iter();
-                    let alike = |(name, _): &(&String, _)| name.eq_ignore_ascii_case(who.as_str());
+                    let key = address_key(who.as_str());
+                    let alike = |(name, _): &(&String, _)| address_key(name) == key;
                     calendars
                         .get(who.as_str())
                         .or_else(|| all.find(alike).map(|(_, found)| found))

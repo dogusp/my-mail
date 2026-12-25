@@ -30,6 +30,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Row, params};
 
 use super::choices::{ALWAYS, ASKS, Always, Asks, CHOSEN, Chosen, NameHash};
+use super::companies::{CompanyId, TRUSTED, Trusted};
 use super::file::scan;
 use super::own::{Birth, FormId, KeyEntryId, KeyForm, KeyPart, OwnKeyId, StoredForm};
 use super::peers::{self, KeySource, KeyWithdrawal, WITHDRAWN, Word, write_withdrawal};
@@ -885,6 +886,8 @@ pub(super) struct All {
     pub(super) asks: Option<Asks>,
     /// To whom mail is always encrypted, and who was taken out again.
     pub(super) always: BTreeMap<NameHash, Always>,
+    /// Who may vouch for others, and who no longer may.
+    pub(super) trusted: BTreeMap<CompanyId, Trusted>,
     /// May name a key that was removed. Then mail from that address is written with none.
     pub(super) uses: BTreeMap<(KeyAddress, KeyKind), Use>,
     pub(super) forms: BTreeMap<FormId, Form>,
@@ -935,6 +938,7 @@ impl All {
             };
             self.always.insert(id, always);
         }
+        unite(&mut self.trusted, other.trusted, Trusted::join);
         unite(&mut self.uses, other.uses, Ord::max);
         unite(&mut self.forms, other.forms, Form::join);
         self.gone.extend(other.gone);
@@ -1114,6 +1118,11 @@ impl All {
                 always.write(db, id)?;
             }
         }
+        for (id, trusted) in &self.trusted {
+            if is_new(there.trusted.get(id) == Some(trusted)) {
+                trusted.write(db, id)?;
+            }
+        }
         for (which, one) in &self.uses {
             if is_new(there.uses.get(which) == Some(one)) {
                 one.write(db, &which.0, which.1)?;
@@ -1291,6 +1300,15 @@ impl Found {
             "id",
             Asks::read,
             |asks| all.asks = Some(asks),
+        );
+        whole &= each(
+            db,
+            &format!("SELECT {TRUSTED} FROM trusted_companies"),
+            "rowid",
+            Trusted::read,
+            |(id, trusted)| {
+                all.trusted.insert(id, trusted);
+            },
         );
         let mut new_doubts = Vec::new();
         whole &= each(

@@ -367,6 +367,34 @@ TestCase {
         verify(buttons.every(button => button.enabled))
     }
 
+    // A message that is a file is in none of the accounts (DESIGN §3.43).
+    function test_a_message_that_is_a_file() {
+        const host = make("plain")
+        host.commands.available = laterCommands
+        const notice = find(host, "fileNotice")
+        verify(!notice.visible && !find(host, "copyToFolder").visible)
+        host.reading.fileText = "This message is a file: offer-2014.eml. It is in none of your accounts."
+        host.reading.fileName = "offer-2014.eml"
+        verify(notice.visible)
+        compare(notice.message, host.reading.fileText)
+        const bar = find(host, "readingToolbar")
+        const names = () => bar.buttons.filter(button => button.visible).map(button => button.objectName)
+        compare(names(), ["reply", "forward", "copyToFolder"])
+        compare(find(host, "copyToFolder").text, "Copy to a folder…")
+        host.width = 420
+        compare(names(), ["replyIcon", "forwardIcon", "copyToFolder"])
+        for (const button of bar.buttons.filter(button => button.visible)) {
+            const at = button.mapToItem(bar, 0, 0)
+            verify(at.x >= 0 && at.x + button.width <= bar.width, button.objectName)
+        }
+        host.commands.available = ["reply", "forward"]
+        verify(!find(host, "copyToFolder").enabled)
+        host.commands.available = ["reply", "forward", "move"]
+        waitForRendering(host)
+        mouseClick(find(host, "copyToFolder"))
+        compare(host.commands.calls, ["move"])
+    }
+
     function test_toolbar_keys() {
         const host = make("plain")
         host.commands.available = ["reply", "forward", "delete"]
@@ -536,14 +564,156 @@ TestCase {
         compare(find(host, "invitationOutcomeText").text, "You declined")
     }
 
+    // The second press of a quick pair, with either key, does nothing on a button that was just given the keyboard; afterwards a press counts.
+    function pressTooSoon(button: var) {
+        verify(button.activeFocus)
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Space)
+        rest(button)
+    }
+    function rest(button: var) {
+        wait(button.hold.gap + 20)
+    }
+
     function test_invitation_with_the_keyboard() {
         const host = make("invitation")
         find(host, "acceptButton").forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Return)
         tryCompare(host.reading, "calls", ["answerInvitation 0 accepted"])
-        verify(find(host, "changeAnswer").activeFocus)
+        // A double Enter answers once, and doesn't open the answers again.
+        pressTooSoon(find(host, "changeAnswer"))
+        verify(!find(host, "invitationActions").visible)
         keyClick(Qt.Key_Return)
         tryVerify(() => find(host, "acceptButton").activeFocus)
+        // Nor does one on Change answer.
+        pressTooSoon(find(host, "acceptButton"))
+        compare(host.reading.calls, ["answerInvitation 0 accepted"])
+        keyClick(Qt.Key_Return)
+        tryCompare(host.reading, "calls", ["answerInvitation 0 accepted", "answerInvitation 0 accepted"])
+    }
+
+    readonly property string readableWords: "You always encrypt to Mateo Silva, but mails about meetings can't be encrypted."
+
+    // The answer would go readable to somebody the user always encrypts to: nothing goes without a yes of its own.
+    function test_an_answer_that_would_go_readable_is_asked_about() {
+        const host = make("invitation")
+        const accept = find(host, "acceptButton")
+        const question = findChild(host.pane, "answerQuestion")
+        verify(!host.pane.engaged)
+        for (const [key, call] of [[Qt.Key_Return, "settleAnswer false"], [Qt.Key_Escape, "settleAnswer false"]]) {
+            host.reading.calls = []
+            accept.forceActiveFocus(Qt.TabFocusReason)
+            host.reading.answerAsked(readableWords)
+            tryVerify(() => question.opened)
+            verify(host.pane.engaged, "the pane's keys rest")
+            compare(question.title, "Send this without encryption?")
+            compare(findChild(question.contentItem, "confirmMessage").text, readableWords)
+            const keep = findChild(question.contentItem, "confirmCancel")
+            compare(keep.text, "Don't send")
+            compare(findChild(question.contentItem, "confirmAct").text, "Send anyway")
+            verify(keep.visualFocus, "the keyboard is on the safe answer")
+            keyClick(key)
+            tryVerify(() => !question.visible)
+            compare(host.reading.calls, [call], "once")
+            verify(accept.activeFocus, "the keyboard is back where it was")
+        }
+    }
+
+    // As it goes in the app: the answer stands there at once, nothing can be pressed while it is made, and the question comes before the
+    // card is as it was. What had the keyboard is hidden then.
+    function askWhileItIsMade(host) {
+        const invitation = host.reading.get(0).invitation
+        find(host, "acceptButton").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => find(host, "changeAnswer").activeFocus)
+        invitation.setProperty(0, "canAnswer", false)
+        host.reading.answerAsked(readableWords)
+        invitation.setProperty(0, "answer", "")
+        invitation.setProperty(0, "answerText", "")
+        invitation.setProperty(0, "canAnswer", true)
+        const question = findChild(host.pane, "answerQuestion")
+        tryVerify(() => question.opened && question.settled)
+        verify(findChild(question.contentItem, "confirmCancel").activeFocus, "the card takes nothing from the question")
+        return question
+    }
+
+    function test_dont_send_gives_the_keyboard_back_to_the_answers() {
+        const host = make("invitation")
+        const question = askWhileItIsMade(host)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !question.visible)
+        tryVerify(() => find(host, "acceptButton").activeFocus)
+        verify(find(host, "acceptButton").visualFocus)
+        // "Don't send" was pressed twice: that is no yes to the invitation.
+        const before = host.reading.calls.slice()
+        pressTooSoon(find(host, "acceptButton"))
+        compare(host.reading.calls, before)
+        keyClick(Qt.Key_Return)
+        tryCompare(host.reading, "calls", [...before, "answerInvitation 0 accepted"])
+    }
+
+    function test_send_anyway_gives_the_keyboard_to_change() {
+        const host = make("invitation")
+        const invitation = host.reading.get(0).invitation
+        const question = askWhileItIsMade(host)
+        keyClick(Qt.Key_Tab)
+        verify(findChild(question.contentItem, "confirmAct").activeFocus)
+        keyClick(Qt.Key_Return)
+        // It is made once more, and there is nothing to press until it is.
+        invitation.setProperty(0, "answer", "accepted")
+        invitation.setProperty(0, "answerText", "You accepted")
+        invitation.setProperty(0, "canAnswer", false)
+        tryVerify(() => !question.visible)
+        const change = find(host, "changeAnswer")
+        verify(!change.visible && !find(host, "acceptButton").visible)
+        invitation.setProperty(0, "canAnswer", true)
+        tryVerify(() => change.activeFocus)
+    }
+
+    function test_the_keyboard_stays_where_it_went_after_a_question() {
+        const host = make("invitation")
+        const invitation = host.reading.get(0).invitation
+        const question = askWhileItIsMade(host)
+        invitation.setProperty(0, "canAnswer", false)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !question.visible)
+        // The user goes on elsewhere before the card can be answered again.
+        const before = find(host, "senderRow")
+        before.forceActiveFocus(Qt.TabFocusReason)
+        invitation.setProperty(0, "canAnswer", true)
+        wait(0)
+        verify(before.activeFocus)
+    }
+
+    function test_send_anyway_waits_out_a_double_click() {
+        const host = make("invitation")
+        const question = findChild(host.pane, "answerQuestion")
+        host.reading.answerAsked(readableWords)
+        const act = findChild(question.contentItem, "confirmAct")
+        verify(!question.settled)
+        act.clicked()
+        verify(question.visible)
+        compare(host.reading.calls, [], "meant for what was there before")
+        tryVerify(() => question.opened && question.settled)
+        act.clicked()
+        tryVerify(() => !question.visible)
+        compare(host.reading.calls, ["settleAnswer true"])
+    }
+
+    // The next one comes in the moment the one before is answered.
+    function test_one_question_about_an_answer_follows_the_other() {
+        const host = make("invitation")
+        const question = findChild(host.pane, "answerQuestion")
+        host.reading.answerAsked("one")
+        tryVerify(() => question.opened && question.settled)
+        findChild(question.contentItem, "confirmAct").clicked()
+        host.reading.answerAsked("two")
+        tryVerify(() => question.opened && !question.keeper.leaving)
+        compare(findChild(question.contentItem, "confirmMessage").text, "two")
+        verify(findChild(question.contentItem, "confirmCancel").activeFocus)
+        findChild(question.contentItem, "confirmCancel").clicked()
+        tryVerify(() => !question.visible)
+        compare(host.reading.calls, ["settleAnswer true", "settleAnswer false"])
     }
 
     function test_invitation_conflict_and_unknown() {
@@ -587,6 +757,7 @@ TestCase {
         say("tentative", words)
         compare(find(host, "invitationOutcomeText").text, words)
         tryVerify(() => find(host, "changeAnswer").activeFocus)
+        rest(find(host, "changeAnswer"))
         // Changed to another time: the answers go again, though the answer is the same.
         keyClick(Qt.Key_Return)
         tryVerify(() => find(host, "acceptButton").activeFocus)
@@ -602,6 +773,196 @@ TestCase {
         verify(host.before.activeFocus)
     }
 
+    // What came by mail from somebody else than the organiser: a warning, what the calendar has, and only the way there.
+    function test_a_change_from_somebody_else() {
+        const host = make("not-the-organiser")
+        const warning = find(host, "invitationWarning")
+        verify(warning.visible && warning.height > 0)
+        compare(warning.text, "Priya Raman organises this meeting, but this mail came from sam.lee@example.net. "
+                              + "Your calendar was not changed. If in doubt, ask Priya.")
+        compare(warning.glyph, "warning")
+        verify(Qt.colorEqual(warning.signColor, Theme.warning))
+        verify(!find(host, "invitationUncertain").visible)
+        const there = find(host, "invitationDifference")
+        compare(there.text, "In your calendar: Thursday 17 December, 13:00–14:00")
+        verify(warning.y < there.y, "the warning is first")
+        for (const name of ["invitationActions", "invitationOutcome", "proposeButton", "removeFromCalendar"])
+            verify(!find(host, name).visible, name)
+        compare(find(host, "invitationCard").Accessible.name,
+                "Meeting: Q1 planning. Thursday 17 December, 14:00–15:00 · Room 4 and online. "
+                + "Priya Raman organises this meeting, but this mail came from sam.lee@example.net. "
+                + "Your calendar was not changed. If in doubt, ask Priya. In your calendar: Thursday 17 December, 13:00–14:00")
+        const way = find(host, "showInCalendar")
+        compare(way.text, "Show in calendar")
+        verify(!find(host, "calendarOffer").visible)
+        mouseClick(way)
+        compare(host.reading.calls, ["showInCalendar 0"])
+        // A long line goes on in the next one, inside the card.
+        host.width = 420
+        waitForRendering(host)
+        const card = find(host, "invitationCard")
+        verify(warning.height > Theme.textMdLine)
+        verify(warning.mapToItem(card, warning.width, 0).x <= card.width)
+    }
+
+    // The usual case at a mail server: said quietly, after what differs.
+    function test_a_change_nobody_can_check() {
+        const host = make("uncertain")
+        const line = find(host, "invitationUncertain")
+        verify(line.visible)
+        compare(line.glyph, "info")
+        verify(Qt.colorEqual(line.signColor, Theme.muted))
+        compare(line.text, "my-mail can't tell whether this really came from Priya. Your calendar was not changed.")
+        verify(!find(host, "invitationWarning").visible)
+        const column = line.parent
+        const differences = Array.from(column.children).filter(child => child.objectName === "invitationDifference")
+        compare(differences.map(one => one.text), ["instead of Thursday 17 December, 13:00–14:00", "Room 4 instead of Room 2"])
+        verify(differences.every(one => one.y < line.y))
+        // An invitation in order has none of it.
+        host.reading.fill("invitation")
+        for (const name of ["invitationUncertain", "invitationWarning"])
+            verify(!find(host, name).visible, name)
+        verify(!findChild(host, "invitationDifference"))
+    }
+
+    // Another room: the answer stays, and one press brings the calendar up to date.
+    function test_a_change_that_leaves_the_answer() {
+        const host = make("another-room")
+        const card = find(host, "invitationCard")
+        const stays = find(host, "invitationStays")
+        verify(stays.visible)
+        compare(stays.text, "You accepted, and that stays")
+        verify(find(host, "invitationDifference").y < stays.y && stays.y < find(host, "invitationUncertain").y)
+        for (const name of ["invitationActions", "invitationOutcome", "showInCalendar", "invitationGuest", "invitationTimeChanged",
+                            "invitationCalendarDone", "invitationCalendarFailed"])
+            verify(!find(host, name).visible, name)
+        compare(card.Accessible.name,
+                "Meeting: Q1 planning. Thursday 17 December, 14:00–15:00 · Room 4 and online. Room 2 instead of Room 4. "
+                + "You accepted, and that stays. my-mail can't tell whether this really came from Priya, so your calendar still "
+                + "has Room 4")
+        const offer = find(host, "calendarOffer")
+        compare(offer.text, "Update my calendar")
+        mouseClick(offer)
+        offer.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(host.reading.calls, ["takeIntoCalendar 0", "takeIntoCalendar 0"])
+        const invitation = host.reading.get(0).invitation
+        invitation.setProperty(0, "calendarFailed", "Couldn't save “Q1 planning”.")
+        const failed = find(host, "invitationCalendarFailed")
+        verify(failed.visible)
+        verify(Qt.colorEqual(failed.signColor, Theme.warning))
+        for (const [name, value] of Object.entries({ calendarFailed: "", stays: "", differences: "", doubt: "", doubtText: "",
+                                                     canAnswer: true, answerText: "You accepted",
+                                                     calendarDone: "Your calendar is up to date", offer: "" }))
+            invitation.setProperty(0, name, value)
+        compare(find(host, "invitationCalendarDone").text, "Your calendar is up to date")
+        compare(find(host, "invitationOutcomeText").text, "You accepted")
+        verify(!failed.visible && !stays.visible && !offer.visible)
+        // The keyboard stays at the card.
+        tryVerify(() => find(host, "changeAnswer").activeFocus)
+    }
+
+    // What a guest answered: the sign says it too, and the user adds it.
+    function test_a_guests_answer() {
+        const host = make("guest")
+        const line = find(host, "invitationGuest")
+        verify(line.visible)
+        compare(line.text, "Lena declined: “I'm travelling, please send me the notes.”")
+        const invitation = host.reading.get(0).invitation
+        for (const [guest, glyph, colour] of [["declined", "window-close", Theme.negative], ["tentative", "info", Theme.muted],
+                                              ["accepted", "check", Theme.positive]]) {
+            invitation.setProperty(0, "guest", guest)
+            compare(line.glyph, glyph)
+            verify(Qt.colorEqual(line.signColor, colour), guest)
+        }
+        const offer = find(host, "calendarOffer")
+        compare(offer.text, "Add to the guest list")
+        offer.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(host.reading.calls, ["takeIntoCalendar 0"])
+        for (const [name, value] of Object.entries({ doubt: "", doubtText: "", calendarDone: "On your guest list",
+                                                     show: "Show in calendar", offer: "" }))
+            invitation.setProperty(0, name, value)
+        verify(find(host, "invitationCalendarDone").visible)
+        tryVerify(() => find(host, "showInCalendar").activeFocus)
+        keyClick(Qt.Key_Space)
+        compare(host.reading.calls, ["takeIntoCalendar 0", "showInCalendar 0"])
+        host.width = 420
+        waitForRendering(host)
+        const card = find(host, "invitationCard")
+        for (const name of ["invitationGuest", "invitationCalendarDone", "showInCalendar"]) {
+            const one = find(host, name)
+            verify(one.mapToItem(card, one.width, 0).x <= card.width, name)
+            verify(one.mapToItem(card, 0, one.height).y <= card.height, name)
+        }
+    }
+
+    function test_an_answer_the_calendar_did_not_take() {
+        const host = make("not-in-calendar")
+        compare(find(host, "invitationOutcomeText").text, "Priya gets your answer, but your calendar didn't take it.")
+        verify(find(host, "invitationNotTold").visible)
+        verify(!find(host, "sendAnswerAgain").visible)
+        const again = find(host, "tryCalendarAgain")
+        compare(again.text, "Try again")
+        mouseClick(again)
+        again.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(host.reading.calls, ["tryCalendarAgain 0", "tryCalendarAgain 0"])
+        // It is the only way on, as long as it is needed; then the keyboard stays at the card.
+        const change = find(host, "changeAnswer")
+        verify(again.activeFocus && !change.visible)
+        const invitation = host.reading.get(0).invitation
+        invitation.setProperty(0, "canTryCalendar", false)
+        invitation.setProperty(0, "calendarRefused", false)
+        invitation.setProperty(0, "answerText", "You accepted")
+        verify(!again.visible && change.visible)
+        tryCompare(change, "activeFocus", true)
+    }
+
+    // Trying again would tell Priya a second time: the card warns, and only another answer can be given.
+    function test_an_answer_the_calendar_never_takes() {
+        const host = make("not-in-calendar")
+        host.reading.get(0).invitation.setProperty(0, "canTryCalendar", false)
+        compare(find(host, "invitationOutcomeText").text, "Priya gets your answer, but your calendar didn't take it.")
+        verify(find(host, "invitationNotTold").visible)
+        verify(!find(host, "tryCalendarAgain").visible && find(host, "changeAnswer").visible)
+    }
+
+    // They have no card: the bar says where they are, and in a narrow window all of it.
+    function test_several_invitations_have_a_bar() {
+        const host = make("attachments")
+        const bar = find(host, "invitationsBar")
+        verify(!bar.visible)
+        const words = "3 invitations came in this mail. They are below, as files."
+        host.reading.setProperty(0, "invitationsText", words)
+        verify(bar.visible && Qt.colorEqual(bar.color, Theme.selectionInactive))
+        verify(!findChild(host, "invitationCard"))
+        const said = find(host, "invitationsText")
+        compare(said.text, words)
+        compare(bar.Accessible.name, words)
+        const one = bar.height
+        host.width = 260
+        waitForRendering(host)
+        verify(bar.height > one && !said.truncated)
+        verify(said.x + said.width <= bar.width && said.y + said.height <= bar.height)
+    }
+
+    // Nobody got the answer: it is asked for again, and the card says why.
+    function test_an_answer_to_a_time_that_changed() {
+        const host = make("invitation")
+        const words = "The time changed before your answer went out, so it wasn't sent. Please answer again."
+        const line = find(host, "invitationTimeChanged")
+        verify(!line.visible)
+        const invitation = host.reading.get(0).invitation
+        invitation.setProperty(0, "timeChanged", words)
+        verify(line.visible)
+        compare(line.text, words)
+        compare(line.glyph, "warning")
+        verify(line.y < find(host, "invitationActions").y)
+        mouseClick(find(host, "acceptButton"))
+        verify(!line.visible, "it was answered")
+    }
+
     // The time somebody proposes for the user's own meeting: to be read, with nothing to press.
     function test_a_proposal_of_somebody_else() {
         const host = make("invitation")
@@ -614,6 +975,48 @@ TestCase {
         compare(find(host, "invitationOutcomeText").text, words)
         for (const name of ["invitationActions", "changeAnswer", "removeFromCalendar"])
             verify(!find(host, name).visible, name)
+    }
+
+    // The mail with the answer was not sent: that is said, and one press sends it.
+    function test_an_answer_that_was_not_sent() {
+        const host = make("not-told")
+        const words = find(host, "invitationOutcomeText")
+        compare(words.text, "You accepted, but Priya wasn't told: the mail couldn't be sent.")
+        const sign = find(host, "invitationNotTold")
+        verify(sign.visible)
+        compare(sign.glyph, "warning")
+        verify(Qt.colorEqual(sign.color, Theme.warning))
+        const again = find(host, "sendAnswerAgain")
+        compare(again.text, "Send again")
+        mouseClick(again)
+        compare(host.reading.calls, ["sendAnswerAgain 0"])
+        // It is the only way on, as long as it is needed.
+        verify(!find(host, "changeAnswer").visible)
+        // From the keyboard: the button goes once the mail is on its way, and the keyboard stays at the card.
+        again.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(host.reading.calls, ["sendAnswerAgain 0", "sendAnswerAgain 0"])
+        verify(again.activeFocus)
+        const invitation = host.reading.get(0).invitation
+        invitation.setProperty(0, "canSendAgain", false)
+        invitation.setProperty(0, "answerText", "You accepted")
+        verify(!sign.visible && !again.visible)
+        compare(words.text, "You accepted")
+        verify(find(host, "changeAnswer").visible)
+        tryCompare(find(host, "changeAnswer"), "activeFocus", true)
+    }
+
+    function test_an_answer_that_was_not_sent_in_a_narrow_window() {
+        const host = make("not-told")
+        host.width = 420
+        waitForRendering(host)
+        const card = find(host, "invitationCard")
+        for (const name of ["invitationOutcomeText", "sendAnswerAgain"]) {
+            const one = find(host, name)
+            verify(one.mapToItem(card, one.width, 0).x <= card.width, name)
+            verify(one.mapToItem(card, 0, one.height).y <= card.height, name)
+        }
+        verify(find(host, "invitationOutcomeText").height > Theme.control)
     }
 
     function test_invitation_cancelled() {
@@ -681,10 +1084,13 @@ TestCase {
     // A file in the cloud opens in the browser: there is nothing to save.
     function test_a_link_to_a_file() {
         const host = make("none")
-        host.reading.show("Shared", [{ attachments: [host.reading.file("plan.docx", "Link to a file", "link", 0)] }])
+        host.reading.show("Shared", [{ attachments: [host.reading.file("plan.docx", "Link to a file · opens outlook.example.com", "link", 0)] }])
         waitForRendering(host)
         const card = find(host, "attachmentCard")
         verify(!find(card, "attachmentAction").visible)
+        // Where it leads is seen, and heard by who can't see it.
+        compare(find(card, "attachmentNote").text, "Link to a file · opens outlook.example.com")
+        verify(card.Accessible.name.includes("opens outlook.example.com"))
         card.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Return)
         tryCompare(host.reading, "calls", ["openAttachment 0 0"])

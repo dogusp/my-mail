@@ -3,8 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use my_mail_core::{AccountId, Activity, Event, ProblemKind, Timestamp};
+use my_mail_core::{AccountId, Activity, Event, KeyringState, MailEvent, ProblemKind, Timestamp};
 
+use super::calendar_standing::{self, CalendarStanding};
 use super::mail_data::MailData;
 use super::new_version_view::age;
 use super::writing_text as words;
@@ -14,19 +15,24 @@ const QUIET: Duration = Duration::from_secs(10);
 
 const MINUTE: i64 = 60_000;
 
+/// While an event is moved to another calendar, until it is known what goes with it (DESIGN §3.29).
+const CHECKING: &str = "Checking what comes along…";
+
 /// The object's properties.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Face {
     pub(crate) state: &'static str,
     pub(crate) text: String,
     pub(crate) folder_text: String,
-    /// "3 changes waiting", while they cannot be sent.
+    /// "3 changes waiting", while they cannot be sent, and in the calendar "1 change not saved".
     pub(crate) waiting_text: String,
     /// "2 messages waiting to send · 1 needs you"; empty while the outbox is.
     pub(crate) outbox_text: String,
     /// What a key does here now.
     pub(crate) hint: String,
     pub(crate) sign_in_account: String,
+    /// "Bringing in mail · 38%".
+    pub(crate) import_text: String,
     /// "my-mail is 3 months old", once a month until it is looked at.
     pub(crate) age_text: String,
 }
@@ -35,6 +41,8 @@ pub(crate) struct Face {
 #[derive(Debug, Default)]
 pub(crate) struct StatusView {
     data: MailData,
+    /// Whether the sign-ins can be read.
+    keyring: KeyringState,
     /// "Inbox · 214 messages, 7 unread", "Inbox · 7 unread" and "1 of 214", from the list.
     folder_text: [String; 3],
     /// The window has one pane (DESIGN §3.44), and a message is what it shows.
@@ -44,10 +52,18 @@ pub(crate) struct StatusView {
     waiting: u32,
     /// "Today · 5 meetings, next in 12 min", in place of the folder's counts while the agenda is shown.
     agenda_text: Option<String>,
+    /// How it stands with the calendars, which counts while they are shown.
+    calendar: CalendarStanding,
+    /// "All contacts · 214" and how many changes to them wait, while the contacts are shown.
+    contacts: Option<(String, u32)>,
     /// "5 results for “budget”" and "Esc goes back to Inbox", while a search is shown.
     search_text: Option<(String, String)>,
+    /// "4 results for “planning”" and "Esc goes back to the week", while the events that were found stand over the calendar.
+    event_search_text: Option<(String, String)>,
     /// How many messages wait to go out, and how many of them need the user.
     outbox: (usize, usize),
+    /// How far mail from files is, while some is brought in.
+    import_text: String,
     /// The outbox is shown in place of the folder.
     outbox_shown: bool,
     /// How old my-mail is, when that is told.
@@ -58,13 +74,17 @@ pub(crate) struct StatusView {
     shown: Option<(&'static str, Option<AccountId>)>,
     /// What was said aloud last, and when.
     said: Option<(String, Instant)>,
+    /// That a move is looked into was said.
+    said_checking: bool,
 }
 
 /// One account's state, the most pressing first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Standing {
+pub(crate) enum Standing {
     /// Nothing else can be done about while there is no network.
     Offline,
+    /// The sign-ins of all of them can't be read (DESIGN §3.48).
+    Keyring,
     NeedsSignIn,
     Problem,
     Slow,
@@ -73,9 +93,58 @@ enum Standing {
     Synced,
 }
 
+/// What the bar takes of an event.
+#[derive(Debug, Clone)]
+pub(crate) enum News {
+    Mail(Box<Event>),
+    Calendar(calendar_standing::News),
+    Keyring(KeyringState),
+}
+
+impl News {
+    /// `None` when it says nothing of this.
+    pub(crate) fn of(event: &Event) -> Option<Self> {
+        match event {
+            Event::Accounts(_) | Event::Mail(MailEvent::Sync(_)) => {
+                Some(Self::Mail(Box::new(event.clone())))
+            }
+            Event::Calendar(event) => calendar_standing::News::of(event).map(Self::Calendar),
+            Event::Keyring(state) => Some(Self::Keyring(*state)),
+            _ => None,
+        }
+    }
+}
+
+/// Whose standing it is that the bar shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Of {
+    /// Where the user looks.
+    Calendar,
+    Mail,
+    /// A calendar its organisation keeps closed: nothing can be done here, so it hides nothing of the mail that is as pressing.
+    ClosedCalendar,
+}
+
 impl StatusView {
-    pub(crate) fn apply(&mut self, event: &Event) -> bool {
-        self.data.apply(event)
+    pub(crate) fn take(&mut self, news: News) -> bool {
+        match news {
+            News::Mail(event) => self.data.apply(&event),
+            News::Calendar(news) => {
+                self.calendar.take(news);
+                true
+            }
+            News::Keyring(state) => std::mem::replace(&mut self.keyring, state) != state,
+        }
+    }
+
+    /// The calendar stands in the place of mail, or doesn't.
+    pub(crate) fn set_calendar_shown(&mut self, shown: bool) {
+        self.calendar.set_shown(shown);
+    }
+
+    /// It is read what comes along with an event that is moved, or that is over.
+    pub(crate) fn set_checking(&mut self, checking: bool) {
+        self.calendar.set_checking(checking);
     }
 
     pub(crate) fn set_folder_text(&mut self, text: [String; 3]) {
@@ -107,6 +176,23 @@ impl StatusView {
         self.agenda_text = text;
     }
 
+    pub(crate) fn set_contacts(&mut self, contacts: Option<(String, u32)>) {
+        self.contacts = contacts;
+    }
+
+    /// The changes on their way: those to the contacts count where one sees them.
+    fn waiting(&self) -> u32 {
+        self.waiting.saturating_add(self.waiting_contacts())
+    }
+
+    fn waiting_contacts(&self) -> u32 {
+        self.contacts.as_ref().map_or(0, |(_, waiting)| *waiting)
+    }
+
+    pub(crate) fn set_event_search_text(&mut self, text: Option<(String, String)>) {
+        self.event_search_text = text;
+    }
+
     pub(crate) fn set_search_text(&mut self, text: Option<(String, String)>) {
         self.search_text = text;
     }
@@ -124,8 +210,51 @@ impl StatusView {
         self.age = months;
     }
 
+    /// True when that is another than before.
+    pub(crate) fn set_import_text(&mut self, text: String) -> bool {
+        let is_another = self.import_text != text;
+        self.import_text = text;
+        is_another
+    }
+
     pub(crate) fn set_link(&mut self, link: &str) {
         link.clone_into(&mut self.link);
+    }
+
+    /// The most pressing of how the accounts stand, whose standing it is, and which account.
+    fn worst(&self) -> Option<(Standing, Of, AccountId)> {
+        let mail = self
+            .data
+            .accounts()
+            .iter()
+            .filter_map(|account| Some((self.standing(account.id)?, Of::Mail, account.id)));
+        // One that was removed meanwhile has no name any more.
+        let calendars = self
+            .calendar
+            .accounts()
+            .filter(|(.., account)| self.data.account(*account).is_some())
+            .map(|(standing, is_closed, account)| {
+                let of = if is_closed {
+                    Of::ClosedCalendar
+                } else {
+                    Of::Calendar
+                };
+                (standing, of, account)
+            });
+        let worst = mail
+            .chain(calendars)
+            .min_by_key(|(standing, of, _)| (*standing, *of));
+        if self.keyring == KeyringState::Open {
+            return worst;
+        }
+        let keyring = (
+            Standing::Keyring,
+            Of::Mail,
+            self.data.accounts().first()?.id,
+        );
+        worst
+            .filter(|(standing, ..)| *standing == Standing::Offline)
+            .or(Some(keyring))
     }
 
     fn standing(&self, account: AccountId) -> Option<Standing> {
@@ -146,22 +275,20 @@ impl StatusView {
 
     /// What the bar shows at `now`, and what it says aloud.
     pub(crate) fn face(&mut self, now: Timestamp, clock: Instant) -> (Face, Option<String>) {
-        let worst = self
-            .data
-            .accounts()
-            .iter()
-            .filter_map(|account| Some((self.standing(account.id)?, account.id)))
-            .min_by_key(|(standing, _)| *standing);
         let age_text = self.age.map(age).unwrap_or_default();
-        let Some((standing, account)) = worst else {
+        let Some((standing, of, account)) = self.worst() else {
             self.shown = None;
             let face = Face {
+                import_text: self.import_text.clone(),
                 age_text,
                 ..Face::default()
             };
             return (face, None);
         };
-        let (state, text) = self.words(standing, account, now);
+        let (state, text) = match of {
+            Of::Mail => self.words(standing, account, now),
+            Of::Calendar | Of::ClosedCalendar => self.calendar_words(standing, account, now),
+        };
         let about = match standing {
             Standing::NeedsSignIn | Standing::Problem => Some(account),
             _ => None,
@@ -171,7 +298,13 @@ impl StatusView {
             text: text.clone(),
             folder_text: if !self.link.is_empty() {
                 self.link.clone()
+            } else if let Some((found, _)) = &self.event_search_text {
+                found.clone()
+            } else if !self.calendar.nothing().is_empty() {
+                self.calendar.nothing().to_owned()
             } else if let Some(text) = &self.agenda_text {
+                text.clone()
+            } else if let Some((text, _)) = &self.contacts {
                 text.clone()
             } else if let Some((found, _)) = &self.search_text {
                 found.clone()
@@ -182,15 +315,17 @@ impl StatusView {
             } else {
                 self.folder().to_owned()
             },
-            waiting_text: match standing {
-                _ if self.waiting == 0 => String::new(),
-                Standing::FirstLoad | Standing::Syncing | Standing::Synced => String::new(),
-                _ => format!("{} waiting", changes(self.waiting)),
-            },
+            waiting_text: self.waiting_text(standing),
             outbox_text: words::waiting(self.outbox.0, self.outbox.1),
-            hint: match &self.search_text {
+            import_text: self.import_text.clone(),
+            hint: match (&self.event_search_text, &self.search_text) {
+                (Some((_, hint)), _) => hint.clone(),
                 // From an opened result Esc goes back to the others.
-                Some((_, hint)) if self.agenda_text.is_none() && !self.opened => hint.clone(),
+                (None, Some((_, hint)))
+                    if self.agenda_text.is_none() && self.contacts.is_none() && !self.opened =>
+                {
+                    hint.clone()
+                }
                 _ => String::new(),
             },
             sign_in_account: if standing == Standing::NeedsSignIn {
@@ -200,6 +335,18 @@ impl StatusView {
             },
             age_text,
         };
+        // The user waits for this one. What it stands in place of is still so afterwards, and no news then.
+        if self.calendar.is_checking() {
+            let face = Face {
+                state: "syncing",
+                text: CHECKING.to_owned(),
+                sign_in_account: String::new(),
+                ..face
+            };
+            let is_news = !std::mem::replace(&mut self.said_checking, true);
+            return (face, is_news.then(|| CHECKING.to_owned()));
+        }
+        self.said_checking = false;
         let before = self.shown.replace((state, about));
         let changed = before != Some((state, about));
         // Being up to date is news only after something was wrong or loading.
@@ -224,6 +371,47 @@ impl StatusView {
         (face, Some(text))
     }
 
+    /// "3 changes waiting · 1 change not saved".
+    fn waiting_text(&self, standing: Standing) -> String {
+        let of_mail = match standing {
+            // The mail's are gone in a moment; those of the contacts are counted only when their server doesn't take them.
+            Standing::Synced => self.waiting_contacts(),
+            Standing::FirstLoad | Standing::Syncing => 0,
+            _ => self.waiting(),
+        };
+        // Those of the calendar are only counted while they can't be sent, whatever else goes on.
+        let waiting = match of_mail.saturating_add(self.calendar.held()) {
+            0 => None,
+            waiting => Some(format!("{} waiting", changes(waiting))),
+        };
+        let failed = match self.calendar.failed() {
+            0 => None,
+            failed => Some(format!("{} not saved", changes(failed))),
+        };
+        let parts: Vec<String> = waiting.into_iter().chain(failed).collect();
+        parts.join(" · ")
+    }
+
+    /// The same as [`Self::words`] for what the calendars of an account are the reason of.
+    fn calendar_words(
+        &self,
+        standing: Standing,
+        account: AccountId,
+        now: Timestamp,
+    ) -> (&'static str, String) {
+        let name = self.data.name(account);
+        match standing {
+            Standing::Problem => ("problem", self.calendar.problem(account, name)),
+            Standing::FirstLoad => ("first-load", self.calendar.first_load(account, name)),
+            Standing::Synced => ("synced", synced(self.calendar.synced_at(), now)),
+            Standing::Offline
+            | Standing::Keyring
+            | Standing::NeedsSignIn
+            | Standing::Slow
+            | Standing::Syncing => self.words(standing, account, now),
+        }
+    }
+
     fn words(
         &self,
         standing: Standing,
@@ -236,6 +424,14 @@ impl StatusView {
             Standing::Offline => (
                 "offline",
                 "Offline · changes are kept and sync when you're back".to_owned(),
+            ),
+            Standing::Keyring => (
+                "keyring",
+                if self.keyring == KeyringState::Missing {
+                    "No keyring on this computer".to_owned()
+                } else {
+                    "Unlock your system's keyring to update your mail".to_owned()
+                },
             ),
             Standing::NeedsSignIn => ("needs-sign-in", self.data.needs_words(account)),
             Standing::Problem => {
@@ -262,7 +458,7 @@ impl StatusView {
             Standing::FirstLoad => ("first-load", "Getting your mail…".to_owned()),
             Standing::Syncing => (
                 "syncing",
-                match self.waiting {
+                match self.waiting() {
                     0 => "Syncing…".to_owned(),
                     waiting => format!("Syncing {}…", changes(waiting)),
                 },
@@ -341,18 +537,25 @@ fn synced(at: Option<Timestamp>, now: Timestamp) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use my_mail_core::{AccountKind, AccountSummary, FirstLoad, SyncStatus};
 
     use super::super::mail_data::tests::{account, activity, sync};
     use super::super::when::tests::NOW;
     use super::*;
 
+    impl StatusView {
+        /// As the object does, with what it takes of the event.
+        pub(in crate::bridge) fn apply(&mut self, event: &Event) -> bool {
+            News::of(event).is_some_and(|news| self.take(news))
+        }
+    }
+
     fn at(back: i64) -> Timestamp {
         Timestamp::from_unix_millis(NOW - back)
     }
 
-    fn two() -> (StatusView, AccountSummary, AccountSummary) {
+    pub(in crate::bridge) fn two() -> (StatusView, AccountSummary, AccountSummary) {
         let work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
         let home = account(AccountKind::Personal, "alex@example.org");
         let mut view = StatusView::default();
@@ -368,7 +571,7 @@ mod tests {
         (view, work, home)
     }
 
-    fn face(view: &mut StatusView) -> Face {
+    pub(in crate::bridge) fn face(view: &mut StatusView) -> Face {
         view.face(at(0), Instant::now()).0
     }
 
@@ -449,6 +652,51 @@ mod tests {
     }
 
     #[test]
+    fn a_keyring_that_is_not_open_is_said_for_all_accounts() {
+        let (mut view, work, home) = two();
+        let locked = "Unlock your system's keyring to update your mail";
+        // Also before anything is known of the accounts.
+        assert!(view.apply(&Event::Keyring(KeyringState::Locked)));
+        assert!(
+            !view.apply(&Event::Keyring(KeyringState::Locked)),
+            "no news"
+        );
+        let (shown, said) = view.face(at(0), Instant::now());
+        assert_eq!((shown.state, shown.text.as_str()), ("keyring", locked));
+        assert_eq!(said.as_deref(), Some(locked));
+        let problem = activity(Activity::Problem {
+            kind: ProblemKind::KeyringLocked,
+            details: String::new(),
+            retry_at: Some(at(-MINUTE)),
+        });
+        view.apply(&sync(&work, problem));
+        view.apply(&sync(&home, activity(Activity::NeedsSignIn)));
+        view.set_waiting(2);
+        let (shown, said) = view.face(at(0), Instant::now());
+        assert_eq!((shown.text.as_str(), said), (locked, None), "said once");
+        assert_eq!(shown.waiting_text, "2 changes waiting");
+        assert_eq!(shown.sign_in_account, "", "one thing after the other");
+        view.apply(&Event::Keyring(KeyringState::StillLocked));
+        assert_eq!(face(&mut view).text, locked);
+        view.apply(&Event::Keyring(KeyringState::NewVersion));
+        assert_eq!(face(&mut view).text, locked);
+        view.apply(&Event::Keyring(KeyringState::Missing));
+        assert_eq!(face(&mut view).text, "No keyring on this computer");
+        // Without a network an open keyring wouldn't help either.
+        view.apply(&sync(&home, activity(Activity::Offline { retry_at: None })));
+        assert_eq!(face(&mut view).state, "offline");
+        view.apply(&sync(&home, activity(Activity::UpToDate)));
+        view.apply(&sync(&work, activity(Activity::UpToDate)));
+        assert_eq!(face(&mut view).state, "keyring");
+        view.apply(&Event::Keyring(KeyringState::Open));
+        assert_eq!(face(&mut view).state, "synced");
+        // The last account left: nobody's mail waits for it.
+        view.apply(&Event::Keyring(KeyringState::Locked));
+        view.apply(&Event::Accounts(Vec::new()));
+        assert_eq!(face(&mut view).text, "");
+    }
+
+    #[test]
     fn one_pane_has_short_words() {
         let (mut view, work, _) = two();
         view.apply(&sync(&work, activity(Activity::UpToDate)));
@@ -479,6 +727,39 @@ mod tests {
             face(&mut view).folder_text,
             "Inbox · 214 messages, 7 unread"
         );
+    }
+
+    #[test]
+    fn what_is_brought_in_is_told_when_it_changes() {
+        let mut view = StatusView::default();
+        let text = || "Bringing in mail · 38%".to_owned();
+        assert!(view.set_import_text(text()));
+        assert!(!view.set_import_text(text()), "nothing new");
+        assert!(view.set_import_text(String::new()));
+    }
+
+    #[test]
+    fn the_contacts_say_how_many_there_are_and_what_waits() {
+        let (mut view, work, home) = two();
+        for account in [&work, &home] {
+            view.apply(&sync(account, activity(Activity::UpToDate)));
+        }
+        view.set_contacts(Some(("All contacts · 214".to_owned(), 0)));
+        let shown = face(&mut view);
+        assert_eq!(shown.folder_text, "All contacts · 214");
+        assert_eq!(shown.state, "synced");
+        view.set_contacts(Some(("All contacts · 214".to_owned(), 2)));
+        assert_eq!(face(&mut view).waiting_text, "2 changes waiting");
+        view.apply(&sync(&home, activity(Activity::Syncing)));
+        assert_eq!(face(&mut view).text, "Syncing 2 changes…");
+        view.apply(&sync(&home, activity(Activity::UpToDate)));
+        // Mail says only what waits of its own.
+        view.set_contacts(None);
+        assert_eq!(
+            face(&mut view).folder_text,
+            "Inbox · 214 messages, 7 unread"
+        );
+        assert_eq!(face(&mut view).state, "synced");
     }
 
     #[test]
@@ -524,6 +805,26 @@ mod tests {
         let shown = face(&mut view);
         assert_eq!(shown.folder_text, "Inbox · 214 messages, 7 unread");
         assert_eq!(shown.hint, "");
+    }
+
+    #[test]
+    fn a_search_among_the_events_speaks_over_the_calendar() {
+        let (mut view, work, _) = two();
+        view.apply(&sync(&work, activity(Activity::UpToDate)));
+        view.set_agenda_text(Some("Today · 5 meetings".to_owned()));
+        let found = ("4 results for “planning”", "Esc goes back to the week");
+        view.set_event_search_text(Some((found.0.to_owned(), found.1.to_owned())));
+        let shown = face(&mut view);
+        assert_eq!((shown.folder_text.as_str(), shown.hint.as_str()), found);
+        // The message that is open behind the calendar has no say.
+        view.set_room(true, true);
+        assert_eq!(face(&mut view).hint, found.1);
+        view.set_event_search_text(None);
+        let shown = face(&mut view);
+        assert_eq!(
+            (shown.folder_text.as_str(), shown.hint.as_str()),
+            ("Today · 5 meetings", "")
+        );
     }
 
     #[test]

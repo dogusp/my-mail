@@ -116,6 +116,7 @@ fn message(random: &mut Random, prefix: &str, number: u64, me: &Mailbox) -> Remo
             Classification::Focused
         },
         size: Some(1000 + random.below(5_000_000)),
+        protection: None,
     }
 }
 

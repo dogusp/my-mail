@@ -8,11 +8,11 @@ use std::collections::BTreeSet;
 
 use my_mail_model::{
     ContactCall, ContactNews, ContactOutcome, ContactRecord, ContactSaved, ContactWish,
-    ContactWork, GroupRecord, ItemChangeId, Kept, StoredContact,
+    ContactWork, GroupRecord, ItemChangeId, Kept, StoredContact, Timestamp,
 };
 
 use super::cases::break_files;
-use super::world::{Kind, World, card, id, moment, page};
+use super::world::{Kind, LATER, World, card, id, moment, page};
 use crate::calendars::changes::MOST_TRIES;
 use crate::{
     AskedItem, ItemCall, ItemEnd, ItemOutcome, ItemState, ItemsAdded, NewItemChange, WaitingItem,
@@ -102,6 +102,8 @@ struct Course {
     /// The user took it back or let it go.
     is_dropped: bool,
     texts: u32,
+    /// When the change is asked for and answered.
+    now: i64,
 }
 
 impl Course {
@@ -141,6 +143,7 @@ impl Course {
             is_handed_out: false,
             is_dropped: false,
             texts: 0,
+            now: LATE,
         }
     }
 
@@ -167,6 +170,8 @@ impl Course {
         self.world.store.drop_loose_contents().await.unwrap();
         (self.is_done, self.is_handed_out, self.is_dropped) = (false, false, false);
         self.times = 0;
+        // The end of the way before was later. With its time no standing would ever be the same as another one, and none left out.
+        self.now = LATE;
         self.read().await;
         let change = NewItemChange {
             account: self.world.accounts[0],
@@ -219,9 +224,13 @@ impl Course {
     }
 
     async fn read(&mut self) {
+        self.read_at(moment(1)).await;
+    }
+
+    async fn read_at(&mut self, now: Timestamp) {
         let news = page(self.news(), "d0".to_owned(), false, false);
         let place = self.world.store.contact_places().await.unwrap()[0].id;
-        let put = self.world.store.apply_contact_page(place, news, moment(1));
+        let put = self.world.store.apply_contact_page(place, news, now);
         assert!(put.await.unwrap());
     }
 
@@ -235,11 +244,14 @@ impl Course {
     async fn hand_out(&mut self) -> Option<(ItemChangeId, AskedItem)> {
         let store = self.world.store.clone();
         let due = store
-            .contact_changes_to_ask(moment(LATE))
+            .contact_changes_to_ask(moment(self.now))
             .await
             .unwrap()
             .pop()?;
-        let asked = store.ask_item_change(due.id, moment(LATE)).await.unwrap()?;
+        let asked = store
+            .ask_item_change(due.id, moment(self.now))
+            .await
+            .unwrap()?;
         let is_new = !self.is_handed_out;
         assert_eq!(asked.last_at.is_none(), is_new, "asked as something new");
         assert_eq!(due.is_open, !is_new);
@@ -308,7 +320,7 @@ impl Course {
                 }
             };
             let outcome = ItemOutcome::Contact(outcome);
-            let end = store.item_change_done(change, outcome, None, moment(LATE));
+            let end = store.item_change_done(change, outcome, None, moment(self.now));
             assert_ne!(end.await.unwrap(), ItemEnd::Unknown);
             break;
         }
@@ -368,7 +380,9 @@ impl Course {
                 self.replace(true).await;
             }
             self.ask(Then::Done).await;
-            self.read().await;
+            // A deletion of what is not there waits for a list that is late enough to name another id.
+            self.now += LATER;
+            self.read_at(moment(self.now)).await;
         }
         assert_eq!(self.waiting().await, None, "it never ends");
         assert!(self.is_dropped || self.is_done);
@@ -413,7 +427,14 @@ impl Course {
                 [],
                 |row| row.get(0),
             )?;
-            Ok(format!("{texts:?} {changes:?} {there:?}"))
+            // How a deletion goes on depends on these.
+            let since: Vec<String> = db.all(
+                "SELECT json_array(remote_id, at) FROM contact_deletions UNION ALL \
+                 SELECT json_array(remote_id, synced_at) FROM contact_places ORDER BY 1",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(format!("{texts:?} {changes:?} {there:?} {since:?}"))
         });
         let kept = rows.await.unwrap();
         let known = (
@@ -451,7 +472,12 @@ async fn go_through(what: What) {
         }
         ways = next;
     }
-    assert!(seen.len() > 20, "{what:?}: only {}", seen.len());
+    // Fewer, and something was not gone through; many more, and equal ones are not known as such any more: it would take hours.
+    assert!(
+        (20..2_000).contains(&seen.len()),
+        "{what:?}: {}",
+        seen.len()
+    );
 }
 
 #[tokio::test]

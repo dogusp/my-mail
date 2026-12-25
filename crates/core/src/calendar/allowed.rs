@@ -124,6 +124,20 @@ pub struct Allowed {
 }
 
 impl Allowed {
+    /// Once it is over: its organiser has no use for another time any more.
+    #[must_use]
+    pub(super) const fn once_over(self) -> Self {
+        let times = match self.times {
+            Times::Propose => Times::Nothing,
+            times => times,
+        };
+        Self {
+            times,
+            proposes: false,
+            ..self
+        }
+    }
+
     const fn nothing(why: Option<NotNow>) -> Self {
         Self {
             edits: Edits::Nothing,
@@ -313,6 +327,8 @@ mod tests {
             ..THEIRS
         });
         assert_eq!((fixed.times, fixed.proposes), (Times::Nothing, false));
+        assert_eq!(theirs.once_over(), fixed);
+        assert_eq!(of(MINE).once_over(), of(MINE));
         let cannot = CalendarAbilities {
             propose_time: false,
             ..can()

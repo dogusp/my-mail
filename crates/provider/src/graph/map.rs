@@ -143,6 +143,7 @@ pub(super) fn message(record: &MessageRecord) -> Option<RemoteMessage> {
         classification: classification(record.inference),
         // Graph's message resource has no size.
         size: None,
+        protection: None,
     })
 }
 

@@ -4,7 +4,7 @@
 use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QByteArray, QString, QStringList};
+use cxx_qt_lib::{QByteArray, QString, QStringList, QVariant};
 use my_mail_core::Timestamp;
 use my_mail_core::writing::ComposeId;
 
@@ -12,10 +12,10 @@ use super::compose::{draft_of, run};
 use super::desktop::parent_window;
 use super::editor::{clipboard_picture, files_on_clipboard};
 use super::hub;
-use super::values::show_face;
+use super::values::{ToQt, list, object, show_face, text};
 use super::when::Calendar;
-use super::writing_desk::{self as desk, Desk, Face, Part, Signal};
-use super::writing_text::field;
+use super::writing_desk::{self as desk, Desk, Face, HiddenAct, HiddenNames, Part, Signal};
+use super::writing_text::{HiddenBar, field};
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -29,6 +29,9 @@ pub mod qobject {
         include!("cxx-qt-lib/qstringlist.h");
         /// Qt's list of strings.
         type QStringList = cxx_qt_lib::QStringList;
+        include!("cxx-qt-lib/qvariant.h");
+        /// Any value.
+        type QVariant = cxx_qt_lib::QVariant;
     }
 
     #[auto_cxx_name]
@@ -64,6 +67,8 @@ pub mod qobject {
         #[qproperty(QString, ask_text, READ, NOTIFY)]
         #[qproperty(QString, ask_action, READ, NOTIFY)]
         #[qproperty(QString, close_question, READ, NOTIFY)]
+        #[qproperty(QVariant, hidden_bar, READ, NOTIFY)]
+        #[qproperty(QVariant, hidden_people, READ, NOTIFY)]
         type Draft = super::DraftRust;
 
         /// Which draft it is.
@@ -98,6 +103,18 @@ pub mod qobject {
         /// A picture of the texts, by name; `place` puts it at the cursor.
         #[qsignal]
         fn picture_ready(self: Pin<&mut Draft>, name: QString, bytes: QByteArray, place: bool);
+
+        /// Send stopped: the bar about people in the Bcc of a file has to be answered first.
+        #[qsignal]
+        fn hidden_wanted(self: Pin<&mut Draft>);
+
+        /// Who they are is in `hidden_people` now, as was asked.
+        #[qsignal]
+        fn hidden_people_wanted(self: Pin<&mut Draft>);
+
+        /// What the bar about them can do: `take`, `leave`, `remove`, or `show` who they are.
+        #[qinvokable]
+        fn act_on_hidden(self: Pin<&mut Draft>, act: &QString);
 
         /// The subject was typed.
         #[qinvokable]
@@ -218,8 +235,42 @@ pub struct DraftRust {
     ask_text: QString,
     ask_action: QString,
     close_question: QString,
+    hidden_bar: QVariant,
+    hidden_people: QVariant,
     of: Option<ComposeId>,
     face: Face,
+}
+
+impl ToQt for HiddenBar {
+    type Qt = QVariant;
+
+    /// Every part is there always.
+    fn to_qt(&self) -> QVariant {
+        object([
+            ("lead", text(self.lead)),
+            ("before", text(&self.before)),
+            ("who", text(&self.who)),
+            ("after", text(self.after)),
+            ("text", text(self.text)),
+            ("take", text(self.take)),
+            ("leave", text(self.leave)),
+            ("remove", text(self.remove)),
+        ])
+    }
+}
+
+impl ToQt for HiddenNames {
+    type Qt = QVariant;
+
+    /// `[{title, people: [{name, address}]}]`.
+    fn to_qt(&self) -> QVariant {
+        list(self.0.iter().map(|(title, people)| {
+            let people = people
+                .iter()
+                .map(|(name, address)| object([("name", text(name)), ("address", text(address))]));
+            object([("title", text(title)), ("people", list(people))])
+        }))
+    }
 }
 
 impl cxx_qt::Initialize for qobject::Draft {
@@ -307,6 +358,8 @@ impl qobject::Draft {
             ask_action => ask_action_changed,
             ask_kind => ask_kind_changed,
             close_question => close_question_changed,
+            hidden_bar => hidden_bar_changed,
+            hidden_people => hidden_people_changed,
         });
         if before.save_state != next.save_state {
             tracing::debug!(state = next.save_state, "draft state shown");
@@ -345,6 +398,14 @@ impl qobject::Draft {
                 self.content_replaced(QString::from(part.name()));
             }
             Signal::Wanted => self.content_wanted(),
+            // For `DraftProtection`.
+            Signal::Bar => {}
+            Signal::Hidden => self.hidden_wanted(),
+            Signal::HiddenPeople => {
+                // The signal may come before what it speaks of was shown.
+                self.as_mut().refresh();
+                self.hidden_people_wanted();
+            }
             Signal::Mention(words) => self.mention_found(QString::from(words)),
             Signal::Picture(name, bytes, place) => {
                 self.picture_ready(QString::from(name), QByteArray::from(&**bytes), *place);
@@ -414,6 +475,12 @@ impl qobject::Draft {
     fn answer_ask(mut self: Pin<&mut Self>, anyway: bool) {
         if self.as_mut().change(|desk, id| desk.answer_ask(id, anyway)) {
             self.attach_files();
+        }
+    }
+
+    fn act_on_hidden(self: Pin<&mut Self>, act: &QString) {
+        if let Some(act) = HiddenAct::of(&act.to_string()) {
+            self.change(|desk, id| desk.act_on_hidden(id, act));
         }
     }
 

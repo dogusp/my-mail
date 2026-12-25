@@ -342,6 +342,7 @@ async fn a_new_password_starts_the_mail_again() {
     assert!(world.bench.list().await[0].needs_sign_in);
 
     world.bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account,
         window: ParentWindow::none(),
     });

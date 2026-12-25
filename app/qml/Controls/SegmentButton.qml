@@ -15,6 +15,8 @@ T.Button {
 
     // One of several that can be on, each with an outline.
     property bool outlined: false
+    // Its sign alone; the word is in the tooltip then.
+    property bool signOnly: false
 
     // In a contrast theme the pale fill and the accent's line are those of the ones that are off.
     readonly property bool lit: Theme.contrast && outlined && current && enabled
@@ -25,8 +27,8 @@ T.Button {
 
     implicitWidth: implicitContentWidth + leftPadding + rightPadding
     implicitHeight: Theme.control
-    leftPadding: Theme.space10
-    rightPadding: Theme.space10
+    leftPadding: signOnly ? Theme.space8 : Theme.space10
+    rightPadding: leftPadding
     topPadding: 0
     bottomPadding: 0
     spacing: Theme.space6
@@ -47,6 +49,7 @@ T.Button {
 
         Text {
             anchors.verticalCenter: parent.verticalCenter
+            visible: !control.signOnly
             text: control.text
             textFormat: Text.PlainText
             font: control.font
@@ -74,6 +77,12 @@ T.Button {
             shown: control.visualFocus
             targetRadius: Theme.radiusControl
         }
+    }
+
+    ToolTip {
+        objectName: "segmentToolTip"
+        visible: control.signOnly && (control.hovered || control.visualFocus) && !control.down
+        text: control.shortcut.length > 0 ? control.text + " (" + Session.shownKeys(control.shortcut) + ")" : control.text
     }
 
     Keys.onReturnPressed: (event) => { control.animateClick(); event.accepted = true }

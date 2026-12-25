@@ -211,7 +211,7 @@ fn a_pass_from_the_start_deletes_nothing_and_has_the_rest_asked_for() {
     for one in all {
         assert_eq!(bench.shown_in(one), Some(bench.inbox), "{one}");
     }
-    let Some(Work::Ask(mut ids)) = bench.work() else {
+    let Some(Work::Check(mut ids)) = bench.work() else {
         panic!("they are asked for");
     };
     ids.sort();
@@ -249,7 +249,7 @@ fn what_was_answered_before_a_pass_named_it_is_in_doubt_after_it() {
         .collect();
     bench.db(|db| queue::sent(db, &report, None, NOW, &mut crate::Touched::default()));
     assert!(bench.page(vec![], done("2")).asks);
-    let Some(Work::Ask(mut ids)) = bench.work() else {
+    let Some(Work::Check(mut ids)) = bench.work() else {
         panic!("they are asked for");
     };
     ids.sort();
@@ -391,6 +391,45 @@ fn what_the_user_deleted_for_good_is_not_missed() {
     // The server says that it is gone: nobody has to delete it any more.
     bench.page(vec![MailboxChange::Remove(id("a"))], done("3"));
     assert_eq!(bench.work(), None);
+}
+
+/// At Gmail over IMAP it goes into the bin first, and out of it then. That it left its folder says no more than that my-mail began.
+#[test]
+fn a_deletion_that_was_begun_is_not_ended_by_a_page() {
+    let mut bench = Bench::new();
+    bench.page(vec![upsert("a", "in")], done("1"));
+    let chosen = Chosen::Messages(vec![bench.number("a").unwrap()]);
+    let asked = bench.db(|db| act(db, &chosen, &MailAction::DeleteForever, NOW));
+    bench.db(|db| crate::actions::delete_forever(db, &asked.ask.unwrap()));
+    let account = bench.account;
+    let begun = |bench: &mut Bench| {
+        let begun = bench.db(|db| crate::actions::begun::begun(db, account, vec![id("a")]));
+        begun.get(&id("a")).cloned()
+    };
+    assert_eq!(begun(&mut bench), None);
+    let note = |server_id: &str| (id(server_id), "into the bin".to_owned());
+    // One that is not here: then nothing is noted of the other either.
+    let notes = [note("a"), note("b")];
+    assert!(!bench.db(|db| crate::actions::begun::begin(db, account, &notes)));
+    assert_eq!(begun(&mut bench), None);
+    assert!(bench.db(|db| crate::actions::begun::begin(db, account, &notes[..1])));
+    assert_eq!(begun(&mut bench).as_deref(), Some("into the bin"));
+
+    bench.page(vec![MailboxChange::Remove(id("a"))], done("2"));
+    let Some(Work::Deletions(work)) = bench.work() else {
+        panic!("it is taken for done");
+    };
+    assert_eq!(work[0].server_id, id("a"));
+    let facts = work[0].facts.as_ref().unwrap();
+    assert_eq!(facts.internet_id.as_str(), "m@example.com");
+    assert_eq!(begun(&mut bench).as_deref(), Some("into the bin"));
+    // Who carried it out says when it is over, and the note goes with it.
+    let touched = &mut crate::Touched::default();
+    let gone = queue::DeletionResult::Gone;
+    bench.db(|db| queue::deleted(db, account, &id("a"), &gone, NOW, touched));
+    assert_eq!(bench.work(), None);
+    assert_eq!(begun(&mut bench), None);
+    assert_eq!(bench.count("message_deletions"), 0);
 }
 
 /// The history told of it before, and does not again.

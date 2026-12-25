@@ -287,6 +287,33 @@ impl<T: AccessTokens> CalendarClient<T> {
         })
     }
 
+    /// Whether anything is in a calendar, whenever it is.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GoogleError`].
+    pub async fn has_events(&self, calendar: &CalendarId) -> Result<bool, GoogleError> {
+        let ask = |page: Option<String>| {
+            let mut request = self
+                .events(Method::GET, calendar, [])
+                .query("showDeleted", "false")
+                .query("maxResults", PAGE);
+            if let Some(page) = page {
+                request = request.query("pageToken", &page);
+            }
+            self.json(request)
+        };
+        let mut is_any = false;
+        all_pages(Service::Calendar, ask, |page| {
+            // Meetings of a deleted series that did not take place are still listed.
+            let mut there = take_list(Service::Calendar, page, "items")?.into_iter();
+            is_any |= there.any(|event| event["status"] != "cancelled");
+            Ok(())
+        })
+        .await?;
+        Ok(is_any)
+    }
+
     /// Everything of a calendar that is known by `uid` everywhere: an event, or a series with those of its meetings that
     /// differ from it or do not take place. Entries that do not say what they are about are left out.
     ///

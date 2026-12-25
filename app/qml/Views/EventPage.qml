@@ -20,14 +20,28 @@ FocusScope {
     readonly property bool shown: details.state === "event"
     readonly property real sideWidth: parted ? Theme.scaled(Theme.eventAsideWidth) : 0
 
+    // Whether the name of somebody invited opens the small card (DESIGN §3.38).
+    property bool opensPeople: false
+    signal personRequested(string address, string name, Item place, Item asker, bool byKeyboard)
     signal menuRequested(string id, Item button, bool byKeyboard)
+    // Another time was asked for here, before the core hears of it.
+    signal proposeAsked()
+
+    function act(id: string) {
+        if (id === "propose")
+            proposeAsked()
+        details.act(id)
+    }
     signal backRequested()
 
     // What was pressed last: a question about it opens there.
     property Item lastButton: null
     property bool lastByKeyboard: false
 
+    // The first button may answer the organiser, and the bar's may delete: neither takes a press that was meant for what was before.
     function focusPage(reason: int) {
+        if (shown)
+            (actions.firstHold ?? toolbar.stopHold)?.rest()
         (shown ? actions.first ?? toolbar.stop ?? scroller : restingPlace).forceActiveFocus(reason)
     }
 
@@ -73,7 +87,8 @@ FocusScope {
         textStyle: Label.Lg
         weight: Theme.weightMedium
         text: page.details.state === "gone" ? "This meeting isn't in your calendar any more."
-                                            : "Select a meeting to see its details"
+             // In its own window nothing can be selected: the event is only on its way.
+             : page.aside ? "" : "Select a meeting to see its details"
     }
 
     IconButton {
@@ -114,7 +129,7 @@ FocusScope {
             if (id === "more" || id === "categories")
                 page.menuRequested(id, button, byKeyboard)
             else
-                page.details.act(id)
+                page.act(id)
         }
 
         Rectangle {
@@ -215,7 +230,7 @@ FocusScope {
             width: parent.width
             notice: page.details.notice
             onPane: !page.aside
-            onChosen: (id) => page.details.act(id)
+            onChosen: (id) => page.act(id)
         }
         AnyScriptLabel {
             objectName: "eventPageTitle"
@@ -246,12 +261,12 @@ FocusScope {
             width: parent.width
             size: Button.Regular
             actions: page.details.actions
-            onChosen: (id) => page.details.act(id)
+            onChosen: (id) => page.act(id)
         }
         CalendarProposal {
             width: Math.min(parent.width, Theme.scaled(Theme.quickLookWidth))
             proposal: page.details.proposal
-            onChosen: (id) => page.details.act(id)
+            onChosen: (id) => page.act(id)
         }
         Loader {
             width: parent.width
@@ -278,15 +293,19 @@ FocusScope {
             Repeater {
                 model: page.details.files
 
-                EventFile {
+                ReadingAttachment {
                     required property int index
                     required property var modelData
 
                     objectName: "eventFile" + index
+                    width: Math.min(implicitWidth, parent.width)
                     name: modelData.name
                     note: modelData.note
-                    onOpened: page.details.openFile(index)
-                    onSaved: page.details.saveFile(index)
+                    status: modelData.status
+                    progress: modelData.progress
+                    onOpenRequested: page.details.openFile(index)
+                    onSaveRequested: page.details.saveFile(index)
+                    onRetryRequested: page.details.retryFile(index)
                 }
             }
         }
@@ -345,6 +364,8 @@ FocusScope {
         EventPeople {
             objectName: "eventPeople"
             details: page.details
+            opensPeople: page.opensPeople
+            onPersonRequested: (address, name, place, asker, byKeyboard) => page.personRequested(address, name, place, asker, byKeyboard)
         }
     }
     Component {

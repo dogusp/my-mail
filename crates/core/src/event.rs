@@ -5,12 +5,15 @@ use tokio::sync::mpsc;
 
 use crate::accounts::{
     AccountPage, AccountPermissions, AccountSummary, AccountsProblem, AddingState, Beside,
-    KeyringState, RemovalFacts, SignInState,
+    KeyringState, RemovalFacts, SignInAttempt, SignInState,
 };
 use crate::agenda::AgendaEvent;
 use crate::app::AppEvent;
 use crate::calendar::CalendarEvent;
 use crate::chooser::Chosen;
+use crate::contacts::ContactsEvent;
+use crate::export::ExportEvent;
+use crate::import::ImportEvent;
 use crate::keys::KeysEvent;
 use crate::mail::MailEvent;
 use crate::notify::NotifyEvent;
@@ -45,7 +48,12 @@ pub enum Event {
     Accounts(Vec<AccountSummary>),
     /// Where the sign-in in progress is (`docs/DESIGN.md` §3.3, the states of the sign-in
     /// card).
-    SignIn(SignInState),
+    SignIn {
+        /// Which sign-in: the number it was started with.
+        attempt: SignInAttempt,
+        /// Where it is.
+        state: SignInState,
+    },
     /// Which card of adding an account by its address is shown
     /// ([`Command::Adding`](crate::Command::Adding)).
     Adding(AddingState),
@@ -80,7 +88,8 @@ pub enum Event {
     /// An action on an account failed; the list is as the database has it.
     AccountsProblem(AccountsProblem),
     /// Whether the accounts' sign-ins can be read. It is [`KeyringState::Open`] until this says otherwise, and every
-    /// [`Command::UnlockKeyring`](crate::Command::UnlockKeyring) is answered with it, also when nothing changed.
+    /// [`Command::UnlockKeyring`](crate::Command::UnlockKeyring) is answered with it, also when nothing changed. As long as they can't be,
+    /// [`Command::QueryAccounts`](crate::Command::QueryAccounts) is too.
     Keyring(KeyringState),
     /// The settings changed, or were asked for
     /// ([`Command::QuerySettings`](crate::Command::QuerySettings)). Those at start are
@@ -102,6 +111,8 @@ pub enum Event {
     Agenda(AgendaEvent),
     /// What the calendar's open view shows.
     Calendar(CalendarEvent),
+    /// Something about the contacts.
+    Contacts(ContactsEvent),
     /// The application itself: how it starts, mail links, the first days.
     App(AppEvent),
     /// The room mail takes on this computer.
@@ -110,6 +121,10 @@ pub enum Event {
     Replies(RepliesEvent),
     /// The rules for new mail.
     Rules(RulesEvent),
+    /// Something about old mail that is brought in from files.
+    Import(ImportEvent),
+    /// Something about saving mail as files.
+    Export(ExportEvent),
     /// Something about the mails being written, the outbox or the signatures.
     Writing(WritingEvent),
     /// The user did something with a notification.
@@ -130,7 +145,7 @@ impl Event {
             Self::QuitRequested(_) => "QuitRequested",
             Self::Appearance(_) => "Appearance",
             Self::Accounts(_) => "Accounts",
-            Self::SignIn(_) => "SignIn",
+            Self::SignIn { .. } => "SignIn",
             Self::Adding(_) => "Adding",
             Self::Beside(_) => "Beside",
             Self::Permissions(_) => "Permissions",
@@ -146,10 +161,13 @@ impl Event {
             Self::Reading(event) => event.kind(),
             Self::Agenda(event) => event.kind(),
             Self::Calendar(event) => event.kind(),
+            Self::Contacts(event) => event.kind(),
             Self::App(event) => event.kind(),
             Self::Storage(event) => event.kind(),
             Self::Replies(event) => event.kind(),
             Self::Rules(event) => event.kind(),
+            Self::Import(event) => event.kind(),
+            Self::Export(event) => event.kind(),
             Self::Writing(event) => event.kind(),
             Self::Notify(event) => event.kind(),
             Self::Search(event) => event.kind(),
@@ -264,7 +282,11 @@ mod tests {
             "Appearance"
         );
         assert_eq!(Event::Accounts(Vec::new()).kind(), "Accounts");
-        assert_eq!(Event::SignIn(crate::SignInState::Idle).kind(), "SignIn");
+        let sign_in = Event::SignIn {
+            attempt: SignInAttempt::default(),
+            state: SignInState::Idle,
+        };
+        assert_eq!(sign_in.kind(), "SignIn");
     }
 
     #[test]

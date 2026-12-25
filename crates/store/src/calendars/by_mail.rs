@@ -69,7 +69,7 @@ impl std::fmt::Debug for MeetingByMail {
 }
 
 /// What stands in the tables for a `UID`; `None` for an empty one, which names nothing.
-pub(super) fn hash_of(uid: &str) -> Option<Vec<u8>> {
+pub(crate) fn hash_of(uid: &str) -> Option<Vec<u8>> {
     (!uid.is_empty()).then(|| rows::print_of(&[Some(uid)]))
 }
 

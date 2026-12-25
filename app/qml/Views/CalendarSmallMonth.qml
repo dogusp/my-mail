@@ -15,7 +15,15 @@ FocusScope {
     required property var month
 
     // It was chosen: the pane closes where it lies over the grid.
-    signal chosen()
+    signal chosen(bool byKeyboard)
+
+    // The lines of it that the keyboard is on, for a pane that is too low for all of them.
+    readonly property real focusTop: grid.activeFocus ? grid.y + (1 + Math.floor(month.cursor / 7)) * Theme.smallMonthRow : 0
+    readonly property real focusBottom: grid.activeFocus ? focusTop + Theme.smallMonthRow : grid.y
+
+    function focusDays(reason: int) {
+        grid.forceActiveFocus(reason)
+    }
 
     readonly property bool numbered: month.weeks.length > 0
     readonly property int columns: numbered ? 8 : 7
@@ -193,7 +201,7 @@ FocusScope {
                             onTapped: {
                                 grid.forceActiveFocus(Qt.MouseFocusReason)
                                 grid.focusReason = Qt.MouseFocusReason
-                                small.choose(day.index)
+                                small.choose(day.index, false)
                             }
                         }
 
@@ -203,7 +211,7 @@ FocusScope {
                         Accessible.selected: modelData.shown
                         Accessible.focusable: true
                         Accessible.focused: atCursor && grid.activeFocus
-                        Accessible.onPressAction: small.choose(index)
+                        Accessible.onPressAction: small.choose(index, false)
                     }
                 }
             }
@@ -223,7 +231,7 @@ FocusScope {
                 else if (event.key === Qt.Key_PageDown)
                     small.month.goMonth(1)
                 else if ([Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space].includes(event.key))
-                    small.choose(small.month.cursor)
+                    small.choose(small.month.cursor, true)
                 else
                     return
                 event.accepted = true
@@ -235,16 +243,17 @@ FocusScope {
         }
     }
 
-    function choose(cell: int) {
+    function choose(cell: int, byKeyboard: bool) {
         month.choose(cell)
-        chosen()
+        chosen(byKeyboard)
     }
 
     Connections {
         target: small.month
 
         function onAnnouncement(text: string) {
-            if (grid.activeFocus)
+            // Also on the arrows beside the title.
+            if (small.activeFocus)
                 grid.Accessible.announce(text)
         }
     }

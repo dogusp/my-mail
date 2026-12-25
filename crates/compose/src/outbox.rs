@@ -144,9 +144,34 @@ pub enum FailureReason {
     /// It was thrown away on another device. Only the user can say that it goes all the same.
     #[error("it was deleted on another device")]
     DeletedElsewhere,
+    /// Its draft is not at the server any more, which does not say whether another device sent or deleted it. Only the user can say that
+    /// it goes all the same.
+    #[error("its draft is no longer on the server")]
+    GoneFromServer,
     /// What is there to be sent is not what the user agreed to. That is a fault of ours, and nothing goes.
     #[error("it is not what the user agreed to send")]
     NotAsAgreed,
+    /// It is to be signed or encrypted, and the system's credential store with the passphrase of our key is locked. It goes by itself later.
+    #[error("the credential store is locked")]
+    KeyringLocked,
+    /// The same, and there is no credential store.
+    #[error("there is no credential store")]
+    NoKeyring,
+    /// The same, and the user keeps the passphrase of the key.
+    #[error("the key is locked")]
+    KeyLocked,
+    /// Our key can't be unlocked at all, or there is none any more.
+    #[error("the key can't be used")]
+    KeyUnusable,
+    /// Our key ended or was withdrawn.
+    #[error("the key is over")]
+    KeyOver,
+    /// Somebody it goes to has no key any more that it could be encrypted with.
+    #[error("somebody has no key")]
+    RecipientKey,
+    /// Encryption doesn't work on this computer.
+    #[error("encryption doesn't work here")]
+    NoEncryption,
 }
 
 /// Where a message is on its way.

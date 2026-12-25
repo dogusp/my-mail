@@ -1,15 +1,17 @@
 //! `MeetingProposal`: the QML singleton behind "Propose a new time" (ARCHITECTURE §9.6, DESIGN §3.13).
-//! What it shows is worked out in `meeting_proposal_view.rs`; the `Reading` the invitation is shown in
-//! opens it, and sends what was chosen, so it is an answer like the others.
+//! What it shows is worked out in `meeting_proposal_view.rs`. The `Reading` an invitation is shown in opens it, and sends what was chosen,
+//! so it is an answer like the others. For a meeting of the calendar it is opened by the event's look or by a drop, and what was chosen goes
+//! the way of every change there, with its questions and its Undo.
 
 use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
-use my_mail_core::{Event, ReadingCommand, ReadingEvent, TimeZone, Timestamp};
+use my_mail_core::calendar::{Act, Answer, Key};
+use my_mail_core::{Command, Event, TimeZone, Timestamp};
 
 use super::hub;
-use super::meeting_proposal_view::{About, Face, ProposalView};
+use super::meeting_proposal_view::{About, Face, OfCalendar, ProposalView, Taken};
 use super::search_dates_view::WEEKDAYS;
 use super::sign_in::send;
 use super::time_choices::cell;
@@ -51,6 +53,8 @@ pub mod qobject {
         #[qproperty(QString, availability_text, READ, NOTIFY)]
         #[qproperty(QString, answer, READ, NOTIFY)]
         #[qproperty(QString, note, READ, NOTIFY)]
+        #[qproperty(QString, owner, READ, NOTIFY)]
+        #[qproperty(i32, row, READ, NOTIFY)]
         type MeetingProposal = super::MeetingProposalRust;
 
         /// Shows another month.
@@ -89,6 +93,10 @@ pub mod qobject {
         #[qinvokable]
         fn confirm(self: Pin<&mut MeetingProposal>);
 
+        /// It is ready for a meeting of the calendar: the panel of its `owner` opens.
+        #[qsignal]
+        fn requested(self: Pin<&mut MeetingProposal>);
+
         /// It is on its way: the panel closes.
         #[qsignal]
         fn finished(self: Pin<&mut MeetingProposal>);
@@ -116,6 +124,8 @@ pub struct MeetingProposalRust {
     availability_text: QString,
     answer: QString,
     note: QString,
+    owner: QString,
+    row: i32,
     face: Face,
     view: ProposalView,
 }
@@ -139,6 +149,8 @@ impl Default for MeetingProposalRust {
             availability_text: QString::default(),
             answer: QString::default(),
             note: QString::default(),
+            owner: QString::default(),
+            row: -1,
             face: Face::default(),
             view: ProposalView::new(Timestamp::now(), &TimeZone::system()),
         }
@@ -156,9 +168,9 @@ impl cxx_qt::Initialize for qobject::MeetingProposal {
             return;
         };
         context.dispatcher.attach(Box::new(move |event: &Event| {
-            let Event::Reading(event @ ReadingEvent::Calendar { .. }) = event else {
+            if !ProposalView::wants(event) {
                 return Delivery::Delivered;
-            };
+            }
             let event = event.clone();
             let told = thread.queue(move |proposal| {
                 proposal.with(|view, _, _, _| {
@@ -174,11 +186,16 @@ impl cxx_qt::Initialize for qobject::MeetingProposal {
     }
 }
 
+/// A meeting that is declined may leave the calendar, and its window goes with it.
+fn declines(act: &Act) -> bool {
+    matches!(act, Act::Answer { reply, .. } if reply.answer == Answer::Declined)
+}
+
 impl qobject::MeetingProposal {
     /// Lets the view logic do something, shows what came of it, and asks the calendar what it asks.
     fn with(
         mut self: Pin<&mut Self>,
-        call: impl FnOnce(&mut ProposalView, &Calendar, Timestamp, &TimeZone) -> Option<ReadingCommand>,
+        call: impl FnOnce(&mut ProposalView, &Calendar, Timestamp, &TimeZone) -> Option<Command>,
     ) {
         let now = Timestamp::now();
         let zone = TimeZone::system();
@@ -187,7 +204,7 @@ impl qobject::MeetingProposal {
         let next = self.view.face(&calendar, now, &zone);
         self.show(&next);
         if let Some(command) = asked {
-            send(my_mail_core::Command::Reading(command));
+            send(command);
         }
     }
 
@@ -200,6 +217,21 @@ impl qobject::MeetingProposal {
     /// Starts for this meeting.
     pub(crate) fn open(self: Pin<&mut Self>, about: About) {
         self.with(|view, _, now, zone| view.open(about, now, zone));
+    }
+
+    /// Starts for this meeting of the calendar, and then opens where it was asked for.
+    pub(crate) fn open_event(mut self: Pin<&mut Self>, about: OfCalendar) {
+        self.as_mut()
+            .with(|view, _, now, zone| view.open_event(about, now, zone));
+        self.requested();
+    }
+
+    /// Nothing came of what was proposed for this meeting: opened again, it is as it was.
+    pub(crate) fn stays(self: Pin<&mut Self>, key: &Key) {
+        self.with(|view, _, _, _| {
+            view.stays(key);
+            None
+        });
     }
 
     fn step_month(self: Pin<&mut Self>, step: i32) {
@@ -251,10 +283,21 @@ impl qobject::MeetingProposal {
             taken = view.take(now, zone);
             None
         });
-        if let Some(proposal) = taken {
-            hub::reading_in_front(move |reading| reading.propose(proposal));
-            self.finished();
+        match taken {
+            None => return,
+            Some(Taken::OfMessage(proposal)) => {
+                hub::reading_in_front(move |reading| reading.propose(proposal));
+            }
+            Some(Taken::OfCalendar { act, about, window }) => {
+                if let Some(look) = window.filter(|_| declines(&act)) {
+                    hub::event_details(move |details| details.leaves(look));
+                }
+                hub::calendar_question(move |question| {
+                    question.with(|logic| logic.act_in(act, about, window));
+                });
+            }
         }
+        self.finished();
     }
 
     /// Copies the view's words into the properties and tells of those that changed.
@@ -317,5 +360,7 @@ impl qobject::MeetingProposal {
         );
         words!(answer, answer_changed, answer);
         words!(note, note_changed, note);
+        show!(row, row_changed, before.row, next.row, next.row);
+        words!(owner, owner_changed, owner);
     }
 }

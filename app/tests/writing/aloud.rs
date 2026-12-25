@@ -7,7 +7,9 @@ use super::files::chosen;
 use super::outbox::{open_outbox, send};
 use super::signatures::add_signature;
 use super::waiting::write_with_slow_file;
-use super::{end, go_back, key, sends, settle, start_aloud, tab, tab_to, write};
+use super::{
+    end, go_back, key, open_writing_settings, sends, settle, start_aloud, tab, tab_to, write,
+};
 
 const ATTACH: [u32; 3] = [keysym::CONTROL, keysym::SHIFT, key(b'a')];
 const LINK: [u32; 2] = [keysym::CONTROL, key(b'k')];
@@ -113,12 +115,7 @@ fn a_signature_and_a_draft_that_cannot_be_kept_are_heard() {
     };
     app.expected_warnings
         .push("a mail could not be written down");
-    app.press(&[keysym::CONTROL, key(b',')]);
-    app.focus("settingsNavigation");
-    app.press(&[keysym::HOME]);
-    for _ in 0..3 {
-        app.press(&[keysym::DOWN]);
-    }
+    open_writing_settings(&mut app);
     add_signature(&mut app, "addFirstSignature", "long", "long-regards");
     tab_to(&mut app, "newChoice0");
     app.press(&[keysym::SPACE]);
@@ -221,12 +218,7 @@ fn a_file_that_is_no_picture_is_refused_for_a_signature() {
     let Some((desk, eyes, mut app)) = start_aloud() else {
         return;
     };
-    app.press(&[keysym::CONTROL, key(b',')]);
-    app.focus("settingsNavigation");
-    app.press(&[keysym::HOME]);
-    for _ in 0..3 {
-        app.press(&[keysym::DOWN]);
-    }
+    open_writing_settings(&mut app);
     add_signature(&mut app, "addFirstSignature", "long", "long-regards");
     chosen(&desk, "point.png", b"no picture at all");
     tab_to(&mut app, "formatBold");

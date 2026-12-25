@@ -1,7 +1,8 @@
 //! What an answer of the server, or none, means: for the account ([`fault`]) and for a change that was asked for ([`ending`]).
 //! Every decision, no I/O.
 //!
-//! A change ends as "not done" only by a [`Refusal`] to the very first try, which is given before anything is sent. After any other error
+//! A change ends as "not done" only by a [`Refusal`] to the very first try, which is given before anything is sent, or by
+//! [`CalendarError::TakenBack`], after which nothing is there and another try would write to people again. After any other error
 //! the same call is made again, and the store counts those the server gave about the call itself. So a change that may have
 //! been done is never offered as one that was not.
 
@@ -10,7 +11,7 @@ use std::time::Duration;
 use my_mail_model::Kept;
 use my_mail_provider::ErrorKind;
 use my_mail_provider::calendar::{Attempt, CalendarError, Refusal};
-use my_mail_store::{CHANGED_ELSEWHERE, ItemCall, ItemOutcome};
+use my_mail_store::{CALENDAR_GONE, CHANGED_ELSEWHERE, GONE, ItemCall, ItemOutcome, KEPT_LOST};
 
 use super::after::Afterwards;
 use crate::status::ProblemKind;
@@ -21,8 +22,7 @@ pub const WOULD_TELL: &str = "would_tell";
 pub const INVITATIONS_UNDECIDED: &str = "invitations_undecided";
 /// As [`INVITATIONS_UNDECIDED`], and whatever is chosen the server may write to people as well.
 pub const SERVER_MAY_TELL: &str = "invitations_undecided_server_may_tell";
-/// The event became another one since the user agreed, and now something would be lost, or people would get mails.
-pub const LOSES_SOMETHING: &str = "loses_something";
+pub use my_mail_store::LOSES_SOMETHING;
 /// Nothing is before this occurrence any more: it would be a change of the whole series.
 pub const WHOLE_SERIES: &str = "whole_series";
 
@@ -112,12 +112,14 @@ pub(crate) fn fault(error: &CalendarError, is_list: bool) -> Fault {
 /// How a change that was asked for ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Ending {
-    /// The server answered. The text is what is still to be done ([`Afterwards`]).
-    Answered(Box<ItemOutcome>, Option<String>),
+    /// The server answered, and this is still to be done.
+    Answered(Box<ItemOutcome>, Option<Box<Afterwards>>),
     /// The same call is made again.
     Again {
         problem: String,
         is_about_it: bool,
+        /// Nobody knows whether it was done.
+        is_doubted: bool,
         pace: Pace,
         /// Not before that long, however soon it would be: the server said so. It is stored, so it also holds after a new start.
         at_least: Duration,
@@ -141,7 +143,98 @@ pub(super) enum Pace {
 
 /// What `error` says, for the store: its kind, and the details.
 pub(super) fn problem(error: &CalendarError) -> String {
-    format!("{:?}: {error}", error.underlying_kind())
+    let word = match (error, error.refusal()) {
+        (_, Some(refusal)) => format!("{refusal:?}"),
+        (CalendarError::Unsettled, None) => "Unsettled".to_owned(),
+        (CalendarError::NotSeen, None) => "NotSeen".to_owned(),
+        (CalendarError::NoCalendar, None) => "NoCalendar".to_owned(),
+        _ => format!("{:?}", error.underlying_kind()),
+    };
+    format!("{}: {error}", first_word(&word))
+}
+
+fn first_word(text: &str) -> &str {
+    text.split(|letter: char| !letter.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default()
+}
+
+/// Why a change could not be made, as far as the user can do something about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WhyNot {
+    /// Nobody answered, or nobody could.
+    NoAnswer,
+    /// The account has to sign in again.
+    SignInAgain,
+    /// The account may not do this.
+    NotAllowed,
+    /// It is not there any more.
+    Gone,
+    /// Its calendar is not there any more.
+    CalendarGone,
+    /// There is no room left for it.
+    NoRoom,
+    /// It is too large, or a file that goes with it is.
+    TooLarge,
+    /// my-mail's copy of a file that was to go with it is damaged or gone.
+    FileGone,
+    /// It is somebody else's meeting.
+    NotYours,
+    /// The user is not invited by name, so there is nothing to answer.
+    NotInvited,
+    /// The time that was to be proposed is over by now.
+    ProposalPassed,
+    /// The account's main calendar is never deleted.
+    MainCalendar,
+    /// The server has no way to keep or to do this.
+    NotSupported,
+    /// Others changed it all the time.
+    Unsettled,
+    /// It was refused in the middle, and what became of it could not be looked at. It may be there.
+    NotSeen,
+    /// What this computer kept of the event is lost. Trying again has it read, and nothing more.
+    LostHere,
+    /// The server refused it for another reason.
+    Refused,
+}
+
+impl From<&CalendarError> for WhyNot {
+    fn from(error: &CalendarError) -> Self {
+        Self::of(&problem(error))
+    }
+}
+
+impl WhyNot {
+    /// What stands in the store as the problem of a change that failed.
+    #[must_use]
+    pub fn of(problem: &str) -> Self {
+        match problem {
+            GONE => return Self::Gone,
+            CALENDAR_GONE => return Self::CalendarGone,
+            KEPT_LOST => return Self::LostHere,
+            _ => {}
+        }
+        match first_word(problem) {
+            "Offline" | "NotSecure" | "PrivateServer" | "Throttled" | "ServiceUnavailable"
+            | "OutcomeUnknown" | "TooSlow" => Self::NoAnswer,
+            "SignInAgain" => Self::SignInAgain,
+            "AccessDenied" | "PermissionMissing" | "BlockedByAdmin" | "ApiDisabled"
+            | "MailboxUnavailable" | "NotShared" => Self::NotAllowed,
+            "NotFound" => Self::Gone,
+            "NoCalendar" => Self::CalendarGone,
+            "QuotaExceeded" => Self::NoRoom,
+            "TooLarge" => Self::TooLarge,
+            "FileGone" => Self::FileGone,
+            "NotYours" => Self::NotYours,
+            "NotInvited" => Self::NotInvited,
+            "ProposalPassed" => Self::ProposalPassed,
+            "MainCalendar" => Self::MainCalendar,
+            "Unsupported" | "NotOffered" | "NotReadWhole" => Self::NotSupported,
+            "Unsettled" | "Changed" => Self::Unsettled,
+            "NotSeen" => Self::NotSeen,
+            _ => Self::Refused,
+        }
+    }
 }
 
 /// What `answer` means for the change.
@@ -154,8 +247,7 @@ pub(super) fn ending(
     let error = match answer {
         Ok(outcome) => {
             let after = Afterwards::of(call, kept, &outcome);
-            let after = after.and_then(|after| after.to_stored().ok());
-            return Ending::Answered(Box::new(outcome), after);
+            return Ending::Answered(Box::new(outcome), after.map(Box::new));
         }
         Err(error) => error,
     };
@@ -174,10 +266,14 @@ pub(super) fn ending(
             _ => Ending::Failed(problem(error)),
         };
     }
+    if matches!(error, CalendarError::TakenBack(_)) {
+        return Ending::Failed(problem(error));
+    }
     let is_about_it = error.is_about_the_call();
     Ending::Again {
         problem: problem(error),
         is_about_it,
+        is_doubted: error.kind() == ErrorKind::OutcomeUnknown,
         pace: match fault(error, false) {
             fault if fault.is_of_all() => Pace::WithTheAccount,
             Fault::Failing { .. } => Pace::Later,
@@ -200,11 +296,13 @@ mod tests {
     use my_mail_dav::{DavError, Network};
     use my_mail_graph::{GraphError, TokenProblem, TokenUnavailable};
     use my_mail_model::{
-        CalendarCall, CalendarOutcome, CalendarWork, CutSince, EventCall, EventNews, EventOutcome,
-        EventSaved, EventSeen, EventWork, SinceCut, Telling, Timestamp, Told,
+        CalendarCall, CalendarOutcome, CalendarWork, ClaimedAddress, CutSince, DisplayName,
+        EventCall, EventField, EventNews, EventOutcome, EventSaved, EventSeen, EventWork, Mailbox,
+        SinceCut, Telling, Timestamp, Told,
     };
 
     use super::*;
+    use crate::calendars::HeldBack;
 
     fn call() -> ItemCall {
         ItemCall::Event(EventCall {
@@ -309,7 +407,13 @@ mod tests {
             match (of(Attempt::First, &error), expected) {
                 (Ending::Question(asked), Some(expected)) => assert_eq!(asked, expected),
                 (Ending::Failed(problem), None) => {
-                    assert_eq!(problem, format!("{:?}: {error}", error.underlying_kind()));
+                    // The refusal itself is named, not only its kind: the user is told by it what they can do.
+                    let (word, why) = match refusal {
+                        Refusal::NotYours => ("NotYours", WhyNot::NotYours),
+                        _ => ("NotReadWhole", WhyNot::NotSupported),
+                    };
+                    assert_eq!(problem, format!("{word}: {error}"));
+                    assert_eq!(WhyNot::of(&problem), why);
                 }
                 (ending, _) => panic!("{refusal:?}: {ending:?}"),
             }
@@ -335,10 +439,22 @@ mod tests {
                     ending,
                     Ending::Again {
                         is_about_it: true,
+                        is_doubted: false,
                         ..
                     }
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn what_people_got_a_cancellation_for_is_not_tried_again() {
+        for attempt in [Attempt::First, Attempt::Again] {
+            let error = CalendarError::TakenBack(GraphError::InvalidInput("no such thing"));
+            let Ending::Failed(problem) = of(attempt, &error) else {
+                panic!("{attempt:?}")
+            };
+            assert_eq!(WhyNot::of(&problem), WhyNot::Refused);
         }
     }
 
@@ -369,12 +485,18 @@ mod tests {
         ] {
             let ending = of(Attempt::First, &error);
             let Ending::Again {
-                is_about_it, pace, ..
+                is_about_it,
+                is_doubted,
+                pace,
+                ..
             } = ending
             else {
                 panic!("{error}: {ending:?}")
             };
             assert_eq!((is_about_it, pace), (false, expected), "{error}");
+            // Whatever is told of the trouble, an answer to a meeting may have reached its organiser.
+            let is_unknown = error.kind() == ErrorKind::OutcomeUnknown;
+            assert_eq!(is_doubted, is_unknown, "{error}");
             // It waits for nothing of its own only where the whole account does.
             if pace == Pace::WithTheAccount {
                 assert!(fault(&error, false).is_of_all(), "{error}");
@@ -398,7 +520,7 @@ mod tests {
             let Ending::Answered(_, after) = ending else {
                 panic!("{ending:?}")
             };
-            after.map(|after| Afterwards::from_stored(&after).unwrap())
+            after.map(|after| Afterwards::from_stored(&after.to_stored().unwrap()).unwrap())
         };
         let done =
             |told, is_as_wished| ItemOutcome::Event(EventOutcome::Done(saved(told, is_as_wished)));
@@ -451,5 +573,188 @@ mod tests {
         });
         let outcome = ItemOutcome::Calendar(CalendarOutcome::Gone);
         assert!(Afterwards::of(&gone, None, &outcome).is_none());
+    }
+
+    /// What happened to a series and who was told are two things to say: one doesn't go with the other.
+    #[test]
+    fn each_part_that_was_said_leaves_the_other() {
+        let since = CutSince::These(Box::default());
+        let after = |told, is_as_wished, since, no_address| Afterwards {
+            call: call(),
+            told,
+            told_there: Told::Nobody,
+            is_as_wished,
+            since,
+            before: Some(Kept::new("the event".to_owned())),
+            me: vec!["mailto:me@example.com".to_owned()],
+            me_there: Vec::new(),
+            no_address,
+            held: None,
+        };
+        let both = || after(Told::Unknown, false, since.clone(), 2);
+        let left = both().without_cut().unwrap();
+        assert_eq!(left, after(Told::Unknown, false, CutSince::Nothing, 2));
+        assert_eq!(left.without_telling(), None);
+        let left = both().without_telling().unwrap();
+        assert_eq!((&left.told, &left.since), (&Told::Nobody, &since));
+        assert!(left.is_as_wished && left.before.is_none() && left.me.is_empty());
+        assert_eq!(left.no_address, 0);
+        assert_eq!(left.without_cut(), None);
+        // Each of the other three is still to be said.
+        for (told, is_as_wished, no_address) in [
+            (Told::Unknown, true, 0),
+            (Told::Nobody, false, 0),
+            (Told::Nobody, true, 1),
+        ] {
+            let one = after(told, is_as_wished, since.clone(), no_address);
+            assert!(one.without_cut().is_some());
+        }
+    }
+
+    /// Once the mails are in the outbox, what they say is done, and nothing else is.
+    #[test]
+    fn mails_settle_what_is_certain_and_no_more() {
+        let missed = Told::ByServer {
+            not_reached: vec!["ann@example.com".parse().unwrap()],
+        };
+        let after = |told, told_there, is_as_wished| Afterwards {
+            call: call(),
+            told,
+            told_there,
+            is_as_wished,
+            since: CutSince::Nothing,
+            before: Some(Kept::new("the event".to_owned())),
+            me: vec!["mailto:me@example.com".to_owned()],
+            me_there: vec!["mailto:me@example.org".to_owned()],
+            no_address: 0,
+            held: None,
+        };
+        for told in [Told::ByMail, missed.clone()] {
+            let one = after(told.clone(), Told::Nobody, true);
+            assert!(one.needs_mail() && !one.all_told());
+            assert_eq!(one.after_mails(0), None);
+            assert_eq!(after(Told::Nobody, told.clone(), true).after_mails(0), None);
+            // Those without a mail address are still to be said, and nothing else is.
+            let left = after(told, Told::Nobody, true).after_mails(2).unwrap();
+            assert!(left.all_told() && left.before.is_none() && left.me.is_empty());
+            assert_eq!(left.no_address, 2);
+            let read = Afterwards::from_stored(&left.to_stored().unwrap());
+            assert_eq!(read, Ok(left));
+        }
+        let left = after(Told::ByMail, Told::Unknown, true).after_mails(0);
+        let left = left.unwrap();
+        assert_eq!((left.told, left.told_there), (Told::Nobody, Told::Unknown));
+        assert!(left.before.is_some() && left.me.len() == 1);
+        let left = after(missed, Told::Nobody, false).after_mails(0).unwrap();
+        assert!(!left.is_as_wished && left.all_told() && !left.needs_mail());
+        assert_eq!((left.before, left.me), (None, Vec::new()));
+        assert!(!after(Told::Unknown, Told::Nobody, true).needs_mail());
+        // Both addresses are stored, and one that was written before there were any is still read.
+        let one = after(Told::ByMail, Told::ByMail, true);
+        let text = one.to_stored().unwrap();
+        assert_eq!(Afterwards::from_stored(&text), Ok(one.clone()));
+        let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for name in ["me", "me_there", "no_address"] {
+            old["value"].as_object_mut().unwrap().remove(name).unwrap();
+        }
+        let old = Afterwards::from_stored(&old.to_string()).unwrap();
+        assert_eq!((old.me.len(), old.no_address), (0, 0));
+        assert_eq!(old.before, one.before);
+    }
+
+    /// It is a question of its own, which keeps all a mail needs and nothing of what else is left.
+    #[test]
+    fn whoever_a_mail_was_held_back_from_is_left_by_themselves() {
+        let person = |name: &str, address: &str| Mailbox {
+            name: DisplayName::new(name),
+            address: ClaimedAddress::new(address),
+        };
+        let held = |here: Vec<Mailbox>, there: Vec<Mailbox>| HeldBack {
+            here,
+            there,
+            is_certain: true,
+        };
+        let after = Afterwards {
+            call: call(),
+            told: Told::ByMail,
+            told_there: Told::Unknown,
+            is_as_wished: false,
+            since: CutSince::CannotTell,
+            before: Some(Kept::new("the event".to_owned())),
+            me: vec!["mailto:me@example.com".to_owned()],
+            me_there: vec!["mailto:me@example.org".to_owned()],
+            no_address: 2,
+            held: None,
+        };
+        assert_eq!(after.held_back(None), None);
+        assert_eq!(after.held_back(Some(held(Vec::new(), Vec::new()))), None);
+        let mateo = person("Mateo Silva", "mateo@example.org");
+        let nameless = person("", "sam@example.org");
+        for (here, there) in [
+            (vec![mateo.clone(), nameless.clone()], Vec::new()),
+            (Vec::new(), vec![mateo.clone()]),
+        ] {
+            let left = after.held_back(Some(held(here, there))).unwrap();
+            assert!(left.all_told() && !left.needs_mail() && left.is_as_wished);
+            assert_eq!((left.no_address, &left.since), (0, &CutSince::Nothing));
+            assert_eq!((&left.before, &left.call), (&after.before, &after.call));
+            assert_eq!((&left.me, &left.me_there), (&after.me, &after.me_there));
+            let text = left.to_stored().unwrap();
+            assert_eq!(Afterwards::from_stored(&text), Ok(left.clone()));
+            let shown = format!("{left:?}");
+            assert!(
+                !shown.contains("Mateo") && !shown.contains("example"),
+                "{shown}"
+            );
+        }
+        // Where there is nobody, nothing is written of it.
+        assert!(!after.to_stored().unwrap().contains("held"));
+    }
+
+    #[test]
+    fn why_it_failed_is_read_from_what_is_stored() {
+        let refused = |refusal| CalendarError::Refused(refusal);
+        let dav = |error: DavError| CalendarError::from(error);
+        for (error, why) in [
+            (
+                dav(DavError::Offline(Network::Unreachable)),
+                WhyNot::NoAnswer,
+            ),
+            (refused(Refusal::NotYours), WhyNot::NotYours),
+            (refused(Refusal::NotInvited), WhyNot::NotInvited),
+            (refused(Refusal::ProposalPassed), WhyNot::ProposalPassed),
+            (refused(Refusal::MainCalendar), WhyNot::MainCalendar),
+            (refused(Refusal::NotShared), WhyNot::NotAllowed),
+            (refused(Refusal::NotOffered), WhyNot::NotSupported),
+            (refused(Refusal::NotReadWhole), WhyNot::NotSupported),
+            (
+                refused(Refusal::Unsupported(EventField::Repeats)),
+                WhyNot::NotSupported,
+            ),
+            (refused(Refusal::Invalid("no end")), WhyNot::Refused),
+            (refused(Refusal::FileGone), WhyNot::FileGone),
+            (refused(Refusal::TooLarge), WhyNot::TooLarge),
+            (refused(Refusal::QuotaExceeded), WhyNot::NoRoom),
+            (refused(Refusal::FileRefused), WhyNot::Refused),
+            (CalendarError::Unsettled, WhyNot::Unsettled),
+            (CalendarError::NotSeen, WhyNot::NotSeen),
+            (CalendarError::NoCalendar, WhyNot::CalendarGone),
+        ] {
+            assert_eq!(WhyNot::of(&problem(&error)), why, "{error:?}");
+        }
+        for (word, why) in [
+            (GONE, WhyNot::Gone),
+            (CALENDAR_GONE, WhyNot::CalendarGone),
+            (KEPT_LOST, WhyNot::LostHere),
+            ("SignInAgain: 401", WhyNot::SignInAgain),
+            ("AccessDenied: 403", WhyNot::NotAllowed),
+            ("NotFound: 404", WhyNot::Gone),
+            ("QuotaExceeded: 507", WhyNot::NoRoom),
+            ("TooLarge: 413", WhyNot::TooLarge),
+            ("Other: 400", WhyNot::Refused),
+            ("", WhyNot::Refused),
+        ] {
+            assert_eq!(WhyNot::of(word), why, "{word}");
+        }
     }
 }

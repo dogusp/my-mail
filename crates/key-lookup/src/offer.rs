@@ -52,18 +52,23 @@ impl Offer {
     /// Why it is over at this time, or `None` if messages can be encrypted for it.
     #[must_use]
     pub fn over(&self, now: SystemTime) -> Option<Over> {
-        let key = &self.key;
-        if let Some(withdrawn) = key.withdrawn {
-            return Some(Over::Withdrawn(withdrawn));
-        }
-        if key.encrypts {
-            return None;
-        }
-        let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let is_past = |end: &i64| u64::try_from(*end).is_ok_and(|end| end <= now);
-        let end = key.encrypts_until.filter(is_past);
-        Some(end.map_or(Over::NotForMail, Over::Ended))
+        over(&self.key, now)
     }
+}
+
+/// Why this key is over at this time, or `None` if messages can be encrypted for it.
+#[must_use]
+pub fn over(key: &PgpKey, now: SystemTime) -> Option<Over> {
+    if let Some(withdrawn) = key.withdrawn {
+        return Some(Over::Withdrawn(withdrawn));
+    }
+    if key.encrypts {
+        return None;
+    }
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let is_past = |end: &i64| u64::try_from(*end).is_ok_and(|end| end <= now);
+    let end = key.encrypts_until.filter(is_past);
+    Some(end.map_or(Over::NotForMail, Over::Ended))
 }
 
 /// Why nothing can be encrypted for a key that was found.

@@ -143,6 +143,31 @@ TestCase {
         compare(host.outbox.calls.slice(-2), ["act edit", "act delete"])
     }
 
+    // A mail about a meeting was written by nobody: it is sent or deleted, and never a draft again.
+    function test_a_mail_about_a_meeting() {
+        const host = make()
+        host.outbox.selectRow(0)
+        host.outbox.canEdit = false
+        verify(!part(host.message, "outboxEdit").visible)
+        host.message.focusPane(Qt.TabFocusReason)
+        const remove = part(host.message, "outboxDelete")
+        verify(remove.visible && remove.activeFocus)
+        // The Enter that opened it, pressed twice, deletes nothing.
+        const before = host.outbox.calls.length
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Space)
+        wait(remove.hold.gap + 20)
+        compare(host.outbox.calls.length, before)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => host.outbox.calls.length === before + 1)
+        compare(host.outbox.calls.slice(-1), ["act delete"])
+        mouseClick(remove)
+        compare(host.outbox.calls.slice(-1), ["act delete"])
+        host.outbox.canEdit = true
+        host.message.focusPane(Qt.TabFocusReason)
+        verify(part(host.message, "outboxEdit").activeFocus)
+    }
+
     function test_the_more_menu() {
         const host = make()
         host.outbox.selectRow(0)
@@ -161,5 +186,28 @@ TestCase {
         host.outbox.selectRow(1)
         compare(part(host.message, "outboxProblem").text, "Work needs you to sign in again")
         compare(part(host.message, "outboxCardIcon").glyph, "error")
+    }
+
+    function test_our_key_is_unlocked_in_the_card() {
+        const host = make()
+        host.outbox.setProperty(1, "kind", "sign-in")
+        host.outbox.selectRow(1)
+        const form = part(host.message, "outboxUnlock")
+        verify(!form.visible)
+        host.outbox.passphrasePiece = "1"
+        host.outbox.asksPassphrase = true
+        verify(form.visible)
+        const field = part(form, "messagePassphrase")
+        field.input.forceActiveFocus()
+        for (const letter of "abc")
+            keyClick(letter)
+        keyClick(Qt.Key_Return)
+        compare(host.outbox.calls.slice(-1), ["unlock 3 false"])
+        host.outbox.passphrasePiece = "2"
+        host.outbox.unlocking = true
+        compare(field.text, "")
+        host.outbox.unlocking = false
+        host.outbox.passphraseProblem = "That isn't the passphrase of this key."
+        compare(field.problem, "That isn't the passphrase of this key.")
     }
 }

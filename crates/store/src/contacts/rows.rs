@@ -124,9 +124,11 @@ pub(crate) struct PersonRow {
     /// When a call of ours brought it, until a list named it.
     pub(crate) ours_at: Option<i64>,
     pub(crate) is_to_read: bool,
+    /// The reading from the start that was the last one when it was named.
+    pub(crate) seen_pass: i64,
 }
 
-const PERSON: &str = "SELECT id, place_id, account_id, remote_id, member_id, written_at, ours_at, to_read FROM contacts";
+const PERSON: &str = "SELECT id, place_id, account_id, remote_id, member_id, written_at, ours_at, to_read, seen_pass FROM contacts";
 
 impl PersonRow {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -139,6 +141,7 @@ impl PersonRow {
             written_at: row.get(5)?,
             ours_at: row.get(6)?,
             is_to_read: row.get(7)?,
+            seen_pass: row.get(8)?,
         })
     }
 

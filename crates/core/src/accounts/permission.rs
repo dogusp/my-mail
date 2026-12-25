@@ -7,7 +7,7 @@
 
 use my_mail_model::AccountId;
 
-use super::view::ParentWindow;
+use super::view::{ParentWindow, SignInAttempt};
 
 /// Something my-mail does with a permission of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -62,10 +62,19 @@ pub struct AccountPermissions {
     /// The account.
     pub account: AccountId,
     /// In the order of [`Permission::ALL`].
-    pub(crate) states: [PermissionState; 8],
+    states: [PermissionState; 8],
 }
 
 impl AccountPermissions {
+    /// How it stands with each, as `state` says.
+    #[must_use]
+    pub fn new(account: AccountId, state: impl FnMut(Permission) -> PermissionState) -> Self {
+        Self {
+            account,
+            states: Permission::ALL.map(state),
+        }
+    }
+
     /// How it stands with `permission`.
     #[must_use]
     pub fn state(&self, permission: Permission) -> PermissionState {
@@ -88,6 +97,8 @@ pub enum PermissionCommand {
     /// Ask for one in the browser. When there is nothing to ask for, only
     /// [`Event::Permissions`](crate::Event::Permissions) answers, and no browser opens.
     Allow {
+        /// The number of the sign-in: a new one.
+        attempt: SignInAttempt,
         /// The account.
         account: AccountId,
         /// What for.

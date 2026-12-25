@@ -12,9 +12,13 @@ pub(crate) const SECTIONS: &[&str] = &[
     "Accounts",
     "Appearance",
     "Mail",
+    "Rules",
+    "Calendar",
     "Writing",
+    "Encryption",
     "Automatic replies",
     "Notifications",
+    "Import and export",
     "Keyboard",
     "About",
 ];
@@ -95,6 +99,49 @@ const PLACES: &[(&str, &str, &str, &[&str])] = &[
         &["mailto", "default"],
     ),
     (
+        "Calendar",
+        "week-start",
+        "week starts on",
+        &["first day", "monday", "sunday"],
+    ),
+    (
+        "Calendar",
+        "working-days",
+        "working days",
+        &["work week", "weekend"],
+    ),
+    (
+        "Calendar",
+        "working-hours",
+        "working hours",
+        &["office hours", "work time"],
+    ),
+    ("Calendar", "week-numbers", "week numbers", &["weeks"]),
+    (
+        "Calendar",
+        "second-zone",
+        "second time zone",
+        &["timezone", "clock"],
+    ),
+    (
+        "Calendar",
+        "new-events",
+        "new events go to",
+        &["default calendar"],
+    ),
+    (
+        "Calendar",
+        "reminder",
+        "remind me of new events",
+        &["reminders", "alarm"],
+    ),
+    (
+        "Calendar",
+        "online",
+        "online meeting",
+        &["teams", "meet", "video"],
+    ),
+    (
         "Notifications",
         "next-meeting",
         "show the next meeting",
@@ -102,9 +149,27 @@ const PLACES: &[(&str, &str, &str, &[&str])] = &[
     ),
     (
         "Notifications",
+        "reminders",
+        "show reminders",
+        &["calendar", "alarm", "snooze"],
+    ),
+    (
+        "Notifications",
         ICON_NUMBER,
         "number of unread mail on the icon",
         &["badge", "taskbar", "dock"],
+    ),
+    (
+        "Import and export",
+        "bring-in",
+        "bring in mail",
+        &["pst", "mbox", "eml", "outlook", "thunderbird", "takeout"],
+    ),
+    (
+        "Import and export",
+        "save-mail",
+        "save mail, calendars and contacts as files",
+        &["export", "backup", "mbox", "eml", "ics", "vcf", "archive"],
     ),
     ("About", "licences", "licences", &["license", "open source"]),
     ("About", "report", "report a problem", &["bug", "issue"]),
@@ -118,6 +183,8 @@ pub(crate) fn places() -> Vec<SettingPlace> {
             "Accounts" => &["sign in", "remove", "mailbox"],
             "Appearance" => &["theme", "dark", "light", "look"],
             "Mail" => &["reading", "list", "offline"],
+            "Rules" => &["filter", "sort", "automatic", "move new mail"],
+            "Calendar" => &["events", "week", "time zone"],
             "Writing" => &[
                 "signature",
                 "undo send",
@@ -125,8 +192,17 @@ pub(crate) fn places() -> Vec<SettingPlace> {
                 "spelling",
                 "dictionary",
             ],
+            "Encryption" => &[
+                "key",
+                "certificate",
+                "passphrase",
+                "sign",
+                "backup",
+                "find encrypted mail",
+            ],
             "Automatic replies" => &["out of office", "vacation", "away", "holiday"],
             "Notifications" => &["alerts", "sound", "new mail"],
+            "Import and export" => &["old mail", "files", "backup"],
             "Keyboard" => &["shortcuts", "keys", "hotkeys"],
             "About" => &["version", "licence", "source"],
             _ => &[],
@@ -246,13 +322,21 @@ mod tests {
         );
     }
 
-    /// A setting the palette leads to has a row to be marked.
+    /// A setting the palette leads to has a row to be marked, or its view finds it itself.
     #[test]
     fn every_setting_is_in_its_view() {
         let views = concat!(env!("CARGO_MANIFEST_DIR"), "/qml/Views/Settings");
         for (section, id, ..) in PLACES {
-            let view = std::fs::read_to_string(format!("{views}{section}.qml")).expect("the view");
-            let rows = view.lines().filter(|line| line.contains("settingId:"));
+            let name = match *section {
+                "Import and export" => "Files",
+                name => name,
+            };
+            let view = std::fs::read_to_string(format!("{views}{name}.qml")).expect("the view");
+            let rows = view.lines().filter(|line| {
+                ["settingId:", "settingId !==", "settingId ==="]
+                    .iter()
+                    .any(|part| line.contains(part))
+            });
             assert!(
                 rows.into_iter()
                     .any(|line| line.contains(&format!("\"{id}\""))),
@@ -265,7 +349,8 @@ mod tests {
     fn only_the_sections_can_be_shown() {
         assert_eq!(section_at(0), Some(0));
         assert_eq!(section_at(7), Some(7));
-        for outside in [-1, 8, i32::MAX, i32::MIN] {
+        assert_eq!(section_at(11), Some(11));
+        for outside in [-1, 11, i32::MAX, i32::MIN] {
             assert_eq!(section_at(outside), None, "{outside}");
         }
     }

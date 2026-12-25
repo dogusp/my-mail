@@ -30,6 +30,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use my_mail_ical::{Address, Calendar};
 use my_mail_net::Credential;
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 
 pub use net::Request;
 use net::{Names, Response};
@@ -38,14 +39,16 @@ use crate::xml::{self, Element, PREFIXES, Space, escape};
 use crate::{Dav, Kind, Limits, Service, TestNetwork};
 
 /// The network of a real server without encryption at `port` of this computer: there it is `https://dav.example.org`, and
-/// nothing else exists.
+/// nothing else exists. It is there until the test ends.
 pub async fn real(port: u16) -> TestNetwork {
-    let names = Names::start().await;
+    let mut tasks = JoinSet::new();
+    let names = Names::start(&mut tasks).await;
     names.host("dav.example.org", [127, 0, 0, 1]);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let own = listener.local_addr().unwrap().port();
     let (acceptor, root) = net::certificate(&["dav.example.org"]);
-    tokio::spawn(net::pass_on(listener, acceptor, port));
+    tasks.spawn(net::pass_on(listener, acceptor, port));
+    tasks.detach_all();
     TestNetwork {
         dns: names.address,
         ports: HashMap::from([(443, own)]),
@@ -89,6 +92,8 @@ pub struct Manner {
     pub adds: bool,
     /// It leaves out these lines of all that is saved.
     pub drops: Vec<String>,
+    /// It has room for a title of so many bytes, and cuts what is longer.
+    pub title_room: usize,
     /// It saves new things under another name.
     pub renames: bool,
     /// It refuses a second one with the same `UID` in a collection.
@@ -122,6 +127,7 @@ impl Default for Manner {
             page: usize::MAX,
             adds: false,
             drops: Vec::new(),
+            title_room: usize::MAX,
             renames: false,
             unique: true,
             hides: BTreeSet::new(),
@@ -199,6 +205,9 @@ struct Shelf {
     name: String,
     colour: String,
     privileges: Vec<&'static str>,
+    /// Whose it is, when that is said.
+    owner: Option<String>,
+    is_subscribed: bool,
     items: BTreeMap<String, Kept>,
     /// What happened: the number of the change and the name.
     history: Vec<(u64, String)>,
@@ -231,12 +240,15 @@ struct State {
     busy: HashMap<String, String>,
 }
 
-/// The server, its names and its certificate.
+/// The server, its names and its certificate. It ends with the last of its clones: a test that starts hundreds of them one after
+/// another would run out of open files, of which macOS allows 256.
 #[derive(Clone)]
 pub struct FakeDav {
     state: Arc<Mutex<State>>,
     names: Names,
     network: TestNetwork,
+    /// What answers. Dropped, it is ended.
+    _tasks: Arc<JoinSet<()>>,
 }
 
 impl std::fmt::Debug for FakeDav {
@@ -255,7 +267,8 @@ impl FakeDav {
     /// Starts one with an empty calendar `work` and an empty address book `people`, at `dav.example.org`. Every name of the
     /// certificate leads to it: `example.org`, `example.net`, and hosts at the providers of `tests/recorded.rs`.
     pub async fn start(manner: Manner) -> Self {
-        let names = Names::start().await;
+        let mut tasks = JoinSet::new();
+        let names = Names::start(&mut tasks).await;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (acceptor, root) = net::certificate(&[
@@ -285,7 +298,7 @@ impl FakeDav {
             busy: HashMap::new(),
         }));
         let handler = Arc::clone(&state);
-        tokio::spawn(net::serve(listener, acceptor, move |request| {
+        tasks.spawn(net::serve(listener, acceptor, move |request| {
             handler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -295,6 +308,7 @@ impl FakeDav {
             state,
             names,
             network,
+            _tasks: Arc::new(tasks),
         };
         for host in ["dav.example.org", "example.org"] {
             fake.names.host(host, [127, 0, 0, 1]);
@@ -428,6 +442,8 @@ impl FakeDav {
                 name: shown.to_owned(),
                 colour: "#FF2968FF".to_owned(),
                 privileges: vec!["all"],
+                owner: None,
+                is_subscribed: false,
                 items: BTreeMap::new(),
                 history: Vec::new(),
                 oldest: clock,
@@ -454,6 +470,17 @@ impl FakeDav {
     /// What the user may do in one.
     pub fn set_privileges(&self, name: &str, privileges: &[&'static str]) {
         self.shelf(name, |shelf| privileges.clone_into(&mut shelf.privileges));
+    }
+
+    /// Whose one is, by the name in their principal's address: `ann@example.org` is the user. At first it is not said.
+    pub fn set_owner(&self, name: &str, who: &str) {
+        let owner = format!("/principals/{who}/");
+        self.shelf(name, |shelf| shelf.owner = Some(owner));
+    }
+
+    /// One becomes a copy of a calendar elsewhere.
+    pub fn subscribe(&self, name: &str) {
+        self.shelf(name, |shelf| shelf.is_subscribed = true);
     }
 
     /// The largest thing one takes.
@@ -884,7 +911,12 @@ impl State {
         let (own, size) = match shelf.kind {
             Kind::Calendars => (
                 format!(
-                    "<D:resourcetype><D:collection/><C:calendar/></D:resourcetype><I:calendar-color>{}</I:calendar-color>",
+                    "<D:resourcetype><D:collection/><C:calendar/>{}</D:resourcetype><I:calendar-color>{}</I:calendar-color>",
+                    if shelf.is_subscribed {
+                        "<S:subscribed/>"
+                    } else {
+                        ""
+                    },
                     shelf.colour
                 ),
                 "C:max-resource-size",
@@ -904,6 +936,9 @@ impl State {
             let _ = write!(out, "<D:privilege><D:{privilege}/></D:privilege>");
         }
         out += "</D:current-user-privilege-set>";
+        if let Some(owner) = &shelf.owner {
+            let _ = write!(out, "<D:owner><D:href>{}</D:href></D:owner>", escape(owner));
+        }
         if let Some(limit) = shelf.max_size {
             let _ = write!(out, "<{size}>{limit}</{size}>");
         }
@@ -1155,6 +1190,13 @@ impl State {
             .body
             .split_inclusive("\r\n")
             .filter(|line| !self.manner.drops.iter().any(|drop| line.starts_with(drop)))
+            .map(|line| match line.strip_prefix("SUMMARY:") {
+                Some(title) if title.trim_end().len() > self.manner.title_room => {
+                    let title: String = title.chars().take(self.manner.title_room).collect();
+                    format!("SUMMARY:{title}\r\n")
+                }
+                _ => line.to_owned(),
+            })
             .collect();
         if self.manner.adds {
             text = text
@@ -1261,6 +1303,8 @@ impl State {
             name: String::new(),
             colour: "#000000".to_owned(),
             privileges: vec!["all"],
+            owner: None,
+            is_subscribed: false,
             items: BTreeMap::new(),
             history: Vec::new(),
             oldest: self.clock,

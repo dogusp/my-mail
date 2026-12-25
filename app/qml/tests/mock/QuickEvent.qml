@@ -13,6 +13,7 @@ QtObject {
     property var calendars: [{ text: "Work · Calendar", shape: "square", colour: "blue", chosen: true },
                              { text: "Personal · Calendar", shape: "ring", colour: "orange", chosen: false }]
     property bool canSave: true
+    property bool hasForm: true
     property var calls: []
 
     signal finished()

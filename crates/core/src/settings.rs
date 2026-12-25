@@ -1,6 +1,7 @@
 //! User preferences the core owns: the theme choice of this run, and the settings that are kept
 //! between runs ([`values`]) in a file of the user's ([`file`]).
 
+mod calendar;
 mod file;
 mod spelling;
 mod values;
@@ -11,11 +12,12 @@ use std::str::FromStr;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub use calendar::{CalendarChange, CalendarSettings, REMINDERS, ZoneName};
 pub(crate) use file::InSettings;
 pub use file::default_settings_directory;
 pub use spelling::SpellingLanguages;
 pub use values::{
-    AccentPreference, AfterRemoving, Density, KeepOffline, MarkRead, MotionPreference,
+    AccentPreference, AfterRemoving, ContactSort, Density, KeepOffline, MarkRead, MotionPreference,
     NotificationContent, SettingChange, Settings, TEXT_SIZE_STEP, TEXT_SIZES, WindowSize,
 };
 

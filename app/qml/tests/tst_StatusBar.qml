@@ -112,6 +112,22 @@ TestCase {
         verify(!age.visible, "seen")
     }
 
+    function test_what_is_brought_in_leads_to_its_page() {
+        const h = createTemporaryObject(hostComponent, testCase)
+        const spy = createTemporaryObject(spyComponent, testCase, { target: h.bar, signalName: "importRequested" })
+        const link = findChild(h.bar, "statusImport")
+        verify(!link.visible)
+        h.status.importText = "Bringing in mail · 38%"
+        h.status.ageText = "my-mail is 3 months old"
+        verify(link.visible)
+        verify(findChild(h.bar, "statusAge").x >= link.x + link.width, "beside each other")
+        verify(h.bar.Accessible.name.includes("Bringing in mail · 38%"))
+        mouseClick(link)
+        compare(spy.count, 1)
+        h.status.importText = ""
+        verify(!link.visible)
+    }
+
     function test_no_state_yet_shows_no_dot() {
         const host = createTemporaryObject(hostComponent, testCase)
         host.status.text = ""

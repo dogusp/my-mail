@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Templates as T
 import QtTest
 import MyMail
 import "mock" as Core
@@ -32,9 +33,24 @@ TestCase {
             property alias toasts: toasts
             property alias agenda: agenda
             property alias agendaDetails: agendaDetails
+            property alias contacts: contacts
+            property alias contactsPane: contactsPane
+            property alias contactDetails: contactDetails
+            property alias contactForm: contactForm
+            property alias contactGroups: contactGroups
+            property alias groupPeople: groupPeople
+            property alias contactTwins: contactTwins
+            property alias personCard: personCard
             property alias calendarView: calendarView
             property alias nextMeeting: nextMeeting
+            property alias smallMonth: smallMonth
+            property alias calendars: calendars
+            property alias meetingReminder: meetingReminder
+            property alias reminders: reminders
             property alias search: search
+            property alias calendarSearch: calendarSearch
+            property alias calendarQuestion: calendarQuestion
+            property alias eventDetails: eventDetails
             property alias toastHost: toastHost
             property alias screen: screen
             property alias actions: actions
@@ -65,7 +81,21 @@ TestCase {
             Core.CalendarView { id: calendarView }
             Core.CalendarDay { id: calendarDay }
             Core.CalendarDate { id: calendarDate }
+            Core.EventDetails { id: eventDetails }
+            Core.CalendarQuestion { id: calendarQuestion }
+            Core.QuickEvent { id: quickEvent }
+            Core.CalendarTarget { id: calendarTarget }
             Core.NextMeeting { id: nextMeeting }
+            Core.SmallMonth { id: smallMonth }
+            Core.Calendars { id: calendars }
+            Core.CalendarZones { id: calendarZones }
+            Core.CalendarSearch { id: calendarSearch }
+            Core.MeetingReminder {
+                id: meetingReminder
+
+                next: nextMeeting
+            }
+            Core.Reminders { id: reminders }
             Core.Search { id: search }
             Core.SearchDates { id: searchDates }
             Core.Actions { id: actions }
@@ -79,6 +109,14 @@ TestCase {
             Core.Compose { id: compose }
             Core.Outbox { id: outbox }
             Core.Notices { id: notices }
+            Core.Contacts { id: contacts }
+            Core.ContactsPane { id: contactsPane }
+            Core.ContactDetails { id: contactDetails }
+            Core.ContactForm { id: contactForm }
+            Core.ContactGroups { id: contactGroups }
+            Core.GroupPeople { id: groupPeople }
+            Core.ContactTwins { id: contactTwins }
+            Core.PersonCard { id: personCard }
 
             MainScreen {
                 id: screen
@@ -98,10 +136,21 @@ TestCase {
                 calendarView: calendarView
                 calendarDay: calendarDay
                 calendarDate: calendarDate
+                eventDetails: eventDetails
+                calendarQuestion: calendarQuestion
+                quickEvent: quickEvent
+                calendarTarget: calendarTarget
                 nextMeeting: nextMeeting
+                smallMonth: smallMonth
+                calendars: calendars
+                calendarZones: calendarZones
+                calendarSearch: calendarSearch
+                meetingReminder: meetingReminder
+                reminders: reminders
                 search: search
                 searchDates: searchDates
                 actions: actions
+                mailFiles: MailFiles
                 folderPicker: folderPicker
                 categoryPicker: categoryPicker
                 timeChoices: timeChoices
@@ -112,6 +161,14 @@ TestCase {
                 compose: compose
                 outbox: outbox
                 notices: notices
+                contacts: contacts
+                contactsPane: contactsPane
+                contactDetails: contactDetails
+                contactForm: contactForm
+                contactGroups: contactGroups
+                groupPeople: groupPeople
+                contactTwins: contactTwins
+                personCard: personCard
                 partsOf: (draftId, owner) => {
                     const made = partsComponent.createObject(owner)
                     made.draft.draftId = draftId
@@ -194,6 +251,22 @@ TestCase {
         verify(host.parts["7"].draft.calls.some(call => call.startsWith("setContent")), "handed over")
     }
 
+    // "Send it by mail" can be pressed in a toast, wherever one is: what is asked then is seen there too.
+    function test_a_question_of_the_calendar_is_asked_over_the_mail() {
+        const host = make()
+        verify(!find(host, "calendarArea").visible)
+        const had = host.activeFocusItem
+        host.calendarQuestion.show("readable")
+        const question = find(host, "calendarQuestion")
+        tryVerify(() => question.opened)
+        compare(question.title, "Send this without encryption?")
+        verify(question.contentItem.visible, "it is over the whole window")
+        keyClick(Qt.Key_Return)
+        compare(host.calendarQuestion.calls, ["back"], "the keyboard was on Don't send")
+        tryVerify(() => !question.visible)
+        compare(host.activeFocusItem, had)
+    }
+
     function test_a_reply_that_leaves_gives_the_keyboard_back() {
         const host = make()
         host.reading.fill("plain")
@@ -254,11 +327,39 @@ TestCase {
         pane.folderOpened(true)
         host.outbox.shown = false
         tryVerify(() => find(host, "messageList").activeFocus)
-        // The same with the agenda open: its folder is chosen from there.
+    }
+
+    // Mail has commands with the same keys, and the window hears those first.
+    function test_the_calendars_keys_are_the_calendars_data(): var {
+        const shifted = Qt.ControlModifier | Qt.ShiftModifier
+        return [
+            { tag: "new", command: "new-mail", keys: "Ctrl+N", key: Qt.Key_N, held: Qt.ControlModifier, call: "newEvent" },
+            { tag: "meeting", command: "", keys: "Ctrl+Shift+Q", key: Qt.Key_Q, held: shifted, call: "newMeeting" },
+            { tag: "delete", command: "delete", keys: "Delete", key: Qt.Key_Delete, held: Qt.NoModifier, call: "deleteChosen" },
+            { tag: "rename", command: "rename-folder", keys: "F2", key: Qt.Key_F2, held: Qt.NoModifier, call: "rename" },
+            { tag: "move", command: "move", keys: "Ctrl+Shift+V", key: Qt.Key_V, held: shifted, call: "moveToCalendar" },
+            { tag: "open", command: "open-window", keys: "Ctrl+O", key: Qt.Key_O, held: Qt.ControlModifier, call: "openWindow" },
+            { tag: "next", command: "next-message", keys: "Ctrl+.", key: Qt.Key_Period, held: Qt.ControlModifier, call: "move next-event" },
+            { tag: "previous", command: "previous-message", keys: "Ctrl+Shift+.", key: Qt.Key_Period, held: shifted, call: "move previous-event" },
+            { tag: "taller", command: "zoom-in", keys: "Ctrl++", key: Qt.Key_Plus, held: Qt.ControlModifier, call: "tallerHours 1" },
+            { tag: "lower", command: "zoom-out", keys: "Ctrl+-", key: Qt.Key_Minus, held: Qt.ControlModifier, call: "tallerHours -1" }
+        ]
+    }
+    function test_the_calendars_keys_are_the_calendars(data: var) {
+        const host = make()
+        // Mail has none for a new meeting.
+        if (data.command.length > 0)
+            host.commands.append({ commandId: data.command, keys: data.keys, ready: true })
+        host.calendarView.fillWorkWeek()
         host.screen.show("calendar")
-        pane.focusTree(Qt.TabFocusReason)
-        pane.folderOpened(true)
-        tryVerify(() => find(host, "messageList").activeFocus)
+        const grid = find(host, "calendarHours")
+        tryVerify(() => grid.activeFocus)
+        host.calendarView.choose(0)
+        host.commands.calls = []
+        host.calendarView.calls = []
+        keyClick(data.key, data.held)
+        verify(host.calendarView.calls.some(call => call.startsWith(data.call)), host.calendarView.calls.join(", "))
+        compare(host.commands.calls, [])
     }
 
     // --- Searching --------------------------------------------------------------------------------------------
@@ -349,6 +450,72 @@ TestCase {
         host.commands.run("show-calendar")
         verify(!host.search.active)
         verify(host.screen.calendar)
+    }
+
+    function test_the_search_field_looks_for_events() {
+        const host = make()
+        const field = find(host, "searchBoxField")
+        host.commands.run("show-calendar")
+        compare(field.placeholderText, "Search the calendar")
+        keyClick(Qt.Key_E, Qt.ControlModifier)
+        verify(field.activeFocus)
+        keyClick(Qt.Key_P)
+        tryVerify(() => host.calendarSearch.calls.includes("setText p"))
+        const list = find(host, "calendarSearch")
+        tryCompare(list, "visible", true)
+        verify(host.screen.calendar && !host.search.active, "mail is not searched")
+        compare(host.search.calls.filter(call => call.startsWith("setText")), [])
+        // Tab goes from the × to the filters, Down to the events, and Up from the first one back.
+        keyClick(Qt.Key_Tab)
+        verify(find(host, "searchClear").activeFocus)
+        keyClick(Qt.Key_Tab)
+        verify(find(list, "filter-calendar").activeFocus)
+        host.commands.run("search")
+        verify(field.activeFocus)
+        keyClick(Qt.Key_Down)
+        const control = find(list, "agendaControl")
+        tryCompare(control, "activeFocus", true)
+        keyClick(Qt.Key_Down)
+        compare(host.calendarSearch.currentRow, 2)
+        keyClick(Qt.Key_Up)
+        tryCompare(field, "activeFocus", true)
+        keyClick(Qt.Key_Escape)
+        verify(!host.calendarSearch.active)
+        compare(field.text, "")
+        tryCompare(find(host, "calendarArea"), "activeFocus", true)
+    }
+
+    function test_a_search_among_the_events_ends_with_the_place_data() {
+        return [{ tag: "mail", command: "show-mail" }, { tag: "contacts", command: "show-contacts" },
+                { tag: "the calendar again", command: "show-calendar" }]
+    }
+    function test_a_search_among_the_events_ends_with_the_place(data) {
+        const host = make()
+        host.commands.run("show-calendar")
+        host.calendarSearch.find()
+        const field = find(host, "searchBoxField")
+        compare(field.text, "planning")
+        host.commands.run(data.command)
+        verify(!host.calendarSearch.active)
+        compare(field.text, "")
+        compare(host.screen.place, data.command.slice(5))
+        host.commands.run("show-calendar")
+        verify(!find(host, "calendarSearch").visible)
+    }
+
+    function test_down_leads_from_an_event_back_to_the_others() {
+        const host = make({ width: 500 })
+        host.commands.run("show-calendar")
+        host.calendarSearch.find()
+        const area = find(host, "calendarArea")
+        area.focusBody(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        host.eventDetails.show("standUp", true)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => area.canGoBack)
+        area.showResults(Qt.TabFocusReason)
+        verify(!area.canGoBack)
+        tryCompare(find(find(host, "calendarSearch"), "agendaControl"), "activeFocus", true)
     }
 
     function test_the_keyboard_is_not_lost_with_the_results() {
@@ -636,23 +803,32 @@ TestCase {
         compare(calendar.x, host.screen.listX)
         compare(calendar.width, host.screen.width - host.screen.listX)
         verify(!find(host, "listSplitter").visible)
-        verify(find(host, "showCalendar").current && !find(host, "showMail").current)
+        // Its own pane stands in the folders' place, as wide as they are.
+        const pane = find(host, "calendarPane")
+        const folders = find(host, "folderPane")
+        verify(pane.visible && !folders.visible)
+        compare(Qt.rect(pane.x, pane.y, pane.width, pane.height), Qt.rect(folders.x, folders.y, folders.width, folders.height))
+        verify(find(pane, "showCalendar").current && !find(pane, "showMail").current)
+        verify(find(pane, "calendarList").visible)
         // The same command again changes nothing.
-        find(host, "folderTree").forceActiveFocus(Qt.TabFocusReason)
+        find(pane, "smallMonthDays").forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_2, Qt.ControlModifier)
-        verify(find(host, "folderTree").activeFocus)
+        verify(find(pane, "smallMonthDays").activeFocus)
         keyClick(Qt.Key_1, Qt.ControlModifier)
         verify(list.visible && !calendar.visible)
         verify(find(host, "messageList").activeFocus)
+        verify(folders.visible && !pane.visible)
         compare(host.calendarView.calls[host.calendarView.calls.length - 1], "setShown false")
     }
 
-    // Making and changing events, a second time zone and the settings of the week come with the objects that answer for them.
+    // Making and changing events comes with the object that answers for it; the week can be set.
     function test_the_calendar_offers_only_what_the_core_answers() {
         const host = make()
         host.calendarView.fillWorkWeek()
         keyClick(Qt.Key_2, Qt.ControlModifier)
         const calendar = find(host, "calendarArea")
+        verify(calendar.editable)
+        host.screen.quickEvent = null
         verify(!calendar.editable)
         mouseClick(find(host, "calendarMoreButton"))
         const menu = findChild(find(host, "calendarMoreButton"), "calendarMoreMenu") ?? find(host, "calendarMoreMenu")
@@ -660,7 +836,11 @@ TestCase {
         const line = (name) => findChild(menu.contentItem, name)
         verify(line("more-date").visible && line("more-taller").visible)
         for (const name of ["more-weeks", "more-zone", "more-settings"])
-            verify(!line(name).visible && line(name).height === 0, name)
+            verify(line(name).visible && line(name).height > 0, name)
+        const setting = spy(host.screen, "settingRequested")
+        line("more-settings").triggered()
+        compare(setting.count, 1)
+        compare(setting.signalArguments[0][0], "Calendar")
         keyClick(Qt.Key_Escape)
         tryVerify(() => !menu.visible)
         const hours = find(host, "calendarHours")
@@ -716,12 +896,12 @@ TestCase {
         host.calendarView.view = "agenda"
         host.calendarView.state = "ready"
         keyClick(Qt.Key_2, Qt.ControlModifier)
-        for (const name of ["meetingArea", "mainHeader", "folderPane", "calendarAgenda"]) {
+        for (const name of ["meetingArea", "mainHeader", "calendarPane", "calendarAgenda"]) {
             keyClick(Qt.Key_F6)
             verify(host.screen.within(host.screen.focusItem, find(host, name)), name)
         }
         keyClick(Qt.Key_F6, Qt.ShiftModifier)
-        verify(host.screen.within(host.screen.focusItem, find(host, "folderPane")))
+        verify(host.screen.within(host.screen.focusItem, find(host, "calendarPane")))
         // Back in mail, F6 finds the list again.
         keyClick(Qt.Key_1, Qt.ControlModifier)
         keyClick(Qt.Key_F6)
@@ -735,23 +915,159 @@ TestCase {
         const host = make()
         host.calendarView.fillWorkWeek()
         keyClick(Qt.Key_2, Qt.ControlModifier)
-        for (const name of ["mainHeader", "folderPane", "calendarArea"]) {
+        for (const name of ["mainHeader", "calendarPane", "calendarArea"]) {
             keyClick(Qt.Key_F6)
             verify(host.screen.within(host.screen.focusItem, find(host, name)), name)
         }
     }
 
-    function test_a_folder_brings_mail_back() {
+    function test_the_foot_of_the_calendar_s_pane_brings_mail_back() {
         const host = make()
         host.calendarView.fillWorkWeek()
         mouseClick(find(host, "showCalendar"))
         verify(find(host, "calendarArea").visible)
+        mouseClick(find(find(host, "calendarPane"), "showMail"))
+        verify(find(host, "messageListPane").visible && find(host, "folderPane").visible)
+        verify(find(host, "messageList").activeFocus)
+        // A folder is opened there with a key, as before.
         find(host, "folderTree").forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Down)
-        verify(find(host, "calendarArea").visible, "moving opens nothing")
         keyClick(Qt.Key_Return)
-        verify(find(host, "messageListPane").visible)
         verify(find(host, "messageList").visualFocus)
+    }
+
+    function test_the_calendar_s_pane_acts_on_the_calendar() {
+        const host = make()
+        host.calendarView.fillWorkWeek()
+        keyClick(Qt.Key_2, Qt.ControlModifier)
+        const pane = find(host, "calendarPane")
+        host.calendarView.calls = []
+        mouseClick(find(pane, "newEvent"))
+        compare(host.calendarView.calls, ["newEvent"])
+        // The calendars are the core's, and are hidden and shown there.
+        host.calendars.fill()
+        waitForRendering(pane)
+        pane.focusCalendars(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Space)
+        compare(host.calendars.calls, ["setShown 1 false"])
+        // A day that is chosen leaves the keyboard where it is.
+        const days = find(pane, "smallMonthDays")
+        days.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Return)
+        compare(host.smallMonth.calls, ["moveCursor 1", "choose 16"])
+        verify(days.activeFocus)
+        // The calendar's own keys are its keys here too, also those that mail has a command for.
+        host.commands.append({ commandId: "new-mail", keys: "Ctrl+N", ready: true })
+        host.commands.calls = []
+        host.calendarView.calls = []
+        keyClick(Qt.Key_N, Qt.ControlModifier)
+        keyClick(Qt.Key_T, Qt.ControlModifier)
+        keyClick(Qt.Key_Down, Qt.AltModifier)
+        compare(host.calendarView.calls, ["newEvent", "goToday", "goBy week 1"])
+        compare(host.commands.calls, [])
+        // Nothing can be made without a calendar.
+        host.calendarView.state = "none"
+        verify(!find(pane, "newEvent").enabled)
+        host.calendarView.state = "ready"
+        host.screen.quickEvent = null
+        verify(!find(pane, "newEvent").enabled)
+        keyClick(Qt.Key_B, Qt.ControlModifier)
+        tryVerify(() => !pane.visible)
+        verify(find(host, "calendarHours").activeFocus)
+    }
+
+    function test_something_new_from_anywhere() {
+        const host = withContacts()
+        host.calendarView.fillWorkWeek()
+        host.calendarView.calls = []
+        host.contactsPane.calls = []
+        keyClick(Qt.Key_A, Qt.ControlModifier | Qt.ShiftModifier)
+        verify(host.screen.calendar)
+        tryVerify(() => host.calendarView.calls.includes("newEvent"))
+        keyClick(Qt.Key_C, Qt.ControlModifier | Qt.ShiftModifier)
+        verify(host.screen.contactsShown)
+        tryVerify(() => host.contactsPane.calls.includes("newContact"))
+        // Nothing can be made without a calendar; it is shown all the same.
+        host.calendarView.state = "none"
+        host.calendarView.calls = []
+        host.commands.requested("new-event")
+        verify(host.screen.calendar)
+        wait(0)
+        verify(!host.calendarView.calls.includes("newEvent"))
+    }
+
+    // In a reply the same keys attach a file and show Cc (DESIGN §4.2).
+    function test_the_keys_of_something_new_are_a_reply_s_own() {
+        const host = make()
+        host.reading.fill("plain")
+        host.compose.inlineDraft = "7"
+        tryVerify(() => host.screen.reply && host.screen.reply.visible)
+        const reply = host.screen.reply
+        const listed = find(host, "commandShortcuts")
+        const free = keys => {
+            for (let at = 0; at < listed.count; ++at) {
+                if (listed.objectAt(at).keys === keys)
+                    return listed.objectAt(at).enabled
+            }
+            return null
+        }
+        find(host, "messageList").forceActiveFocus(Qt.TabFocusReason)
+        verify(free("Ctrl+Shift+A") && free("Ctrl+Shift+C") && free("Ctrl+Shift+B"))
+        reply.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => reply.view.listening)
+        compare([free("Ctrl+Shift+A"), free("Ctrl+Shift+C"), free("Ctrl+Shift+B")], [false, false, false])
+        verify(free("F9"))
+    }
+
+    // --- Reminders ---
+
+    function test_the_reminder_is_on_the_card_of_every_place() {
+        const host = withContacts()
+        host.nextMeeting.show("reminder")
+        for (const [key, name] of [[Qt.Key_1, "folderPane"], [Qt.Key_2, "calendarPane"], [Qt.Key_3, "contactPlacesPane"]]) {
+            keyClick(key, Qt.ControlModifier)
+            const pane = find(host, name)
+            tryVerify(() => pane.visible)
+            verify(find(pane, "reminderDone").visible, name)
+            compare(find(pane, "nextMeetingButton").Accessible.description, "Opens the event in the calendar")
+        }
+        mouseClick(find(find(host, "contactPlacesPane"), "reminderDone"))
+        compare(host.meetingReminder.calls, ["done"])
+        verify(!find(find(host, "contactPlacesPane"), "reminderButtons").visible)
+        compare(find(find(host, "contactPlacesPane"), "nextMeetingButton").Accessible.description, "Opens the agenda")
+    }
+
+    function test_what_came_while_it_was_closed() {
+        const host = make()
+        const panel = find(host, "remindersPanel")
+        verify(!panel.visible)
+        const list = find(host, "messageList")
+        list.forceActiveFocus(Qt.TabFocusReason)
+        host.reminders.fill()
+        waitForRendering(host)
+        verify(panel.visible && list.activeFocus)
+        // At the lower left, over the panes and not over the status bar.
+        compare(leftOf(host, "remindersPanel"), Theme.space12)
+        compare(panel.mapToItem(host, 0, panel.height).y, find(host, "statusBar").mapToItem(host, 0, 0).y - Theme.space12)
+        // F6 comes to it, before the header.
+        const within = (name) => host.screen.within(host.screen.focusItem, find(host, name))
+        for (const name of ["readingArea", "remindersPanel", "mainHeader"]) {
+            keyClick(Qt.Key_F6)
+            verify(within(name), name)
+        }
+        keyClick(Qt.Key_F6, Qt.ShiftModifier)
+        verify(find(host, "remindersGotIt").activeFocus)
+        keyClick(Qt.Key_Return)
+        compare(host.reminders.calls, ["gotIt"])
+        verify(!panel.visible)
+        tryVerify(() => list.activeFocus)
+        // What was over by itself leaves the keyboard on the list as well.
+        host.reminders.fill()
+        panel.forceActiveFocus(Qt.TabFocusReason)
+        host.reminders.rows = []
+        tryVerify(() => list.activeFocus)
     }
 
     function test_the_calendar_in_a_narrow_window() {
@@ -764,6 +1080,233 @@ TestCase {
         verify(find(host, "calendarArea").visible)
         verify(find(host, "calendarHours").activeFocus)
         compare(leftOf(host, "calendarArea"), 0)
+        // Its pane lies over the grid, and closes after a choice in the month or Esc (§3.44).
+        const pane = find(host, "calendarPane")
+        keyClick(Qt.Key_B, Qt.ControlModifier)
+        tryCompare(pane, "x", 0)
+        verify(host.screen.folderOverlay && find(host, "overlayShadow").visible)
+        verify(find(pane, "newEvent").activeFocus)
+        keyClick(Qt.Key_Escape)
+        verify(!host.screen.folderOverlay && find(host, "calendarHours").activeFocus)
+        keyClick(Qt.Key_B, Qt.ControlModifier)
+        tryCompare(pane, "x", 0)
+        find(pane, "smallMonthDays").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        compare(host.smallMonth.calls, ["choose 15"])
+        verify(!host.screen.folderOverlay && find(host, "calendarHours").activeFocus)
+        keyClick(Qt.Key_B, Qt.ControlModifier)
+        tryCompare(pane, "x", 0)
+        host.calendarView.calls = []
+        mouseClick(find(pane, "newEvent"))
+        verify(!host.screen.folderOverlay)
+        verify(host.calendarView.calls.includes("newEvent"))
+    }
+
+    // A colleague's calendar that is in the list already: its row has the keyboard, whatever was shown.
+    function test_the_row_of_a_calendar_is_wanted_data() {
+        return [{ tag: "wide", width: 1400, narrow: false }, { tag: "hidden", width: 1400, narrow: false }, { tag: "narrow", width: 800, narrow: true }]
+    }
+    function test_the_row_of_a_calendar_is_wanted(data) {
+        const host = make({ width: data.width })
+        host.calendars.fill()
+        host.calendarView.fillWorkWeek()
+        host.mainView.folderPaneShown = data.tag !== "hidden"
+        compare(host.screen.narrow, data.narrow)
+        verify(host.screen.mail)
+        host.calendars.rowWanted(3)
+        verify(host.screen.calendar)
+        verify(host.screen.foldersShown)
+        compare(host.screen.folderOverlay, data.narrow)
+        const list = find(host, "calendarList")
+        tryCompare(list, "activeFocus", true)
+        verify(list.visualFocus)
+        tryVerify(() => find(host, "calendarRow3").focusShown)
+        // Once more, while it is shown.
+        host.calendars.rowWanted(1)
+        tryVerify(() => find(host, "calendarRow1").focusShown)
+        verify(host.screen.foldersShown)
+    }
+
+    // --- The contacts --------------------------------------------------------------------------------------------------------------
+
+    function withContacts(properties) {
+        const host = make(properties)
+        host.contacts.fill()
+        host.contactsPane.fill()
+        host.contactDetails.showPerson()
+        host.contacts.calls = []
+        return host
+    }
+
+    function test_the_contacts_take_the_list_s_place() {
+        const host = withContacts()
+        const list = find(host, "messageListPane")
+        const header = find(host, "mainHeader")
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        const people = find(host, "contactsPane")
+        const page = find(host, "contactPage")
+        verify(people.visible && page.visible && find(host, "contactPlacesPane").visible)
+        verify(!list.visible && !find(host, "readingArea").visible && !find(host, "folderPane").visible)
+        verify(host.contacts.calls.includes("setShown true"))
+        verify(find(host, "contactsList").activeFocus)
+        // Where mail had them, to the pixel.
+        compare(leftOf(host, "contactsPane"), leftOf(host, "messageListPane"))
+        compare(people.width, list.width)
+        compare(leftOf(host, "contactPage"), leftOf(host, "readingArea"))
+        compare(find(host, "contactPlacesPane").width, find(host, "folderPane").width)
+        verify(!find(host, "readingToggle").visible, "there is no reading pane to hide")
+        // The same command again changes nothing.
+        find(host, "contactPlaces").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        verify(find(host, "contactPlaces").activeFocus)
+        keyClick(Qt.Key_1, Qt.ControlModifier)
+        verify(list.visible && !people.visible && !page.visible)
+        verify(find(host, "messageList").activeFocus)
+        compare(host.contacts.calls[host.contacts.calls.length - 1], "setShown false")
+        verify(header.hasReadingPane)
+    }
+
+    function test_the_line_beside_the_contacts_is_the_list_s() {
+        const host = withContacts()
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        verify(!find(host, "listSplitter").visible)
+        const line = find(host, "contactsSplitter")
+        line.moved(400)
+        const people = find(host, "contactsPane")
+        compare(people.width, 400)
+        keyClick(Qt.Key_1, Qt.ControlModifier)
+        compare(find(host, "messageListPane").width, 400)
+    }
+
+    function test_f6_goes_round_the_contacts() {
+        const host = withContacts()
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        for (const name of ["contactPage", "mainHeader", "contactPlacesPane", "contactsPane"]) {
+            keyClick(Qt.Key_F6)
+            verify(host.screen.within(host.screen.focusItem, find(host, name)), name)
+        }
+        keyClick(Qt.Key_F6, Qt.ShiftModifier)
+        verify(host.screen.within(host.screen.focusItem, find(host, "contactPlacesPane")))
+    }
+
+    function test_the_search_field_looks_through_the_contacts() {
+        const host = withContacts()
+        const field = find(host, "searchBoxField")
+        compare(field.placeholderText, "Search mail and people")
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        compare(field.placeholderText, "Search contacts")
+        keyClick(Qt.Key_E, Qt.ControlModifier)
+        keyClick(Qt.Key_P)
+        tryVerify(() => host.contacts.calls.includes("search p"))
+        host.contacts.searchText = "p"
+        verify(!host.search.active && host.screen.contactsShown, "mail is not searched")
+        keyClick(Qt.Key_Down)
+        verify(find(host, "contactsList").activeFocus)
+        // In mail the field has mail's words, and here again these.
+        keyClick(Qt.Key_1, Qt.ControlModifier)
+        compare(field.text, "")
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        compare(field.text, "p")
+        keyClick(Qt.Key_E, Qt.ControlModifier)
+        keyClick(Qt.Key_Escape)
+        compare(host.contacts.calls[host.contacts.calls.length - 1], "search ")
+        verify(!host.contacts.calls.some(call => call.startsWith("askDirectory")))
+    }
+
+    function test_only_enter_asks_a_directory() {
+        const host = withContacts()
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        host.contacts.state = "directory"
+        keyClick(Qt.Key_E, Qt.ControlModifier)
+        keyClick(Qt.Key_P)
+        tryVerify(() => host.contacts.calls.includes("search p"))
+        verify(!host.contacts.calls.includes("askDirectory p"))
+        keyClick(Qt.Key_Return)
+        verify(host.contacts.calls.includes("askDirectory p"))
+        verify(find(host, "searchBoxField").activeFocus, "more can be typed")
+    }
+
+    function test_a_new_contact_from_anywhere_data() {
+        return [{ tag: "places", from: "contactPlaces" }, { tag: "list", from: "contactsList" },
+                { tag: "header", from: "folderToggle" }, { tag: "search", from: "searchBoxField" }]
+    }
+    function test_a_new_contact_from_anywhere(data) {
+        const host = withContacts()
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        host.contactsPane.calls = []
+        find(host, data.from).forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_N, Qt.ControlModifier)
+        compare(host.contactsPane.calls, ["newContact"])
+    }
+
+    // "Edit" in the small card and in a toast.
+    function test_the_form_opens_over_mail() {
+        const host = withContacts()
+        host.contactForm.fillEdit()
+        host.contactDetails.editRequested()
+        const form = findChild(host.screen, "contactForm")
+        verify(form, "the form")
+        tryVerify(() => form.opened)
+        verify(find(host, "messageListPane").visible)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !form.visible)
+        verify(find(host, "messageList").activeFocus)
+    }
+
+    function test_a_sender_opens_the_small_card() {
+        const host = withContacts()
+        host.reading.fill("message")
+        const sender = find(host, "senderRow")
+        sender.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        const name = () => findChild(host.T.Overlay.overlay, "cardName")
+        tryVerify(() => name()?.visible ?? false)
+        compare(host.personCard.calls[0].split(" ")[0], "openFor")
+        compare(host.personCard.calls[0].split(" ")[2], "7", "with the message's account")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => sender.activeFocus)
+    }
+
+    function test_the_contacts_in_a_narrow_window() {
+        const host = withContacts({ width: 700 })
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        const people = find(host, "contactsPane")
+        const page = find(host, "contactPage")
+        verify(people.visible && !page.visible)
+        compare(leftOf(host, "contactsPane"), 0)
+        verify(!find(host, "contactPlacesPane").visible)
+        keyClick(Qt.Key_Return)
+        verify(!people.visible && page.visible)
+        verify(host.screen.canGoBack && host.screen.focusItem.visualFocus)
+        keyClick(Qt.Key_Left, Qt.AltModifier)
+        verify(people.visible && !page.visible)
+        verify(find(host, "contactsList").visualFocus)
+        // The places float over it, until one is chosen.
+        keyClick(Qt.Key_B, Qt.ControlModifier)
+        tryCompare(find(host, "contactPlacesPane"), "x", 0)
+        verify(find(host, "contactPlaces").activeFocus)
+        verify(find(host, "overlayShadow").visible)
+        keyClick(Qt.Key_Return)
+        verify(!host.screen.folderOverlay)
+        verify(find(host, "contactsList").visualFocus)
+        keyClick(Qt.Key_B, Qt.ControlModifier)
+        keyClick(Qt.Key_Escape)
+        verify(!host.screen.folderOverlay)
+        verify(find(host, "contactsList").activeFocus)
+    }
+
+    function test_a_group_is_named_where_the_places_were_hidden_data() {
+        return [{ tag: "wide", width: 1200 }, { tag: "narrow", width: 700 }]
+    }
+    function test_a_group_is_named_where_the_places_were_hidden(data) {
+        const host = withContacts({ width: data.width })
+        keyClick(Qt.Key_3, Qt.ControlModifier)
+        if (host.screen.foldersShown)
+            keyClick(Qt.Key_B, Qt.ControlModifier)
+        verify(!host.screen.foldersShown)
+        host.contactsPane.rename(6)
+        verify(host.contactsPane.editRow >= 0)
+        verify(host.screen.foldersShown)
     }
 
     function test_settings_are_asked_for() {
@@ -824,7 +1367,7 @@ TestCase {
         const host = make()
         find(host, "folderToggle").forceActiveFocus(Qt.TabFocusReason)
         const order = ["searchBoxField", "readingToggle", "mainMenuButton", "minimiseButton", "maximiseButton", "closeButton",
-                       "folderTree", "showMail", "showCalendar",
+                       "folderTree", "showMail", "showCalendar", "showContacts",
                        "folderSplitter", "sortAndView", "filterChips", "messageList", "listSplitter", "folderToggle"]
         for (const name of order) {
             keyClick(Qt.Key_Tab)
@@ -863,6 +1406,34 @@ TestCase {
             verify(chip.x + chip.width <= chips.width + 0.5, chip.modelData)
         verify(find(host, "messageList").height > 100)
         verify(find(host, "statusText").contentHeight <= find(host, "statusBar").height)
+    }
+
+    // Files with mail over the folders (DESIGN §3.43). What a system drags in can't be made here: the area is told where it is.
+    function test_files_over_a_folder() {
+        const host = make()
+        const area = find(host, "filesDrop")
+        const pane = find(host, "folderPane")
+        const label = findChild(find(host, "filesDropLabel"), "dragLabel")
+        verify(!label.visible)
+        const row = [1, 2, 3, 4].find(at => pane.rowAt(Qt.point(pane.width / 2, at * Theme.scaled(Theme.control))) > 0)
+        const over = Qt.point(pane.width / 2, row * Theme.scaled(Theme.control))
+        const event = { x: over.x, y: over.y, accepted: true }
+        MailFiles.calls = []
+        area.urls = ["file:///old/a.png"]
+        area.follow(event)
+        verify(!event.accepted && area.targetRow === -1 && !label.visible)
+        verify(!area.take())
+        area.urls = ["file:///old/a.eml", "file:///old/b.eml"]
+        area.follow(event)
+        verify(event.accepted)
+        compare(area.targetRow, pane.rowAt(over))
+        compare(pane.dropRow, area.targetRow)
+        verify(label.visible)
+        compare(findChild(label, "dragText").text, "Bring 2 messages into Travel")
+        const target = area.targetRow
+        verify(area.take())
+        compare(MailFiles.calls, ["dropOn 2 " + target])
+        verify(!label.visible && pane.dropRow === -1)
     }
 
     // --- Actions: menus, several messages, dragging --------------------------------------------------------------------
@@ -923,6 +1494,7 @@ TestCase {
         keyClick(Qt.Key_Return)
         tryVerify(() => find(host, "changeAnswer").activeFocus)
         if (data.change) {
+            wait(find(host, "changeAnswer").hold.gap + 20)
             keyClick(Qt.Key_Return)
             tryVerify(() => find(host, "acceptButton").activeFocus)
             keyClick(Qt.Key_Tab)
@@ -955,6 +1527,25 @@ TestCase {
         tryVerify(() => find(host, "readingToolbar").visible)
     }
 
+    // Enter in the list leads to the first button, which acts on all of them: a double Enter archives nothing.
+    function test_a_second_enter_acts_on_none_of_several() {
+        const host = make()
+        host.actions.select(3)
+        tryVerify(() => findChild(host, "severalMessages") !== null)
+        find(host, "messageList").forceActiveFocus(Qt.TabFocusReason)
+        host.screen.focusReading(Qt.TabFocusReason)
+        const archive = find(host, "several-archive")
+        verify(archive.visualFocus)
+        const before = host.commands.calls.length
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Space)
+        wait(archive.hold.gap + 20)
+        compare(host.commands.calls.length, before)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => host.commands.calls.length === before + 1)
+        compare(host.commands.calls.slice(-1), ["archive"])
+    }
+
     function test_messages_are_dropped_on_a_folder() {
         const host = make()
         const row = find(host, "messageList").contentItem.itemAtIndex(1)
@@ -968,7 +1559,7 @@ TestCase {
             mouseMove(row, 40, 30, -1, Qt.LeftButton)
             mouseMove(row, to.x, to.y, -1, Qt.LeftButton)
             tryVerify(() => findChild(target, "dropMark").visible)
-            compare(find(host, "dragText").text, "Move to " + target.name)
+            compare(findChild(find(host, "drag"), "dragText").text, "Move to " + target.name)
         }
         drag()
         mouseRelease(row, to.x, to.y)
@@ -997,6 +1588,14 @@ TestCase {
         compare(host.notices.calls, ["answerMailLinks"])
         findChild(bars, "repliesBar").acted()
         verify(!bars.visible, "nothing is left to say")
+        // Each of the others makes the room it needs by itself.
+        for (const text of ["keyringText", "keyText"]) {
+            host.notices[text] = "Something about it"
+            verify(bars.visible, text)
+            verify(bars.height > 0, text)
+            host.notices[text] = ""
+            verify(!bars.visible, text)
+        }
     }
 
     // The five keys of the first days, in the reading area while nothing is read (DESIGN §3.24).

@@ -30,6 +30,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::desk::theirs_in;
 use super::post_office::imap::{EVERYTHING, Folder, PASSWORD, Parts, Passwords, USER};
 use super::post_office::{By, Keeps, PostOffice, Taken};
 use super::support::{Act, Attached, Bench, Gate, Graph, Mail, Record, Tokens};
@@ -100,6 +101,8 @@ struct Book {
     taken_elsewhere: BTreeSet<String>,
     gone: Vec<Mail>,
     unseen: Vec<Unseen>,
+    /// What another device sent, at which server and at which line of the log: a mail that was just going could not know of it.
+    crossed: Vec<(usize, usize, String)>,
 }
 
 /// The servers of one account, and the way to them.
@@ -194,6 +197,7 @@ pub(super) fn read(raw: &[u8]) -> Mail {
         cc: addresses(view.cc()),
         bcc: addresses(view.bcc()),
         internet_id: view.message_id().map(|id| bare(id.as_str())),
+        raw: Some(raw.to_vec()),
         answers: view.in_reply_to().first().map(|id| bare(id.as_str())),
         ..Mail::default()
     };
@@ -500,15 +504,28 @@ impl Inner {
         book.log
             .push(format!("another device: {act:?} {word} in {old}"));
         book.record.acts.push((act, word.to_owned()));
-        book.taken_elsewhere.insert(old);
+        book.taken_elsewhere.insert(old.clone());
         book.unseen.push(Unseen {
             side,
             word: word.to_owned(),
             sent: None,
         });
+        let mut is_unheard = false;
         match act {
-            Act::Deleted => assert!(post.delete_elsewhere(uid)),
-            Act::Sent => assert!(post.send_elsewhere(uid)),
+            Act::Deleted => {
+                assert!(post.delete_elsewhere(uid));
+                // Its server keeps nothing of it, unlike others. Whoever deletes it knows what is in it.
+                book.gone.push(Mail {
+                    id: old,
+                    is_gone: true,
+                    is_deleted: true,
+                    ..mail
+                });
+            }
+            Act::Sent => {
+                assert!(post.send_elsewhere(uid));
+                is_unheard = Self::is_unheard(book, side, uid);
+            }
             _ => {
                 let new = post.edit_elsewhere(uid, &written(&mail)).unwrap();
                 if act == Act::TextAndSent {
@@ -517,7 +534,42 @@ impl Inner {
             }
         }
         self.look_around(book);
+        let was_sent = matches!(act, Act::Sent | Act::TextAndSent);
+        if was_sent && let Some((_, mail)) = book.record.went.last() {
+            let id = mail.id.clone();
+            if is_unheard {
+                book.record.excused.push(id);
+            } else {
+                book.crossed.push((side, book.log.len(), id));
+            }
+        }
         true
+    }
+
+    /// Whether the mail that was just being handed over at this line of the log arrived in the same attempt. Its draft was looked at right
+    /// before, and is not again; another attempt has to look again.
+    fn went_on(log: &[String], side: usize, at: usize) -> bool {
+        let side = format!("{}: ", side + 1);
+        let is_going = |line: &String| {
+            let steps = ["EHLO", "(the end of a message)", "QUIT", "RSET"];
+            let is_step = line.starts_with(&side) && steps.iter().any(|step| line.contains(step));
+            is_step.then(|| line.contains("EHLO"))
+        };
+        let had_begun = log[..at].iter().rev().find_map(is_going) == Some(true);
+        let mut after = log[at..].iter().filter(|line| line.starts_with(&side));
+        let next = after.find(|line| line.contains("EHLO") || line.contains("(the end of"));
+        had_begun && next.is_some_and(|line| !line.contains("EHLO"))
+    }
+
+    /// Whether my-mail never heard that this message is there: its upload had no answer, and nobody can know then that somebody else sent
+    /// it. What the server took it has asked for by its number.
+    fn is_unheard(book: &Book, side: usize, uid: u32) -> bool {
+        let side = format!("{}: ", side + 1);
+        let lines = book.log.iter().rev().filter(|line| line.starts_with(&side));
+        let mut lines = lines.take_while(|line| {
+            !line.contains("APPEND \"Drafts\"") && !line.contains("UID REPLACE")
+        });
+        !lines.any(|line| line.contains(&format!("UID FETCH {uid} (")))
     }
 
     fn id(&self, side: usize, folder: &str, uid: u32) -> String {
@@ -991,8 +1043,7 @@ async fn accept(listener: TcpListener, target: u16, ear: Ear) {
 }
 
 impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
-    /// Step 8 of the plan for parcels saves them.
-    const SAVES_DRAFTS: bool = false;
+    const SAVES_PAST_STORE: bool = false;
 
     /// The server puts a copy of what it takes into Sent by itself, until a story says something else.
     async fn open() -> (Self, Bench) {
@@ -1103,6 +1154,11 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
         let mut book = self.0.book();
         self.0.look_around(&mut book);
         let mut record = book.record.clone();
+        for (side, at, id) in &book.crossed {
+            if Inner::went_on(&book.log, *side, *at) {
+                record.excused.push(id.clone());
+            }
+        }
         drop(book);
         if let Some(graph) = &self.0.graph {
             let theirs = graph.record();
@@ -1206,6 +1262,22 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
         for side in &self.0.sides {
             side.post.keeps(keeps);
         }
+    }
+
+    /// Of a draft only the versions that are known lie there.
+    fn is_tidy(&self, rows: &[DraftRow]) -> bool {
+        let copies = rows.iter().flat_map(|row| &row.copies);
+        let known: Vec<&str> = copies.map(|copy| copy.internet_id.as_str()).collect();
+        let mut book = self.0.book();
+        self.0.look_around(&mut book);
+        let sides = 0..self.0.sides.len();
+        let mut drafts = sides.flat_map(|side| self.0.folder(side, DRAFTS));
+        drafts.all(|mail| {
+            let id = mail.internet_id.clone().unwrap_or_default();
+            // Another device may leave what it changed the name of ours.
+            let is_theirs = !theirs_in(&mail).is_empty();
+            mail.is_deleted || is_theirs || !book.ours.contains(&id) || known.contains(&id.as_str())
+        })
     }
 
     fn check(&self, is_doubled: bool) {

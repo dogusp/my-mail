@@ -16,7 +16,8 @@ use my_mail_core::{
     MailEvent, Mailbox, MessageId, Problem, ProblemReason, ReadMessage, ReadingTarget, ResultKey,
     ResultRow, SearchCommand, SearchEvent, SearchField, SearchFilter, SearchId, SearchMarks,
     SearchOrder, SearchRequest, SearchResults, SelectionFacts, ServerMessage, ServerSearch,
-    Snippet, clear_filter, filters_set, mail_from, searches_for_anything, set_filter, utf16_marks,
+    Snippet, address_key, clear_filter, filters_set, mail_from, searches_for_anything, set_filter,
+    utf16_marks,
 };
 
 use super::list_rows::{Edit, End, Planned, Row, Rows};
@@ -793,7 +794,7 @@ impl SearchView {
                     format!("{sender}, {address}")
                 };
                 Item {
-                    id: Id::Person(who.address.as_str().to_lowercase()),
+                    id: Id::Person(who.address.key()),
                     heading,
                     sender_marks: marks.of(SearchField::From, &sender),
                     address: address.to_owned(),
@@ -1302,16 +1303,15 @@ impl SearchView {
 
     fn learn(&mut self, who: &Mailbox) {
         if !who.name.as_str().is_empty() {
-            self.names.insert(
-                who.address.as_str().to_lowercase(),
-                who.name.as_str().to_owned(),
-            );
+            self.names
+                .insert(who.address.key(), who.name.as_str().to_owned());
         }
     }
 
     /// The name of somebody whose address is searched for.
     fn name_of<'a>(&'a self, address: &'a str) -> &'a str {
-        let known = self.names.get(&address.to_lowercase());
+        let key = address_key(address);
+        let known = self.names.get(&key);
         let from = |item: &'a Rc<Item>| match &item.source {
             Source::Message(ResultRow::Stored(found)) => found.message.from.as_ref(),
             Source::Message(ResultRow::OnServer(found)) => found.message.from.as_ref(),
@@ -1323,7 +1323,7 @@ impl SearchView {
                 .held()
                 .iter()
                 .filter_map(from)
-                .find(|who| who.address.as_str().eq_ignore_ascii_case(address))
+                .find(|who| who.address.key() == key)
                 .map(|who| who.name.as_str())
                 .filter(|name| !name.is_empty())
         };
@@ -1356,11 +1356,12 @@ impl SearchView {
                 .map_or_else(as_typed, |(text, _)| (*text).to_owned()),
             Some(FilterValue::Folder { name, account }) => {
                 let of = account.as_deref().map(|address| {
+                    let key = address_key(address);
                     let known = self
                         .data
                         .accounts()
                         .iter()
-                        .find(|account| account.address.eq_ignore_ascii_case(address));
+                        .find(|account| address_key(&account.address) == key);
                     known.map_or(address, |account| self.data.name(account.id))
                 });
                 match of {
@@ -1550,13 +1551,7 @@ impl SearchView {
     fn way_back(&self) -> String {
         let name = match self.behind {
             _ if self.over_agenda => "Agenda",
-            Some(ListScope::AllInboxes) => "All inboxes",
-            Some(ListScope::Flagged) => "Flagged",
-            Some(ListScope::Drafts) => "Drafts",
-            Some(ListScope::Folder(id)) => self
-                .data
-                .folder(id)
-                .map_or("", |(_, folder)| folder.name.as_str()),
+            Some(scope) => self.data.name_of(scope),
             None => "",
         };
         if name.is_empty() {
@@ -1745,7 +1740,7 @@ fn grouped(results: &SearchResults) -> String {
 }
 
 /// "10,000".
-fn thousands(number: u32) -> String {
+pub(crate) fn thousands(number: u32) -> String {
     let digits = number.to_string();
     let mut text = String::with_capacity(digits.len() + 3);
     for (at, digit) in digits.chars().enumerate() {
@@ -1825,6 +1820,7 @@ fn on_server(found: &ServerMessage, role: Option<FolderRole>, calendar: &Calenda
     } else {
         message.from.as_ref()
     };
+    let sealed = message_text::is_sealed(message.protection, &message.subject);
     let mut shown = Shown {
         sender: if to {
             let count = u32::try_from(message.to.len()).unwrap_or(u32::MAX);
@@ -1834,8 +1830,10 @@ fn on_server(found: &ServerMessage, role: Option<FolderRole>, calendar: &Calenda
         },
         initials: face.map_or_else(String::new, message_text::letters),
         time: calendar.time(message.received_at),
-        subject: message_text::subject(&message.subject),
-        preview: message.preview.as_str().to_owned(),
+        subject: message_text::subject_of(&message.subject, sealed),
+        preview: message_text::preview_of(message.preview.as_str(), sealed),
+        locked: message_text::is_locked(message.protection),
+        sealed,
         count: 1,
         unread: !message.read,
         draft: message.draft,

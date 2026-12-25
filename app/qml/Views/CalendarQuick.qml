@@ -175,11 +175,12 @@ PickerPopup {
             }
             Button {
                 objectName: "quickMore"
+                visible: panel.quick.hasForm
                 anchors.left: save.right
                 anchors.leftMargin: Theme.space8
                 size: Button.Small
                 text: "More options"
-                shortcut: "Ctrl+Shift+Q"
+                shortcut: Session.placeKey("calendar", "new-meeting")
                 onClicked: panel.quick.moreOptions()
             }
             Kbd {
@@ -190,7 +191,7 @@ PickerPopup {
         }
 
         Keys.onPressed: (event) => {
-            if (event.modifiers === (Qt.ControlModifier | Qt.ShiftModifier) && event.key === Qt.Key_Q) {
+            if (panel.quick.hasForm && Session.placeAction("calendar", event.key, event.modifiers) === "new-meeting") {
                 panel.quick.moreOptions()
                 event.accepted = true
             }

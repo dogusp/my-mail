@@ -583,22 +583,11 @@ impl MessagesView {
     }
 
     fn title(&self, scope: ListScope) -> String {
-        match scope {
-            ListScope::AllInboxes => "All inboxes".to_owned(),
-            ListScope::Flagged => "Flagged".to_owned(),
-            ListScope::Drafts => "Drafts".to_owned(),
-            ListScope::Folder(id) => self
-                .data
-                .folder(id)
-                .map_or_else(String::new, |(_, folder)| folder.name.as_str().to_owned()),
-        }
+        self.data.name_of(scope).to_owned()
     }
 
     fn account_of(&self, scope: ListScope) -> Option<AccountId> {
-        match scope {
-            ListScope::Folder(id) => self.data.folder(id).map(|(account, _)| account),
-            _ => None,
-        }
+        self.data.account_of(scope)
     }
 
     fn is_inbox(&self, scope: ListScope) -> bool {
@@ -1954,11 +1943,15 @@ impl MessagesView {
 
     fn items(&self, rows: &[ListRow], calendar: &Calendar) -> Vec<Rc<Item>> {
         let order = self.open.as_ref().map_or(Order::Words, |open| open.order);
+        let place = |folder: FolderId| match &self.open {
+            Some(open) => open.view.scope.place(folder),
+            None => folder.into(),
+        };
         rows.iter()
             .map(|row| {
                 let id = match (&row.conversation, &row.message.conversation) {
                     (Some(_), Some(conversation)) => RowId::Conversation(ConversationKey {
-                        folder: row.message.folder,
+                        place: place(row.message.folder),
                         conversation: conversation.clone(),
                     }),
                     _ => RowId::Message(row.message.id),
@@ -2142,6 +2135,7 @@ pub(crate) fn facts_of<'a>(rows: impl Iterator<Item = RowFacts<'a>>) -> Selectio
             None => {
                 if count == 1 {
                     facts.subject = Some(message.subject.clone());
+                    facts.hides_subject = message.hides_subject;
                     facts.flag_dates = message.flag_dates;
                     facts.snoozed_until = message.snoozed_until;
                 }
@@ -2149,6 +2143,7 @@ pub(crate) fn facts_of<'a>(rows: impl Iterator<Item = RowFacts<'a>>) -> Selectio
             }
             Some(before) => {
                 facts.subject = None;
+                facts.hides_subject = false;
                 facts.flag_dates = None;
                 facts.snoozed_until = None;
                 (

@@ -306,6 +306,19 @@ TestCase {
         verify(!host.search.active)
     }
 
+    function test_a_protected_message() {
+        const host = make(true)
+        const result = part(host.results, "result1")
+        verify(!part(result, "lockMark").visible)
+        host.search.setProperty(1, "locked", true)
+        verify(part(result, "lockMark").visible)
+        const preview = part(result, "resultPreview")
+        host.search.setProperty(1, "sealed", true)
+        verify(Qt.colorEqual(preview.color, Theme.textSoft))
+        host.search.setProperty(1, "sealed", false)
+        verify(Qt.colorEqual(preview.color, result.secondary))
+    }
+
     function test_a_draft_of_this_computer() {
         const host = make(true)
         host.search.setProperty(1, "hereText", "On this computer")

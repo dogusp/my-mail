@@ -35,6 +35,9 @@ Item {
     required property bool invitation
     required property bool attachments
     required property bool flagged
+    // Something of it is signed or encrypted; and what it is about is not known before it is opened (DESIGN §3.39).
+    required property bool locked
+    required property bool sealed
     required property string spokenName
 
     property bool previews: true
@@ -326,6 +329,12 @@ Item {
                     color: row.secondary
                 }
                 Icon {
+                    objectName: "lockMark"
+                    glyph: row.locked ? "lock" : ""
+                    size: Theme.iconRow
+                    color: row.secondary
+                }
+                Icon {
                     glyph: row.flagged ? "flag" : ""
                     size: Theme.iconRow
                     color: row.lit ? Theme.accentOn : Theme.warning
@@ -342,7 +351,7 @@ Item {
                 text: row.previewShown ? row.preview : ""
                 marks: row.previewMarks
                 pixelSize: Theme.textMd
-                color: row.secondary
+                color: row.sealed && !row.lit ? Theme.textSoft : row.secondary
                 // Only the sender and the subject are heavier in mail that was not read.
                 heavy: false
             }

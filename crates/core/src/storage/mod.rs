@@ -20,7 +20,7 @@ use crate::driver::Work;
 use crate::event::EventSink;
 use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
-use crate::reading::Locks;
+use crate::reading::{Calendars, Locks};
 use crate::{Event, Settings};
 
 /// Below this much free space the disk is nearly full, and nothing is fetched ahead.
@@ -129,6 +129,8 @@ pub(crate) struct Parts<M> {
     pub(crate) waited_for: watch::Receiver<bool>,
     /// Shared with what shows messages.
     pub(crate) locks: Locks,
+    /// For the invitations among what is fetched.
+    pub(crate) calendars: Option<Calendars<M>>,
     pub(crate) settings: watch::Receiver<Settings>,
     pub(crate) free_space: FreeSpace,
     pub(crate) pace: Pace,
@@ -167,7 +169,7 @@ pub(crate) fn answer_without_mail(command: StorageCommand, events: &EventSink) {
 }
 
 /// The directory whose disk counts: the database's.
-fn directory(store: &Store) -> PathBuf {
+pub(crate) fn directory(store: &Store) -> PathBuf {
     store
         .path()
         .parent()

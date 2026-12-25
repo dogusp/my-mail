@@ -114,9 +114,7 @@ impl Places {
     /// in Sent. In the bin it keeps the places it had, for when it is taken out again.
     #[must_use]
     pub fn of_move(place: Option<Place>) -> (Self, Self) {
-        let movable: Self = [Place::Inbox, Place::Spam, Place::Bin, Place::Snoozed]
-            .into_iter()
-            .collect();
+        let movable = Self::movable();
         match place {
             Some(Place::Bin) => (Self(Place::Bin.bit()), Self::default()),
             Some(place @ (Place::Inbox | Place::Spam | Place::Snoozed)) => {
@@ -127,11 +125,38 @@ impl Places {
         }
     }
 
+    /// The places a message can be moved into and out of; the others say what it is.
+    fn movable() -> Self {
+        [Place::Inbox, Place::Spam, Place::Bin, Place::Snoozed]
+            .into_iter()
+            .collect()
+    }
+
+    /// What brings a message back into exactly `places` puts on it and takes off it. A folder doesn't say all of them: a draft in the inbox is
+    /// shown in Drafts.
+    #[must_use]
+    pub fn of_return(places: Self) -> (Self, Self) {
+        let on = Self(places.0 & Self::movable().0);
+        (on, Self::movable().without(on))
+    }
+
+    /// Whether a message in these places that was `moved` lacks one of them once it is moved back into the folder that showed it.
+    #[must_use]
+    pub fn are_lost_by(self, moved: Self) -> bool {
+        self.without(moved.moved_into(self.shown_in())) != Self::default()
+    }
+
     /// These after the message was moved into `place`.
     #[must_use]
     pub fn moved_into(self, place: Option<Place>) -> Self {
         let (on, off) = Self::of_move(place);
         self.without(off).with(on)
+    }
+}
+
+impl From<Place> for Places {
+    fn from(place: Place) -> Self {
+        Self(place.bit())
     }
 }
 
@@ -306,6 +331,30 @@ mod tests {
                 assert_eq!(moved.contains(Sent), any.contains(Sent));
                 assert_eq!(moved.contains(Drafts), any.contains(Drafts));
             }
+        }
+    }
+
+    #[test]
+    fn a_message_comes_back_into_every_place_it_was_in() {
+        use Place::{Bin, Drafts, Inbox, Sent, Snoozed};
+        for (before, into, is_lost) in [
+            (&[Inbox][..], None, false),
+            (&[Inbox, Sent], Some(Bin), false),
+            (&[Drafts, Inbox], None, true),
+            (&[Drafts, Inbox], Some(Bin), true),
+            (&[Bin, Inbox, Sent], None, true),
+            (&[Inbox, Snoozed], None, true),
+        ] {
+            let moved = places(before).moved_into(into);
+            assert_eq!(places(before).are_lost_by(moved), is_lost, "{before:?}");
+        }
+        for (before, into) in (0..64).flat_map(|bits| {
+            let all = Place::ALL.map(Some).into_iter().chain([None]);
+            all.map(move |into| (Places::from_bits(bits).unwrap(), into))
+        }) {
+            let moved = before.moved_into(into);
+            let (on, off) = Places::of_return(before);
+            assert_eq!(moved.without(off).with(on), before);
         }
     }
 

@@ -27,11 +27,16 @@ pub(crate) fn title(title: &str, private: bool) -> String {
 
 /// "Room 4 and online".
 pub(crate) fn place(place: &Place) -> String {
-    match (place.room.as_str(), place.online) {
-        ("", None) => String::new(),
-        ("", Some(_)) => "Online".to_owned(),
-        (room, None) => room.to_owned(),
-        (room, Some(_)) => format!("{room} and online"),
+    room_or_online(&place.room, place.online.is_some())
+}
+
+/// The same where it is only known that it is online, not with which service.
+pub(crate) fn room_or_online(room: &str, is_online: bool) -> String {
+    match (room, is_online) {
+        ("", false) => String::new(),
+        ("", true) => "Online".to_owned(),
+        (room, false) => room.to_owned(),
+        (room, true) => format!("{room} and online"),
     }
 }
 
@@ -70,7 +75,7 @@ pub(crate) fn overlaps(first: Option<&str>, more: usize) -> String {
 }
 
 /// "Today", "Tomorrow", or `other`.
-fn near(ahead: i64) -> Option<&'static str> {
+pub(crate) fn near(ahead: i64) -> Option<&'static str> {
     match ahead {
         0 => Some("Today"),
         1 => Some("Tomorrow"),
@@ -305,7 +310,7 @@ fn the_weekday(week: u8, days: &[u8]) -> String {
 }
 
 /// "1st", "12th", "23rd".
-fn ordinal(day: u8) -> String {
+pub(crate) fn ordinal(day: u8) -> String {
     let ending = match (day / 10, day % 10) {
         (1, _) => "th",
         (_, 1) => "st",

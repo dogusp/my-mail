@@ -138,11 +138,12 @@ pub use calendar::{
 pub use calendars::{
     Attendee, AttendeeKind, BusyTime, Calendar, CalendarAbilities, CalendarChanges, CalendarColor,
     CalendarGroup, CalendarGroupId, CalendarId, CalendarPlace, CalendarRights, ChangeOutcome,
-    EventChange, EventChanges, EventDeletion, EventDelta, EventDraft, EventProblem, EventRecord,
-    EventTime, EventsInSpan, FreeBusy, Invitee, MeetingWish, NoTime, OnlineMeetingProvider, Place,
-    PlaceDetails, Reminder, Reminders, SHARED_CALENDARS_PERMISSION, SUGGESTIONS_PERMISSION,
-    Sensitivity, SeriesCut, SeriesDates, SeriesExceptions, SeriesRule, SeriesSplit, Settled,
-    SuggestedTime, Suggestions, TransactionId, UsedPlace, WorkingHours, Zone, places_used,
+    EventChange, EventChanges, EventDeletion, EventDelta, EventDraft, EventIdsPage, EventProblem,
+    EventRecord, EventTime, EventsInSpan, EventsPage, FreeBusy, Invitee, MeetingWish, NoTime,
+    OnlineMeetingProvider, Place, PlaceDetails, Reminder, Reminders, SHARED_CALENDARS_PERMISSION,
+    SUGGESTIONS_PERMISSION, Sensitivity, SeriesCut, SeriesDates, SeriesExceptions, SeriesRule,
+    SeriesSplit, Settled, SuggestedTime, Suggestions, TransactionId, UsedPlace, WorkingHours, Zone,
+    places_used,
 };
 pub use client::{
     CHECK_HOLDS, FolderDelta, GraphClient, GraphConfig, MessageDelta, MessageWindow,
@@ -156,7 +157,8 @@ pub use contacts::{
 pub use deletion::Erased;
 pub use delta::{DeltaLink, NextLink, Page, PageNext, RemovalReason, Round};
 pub use drafts::{
-    AnswerKind, Draft, DraftKey, SEND_PATIENCE, SavedDraft, SendState, USUAL_RECIPIENT_LIMIT,
+    AnswerKind, Draft, DraftKey, LARGEST_WHOLE, SEND_PATIENCE, SavedDraft, SendState,
+    USUAL_RECIPIENT_LIMIT,
 };
 pub use endpoint::GraphEndpoint;
 pub use error::{ErrorKind, GraphError, ServiceError};

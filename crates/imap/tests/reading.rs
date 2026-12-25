@@ -564,3 +564,77 @@ async fn a_description_of_another_message_is_not_taken() {
     let batch = connection.flags(at(&inbox), &uids([2])).await.unwrap();
     assert_eq!(batch.found.len(), 0, "{batch:?}");
 }
+
+/// Gmail's ids, without anything else of the messages.
+#[tokio::test]
+async fn gmails_ids_come_in_a_few_commands() {
+    let fake = Fake::with_mails(&format!("{PLAIN} X-GM-EXT-1"), 6_000);
+    fake.inbox(|inbox| {
+        for mail in &mut inbox.mails {
+            let id = 0x18f0_0000_0000_0000 + u64::from(mail.uid);
+            mail.gmail = Some((id, id - u64::from(mail.uid % 2)));
+        }
+        // The server says nothing of this one.
+        inbox.mails[9].gmail = None;
+        inbox.remove(20);
+    });
+    let mut connection = fake.connect().await;
+    let inbox = inbox();
+    let batch = connection
+        .gmail_ids(at(&inbox), &uids(1..=6_000))
+        .await
+        .unwrap();
+    assert_eq!(batch.found.len(), 5_998);
+    let first = batch.found[0];
+    assert_eq!((first.uid, first.message), (uid(1), 0x18f0_0000_0000_0001));
+    assert_eq!(first.thread, Some(0x18f0_0000_0000_0000));
+    assert_eq!(numbers(&batch.gone), [20]);
+    assert_eq!(numbers(&batch.unreadable), [10]);
+    assert!(batch.left.is_empty() && batch.busy.is_none());
+    // Two portions, and once more for each of the two that were missing in the answer.
+    assert!(fake.count("UID FETCH") <= 4, "{}", fake.count("UID FETCH"));
+}
+
+#[tokio::test]
+async fn gmails_ids_are_only_asked_for_at_gmail() {
+    let fake = Fake::with_mails(PLAIN, 1);
+    let mut connection = fake.connect().await;
+    let error = connection
+        .gmail_ids(at(&inbox()), &uids([1]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ImapError::Unsupported(Feature::Gmail)));
+    assert_eq!(fake.count("FETCH"), 0);
+}
+
+#[tokio::test]
+async fn gmails_ids_that_were_read_before_a_refusal_are_kept() {
+    let fake = Fake::with_mails(&format!("{PLAIN} X-GM-EXT-1 MESSAGELIMIT=2"), 4);
+    fake.inbox(|inbox| {
+        for mail in &mut inbox.mails {
+            mail.gmail = Some((u64::from(mail.uid), 1));
+        }
+    });
+    let mut connection = fake.connect().await;
+    let inbox = inbox();
+    connection.open(&inbox).await.unwrap();
+    fake.trick("UID FETCH", Trick::Late(std::time::Duration::ZERO));
+    fake.trick(
+        "UID FETCH",
+        Trick::Say("{tag} NO [UNAVAILABLE] later\r\n".to_owned()),
+    );
+    let batch = connection
+        .gmail_ids(at(&inbox), &uids(1..=4))
+        .await
+        .unwrap();
+    assert_eq!(
+        batch
+            .found
+            .iter()
+            .map(|ids| ids.uid.get())
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert_eq!(numbers(&batch.left), [1, 2]);
+    assert!(batch.busy.is_some());
+}

@@ -129,6 +129,11 @@ QString systemTimeFormat()
     return QLocale::system().timeFormat(QLocale::ShortFormat);
 }
 
+QString systemGroupSeparator()
+{
+    return QLocale::system().groupSeparator();
+}
+
 void setIconNumber(int number)
 {
     qGuiApp->setBadgeNumber(number);

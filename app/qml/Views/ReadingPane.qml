@@ -56,6 +56,9 @@ FocusScope {
     signal datesRequested(Item button, bool byKeyboard)
     signal snoozeRequested(Item button, bool byKeyboard)
     // "Propose a new time" on the invitation of this row.
+    // Whether somebody's name opens the small card (DESIGN §3.38): the window has one to show. `asker` gets the keyboard back.
+    property bool opensPeople: false
+    signal personRequested(int row, string address, string name, Item place, Item asker, bool byKeyboard)
     signal proposeRequested(int row, Item button, bool byKeyboard)
 
     readonly property bool hasMessage: bar.hasMessage && !hasSeveral
@@ -70,7 +73,7 @@ FocusScope {
         if (hasMessage)
             scroller.stop.forceActiveFocus(reason)
         else if (hasSeveral)
-            (several.item as Item).nextItemInFocusChain(true).forceActiveFocus(reason)
+            focusSeveral(reason)
         else if (bar.stop)
             bar.stop.forceActiveFocus(reason)
         else
@@ -79,6 +82,16 @@ FocusScope {
             opening = Window.activeFocusItem
             openingReason = reason
         }
+    }
+
+    // The first button acts on all that are chosen: the second press of a quick pair does not.
+    function focusSeveral(reason: int) {
+        const first = (several.item as Item).nextItemInFocusChain(true)
+        const button = first as Button
+        if (button)
+            button.takeKeys(reason)
+        else
+            first.forceActiveFocus(reason)
     }
 
     // A message that was just opened is still being read: what has the keyboard until it is here. It goes on
@@ -95,6 +108,74 @@ FocusScope {
     // Space and Shift+Space in the list read on here without leaving it: false at the end.
     function pageBy(pages: int): bool {
         return hasMessage && scroller.scrollBy(pages * scroller.page)
+    }
+
+    // The panel of a mark (DESIGN §3.39) or a question about an answer (§3.40) has the keys.
+    readonly property bool engaged: protectionPanel.engaged || answerQuestion.engaged
+
+    // An answer to an invitation would go readable to somebody the user always encrypts to. Closing it in any way but its button sends
+    // nothing.
+    ConfirmDialog {
+        id: answerQuestion
+
+        property bool answered: false
+
+        objectName: "answerQuestion"
+        title: "Send this without encryption?"
+        actionText: "Send anyway"
+        cancelText: "Don't send"
+        rest: Theme.questionRest
+        onConfirmed: {
+            answered = true
+            pane.reading.settleAnswer(true)
+        }
+        // `confirmed` comes after it has begun to close, so this waits until it has.
+        onClosed: {
+            if (!answered)
+                pane.reading.settleAnswer(false)
+            // Another question may stand here by now.
+            if (visible)
+                return
+            for (let at = 0; at < messages.count; ++at)
+                (messages.itemAt(at) as ReadingMessage)?.takeKeyboardBack()
+        }
+    }
+    Connections {
+        target: pane.reading
+
+        function onAnswerAsked(words: string) {
+            answerQuestion.answered = false
+            answerQuestion.message = words
+            answerQuestion.begin()
+            // The one before may still be fading away, and is opened again then.
+            const wasThere = answerQuestion.visible
+            answerQuestion.openFromKeyboard()
+            if (wasThere)
+                answerQuestion.takeFocus()
+        }
+    }
+
+    ProtectionPanel {
+        id: protectionPanel
+
+        // The message it is about.
+        property ReadingMessage message: null
+
+        objectName: "protectionPanel"
+        protection: message?.protection ?? ({})
+        onMessageChanged: if (!message) close()
+        onProtectionChanged: if (visible && (protection.marks ?? []).length === 0) close()
+        onChosen: (action) => {
+            const about = message
+            if (action !== "look-up")
+                close()
+            about?.actOnProtection("", action, openedFromKeyboard)
+        }
+    }
+
+    function explainProtection(message: ReadingMessage, mark: Item, byKeyboard: bool) {
+        protectionPanel.message = message
+        protectionPanel.openUnder(mark, byKeyboard)
     }
 
     property var notes: actions?.notes ?? ({ junk: false, flag: "", snooze: "", labels: false, categories: [] })
@@ -463,6 +544,15 @@ FocusScope {
                 marks: pane.search && pane.search.marking >= 0 ? pane.search.marksOf("subject", text) : ""
             }
 
+            NoticeBar {
+                objectName: "fileNotice"
+                visible: message.length > 0
+                width: parent.width
+                iconName: "file"
+                iconColor: Theme.textSoft
+                message: pane.reading.fileText
+            }
+
             ActionsCategories {
                 objectName: "messageCategories"
                 visible: pane.notes.categories.length > 0 || pane.notes.labels
@@ -549,8 +639,13 @@ FocusScope {
                         if (!isUnmeasured && scroller.awaited.x === index)
                             Qt.callLater(scroller.followAwaited)
                     }
+                    openMark: protectionPanel.visible && protectionPanel.message === this ? protectionPanel.parent : null
+                    onProtectionRequested: (mark, byKeyboard) => pane.explainProtection(this, mark, byKeyboard)
                     onLackingPicturesRequested: scroller.favour(this)
                     onProposeRequested: (button, byKeyboard) => pane.proposeRequested(index, button, byKeyboard)
+                    opensPeople: pane.opensPeople
+                    onPersonRequested: (address, name, place, asker, byKeyboard) =>
+                        pane.personRequested(index, address, name, place, asker, byKeyboard)
                     // Up and Down go through the lines; in a message that is open they scroll.
                     Keys.onPressed: (event) => event.accepted = !open && event.modifiers === Qt.NoModifier
                         && (event.key === Qt.Key_Up && scroller.goTo(index - 1)

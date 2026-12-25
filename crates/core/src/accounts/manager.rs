@@ -33,7 +33,8 @@
 pub(super) mod adding;
 pub(super) mod beside;
 mod google;
-mod permission;
+mod own_client;
+pub(crate) mod permission;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -45,7 +46,8 @@ use my_mail_auth::{
 };
 use my_mail_discover::Ready;
 use my_mail_model::{
-    Account, AccountId, ClientId, DisplayName, Identity, MailServers, NewAccount, Permissions,
+    Account, AccountId, ClientId, DisplayName, EmailAddress, Identity, MailServers, NewAccount,
+    Permissions, address_key,
 };
 use my_mail_net::{InvalidHost, NetError, TlsClient};
 use my_mail_store::{Losses, NotOnServer, StoreError};
@@ -55,7 +57,8 @@ use tokio::task::JoinSet;
 
 use self::adding::Wants;
 use self::google::OwnClient;
-use super::adding::{AddingCommand, AddingState, LeftOut};
+use self::own_client::{Prepared, Unchanged};
+use super::adding::{AddingCommand, AddingState, Leaving, LeftOut};
 use super::failure::{error_details, sign_in_failure};
 use super::page::{AccountChange, AccountPage, PageServers};
 use super::permission::PermissionCommand;
@@ -64,7 +67,7 @@ use super::ports::{Browser, Records, Vault};
 use super::tokens::{Reached, Seen, Shared, TokenService, Told};
 use super::view::{
     AccountAction, AccountSummary, AccountsProblem, KeyringState, LocalProblem, ParentWindow,
-    RemovalFacts, SignInFailure, SignInState, SignInTarget, check_registration,
+    RemovalFacts, SignInAttempt, SignInFailure, SignInState, SignInTarget, check_registration,
 };
 use crate::event::EventSink;
 use crate::status::StatusCell;
@@ -115,6 +118,17 @@ pub(crate) enum Input {
         ask: Ask,
         result: Result<(), CommitError>,
     },
+    /// An import needs a permission, for old mail or for contacts: ask for it in the browser. Answered when that ended, with what
+    /// the organisation or Microsoft said if they refused it; whether it is allowed now is seen by using it. Dropped when another sign-in
+    /// takes its place.
+    AllowImport {
+        account: AccountId,
+        permission: super::Permission,
+        window: ParentWindow,
+        answer: oneshot::Sender<Option<String>>,
+    },
+    /// Nobody waits for that answer any more.
+    ImportGivenUp,
     /// The keyring was looked at, or opened because the user asked for it.
     Keyring {
         asked: bool,
@@ -297,6 +311,12 @@ pub(crate) enum Plan {
         servers: Box<MailServers>,
         anyway: bool,
     },
+    /// Have account `id`, which has an app password, reached with the user's own Google client. `tries` are over already.
+    OwnClient {
+        id: AccountId,
+        prepared: Prepared,
+        tries: u32,
+    },
 }
 
 impl Plan {
@@ -313,7 +333,7 @@ impl Plan {
                 restoring: restore.then_some(*id),
                 ..Claims::default()
             },
-            Self::Servers { id, .. } => Claims {
+            Self::Servers { id, .. } | Self::OwnClient { id, .. } => Claims {
                 changing: Some(*id),
                 ..Claims::default()
             },
@@ -324,7 +344,9 @@ impl Plan {
     const fn account(&self) -> Option<AccountId> {
         match self {
             Self::Add { .. } => None,
-            Self::Renew { id, .. } | Self::Servers { id, .. } => Some(*id),
+            Self::Renew { id, .. } | Self::Servers { id, .. } | Self::OwnClient { id, .. } => {
+                Some(*id)
+            }
         }
     }
 }
@@ -355,6 +377,27 @@ pub(crate) enum Outcome {
         id: AccountId,
         signed_in: Fresh,
         is_other_mailbox: bool,
+    },
+    /// The account is reached with the user's own Google client now.
+    HasOwnClient {
+        id: AccountId,
+        signed_in: Fresh,
+    },
+    /// Not at this moment: the account goes on as it was, and it is tried again.
+    OnceMore {
+        plan: Plan,
+        signed_in: Fresh,
+    },
+    /// The account keeps its app password.
+    NoOwnClient {
+        id: AccountId,
+        signed_in: Fresh,
+        agreed: Box<Leaving>,
+        why: Unchanged,
+    },
+    /// The user cancelled the change to the own Google client, and nothing was changed.
+    GivenUp {
+        id: AccountId,
     },
     /// Nothing was changed, since something would be lost.
     WouldLose {
@@ -476,13 +519,23 @@ pub(crate) struct Manager<R, V, B> {
     /// The last accounts whose removal was finished in this run (newest last), so a late Undo for
     /// one of them can be answered with its name.
     departed: VecDeque<AccountSummary>,
+    /// The change to the user's own Google client that can still be cancelled.
+    giving_up: Option<Prepared>,
     keyring: KeyringState,
     /// Hidden accounts whose removal goes on when the keyring is open.
     awaiting_keyring: HashSet<AccountId>,
     /// Whether the keyring is being looked at or opened.
     keyring_busy: bool,
+    /// Whether that is the user's press.
+    keyring_asked: bool,
+    /// The user pressed "Unlock…" while it was only looked at.
+    unlock_waits: bool,
     flow: Flow,
     generation: u64,
+    /// The import that waits for the end of a sign-in, and which one that is.
+    import: Option<(SignInAttempt, oneshot::Sender<Option<String>>)>,
+    /// The number the interface gave the latest sign-in.
+    attempt: SignInAttempt,
     /// Work that must finish before the database closes: saving sign-ins, finishing removals.
     essential: JoinSet<()>,
     /// Work that can be dropped: the browser, a sign-in waiting for its answer.
@@ -523,11 +576,16 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             beside: HashMap::new(),
             changing: HashMap::new(),
             departed: VecDeque::new(),
+            giving_up: None,
             keyring: KeyringState::Open,
             awaiting_keyring: HashSet::new(),
             keyring_busy: false,
+            keyring_asked: false,
+            unlock_waits: false,
             flow: Flow::Idle,
             generation: 0,
+            import: None,
+            attempt: SignInAttempt::default(),
             essential: JoinSet::new(),
             incidental: JoinSet::new(),
             network,
@@ -559,6 +617,14 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
 
     fn visible(&self, id: AccountId) -> Option<&Account> {
         self.find(id).filter(|account| !account.removal_pending)
+    }
+
+    /// The accounts at `address`, however it is written.
+    fn visible_at(&self, address: &EmailAddress) -> impl Iterator<Item = &Account> {
+        let key = address_key(address.as_str());
+        self.accounts.iter().filter(move |account| {
+            !account.removal_pending && address_key(account.address.as_str()) == key
+        })
     }
 
     fn has_visible(&self) -> bool {
@@ -645,15 +711,17 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         self.status.set_accounts(count, &self.events);
     }
 
-    fn sign_in_state(&self, state: SignInState) {
-        self.events.emit(Event::SignIn(state));
+    fn sign_in_state(&mut self, state: SignInState) {
+        self.answer_import(&state);
+        let attempt = self.attempt;
+        self.events.emit(Event::SignIn { attempt, state });
     }
 
     fn adding_state(&self, state: AddingState) {
         self.events.emit(Event::Adding(state));
     }
 
-    fn ended(&self, way: Way, ending: Ending) {
+    fn ended(&mut self, way: Way, ending: Ending) {
         match way {
             Way::Browser => self.sign_in_state(ending.into()),
             Way::Address => self.adding_state(ending.into()),
@@ -723,8 +791,14 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let can = self.records.capabilities(id).await?;
         let tls = self.shared.tls.get_or_try_init(TlsClient::load).await?;
         let ready = Ready::of_kept(&servers)?;
+        let server = ready.imap_server();
+        #[cfg(test)]
+        let server = match self.shared.gmail_imap.get() {
+            Some(gmail) if servers.incoming().host() == "imap.gmail.com" => gmail.clone(),
+            _ => server,
+        };
         Ok(Reached {
-            server: ready.imap_server(),
+            server,
             tls: tls.clone(),
             kept: servers.incoming().clone(),
             outgoing: ready.smtp_server(),
@@ -789,7 +863,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     Told::Unsettled(id) => self.settle_change(id),
                     Told::FurtherRefused(id) => self.further_refused(id).await,
                     Told::OldMailRefused(id) => self.old_mail_refused(id).await,
-                    Told::Keyring(seen) => self.keyring_seen(seen),
+                    Told::Keyring(seen) => self.keyring_seen(seen).await,
                 },
                 Ok(()) = self.network.changed() => {
                     if *self.network.borrow() == Connectivity::Online {
@@ -802,7 +876,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 // Without a keyring only the user's press looks for one: opening one that has just been started can make it
                 // ask for a password.
                 () = tokio::time::sleep(look_every), if !self.keyring_busy
-                    && matches!(self.keyring, KeyringState::Locked | KeyringState::StillLocked) =>
+                    && matches!(
+                        self.keyring,
+                        KeyringState::Locked | KeyringState::StillLocked | KeyringState::NewVersion
+                    ) =>
                 {
                     self.look_at_keyring();
                 }
@@ -872,9 +949,12 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         work: impl Future<Output = Result<(), CredentialStoreError>> + Send + 'static,
     ) {
         if self.keyring_busy {
+            // The user's press isn't lost to a look that is just going on.
+            self.unlock_waits |= asked && !self.keyring_asked;
             return;
         }
         self.keyring_busy = true;
+        self.keyring_asked = asked;
         let inputs = self.inputs.clone();
         self.incidental.spawn(async move {
             let result = work.await;
@@ -882,7 +962,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         });
     }
 
-    fn keyring_answered(&mut self, asked: bool, result: &Result<(), CredentialStoreError>) {
+    async fn keyring_answered(&mut self, asked: bool, result: &Result<(), CredentialStoreError>) {
         self.keyring_busy = false;
         if let Err(error) = result {
             tracing::debug!(%error, asked, "the keyring can't be read");
@@ -890,13 +970,16 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let seen = Seen::of(result);
         if !asked {
             if let Some(seen) = seen {
-                self.keyring_seen(seen);
+                self.keyring_seen(seen).await;
+            }
+            if std::mem::take(&mut self.unlock_waits) {
+                self.unlock_keyring();
             }
             return;
         }
         let before = self.keyring;
         match seen {
-            Some(seen @ (Seen::Open | Seen::Missing)) => self.keyring_seen(seen),
+            Some(seen @ (Seen::Open | Seen::Missing)) => self.keyring_seen(seen).await,
             // Also when it failed: the user pressed the button, and it is not open.
             Some(Seen::Locked) | None => self.set_keyring(KeyringState::StillLocked),
         }
@@ -905,7 +988,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         }
     }
 
-    fn keyring_seen(&mut self, seen: Seen) {
+    async fn keyring_seen(&mut self, seen: Seen) {
         if seen == Seen::Open {
             self.set_keyring(KeyringState::Open);
             for id in std::mem::take(&mut self.awaiting_keyring) {
@@ -919,8 +1002,19 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         }
         match (seen, self.keyring) {
             // What the user was told after their press stays. Open was dealt with above.
-            (Seen::Open, _) | (Seen::Locked, KeyringState::StillLocked) => {}
-            (Seen::Locked, _) => self.set_keyring(KeyringState::Locked),
+            (Seen::Open, _)
+            | (
+                Seen::Locked,
+                KeyringState::Locked | KeyringState::StillLocked | KeyringState::NewVersion,
+            ) => {}
+            (Seen::Locked, KeyringState::Open | KeyringState::Missing) => {
+                let is_new_version = self.shared.vault.asks_about_new_version().await;
+                self.set_keyring(if is_new_version {
+                    KeyringState::NewVersion
+                } else {
+                    KeyringState::Locked
+                });
+            }
             (Seen::Missing, _) => self.set_keyring(KeyringState::Missing),
         }
     }
@@ -961,7 +1055,16 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 ask,
                 result,
             } => self.committed(account, ask, result).await,
-            Input::Keyring { asked, result } => self.keyring_answered(asked, &result),
+            Input::AllowImport {
+                account,
+                permission,
+                window,
+                answer,
+            } => {
+                self.allow_import(account, permission, window, answer).await;
+            }
+            Input::ImportGivenUp => self.import_given_up(),
+            Input::Keyring { asked, result } => self.keyring_answered(asked, &result).await,
             Input::Shutdown(reply) => {
                 self.shutdown().await;
                 let _ = reply.send(());
@@ -970,13 +1073,29 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     }
 
     async fn command(&mut self, command: Command) {
+        if matches!(
+            command,
+            Command::StartSignIn { .. }
+                | Command::SignInAgain { .. }
+                | Command::Adding(_)
+                | Command::Permission(PermissionCommand::Allow { .. })
+        ) {
+            // The sign-in it waits for may give way to this one.
+            self.import = None;
+        }
         match command {
-            Command::QueryAccounts => self.events.emit(Event::Accounts(self.summaries())),
+            Command::QueryAccounts => {
+                self.events.emit(Event::Accounts(self.summaries()));
+                if self.keyring != KeyringState::Open {
+                    // It is usually seen before the window is there.
+                    self.events.emit(Event::Keyring(self.keyring));
+                }
+            }
             Command::StartSignIn { .. } | Command::SignInAgain { .. } => {
                 self.sign_in(command, true).await;
             }
             Command::OpenSignInPage { window } => self.open_page_again(window),
-            Command::CancelSignIn => self.cancel_sign_in(),
+            Command::CancelSignIn { attempt } => self.cancel_sign_in(attempt),
             Command::ContinueSignIn => self.continue_sign_in(Way::Browser),
             Command::Adding(command) => self.adding(command).await,
             Command::Beside(command) => self.beside(command).await,
@@ -999,6 +1118,11 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 }
             }
             Command::UnlockKeyring => self.unlock_keyring(),
+            Command::LeaveKeyring => {
+                if self.keyring == KeyringState::NewVersion {
+                    self.set_keyring(KeyringState::Locked);
+                }
+            }
             // The command loop answers these, or sends them to the mail hub.
             Command::QueryStatus
             | Command::QuerySettings
@@ -1009,12 +1133,15 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             | Command::Writing(_)
             | Command::Agenda(_)
             | Command::Calendar(_)
+            | Command::Contacts(_)
             | Command::App(_)
             | Command::Search(_)
             | Command::Storage(_)
             | Command::Replies(_)
-            | Command::Keys(_)
+            | Command::Keys(..)
             | Command::Rules(_)
+            | Command::Import(_)
+            | Command::Export(_)
             | Command::Notify(_) => {}
         }
     }
@@ -1026,21 +1153,37 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     async fn sign_in(&mut self, command: Command, retry: bool) {
         let retry = retry.then(|| command.clone());
         match command {
-            Command::StartSignIn { target, window } => {
+            Command::StartSignIn {
+                attempt,
+                target,
+                window,
+            } => {
+                self.attempt = attempt;
                 self.start_sign_in(target, window, retry).await;
             }
-            Command::SignInAgain { account, window } => {
+            Command::SignInAgain {
+                attempt,
+                account,
+                window,
+            } => {
+                self.attempt = attempt;
                 self.sign_in_again(account, window, retry).await;
             }
-            Command::Adding(AddingCommand::Start { address, window }) => {
+            Command::Adding(AddingCommand::Start {
+                attempt,
+                address,
+                window,
+            }) => {
+                self.attempt = attempt;
                 self.start_adding(&address, window, retry.is_some());
             }
             Command::Permission(PermissionCommand::Allow {
+                attempt,
                 account,
                 permission,
                 window,
             }) => {
-                self.allow(account, permission, window, retry.is_some())
+                self.allow(attempt, account, permission, window, retry.is_some())
                     .await;
             }
             _ => {}
@@ -1126,6 +1269,9 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         if let Flow::Held { plan, .. } = &self.flow {
             let claims = plan.claims();
             self.release(claims);
+        }
+        if let Some(prepared) = self.giving_up.take() {
+            prepared.give_up();
         }
         self.flow = Flow::Idle;
         self.generation += 1;
@@ -1222,8 +1368,17 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         }
     }
 
-    fn cancel_sign_in(&mut self) {
+    fn cancel_sign_in(&mut self, attempt: SignInAttempt) {
+        if attempt != self.attempt {
+            tracing::debug!("a sign-in that is over was cancelled");
+            return;
+        }
+        // Adding an account has no number for each of its ways: what is stopped there says so on its own card, which would wait for ever.
+        let adds = matches!(self.flow, Flow::Adding(_) | Flow::Unlocking { .. });
         self.stop_flow();
+        if adds {
+            self.adding_state(AddingState::Idle);
+        }
         self.sign_in_state(SignInState::Idle);
     }
 
@@ -1460,17 +1615,24 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         };
         if current.is_some() {
             self.flow = Flow::Idle;
+            self.giving_up = None;
         }
         self.release(claims);
         self.reload().await;
         if let Some(id) = claims.changing {
-            self.go_on(id, matches!(outcome, Outcome::ServersChanged { .. }))
-                .await;
+            let is_changed = matches!(
+                outcome,
+                Outcome::ServersChanged { .. } | Outcome::HasOwnClient { .. }
+            );
+            self.go_on(id, is_changed).await;
         }
         if let Outcome::Renewed { id, .. } = &outcome {
             self.awaiting_keyring.remove(id);
         }
-        if matches!(outcome, Outcome::Added { .. } | Outcome::Renewed { .. }) {
+        if matches!(
+            outcome,
+            Outcome::Added { .. } | Outcome::Renewed { .. } | Outcome::HasOwnClient { .. }
+        ) {
             // The sign-in was saved in it.
             self.keyring_seen(Seen::Open);
         }
@@ -1478,7 +1640,8 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             account: Account { id, .. },
             ..
         }
-        | Outcome::Renewed { id, .. } = &outcome
+        | Outcome::Renewed { id, .. }
+        | Outcome::HasOwnClient { id, .. } = &outcome
         {
             self.granted_anew(*id).await;
         }
@@ -1497,31 +1660,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         outcome: Outcome,
     ) -> Option<Ending> {
         match outcome {
-            Outcome::Added { account, signed_in } => {
-                if self.find(account.id).is_none() {
-                    // The list could not be read again; the database has the account.
-                    self.accounts.push(account.clone());
-                    self.reach().await;
-                }
-                let (asks_folders, left_out) = (signed_in.asks_folders(), signed_in.left_out());
-                let is_at_server = matches!(signed_in, Fresh::Mailbox(_));
-                self.install(account.id, signed_in).await;
-                if asks_folders {
-                    self.folders_guessed(account.id).await;
-                }
-                self.publish();
-                if is_at_server {
-                    self.look_beside(account.id).await;
-                }
-                Some(
-                    self.visible(account.id)
-                        .map_or(Ending::Gone, |account| Ending::Done {
-                            account: self.summary(account),
-                            asks_folders,
-                            left_out,
-                        }),
-                )
-            }
+            Outcome::Added { account, signed_in } => Some(self.added(account, signed_in).await),
             Outcome::Renewed {
                 id,
                 signed_in,
@@ -1544,6 +1683,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     account,
                     is_other_mailbox,
                 }))
+            }
+            outcome @ (Outcome::HasOwnClient { .. }
+            | Outcome::OnceMore { .. }
+            | Outcome::NoOwnClient { .. }
+            | Outcome::GivenUp { .. }) => {
+                self.own_client_settled(generation, is_current, outcome)
+                    .await
             }
             // Its card was closed: nobody is there to be asked.
             Outcome::WouldLose { .. } if !is_current => None,
@@ -1599,6 +1745,31 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     fn ending(&self, id: AccountId, of: impl FnOnce(AccountSummary) -> Ending) -> Ending {
         self.visible(id)
             .map_or(Ending::Gone, |account| of(self.summary(account)))
+    }
+
+    /// A new account is in the database: it gets its service, and shows.
+    async fn added(&mut self, account: Account, signed_in: Fresh) -> Ending {
+        if self.find(account.id).is_none() {
+            // The list could not be read again; the database has the account.
+            self.accounts.push(account.clone());
+            self.reach().await;
+        }
+        let (asks_folders, left_out) = (signed_in.asks_folders(), signed_in.left_out());
+        let is_at_server = matches!(signed_in, Fresh::Mailbox(_));
+        self.install(account.id, signed_in).await;
+        if asks_folders {
+            self.folders_guessed(account.id).await;
+        }
+        self.publish();
+        if is_at_server {
+            self.look_beside(account.id).await;
+        }
+        self.visible(account.id)
+            .map_or(Ending::Gone, |account| Ending::Done {
+                account: self.summary(account),
+                asks_folders,
+                left_out,
+            })
     }
 
     async fn renewed(
@@ -1738,7 +1909,15 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let page = async {
             let can = self.records.capabilities(id).await?;
             let servers = self.records.mail_servers(id).await?;
+            let can_have_own_client = self.can_have_own_client(id);
+            let leaving = if can_have_own_client {
+                own_client::leaving(&self.records, id).await?
+            } else {
+                Leaving::default()
+            };
             Ok(AccountPage {
+                can_have_own_client,
+                leaving,
                 can,
                 sent_copies: self.records.sent_copies(id).await?,
                 folders_guessed: self.records.folders_are_guessed(id).await?,
@@ -2082,6 +2261,14 @@ async fn save<R: Records, V: Vault>(
     plan: Plan,
     signed_in: Fresh,
 ) -> Outcome {
+    if let Plan::OwnClient {
+        id,
+        prepared,
+        tries,
+    } = plan
+    {
+        return own_client::switch(records, shared, id, prepared, tries, signed_in).await;
+    }
     if let Plan::Servers { id, .. } = &plan
         && !pause(shared, *id).await
     {
@@ -2098,6 +2285,8 @@ async fn save<R: Records, V: Vault>(
             restore,
             already_added,
         } => renew(records, shared, id, restore, already_added, signed_in).await,
+        // Handled above.
+        Plan::OwnClient { id, .. } => Outcome::GivenUp { id },
         Plan::Servers { .. } => change_servers(records, shared, plan, signed_in).await,
     }
 }
@@ -2420,21 +2609,11 @@ async fn change_servers<R: Records, V: Vault>(
         return Outcome::Gone;
     };
     // Before the keyring is written: the entry of the other account stays its own.
-    let other = all
-        .iter()
-        .find(|row| row.id != id && row.identity == mailbox.identity);
-    if let Some(other) = other {
-        if !other.removal_pending {
-            return Outcome::AlreadyAdded { existing: other.id };
-        }
-        // Removed and not gone yet: it goes now, as when it is added again in another way.
-        if let Err(error) = shared.vault.delete(&other.identity, Ask::User).await {
-            return keyring_outcome(error, plan, signed_in);
-        }
-        match records.remove(other.id).await {
-            Ok(_) | Err(StoreError::NotFound { .. }) => {}
-            Err(error) => return Outcome::storage(&error),
-        }
+    match make_way(records, shared, &all, id, &mailbox.identity).await {
+        Ok(None) => {}
+        Ok(Some(existing)) => return Outcome::AlreadyAdded { existing },
+        Err(NoEntry::Keyring(error)) => return keyring_outcome(error, plan, signed_in),
+        Err(NoEntry::Store(error)) => return Outcome::storage(&error),
     }
     let had = match records.mail_servers(id).await {
         Ok(had) => had,
@@ -2449,6 +2628,30 @@ async fn change_servers<R: Records, V: Vault>(
         Err(error) => return keyring_outcome(error, plan, signed_in),
     };
     write_change(records, shared, plan, signed_in, was, before).await
+}
+
+/// Sees to it that no other account has `identity`, which account `id` is to have. Says which one has it, when that one stays; one that was removed
+/// and is not gone yet goes now, as when it is added again in another way.
+async fn make_way<R: Records, V: Vault>(
+    records: &R,
+    shared: &Shared<V>,
+    all: &[Account],
+    id: AccountId,
+    identity: &Identity,
+) -> Result<Option<AccountId>, NoEntry> {
+    let mut others = all.iter();
+    let Some(other) = others.find(|row| row.id != id && row.identity == *identity) else {
+        return Ok(None);
+    };
+    if !other.removal_pending {
+        return Ok(Some(other.id));
+    }
+    let gone = shared.vault.delete(&other.identity, Ask::User).await;
+    gone.map_err(NoEntry::Keyring)?;
+    match records.remove(other.id).await {
+        Ok(_) | Err(StoreError::NotFound { .. }) => Ok(None),
+        Err(error) => Err(NoEntry::Store(error)),
+    }
 }
 
 /// What was in the entry that a change of servers writes to.

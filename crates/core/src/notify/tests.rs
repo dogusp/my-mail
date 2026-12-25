@@ -54,6 +54,7 @@ fn mail(id: &str, from: &str) -> RemoteMessage {
         meeting: None,
         classification: Classification::Focused,
         size: None,
+        protection: None,
     }
 }
 
@@ -70,6 +71,8 @@ struct Bench {
     settings: watch::Sender<Settings>,
     agenda: mpsc::UnboundedReceiver<agenda::Input>,
     calendar: mpsc::UnboundedReceiver<calendar::Input>,
+    contacts: mpsc::UnboundedReceiver<contacts::Input>,
+    reminders: mpsc::UnboundedSender<calendar::Note>,
     inputs: mpsc::UnboundedSender<Input>,
     events: Events,
     hub: JoinHandle<()>,
@@ -88,6 +91,8 @@ impl Bench {
         let settings = watch::Sender::new(Settings::default());
         let (agenda_tx, agenda) = mpsc::unbounded_channel();
         let (calendar_tx, calendar) = mpsc::unbounded_channel();
+        let (contacts_tx, contacts) = mpsc::unbounded_channel();
+        let (reminders, told) = mpsc::unbounded_channel();
         let (tx, rx) = mpsc::unbounded_channel();
         let opened = open(Parts {
             store: store.clone(),
@@ -95,6 +100,8 @@ impl Bench {
             bus: Some(desktop.bus()),
             agenda: Some(agenda_tx),
             calendar: Some(calendar_tx),
+            contacts: Some(contacts_tx),
+            reminders: Some(told),
             since: Timestamp::from_unix_millis(START),
             pace: Pace {
                 gather: Duration::from_millis(80),
@@ -110,6 +117,8 @@ impl Bench {
             settings,
             agenda,
             calendar,
+            contacts,
+            reminders,
             inputs: opened.inputs,
             events: Events::new(rx),
             hub: tokio::spawn(opened.run),
@@ -535,6 +544,11 @@ async fn the_agenda_and_the_calendar_hear_of_meetings_and_of_the_window() {
         Some(calendar::Input::Looked)
     ));
     assert!(bench.calendar.is_empty());
+    assert!(matches!(
+        bench.contacts.recv().await,
+        Some(contacts::Input::Looked)
+    ));
+    assert!(bench.contacts.is_empty());
     bench.stop().await;
 }
 
@@ -555,4 +569,182 @@ fn only_the_application_itself_uses_the_desktop() {
     );
     let off = AccountsConfig::system().with_notifications(None);
     assert_eq!(off.notifications, None);
+}
+
+fn ringing(can_join: bool) -> Box<calendar::Ringing> {
+    Box::new(calendar::Ringing {
+        key: calendar::Key::Draft(7),
+        title: "Stand-up".to_owned(),
+        place: agenda::Place::default(),
+        is_online: can_join,
+        can_join,
+        day: my_mail_model::Day::new(2026, 12, 22).unwrap(),
+        days_ahead: 0,
+        minutes: Some((840, 855)),
+        countdown: Some(agenda::Countdown::StartsIn(15)),
+    })
+}
+
+/// Reminders come whether the window is in front or not, and whether mail is told of or not.
+#[tokio::test]
+async fn a_reminder_can_be_joined_put_off_and_opened() {
+    use crate::calendar::{CalendarCommand, Key, Note, RemindAct, SnoozeBy};
+    let mut bench = Bench::new().await;
+    bench.settings.send_modify(|all| all.notifications = false);
+    bench.command(NotifyCommand::WindowActive { active: true });
+    assert!(matches!(
+        bench.calendar.recv().await,
+        Some(calendar::Input::Looked)
+    ));
+    bench.command(NotifyCommand::Clock {
+        twelve_hours: true,
+        month_first: true,
+    });
+    bench.reminders.send(Note::Rings(ringing(true))).unwrap();
+    let shown = bench.shown(1).await.remove(0);
+    assert_eq!(shown.title, "Stand-up");
+    let actions: Vec<&str> = shown.actions.iter().skip(2).map(String::as_str).collect();
+    assert_eq!(
+        actions,
+        [
+            "join",
+            "Join",
+            "snooze",
+            "Snooze 5 min",
+            "open-event",
+            "Open"
+        ]
+    );
+    bench.desktop.press(&shown.id, "join", None).await;
+    let Some(calendar::Input::Command(CalendarCommand::Join { key, .. })) =
+        bench.calendar.recv().await
+    else {
+        panic!("it is joined");
+    };
+    assert_eq!(key, Key::Draft(7));
+    bench.closed(1).await;
+
+    bench.reminders.send(Note::Rings(ringing(false))).unwrap();
+    let shown = bench.shown(2).await.remove(1);
+    assert_eq!(shown.actions.len(), 6, "there is no link");
+    assert_eq!(shown.body, "2:00 PM–2:15 PM · in 15 min");
+    bench.desktop.press(&shown.id, "snooze", None).await;
+    let Some(calendar::Input::Command(CalendarCommand::Remind { act, .. })) =
+        bench.calendar.recv().await
+    else {
+        panic!("it is put off");
+    };
+    assert_eq!(act, RemindAct::Snooze(SnoozeBy::FiveMinutes));
+    bench.closed(2).await;
+
+    for (count, button) in [(3, "default"), (4, "open-event")] {
+        bench.reminders.send(Note::Rings(ringing(true))).unwrap();
+        let shown = bench.shown(count).await.pop().unwrap();
+        bench.desktop.press(&shown.id, button, Some("FAKE")).await;
+        let opened = NotifyEvent::OpenEvent {
+            key: Key::Draft(7),
+            day: my_mail_model::Day::new(2026, 12, 22).unwrap(),
+            activation: token("FAKE"),
+        };
+        assert_eq!(bench.event().await, opened);
+        bench.closed(count).await;
+    }
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_reminder_goes_when_it_is_over_and_with_my_mail() {
+    use crate::calendar::{Key, Note};
+    let bench = Bench::new().await;
+    bench
+        .settings
+        .send_modify(|all| all.notification_content = NotificationContent::NewMailOnly);
+    bench.reminders.send(Note::Rings(ringing(true))).unwrap();
+    let shown = bench.shown(1).await.remove(0);
+    assert_eq!(shown.title, "An event starts in 15 minutes");
+    assert_eq!(shown.actions.len(), 2, "a button would say something of it");
+    bench.reminders.send(Note::Over(Key::Draft(8))).unwrap();
+    bench.reminders.send(Note::Over(Key::Draft(7))).unwrap();
+    assert_eq!(bench.closed(1).await, [shown.id]);
+    bench.reminders.send(Note::Rings(ringing(true))).unwrap();
+    bench.shown(2).await;
+    let desktop = bench.stop().await;
+    assert_eq!(desktop.closed().len(), 2);
+}
+
+/// Some were dealt with on another device: the number is right again, and nothing makes a sound or comes back for it.
+#[tokio::test]
+async fn fewer_reminders_are_told_in_silence() {
+    use crate::calendar::Note;
+    let bench = Bench::new().await;
+    // Nothing is there that could say it.
+    bench.reminders.send(Note::Fewer(4)).unwrap();
+    bench.still(0).await;
+    bench.reminders.send(Note::More(5)).unwrap();
+    let first = bench.shown(1).await.remove(0);
+    bench.reminders.send(Note::Fewer(3)).unwrap();
+    let second = bench.shown(2).await.remove(1);
+    assert_eq!(
+        (&second.id, second.title.as_str()),
+        (&first.id, "3 more reminders")
+    );
+    assert!(second.hints.contains(&"suppress-sound=true".to_owned()));
+    assert_eq!(second.actions, first.actions);
+    assert_eq!(bench.desktop.closed(), [""; 0]);
+    // More of them are news again, in a notification of their own.
+    bench.reminders.send(Note::More(4)).unwrap();
+    let third = bench.shown(3).await.remove(2);
+    assert_ne!(third.id, first.id);
+    assert_eq!(bench.closed(1).await, [first.id]);
+    // Put away, it stays away.
+    bench.desktop.close(&third.id, 2).await;
+    tokio::time::sleep(QUIET).await;
+    bench.reminders.send(Note::Fewer(2)).unwrap();
+    bench.still(3).await;
+    bench.stop().await;
+}
+
+/// One notification for all that have none of their own, whatever notifications may show. It says anew when there are more of them.
+#[tokio::test]
+async fn the_reminders_that_are_left_have_one_notification() {
+    use crate::calendar::{CalendarCommand, Note};
+    let mut bench = Bench::new().await;
+    bench
+        .settings
+        .send_modify(|all| all.notification_content = NotificationContent::NewMailOnly);
+    bench.reminders.send(Note::More(1)).unwrap();
+    let first = bench.shown(1).await.remove(0);
+    assert_eq!(
+        (first.title.as_str(), first.body.as_str()),
+        ("1 more reminder", "")
+    );
+    bench.reminders.send(Note::More(5)).unwrap();
+    let second = bench.shown(2).await.remove(1);
+    assert_eq!(second.title, "5 more reminders");
+    assert_eq!(bench.closed(1).await, [first.id]);
+    let actions: Vec<&str> = second.actions.iter().map(String::as_str).collect();
+    assert_eq!(actions, ["default", "Open", "open-reminders", "Open"]);
+    for (count, button) in [(2, "open-reminders"), (3, "default")] {
+        let shown = bench.shown(count).await.pop().unwrap();
+        bench.desktop.press(&shown.id, button, Some("FAKE")).await;
+        let opened = NotifyEvent::OpenReminders {
+            activation: token("FAKE"),
+        };
+        assert_eq!(bench.event().await, opened);
+        assert!(matches!(
+            bench.calendar.recv().await,
+            Some(calendar::Input::Command(CalendarCommand::OpenMore))
+        ));
+        bench.closed(count).await;
+        bench.reminders.send(Note::More(2)).unwrap();
+    }
+    // Nothing is left of them: it goes, and so does one that is there when my-mail ends.
+    bench.shown(4).await;
+    bench.reminders.send(Note::More(0)).unwrap();
+    bench.closed(4).await;
+    bench.reminders.send(Note::More(0)).unwrap();
+    bench.reminders.send(Note::More(3)).unwrap();
+    bench.shown(5).await;
+    let desktop = bench.stop().await;
+    assert_eq!(desktop.closed().len(), 5);
 }

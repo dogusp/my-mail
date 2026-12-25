@@ -50,6 +50,9 @@ Row {
 
     Connections {
         target: buttons.chrome
+        // The main window has a header for the first start and one for the main screen. A click is for the one that is
+        // shown: answered by both, it would maximise the window and restore it at once.
+        enabled: buttons.visible
 
         function onMaximiseClicked() {
             buttons.toggleRequested()

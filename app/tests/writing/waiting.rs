@@ -123,7 +123,7 @@ fn a_mail_that_waited_for_its_file_when_my_mail_ended_needs_the_user() {
 
 /// Ends my-mail as a crash does, once the note of what is open has the draft. The note is written after the
 /// draft: a kill in between leaves the draft without its window.
-fn crash(desk: &Desk, app: &mut App) {
+pub(super) fn crash(desk: &Desk, app: &mut App) {
     desk.wait_until("the note for a crash has the draft", |desk| {
         std::fs::read_to_string(note(desk)).is_ok_and(|text| drafts_of(&text) == [1])
     });

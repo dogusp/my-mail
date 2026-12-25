@@ -24,6 +24,9 @@ FocusScope {
     readonly property string stopId: entries.some(one => one.id === last) ? last : words[0]?.id ?? signs[0]?.id ?? ""
     readonly property Item stop: buttonOf(stopId, leading.children.length + trailing.children.length)
 
+    // The hold of that one. It may be Delete, of another event than the one it was used for.
+    readonly property KeyHold stopHold: (stop as ToolbarButton)?.hold ?? (stop as IconButton)?.hold ?? null
+
     function buttonOf(id: string, count: int): Item {
         for (const one of [...leading.children, ...trailing.children]) {
             if (one.objectName === "tool-" + id)

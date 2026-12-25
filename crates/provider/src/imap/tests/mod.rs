@@ -5,7 +5,9 @@ mod begun;
 #[path = "../../../../imap/tests/common/mod.rs"]
 mod common;
 mod folders;
+mod gmail_ids;
 mod keeping;
+mod labelled;
 mod numbering;
 mod organising;
 mod outgoing;
@@ -23,7 +25,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use my_mail_model::{
-    AccountId, DeltaCursor, Folder, FolderId, FolderRole, RemoteMessage, ServerId,
+    AccountId, DeltaCursor, Folder, FolderId, FolderRole, Places, RemoteMessage, ServerId,
+    Whereabouts,
 };
 use my_mail_store::FolderChange;
 
@@ -44,6 +47,8 @@ struct Holder {
     folders: Vec<Folder>,
     paths: HashMap<ServerId, String>,
     messages: BTreeMap<String, RemoteMessage>,
+    /// Where they are, in a mailbox whose labels are followed.
+    places: BTreeMap<String, Places>,
     cursor: Option<DeltaCursor>,
     /// While everything is read: what was named by now.
     pass: Option<Vec<String>>,
@@ -78,7 +83,7 @@ impl Holder {
                         hidden: folder.hidden,
                     });
                 }
-                FolderChange::Remove(id) => {
+                FolderChange::Remove(id) | FolderChange::BecameLabel(id, _) => {
                     self.folders.retain(|known| known.server_id != id);
                     self.paths.remove(&id);
                 }
@@ -106,7 +111,12 @@ impl Holder {
 
     /// Reads a page and stores it. Whether there is more at once.
     async fn page(&mut self, mailbox: &ImapMailbox, folder: &ServerId) -> Result<bool, NewsError> {
-        let page = mailbox.message_page(folder, self.cursor.as_ref()).await?;
+        let cursor = self.cursor.as_ref();
+        let page = if mailbox.is_labelled() {
+            mailbox.mailbox_page(cursor).await?
+        } else {
+            mailbox.message_page(folder, cursor).await?
+        };
         self.store(mailbox, page).await
     }
 
@@ -115,24 +125,33 @@ impl Holder {
             self.pass = Some(Vec::new());
         }
         for news in page.news {
+            let mut at = None;
             let (id, message) = match news {
                 MessageNews::Whole(placed) => {
+                    at = placed.place;
                     (placed.message.server_id.clone(), Some(placed.message))
                 }
                 MessageNews::Removed(id) => (id, None),
-                MessageNews::Part { id, patch, .. } => {
+                MessageNews::Part { id, patch, place } => {
+                    at = place;
                     let message = if let Some(known) = self.messages.get(id.as_str()) {
                         let mut known = known.clone();
                         patch.apply_to(&mut known);
                         Some(known)
                     } else {
                         let found = mailbox.message(&id).await?;
-                        found.map(|placed| placed.message)
+                        found.map(|placed| {
+                            at = placed.place;
+                            placed.message
+                        })
                     };
                     (id, message)
                 }
                 other => panic!("only a mailbox says {other:?}"),
             };
+            if let Some(places) = at.as_ref().and_then(Whereabouts::places) {
+                self.places.insert(id.as_str().to_owned(), places);
+            }
             match message {
                 Some(message) => {
                     if let Some(pass) = &mut self.pass {
@@ -142,6 +161,7 @@ impl Holder {
                 }
                 None => {
                     self.messages.remove(id.as_str());
+                    self.places.remove(id.as_str());
                 }
             }
         }

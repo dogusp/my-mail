@@ -19,12 +19,12 @@ FocusScope {
     required property var commands
     required property var signIn
     required property var nextMeeting
+    // What can be done with a reminder on the card.
+    property var meetingReminder: null
     // Renames, menus and what a drag may do (ARCHITECTURE §9.6).
     required property var actions
     // The row that would take the messages being dragged, -1 for none.
     property int dropRow: -1
-    // The window shows the agenda, not mail.
-    property bool calendar: false
 
     readonly property bool windowActive: Window.active
 
@@ -50,7 +50,7 @@ FocusScope {
 
     function openMenu(row: int, point: var, fromKeyboard: bool) {
         const item = pane.rowItem(row)
-        if (!item || item.loading)
+        if (!item || item.loading || item.heading)
             return
         rows.currentIndex = row
         pane.menuRequested(row, item.body, point, fromKeyboard)
@@ -341,7 +341,7 @@ FocusScope {
             Layout.fillWidth: true
             commands: pane.commands
             nextMeeting: pane.nextMeeting
-            calendar: pane.calendar
+            meetingReminder: pane.meetingReminder
         }
     }
 

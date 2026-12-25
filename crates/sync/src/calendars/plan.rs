@@ -69,6 +69,8 @@ pub(crate) struct Listed<W = WindowId, C = CalendarId> {
     pub(crate) is_hidden: bool,
     /// The user looks at a part of it.
     pub(crate) is_seen: bool,
+    /// It is a colleague's: what is wrong with it is told of it alone, and what was read of it says nothing of the rest.
+    pub(crate) is_apart: bool,
     /// It is to be read from the start, or is being read so.
     pub(crate) is_whole: bool,
     pub(crate) synced_at: Option<Timestamp>,
@@ -667,7 +669,8 @@ impl<W: Copy + Eq, C: Copy + Eq> Plan<W, C> {
         }
         if !is_restored {
             // The oldest of what is shown says how current all of it is.
-            let shown = self.shown().map(|window| window.listed.synced_at);
+            let shown = self.shown().filter(|window| !window.listed.is_apart);
+            let shown = shown.map(|window| window.listed.synced_at);
             self.synced_at = shown.min().flatten();
         }
     }
@@ -807,10 +810,11 @@ impl<W: Copy + Eq, C: Copy + Eq> Plan<W, C> {
             .map(|since| since + self.config.slow_after)
     }
 
-    /// The list, and the calendars that are shown.
+    /// The list, and the calendars that are shown. What is wrong with a colleague's is nothing about the account.
     fn watched(&self) -> impl Iterator<Item = &Check> {
         let windows = self.windows.iter();
         windows
+            .filter(|window| !window.listed.is_apart)
             .filter(|window| window.listed.is_seen || !window.listed.is_hidden)
             .filter(|window| window.listed.is_seen || window.listed.is_main)
             .map(|window| &window.check)
@@ -833,7 +837,8 @@ impl<W: Copy + Eq, C: Copy + Eq> Plan<W, C> {
             return None;
         }
         let shown = (self.windows.iter())
-            .filter(|window| window.listed.is_main && !window.listed.is_hidden);
+            .filter(|window| window.listed.is_main && !window.listed.is_hidden)
+            .filter(|window| !window.listed.is_apart);
         shown.filter_map(|window| window.listed.synced_at).min()
     }
 

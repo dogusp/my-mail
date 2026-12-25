@@ -40,19 +40,21 @@ use my_mail_graph::{
     NewAttachment, SavedDraft, SendState, WellKnownFolder,
 };
 use my_mail_model::{AccountId, DraftId, FolderRole, ServerId, Timestamp};
-use my_mail_provider::ProviderError;
+use my_mail_provider::gmail_post::GmailPostError;
+use my_mail_provider::{ErrorKind as Kind, ProviderError};
 use my_mail_store::{DraftFile, DraftRow, ServerCopy, Store, StoreError, Touched};
 
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 
-use super::carrier::Handed;
 use super::copies::{HashWriter, is_damaged};
 use super::fetching::Sources;
+use super::laying::Laid;
 use super::parcels::{Filed, Sought};
 use super::record::{AnswerWord, Fields, graph_id, read_outbox, seen, words_sent, words_there};
 use super::seal::NotSealed;
+use super::versions::Stands;
 use super::view::FileFault;
 use crate::mail::Mailbox;
 use crate::reading::Problem;
@@ -84,15 +86,33 @@ pub(super) enum Trouble {
     /// The server was asked to make a draft that is thrown away, and has none yet.
     #[error("the server may still make a draft that is not wanted")]
     NotMadeYet,
+    /// The server does not remove a version that nobody wants any more, for now.
+    #[error("a version of a draft is still on the server")]
+    StillThere,
     /// A file that does not go along was asked for without an answer: it is not there, and may still come.
     #[error("a file that was taken out may still arrive")]
     MayArrive,
+    /// It is encrypted, and can't be opened now.
+    #[error(transparent)]
+    Closed(crate::protection::NotProtected),
     /// What is stored of a draft cannot be read whole.
     #[error("the draft on this computer cannot be read whole")]
     Unreadable,
+    /// Another program encrypted it: opened here, the next version would take its place without what is in it.
+    #[error("the draft was encrypted by another program")]
+    Encrypted,
     /// A provider other than Microsoft, or the way to it.
     #[error(transparent)]
     Provider(ProviderError),
+    /// The server of the draft's own account, which is not Microsoft's.
+    #[error(transparent)]
+    Server(ProviderError),
+    /// Gmail, about a draft of ours.
+    #[error(transparent)]
+    AtGmail(GmailPostError),
+    /// The draft could not be written as a message.
+    #[error(transparent)]
+    Unmade(NotSealed),
     /// The server ended the text of a message early.
     #[error("the server sent only part of the message")]
     Partial,
@@ -103,6 +123,15 @@ impl From<ProviderError> for Trouble {
         match error {
             ProviderError::Graph(error) => Self::Graph(error),
             error => Self::Provider(error),
+        }
+    }
+}
+
+impl From<GmailPostError> for Trouble {
+    fn from(error: GmailPostError) -> Self {
+        match error {
+            GmailPostError::Gmail(error) => Self::Server(error.into()),
+            error => Self::AtGmail(error),
         }
     }
 }
@@ -126,11 +155,21 @@ impl Trouble {
     pub(super) fn remedy(&self) -> Remedy {
         match self {
             Self::Graph(error) => remedy(error),
+            Self::Server(error) => server_remedy(error),
+            Self::AtGmail(GmailPostError::NotMarked(_) | GmailPostError::Stopped)
+            | Self::Unmade(NotSealed::Disk(_) | NotSealed::Store(_) | NotSealed::Stopped) => {
+                Remedy::Later(None)
+            }
+            Self::Unmade(NotSealed::Damaged(_)) => Remedy::None(FailureReason::FileDamaged),
+            Self::AtGmail(_) | Self::Unmade(_) => Remedy::None(FailureReason::Refused),
             Self::Store(_)
             | Self::Restless
             | Self::NotMadeYet
+            | Self::StillThere
             | Self::MayArrive
             | Self::Unreadable
+            | Self::Encrypted
+            | Self::Closed(_)
             | Self::Provider(_)
             | Self::Partial => Remedy::Later(None),
             Self::File(FileFault::TooLarge) => Remedy::None(FailureReason::TooLarge),
@@ -143,14 +182,23 @@ impl Trouble {
         match self {
             Self::Graph(error) => Problem::from_graph(error),
             Self::Store(error) => Problem::from_store(error),
-            Self::Provider(error) => Problem::from_provider(error),
+            Self::Provider(error) | Self::Server(error) => Problem::from_provider(error),
+            Self::Unmade(NotSealed::Store(error)) => Problem::from_store(error),
             Self::Partial => Problem {
                 reason: crate::ProblemReason::NoAnswer,
                 details: crate::accounts::error_details(self),
             },
+            Self::Closed(error) => closed_problem(error),
+            Self::Encrypted => Problem {
+                reason: crate::ProblemReason::EncryptedElsewhere,
+                details: crate::accounts::error_details(self),
+            },
             Self::File(_)
+            | Self::AtGmail(_)
+            | Self::Unmade(_)
             | Self::Restless
             | Self::NotMadeYet
+            | Self::StillThere
             | Self::MayArrive
             | Self::Unreadable => Problem {
                 reason: crate::ProblemReason::Unexpected,
@@ -160,7 +208,34 @@ impl Trouble {
     }
 }
 
-fn remedy(error: &GraphError) -> Remedy {
+/// The same for a server that is not Microsoft's.
+fn server_remedy(error: &ProviderError) -> Remedy {
+    match error.kind() {
+        Kind::Offline => Remedy::Connection,
+        Kind::SignInAgain => Remedy::SignIn,
+        Kind::TooLarge => Remedy::None(FailureReason::TooLarge),
+        Kind::QuotaExceeded | Kind::AccessDenied => Remedy::None(FailureReason::SendingNotAllowed),
+        _ => Remedy::Later(error.retry_after()),
+    }
+}
+
+/// Why an encrypted draft can't be opened, for the user.
+pub(super) fn closed_problem(error: &crate::protection::NotProtected) -> Problem {
+    use crate::ProblemReason;
+    use crate::keys::{NoPassphrase, NoStore};
+    use crate::protection::NotProtected;
+    Problem {
+        reason: match error {
+            NotProtected::Locked(_, NoPassphrase::Ask | NoPassphrase::Store(NoStore::Locked)) => {
+                ProblemReason::KeyringLocked
+            }
+            _ => ProblemReason::Unexpected,
+        },
+        details: error.to_string(),
+    }
+}
+
+pub(super) fn remedy(error: &GraphError) -> Remedy {
     match error.underlying().kind() {
         // Not done, and nothing to wait for: only the look before it was too long ago.
         _ if matches!(
@@ -241,6 +316,8 @@ pub(super) enum TextEnd {
     /// The text is longer than a mail can be. The server is not given it: it would refuse it, or give it back
     /// cut (`SavedBody::read`).
     TooLong,
+    /// The server has no place for drafts, or this one may not be there: it stays on this computer.
+    OnlyHere,
 }
 
 /// What a message has: its words, when they can be told, and the names of its files.
@@ -295,6 +372,8 @@ pub(super) enum Found {
 pub(super) enum End<M> {
     Text(Result<TextEnd, Trouble>),
     Checked(Result<CheckEnd<M>, Trouble>),
+    /// The same of one whose mail leaves from here.
+    Stood(Result<Stands, Trouble>),
     File {
         file: i64,
         /// To go on where it stopped.
@@ -313,7 +392,7 @@ pub(super) enum End<M> {
     /// The same of one that was sealed here.
     Handed {
         attempt: my_mail_compose::AttemptId,
-        handed: Handed,
+        laid: Laid,
     },
     Looked(Result<Found, Trouble>),
     /// The same of one that was sealed here.
@@ -335,6 +414,8 @@ pub(super) enum Left {
     Other(Other),
     /// Another device sent it, and this draft took its place. Its row is still there.
     SentBefore(DraftId),
+    /// It was there and is gone, not through us, and this draft took its place. Nobody can say whether another device sent it.
+    GoneBefore(DraftId),
     /// It was sent after all, by an attempt of ours that had no answer.
     Sent,
 }
@@ -1499,15 +1580,22 @@ impl<M: Mailbox> Courier<M> {
             };
             let now = compare(&self.store, &ready, &row, false);
             let (now, files) = tokio::try_join!(now, files)?;
-            let Now::Draft {
-                is_deleted: false,
-                is_same,
-                ..
-            } = now
-            else {
+            let (is_deleted, is_same) = match &now {
+                Now::Draft {
+                    is_deleted,
+                    is_same,
+                    ..
+                } => (*is_deleted, *is_same),
+                Now::Sent | Now::Gone => {
+                    drop(ready);
+                    break self.left_of(&row, &id, &now).await?;
+                }
+            };
+            if is_deleted && !(is_same && row.erase) {
+                // Whoever put it into Deleted Items did what was to be done. One that must not stay readable goes from there, too.
                 drop(ready);
                 break self.left_of(&row, &id, &now).await?;
-            };
+            }
             if is_same && !is_adopted {
                 // Which of its files are Exchange's is found out first, and the rest is somebody's.
                 drop(ready);
@@ -1532,11 +1620,21 @@ impl<M: Mailbox> Courier<M> {
                 late.insert(unknown.id.clone());
                 continue;
             }
+            if is_deleted && unknown.is_some() {
+                // Somebody else's file is in it, and it is where they put it.
+                drop(ready);
+                break self.left_of(&row, &id, &now).await?;
+            }
             if !is_same || unknown.is_some() {
                 stays = true;
                 break now.other(&row).map_or(Left::Nothing, Left::Other);
             }
-            let Err(error) = ready.discard_draft(&id).await else {
+            let thrown = if row.erase {
+                ready.erase_draft(&id).await
+            } else {
+                ready.discard_draft(&id).await
+            };
+            let Err(error) = thrown else {
                 break Left::Nothing;
             };
             drop(ready);
@@ -1647,11 +1745,12 @@ async fn wait_to_discard(error: GraphError, attempt: &mut u32) -> Result<(), Gra
 
 /// Throws a draft of the server's away that is not one of ours any more and was `known` as it is. One that was
 /// sent stays in Sent Items and one that was changed again stays in Drafts, so it is looked at before each
-/// attempt.
+/// attempt. For good if the draft here `is_secret`: nobody finds it readable in Deleted Items.
 pub(super) async fn throw_away<M: Mailbox>(
     client: &GraphClient<M>,
     message: &MessageId,
     known: &Other,
+    is_secret: bool,
 ) -> Result<Thrown, GraphError> {
     let mut attempt = 0;
     loop {
@@ -1670,7 +1769,12 @@ pub(super) async fn throw_away<M: Mailbox>(
             Ok((None, _)) | Err(GraphError::NotFound(_)) => return Ok(Thrown::Done),
             Err(error) => return Err(error),
         }
-        let Err(error) = ready.discard_draft(message).await else {
+        let thrown = if is_secret {
+            ready.erase_draft(message).await
+        } else {
+            ready.discard_draft(message).await
+        };
+        let Err(error) = thrown else {
             return Ok(Thrown::Done);
         };
         drop(ready);
@@ -2069,11 +2173,13 @@ impl Past {
         )
     }
 
-    /// Throws it away, unless another device made something of it.
+    /// Throws it away, unless another device made something of it. For good if it `is_second`: a draft here has all of it, which may be
+    /// encrypted by now.
     pub(super) async fn throw_away<M: Mailbox>(
         &self,
         store: &Store,
         client: &GraphClient<M>,
+        is_second: bool,
     ) -> Result<Option<PastChange>, Trouble> {
         let mut attempt = 0;
         loop {
@@ -2083,7 +2189,12 @@ impl Past {
                 PastNow::Gone => return Ok(None),
                 PastNow::Changed(change) => return Ok(Some(change)),
             }
-            let Err(error) = ready.discard_draft(&self.id).await else {
+            let thrown = if is_second {
+                ready.erase_draft(&self.id).await
+            } else {
+                ready.discard_draft(&self.id).await
+            };
+            let Err(error) = thrown else {
                 return Ok(None);
             };
             drop(ready);

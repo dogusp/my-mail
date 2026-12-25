@@ -11,7 +11,7 @@ mod course;
 mod form;
 mod hub;
 mod view;
-mod zones;
+pub(crate) mod zones;
 
 use std::time::Duration;
 

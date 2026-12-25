@@ -24,6 +24,9 @@ Toolbar {
     // Nothing can be done with a message that is not on this computer yet.
     readonly property bool canAct: hasMessage && !reading.onlyOnServer
 
+    // A message that is a file is in no account: it can be answered, forwarded and copied into a folder (DESIGN §3.43).
+    readonly property bool isFile: reading.fileName.length > 0
+
     function offers(command: string): bool {
         return canAct && commands.available.includes(command)
     }
@@ -79,10 +82,10 @@ Toolbar {
     }
 
     Written { objectName: "reply"; command: "reply"; iconName: "reply"; text: "Reply" }
-    Written { objectName: "replyAll"; command: "reply-all"; iconName: "reply-all"; text: "Reply all" }
+    Written { objectName: "replyAll"; visible: bar.wide && !bar.isFile; command: "reply-all"; iconName: "reply-all"; text: "Reply all" }
     Written { objectName: "forward"; command: "forward"; iconName: "forward"; text: "Forward" }
     Drawn { objectName: "replyIcon"; visible: !bar.wide; command: "reply"; iconName: "reply"; text: "Reply" }
-    Drawn { objectName: "replyAllIcon"; visible: !bar.wide; command: "reply-all"; iconName: "reply-all"; text: "Reply all" }
+    Drawn { objectName: "replyAllIcon"; visible: !bar.wide && !bar.isFile; command: "reply-all"; iconName: "reply-all"; text: "Reply all" }
     Drawn { objectName: "forwardIcon"; visible: !bar.wide; command: "forward"; iconName: "forward"; text: "Forward" }
 
     Item {
@@ -98,12 +101,25 @@ Toolbar {
         }
     }
 
-    Drawn { objectName: "archive"; command: "archive"; iconName: "archive"; text: "Archive" }
-    Drawn { objectName: "delete"; command: "delete"; iconName: "delete"; text: "Delete" }
-    Drawn { objectName: "move"; command: "move"; iconName: "move"; text: "Move to folder" }
-    Drawn { objectName: "snooze"; command: "snooze"; iconName: "snooze"; text: "Snooze" }
+    ToolbarButton {
+        objectName: "copyToFolder"
+        readonly property string command: "move"
+
+        visible: bar.isFile
+        enabled: bar.offers(command)
+        iconName: "move"
+        text: "Copy to a folder…"
+        shortcut: bar.commands.keysOf(command)
+        onClicked: bar.commands.run(command)
+    }
+
+    Drawn { objectName: "archive"; visible: !bar.isFile; command: "archive"; iconName: "archive"; text: "Archive" }
+    Drawn { objectName: "delete"; visible: !bar.isFile; command: "delete"; iconName: "delete"; text: "Delete" }
+    Drawn { objectName: "move"; visible: !bar.isFile; command: "move"; iconName: "move"; text: "Move to folder" }
+    Drawn { objectName: "snooze"; visible: !bar.isFile; command: "snooze"; iconName: "snooze"; text: "Snooze" }
     Drawn {
         objectName: "flag"
+        visible: !bar.isFile
         command: "toggle-flag"
         iconName: "flag"
         idleColor: bar.reading.flagged ? Theme.warning : Theme.muted
@@ -117,6 +133,7 @@ Toolbar {
     }
     Drawn {
         objectName: "markRead"
+        visible: !bar.isFile
         command: bar.reading.unread ? "mark-read" : "mark-unread"
         iconName: bar.reading.unread ? "mail-open" : "mail"
         text: bar.reading.unread ? "Mark as read" : "Mark as unread"
@@ -126,6 +143,7 @@ Toolbar {
         id: more
 
         objectName: "moreActions"
+        visible: !bar.isFile
         iconName: "more"
         text: "More actions"
         enabled: bar.canAct

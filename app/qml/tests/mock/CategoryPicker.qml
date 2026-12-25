@@ -32,6 +32,10 @@ ListModel {
         { colour: "dark-grey", name: "Dark grey" }
     ]
 
+    property string newPlace
+    property var places: []
+    property string placesEmpty
+
     signal finished()
 
     property var calls: []
@@ -40,6 +44,8 @@ ListModel {
     property var all: [["Clients", "blue", 0, 128], ["Finance", "green", 0, 64], ["Travel", "orange", 1, 23],
                        ["Waiting for reply", "purple", 0, 9], ["Urgent", "red", 0, 4]]
     property int selected: 1
+    // The labels that the folder list does not show.
+    property var hiddenLabels: []
 
     function record(call: string) {
         calls = calls.concat([call])
@@ -57,6 +63,7 @@ ListModel {
             rows.push({ name: name, colour: colour, box: box, countText: countText,
                         marks: wanted.length > 0 ? found + "+" + wanted.length : "",
                         messagesText: messages + " messages",
+                        note: labels && hiddenLabels.includes(name) ? "Hidden in the folder list" : "",
                         spokenName: countText.length > 0 ? name + ", " + countText : name })
         }
         clear()
@@ -129,6 +136,25 @@ ListModel {
         record("chooseColour " + colour)
         newColour = colour
         colourText = "Colour: " + colours.find(one => one.colour === colour).name.toLowerCase()
+    }
+    // Gmail's: the same with the other word.
+    function gmail() {
+        labels = true
+        manageTitle = "Labels in Personal"
+        newPlace = "Personal (top level)"
+        findPlace("")
+    }
+    function findPlace(text: string) {
+        record("findPlace " + text)
+        const top = text.length > 0 ? [] : [{ name: "Personal (top level)", label: false, colour: "" }]
+        const found = all.filter(one => one[0].toLowerCase().includes(text.toLowerCase()))
+        places = top.concat(found.map(one => ({ name: one[0], label: true, colour: one[1] })))
+                    .map(one => Object.assign({ depth: 0, shown: false, marks: "", spokenName: one.name }, one))
+        placesEmpty = places.length === 0 ? "No label matches “" + text + "”." : ""
+    }
+    function choosePlace(row: int) {
+        record("choosePlace " + row)
+        newPlace = places[row].name
     }
     function create(name: string) {
         record("create " + name)

@@ -13,6 +13,9 @@ Rectangle {
     // "" for blocked pictures; "askable", "full" or "files" when there was no room.
     required property string missing
 
+    // They never load, whatever is allowed: the message came encrypted.
+    property bool never: false
+
     signal onceRequested()
     signal alwaysRequested()
     signal showRequested()
@@ -21,7 +24,7 @@ Rectangle {
                                     + actions.oneLine + Theme.space4 > width
 
     implicitHeight: stacked ? words.height + actions.height + 3 * Theme.space4
-                            : Math.max(words.height, actions.height) + 2 * Theme.space4
+                            : Math.max(words.height, actions.visible ? actions.height : 0) + 2 * Theme.space4
     radius: Theme.radiusControl
     color: Theme.selectionInactive
 
@@ -43,7 +46,8 @@ Rectangle {
         wrapMode: Text.Wrap
         textStyle: Label.Md
         tone: Label.Soft
-        text: bar.missing.length === 0 ? "Pictures blocked to protect your privacy."
+        text: bar.never ? "Pictures from the internet are never shown in encrypted mail. Attached pictures are."
+              : bar.missing.length === 0 ? "Pictures blocked to protect your privacy."
               : "Some pictures are not shown because there are too many."
                 + (bar.missing === "files" ? " They are among the files." : "")
     }
@@ -57,7 +61,7 @@ Rectangle {
         // Under the words; not read from `x`, which follows the width.
         readonly property real indent: words.x - once.leftPadding
 
-        visible: bar.missing.length === 0 || bar.missing === "askable"
+        visible: !bar.never && (bar.missing.length === 0 || bar.missing === "askable")
         spacing: Theme.space10
         width: Math.min(oneLine, bar.width - Theme.space4 - (bar.stacked ? indent : 0))
         x: bar.stacked ? indent : bar.width - width - Theme.space4

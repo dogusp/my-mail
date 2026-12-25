@@ -106,7 +106,7 @@ fn page(body: &TextBody) -> String {
 }
 
 /// Reads a plain text: takes out what is not text, notes the quotes and finds the links.
-pub(super) fn read(raw: &str) -> TextBody {
+pub(crate) fn read(raw: &str) -> TextBody {
     let end = raw.floor_char_boundary(Limits::default().max_output_bytes);
     let clean = clean(&raw[..end]);
     let mut text = String::with_capacity(clean.len());

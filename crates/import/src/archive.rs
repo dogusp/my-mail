@@ -3,7 +3,7 @@
 //!
 //! What a file is, its first bytes say, not its name. Everything here blocks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Read, Seek, SeekFrom, Write};
@@ -19,12 +19,13 @@ use crate::account::Ledger;
 use crate::damage::{Ending, Remains, Signs, breaks_off, is_torn_separator, search};
 use crate::error::{OpenError, ReadError};
 use crate::found::{
-    Aside, AskedLabel, Entry, Folder, Found, Given, Key, Labels, Loss, Losses, Means, Message,
-    Question, Role, What, Why,
+    Aside, AskedLabel, Entry, Folder, Found, Given, GivenItem, Key, Labels, Loss, Losses, Means,
+    Message, Question, Role, What, Why,
 };
 use crate::header::{Marks, Own, begins_like_mail, fields, is_mail};
 use crate::labels::{self, Doubts};
 use crate::record::{FileRecord, Note, Print, SavedPath, Sign, Stamp};
+use crate::shelves::{ItemNow, Shelves};
 use crate::system;
 use crate::tree::{Node, TOP, Tree};
 use crate::window::Window;
@@ -87,6 +88,28 @@ pub(crate) enum Is {
     Damaged(Remains),
     /// Something else.
     Other,
+}
+
+/// Whether the file is several packed into one, as Google hands its Takeout over.
+pub(crate) fn is_packed(mut file: &File) -> io::Result<bool> {
+    // `ustar` stands at the end of the first header of a tar file, the others begin with their mark.
+    const TAR: std::ops::Range<usize> = 257..262;
+    const MARKS: [&[u8]; 9] = [
+        b"PK\x03\x04",
+        b"PK\x05\x06",
+        b"PK\x07\x08",
+        b"\x1f\x8b",
+        b"7z\xbc\xaf\x27\x1c",
+        b"Rar!\x1a\x07",
+        b"BZh",
+        b"\xfd7zXZ\x00",
+        b"\x28\xb5\x2f\xfd",
+    ];
+    let mut start = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.take(TAR.end as u64).read_to_end(&mut start)?;
+    let is_marked = MARKS.iter().any(|mark| start.starts_with(mark));
+    Ok(is_marked || start.get(TAR).is_some_and(|mark| mark == b"ustar"))
 }
 
 /// Says what a file is: by its beginning, and if that is no mail, by all of it.
@@ -298,11 +321,16 @@ impl Ends {
     }
 }
 
-/// The number of the message that was written to `out`, which stands at the beginning afterwards.
-pub(crate) fn number_of(mut out: &File) -> io::Result<Option<MessageIdHeader>> {
-    let number = Own::read(head(out, 0)?.bytes).number;
+/// The number of the message that was written to `out`, and whether it has a `Date` line. The file stands at the beginning afterwards.
+pub(crate) fn number_of(mut out: &File) -> io::Result<(Option<MessageIdHeader>, bool)> {
+    let header = head(out, 0)?.bytes;
     out.rewind()?;
-    Ok(number)
+    let has_date_line = has_date_line(&header);
+    Ok((Own::read(header).number, has_date_line))
+}
+
+fn has_date_line(header: &[u8]) -> bool {
+    fields(header).any(|(name, _)| name == "date")
 }
 
 /// Keeps the header of what is written to it.
@@ -408,6 +436,8 @@ pub(crate) struct Archive {
     most_files: usize,
     /// The file that was read last, and how it was then.
     open: Option<(u32, File, Stamp)>,
+    /// The files that are calendars or contacts.
+    shelves: Shelves,
 }
 
 impl Archive {
@@ -425,7 +455,32 @@ impl Archive {
             notes: Vec::new(),
             most_files: MAX_FILES,
             open: None,
+            shelves: Shelves::known(Vec::new()),
         }
+    }
+
+    /// Those of an import that goes on, with its calendars and contacts.
+    pub(crate) fn with_shelves(mut self, files: Vec<FileRecord>) -> Self {
+        self.shelves = Shelves::known(files);
+        self
+    }
+
+    pub(crate) fn shelves(&self) -> Vec<FileRecord> {
+        self.shelves.files()
+    }
+
+    /// Whether the calendars and contacts are still what they were.
+    pub(crate) fn open_shelves(&mut self) -> Result<(), OpenError> {
+        self.shelves.open_again(&self.roots)
+    }
+
+    pub(crate) fn read_item(
+        &mut self,
+        number: u32,
+        at: u64,
+        now: &ItemNow,
+    ) -> Result<GivenItem, ReadError> {
+        self.shelves.read(&self.roots, number, at, now)
     }
 
     pub(crate) fn roots(&self) -> Vec<SavedPath> {
@@ -461,6 +516,8 @@ impl Archive {
             notes: Vec::new(),
             stop,
         };
+        self.shelves
+            .look(&self.roots, &mut look.ledger, &mut *look.tell)?;
         let listed = self.list(&mut look)?;
         look.of = listed.iter().map(|file| file.size).sum();
         for file in listed {
@@ -482,6 +539,7 @@ impl Archive {
     /// Which files there are.
     fn list(&self, look: &mut Look<'_, '_>) -> Result<Vec<Listed>, End> {
         let mut listed = Vec::new();
+        let shelves = self.shelves.paths();
         let is_one = self.roots.len() == 1;
         for (index, root) in self.roots.iter().enumerate() {
             let index = u32::try_from(index).unwrap_or(u32::MAX);
@@ -490,7 +548,10 @@ impl Archive {
             let name = root.file_name().unwrap_or_default();
             if metadata.is_dir() {
                 let folder = if is_one { TOP } else { look.folder(TOP, name) };
-                self.list_folder(root, index, folder, look, &mut listed)?;
+                self.list_folder((root, index), folder, &shelves, look, &mut listed)?;
+                continue;
+            }
+            if shelves.contains(&(index, PathBuf::new())) {
                 continue;
             }
             look.ledger.saw(1);
@@ -508,9 +569,9 @@ impl Archive {
 
     fn list_folder(
         &self,
-        root: &Path,
-        index: u32,
+        (root, index): (&Path, u32),
         top: Node,
+        shelves: &HashSet<(u32, PathBuf)>,
         look: &mut Look<'_, '_>,
         listed: &mut Vec<Listed>,
     ) -> Result<(), End> {
@@ -533,7 +594,7 @@ impl Archive {
             entries.sort_by_key(std::fs::DirEntry::file_name);
             let has_mbox_name = strip(inside.file_name().unwrap_or(root.as_os_str()), &[".mbox"]);
             let names = entries.iter().map(std::fs::DirEntry::file_name);
-            let names = names.collect::<std::collections::HashSet<_>>();
+            let names = names.collect::<HashSet<_>>();
             let mut folders = Vec::new();
             for entry in entries {
                 let name = entry.file_name();
@@ -545,6 +606,10 @@ impl Archive {
                         continue;
                     }
                     folders.push((path, look.folder(folder, &name), depth + 1));
+                    continue;
+                }
+                // Somebody else tells of it.
+                if !shelves.is_empty() && shelves.contains(&(index, path.clone())) {
                     continue;
                 }
                 look.ledger.saw(1);
@@ -702,7 +767,7 @@ impl Archive {
     fn open_same(&self, record: &FileRecord) -> Result<(File, Stamp), OpenError> {
         let inside = record.inside.path().ok_or(OpenError::Missing)?;
         let (file, stamp) = self.open(record.root, &inside)?;
-        if stamp.size() != record.print.size || Print::of(&file)? != record.print {
+        if stamp.size() != record.print.size || !record.print.is_untouched(&Print::of(&file)?) {
             return Err(OpenError::Changed);
         }
         Ok((file, stamp))
@@ -725,8 +790,11 @@ impl Archive {
         let result = self.write(&file, stamp, &record, key.at, out, stop);
         // Whatever came of it is of no use if somebody wrote into the file meanwhile.
         let now = Stamp::of(&file.metadata().map_err(OpenError::from)?);
-        if now != stamp && Print::of(&file).map_err(OpenError::from)? != record.print {
-            return Err(OpenError::Changed.into());
+        if now != stamp {
+            let print = Print::of(&file).map_err(OpenError::from)?;
+            if !record.print.has_same_content(&print) {
+                return Err(OpenError::Changed.into());
+            }
         }
         if let Err(ReadError::Damaged) = &result {
             // One bad place, or a disk that is gone?
@@ -811,6 +879,7 @@ impl Archive {
             // Only the look saw the other messages.
             record.cut == Some(at)
         };
+        let has_date_line = has_date_line(&header);
         let own = Own::read(header);
         let number = own.number.clone();
         let line = line.as_ref().map(|(sender, date)| (sender.as_str(), *date));
@@ -827,7 +896,8 @@ impl Archive {
             number,
             size,
             state: marks.state,
-            labels: marks.labels,
+            also_in: marks.sense.others(&marks.labels).cloned().collect(),
+            has_date_line,
         };
         let losses = missing.map(|(_, what)| Loss { what, name: None }).collect();
         Ok(Given::new(message, losses))

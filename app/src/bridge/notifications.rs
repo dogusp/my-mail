@@ -7,14 +7,17 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use my_mail_core::calendar::CalendarCommand;
 use my_mail_core::writing::{OutboxMessage, WritingCommand, WritingEvent};
-use my_mail_core::{Activation, Command, Event, MailEvent, SettingChange};
+use my_mail_core::{Activation, Command, Event, MailEvent, SettingChange, Timestamp};
 
+use super::calendar;
 use super::desktop::ffi::follow_active_window;
 use super::desktop::raise_window;
 use super::hub;
 use super::notifications_view::{Effect, NotificationsView, asked, level, level_name};
 use super::sign_in::send;
+use super::when::Calendar;
 use crate::chrome;
 use crate::context;
 use crate::dispatch::Delivery;
@@ -35,6 +38,7 @@ pub mod qobject {
         #[qproperty(bool, show_notifications, READ, NOTIFY)]
         #[qproperty(QString, level, READ, NOTIFY)]
         #[qproperty(bool, show_next_meeting, READ, NOTIFY)]
+        #[qproperty(bool, show_reminders, READ, NOTIFY)]
         #[qproperty(bool, show_icon_number, READ, NOTIFY)]
         #[qproperty(i32, unread, READ, NOTIFY)]
         type Notifications = super::NotificationsRust;
@@ -46,6 +50,10 @@ pub mod qobject {
         /// Whether the next meeting has its card under the folders.
         #[qinvokable]
         fn set_show_next_meeting(self: &Notifications, show: bool);
+
+        /// Whether events remind of themselves.
+        #[qinvokable]
+        fn set_show_reminders(self: &Notifications, show: bool);
 
         /// Whether the number of unread mail is on my-mail's icon.
         #[qinvokable]
@@ -65,6 +73,7 @@ pub struct NotificationsRust {
     show_notifications: bool,
     level: QString,
     show_next_meeting: bool,
+    show_reminders: bool,
     show_icon_number: bool,
     /// The unread mail in all inboxes.
     unread: i32,
@@ -78,6 +87,7 @@ impl Default for NotificationsRust {
             show_notifications: settings.notifications,
             level: QString::from(level_name(settings.notification_content)),
             show_next_meeting: settings.next_meeting,
+            show_reminders: settings.reminders,
             show_icon_number: settings.icon_number,
             unread: 0,
             view: NotificationsView::default(),
@@ -86,7 +96,7 @@ impl Default for NotificationsRust {
 }
 
 impl cxx_qt::Initialize for qobject::Notifications {
-    fn initialize(self: Pin<&mut Self>) {
+    fn initialize(mut self: Pin<&mut Self>) {
         let thread = self.qt_thread();
         hub::attach_notifications(thread.clone());
         let Some(context) = context::get() else {
@@ -118,6 +128,7 @@ impl cxx_qt::Initialize for qobject::Notifications {
             }
         }));
         send(Command::Writing(WritingCommand::QueryOutbox));
+        self.as_mut().minute();
         follow_active_window(|active| {
             hub::notifications(move |notifications| notifications.window_active(active));
         });
@@ -130,8 +141,12 @@ fn run(effects: impl IntoIterator<Item = Effect>) {
         match effect {
             Effect::Notify(command) => send(Command::Notify(command)),
             Effect::Mail(command) => send(Command::Mail(command)),
+            Effect::Week(week_starts) => {
+                send(Command::Calendar(CalendarCommand::Desktop { week_starts }));
+            }
             Effect::Raise(Activation(token)) => raise_window(token.as_deref().unwrap_or_default()),
             Effect::Outbox => hub::open_outbox(None),
+            Effect::Event(key, day) => calendar::show_event(key, Some(day)),
             Effect::Inbox(account) => {
                 hub::run_command("show-mail");
                 hub::folders(move |folders| folders.show_inbox(account));
@@ -156,6 +171,15 @@ impl qobject::Notifications {
             tracing::debug!(active, "main window active");
         }
         run(told);
+    }
+
+    /// A minute went by: the system may write times in another way now, or begin its weeks with another day.
+    pub(crate) fn minute(mut self: Pin<&mut Self>) {
+        let calendar = Calendar::system(Timestamp::now());
+        let (clock, starts) = (calendar.clock_command(), calendar.week_start());
+        let mut this = self.as_mut().rust_mut();
+        let told = [this.view.clock(clock), this.view.week(starts)];
+        run(told.into_iter().flatten());
     }
 
     fn outbox(mut self: Pin<&mut Self>, messages: &[OutboxMessage]) {
@@ -191,6 +215,10 @@ impl qobject::Notifications {
             self.as_mut().rust_mut().show_next_meeting = settings.next_meeting;
             self.as_mut().show_next_meeting_changed();
         }
+        if self.show_reminders != settings.reminders {
+            self.as_mut().rust_mut().show_reminders = settings.reminders;
+            self.as_mut().show_reminders_changed();
+        }
         if self.show_icon_number != settings.icon_number {
             self.as_mut().rust_mut().show_icon_number = settings.icon_number;
             self.as_mut().show_icon_number_changed();
@@ -209,6 +237,10 @@ impl qobject::Notifications {
 
     fn set_show_next_meeting(&self, show: bool) {
         hub::change_setting(SettingChange::NextMeeting(show));
+    }
+
+    fn set_show_reminders(&self, show: bool) {
+        hub::change_setting(SettingChange::Reminders(show));
     }
 
     fn set_show_icon_number(&self, show: bool) {

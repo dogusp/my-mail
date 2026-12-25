@@ -19,7 +19,7 @@ const COPYING: [&str; 2] = ["IMAP4rev1 UIDPLUS", BARE];
 pub(super) struct Paper {
     pub(super) texts: Arc<Mutex<HashMap<ServerId, String>>>,
     /// It can't be written, or not read.
-    is_full: Arc<AtomicBool>,
+    pub(super) is_full: Arc<AtomicBool>,
     is_torn: Arc<AtomicBool>,
 }
 

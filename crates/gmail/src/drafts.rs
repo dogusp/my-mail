@@ -186,6 +186,29 @@ impl<T: AccessTokens> GmailClient<T> {
             .await
     }
 
+    /// Deletes a draft for good, when it still is the one last seen; not into the bin. The draft is looked at right
+    /// before, as in [`GmailClient::update_draft`]. Thirty quota units. Whether this deleted it: `false` when it was gone by then,
+    /// because of somebody else or of an earlier request that had no answer.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GmailError`] but "not found"; [`GmailError::DraftChanged`] when it holds another message, and stays.
+    pub async fn delete_draft(&self, last_seen: &Draft) -> Result<bool, GmailError> {
+        let look = self.look(&last_seen.id).and_reserve(10);
+        let now = match self.json(&look).await {
+            Err(error) if error.is_not_found() => return Ok(false),
+            now => now?.read(Draft::parse)?,
+        };
+        if now.message_id != last_seen.message_id {
+            return Err(GmailError::DraftChanged);
+        }
+        let call = Call::delete(self.me(["drafts", last_seen.id.as_str()]), 0);
+        match self.done(&call).await {
+            Err(error) if error.is_not_found() => Ok(false),
+            done => done.map(|()| true),
+        }
+    }
+
     fn look(&self, id: &DraftId) -> Call {
         let mut url = self.me(["drafts", id.as_str()]);
         url.query_pairs_mut().append_pair("format", "minimal");
@@ -324,7 +347,7 @@ impl<T: AccessTokens> GmailClient<T> {
         if let Some(draft) = self.draft(&attempt.draft.id).await? {
             return Ok(Settled::StillDraft(draft));
         }
-        let mut found = self.sent_since(attempt).await?;
+        let mut found = self.sent_since(attempt.since, attempt.at).await?;
         if let Some(header) = &attempt.message_id_header
             && let Some(message) = found.iter().find(|message| {
                 message.headers.get("Message-ID").map(str::trim) == Some(header.trim())
@@ -336,13 +359,20 @@ impl<T: AccessTokens> GmailClient<T> {
         Ok(Settled::Gone(found))
     }
 
-    /// The messages sent since an attempt.
-    async fn sent_since(&self, attempt: &SendAttempt) -> Result<Vec<Message>, GmailError> {
-        let ids = match self.added_since(attempt.since).await {
+    /// The messages sent since the mailbox stood at `since`, which was the moment `at`, as a list describes them. It changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GmailError`].
+    pub async fn sent_since(
+        &self,
+        since: HistoryId,
+        at: Timestamp,
+    ) -> Result<Vec<Message>, GmailError> {
+        let ids = match self.added_since(since).await {
             Ok(ids) => ids,
             Err(error) if error.kind() == ErrorKind::HistoryExpired => {
-                let earliest = attempt
-                    .at
+                let earliest = at
                     .unix_millis()
                     .saturating_sub(i64::try_from(CLOCK_ROOM.as_millis()).unwrap_or(i64::MAX));
                 let query = ListQuery::labelled(SystemLabel::Sent)

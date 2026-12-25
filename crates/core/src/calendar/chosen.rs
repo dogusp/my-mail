@@ -295,7 +295,8 @@ impl Chosen {
 }
 
 /// The whole half hours from where the pointer was pressed to where it is, in either direction; at least one.
-pub(super) fn half_hours(pressed: u16, now: u16) -> (u16, u16) {
+#[must_use]
+pub fn half_hours(pressed: u16, now: u16) -> (u16, u16) {
     let last = DAY_MINUTES - 1;
     let (low, high) = (
         pressed.min(now).min(last),

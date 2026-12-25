@@ -12,6 +12,7 @@
 
 mod abilities;
 mod draft;
+mod everything;
 mod files;
 mod finding;
 mod free_busy;
@@ -32,6 +33,7 @@ pub(crate) use record::parse_record;
 
 pub use abilities::{CalendarAbilities, UsedPlace, places_used};
 pub use draft::{EventChanges, EventDraft, Invitee, TransactionId};
+pub use everything::{EventIdsPage, EventsPage};
 pub use free_busy::{
     BusyTime, FreeBusy, MeetingWish, NoTime, SUGGESTIONS_PERMISSION, SuggestedTime, Suggestions,
 };

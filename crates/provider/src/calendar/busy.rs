@@ -5,7 +5,7 @@
 
 use my_mail_gmail::AccessTokens as GoogleTokens;
 use my_mail_graph::AccessTokens as GraphTokens;
-use my_mail_model::{EmailAddress, ShowAs, Timestamp};
+use my_mail_model::{EmailAddress, ShowAs, Timestamp, address_key};
 
 use super::error::{CalendarError, Refusal};
 use super::{Calendars, Span};
@@ -47,7 +47,7 @@ impl std::fmt::Debug for PersonsTime {
 
 /// Servers do not tell apart how an address is written.
 fn is_same(one: &EmailAddress, other: &EmailAddress) -> bool {
-    one.as_str().to_lowercase() == other.as_str().to_lowercase()
+    address_key(one.as_str()) == address_key(other.as_str())
 }
 
 /// `span` in pieces a server takes.
@@ -200,6 +200,18 @@ mod tests {
         ] {
             assert!(pieces(bad).is_err());
         }
+    }
+
+    #[test]
+    fn a_person_is_the_same_however_the_address_is_written() {
+        let same = |one: &str, other: &str| is_same(&one.parse().unwrap(), &other.parse().unwrap());
+        assert!(same("Ann@Example.com", "ann@example.com"));
+        assert!(same(
+            "ann@m\u{fc}nchen.example",
+            "ANN@xn--mnchen-3ya.example"
+        ));
+        assert!(!same("ann@munchen.example", "ann@m\u{fc}nchen.example"));
+        assert!(!same("kim@example.com", "\u{212a}im@example.com"));
     }
 
     #[test]

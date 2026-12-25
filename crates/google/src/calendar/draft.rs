@@ -6,6 +6,7 @@
 use std::fmt;
 
 use my_mail_ical::{Attendee, AttendeeKind, CalendarTime, Class, Role, Rule, ShowAs};
+use my_mail_model::address_key;
 use serde_json::{Map, Value, json};
 
 use super::range::SeriesExceptions;
@@ -158,7 +159,7 @@ fn invited(person: &Attendee) -> Result<(String, Value), GoogleError> {
     if matches!(person.kind, AttendeeKind::Room | AttendeeKind::Resource) {
         entry["resource"] = json!(true);
     }
-    Ok((address.to_lowercase(), entry))
+    Ok((address_key(&address), entry))
 }
 
 fn check_reminders(reminders: &Reminders) -> Result<(), GoogleError> {
@@ -633,7 +634,12 @@ mod tests {
         );
         draft.description = "<b>What went well</b>".to_owned();
         draft.place = "Room 4, Hafenplatz 4, Berlin".to_owned();
-        draft.people = vec![person("jonas@example.com"), person("JONAS@example.com")];
+        draft.people = vec![
+            person("jonas@example.com"),
+            person("JONAS@example.com"),
+            person("lena@m\u{fc}nchen.example"),
+            person("lena@xn--mnchen-3ya.example"),
+        ];
         draft.people[0].role = Role::Optional;
         draft.class = Class::Private;
         draft.show_as = ShowAs::Free;
@@ -650,7 +656,7 @@ mod tests {
                 "start": {"dateTime": "2026-12-16T11:00:00", "timeZone": "Europe/Berlin"},
                 "end": {"dateTime": "2026-12-16T12:00:00", "timeZone": "Europe/Berlin"},
                 "recurrence": ["RRULE:FREQ=WEEKLY;UNTIL=20270331T215959Z"],
-                "attendees": [{"email": "jonas@example.com", "optional": true}],
+                "attendees": [{"email": "jonas@example.com", "optional": true}, {"email": "lena@m\u{fc}nchen.example"}],
                 "transparency": "transparent", "visibility": "private", "reminders": {"useDefault": true},
                 "guestsCanModify": false, "guestsCanInviteOthers": true, "guestsCanSeeOtherGuests": true,
                 "conferenceData": {"createRequest": {"requestId": "abcde", "conferenceSolutionKey": {"type": "hangoutsMeet"}}},

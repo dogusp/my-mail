@@ -158,6 +158,18 @@ impl Highlighter {
         found
     }
 
+    /// What a search looks for that knows only words: each of them, as the beginning of a longer one.
+    #[must_use]
+    pub fn of_words(text: &str) -> Self {
+        let words = text.split_whitespace();
+        Self {
+            anywhere: words
+                .filter_map(|word| Needle::from_str(word, true))
+                .collect(),
+            fields: Vec::new(),
+        }
+    }
+
     /// Whether anything is looked for in this part of a message: without it, its text need not be read.
     #[must_use]
     pub fn looks_in(&self, field: Field) -> bool {
@@ -329,6 +341,16 @@ mod tests {
             out.insert(found.start, '[');
         }
         out
+    }
+
+    #[test]
+    fn plain_words_are_marked_at_their_beginnings_and_mean_nothing_else() {
+        let marks = Highlighter::of_words("  plan from:me  \"rel ");
+        let marked = |text| mark(text, &marks.matches(Field::Subject, text));
+        assert_eq!(marked("Release planning"), "[Release] [planning]");
+        assert_eq!(marked("Airplane"), "Airplane");
+        let nothing = Highlighter::of_words("   ");
+        assert!(nothing.matches(Field::Subject, "Release").is_empty());
     }
 
     #[test]

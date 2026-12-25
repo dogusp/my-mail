@@ -599,7 +599,8 @@ fn read_criteria(criteria: &FilterCriteria) -> Option<(Vec<RuleTest>, bool, Vec<
     Some((tests, one_is_enough, exceptions))
 }
 
-/// The actions, and whether the label is gone.
+/// The actions, and whether the label is gone. A label is a category here, also where the mail leaves the Inbox with it: that is the label
+/// and a move to All Mail, as such a rule is made. Only one that is gone, or that has no name to show, is still a place by its id.
 fn read_action(action: &FilterAction, labels: &Labels) -> Option<(Vec<WishedAction>, bool)> {
     let mut actions = Vec::new();
     let mut label_is_gone = false;
@@ -607,17 +608,22 @@ fn read_action(action: &FilterAction, labels: &Labels) -> Option<(Vec<WishedActi
     let own = action.add.iter().find(|label| label.system().is_none());
     if let Some(label) = own {
         label_is_gone = !labels.has(label);
-        actions.push(WishedAction::Do(if leaves {
-            RuleAction::MoveTo(FolderId::from_stored(label.as_str())?)
-        } else if let Some(name) = labels.category(label) {
-            RuleAction::Categorise(vec![name.as_str().to_owned()])
+        if let Some(name) = labels.category(label) {
+            let names = vec![name.as_str().to_owned()];
+            actions.push(WishedAction::Do(RuleAction::Categorise(names)));
         } else {
-            RuleAction::CopyTo(FolderId::from_stored(label.as_str())?)
-        }));
-    } else if leaves {
-        actions.push(WishedAction::Do(RuleAction::MoveTo(FolderId::from_stored(
-            ALL_MAIL,
-        )?)));
+            let place = FolderId::from_stored(label.as_str())?;
+            actions.push(WishedAction::Do(if leaves {
+                RuleAction::MoveTo(place)
+            } else {
+                RuleAction::CopyTo(place)
+            }));
+        }
+    }
+    let is_placed = own.is_some_and(|label| labels.category(label).is_none());
+    if leaves && !is_placed {
+        let place = FolderId::from_stored(ALL_MAIL)?;
+        actions.push(WishedAction::Do(RuleAction::MoveTo(place)));
     }
     for label in action.add.iter().filter_map(LabelId::system) {
         actions.push(match label {

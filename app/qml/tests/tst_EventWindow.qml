@@ -25,6 +25,7 @@ TestCase {
             details: Core.EventDetails {}
             question: Core.CalendarQuestion {}
             target: Core.CalendarTarget {}
+            meetingProposal: Core.MeetingProposal {}
             onCloseRequested: asked += 1
         }
     }
@@ -33,17 +34,21 @@ TestCase {
 
         EventFormWindow {
             visible: true
-            form: Core.EventForm {}
-            repeat: Core.EventRepeat {}
-            freeTimes: Core.FreeTimes {}
-            startDay: Core.RepliesDay {}
-            endDay: Core.RepliesDay {}
-            zones: Core.RepliesZones {}
-            people: Core.Recipients {}
-            optionalPeople: Core.Recipients {}
-            suggestions: Core.Suggestions {}
-            files: Core.DraftFiles {}
-            words: Core.Draft { hasSignature: false }
+            owner: "5"
+            parts: EventFormParts {
+                form: Core.EventDraft { formId: "5" }
+                repeat: Core.EventRepeat {}
+                startDay: Core.EventDay {}
+                endDay: Core.EventDay { end: "end" }
+                untilDay: Core.EventDay { end: "until" }
+                zones: Core.EventZones {}
+                people: Core.EventGuests {}
+                optionalPeople: Core.EventGuests { field: "optional" }
+                words: Core.EventWords {}
+                suggestions: Core.EventSuggestions {}
+                files: Core.EventDraftFiles {}
+                freeTimes: Core.FreeTimes {}
+            }
             question: Core.CalendarQuestion {}
         }
     }
@@ -87,6 +92,31 @@ TestCase {
         tryVerify(() => part(window, "eventPeople").mapToItem(window.page, 0, 0).x < 100)
     }
 
+    // The page gives the keyboard to its first button, or to the one of its bar that was used last: neither takes a press that was meant for
+    // what was there before.
+    function test_a_quick_second_press_neither_answers_nor_deletes_data(): var {
+        return [{ tag: "answers", shows: "invitationInFull", button: "action-accept", call: "act accept" },
+                { tag: "deletes", shows: "own", button: "tool-delete", call: "act delete" }]
+    }
+    function test_a_quick_second_press_neither_answers_nor_deletes(data: var) {
+        const window = open(eventComponent)
+        window.details.show(data.shows, true)
+        waitForRendering(window.page)
+        const button = part(window, data.button)
+        // Used before, it is the one of the bar the keyboard comes back to.
+        button.forceActiveFocus(Qt.TabFocusReason)
+        part(window, "eventPageTitle").forceActiveFocus(Qt.TabFocusReason)
+        window.details.calls = []
+        window.page.focusPage(Qt.TabFocusReason)
+        verify(button.activeFocus)
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Space)
+        wait(button.hold.gap + 20)
+        compare(window.details.calls, [])
+        keyClick(Qt.Key_Return)
+        tryCompare(window.details, "calls", [data.call])
+    }
+
     function test_it_closes_with_its_key_and_not_with_escape() {
         const window = open(eventComponent)
         window.details.show("standUp", true)
@@ -118,6 +148,100 @@ TestCase {
         keyClick(Qt.Key_Escape)
         keyClick(Qt.Key_V, Qt.ControlModifier | Qt.ShiftModifier)
         tryVerify(() => window.target.calls.length === 2)
+    }
+
+    function test_another_time_is_proposed_in_it() {
+        const window = open(eventComponent)
+        window.owner = "event-2"
+        window.details.show("invitationInFull", true)
+        waitForRendering(window.page)
+        const panel = part(window, "eventWindowProposal")
+        const proposal = window.meetingProposal
+        // One that was asked for in the calendar, or in another window.
+        proposal.startAt("calendar", 1, "")
+        proposal.startAt("event-3", -1, "")
+        verify(!panel.visible)
+        mouseClick(part(window, "tool-propose"))
+        compare(window.details.calls, ["act propose"])
+        proposal.startAt("event-2", -1, "")
+        tryCompare(panel, "opened", true)
+        verify(!window.listens)
+        compare(panel.parent, window.page)
+        tryVerify(() => part(panel, "dayGrid").activeFocus)
+        keyClick(Qt.Key_Right)
+        compare(part(panel, "proposalSummary").text, "Friday 18 December, 14:00–15:00")
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        verify(proposal.calls.includes("confirm"))
+        verify(window.visible)
+        // Another window has the one proposal there is.
+        proposal.startAt("event-2", -1, "")
+        tryCompare(panel, "opened", true)
+        proposal.startAt("event-3", -1, "")
+        tryCompare(panel, "visible", false)
+    }
+
+    function test_only_what_was_asked_for_here_opens_here() {
+        const window = open(eventComponent)
+        window.owner = "event-2"
+        window.details.show("own", true)
+        waitForRendering(window.page)
+        window.question.owner = "event-3"
+        window.question.show("cancel")
+        verify(!part(window, "calendarQuestion").visible)
+        window.question.answer("back")
+        window.question.owner = "event-2"
+        window.question.show("cancel")
+        tryCompare(part(window, "calendarQuestion"), "opened", true)
+        keyClick(Qt.Key_Escape)
+        tryCompare(part(window, "calendarQuestion"), "visible", false)
+
+        const picker = part(window, "eventWindowPicker")
+        window.details.moveToCalendar()
+        tryCompare(picker, "opened", true)
+        // The core says whose it is a moment later.
+        window.target.owner = "event-2"
+        verify(picker.opened)
+        // Another window asks for the same list.
+        window.target.owner = "event-3"
+        tryCompare(picker, "visible", false)
+    }
+
+    function test_its_keys_act_on_the_event() {
+        const window = open(eventComponent)
+        window.details.show("own", true)
+        tryCompare(window.page, "activeFocus", true)
+        keyClick(Qt.Key_Delete)
+        compare(window.details.calls, ["act delete"])
+        // Not under a question.
+        window.question.show("cancel")
+        tryCompare(part(window, "calendarQuestion"), "opened", true)
+        keyClick(Qt.Key_V, Qt.ControlModifier | Qt.ShiftModifier)
+        compare(window.details.calls, ["act delete"])
+        keyClick(Qt.Key_Escape)
+        tryCompare(part(window, "calendarQuestion"), "visible", false)
+        // A meeting is called off in words, and not by a key.
+        window.details.calls = []
+        window.details.show("review", true)
+        keyClick(Qt.Key_Delete)
+        compare(window.details.calls, [])
+    }
+
+    function test_what_is_gone_is_said_and_the_window_goes_when_the_core_says_so() {
+        const window = open(eventComponent)
+        // On its way nothing is asked of the user.
+        compare(part(window, "eventNothingWords").text, "")
+        window.details.show("own", true)
+        window.details.clean()
+        window.details.title = ""
+        window.details.gone()
+        compare(part(window, "eventNothingWords").text, "This meeting isn't in your calendar any more.")
+        compare(window.title, "Event")
+        compare(window.asked, 0)
+        window.details.finished()
+        compare(window.asked, 1)
+        window.closeForQuit()
+        tryCompare(window, "visible", false)
     }
 
     function test_its_question_opens_at_the_button() {
@@ -160,6 +284,61 @@ TestCase {
         verify(window.details.calls.includes("act got-it"))
     }
 
+    function test_the_files_of_an_event_are_opened_and_saved() {
+        const window = open(eventComponent)
+        const details = window.details
+        details.show("review", true)
+        details.files = [
+            details.file("drawings.pdf", "2.4 MB", "ready"), details.file("setup.sh", "3 KB · my-mail doesn't open programs", "program"),
+            details.file("Plan", "Link to a file · opens drive.example.com", "link"), details.file("Lunch", "Can't be opened from here", "elsewhere"),
+            details.file("photos.zip", "Downloading… 4.1 of 12 MB", "downloading", 0.34), details.file("notes.docx", "Couldn't download.", "failed")
+        ]
+        waitForRendering(window.page)
+        const card = (at) => part(window, "eventFile" + at)
+        const button = (at) => findChild(card(at), "attachmentAction")
+        for (const at of [0, 1, 2, 3, 5])
+            card(at).click()
+        // A program is only saved, and of what is elsewhere there is only the name.
+        compare(details.calls, ["openFile 0", "openFile 2", "retryFile 5"])
+        details.calls = []
+        for (const at of [0, 1, 5])
+            button(at).clicked()
+        compare(details.calls, ["saveFile 0", "saveFile 1", "retryFile 5"])
+        verify(!button(2).visible && !button(3).visible)
+        compare(card(3).Accessible.name, "Lunch")
+        compare(card(3).focusPolicy, Qt.NoFocus)
+        verify(findChild(card(4), "attachmentProgress").visible)
+        for (let at = 0; at < 6; at++)
+            verify(card(at).mapToItem(window.page, card(at).width, 0).x <= window.page.width)
+        details.show("own", true)
+        verify(!part(window, "eventFiles").visible)
+    }
+
+    // The server's answer was lost: the user decides, and each way says what it leads to (§3.29).
+    function test_whether_the_others_were_told_is_asked_over_the_event() {
+        const window = open(eventComponent)
+        window.details.show("untold", true)
+        const notice = part(window, "calendarNotice")
+        verify(notice.visible)
+        verify(notice.Accessible.name.startsWith("Were the others told? “Offsite” is saved, but the server's answer was lost."))
+        waitForRendering(window.page)
+        const send = part(notice, "action-send-by-mail")
+        const leave = part(notice, "action-leave-it")
+        compare(send.variant, Button.Secondary)
+        compare(leave.variant, Button.Secondary)
+        compare(send.Accessible.description, "They may get it twice.")
+        compare(leave.Accessible.description, "If the server didn't tell them, they don't know.")
+        send.forceActiveFocus(Qt.TabFocusReason)
+        tryCompare(part(send, "tip-send-by-mail"), "visible", true)
+        compare(part(send, "tip-send-by-mail").text, "They may get it twice.")
+        keyClick(Qt.Key_Tab)
+        tryCompare(leave, "activeFocus", true)
+        keyClick(Qt.Key_Space)
+        verify(window.details.calls.includes("act leave-it"))
+        mouseClick(send)
+        verify(window.details.calls.includes("act send-by-mail"))
+    }
+
     function test_the_form_keeps_what_was_written() {
         const window = open(formComponent);
         compare(window.title, "New event")
@@ -171,11 +350,25 @@ TestCase {
         compare(window.title, "Offsite")
         window.close()
         verify(window.visible)
-        compare(window.form.calls, ["close"])
-        verify(window.words.calls.some(call => call.startsWith("setContent")))
+        compare(window.parts.form.calls, ["close"])
+        verify(window.parts.words.calls.some(call => call.startsWith("setContent")))
         window.closeForQuit()
         tryCompare(window, "visible", false)
-        compare(window.form.calls, ["close"])
+        compare(window.parts.form.calls, ["close"])
+    }
+
+    function test_a_form_asks_in_its_own_window() {
+        const window = open(formComponent)
+        // The calendar's own question.
+        window.question.show("cancel")
+        waitForRendering(window.view)
+        verify(!part(window, "calendarQuestion").visible)
+        window.question.owner = "5"
+        window.question.show("cancel")
+        tryCompare(part(window, "calendarQuestion"), "opened", true)
+        keyClick(Qt.Key_Escape)
+        tryCompare(part(window, "calendarQuestion"), "visible", false)
+        compare(window.question.calls, ["back"])
     }
 
     function test_the_title_bar_is_ours_or_the_desktop_s() {

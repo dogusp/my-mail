@@ -28,11 +28,14 @@ cxx-qt-lib = { workspace = true, features = ["qt_gui", "qt_qml", "qt_quickcontro
 getrandom = { workspace = true, features = ["std"] }
 my-mail-compose.workspace = true
 my-mail-core.workspace = true
+# The addresses of files, as other programs are given them.
+url.workspace = true
 # Only with `test-endpoints`: the identity platform the tests fake on this computer.
 my-mail-auth = { workspace = true, optional = true }
+# The same: the network in which their servers of contacts are found.
+my-mail-dav = { workspace = true, optional = true }
 # The same: that fake platform is their Microsoft Graph too.
 my-mail-graph = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
 # The message view: the page the sanitiser made, and the remote pictures the reader allowed.
 my-mail-pictures.workspace = true
 my-mail-sanitize.workspace = true
@@ -42,6 +45,8 @@ my-mail-spell.workspace = true
 my-mail-system.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# Passphrases that are typed are wiped after use (RustCrypto, MIT or Apache-2.0; crates/seal has it already).
+zeroize = "1.9.0"
 tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi"] }
 # Whether X11 composites (pure Rust, no libxcb): our own connection, separate from Qt's.
 x11rb = { workspace = true, features = ["xfixes"] }
@@ -57,9 +62,10 @@ rustix = { workspace = true, features = ["process"] }
 # has it.
 test-endpoints = [
     "dep:my-mail-auth",
+    "dep:my-mail-dav",
     "dep:my-mail-graph",
-    "dep:url",
     "my-mail-auth/test-endpoints",
+    "my-mail-core/test-endpoints",
     "my-mail-graph/test-endpoints",
     "my-mail-pictures/test-endpoints",
 ]
@@ -112,12 +118,15 @@ my-mail-google = { workspace = true, features = ["test-endpoints"] }
 # The mail server of `mail_server.rs` (crates/imap/tests/common) is written with its types.
 my-mail-imap = { workspace = true, features = ["test-endpoints"] }
 my-mail-net.workspace = true
+# The mail that `sealed.rs` opens is encrypted by the same engine, with a key of its own.
+my-mail-seal.workspace = true
+# The passwords of the accounts that `contacts.rs` puts into the keyring.
+secrecy.workspace = true
 my-mail-store.workspace = true
 # The certificate of the server the message view's test gets its pictures from.
 rcgen = "0.14.12"
 reqwest = { workspace = true, features = ["rustls"] }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "rt-multi-thread", "macros", "time"] }
-url.workspace = true
 wiremock.workspace = true
 x11rb = { workspace = true, features = ["xtest"] }
 zbus = { workspace = true, features = ["tokio", "proxy", "service"] }

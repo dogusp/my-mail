@@ -83,6 +83,7 @@ FocusScope {
         anchors.topMargin: Theme.space8
         search: pane.search
         dates: pane.dates
+        amongEvents: true
     }
 
     AgendaList {

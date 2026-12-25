@@ -1,4 +1,4 @@
-//! Days, countdowns, the card and the details, at any time and in any time zone.
+//! Days, countdowns and the details, at any time and in any time zone.
 
 use my_mail_model::{AccountId, ClaimedAddress, Day, DisplayName, Mailbox};
 use my_mail_store::{
@@ -6,13 +6,10 @@ use my_mail_store::{
 };
 use proptest::prelude::*;
 
-use super::super::card::card;
 use super::super::days::{
     Here, Item, MAX_OVERLAPS, Span, countdown, days, details, items, next_change,
 };
-use super::super::view::{
-    AgendaRow, CardContent, Countdown, EventKey, MonthDay, Phase, RepeatPattern, Repeats,
-};
+use super::super::view::{AgendaRow, Countdown, EventKey, MonthDay, Phase, RepeatPattern, Repeats};
 use super::super::{MeetingService, map};
 use super::*;
 
@@ -91,31 +88,6 @@ fn of(entries: Vec<CalendarEntry>) -> Vec<Item> {
 
 fn titles(rows: &[AgendaRow]) -> Vec<&str> {
     rows.iter().map(|row| row.title.as_str()).collect()
-}
-
-/// The card at a local time of 2026-12-22.
-fn card_at(items: &[Item], time: &str) -> CardContent {
-    let zone = berlin();
-    let now = local(&zone, &format!("2026-12-22T{time}"));
-    card(items, &Here::new(now, &zone)).0
-}
-
-/// What the card says, in short.
-fn says(content: &CardContent) -> String {
-    match content {
-        CardContent::Meeting(meeting) => {
-            let overlaps = meeting.overlaps.as_deref().unwrap_or("-");
-            format!("{} {:?} {overlaps}", meeting.title, meeting.countdown)
-        }
-        CardContent::AllDay { title, more, .. } => format!("all day {title} +{more}"),
-        CardContent::NothingToday { tomorrow } => {
-            let first = tomorrow
-                .as_ref()
-                .map(|first| (&first.title, first.countdown));
-            format!("nothing today {first:?}")
-        }
-        other => format!("{other:?}"),
-    }
 }
 
 #[test]
@@ -391,74 +363,6 @@ fn time_is_counted_in_begun_minutes_under_an_hour() {
     }
 }
 
-#[test]
-fn the_card_goes_through_the_day() {
-    let items = of(vec![
-        meeting("Stand-up", "09:30", "10:00"),
-        meeting("Planning", "11:00", "12:30"),
-        meeting("Supplier", "12:00", "13:00"),
-        meeting("Night", "2026-12-23T00:20", "2026-12-23T01:00"),
-    ]);
-    for (time, expected) in [
-        ("08:00", "Stand-up StartsAt -"),
-        ("09:18", "Stand-up StartsIn(12) -"),
-        ("09:51", "Stand-up EndsIn(9) -"),
-        ("10:00", "Planning StartsAt Supplier"),
-        ("11:30", "Planning EndsAt Supplier"),
-        // It stays until it ends, also while the next one is about to begin.
-        ("11:55", "Planning EndsIn(35) Supplier"),
-        ("12:15", "Supplier EndsIn(45) Planning"),
-        ("12:45", "Supplier EndsIn(15) -"),
-        ("13:00", "NothingElseToday"),
-        // Under an hour away counts, midnight or not.
-        ("23:21", "Night StartsIn(59) -"),
-    ] {
-        assert_eq!(says(&card_at(&items, time)), expected, "{time}");
-    }
-}
-
-#[test]
-fn a_long_running_meeting_does_not_hide_the_one_that_began_later() {
-    let items = of(vec![
-        meeting("Focus time", "08:00", "17:00"),
-        meeting("Call", "10:00", "10:30"),
-    ]);
-    assert_eq!(says(&card_at(&items, "09:50")), "Focus time EndsAt Call");
-    assert_eq!(
-        says(&card_at(&items, "10:10")),
-        "Call EndsIn(20) Focus time"
-    );
-    assert_eq!(says(&card_at(&items, "10:30")), "Focus time EndsAt -");
-}
-
-#[test]
-fn a_day_without_meetings_says_what_there_is() {
-    let tomorrow = || meeting("Budget check", "2026-12-23T09:30", "2026-12-23T10:00");
-    let later = meeting("Later", "2026-12-24T09:30", "2026-12-24T10:00");
-    assert_eq!(
-        says(&card_at(&of(vec![tomorrow(), later.clone()]), "10:00")),
-        "nothing today Some((\"Budget check\", StartsAt))"
-    );
-    assert_eq!(
-        says(&card_at(&of(vec![later]), "10:00")),
-        "nothing today None"
-    );
-    let mut free = meeting("Free", "10:00", "11:00");
-    free.facts.busy = false;
-    assert_eq!(
-        says(&card_at(&of(vec![free]), "10:10")),
-        "nothing today None"
-    );
-    let release = of(vec![
-        whole_days("Release week", (2026, 12, 21), 5),
-        whole_days("Birthday", (2026, 12, 22), 1),
-        meeting("Morning", "09:00", "10:00"),
-        tomorrow(),
-    ]);
-    assert_eq!(says(&card_at(&release, "08:00")), "Morning StartsAt -");
-    assert_eq!(says(&card_at(&release, "10:00")), "all day Release week +1");
-}
-
 fn person(name: &str) -> Mailbox {
     Mailbox {
         name: DisplayName::new(name),
@@ -539,6 +443,38 @@ fn details_say_who_comes_and_what_is_not_known() {
 }
 
 #[test]
+fn the_user_and_the_organiser_are_known_however_their_address_is_written() {
+    let at = |name: &str, domain: &str| CalendarPerson {
+        mailbox: Mailbox {
+            name: DisplayName::new(name),
+            address: ClaimedAddress::new(&format!("{name}@{domain}")),
+        },
+        answer: CalendarAnswer::None,
+        optional: false,
+    };
+    let (read, sent) = ("m\u{fc}nchen.example", "xn--mnchen-3ya.example");
+    let mut entry = meeting("Review", "10:00", "11:00");
+    entry.organiser = Some(at("mara", read).mailbox);
+    entry.people = vec![
+        at("mara", sent),
+        at("Me", sent),
+        at("me", "munchen.example"),
+    ];
+    let own = format!("me@{read}").parse().unwrap();
+    let id = EventKey {
+        account: account(1),
+        event: "x".parse().unwrap(),
+    };
+    let now = local(&berlin(), "2026-12-22T09:50");
+    let shown = details(id, &entry, Some(&own), Repeats::No, now).people;
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|person| (person.mailbox.label(), person.you))
+        .collect();
+    assert_eq!(shown, [("mara", false), ("Me", true), ("me", false)]);
+}
+
+#[test]
 fn how_a_series_repeats_is_read_and_kept() {
     use my_mail_graph::{RecurrencePattern as Pattern, WeekOfMonth, Weekday};
     let days = vec![Weekday::Sunday, Weekday::Friday, Weekday::Monday];
@@ -613,7 +549,7 @@ fn how_a_series_repeats_is_read_and_kept() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(400))]
 
-    /// Between now and the time it says, nothing the agenda or the card shows changes by itself.
+    /// Between now and the time it says, nothing the agenda shows changes by itself.
     #[test]
     fn nothing_changes_before_the_time_it_says(
         meetings in proptest::collection::vec((0_i64..2_880, 0_i64..400, any::<[bool; 3]>()), 0..7),
@@ -638,9 +574,8 @@ proptest! {
         let look = |now: i64| {
             let here = Here::new(Timestamp::from_unix_millis(now), &zone);
             let found = days(&items, &here);
-            let (card, counted) = card(&items, &here);
-            let next = next_change(&items, counted, &here).unix_millis();
-            let shown = (found.shown, found.begun, found.meetings_today, found.upcoming, card);
+            let next = next_change(&items, None, &here).unix_millis();
+            let shown = (found.shown, found.begun, found.meetings_today, found.upcoming);
             (shown, next)
         };
         let now = base + now;

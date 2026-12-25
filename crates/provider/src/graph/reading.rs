@@ -38,6 +38,8 @@ pub(crate) async fn body<T: AccessTokens>(
         meeting: None,
         invitation: None,
         is_whole: true,
+        // Its attachments say it: Exchange takes a signed message apart, and an encrypted one is a file.
+        is_protected: false,
     }))
 }
 

@@ -173,7 +173,7 @@ Item {
                 objectName: "sign-" + modelData
                 glyph: modelData
                 size: Theme.iconSm
-                color: event.lit ? Theme.accentOn : modelData === "error" ? Theme.negative : Theme.muted
+                color: event.lit ? Theme.accentOn : modelData === "error" ? Theme.negative : modelData === "warning" ? Theme.warning : Theme.muted
             }
         }
     }

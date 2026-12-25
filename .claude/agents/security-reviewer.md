@@ -23,7 +23,8 @@ Check, with evidence from the code:
 - TLS everywhere (`rustls`), no certificate checks disabled, no plain HTTP except the loopback
   sign-in redirect.
 - Paths built from remote names cannot escape their folder (`..`, absolute paths, reserved names).
-- `cargo deny check` (advisories, licences, bans) and `cargo audit` are clean.
+- New dependencies: advisories and licences. You build nothing ("Write first, build once" in `CLAUDE.md`); `cargo deny check`
+  runs in the one build.
 - Privacy: nothing leaves the machine except calls to the user's own provider.
 
 Report findings most severe first with file, line, scenario and fix; say plainly when it is clean.

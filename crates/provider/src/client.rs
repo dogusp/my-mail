@@ -96,6 +96,17 @@ impl<T> Client<T> {
         }
     }
 
+    /// Takes over what the store has noted of the folders, where some of them are my-mail's own making: Gmail's label for snoozed messages is known
+    /// by this alone. `snoozed` is the folder for them that is ours by the store's note
+    /// ([`Store::own_snoozed_folder`](my_mail_store::Store::own_snoozed_folder)). To be done whenever [`Self::paths`] are renewed.
+    pub fn learn_folders(&self, stored: &[Folder], snoozed: Option<&ServerId>) {
+        match self {
+            Self::Graph(_) => {}
+            Self::Gmail(mailbox) => mailbox.learn_folders(stored),
+            Self::Imap(mailbox) => mailbox.learn_snoozed(snoozed),
+        }
+    }
+
     /// The computer is in another network, or back in one: connections made before are not used again.
     pub fn network_changed(&self) {
         match self {
@@ -232,8 +243,8 @@ impl<T: AccessTokens> Client<T> {
                 mailbox.message_page(folder, cursor).await
             }
             (Self::Gmail(mailbox), PageOf::Mailbox) => mailbox.message_page(cursor).await,
-            (Self::Gmail(_), PageOf::Folder(_))
-            | (Self::Graph(_) | Self::Imap(_), PageOf::Mailbox) => {
+            (Self::Imap(mailbox), PageOf::Mailbox) => mailbox.mailbox_page(cursor).await,
+            (Self::Gmail(_), PageOf::Folder(_)) | (Self::Graph(_), PageOf::Mailbox) => {
                 Err(ProviderError::WrongScope(self.server_name()))
             }
         }
@@ -324,13 +335,31 @@ impl<T: AccessTokens> Client<T> {
         match self {
             Self::Graph(client) => Ok(graph::changes::categories(client).await?),
             Self::Gmail(mailbox) => mailbox.categories().await,
-            Self::Imap(_) => Err(ProviderError::Unsupported(self.server_name())),
+            Self::Imap(mailbox) => mailbox.categories().await,
         }
     }
 }
 
 /// What the user changed.
 impl<T: AccessTokens> Client<T> {
+    /// As [`Self::ask`], for messages nobody waits for: it leaves the part of a quota alone that is kept for what the user does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ask`].
+    pub async fn check(
+        &self,
+        messages: Vec<(ServerId, Option<MailFacts>)>,
+    ) -> Result<Vec<(ServerId, Told)>, ProviderError> {
+        match self {
+            Self::Gmail(mailbox) => {
+                let ids = messages.into_iter().map(|(id, _)| id).collect();
+                mailbox.in_background().ask(ids).await
+            }
+            Self::Graph(_) | Self::Imap(_) => self.ask(messages).await,
+        }
+    }
+
     /// How the server has these messages now. Also the only word on messages a round over a mailbox left in doubt
     /// ([`PageOf::Mailbox`]).
     ///
@@ -360,14 +389,9 @@ impl<T: AccessTokens> Client<T> {
                 mailbox.ask(ids).await
             }
             Self::Imap(mailbox) => {
-                let messages = messages.into_iter().map(|(id, facts)| {
-                    let identity = facts.map(|facts| imap::Identity {
-                        internet_id: facts.internet_id,
-                        received_at: facts.received_at,
-                        size: facts.size,
-                    });
-                    (id, identity)
-                });
+                let messages = messages
+                    .into_iter()
+                    .map(|(id, facts)| (id, facts.map(imap::Identity::from)));
                 mailbox.ask(messages.collect()).await
             }
         }
@@ -409,7 +433,7 @@ impl<T: AccessTokens> Client<T> {
             Self::Graph(client) => {
                 graph::changes::send_folder(client, work, |id| roles.of(id)).await
             }
-            Self::Gmail(_) => Ok(gmail::change_folder()),
+            Self::Gmail(mailbox) => mailbox.change_folder(work).await,
             Self::Imap(mailbox) => mailbox.change_folder(work).await,
         }
     }
@@ -426,7 +450,7 @@ impl<T: AccessTokens> Client<T> {
         match self {
             Self::Graph(client) => graph::changes::send_category(client, work).await,
             Self::Gmail(mailbox) => mailbox.change_category(work).await,
-            Self::Imap(mailbox) => mailbox.change_category(work),
+            Self::Imap(mailbox) => mailbox.change_category(work).await,
         }
     }
 

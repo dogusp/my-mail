@@ -9,7 +9,7 @@ use std::ops::RangeInclusive;
 use my_mail_compose::UndoWindow;
 use serde_json::{Map, Value};
 
-use super::{SpellingLanguages, ThemePreference};
+use super::{CalendarChange, CalendarSettings, SpellingLanguages, ThemePreference};
 use crate::accent::AccentColour;
 
 /// The widths a pane can have, in the interface's pixels. Far wider than any the interface
@@ -216,6 +216,21 @@ impl KeepOffline {
     }
 }
 
+/// By what contacts are sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ContactSort {
+    /// The first name.
+    #[default]
+    FirstName,
+    /// The last name.
+    LastName,
+}
+
+words!(ContactSort, [
+    Self::FirstName => "first_name",
+    Self::LastName => "last_name",
+]);
+
 /// The text sizes that can be chosen, in percent, and the step between them.
 pub const TEXT_SIZES: RangeInclusive<u32> = 90..=150;
 /// The step between two text sizes.
@@ -252,6 +267,8 @@ pub struct Settings {
     pub notification_content: NotificationContent,
     /// Whether the next meeting is shown under the folders.
     pub next_meeting: bool,
+    /// Whether the user is reminded of events at the time each asks for.
+    pub reminders: bool,
     /// Whether the number of unread mail in the inboxes is on my-mail's icon (Windows, macOS).
     pub icon_number: bool,
     /// Light or dark.
@@ -280,6 +297,10 @@ pub struct Settings {
     pub spelling: bool,
     /// The dictionaries that check it; `None` for those of the desktop's languages.
     pub spelling_languages: Option<SpellingLanguages>,
+    /// By what contacts are sorted.
+    pub contact_sort: ContactSort,
+    /// Those of the calendar.
+    pub calendar: CalendarSettings,
 }
 
 impl Default for Settings {
@@ -295,6 +316,7 @@ impl Default for Settings {
             notifications: true,
             notification_content: NotificationContent::Everything,
             next_meeting: true,
+            reminders: true,
             icon_number: true,
             theme: ThemePreference::default(),
             accent: AccentPreference::default(),
@@ -309,6 +331,8 @@ impl Default for Settings {
             message_window: None,
             spelling: true,
             spelling_languages: None,
+            contact_sort: ContactSort::default(),
+            calendar: CalendarSettings::default(),
         }
     }
 }
@@ -337,6 +361,8 @@ pub enum SettingChange {
     NotificationContent(NotificationContent),
     /// [`Settings::next_meeting`].
     NextMeeting(bool),
+    /// [`Settings::reminders`].
+    Reminders(bool),
     /// [`Settings::icon_number`].
     IconNumber(bool),
     /// [`Settings::theme`].
@@ -365,6 +391,10 @@ pub enum SettingChange {
     Spelling(bool),
     /// [`Settings::spelling_languages`].
     SpellingLanguages(Option<SpellingLanguages>),
+    /// [`Settings::contact_sort`].
+    ContactSort(ContactSort),
+    /// One of [`Settings::calendar`].
+    Calendar(CalendarChange),
 }
 
 const FOLDER_PANE_WIDTH: &str = "folder_pane_width";
@@ -377,6 +407,7 @@ const CONVERSATIONS: &str = "conversations";
 const NOTIFICATIONS: &str = "notifications";
 const NOTIFICATION_CONTENT: &str = "notification_content";
 const NEXT_MEETING: &str = "next_meeting";
+const REMINDERS: &str = "reminders";
 const ICON_NUMBER: &str = "icon_number";
 const THEME: &str = "theme";
 const ACCENT: &str = "accent";
@@ -391,6 +422,8 @@ const UNDO_SEND: &str = "undo_send_seconds";
 const MESSAGE_WINDOW: &str = "message_window";
 const SPELLING: &str = "spelling";
 const SPELLING_LANGUAGES: &str = "spelling_languages";
+const CONTACT_SORT: &str = "contact_sort";
+const CALENDAR: &str = "calendar";
 
 impl Settings {
     /// The settings a file's JSON object says.
@@ -427,6 +460,7 @@ impl Settings {
                 })
                 .unwrap_or(default.notification_content),
             next_meeting: switch(NEXT_MEETING, default.next_meeting),
+            reminders: switch(REMINDERS, default.reminders),
             icon_number: switch(ICON_NUMBER, default.icon_number),
             theme: word(THEME)
                 .and_then(|word| {
@@ -485,6 +519,10 @@ impl Settings {
                 .get(SPELLING_LANGUAGES)
                 .and_then(Value::as_array)
                 .and_then(|names| SpellingLanguages::new(names.iter().filter_map(Value::as_str))),
+            contact_sort: word(CONTACT_SORT)
+                .and_then(ContactSort::from_word)
+                .unwrap_or(default.contact_sort),
+            calendar: CalendarSettings::read(file.get(CALENDAR)),
         }
     }
 
@@ -525,6 +563,7 @@ impl Settings {
                 self.notification_content.as_str().into(),
             ),
             (NEXT_MEETING, self.next_meeting.into()),
+            (REMINDERS, self.reminders.into()),
             (ICON_NUMBER, self.icon_number.into()),
             (THEME, self.theme.as_str().into()),
             (ACCENT, self.accent.as_str().into()),
@@ -537,9 +576,12 @@ impl Settings {
             (BODY_ZOOM, self.body_zoom.into()),
             (UNDO_SEND, self.undo_send.duration().as_secs().into()),
             (SPELLING, self.spelling.into()),
+            (CONTACT_SORT, self.contact_sort.as_str().into()),
         ] {
             file.insert(name.to_owned(), value);
         }
+        let calendar = file.entry(CALENDAR).or_insert(Value::Null);
+        self.calendar.write(calendar);
     }
 
     /// The settings after `change`. A width, a zoom or a size that makes no sense changes nothing.
@@ -559,6 +601,7 @@ impl Settings {
             SettingChange::Notifications(on) => self.notifications = on,
             SettingChange::NotificationContent(content) => self.notification_content = content,
             SettingChange::NextMeeting(shown) => self.next_meeting = shown,
+            SettingChange::Reminders(wanted) => self.reminders = wanted,
             SettingChange::IconNumber(shown) => self.icon_number = shown,
             SettingChange::Theme(theme) => self.theme = theme,
             SettingChange::Accent(accent) => self.accent = accent,
@@ -581,6 +624,8 @@ impl Settings {
             SettingChange::UndoSend(window) => self.undo_send = window,
             SettingChange::Spelling(on) => self.spelling = on,
             SettingChange::SpellingLanguages(languages) => self.spelling_languages = languages,
+            SettingChange::ContactSort(sort) => self.contact_sort = sort,
+            SettingChange::Calendar(change) => self.calendar = self.calendar.after(change),
         }
         self
     }
@@ -591,6 +636,7 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::json;
 
+    use super::super::calendar::tests::any_settings;
     use super::*;
 
     fn object(value: Value) -> Map<String, Value> {
@@ -611,12 +657,12 @@ mod tests {
             "folder_pane_width": "wide", "list_pane_width": 400, "folder_pane_shown": 1,
             "reading_pane_shown": "no",
             "density": "tiny", "previews": false, "conversations": null,
-            "notifications": "off", "notification_content": "all of it", "next_meeting": 0,
+            "notifications": "off", "notification_content": "all of it", "next_meeting": 0, "reminders": "yes",
             "icon_number": "on",
             "theme": "blue", "accent": "#fff", "text_size": 95, "motion": true,
             "desktop_title_bar": "yes", "mark_read": 3, "after_removing": "", "keep_offline": 12,
             "body_zoom": 49, "undo_send_seconds": 7, "message_window": { "width": 0, "height": 700 },
-            "spelling": "yes", "spelling_languages": ["../etc", 3]
+            "spelling": "yes", "spelling_languages": ["../etc", 3], "contact_sort": "company", "calendar": 7
         }));
         let expected = Settings {
             list_pane_width: Some(400),
@@ -651,6 +697,7 @@ mod tests {
             SettingChange::NotificationContent(NotificationContent::SenderOnly),
             SettingChange::NotificationContent(NotificationContent::NewMailOnly),
             SettingChange::NextMeeting(false),
+            SettingChange::Reminders(false),
             SettingChange::IconNumber(false),
             SettingChange::Theme(ThemePreference::Dark),
             SettingChange::Accent(AccentPreference::Colour(AccentColour::Graphite)),
@@ -669,6 +716,8 @@ mod tests {
             }),
             SettingChange::Spelling(false),
             SettingChange::SpellingLanguages(SpellingLanguages::new(["tr_TR", "en_US"])),
+            SettingChange::ContactSort(ContactSort::LastName),
+            SettingChange::Calendar(CalendarChange::Online(false)),
         ] {
             let after = settings.after(change);
             assert_ne!(after, settings, "{change:?}");
@@ -686,6 +735,7 @@ mod tests {
             notifications: false,
             notification_content: NotificationContent::NewMailOnly,
             next_meeting: false,
+            reminders: false,
             icon_number: false,
             theme: ThemePreference::Dark,
             accent: AccentPreference::Colour(AccentColour::Graphite),
@@ -703,6 +753,8 @@ mod tests {
             }),
             spelling: false,
             spelling_languages: SpellingLanguages::new(["tr_TR", "en_US"]),
+            contact_sort: ContactSort::LastName,
+            calendar: CalendarSettings::default().after(CalendarChange::Online(false)),
         };
         assert_eq!(settings, expected);
         for nonsense in [Some(0), Some(10_001)] {
@@ -776,6 +828,8 @@ mod tests {
             proptest::sample::select(AfterRemoving::ALL),
             proptest::sample::select(KeepOffline::ALL),
             proptest::sample::select(UndoWindow::ALL.as_slice()),
+            proptest::sample::select(ContactSort::ALL),
+            any_settings(),
         );
         let size = proptest::option::of((WINDOW_SIDES, WINDOW_SIDES));
         let size = size.prop_map(|size| size.map(|(width, height)| WindowSize { width, height }));
@@ -784,7 +838,7 @@ mod tests {
             .prop_map(SpellingLanguages::new);
         (
             widths,
-            any::<[bool; 10]>(),
+            any::<[bool; 11]>(),
             content,
             BODY_ZOOMS,
             look,
@@ -807,6 +861,7 @@ mod tests {
                     notifications: on[4],
                     notification_content: content,
                     next_meeting: on[5],
+                    reminders: on[10],
                     icon_number: on[9],
                     body_zoom: zoom,
                     theme: look.0,
@@ -821,6 +876,8 @@ mod tests {
                     message_window: widths.2,
                     spelling: on[7],
                     spelling_languages: languages,
+                    contact_sort: mail.4,
+                    calendar: mail.5,
                 },
             )
     }

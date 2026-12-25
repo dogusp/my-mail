@@ -551,3 +551,117 @@ async fn what_can_not_be_a_key_is_refused() {
     let kept = world.store.keep_peer_key(largest).await.unwrap();
     assert!(matches!(kept, Kept::Here(_)));
 }
+
+/// Everything of one person goes at once and is given back; what another address has of the same key stays.
+#[tokio::test]
+async fn a_person_is_removed_and_another_with_the_same_key_stays() {
+    let mut world = World::new().await;
+    let store = world.store.clone();
+    let [mateo, ines] = PEOPLE.map(address);
+    // The first key is of both, the next two of Mateo alone.
+    for (key, person) in [(0, 0), (1, 0), (2, 0)] {
+        store
+            .keep_peer_key(new_peer(key, 1, None, person, 5))
+            .await
+            .unwrap();
+    }
+    let seen = store.peer_key_seen(ines.clone(), reference(0), KeySource::Mail, at(6));
+    seen.await.unwrap();
+    for (key, word) in [(1, KeyWord::Same), (2, KeyWord::Other)] {
+        store
+            .say_of_peer_key(mateo.clone(), reference(key), word, at(7))
+            .await
+            .unwrap();
+    }
+    let taken_back = withdrawal(1, WhyWithdrawn::Unsafe, 8);
+    store.withdraw_key(taken_back.clone()).await.unwrap();
+    let marks = store.peer_key_marks().await.unwrap();
+    let marks: Vec<_> = marks
+        .iter()
+        .map(|one| (&one.key, &one.withdrawal))
+        .collect();
+    let [first, second, third] = [0, 1, 2].map(reference);
+    let expected = [
+        (&first, &None),
+        (&second, &Some(taken_back.clone())),
+        (&third, &None),
+    ];
+    assert_eq!(marks, expected);
+
+    let keys = store.peer_keys_of(mateo.clone()).await.unwrap();
+    let records = store.peer_records(Some(mateo.clone())).await.unwrap();
+    let removed = store.remove_peer(mateo.clone()).await.unwrap();
+    assert_eq!(removed, RemovedPeer { keys, records });
+    let again = store.remove_peer(mateo.clone()).await;
+    assert!(matches!(again, Err(StoreError::KeyNotFound)), "{again:?}");
+    drop(store);
+    world.die().await;
+    let store = &world.store;
+    let left = store.peer_key_marks().await.unwrap();
+    assert_eq!(
+        left.iter().map(|one| &one.key).collect::<Vec<_>>(),
+        [&first]
+    );
+    let hers = store.peer_records(Some(ines)).await.unwrap();
+    assert_eq!(hers.len(), 1);
+    // That it isn't his is still known, and that one was taken back.
+    let his = store.peer_records(Some(mateo)).await.unwrap();
+    let his: Vec<_> = his.iter().map(|one| (one.found, one.source)).collect();
+    assert_eq!(his, [(KeyWord::Other, KeySource::Mail)]);
+    let withdrawn = store.key_withdrawal(second).await.unwrap();
+    assert_eq!(withdrawn, Some(taken_back));
+    assert!(world.is_copy_right().await);
+}
+
+/// "They don't" on a full disk: until it is written, or the user says otherwise, nobody takes the key for theirs.
+#[tokio::test]
+async fn a_key_whose_refusal_was_not_written_counts_as_refused() {
+    let world = World::new().await;
+    let store = &world.store;
+    store
+        .keep_peer_key(new_peer(1, 1, None, 0, 1))
+        .await
+        .unwrap();
+    let mateo = address(PEOPLE[0]);
+    let say = async |word| {
+        let said = store.say_of_peer_key(mateo.clone(), reference(1), word, at(5));
+        said.await
+    };
+    let found = async || {
+        let all = store.peer_records(Some(mateo.clone())).await.unwrap();
+        let everybody = store.peer_records(None).await.unwrap();
+        assert_eq!(all, everybody);
+        (all[0].found, all[0].found_at)
+    };
+    let is_full = async |is_so: bool| {
+        let sql = if is_so {
+            "CREATE TEMP TRIGGER full BEFORE INSERT ON main.peer_records BEGIN SELECT RAISE(ABORT, 'full'); END; \
+             CREATE TEMP TRIGGER full_too BEFORE UPDATE ON main.peer_records BEGIN SELECT RAISE(ABORT, 'full'); END;"
+        } else {
+            "DROP TRIGGER full; DROP TRIGGER full_too;"
+        };
+        let done = store.call(move |connection, _| {
+            connection.execute_batch(sql).unwrap();
+            Ok(())
+        });
+        done.await.unwrap();
+    };
+    say(KeyWord::Same).await.unwrap();
+    is_full(true).await;
+    assert!(say(KeyWord::Other).await.is_err());
+    assert_eq!(found().await, (KeyWord::Other, None));
+    // "They match" that isn't written changes nothing.
+    assert!(say(KeyWord::Same).await.is_err());
+    assert_eq!(found().await.0, KeyWord::Other);
+    // Another handle of the same store knows it, too.
+    let other = store.clone();
+    let there = other.peer_records(None).await.unwrap();
+    assert_eq!(there[0].found, KeyWord::Other);
+    is_full(false).await;
+    say(KeyWord::Same).await.unwrap();
+    assert_eq!(found().await, (KeyWord::Same, Some(at(5))));
+    // Of a key that was never seen there is nothing to refuse.
+    let never = store.say_of_peer_key(mateo.clone(), reference(2), KeyWord::Other, at(6));
+    assert!(matches!(never.await, Err(StoreError::KeyNotFound)));
+    assert!(store.refused.lock().unwrap().is_empty());
+}

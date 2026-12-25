@@ -16,7 +16,7 @@ use my_mail_model::{
     ContactEmail, ContactField, ContactGroups, ContactLabel, ContactNews, ContactOutcome,
     ContactPage, ContactPhone, ContactPlaceRecord, ContactPostal, ContactRecord, ContactRights,
     ContactSaved, ContactWish, ContactWork, DirectoryAnswer, EmailAddress, GroupKey, Kept, Member,
-    NewItemKey, PersonName, RemoteId, Seen, StoredContact,
+    NewItemKey, PersonName, RemoteId, Seen, StoredContact, address_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,26 @@ const MAIN: &str = "main";
 /// The most people shown for one search.
 const MOST_FOUND: u16 = 50;
 const LIMITS: ContactLimits = ContactLimits::MICROSOFT;
+
+/// What they can do.
+pub(super) const fn abilities(account: AccountKind) -> ContactAbilities {
+    ContactAbilities {
+        groups: ContactGroups::Names,
+        favourites: false,
+        directory: matches!(account, AccountKind::WorkOrSchool),
+        kinds_of_email: false,
+        birthday_without_year: false,
+        limits: Some(my_mail_model::ContactLimits {
+            emails: LIMITS.emails,
+            chats: LIMITS.chat_addresses,
+            work_phones: LIMITS.business_phones,
+            home_phones: LIMITS.home_phones,
+            mobile_phones: 1,
+            addresses: 1,
+            pages: 1,
+        }),
+    }
+}
 
 /// The contacts of a Microsoft account.
 #[derive(Debug)]
@@ -217,10 +237,11 @@ fn say_emails(card: &mut Card, wished: &[ContactEmail]) -> Result<(), ContactRef
         if address.is_empty() {
             continue;
         }
+        let key = address_key(&address);
         let known = card
             .emails
             .iter()
-            .find(|email| email.address.eq_ignore_ascii_case(&address));
+            .find(|email| address_key(&email.address) == key);
         if address.parse::<EmailAddress>().is_err() {
             return Err(ContactRefusal::NotAnAddress);
         }
@@ -398,7 +419,7 @@ fn is_said(wished: &ContactCard) -> bool {
             .all(|one| one.label == ContactLabel::Work)
 }
 
-fn read_kept(kept: &Kept, id: &RemoteId) -> Result<Record, ContactRefusal> {
+pub(super) fn read_kept(kept: &Kept, id: &RemoteId) -> Result<Record, ContactRefusal> {
     Record::from_stored(kept.as_str())
         .ok()
         .filter(|record| record.id.as_str() == id.as_str())
@@ -531,22 +552,7 @@ impl<M> Microsoft<M> {
     }
 
     pub(super) const fn abilities(&self) -> ContactAbilities {
-        ContactAbilities {
-            groups: ContactGroups::Names,
-            favourites: false,
-            directory: matches!(self.account, AccountKind::WorkOrSchool),
-            kinds_of_email: false,
-            birthday_without_year: false,
-            limits: Some(my_mail_model::ContactLimits {
-                emails: LIMITS.emails,
-                chats: LIMITS.chat_addresses,
-                work_phones: LIMITS.business_phones,
-                home_phones: LIMITS.home_phones,
-                mobile_phones: 1,
-                addresses: 1,
-                pages: 1,
-            }),
-        }
+        abilities(self.account)
     }
 }
 
@@ -896,6 +902,34 @@ mod tests {
             let result = renamed(&names(groups), from, to);
             assert_eq!(result, after.map(names), "{groups}: {from} to {to}");
         }
+    }
+
+    #[test]
+    fn an_address_keeps_the_name_beside_it_however_it_is_written() {
+        let there = |name: &str, address: &str| Mailbox {
+            name: name.to_owned(),
+            address: address.to_owned(),
+        };
+        let mut card = Card {
+            emails: vec![
+                there("Lena at work", "lena@m\u{fc}nchen.example"),
+                there("Kim", "kim@example.com"),
+            ],
+            ..Card::default()
+        };
+        let wish = |address: &str| ContactEmail {
+            address: address.to_owned(),
+            label: ContactLabel::Other,
+            is_preferred: false,
+        };
+        let wished = [
+            wish("Lena@xn--mnchen-3ya.example"),
+            wish("\u{212a}im@example.com"),
+        ];
+        assert_eq!(say_emails(&mut card, &wished), Ok(()));
+        let names: Vec<_> = card.emails.iter().map(|one| one.name.as_str()).collect();
+        assert_eq!(names, ["Lena at work", ""]);
+        assert_eq!(card.emails[0].address, "Lena@xn--mnchen-3ya.example");
     }
 
     #[test]

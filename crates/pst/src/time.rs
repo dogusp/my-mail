@@ -1,5 +1,7 @@
 //! Times: units of 100 ns since 1601, in UTC ([MS-DTYP] 2.3.3).
 
+use jiff::SignedDuration;
+use jiff::civil::DateTime;
 use my_mail_model::Timestamp;
 
 /// 1601 to 1970, in milliseconds.
@@ -16,9 +18,37 @@ pub(crate) fn timestamp(ticks: u64) -> Option<Timestamp> {
     (millis > 0).then(|| Timestamp::from_unix_millis(millis))
 }
 
+/// What a clock in UTC showed at `ticks`, to the second, also before 1970: people were born then. `None` for no date.
+pub(crate) fn clock(ticks: u64) -> Option<DateTime> {
+    if ticks == 0 || ticks >= NEVER {
+        return None;
+    }
+    let seconds = i64::try_from(ticks / 10_000_000).ok()?;
+    let start = DateTime::constant(1601, 1, 1, 0, 0, 0, 0);
+    start.checked_add(SignedDuration::from_secs(seconds)).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clocks() {
+        let shown = |ticks| clock(ticks).map(|at| at.to_string());
+        assert_eq!(
+            shown(130_383_151_200_000_000).as_deref(),
+            Some("2014-03-03T10:12:00")
+        );
+        // 30 January 1961.
+        assert_eq!(
+            shown(113_629_824_000_000_000).as_deref(),
+            Some("1961-01-30T00:00:00")
+        );
+        assert_eq!(shown(NEVER - 1).as_deref(), Some("4500-12-31T23:59:59"));
+        for ticks in [0, NEVER, u64::MAX] {
+            assert_eq!(shown(ticks), None);
+        }
+    }
 
     #[test]
     fn times() {

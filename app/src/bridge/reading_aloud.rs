@@ -330,6 +330,15 @@ fn add(row: &Row, html: Body<'_>, (room, lines): (usize, usize), pieces: &mut Ve
     if row.name_mismatch {
         line("This name doesn't match the sender's address.");
     }
+    let protected = &row.protection;
+    line(&protected.other_sender);
+    // The marks as one sentence each, then what has to be known before the text.
+    for mark in &protected.marks {
+        line(&format!("{}.", mark.spoken));
+    }
+    if let Some(notice) = &protected.notice {
+        line(&together(&[&notice.title, &notice.text], ". "));
+    }
     for invitation in &row.parts[1] {
         let of = |name| text(invitation, INVITATION, name);
         let answer = if of("answerText").is_empty() {
@@ -343,6 +352,12 @@ fn add(row: &Row, html: Body<'_>, (room, lines): (usize, usize), pieces: &mut Ve
             &[&format!("{kind}: {}", of("title")), of("when"), answer],
             ". ",
         ));
+    }
+    line(&row.invitations_text);
+    if row.pictures_never {
+        line(
+            "Pictures from the internet are never shown in encrypted mail. Attached pictures are.",
+        );
     }
     if row.pictures_blocked {
         line("Pictures blocked to protect your privacy.");
@@ -370,6 +385,8 @@ fn add(row: &Row, html: Body<'_>, (room, lines): (usize, usize), pieces: &mut Ve
     let (text, is_whole) = match (row.body_state, html) {
         ("html", Body::Here(aloud)) => (&*aloud.text, aloud.is_whole),
         ("text", _) => (&*row.body_text, true),
+        // Why was said above.
+        ("closed", _) => return true,
         ("html" | "loading", _) => {
             line(WAITING);
             return true;
@@ -388,11 +405,34 @@ fn add(row: &Row, html: Body<'_>, (room, lines): (usize, usize), pieces: &mut Ve
             return true;
         }
     };
-    let mut end = text.floor_char_boundary(room);
-    if let Some((most, _)) = text.match_indices(is_line_end).nth(lines) {
+    let mut left = (room, lines);
+    let mut all = say(text, is_whole, &mut left, pieces);
+    for frame in &row.protection.frames {
+        pieces.push(Piece::Ours(format!("{}.", frame.heading)));
+        if let Some(notice) = &frame.notice {
+            pieces.push(Piece::Ours(together(&[&notice.title, &notice.text], ". ")));
+        }
+        if !frame.text.is_empty() {
+            all &= say(&frame.text, true, &mut left, pieces);
+        }
+    }
+    all
+}
+
+/// What others wrote, between the words that mark it, as far as there is room; `false` when not all of it.
+fn say(
+    text: &str,
+    is_whole: bool,
+    (room, lines): &mut (usize, usize),
+    pieces: &mut Vec<Piece>,
+) -> bool {
+    let mut end = text.floor_char_boundary(*room);
+    if let Some((most, _)) = text.match_indices(is_line_end).nth(*lines) {
         end = end.min(most);
     }
     let is_whole = is_whole && end == text.len();
+    *room -= end;
+    *lines = lines.saturating_sub(text[..end].matches(is_line_end).count());
     pieces.push(Piece::Begins);
     pieces.push(Piece::Message(text[..end].to_owned()));
     pieces.push(Piece::Ends);
@@ -718,6 +758,62 @@ mod tests {
 
     fn read(rows: &[Row], seed: usize) -> ReadingAloud {
         ReadingAloud::new(None, rows.iter().map(|row| (row, Body::None)), seed)
+    }
+
+    #[test]
+    fn what_is_signed_or_encrypted_is_said_around_the_text() {
+        use super::super::protection_text::{FrameFace, MarkFace, NoticeFace};
+        let mut one = row("Mateo", "As agreed");
+        one.pictures_never = true;
+        one.protection.other_sender =
+            "Inside, this message names another sender: p@example.net.".to_owned();
+        one.protection.marks = vec![MarkFace {
+            text: "Encrypted".to_owned(),
+            spoken: "Encrypted".to_owned(),
+            ..MarkFace::default()
+        }];
+        one.protection.notice = Some(NoticeFace {
+            title: "Mateo's key has changed".to_owned(),
+            text: "Ask them.".to_owned(),
+            ..NoticeFace::default()
+        });
+        let frame = |heading, text: &str, notice| FrameFace {
+            heading,
+            text: text.to_owned(),
+            notice,
+            ..FrameFace::default()
+        };
+        let shut = NoticeFace {
+            text: "It is too large.".to_owned(),
+            ..NoticeFace::default()
+        };
+        one.protection.frames = vec![
+            frame("Encrypted part · not signed", "The code", None),
+            frame("Encrypted part", "", Some(shut)),
+        ];
+        let text = read(&[one], 0).text().to_owned();
+        assert_eq!(
+            text,
+            "Mateo\nInside, this message names another sender: p@example.net.\nEncrypted.\n\
+             Mateo's key has changed. Ask them.\n\
+             Pictures from the internet are never shown in encrypted mail. Attached pictures are.\n\
+             Message text begins, amber.\nAs agreed\nMessage text ends, amber.\n\
+             Encrypted part · not signed.\nMessage text begins, amber.\nThe code\nMessage text ends, amber.\n\
+             Encrypted part.\nIt is too large."
+        );
+    }
+
+    #[test]
+    fn a_closed_message_says_why_and_no_text() {
+        use super::super::protection_text::NoticeFace;
+        let mut one = row("Mateo", "");
+        one.body_state = "closed";
+        one.protection.notice = Some(NoticeFace {
+            title: "This message can't be read here".to_owned(),
+            ..NoticeFace::default()
+        });
+        let text = read(&[one], 0).text().to_owned();
+        assert_eq!(text, "Mateo\nThis message can't be read here");
     }
 
     #[test]

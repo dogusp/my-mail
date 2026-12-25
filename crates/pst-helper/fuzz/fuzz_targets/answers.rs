@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use libfuzzer_sys::fuzz_target;
 use my_mail_confine::fuzzing::listen;
 use my_mail_confine::{Event, Limits};
-use my_mail_pst_helper::fuzzing::{Answer, Content, Listing, Survey, Task};
+use my_mail_pst::ItemKind;
+use my_mail_pst_helper::fuzzing::{Answer, Content, Listing, Survey, Task, Thing};
 
 /// Answers and content, each after a byte that says which and one or two for its length.
 fn frames(mut bytes: &[u8]) -> Vec<u8> {
@@ -23,8 +24,14 @@ fn frames(mut bytes: &[u8]) -> Vec<u8> {
     said
 }
 
-fn go<T: Task>(said: &[u8], mut task: T, mut patched: impl FnMut(u64, u64, &[u8])) -> Option<T::Done> {
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+fn go<T: Task>(
+    said: &[u8],
+    mut task: T,
+    mut patched: impl FnMut(u64, u64, &[u8]),
+) -> Option<T::Done> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let mut is_sound = true;
     let mut size = 0;
     runtime.block_on(listen::<Answer, _>(
@@ -59,7 +66,7 @@ fuzz_target!(|bytes: &[u8]| {
     };
     let said = frames(bytes);
     let none = |_, _, _: &[u8]| panic!("bytes for no message");
-    match which % 3 {
+    match which % 4 {
         0 => {
             if let Some(Ok(contents)) = go(&said, Survey::default(), none) {
                 let mut known = HashSet::new();
@@ -74,6 +81,11 @@ fuzz_target!(|bytes: &[u8]| {
             if let Some(Ok((entries, next))) = go(&said, Listing::new(None, 5), none) {
                 assert!(entries.len() <= 5 && entries.is_sorted_by(|a, b| a.id < b.id));
                 assert!(next.is_none_or(|next| entries.iter().all(|entry| entry.id <= next)));
+            }
+        }
+        2 => {
+            if let Some(Ok((kind, _))) = go(&said, Thing::default(), none) {
+                assert!(matches!(kind, ItemKind::Calendar | ItemKind::Contact));
             }
         }
         _ => {

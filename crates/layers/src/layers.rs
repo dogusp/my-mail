@@ -174,6 +174,20 @@ pub struct Layers {
 }
 
 impl Layers {
+    /// The message or part as it came, with the layers.
+    #[must_use]
+    pub fn outside(&self) -> &Source {
+        &self.outside
+    }
+
+    /// What is said of one of its [signatures](Self::signatures) alone, whether it counts or not. `None` where nobody could be meant
+    /// by any.
+    #[must_use]
+    pub fn verdict_of(&self, signature: &Signed, records: Records<'_>) -> Option<Verdict> {
+        let sender = self.headers().sender()?;
+        Some(signature.verdict(records, &sender, self.arrived))
+    }
+
     /// What they lie around.
     #[must_use]
     pub fn place(&self) -> Place {

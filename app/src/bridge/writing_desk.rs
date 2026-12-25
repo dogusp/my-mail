@@ -12,16 +12,17 @@
 //! once: what the core says of an older state does not undo it ([`Echo`]).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use my_mail_compose::PictureSource;
 use my_mail_core::writing::{
     AnswerKind, Closed, ComposeId, Content, DraftId, DraftKind, DraftState, Field, FileRow,
-    Missing, Notice, OutboxTask, Question, RecipientEntry, RecipientList, SaveState, SendBlocker,
-    ShownSignature, SignatureId, Signatures, Start, Suggestion, WritingCommand, WritingEvent,
-    picture_name, split_recipients,
+    HiddenIn, MailProtection, MailTask, Missing, Notice, OutboxTask, Question, RecipientEntry,
+    RecipientList, SaveState, SendBlocker, ShownSignature, SignatureId, Signatures, Start,
+    Suggestion, TypedPassphrase, WritingCommand, WritingEvent, WritingProtection, picture_name,
+    split_recipients,
 };
 use my_mail_core::{
     AccountId, AppEvent, Chosen, Command, Event, FileChoice, MailLink, MessageId, ParentWindow,
@@ -29,12 +30,14 @@ use my_mail_core::{
 };
 
 use super::draft_notes_view::{Changed, Notes};
+use super::draft_protection_view::{self as protecting, Act, Around, Mark, Unlocking};
+use super::echo::Echo;
 use super::mail_data::{MailData, provider};
 use super::part_missing;
 use super::paste;
 use super::reading_text::{clean, reason};
 use super::when::Calendar;
-use super::writing_text::{self as words, Saved, Stop};
+use super::writing_text::{self as words, HiddenBar, Saved, Stop};
 
 /// The most suggestions shown.
 const SUGGESTIONS: usize = 6;
@@ -75,48 +78,6 @@ pub(crate) enum Place {
     Inline(ReadingTarget),
     /// Above the message that has a window of its own, while it has (DESIGN §3.26).
     Over(MessageId),
-}
-
-/// A value the user changes here and the core keeps: what was chosen last is shown, whatever the core
-/// still says of the time before.
-#[derive(Debug, Clone)]
-struct Echo<T> {
-    shown: T,
-    /// What the core said last.
-    told: T,
-    /// What was sent and not heard back yet, the oldest first.
-    sent: VecDeque<T>,
-}
-
-impl<T: Clone + PartialEq> Echo<T> {
-    fn new(value: T) -> Self {
-        Self {
-            shown: value.clone(),
-            told: value,
-            sent: VecDeque::new(),
-        }
-    }
-
-    fn change(&mut self, value: T) {
-        self.sent.push_back(value.clone());
-        self.shown = value;
-    }
-
-    /// The core says this is so; true when that is news.
-    fn hear(&mut self, value: &T) -> bool {
-        if *value == self.told {
-            return false;
-        }
-        self.told = value.clone();
-        if let Some(at) = self.sent.iter().position(|sent| sent == value) {
-            self.sent.drain(..=at);
-            return false;
-        }
-        // It changed there: that counts for everything before it.
-        self.sent.clear();
-        self.shown = value.clone();
-        true
-    }
 }
 
 /// A text of an editor.
@@ -195,12 +156,22 @@ struct Mail {
     pasted_in_part: [bool; 2],
     files: Vec<FileRow>,
     save: SaveState,
+    protection: WritingProtection,
+    /// How it is to go out, as the user left the switch.
+    wish: Echo<MailProtection>,
+    /// Our own key is being opened for it.
+    unlocking: Unlocking,
+    attempts: u32,
     audience: Option<usize>,
     /// Who is answered, for "Reply only to Priya".
     sender: Option<Recipient>,
     audience_seen: bool,
     stop: Option<Stop>,
     question: Option<Question>,
+    /// Send was stopped because of people in the Bcc of a file.
+    hidden_stopped: bool,
+    /// Who they are, once the user asked.
+    hidden_people: Vec<HiddenIn>,
     mention: String,
     lost: Option<String>,
     pictures: Vec<OwnPicture>,
@@ -257,11 +228,17 @@ impl Mail {
             pasted_in_part: [false; 2],
             files: state.files.clone(),
             save: state.save.clone(),
+            protection: state.protection.clone(),
+            wish: Echo::new(state.protection.wanted),
+            unlocking: Unlocking::Nothing,
+            attempts: 0,
             audience: state.audience,
             sender: state.to.recipients().next().cloned(),
             audience_seen: false,
             stop: None,
             question: None,
+            hidden_stopped: false,
+            hidden_people: Vec::new(),
             mention: String::new(),
             lost: None,
             pictures: Vec::new(),
@@ -295,8 +272,15 @@ impl Mail {
         self.signature = state.signature;
         self.has_quote = state.has_quote;
         self.files.clone_from(&state.files);
+        self.hidden_stopped &= !words::asked_about(&self.files).0.is_empty();
         self.copying.clone_from(&state.copying);
         self.save = state.save.clone();
+        self.wish.hear(&state.protection.wanted);
+        if self.protection.bar != state.protection.bar {
+            // What was wrong with the last passphrase isn't said of something else.
+            self.unlocking = Unlocking::Nothing;
+        }
+        self.protection.clone_from(&state.protection);
         if matches!(self.save, SaveState::Error(_) | SaveState::TooLong) {
             // It is not over in a moment, and the core hears what is typed meanwhile.
             self.going = None;
@@ -332,8 +316,30 @@ pub(crate) enum Signal {
     Wanted,
     /// The words that speak of a file.
     Mention(String),
+    /// The bar about encryption has to be answered first: it gets the keyboard.
+    Bar,
+    /// The same for the one about people in the Bcc of a file.
+    Hidden,
+    /// Who they are is there to be shown.
+    HiddenPeople,
     /// A picture of the texts, by name; it is put at the cursor or not.
     Picture(String, Arc<[u8]>, bool),
+}
+
+/// What another part of the window does for a mail: it finds or compares a key.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Help {
+    /// Whose.
+    pub(crate) person: Recipient,
+    /// What the key is called that the bar is about, when it is about one.
+    pub(crate) key: Option<String>,
+}
+
+impl std::fmt::Debug for Help {
+    /// Without either.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Help")
+    }
 }
 
 /// A toast about writing.
@@ -353,6 +359,9 @@ pub(crate) struct Told {
     pub(crate) held: bool,
     /// The message it follows from second to second.
     pub(crate) follows: Option<DraftId>,
+    /// It comes by itself, about this message, and nobody may miss it: it waits for a toast whose Undo would go with it, and comes back when
+    /// another takes its place.
+    pub(crate) in_turn: Option<DraftId>,
     /// It is the first about that.
     pub(crate) starts: bool,
     /// It is the last about that.
@@ -442,6 +451,33 @@ pub(crate) struct Face {
     pub(crate) ask_text: String,
     pub(crate) ask_action: String,
     pub(crate) close_question: String,
+    pub(crate) hidden_bar: HiddenBar,
+    pub(crate) hidden_people: HiddenNames,
+}
+
+/// Who is in the Bcc of the files that are asked about: a heading for each file, and its people with their addresses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HiddenNames(pub(crate) Vec<(String, Vec<(String, String)>)>);
+
+/// What the bar about them can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenAct {
+    Take,
+    Leave,
+    Remove,
+    Show,
+}
+
+impl HiddenAct {
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        match name {
+            "take" => Some(Self::Take),
+            "leave" => Some(Self::Leave),
+            "remove" => Some(Self::Remove),
+            "show" => Some(Self::Show),
+            _ => None,
+        }
+    }
 }
 
 /// A mail that is being opened.
@@ -684,21 +720,43 @@ impl Desk {
         self.send(WritingCommand::Open { compose, start });
     }
 
-    /// A new mail to the people of a meeting, from the account it is in.
+    /// A new mail to the people of a meeting, from the account it is in; to those of an address book from the first one.
     pub(crate) fn write_to_people(
         &mut self,
-        account: AccountId,
+        account: impl Into<Option<AccountId>>,
         to: Vec<Recipient>,
         subject: &Subject,
     ) {
         self.open(
             Start::Filled {
-                account: Some(account),
+                account: account.into(),
                 to,
                 cc: Vec::new(),
                 bcc: Vec::new(),
                 subject: subject.as_str().to_owned(),
                 text: String::new(),
+            },
+            Place::Window,
+            "Couldn't start a new mail.",
+        );
+    }
+
+    /// A new mail to one person, with its subject and what it begins with.
+    pub(crate) fn write_to_one(
+        &mut self,
+        account: AccountId,
+        to: Option<Recipient>,
+        subject: String,
+        text: String,
+    ) {
+        self.open(
+            Start::Filled {
+                account: Some(account),
+                to: to.into_iter().collect(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject,
+                text,
             },
             Place::Window,
             "Couldn't start a new mail.",
@@ -1098,6 +1156,10 @@ impl Desk {
                 task,
                 problem,
             } => {
+                if matches!(task, MailTask::TakeHiddenOut | MailTask::LeaveHiddenIn) {
+                    // It was to go after that, perhaps.
+                    self.stays(*compose);
+                }
                 let text = words::not_done(*task, problem.reason);
                 // Over its text, where it was asked for.
                 match self.mail_mut(*compose) {
@@ -1148,7 +1210,12 @@ impl Desk {
         let coming = self.came(compose);
         if let Some(Coming { failed, .. }) = coming.filter(|coming| coming.place.is_some()) {
             tracing::debug!("writing not opened");
-            self.fail(format!("{failed} {}", reason(problem.reason)));
+            let why = reason(problem.reason);
+            self.fail(match problem.reason {
+                // That says already what isn't opened.
+                ProblemReason::EncryptedElsewhere => why.to_owned(),
+                _ => format!("{failed} {why}"),
+            });
         }
     }
 
@@ -1215,9 +1282,42 @@ impl Desk {
             }
             WritingEvent::Blocked { compose, blocker } => {
                 self.stays(*compose);
-                // The toast that came before says that one already.
-                if *blocker != SendBlocker::SentElsewhere {
-                    self.blocked(*compose, blocker);
+                match blocker {
+                    // The toast that came before says that one already.
+                    SendBlocker::SentElsewhere => {}
+                    SendBlocker::Protection => {
+                        tracing::debug!("sending stopped until the encryption is settled");
+                        self.effects.push(Effect::Signal(*compose, Signal::Bar));
+                    }
+                    SendBlocker::Hidden => {
+                        if let Some(mail) = self.mail_mut(*compose) {
+                            mail.hidden_stopped = true;
+                            tracing::debug!("sending stopped until a file's Bcc is settled");
+                            self.effects.push(Effect::Signal(*compose, Signal::Hidden));
+                        }
+                    }
+                    blocker => self.blocked(*compose, blocker),
+                }
+            }
+            WritingEvent::HiddenTakenOut { files, .. } => {
+                self.say(words::taken_out(*files), false);
+            }
+            WritingEvent::Hidden { compose, files } => {
+                if let Some(mail) = self.mail_mut(*compose)
+                    && !files.is_empty()
+                {
+                    mail.hidden_people.clone_from(files);
+                    self.effects
+                        .push(Effect::Signal(*compose, Signal::HiddenPeople));
+                }
+            }
+            WritingEvent::Unlocked { compose, is_done } => {
+                if let Some(mail) = self.mail_mut(*compose) {
+                    mail.unlocking = if *is_done {
+                        Unlocking::Nothing
+                    } else {
+                        Unlocking::Refused
+                    };
                 }
             }
             WritingEvent::Asked { compose, question } => {
@@ -1416,6 +1516,12 @@ impl Desk {
         if self.asks_over_text(notice) {
             return;
         }
+        // Its card says that it was sent, so nothing takes the place of the toast.
+        if let Notice::MeetingOver { draft } = notice {
+            self.followed.remove(draft);
+            self.effects.push(Effect::SendingOver(*draft));
+            return;
+        }
         if let Notice::ChangedElsewhere {
             draft,
             still_draft: false,
@@ -1424,13 +1530,19 @@ impl Desk {
         {
             self.not_sent_again(*draft);
         }
-        let account = match notice {
-            Notice::Failed { account, .. } => self.data.name(*account).to_owned(),
-            _ => String::new(),
+        let (account, server) = match notice {
+            Notice::Failed { account, .. } | Notice::MeetingFailed { account, .. } => {
+                (self.data.name(*account), self.data.at_server(*account))
+            }
+            _ => ("", None),
         };
-        let told = Told::new(words::notice(notice, &account));
+        let place = server
+            .as_ref()
+            .map_or(words::MICROSOFT, |server| &*server.place);
+        let told = Told::new(words::notice(notice, account, place));
         let told = match notice {
-            Notice::Sending { draft, left: 0, .. } => Told {
+            Notice::Sending { draft, left: 0, .. }
+            | Notice::MeetingSending { draft, left: 0, .. } => Told {
                 held: true,
                 follows: Some(*draft),
                 ..told
@@ -1440,6 +1552,25 @@ impl Desk {
                 held: true,
                 follows: Some(*draft),
                 ..self.undoable(told, *draft)
+            },
+            Notice::MeetingSending { draft, .. } => Told {
+                held: true,
+                follows: Some(*draft),
+                ..Self::meeting_undoable(told, *draft)
+            },
+            Notice::MeetingWaits { draft } => Self::meeting_undoable(
+                Told {
+                    kind: "offline",
+                    follows: Some(*draft),
+                    ..told
+                },
+                *draft,
+            ),
+            Notice::MeetingFailed { draft, .. } => Told {
+                offer: Some(("Show", Offered::Outbox(*draft))),
+                error: true,
+                in_turn: Some(*draft),
+                ..told
             },
             Notice::WaitsForFiles { draft, .. } => self.undoable(
                 Told {
@@ -1461,9 +1592,11 @@ impl Desk {
             Notice::Failed { draft, .. } => Told {
                 offer: Some(("Open draft", self.taking_back(*draft))),
                 error: true,
+                in_turn: Some(*draft),
                 ..told
             },
             Notice::Unsure { draft, .. }
+            | Notice::MeetingUnsure { draft, .. }
             | Notice::AlreadySent { draft, .. }
             | Notice::DeletedElsewhere { draft, .. } => Told {
                 kind: "warning",
@@ -1472,6 +1605,20 @@ impl Desk {
                 held: true,
                 ..told
             },
+            Notice::HeldBack { draft, .. } => {
+                let compose = self.again(*draft, "Couldn't open the draft.");
+                let start = Start::Draft(*draft);
+                Told {
+                    kind: "warning",
+                    offer: Some((
+                        "Open",
+                        Offered::Write(WritingCommand::Open { compose, start }),
+                    )),
+                    // It is said only once.
+                    held: true,
+                    ..told
+                }
+            }
             Notice::TooLate { draft } => {
                 // The only answer when it was to be taken back: no window comes for it any more.
                 self.coming.retain(|_, coming| coming.draft != Some(*draft));
@@ -1518,6 +1665,112 @@ impl Desk {
             undo: true,
             ..told
         }
+    }
+
+    /// The same for a mail about a meeting, which nobody wrote: no window opens with it.
+    fn meeting_undoable(told: Told, draft: DraftId) -> Told {
+        let undo = Offered::Write(WritingCommand::TakeMeetingBack { draft });
+        Told {
+            offer: Some(("Undo", undo)),
+            undo: true,
+            ..told
+        }
+    }
+
+    // ----- Encryption (DESIGN §3.40) -----
+
+    pub(crate) fn protection(
+        &self,
+        id: ComposeId,
+        calendar: &Calendar,
+    ) -> Option<protecting::Face> {
+        let mail = self.mail(id)?;
+        let server = self.data.at_server(mail.account);
+        let whose = self.data.whose_servers(&[mail.account]);
+        let around = Around {
+            place: whose
+                .or_else(|| server.as_ref().map(|server| &*server.place))
+                .unwrap_or("the mail server"),
+            is_microsoft: whose == Some("Microsoft"),
+            unlocking: mail.unlocking,
+            attempts: mail.attempts,
+        };
+        let shown = &mail.protection;
+        let sender = mail.sender.as_ref();
+        Some(protecting::face(
+            shown,
+            mail.wish.shown,
+            sender,
+            &around,
+            calendar,
+        ))
+    }
+
+    /// The switch, or its menu.
+    pub(crate) fn protect(&mut self, id: ComposeId, protection: MailProtection) {
+        self.change(id, |mail| {
+            (mail.wish.shown != protection).then(|| {
+                mail.wish.change(protection);
+                WritingCommand::SetProtection {
+                    compose: id,
+                    protection,
+                }
+            })
+        });
+    }
+
+    /// "Always encrypt to these people".
+    pub(crate) fn always_encrypt(&mut self, id: ComposeId, is_on: bool) {
+        if self.mail(id).is_some() {
+            self.send(WritingCommand::AlwaysEncrypt { compose: id, is_on });
+        }
+    }
+
+    /// With the passphrase that was typed, or by asking the system for its keyring.
+    pub(crate) fn unlock(&mut self, id: ComposeId, words: Option<TypedPassphrase>) {
+        if let Some(mail) = self.mail_mut(id)
+            && mail.unlocking != Unlocking::Waits
+        {
+            mail.unlocking = Unlocking::Waits;
+            mail.attempts = mail.attempts.wrapping_add(1);
+            self.send(WritingCommand::UnlockForWriting { compose: id, words });
+        }
+    }
+
+    /// A button of the bar, or of the notice above the quote. What another part of the window has to do comes back, with whom it
+    /// is about.
+    pub(crate) fn act(&mut self, id: ComposeId, act: Act) -> Option<Help> {
+        let compose = id;
+        match act {
+            Act::Encrypt => self.protect(id, MailProtection::Encrypted),
+            Act::Readable => self.change(id, |mail| {
+                mail.wish.change(MailProtection::None);
+                Some(WritingCommand::SendReadable { compose })
+            }),
+            Act::RemoveQuote => self.change(id, |_| Some(WritingCommand::RemoveQuote { compose })),
+            Act::KeepQuote => self.change(id, |_| Some(WritingCommand::KeepQuote { compose })),
+            Act::NewKeys => self.change(id, |mail| {
+                let keys = protecting::new_keys(&mail.protection.bar);
+                Some(WritingCommand::UseNewKeys { compose, keys })
+            }),
+            Act::DontOffer if self.mail(id).is_some() => {
+                self.send(WritingCommand::DontOffer { compose });
+            }
+            Act::Again if self.mail(id).is_some() => {
+                self.send(WritingCommand::TryProtectionAgain { compose });
+            }
+            Act::UnlockKeyring => self.unlock(id, None),
+            Act::Find | Act::Compare => {
+                let mail = self.mail(id)?;
+                let bar = &mail.protection.bar;
+                return Some(Help {
+                    person: protecting::about(bar)?.clone(),
+                    key: protecting::new_keys(bar).into_iter().next(),
+                });
+            }
+            Act::DontOffer | Act::Again | Act::Files | Act::Settings => {}
+        }
+        None
     }
 
     // ----- What the user does -----
@@ -1864,6 +2117,37 @@ impl Desk {
         }
     }
 
+    /// A button of the bar about people in the Bcc of a file. Once Send was stopped, the answer sends the mail.
+    pub(crate) fn act_on_hidden(&mut self, id: ComposeId, act: HiddenAct) {
+        let Some(mail) = self.mail(id) else {
+            return;
+        };
+        let send = mail.hidden_stopped;
+        let asked = words::asked_about(&mail.files).0;
+        if asked.is_empty() {
+            return;
+        }
+        let asked: Vec<i64> = asked.iter().map(|file| file.id).collect();
+        let command = match act {
+            HiddenAct::Show => return self.send(WritingCommand::ShowHidden { compose: id }),
+            HiddenAct::Remove => {
+                for file in asked {
+                    self.change(id, |_| {
+                        Some(WritingCommand::RemoveFile { compose: id, file })
+                    });
+                }
+                return;
+            }
+            HiddenAct::Take => WritingCommand::TakeHiddenOut { compose: id, send },
+            HiddenAct::Leave => WritingCommand::LeaveHiddenIn { compose: id, send },
+        };
+        if send {
+            self.clear(id);
+            self.goes(id, Going::Sent);
+        }
+        self.change(id, |_| Some(command));
+    }
+
     pub(crate) fn save(&mut self, id: ComposeId) {
         if self.mail(id).is_some() {
             self.send(WritingCommand::Save { compose: id });
@@ -1971,10 +2255,17 @@ impl Desk {
             Some(going) if !mail.is_held() => words::waits(&mail.copying, going == Going::Sent),
             _ => words::saved(&mail.save, calendar),
         };
+        let is_for_here =
+            saved.state == "local" && mail.protection.wanted == MailProtection::Encrypted;
         let mut face = Face {
             held: mail.is_held(),
             save_state: saved.state,
-            save_text: saved.text,
+            // Its draft is kept here alone, with a connection too.
+            save_text: if is_for_here {
+                saved.short.clone()
+            } else {
+                saved.text
+            },
             save_short: saved.short,
             kind: match mail.kind {
                 DraftKind::New => "new",
@@ -2006,6 +2297,13 @@ impl Desk {
                     || (mail.quote_shown && mail.missing.quote),
             ),
             close_question: mail.lost.clone().unwrap_or_default(),
+            hidden_bar: words::hidden_bar(&mail.files, mail.hidden_stopped),
+            hidden_people: HiddenNames(
+                mail.hidden_people
+                    .iter()
+                    .map(words::hidden_people)
+                    .collect(),
+            ),
             ..Face::default()
         };
         if let Some(Stop::Field(field, text)) = &mail.stop {
@@ -2058,9 +2356,19 @@ impl Desk {
         self.signatures.all.iter().position(|row| row.id == id)
     }
 
-    pub(crate) fn entries(&self, id: ComposeId, field: Field) -> Option<Vec<RecipientEntry>> {
+    /// Those in a field, and whether each can read the mail.
+    pub(crate) fn entries(
+        &self,
+        id: ComposeId,
+        field: Field,
+    ) -> Option<Vec<(RecipientEntry, Mark)>> {
         let mail = self.mail(id)?;
-        Some(mail.lists[at(field)].shown.entries().to_vec())
+        let marked = |entry: &RecipientEntry| {
+            let mark = Mark::of(&mail.protection, entry.recipient());
+            (entry.clone(), mark)
+        };
+        let entries = mail.lists[at(field)].shown.entries();
+        Some(entries.iter().map(marked).collect())
     }
 
     pub(crate) fn files(&self, id: ComposeId) -> Option<&[FileRow]> {
@@ -2083,6 +2391,7 @@ impl Told {
             undo: false,
             held: false,
             follows: None,
+            in_turn: None,
             starts: false,
             ends: false,
         }

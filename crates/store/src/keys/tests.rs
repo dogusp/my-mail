@@ -6,6 +6,7 @@
 
 mod apart;
 mod choices;
+mod companies;
 mod computers;
 mod damage;
 mod histories;

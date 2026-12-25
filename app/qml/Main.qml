@@ -41,6 +41,8 @@ OwnWindow {
     property var accountPage: AccountPage
     property var besideCard: BesideCard
     property var folderRoles: FolderRoles
+    property var mailFiles: MailFiles
+    property var mailSaving: MailSaving
     // Of the card that the core opens next.
     property string cardTitle: "Sign in again"
     property var toasts: Toasts
@@ -56,7 +58,21 @@ OwnWindow {
     property var calendarView: CalendarView
     property var calendarDay: CalendarDay
     property var calendarDate: CalendarDate
+    // The quick look's; every window of an event has one of its own.
+    property var eventDetails: EventDetails {}
+    property var openEvents: EventWindows
+    property var calendarQuestion: CalendarQuestion
+    property var quickEvent: QuickEvent
+    property var eventForms: EventForms
+    property var calendarTarget: CalendarTarget
     property var nextMeeting: NextMeeting
+    property var smallMonth: SmallMonth
+    property var calendars: Calendars
+    property var calendarSettings: CalendarSettings
+    property var calendarZones: CalendarZones
+    property var calendarSearch: CalendarSearch
+    property var meetingReminder: MeetingReminder
+    property var reminders: Reminders
     property var search: Search
     property var searchDates: SearchDates
     property var actions: Actions
@@ -75,10 +91,24 @@ OwnWindow {
     property var preferences: Preferences
     property var pictureSenders: PictureSenders
     property var replies: Replies
+    property var rules: Rules
+    property var ruleEditor: RuleEditor
+    property var keys: KeyPage
+    property var keySearch: KeySearch
+    property var sharedCalendar: SharedCalendar
+    property var peopleKeys: PeopleKeys
     property var about: About
     property var licences: Licences
     property var notices: Notices
     property var messageWindows: OpenMessages
+    property var contacts: Contacts
+    property var contactsPane: ContactsPane
+    property var contactDetails: ContactDetails
+    property var contactForm: ContactForm
+    property var contactGroups: ContactGroups
+    property var groupPeople: GroupPeople
+    property var contactTwins: ContactTwins
+    property var personCard: PersonCard
     // What is written in it is kept, or my-mail quits: it closes without waiting.
     property bool released: false
 
@@ -87,14 +117,25 @@ OwnWindow {
     readonly property alias settingsDialog: settingsPopup
     readonly property alias signInDialog: signInPopup
     readonly property alias folderRolesDialog: folderRolesPopup
+    readonly property alias filesDialog: filesPopup
+    readonly property alias saveFilesDialog: savePopup
     readonly property alias signInCard: firstStartCard
     readonly property alias mailLinkHelp: mailLinkDialog
+    readonly property alias keychainCard: keychainPopup
+    readonly property alias keyDialog: keySteps
+    readonly property alias keyFinder: findKeyPopup
+    readonly property alias sharedDialog: sharedPopup
     readonly property alias writingWindows: draftWindows
+    readonly property alias eventWindows: formWindows
+    readonly property alias openedEventWindows: openedEvents
+    readonly property alias ruleDialogs: rulesHost
     // The main screen's keys, F6 round the toast included, are off under a dialog.
     readonly property bool mainScreenListens: window.shownScreen === "accounts"
                                               && !settingsPopup.engaged && !signInPopup.engaged
-                                              && !folderRolesPopup.engaged
-                                              && !mailLinkDialog.engaged
+                                              && !folderRolesPopup.engaged && !filesPopup.engaged && !savePopup.engaged
+                                              && !mailLinkDialog.engaged && !rulesHost.engaged
+                                              && !keySteps.engaged && !findKeyPopup.engaged
+                                              && !sharedPopup.engaged && !keychainPopup.engaged
 
     function openSettings() {
         if (window.mainScreenListens)
@@ -116,6 +157,8 @@ OwnWindow {
     // it (app/shims/desktop.cpp).
     function settleForQuit() {
         draftWindows.closeForQuit()
+        formWindows.closeForQuit()
+        openedEvents.closeForQuit()
         openedMessages.closeForQuit()
         if (window.mainScreen)
             window.mainScreen.settleReply()
@@ -123,7 +166,13 @@ OwnWindow {
     }
 
     // On a Mac my-mail goes on without a window, and this one comes back.
-    onVisibleChanged: if (window.visible) window.released = false
+    onVisibleChanged: {
+        if (window.visible)
+            window.released = false
+        else
+            // Nothing that was typed for a key waits behind a closed window.
+            window.keys.close()
+    }
 
     Shortcut {
         sequence: "Ctrl+W"
@@ -131,9 +180,38 @@ OwnWindow {
         onActivated: window.close()
     }
 
+    // Something of the keys is wanted by a message, or by a mail that is written (DESIGN §3.39, §3.40).
+    function helpWithKeys(what: string, address: string, name: string, key: string) {
+        if (what === "files")
+            return
+        window.show()
+        window.raise()
+        window.requestActivate()
+        if (what === "settings")
+            window.openSetting("Encryption")
+        else if (what === "find")
+            findKeyPopup.openFor(address, name, true)
+        else if (what === "compare")
+            window.peopleKeys.compare(address, key)
+        else if (what === "person") {
+            window.openSettings()
+            settingsPopup.showPerson(address)
+        }
+    }
+
     // The core's objects of a draft, which live as long as `owner`.
     function partsOf(draftId: string, owner: QtObject): ComposeParts {
         return draftParts.createObject(owner, { draftId: draftId }) as ComposeParts
+    }
+
+    // The same of an event that is written.
+    function eventPartsOf(formId: string, owner: QtObject): EventFormParts {
+        return eventParts.createObject(owner, { formId: formId }) as EventFormParts
+    }
+
+    // What the window of an event shows.
+    function eventDetailsOf(windowId: string, owner: QtObject): EventDetails {
+        return shownEvent.createObject(owner, { windowId: windowId }) as EventDetails
     }
 
     // A reply written in the reading pane is kept first; then the core says that this may close.
@@ -191,6 +269,10 @@ OwnWindow {
             suggestions: Suggestions { draftId: set.draftId }
             files: DraftFiles { draftId: set.draftId }
             notes: DraftNotes { draftId: set.draftId }
+            protection: DraftProtection {
+                draftId: set.draftId
+                onHelpWanted: (what, address, name, key) => window.helpWithKeys(what, address, name, key)
+            }
         }
     }
 
@@ -200,6 +282,53 @@ OwnWindow {
         compose: window.compose
         partsOf: window.partsOf
         onSignaturesRequested: window.openSetting("Writing")
+    }
+
+    Component {
+        id: eventParts
+
+        EventFormParts {
+            id: eventSet
+
+            required property string formId
+
+            form: EventDraft { formId: eventSet.formId }
+            repeat: EventRepeat { formId: eventSet.formId }
+            startDay: EventDay { formId: eventSet.formId; end: "start" }
+            endDay: EventDay { formId: eventSet.formId; end: "end" }
+            untilDay: EventDay { formId: eventSet.formId; end: "until" }
+            zones: EventZones { formId: eventSet.formId }
+            people: EventGuests { formId: eventSet.formId; field: "people" }
+            optionalPeople: EventGuests { formId: eventSet.formId; field: "optional" }
+            words: EventWords { formId: eventSet.formId }
+            suggestions: EventSuggestions { formId: eventSet.formId }
+            files: EventDraftFiles { formId: eventSet.formId }
+            freeTimes: FreeTimes { formId: eventSet.formId }
+        }
+    }
+
+    EventFormWindows {
+        id: formWindows
+
+        forms: window.eventForms
+        question: window.calendarQuestion
+        partsOf: window.eventPartsOf
+    }
+
+    Component {
+        id: shownEvent
+
+        EventDetails {}
+    }
+
+    EventDetailWindows {
+        id: openedEvents
+
+        eventWindows: window.openEvents
+        question: window.calendarQuestion
+        target: window.calendarTarget
+        meetingProposal: window.meetingProposal
+        detailsOf: window.eventDetailsOf
     }
 
     MessageWindows {
@@ -213,6 +342,7 @@ OwnWindow {
                   shortcuts: window.shortcuts, messageSource: window.messageSource })
         compose: window.compose
         partsOf: window.partsOf
+        personCard: window.personCard
         htmlView: Component { MailBodyView {} }
         onSignaturesRequested: window.openSetting("Writing")
     }
@@ -231,7 +361,8 @@ OwnWindow {
         target: window.signIn
 
         function onFinished(accountId: string) {
-            if (accountId.length === 0 || window.shownScreen !== "accounts")
+            // Asked for by an import: its own dialog goes on.
+            if (accountId.length === 0 || window.shownScreen !== "accounts" || filesPopup.visible)
                 return
             if (settingsPopup.visible)
                 settingsPopup.showAccount(accountId)
@@ -371,7 +502,17 @@ OwnWindow {
             calendarView: window.calendarView
             calendarDay: window.calendarDay
             calendarDate: window.calendarDate
+            eventDetails: window.eventDetails
+            calendarQuestion: window.calendarQuestion
+            quickEvent: window.quickEvent
+            calendarTarget: window.calendarTarget
             nextMeeting: window.nextMeeting
+            smallMonth: window.smallMonth
+            calendars: window.calendars
+            calendarZones: window.calendarZones
+            calendarSearch: window.calendarSearch
+            meetingReminder: window.meetingReminder
+            reminders: window.reminders
             search: window.search
             searchDates: window.searchDates
             actions: window.actions
@@ -386,15 +527,24 @@ OwnWindow {
             outbox: window.outbox
             partsOf: window.partsOf
             notices: window.notices
+            contacts: window.contacts
+            contactsPane: window.contactsPane
+            contactDetails: window.contactDetails
+            contactForm: window.contactForm
+            contactGroups: window.contactGroups
+            groupPeople: window.groupPeople
+            contactTwins: window.contactTwins
+            personCard: window.personCard
             commandsElsewhere: openedMessages.front.length > 0
             toastHost: toastLayer
+            mailFiles: window.mailFiles
             onMailLinkHelpRequested: mailLinkDialog.openFromKeyboard()
             listening: window.mainScreenListens
             onSettingsRequested: window.openSettings()
             onSettingRequested: (settingId) => window.openSetting(settingId)
             onAccountSettingsRequested: (accountId) => {
                 window.openSettings()
-                settingsPopup.showAccount(accountId)
+                settingsPopup.showAccountPage(accountId)
             }
             onSignInRequested: (newAccount) => {
                 if (newAccount)
@@ -476,19 +626,41 @@ OwnWindow {
         adding: window.adding
         accountPage: window.accountPage
         beside: window.besideCard
+        calendar: window.calendarSettings
+        calendarZones: window.calendarZones
         notifications: window.notifications
+        files: window.mailFiles
+        saving: window.mailSaving
         writing: window.writing
         preferences: window.preferences
         senders: window.pictureSenders
         replies: window.replies
+        rules: window.rules
+        keys: window.keys
+        people: window.peopleKeys
         shortcuts: window.shortcuts
         about: window.about
         licences: window.licences
         onMailLinkHelpRequested: mailLinkDialog.openFromKeyboard()
+        onFindKeyRequested: (address, name, fromKeyboard) => findKeyPopup.openFor(address, name, fromKeyboard)
         onPaletteRequested: {
             settingsPopup.close()
             window.commands.run("command-palette")
         }
+        onContactsRequested: {
+            settingsPopup.close()
+            window.commands.run("show-contacts")
+        }
+    }
+
+    // --- The rule editor and what belongs to it (DESIGN §3.42), over Settings or the main screen ---
+    RulesHost {
+        id: rulesHost
+
+        objectName: "rulesHost"
+        rules: window.rules
+        editor: window.ruleEditor
+        folderPicker: window.folderPicker
     }
 
     // --- How links to addresses open here (DESIGN §3.23) --------------------------------------
@@ -497,6 +669,59 @@ OwnWindow {
 
         objectName: "mailLinkHelp"
         notices: window.notices
+    }
+
+    // --- Before macOS asks for the password after an update (DESIGN §3.46) ---
+    KeychainDialog {
+        id: keychainPopup
+
+        objectName: "keychainCard"
+        notices: window.notices
+        canShow: window.visible
+    }
+
+    // --- The steps for a key, over Settings or the main window (DESIGN §3.41), and looking for somebody's (§3.40) ---
+    KeyDialog {
+        id: keySteps
+
+        objectName: "keySteps"
+        keys: window.keys
+        onDamagedRequested: window.openSetting("Encryption/damaged-keys")
+    }
+    PeopleKeyDialog {
+        objectName: "peopleKeySteps"
+        people: window.peopleKeys
+    }
+    KeyFind {
+        id: findKeyPopup
+
+        objectName: "keyFinder"
+        search: window.keySearch
+    }
+
+    // --- A colleague's calendar (DESIGN §3.27), from the menu of an account's row or the palette ---
+    SharedCalendarDialog {
+        id: sharedPopup
+
+        shared: window.sharedCalendar
+    }
+
+    // What only the sign-in card can say goes on there.
+    Connections {
+        target: window.sharedCalendar
+
+        function onCardWanted() {
+            signInPopup.show(false, "Open a shared calendar", window.sharedCalendar.byKeyboard)
+        }
+    }
+
+    // A message, in this window or in one of its own, needs something of the keys (§3.39).
+    Connections {
+        target: window.reading
+
+        function onKeyHelpRequested(what: string, address: string, name: string) {
+            window.helpWithKeys(what, address, name, "")
+        }
     }
 
     // --- The sign-in card over the main screen, for the folder pane's Add an account and Sign in ---
@@ -518,6 +743,34 @@ OwnWindow {
             if (window.mainScreen && window.mainScreenListens)
                 window.mainScreen.focusMain(Qt.TabFocusReason)
         })
+    }
+
+    // --- Bringing in mail from files (DESIGN §3.43), from Settings, a row there or files dropped on a folder ---
+    FilesDialog {
+        id: filesPopup
+
+        files: window.mailFiles
+        signIn: window.signIn
+    }
+
+    // Saving mail as files, from Settings.
+    SaveFilesDialog {
+        id: savePopup
+
+        saving: window.mailSaving
+    }
+
+    Connections {
+        target: window.mailFiles
+
+        // The folder is in the main window, under what stands over it.
+        function onFolderOpened() {
+            settingsPopup.close()
+        }
+
+        function onAnnouncement(text: string) {
+            frame.Accessible.announce(text)
+        }
     }
 
     // --- The toast (DESIGN §3.8) -------------------------------------------------------------

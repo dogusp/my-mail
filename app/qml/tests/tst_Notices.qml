@@ -22,6 +22,7 @@ TestCase {
             property alias notes: notes
             property alias bars: bars
             property alias dialog: dialog
+            property alias keychain: keychain
             property alias waiting: waiting
             property alias card: card
             property alias recovery: recovery
@@ -68,6 +69,11 @@ TestCase {
 
                 notices: notices
             }
+            KeychainDialog {
+                id: keychain
+
+                notices: notices
+            }
             SignalSpy { id: helpSpy; target: bars; signalName: "mailLinkHelpRequested" }
             SignalSpy { id: pageSpy; target: notices; signalName: "repliesPageRequested" }
             SignalSpy { id: keysSpy; target: card; signalName: "shortcutsRequested" }
@@ -97,11 +103,69 @@ TestCase {
 
     // --- The bars over the list ---------------------------------------------------------------------
 
+    function test_a_backup_can_wait_a_month() {
+        const h = make()
+        h.notices.keyText = "There is no backup of your key for Club. If this computer breaks, encrypted mail is lost."
+        const bar = find(h.bars, "keyBar")
+        verify(bar.visible)
+        const later = find(bar, "noticeOther")
+        compare(later.text, "In a month")
+        press(later)
+        verify(h.notices.calls.includes("keyLater"))
+        verify(!bar.visible)
+        // A certificate that ends can't be put off here.
+        h.notices.keyCanWait = false
+        h.notices.keyText = "Your certificate for Work ends in 30 days."
+        verify(bar.visible && !later.visible)
+    }
+
     function test_nothing_to_say_takes_no_room() {
         const h = make()
         verify(!h.bars.visible)
         verify(!h.recovery.visible)
         verify(!h.waiting.visible)
+    }
+
+    function test_the_keyring_is_locked() {
+        const h = make()
+        const bar = find(h.bars, "keyringBar")
+        const said = []
+        bar.announced.connect(text => said.push(text))
+        const words = "Your system's keyring is locked, so my-mail can't sign in. "
+            + "What is on this computer can be read; changes are kept."
+        h.notices.repliesText = "Automatic replies on until Thu 08:00"
+        h.notices.keyringText = words
+        verify(bar.visible)
+        verify(waitForPolish(testCase.Window.window))
+        compare(bar.y, 0, "over everything else")
+        tryCompare(said, "length", 1)
+        compare(said, [words])
+        verify(!bar.actionButton.activeFocus, "it doesn't take the focus")
+        compare(bar.iconName, "lock")
+        verify(!find(bar, "noticeDismiss").visible, "it stays while it is locked")
+        compare(bar.actionButton.text, "Unlock…")
+        press(bar.actionButton)
+        compare(h.notices.calls, ["actOnKeyring"])
+        tryCompare(said, "length", 2)
+        verify(said[1].startsWith("Still locked."))
+        verify(bar.visible)
+        h.notices.keyringText = ""
+        verify(!bar.visible && find(h.bars, "repliesBar").visible)
+        wait(20)
+        compare(said.length, 2, "nothing is said when it goes")
+    }
+
+    function test_no_keyring_by_keyboard() {
+        const h = make()
+        h.notices.keyringText = "No keyring is running on this computer, so my-mail can't sign in. "
+            + "Start GNOME Keyring, KWallet or KeePassXC."
+        h.notices.keyringAction = "Try again"
+        keyClick(Qt.Key_Tab)
+        const button = find(find(h.bars, "keyringBar"), "noticeBoxed")
+        verify(button.activeFocus)
+        compare(button.text, "Try again")
+        keyClick(Qt.Key_Space)
+        compare(h.notices.calls, ["actOnKeyring"])
     }
 
     function test_the_reminder() {
@@ -157,13 +221,74 @@ TestCase {
         Session.textScale = 1.5
         h.notices.repliesText = "Automatic replies are on in Work and Personal."
         h.notices.askMailLinks = true
-        for (const name of ["repliesBar", "mailLinkBar"]) {
+        h.notices.keyringText = "Still locked. Unlock the keyring when it suits you; until then no new mail comes."
+        for (const name of ["keyringBar", "repliesBar", "mailLinkBar"]) {
             const bar = find(h.bars, name)
             const words = find(bar, "noticeText")
             verify(words.width > 40, name + " keeps room for its words: " + words.width)
             verify(words.height <= bar.height)
             tryVerify(() => bar.actionButton.mapToItem(bar, 0, 0).x + bar.actionButton.width <= bar.width)
         }
+    }
+
+    // --- Before macOS asks ----------------------------------------------------------------------------
+
+    function test_the_card_before_macos_asks() {
+        const h = make()
+        verify(!h.keychain.visible)
+        h.notices.warnsOfQuestion = true
+        tryVerify(() => h.keychain.opened)
+        const page = h.keychain.contentItem
+        compare(h.keychain.width, 364)
+        verify(find(page, "keychainContinue").activeFocus)
+        compare(find(page, "keychainStep").Accessible.name,
+                "Type the password you unlock this Mac with, then choose Always Allow.")
+        const words = Array.from(find(page, "keychainStep").children).filter(one => one.isChoice !== undefined)
+        compare(words.filter(one => one.isChoice).map(one => one.text), ["Always", "Allow."])
+        compare(words.length, 12)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => !h.keychain.visible)
+        compare(h.notices.calls, ["actOnKeyring"], "closing it is no second answer")
+    }
+
+    function test_not_now_data() {
+        return [{ tag: "button" }, { tag: "Esc" }]
+    }
+
+    function test_not_now(data) {
+        const h = make()
+        h.notices.warnsOfQuestion = true
+        tryVerify(() => h.keychain.opened)
+        if (data.tag === "Esc")
+            keyClick(Qt.Key_Escape)
+        else
+            press(find(h.keychain.contentItem, "keychainNotNow"))
+        tryVerify(() => !h.keychain.visible)
+        compare(h.notices.calls, ["leaveKeyring"])
+        verify(find(h.bars, "keyringBar").visible, "as with a locked keyring")
+    }
+
+    function test_the_card_waits_for_its_window() {
+        const h = make()
+        h.keychain.canShow = false
+        h.notices.warnsOfQuestion = true
+        verify(!h.keychain.visible)
+        h.keychain.canShow = true
+        tryVerify(() => h.keychain.opened)
+        // It was opened somewhere else.
+        h.notices.warnsOfQuestion = false
+        tryVerify(() => !h.keychain.visible)
+        compare(h.notices.calls, [])
+    }
+
+    function test_the_card_with_large_text() {
+        Session.textScale = 2
+        const h = make()
+        h.notices.warnsOfQuestion = true
+        tryVerify(() => h.keychain.opened)
+        const step = find(h.keychain.contentItem, "keychainStep")
+        for (const word of step.children)
+            verify(word.x + word.width <= step.width + 1, word.text)
     }
 
     // --- Links to addresses ---------------------------------------------------------------------------

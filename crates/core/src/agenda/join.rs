@@ -12,7 +12,7 @@ use my_mail_model::{MeetingService, meeting_service};
 use url::Url;
 
 /// The join link written as `text`, checked again: it has been in the database.
-pub(super) fn stored(text: &str) -> Option<(Url, MeetingService)> {
+pub(crate) fn stored(text: &str) -> Option<(Url, MeetingService)> {
     let url = Url::parse(text).ok()?;
     let service = meeting_service(&url)?;
     Some((url, service))

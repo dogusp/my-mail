@@ -7,7 +7,8 @@ import MyMail
 
 // The main window's content (DESIGN §3.1): the header, the folder pane, the message list, the
 // reading area and the status bar, on the window's own surface; the agenda and the chosen meeting stand
-// in the list's and the reading area's places while it shows the calendar (§3.15). The core's objects are handed in
+// in the list's and the reading area's places while it shows the calendar (§3.15), the contacts and the chosen person
+// while it shows those (§3.37), with their own left pane. The core's objects are handed in
 // (ARCHITECTURE §9.3); what this view keeps is only where things are and where the keyboard is.
 //
 // Widths: the panes have the widths the user gave them, inside their limits, and give way before
@@ -36,11 +37,26 @@ FocusScope {
     required property var calendarView
     required property var calendarDay
     required property var calendarDate
+    // `EventDetails`, `CalendarQuestion`, `QuickEvent` and `CalendarTarget`: with them events can be made and changed.
+    property var eventDetails: null
+    property var calendarQuestion: null
+    property var quickEvent: null
+    property var calendarTarget: null
     required property var nextMeeting
+    required property var smallMonth
+    required property var calendars
+    required property var calendarZones
+    // What is looked for among the events.
+    required property var calendarSearch
+    // What can be done with a reminder on the card, and those that came while my-mail was closed.
+    required property var meetingReminder
+    required property var reminders
     required property var search
     required property var searchDates
     // What is done to messages and folders, and what it opens (ARCHITECTURE §9.6).
     required property var actions
+    // Mail that is brought in from files, for those dropped on a folder.
+    required property var mailFiles
     required property var folderPicker
     required property var categoryPicker
     required property var timeChoices
@@ -54,6 +70,15 @@ FocusScope {
     required property var partsOf
     // What the window reminds of and teaches (§9.13).
     required property var notices
+    // The contacts and what opens over them, and the small card of somebody in a message (§9.15).
+    required property var contacts
+    required property var contactsPane
+    required property var contactDetails
+    required property var contactForm
+    required property var contactGroups
+    required property var groupPeople
+    required property var contactTwins
+    required property var personCard
     // Another window is in front: the commands are that one's.
     property bool commandsElsewhere: false
     // Draws an HTML body (ARCHITECTURE §9.5).
@@ -63,14 +88,16 @@ FocusScope {
     // Whether the keys are for this screen; not while a dialog is open over it.
     property bool listening: true
 
-    // "mail" or "calendar": what stands beside the folders.
+    // "mail", "calendar" or "contacts": what stands beside the left pane.
     property string place: "mail"
+    readonly property bool mail: place === "mail"
     readonly property bool calendar: place === "calendar"
+    readonly property bool contactsShown: place === "contacts"
     // The results stand in the list's place, over the mail; closing them goes back to where one was.
     readonly property bool searching: search.active
-    property bool searchedFromCalendar: false
+    property string searchedFrom: "mail"
     // The outbox does, too; a search stands over it.
-    readonly property bool outboxShown: outbox.shown && !searching && !calendar
+    readonly property bool outboxShown: outbox.shown && !searching && mail
 
     signal settingsRequested()
     // The settings at one of them, or at an account.
@@ -90,16 +117,18 @@ FocusScope {
     readonly property bool cramped: hostWindow.width < Theme.onePaneBelow
     property bool onePane: cramped
     // Whether what is chosen is shown beside the list. The calendar has its meetings there also when the reading
-    // pane is hidden.
-    readonly property bool paneBeside: (calendar || mainView.readingPaneShown) && !onePane
+    // pane is hidden, and the contacts their person.
+    readonly property bool paneBeside: (!mail || mainView.readingPaneShown) && !onePane
     // A message stands in the list's place, or a meeting in the agenda's.
-    readonly property bool messageOpened: mainView.messageOpened && !paneBeside && !calendar
-    readonly property bool canGoBack: messageOpened || (calendar && calendarScreen.canGoBack)
+    readonly property bool messageOpened: mainView.messageOpened && !paneBeside && mail
+    readonly property bool canGoBack: messageOpened || (calendar && calendarScreen.canGoBack) || (contactsShown && contactsView.canGoBack)
     // No room for the folders beside the others; `narrow` follows it once it is known whether they stay.
-    readonly property bool tight: cramped || ((calendar || mainView.readingPaneShown) && hostWindow.width < Theme.folderPaneAutoHide)
+    readonly property bool tight: cramped || ((!mail || mainView.readingPaneShown) && hostWindow.width < Theme.folderPaneAutoHide)
     property bool narrow: tight
     // Shown over the list in a narrow window.
     property bool folderOverlay: false
+    // The folders, the calendar's own pane, or the contacts' places.
+    readonly property Item leftPane: contactsShown ? placesPane : calendar ? calendarPane : folderPane
     readonly property bool foldersShown: narrow ? folderOverlay : mainView.folderPaneShown
     readonly property real paneRoom: paneBeside ? Theme.readingPaneMin : 0
     readonly property real folderRoom: narrow ? Theme.folderPaneMax
@@ -131,7 +160,7 @@ FocusScope {
     function layOutFolders() {
         if (tight)
             folderOverlay = mainView.folderPaneShown
-                && (within(host.anchor, folderPane) || (folderPane.activeFocus && (focusItem as T.Control)?.visualFocus !== false))
+                && (within(host.anchor, leftPane) || (leftPane.activeFocus && (focusItem as T.Control)?.visualFocus !== false))
         narrow = tight
         if (!tight)
             folderOverlay = false
@@ -147,9 +176,9 @@ FocusScope {
         Qt.callLater(focusAfterLayout)
     }
 
-    // What is read in the mail stays also while the calendar covers it.
+    // What is read in the mail stays also while the calendar or the contacts cover it.
     function tellOnePane() {
-        const own = calendar || !host.pointed ? "" : paneOf(host.anchor)
+        const own = !mail || !host.pointed ? "" : paneOf(host.anchor)
         const read = own === "reading" || (own !== "list" && mailPart === "reading")
         mainView.setOnePane(cramped, read && (outbox.shown || reading.state !== "none"))
     }
@@ -158,23 +187,33 @@ FocusScope {
     function focusAfterLayout() {
         if (!visible || !listening || elsewhere || (focusItem?.visible && paneOf(focusItem) !== ""))
             return
-        if (paneBeside && (calendar ? calendarScreen.eventPane : outboxShown ? outboxMessage : readingPane) === lastArea)
+        const beside = calendar ? calendarScreen.eventPane : contactsShown ? contactsView.person : outboxShown ? outboxMessage : readingPane
+        if (paneBeside && beside === lastArea)
             focusReading(Qt.OtherFocusReason)
         else
             focusMain(Qt.OtherFocusReason)
     }
 
     function toggleFolders() {
-        const hadFocus = folderPane.activeFocus
+        const hadFocus = leftPane.activeFocus
         if (narrow) {
             folderOverlay = !folderOverlay
             if (folderOverlay)
-                folderPane.focusTree(Qt.ShortcutFocusReason)
+                focusFolders(Qt.ShortcutFocusReason)
         } else {
             mainView.setFolderPaneShown(!mainView.folderPaneShown)
         }
         if (hadFocus && !foldersShown)
             focusMain(Qt.ShortcutFocusReason)
+    }
+
+    function focusFolders(reason: int) {
+        if (contactsShown)
+            placesPane.focusPlaces(reason)
+        else if (calendar)
+            calendarPane.focusStart(reason)
+        else
+            folderPane.focusTree(reason)
     }
 
     function closeOverlay(reason: int) {
@@ -235,9 +274,11 @@ FocusScope {
             results.focusResults(Qt.TabFocusReason)
     }
 
-    // Esc, the arrow or Alt+Left in a message or a meeting: back to its row.
+    // Esc, the arrow or Alt+Left in a message, a meeting or a person: back to its row.
     function leaveMessage(reason: int) {
         if (calendar && calendarScreen.goBack(reason))
+            return
+        if (contactsShown && contactsView.goBack(reason))
             return
         if (messageOpened) {
             moveReason = reason
@@ -282,12 +323,16 @@ FocusScope {
         onActivated: screen.leaveMessage(Qt.ShortcutFocusReason)
     }
 
-    // --- Mail and calendar -------------------------------------------------------------------------
+    // --- Mail, calendar and contacts -------------------------------------------------------------------------
 
     // The keys go to what is shown; without a ring until one is pressed.
     function show(place: string) {
+        if (calendar && calendarSearch.active) {
+            calendarSearch.close()
+            focusMain(Qt.OtherFocusReason)
+        }
         if (searching) {
-            searchedFromCalendar = place === "calendar"
+            searchedFrom = place
             search.close()
             focusMain(Qt.OtherFocusReason)
         }
@@ -303,11 +348,11 @@ FocusScope {
     onSearchingChanged: {
         mailPart = "list"
         if (searching) {
-            searchedFromCalendar = calendar
+            searchedFrom = place
             place = "mail"
-        } else if (searchedFromCalendar) {
-            searchedFromCalendar = false
-            place = "calendar"
+        } else {
+            place = searchedFrom
+            searchedFrom = "mail"
         }
         // The results may go with the keyboard on them (a folder was opened with a key).
         if (!searching)
@@ -339,6 +384,26 @@ FocusScope {
             focusMain(Qt.OtherFocusReason)
     }
 
+    // A new event, from anywhere in the calendar.
+    function newEvent() {
+        closeOverlay(Qt.ShortcutFocusReason)
+        calendarView.newEvent()
+    }
+
+    // A new contact, from anywhere among them.
+    function newContact() {
+        closeOverlay(Qt.ShortcutFocusReason)
+        contactsPane.newContact()
+    }
+
+    // Its key is the contacts' while they are shown (DESIGN §4.7).
+    Keys.onPressed: (event) => {
+        if (contactsShown && event.key === Qt.Key_N && event.modifiers === Qt.ControlModifier) {
+            newContact()
+            event.accepted = true
+        }
+    }
+
     // On what stands beside the folders.
     function focusMain(reason: int) {
         if (canGoBack)
@@ -352,6 +417,8 @@ FocusScope {
             results.focusResults(reason)
         else if (calendar)
             calendarScreen.focusBody(reason)
+        else if (contactsShown)
+            contactsView.focusList(reason)
         else if (outboxShown)
             outboxList.forceActiveFocus(reason)
         else
@@ -361,6 +428,8 @@ FocusScope {
     function focusReading(reason: int) {
         if (calendar)
             calendarScreen.eventPane.focusPage(reason)
+        else if (contactsShown)
+            contactsView.focusPerson(reason)
         else if (outboxShown)
             outboxMessage.focusPane(reason)
         else
@@ -384,10 +453,10 @@ FocusScope {
         const name = paneOf(focusItem)
         if (name.length > 0)
             lastFocus[name] = focusItem
-        if (!calendar && (name === "list" || name === "reading"))
+        if (mail && (name === "list" || name === "reading"))
             mailPart = name
         if (name.length > 0)
-            lastArea = name !== "reading" ? null : [calendarScreen.eventPane, outboxMessage, readingPane].find(area => within(focusItem, area))
+            lastArea = name !== "reading" ? null : [calendarScreen.eventPane, contactsView.person, outboxMessage, readingPane].find(area => within(focusItem, area))
         // What had it is gone and left it to the screen, where no key does anything.
         if (focusItem === screen)
             leftFocus.start()
@@ -406,11 +475,12 @@ FocusScope {
             return "toast"
         if (!item)
             return ""
-        return within(item, folderPane) ? "folders"
+        return within(item, folderPane) || within(item, placesPane) || within(item, calendarPane) ? "folders"
+             : within(item, remindersPanel) ? "reminders"
              : calendarScreen.hasEventPane && within(item, calendarScreen.eventPane) ? "reading"
-             : within(item, messageList) || within(item, calendarScreen)
+             : within(item, messageList) || within(item, calendarScreen) || within(item, contactsView.list)
                || within(item, results) || within(item, outboxList) ? "list"
-             : within(item, readingPane) || within(item, outboxMessage) ? "reading"
+             : within(item, readingPane) || within(item, contactsView.person) || within(item, outboxMessage) ? "reading"
              : within(item, header) ? "header" : ""
     }
 
@@ -423,11 +493,13 @@ FocusScope {
         if (last && last.visible && last.enabled)
             last.forceActiveFocus(Qt.TabFocusReason)
         else if (name === "folders")
-            folderPane.focusTree(Qt.TabFocusReason)
+            focusFolders(Qt.TabFocusReason)
         else if (name === "list")
             focusList(Qt.TabFocusReason)
         else if (name === "reading")
             focusReading(Qt.TabFocusReason)
+        else if (name === "reminders")
+            remindersPanel.forceActiveFocus(Qt.TabFocusReason)
         else
             header.focusFirst(Qt.TabFocusReason)
     }
@@ -440,6 +512,8 @@ FocusScope {
             panes.push("list")
         if (calendar ? calendarScreen.hasEventPane : paneBeside || messageOpened)
             panes.push("reading")
+        if (remindersPanel.shown)
+            panes.push("reminders")
         panes.push("header")
         if (toastHost && toastHost.toast.opened)
             panes.push("toast")
@@ -457,7 +531,9 @@ FocusScope {
     CommandShortcuts {
         objectName: "commandShortcuts"
         commands: screen.commands
-        listening: screen.visible && screen.listening && !host.capturing
+        listening: screen.visible && screen.listening && !host.capturing && !readingPane.engaged
+        // In a reply they attach a file and show Cc and Bcc (DESIGN §4.2).
+        taken: screen.reply?.view.listening ? ["Ctrl+Shift+A", "Ctrl+Shift+C", "Ctrl+Shift+B"] : []
         onUsed: (commandId) => screen.notices.keyUsed(commandId)
     }
 
@@ -474,12 +550,24 @@ FocusScope {
             case "open-settings": screen.settingsRequested(); break
             case "main-menu": screen.toggleMainMenu(true); break
             case "automatic-replies": screen.settingRequested("Automatic replies"); break
+            case "import-export": screen.settingRequested("Import and export"); break
             case "new-version": screen.settingRequested("About/version"); break
             case "about": screen.settingRequested("About"); break
             case "add-account": screen.addAccount(); break
             case "search": header.focusSearch(Qt.ShortcutFocusReason); break
             case "show-mail": screen.show("mail"); break
             case "show-calendar": screen.show("calendar"); break
+            case "show-contacts": screen.show("contacts"); break
+            // The place has to stand there before something new can.
+            case "new-event":
+                screen.show("calendar")
+                if (calendarPane.canAdd)
+                    Qt.callLater(screen.newEvent)
+                break
+            case "new-contact":
+                screen.show("contacts")
+                Qt.callLater(screen.newContact)
+                break
             }
         }
     }
@@ -528,7 +616,7 @@ FocusScope {
     // --- The outbox and the reply in the reading pane ----------------------------------------------
 
     onOutboxShownChanged: {
-        if (!calendar)
+        if (mail)
             mailPart = "list"
         // The keyboard may be on what leaves.
         if (paneOf(focusItem) !== "folders")
@@ -598,6 +686,28 @@ FocusScope {
 
     // --- The window, top to bottom ----------------------------------------------------------------
 
+    // The search field among the contacts: it looks through them, or asks the company's directory with Enter.
+    QtObject {
+        id: contactSearch
+
+        readonly property string text: screen.contacts.searchText
+        readonly property bool active: text.length > 0
+        readonly property list<string> recents: []
+
+        function setText(text: string) {
+            screen.contacts.search(text)
+        }
+        function close() {
+            screen.contacts.search("")
+        }
+        // Only Enter asks it: what is typed goes nowhere before.
+        readonly property bool asks: screen.contacts.state === "directory"
+
+        function ask(text: string) {
+            screen.contacts.askDirectory(text)
+        }
+    }
+
     MainHeader {
         id: header
 
@@ -608,15 +718,23 @@ FocusScope {
         hostWindow: screen.hostWindow
         commands: screen.commands
         foldersShown: screen.foldersShown
-        search: screen.search
-        resultsStart: results.start
+        search: screen.contactsShown ? contactSearch : screen.calendar ? screen.calendarSearch : screen.search
+        searchPlaceholder: screen.contactsShown ? "Search contacts" : screen.calendar ? "Search the calendar" : "Search mail and people"
+        resultsStart: screen.contactsShown ? contactsView.start : screen.calendar ? calendarScreen.resultsStart : results.start
         menuOpen: host.mainMenuOpen
-        hasReadingPane: !screen.calendar
+        hasReadingPane: screen.mail
         readingShown: screen.mainView.readingPaneShown
         onReadingToggled: screen.mainView.setReadingPaneShown(!screen.mainView.readingPaneShown)
         onFoldersToggled: screen.toggleFolders()
         onMenuRequested: (byKeyboard) => screen.toggleMainMenu(byKeyboard)
-        onResultsRequested: screen.goToResults()
+        onResultsRequested: {
+            if (screen.contactsShown)
+                contactsView.showList(Qt.TabFocusReason)
+            else if (screen.calendar)
+                calendarScreen.showResults(Qt.TabFocusReason)
+            else
+                screen.goToResults()
+        }
         onBackRequested: screen.focusMain(Qt.TabFocusReason)
     }
 
@@ -633,12 +751,35 @@ FocusScope {
         // Casts the shadow of the folder pane while it floats over the list (§2.9).
         RectangularShadow {
             objectName: "overlayShadow"
-            visible: screen.narrow && folderPane.visible
+            visible: screen.narrow && screen.leftPane.visible
             z: 2
             anchors.fill: folderPane
             offset: Qt.vector2d(Theme.shadowPopupOffsetX, Theme.shadowPopupOffsetY)
             blur: Theme.shadowPopupBlur
             color: Theme.shadowPopupColor
+        }
+
+        // Files with mail, dropped on a folder (DESIGN §3.43).
+        FilesDrop {
+            id: filesDrop
+
+            objectName: "filesDrop"
+            z: 4
+            x: folderPane.x
+            width: folderPane.width
+            height: folderPane.height
+            enabled: screen.listening && folderPane.visible
+            files: screen.mailFiles
+            messages: host.drag
+            folderAt: (point) => folderPane.rowAt(point)
+        }
+
+        DragLabel {
+            objectName: "filesDropLabel"
+            z: 5
+            anchors.fill: parent
+            at: Qt.point(filesDrop.x + filesDrop.at.x, filesDrop.at.y)
+            text: filesDrop.text
         }
 
         FolderPane {
@@ -649,20 +790,20 @@ FocusScope {
             x: Math.round(-width * (1 - screen.folderReveal))
             width: screen.folderWidth
             height: parent.height
-            visible: screen.folderReveal > 0
+            visible: screen.folderReveal > 0 && screen.leftPane === folderPane
             enabled: screen.foldersShown
             folders: screen.folders
             commands: screen.commands
             signIn: screen.signIn
             nextMeeting: screen.nextMeeting
+            meetingReminder: screen.meetingReminder
             actions: screen.actions
-            dropRow: host.dropRow
+            dropRow: host.dropRow >= 0 ? host.dropRow : filesDrop.targetRow
             onMenuRequested: (row, item, at, byKeyboard) => host.openFolderMenu(row, item, at, byKeyboard)
-            calendar: screen.calendar
             onFolderOpened: (byKeyboard) => {
                 // The message in the list's place goes with it, when the core has heard.
                 screen.moveReason = byKeyboard ? Qt.TabFocusReason : Qt.OtherFocusReason
-                screen.searchedFromCalendar = false
+                screen.searchedFrom = "mail"
                 screen.mailPart = "list"
                 screen.search.close()
                 screen.place = "mail"
@@ -682,6 +823,94 @@ FocusScope {
 
             Rectangle {
                 objectName: "overlayEdge"
+                visible: screen.narrow
+                anchors.right: parent.right
+                width: Theme.borderWidth
+                height: parent.height
+                color: Theme.borderStrong
+            }
+        }
+
+        CalendarPane {
+            id: calendarPane
+
+            objectName: "calendarPane"
+            z: folderPane.z
+            x: folderPane.x
+            width: folderPane.width
+            height: parent.height
+            visible: screen.folderReveal > 0 && screen.calendar
+            enabled: screen.foldersShown
+            month: screen.smallMonth
+            calendars: screen.calendars
+            commands: screen.commands
+            nextMeeting: screen.nextMeeting
+            meetingReminder: screen.meetingReminder
+            canAdd: calendarScreen.editable && screen.calendarView.state !== "none"
+            onNewEventRequested: screen.newEvent()
+            onSignInRequested: screen.signInRequested(false)
+            onDayChosen: (byKeyboard) => screen.closeOverlay(byKeyboard ? Qt.TabFocusReason : Qt.MouseFocusReason)
+
+            Keys.onEscapePressed: (event) => {
+                event.accepted = screen.folderOverlay
+                screen.closeOverlay(Qt.TabFocusReason)
+            }
+            // The calendar's keys are its keys here too (DESIGN §4.4).
+            Keys.onShortcutOverride: (event) => event.accepted = calendarScreen.claims(event)
+            Keys.onPressed: (event) => event.accepted = calendarScreen.goAnywhere(event)
+
+            Rectangle {
+                visible: screen.narrow
+                anchors.right: parent.right
+                width: Theme.borderWidth
+                height: parent.height
+                color: Theme.borderStrong
+            }
+        }
+
+        ContactsPlaces {
+            id: placesPane
+
+            objectName: "contactPlacesPane"
+            z: folderPane.z
+            x: folderPane.x
+            width: folderPane.width
+            height: parent.height
+            visible: screen.folderReveal > 0 && screen.contactsShown
+            enabled: screen.foldersShown
+            places: screen.contactsPane
+            commands: screen.commands
+            nextMeeting: screen.nextMeeting
+            meetingReminder: screen.meetingReminder
+            onNewContactRequested: screen.newContact()
+            onSignInRequested: screen.signInRequested(false)
+            onPlaceChosen: (byKeyboard) => {
+                const reason = byKeyboard ? Qt.TabFocusReason : Qt.MouseFocusReason
+                if (screen.folderOverlay || byKeyboard) {
+                    screen.folderOverlay = false
+                    contactsView.showList(reason)
+                } else {
+                    contactsView.leavePerson()
+                }
+            }
+
+            Keys.onEscapePressed: (event) => {
+                event.accepted = screen.folderOverlay
+                screen.closeOverlay(Qt.TabFocusReason)
+            }
+
+            // A group is named in it, so it has to be there.
+            readonly property bool naming: screen.contactsPane.editRow >= 0
+            onNamingChanged: {
+                if (!naming || !screen.contactsShown || screen.foldersShown)
+                    return
+                if (screen.narrow)
+                    screen.folderOverlay = true
+                else
+                    screen.mainView.setFolderPaneShown(true)
+            }
+
+            Rectangle {
                 visible: screen.narrow
                 anchors.right: parent.right
                 width: Theme.borderWidth
@@ -724,7 +953,7 @@ FocusScope {
             x: screen.listX + (screen.listX > 0 ? Theme.splitterLine : 0)
             width: screen.listX + screen.listWidth - (screen.paneBeside ? Theme.splitterLine : 0) - x
             height: parent.height
-            visible: !screen.calendar && !screen.searching && !screen.outboxShown && !screen.messageOpened
+            visible: screen.mail && !screen.searching && !screen.outboxShown && !screen.messageOpened
             messages: screen.messages
             mainView: screen.mainView
             commands: screen.commands
@@ -751,7 +980,7 @@ FocusScope {
             x: messageList.x
             width: messageList.width
             height: parent.height
-            visible: screen.searching && !screen.calendar && !screen.messageOpened
+            visible: screen.searching && screen.mail && !screen.messageOpened
             search: screen.search
             dates: screen.searchDates
             mainView: screen.mainView
@@ -792,12 +1021,28 @@ FocusScope {
             agenda: screen.agenda
             agendaDetails: screen.agendaDetails
             eventPointed: host.pointed && screen.within(host.anchor, calendarScreen.eventPane)
-            // Not connected yet, and so not offered. Each waits for its part of the core's calendar (`my_mail_core::calendar`):
-            // `details` for one event of any provider (`agendaDetails` knows Microsoft's coming days alone); `question` and `target`
-            // for changing, moving and deleting; `quick` for making events; `zones` and `hasSettings` for the week's settings;
-            // `search` for the events in a search. The list of calendars and the small month (`CalendarPane`) wait for the
-            // commands that show and hide a calendar; until then the folders stay beside the calendar.
-            hasSettings: false
+            details: screen.eventDetails
+            question: screen.calendarQuestion
+            quick: screen.quickEvent
+            target: screen.calendarTarget
+            meetingProposal: screen.meetingProposal
+            onNewEventRequested: screen.newEvent()
+            onNewMeetingRequested: screen.calendarView.newMeeting()
+            search: screen.calendarSearch
+            searchDates: screen.searchDates
+            onSearchBoxRequested: header.focusSearch(Qt.TabFocusReason)
+            zones: screen.calendarZones
+            onSettingsRequested: screen.settingRequested("Calendar")
+            drag: calendarDrag
+        }
+        // Over everything where an event can be dropped.
+        CalendarDrag {
+            id: calendarDrag
+
+            z: 2
+            anchors.fill: parent
+            calendar: screen.calendarView
+            pane: calendarPane
         }
         Connections {
             target: screen.calendarView
@@ -806,12 +1051,25 @@ FocusScope {
                 screen.addAccount()
             }
         }
+        // A colleague's calendar that is in the list already (DESIGN §3.27).
+        Connections {
+            target: screen.calendars
+
+            function onRowWanted(row: int) {
+                screen.show("calendar")
+                if (screen.narrow)
+                    screen.folderOverlay = true
+                else if (!screen.mainView.folderPaneShown)
+                    screen.mainView.setFolderPaneShown(true)
+                calendarPane.goToRow(row)
+            }
+        }
 
         Splitter {
             id: listSplitter
 
             objectName: "listSplitter"
-            visible: screen.paneBeside && !screen.calendar
+            visible: screen.paneBeside && screen.mail
             z: 1
             x: screen.listX + screen.listWidth - Theme.splitterLine - Math.floor(width / 2)
             height: parent.height
@@ -833,7 +1091,7 @@ FocusScope {
             x: screen.paneBeside ? screen.listX + screen.listWidth : messageList.x
             width: parent.width - x
             height: parent.height
-            visible: !screen.calendar && !screen.outboxShown && (screen.paneBeside || screen.mainView.messageOpened)
+            visible: screen.mail && !screen.outboxShown && (screen.paneBeside || screen.mainView.messageOpened)
             backText: screen.backText
             placeName: screen.searching ? screen.search.title : screen.messages.title
             replySlot: screen.replying ? inlineReply : null
@@ -848,6 +1106,9 @@ FocusScope {
             onSnoozeRequested: (button, byKeyboard) => host.openSnoozeTimes(button, byKeyboard)
             onDatesRequested: (button, byKeyboard) => host.openFlagDates(button, byKeyboard)
             onProposeRequested: (row, button, byKeyboard) => host.openProposal(screen.reading, row, button, byKeyboard)
+            opensPeople: true
+            onPersonRequested: (row, address, name, place, asker, byKeyboard) =>
+                personPopup.showFor(address, name, screen.reading.accountOf(row), place, asker, byKeyboard)
         }
 
         OutboxMessage {
@@ -861,6 +1122,44 @@ FocusScope {
             outbox: screen.outbox
             backText: screen.backText
             onLeaveRequested: screen.leaveMessage(Qt.TabFocusReason)
+        }
+
+        // It is there from the start: what opens over it is asked for from mail, too.
+        ContactsScreen {
+            id: contactsView
+
+            objectName: "contactsArea"
+            x: messageList.x
+            width: parent.width - x
+            height: parent.height
+            shown: screen.contactsShown
+            contacts: screen.contacts
+            details: screen.contactDetails
+            form: screen.contactForm
+            groups: screen.contactGroups
+            people: screen.groupPeople
+            twins: screen.contactTwins
+            narrow: screen.onePane
+            listWidth: messageList.width
+            keptByMenu: host.pointed && screen.within(host.anchor, contactsView.person)
+            // The line is outside this list and inside that one.
+            onListWidthMoved: (size) => screen.mainView.setListPaneWidth(size + screen.listWidth - messageList.width)
+            onNewContactRequested: screen.newContact()
+        }
+
+        // Over whatever is shown, at the lower left (DESIGN §3.28).
+        RemindersPanel {
+            id: remindersPanel
+
+            objectName: "remindersPanel"
+            z: 4
+            x: Theme.space12
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: Theme.space12
+            reminders: screen.reminders
+            onFinished: screen.focusMain(Qt.TabFocusReason)
+            // What came may be over by itself, with the keyboard on it.
+            onShownChanged: if (!shown) Qt.callLater(screen.keepFocus)
         }
 
         Timer {
@@ -902,6 +1201,7 @@ FocusScope {
         onSignInRequested: screen.signInRequested(false)
         onOutboxRequested: screen.outbox.open()
         onAgeRequested: screen.settingRequested("About/version")
+        onImportRequested: screen.settingRequested("Import and export")
     }
 
     Component {
@@ -912,6 +1212,30 @@ FocusScope {
             actions: screen.actions
             commands: screen.commands
         }
+    }
+
+    ContactCard {
+        id: personPopup
+
+        card: screen.personCard
+    }
+
+    // The system's drag of messages passes over what takes none: the words stay beside the pointer. Under everything, so that whoever takes files
+    // has it first.
+    DropArea {
+        id: passing
+
+        objectName: "dragPassing"
+        z: -1
+        anchors.fill: parent
+        enabled: host.drag.gone
+        keys: [host.drag.messagesFormat]
+        onPositionChanged: (event) => {
+            host.drag.passBy(passing, mapToItem(host.drag, event.x, event.y))
+            event.accepted = false
+        }
+        onExited: host.drag.leaveAgain(passing)
+        onDropped: (event) => event.accepted = false
     }
 
     // --- What the actions open, over all of it ----------------------------------------------------

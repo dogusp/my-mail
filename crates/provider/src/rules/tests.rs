@@ -107,6 +107,34 @@ fn every() -> Rule<ServerId> {
 }
 
 #[test]
+fn a_domain_with_two_forms_is_looked_for_here() {
+    let person = |address: &str| RulePerson {
+        name: String::new(),
+        address: address.to_owned(),
+    };
+    for server in [RulesAt::Microsoft, RulesAt::Google] {
+        let mut one = rule(vec![subject("a")], vec![RuleAction::MoveTo(id("f1"))]);
+        for test in [
+            RuleTest::From(vec![person("ada@münchen.example")]),
+            RuleTest::SentTo(vec![
+                person("ada@example.com"),
+                person("ada@xn--mnchen-3ya.example"),
+            ]),
+            RuleTest::FromHas(vec!["@münchen".to_owned()]),
+        ] {
+            one.exceptions = vec![test];
+            let found = rule_obstacles(server, &one);
+            assert_eq!(found, [RuleObstacle::NoSuchTest(RuleLine::Exception(0))]);
+        }
+        one.exceptions = vec![
+            RuleTest::From(vec![person("ada@example.com")]),
+            RuleTest::FromHas(vec!["Münch".to_owned()]),
+        ];
+        assert_eq!(rule_obstacles(server, &one), []);
+    }
+}
+
+#[test]
 fn everything_comes_back_as_it_was() {
     let (back, is_whole) = read(&wish_of(&every()).unwrap());
     assert!(is_whole);
@@ -202,12 +230,15 @@ fn done(outcome: RuleOutcome) -> ServerRule {
 #[tokio::test]
 async fn a_filter_is_made_changed_and_deleted() {
     let (gmail, client) = start().await;
-    let travel = gmail.add_label("Travel");
+    gmail.add_label("Travel");
     let rules = client.rules().unwrap();
     assert_eq!(rules.at(), RulesAt::Google);
     let wanted = rule(
         vec![subject("booking")],
-        vec![RuleAction::MoveTo(id(travel.as_str()))],
+        vec![
+            RuleAction::Categorise(words(&["Travel"])),
+            RuleAction::MoveTo(id("all-mail")),
+        ],
     );
     // Its answer is lost, and asking again makes no second one.
     gmail.fail("POST settings/filters", 1, Fault::LostAnswer);
@@ -230,6 +261,11 @@ async fn a_filter_is_made_changed_and_deleted() {
     // Asked again as if nobody had heard of it: it is found by what it says.
     let again = done(rules.change(&made.id, &made.said, &other).await.unwrap());
     assert_eq!(again.id, changed.id);
+    // Whichever way it is said.
+    let mut turned = other.clone();
+    turned.actions.reverse();
+    let again = rules.change(&made.id, &made.said, &turned).await;
+    assert_eq!(done(again.unwrap()).id, changed.id);
     let gone = rules.change(&made.id, &made.said, &wanted).await.unwrap();
     assert_eq!(gone, RuleOutcome::Gone);
     for refused in [

@@ -115,7 +115,7 @@ pub(crate) struct Notes {
 /// The notes of the one message, or conversation, that is selected.
 pub(crate) fn notes(acting: &Acting, calendar: &Calendar) -> Notes {
     let facts = acting.facts();
-    if acting.choice().selecting || acting.agenda || facts.messages == 0 {
+    if acting.choice().selecting || acting.agenda || acting.contacts || facts.messages == 0 {
         return Notes::default();
     }
     let known = facts
@@ -276,7 +276,7 @@ impl ActionsView {
     pub(crate) fn face(&self, acting: &Acting) -> Face {
         let choice = acting.choice();
         let facts = acting.facts();
-        let selecting = choice.selecting && !acting.agenda;
+        let selecting = choice.selecting && !acting.agenda && !acting.contacts;
         let count = if selecting { selected(facts) } else { 0 };
         let mut face = Face {
             count: i32::try_from(count).unwrap_or(i32::MAX),
@@ -413,7 +413,11 @@ pub(crate) fn folder_entries(row: i32, acting: &Acting) -> Vec<Entry> {
                 last: accounts.last().is_none_or(|one| one.id == account),
             }))
         }
-        Key::Loading(_) | Key::New(_) | Key::Outbox => Vec::new(),
+        Key::Label(label) => {
+            let label = acting.data.label(label);
+            menu(&PaneRow::Label(label.map_or(0, |(_, one)| one.unread)))
+        }
+        Key::Loading(_) | Key::New(_) | Key::Labels(_) | Key::Outbox => Vec::new(),
     }
 }
 
@@ -450,10 +454,9 @@ pub(crate) fn quick_actions(row: i32, acting: &Acting) -> Vec<Entry> {
 
 /// "Move to Projects", with the folder's name marked; nothing where a drop is not taken.
 pub(crate) fn drop_text(row: i32, acting: &Acting) -> (String, String) {
-    let folder = acting.takes(row).and_then(|id| acting.data.folder(id));
-    folder.map_or_else(Default::default, |(_, folder)| {
-        my_mail_core::drop_text(folder.name.as_str())
-    })
+    acting
+        .takes(row)
+        .map_or_else(Default::default, |(_, name)| my_mail_core::drop_text(name))
 }
 
 #[cfg(test)]
@@ -552,6 +555,7 @@ mod tests {
                 ("sync-now", "retry", true),
                 ("command-palette", "command", true),
                 ("automatic-replies", "away", true),
+                ("import-export", "save", true),
                 ("open-settings", "settings", true),
                 ("shortcuts", "keyboard", true),
                 ("new-version", "new-version", true),
@@ -562,7 +566,7 @@ mod tests {
             acting.apply(&sync(account, activity(Activity::NeedsSignIn)));
         }
         assert_eq!(lines(&acting)[0], ("sync-now", "retry", false));
-        assert_eq!(lines(&acting).len(), 7);
+        assert_eq!(lines(&acting).len(), 8);
     }
 
     #[test]

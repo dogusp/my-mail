@@ -79,6 +79,8 @@ fn a_file_that_is_spoken_of_is_asked_for_and_goes_as_it_was_chosen() {
     is_asked(&mut app, "files");
     // "Attach files", which the question offers first.
     let small = chosen(&desk, "plan.txt", b"as it was chosen");
+    // A press that comes with the question answers nothing: the product rests for 250 ms.
+    std::thread::sleep(Duration::from_millis(400));
     app.press(&[keysym::RETURN]);
     files_are(&mut app, "\"ready\"");
     // What happens on the disk afterwards is not the mail's.
@@ -122,6 +124,8 @@ fn a_file_is_taken_out_before_and_while_it_is_uploaded() {
         "draft files shown states=[\"ready\"]",
         "focus moved item=fileRemove ",
     ]);
+    // The next file goes by a press of its own: the product rests for 250 ms.
+    std::thread::sleep(Duration::from_millis(400));
     app.press(&[keysym::SPACE]);
     app.expect_each(&["draft files shown states=[]", "focus moved item=bodyArea "]);
     desk.wait_until("no file is left on the server", |desk| {

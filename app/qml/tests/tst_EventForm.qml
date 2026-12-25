@@ -20,11 +20,14 @@ TestCase {
         id: hostComponent
 
         FocusScope {
+            // Only what the bridge has today.
+            property bool bare: false
             property alias form: form
             property alias repeat: repeat
             property alias times: times
             property alias startDay: startDay
             property alias endDay: endDay
+            property alias untilDay: untilDay
             property alias zones: zones
             property alias people: people
             property alias files: files
@@ -33,17 +36,18 @@ TestCase {
 
             focus: true
 
-            Core.EventForm { id: form }
+            Core.EventDraft { id: form }
             Core.EventRepeat { id: repeat }
             Core.FreeTimes { id: times }
-            Core.RepliesDay { id: startDay }
-            Core.RepliesDay { id: endDay }
-            Core.RepliesZones { id: zones }
-            Core.Recipients { id: people }
-            Core.Recipients { id: optional }
-            Core.Suggestions { id: suggestions }
-            Core.DraftFiles { id: files }
-            Core.Draft { id: words; hasSignature: false }
+            Core.EventDay { id: startDay }
+            Core.EventDay { id: endDay; end: "end" }
+            Core.EventDay { id: untilDay; end: "until" }
+            Core.EventZones { id: zones }
+            Core.EventGuests { id: people }
+            Core.EventGuests { id: optional; field: "optional" }
+            Core.EventSuggestions { id: suggestions }
+            Core.EventDraftFiles { id: files }
+            Core.EventWords { id: words }
             EventForm {
                 id: view
 
@@ -51,14 +55,15 @@ TestCase {
                 focus: true
                 form: form
                 repeat: repeat
-                freeTimes: times
+                freeTimes: bare ? null : times
                 startDay: startDay
                 endDay: endDay
+                untilDay: untilDay
                 zones: zones
                 people: people
                 optionalPeople: optional
-                suggestions: suggestions
-                files: files
+                suggestions: bare ? null : suggestions
+                files: bare ? null : files
                 words: words
             }
         }
@@ -71,8 +76,8 @@ TestCase {
     function cleanupTestCase() {
         Session.reset()
     }
-    function make(width: int, fill: var): var {
-        const host = createTemporaryObject(hostComponent, testCase, { width: width, height: 700 })
+    function make(width: int, fill: var, bare: var): var {
+        const host = createTemporaryObject(hostComponent, testCase, { width: width, height: 700, bare: bare === true })
         host.form.meeting()
         host.times.everybody()
         host.people.fill(["Jonas Weber <jonas@example.com>", "Mara Lindqvist <mara@example.com>", "Sam Lee <sam@example.org>"])
@@ -143,6 +148,56 @@ TestCase {
         compare(host.people.count, 4)
         verify(host.words.calls.some(call => call.startsWith("setContent")))
         compare(host.form.calls, ["send"])
+    }
+
+    // Undo and a decision about somebody else's change are about all of what was typed.
+    function test_what_is_still_being_typed_counts_before_anything_else_is_done_data(): var {
+        const press = (name) => (host) => mouseClick(part(host, name))
+        return [{ tag: "discard", act: press("formDiscard"), call: "discard" },
+                { tag: "its key", act: () => keyClick(Qt.Key_D, Qt.ControlModifier | Qt.ShiftModifier), call: "discard" },
+                { tag: "the notice", act: press("action-keep-mine"), call: "act keep-mine" }]
+    }
+    function test_what_is_still_being_typed_counts_before_anything_else_is_done(data: var) {
+        const host = make(1040, host => host.form.warn())
+        host.form.startsAt = "people"
+        host.view.focusStart()
+        for (const key of "ana@example.com")
+            keyClick(key)
+        compare(host.people.count, 3)
+        host.words.calls = []
+        data.act(host)
+        compare(host.people.count, 4)
+        verify(host.words.calls.some(call => call.startsWith("setContent")))
+        compare(host.form.calls, [data.call])
+    }
+
+    // The core says what can be done with it: an event that could not be read whole isn't sent, and can still be thrown away.
+    function test_nothing_is_sent_of_what_could_not_be_read() {
+        const host = make(1040, host => host.form.canSend = false)
+        verify(!part(host, "formSend").enabled)
+        verify(part(host, "formDiscard").enabled)
+        verify(!part(host, "formTitle").readOnly)
+        keyClick(Qt.Key_D, Qt.ControlModifier | Qt.ShiftModifier)
+        compare(host.form.calls, ["discard"])
+    }
+
+    function test_discard_that_is_off_says_why() {
+        const host = make(1040)
+        const discard = part(host, "formDiscard")
+        compare(discard.Accessible.description, "Shortcut: Ctrl+Shift+D")
+        host.form.held = true
+        host.form.keptText = "Sending…"
+        verify(!discard.enabled)
+        compare(discard.Accessible.description, "Sending…")
+        verify(part(host, "formKept").visible)
+        compare(part(host, "formKept").text, "Sending…")
+        host.form.calls = []
+        keyClick(Qt.Key_D, Qt.ControlModifier | Qt.ShiftModifier)
+        compare(host.form.calls, [])
+        // The event can't be changed any more, and what was written is still the user's to throw away.
+        host.form.canDiscard = true
+        keyClick(Qt.Key_D, Qt.ControlModifier | Qt.ShiftModifier)
+        compare(host.form.calls, ["discard"])
     }
 
     function test_a_problem_gets_the_keyboard() {
@@ -264,6 +319,8 @@ TestCase {
         keyClick(Qt.Key_Return)
         tryCompare(list, "visible", false)
         compare(place.text, "Room 4")
+        // It is chosen and not only typed: a room that can be booked is invited with it.
+        verify(host.form.calls.includes("choosePlace 1"))
         verify(part(host, "formPlaceFree").visible)
         verify(place.activeFocus)
         // What nobody knows stays as it is typed.
@@ -306,6 +363,80 @@ TestCase {
         verify(!findChild(host, "formWarning3"))
     }
 
+    // The bridge has some of it only later: nothing of that is there, and nothing of it breaks the rest.
+    function test_what_the_core_has_not_yet_is_not_there_data(): var {
+        return [{ tag: "wide", width: 1040 }, { tag: "narrow", width: 500 }]
+    }
+    function test_what_the_core_has_not_yet_is_not_there(data: var) {
+        const host = make(data.width, null, true)
+        for (const name of ["formFindPage", "formFree", "formAttach"])
+            verify(!part(host, name).visible, name)
+        verify(!findChild(host, "formFreeTimes"))
+        verify(!findChild(host, "formFiles"))
+        compare(part(host, "formBody").width, data.width)
+        keyClick(Qt.Key_A, Qt.ControlModifier | Qt.ShiftModifier)
+        compare(host.form.calls, [])
+        // Its address is typed.
+        host.form.startsAt = "people"
+        host.view.focusStart()
+        for (const key of "ana@example.com")
+            keyClick(key)
+        keyClick(Qt.Key_Return)
+        compare(host.people.count, 4)
+        host.width = data.width === 500 ? 1040 : 500
+        waitForRendering(host)
+        verify(part(host, "formBody").visible)
+        verify(!part(host, "formFindPage").visible)
+        host.view.send()
+        compare(host.form.calls, ["send"])
+    }
+
+    function test_with_one_calendar_there_is_nothing_to_choose() {
+        const host = make(1040)
+        verify(part(host, "formCalendar").enabled)
+        host.form.calendars = host.form.calendars.slice(0, 1)
+        verify(!part(host, "formCalendar").enabled)
+        compare(part(host, "formCalendar").text, "Work · Calendar")
+    }
+
+    function test_what_the_calendar_doesn_t_keep_can_t_be_chosen() {
+        const host = make(1040)
+        host.form.showsAs = []
+        host.form.categories = []
+        host.form.canBePrivate = false
+        host.form.onlineText = ""
+        for (const name of ["formShowsAs", "formCategory", "formPrivate"])
+            verify(!part(host, name).enabled, name)
+        verify(!part(host, "formOnline").visible)
+        verify(part(host, "formReminder").enabled)
+    }
+
+    // More people are in it than could be read: whoever is taken out or added would uninvite them.
+    function test_people_who_can_t_all_be_read_stay() {
+        const host = make(1040)
+        verify(part(host, "formShowOptional").visible)
+        verify(!part(host, "formPeopleNote").visible)
+        host.form.peopleFixed = true
+        host.form.peopleNote = "2 people in this meeting can't be shown here, so its people can't be changed."
+        const note = part(host, "formPeopleNote")
+        verify(note.visible)
+        compare(note.text, host.form.peopleNote)
+        verify(note.y + note.height <= note.parent.height)
+        // The field says it too, to whoever comes there with the keyboard.
+        compare(part(host, "peopleInput").Accessible.description, host.form.peopleNote)
+        verify(part(host, "peopleInput").readOnly)
+        verify(!part(host, "formShowOptional").visible)
+        const chip = part(host, "peopleChip1")
+        verify(!part(chip, "chipRemove").visible)
+        chip.forceActiveFocus(Qt.TabFocusReason)
+        for (const key of [Qt.Key_Delete, Qt.Key_Return, Qt.Key_Backspace])
+            keyClick(key)
+        compare(host.people.calls, [])
+        compare(host.people.count, 3)
+        // The rest of it can be changed.
+        verify(!part(host, "formTitle").readOnly)
+    }
+
     // --- Repeat ---
 
     function test_something_else_is_said_in_a_sentence() {
@@ -338,6 +469,7 @@ TestCase {
         pick(part(panel, "repeatUntil"), "1")
         const days = part(panel, "repeatDayPanel")
         tryCompare(days, "opened", true)
+        compare(host.untilDay.calls, ["open"])
         keyClick(Qt.Key_Escape)
         tryCompare(days, "visible", false)
         verify(panel.visible)
@@ -589,5 +721,50 @@ TestCase {
         host.files.fill()
         part(tray, "file2").retryRequested()
         compare(host.files.calls, ["tryAgain 2"])
+    }
+
+    // The core says of every calendar and of every event whether files can be attached.
+    function test_files_are_attached_only_where_they_are_taken() {
+        const host = make(1040)
+        const button = part(host, "formAttach")
+        verify(button.visible)
+        host.form.attaches = false
+        verify(!button.visible)
+        keyClick(Qt.Key_A, Qt.ControlModifier | Qt.ShiftModifier)
+        compare(host.form.calls, [])
+        // What is in it already is still shown, and can be taken out.
+        host.files.fill()
+        verify(part(host, "formFiles").visible)
+        part(host, "file1").removeRequested()
+        compare(host.files.calls, ["removeRow 1"])
+    }
+
+    function test_it_waits_for_its_files_and_goes_on() {
+        const host = make(1040)
+        const sign = part(host, "formWaits"), kept = part(host, "formKept")
+        verify(!sign.visible)
+        host.form.waits = true
+        host.form.keptText = "Will send when photos.zip is attached"
+        waitForRendering(host)
+        verify(sign.visible && !kept.truncated)
+        verify(sign.mapToItem(host.view, sign.width, 0).x <= kept.mapToItem(host.view, 0, 0).x)
+        // It can be written on, and what is typed meanwhile goes along.
+        const title = part(host, "formTitle")
+        verify(title.activeFocus && !title.readOnly && part(host, "formSend").enabled)
+        host.form.filesAttached(true)
+        compare(host.form.calls, ["send"])
+        host.form.filesAttached(false)
+        compare(host.form.calls, ["send", "close"])
+    }
+
+    function test_a_file_that_failed_gets_the_keyboard() {
+        const host = make(1040, host => host.files.fill())
+        host.form.problemField = "files"
+        host.form.problemRaised()
+        // The first of them is the one that is too large.
+        verify(part(host, "file2").inUse)
+        verify(!part(host, "file3").inUse)
+        host.files.clear()
+        host.form.problemRaised()
     }
 }

@@ -500,6 +500,84 @@ TestCase {
         compare(drag.targetRow, -1)
     }
 
+    // Outside of the window the messages are files (DESIGN §3.43), once all of them are there.
+    function test_messages_dragged_out() {
+        const w = open()
+        const drag = w.host.drag
+        const [given, inside] = [[], []]
+        let taken = true
+        drag.hand = (files) => {
+            given.push(files.slice())
+            inside.push(drag.gone && !drag.outside)
+            return taken
+        }
+        const files = ["file:///tmp/a.eml", "file:///tmp/b%20c.eml"]
+        // Inside of the window too: another one may lie over it.
+        drag.begin(Qt.point(100, 100))
+        w.actions.dragFiles = files
+        compare(given.length, 0, "not in the middle of a move")
+        tryVerify(() => given.length === 1)
+        compare(given[0], files)
+        verify(inside[0])
+        verify(!drag.active && !drag.gone)
+        drag.drop()
+        compare(w.actions.calls, ["beginDrag", "endDrag out"])
+        // Held outside until they come; nobody takes them.
+        taken = false
+        drag.begin(Qt.point(100, 100))
+        drag.follow(Qt.point(100, drag.height + 5))
+        wait(0)
+        compare(given.length, 1)
+        w.actions.dragFiles = files
+        tryVerify(() => given.length === 2)
+        compare(w.actions.calls.slice(2), ["beginDrag", "endDrag"])
+        // Let go before they came.
+        drag.begin(Qt.point(100, 100))
+        drag.follow(Qt.point(drag.width, 100))
+        drag.drop()
+        w.actions.dragFiles = files
+        wait(0)
+        compare(given.length, 2)
+        compare(w.actions.calls.slice(4), ["beginDrag", "endDrag outside"])
+    }
+
+    // The system's drag comes back over the folders: they are messages again.
+    function test_messages_that_come_back() {
+        const w = open()
+        const drag = w.host.drag
+        const label = findChild(drag, "dragLabel")
+        const [labels, takes] = [[], []]
+        const area = w.contentItem ?? w
+        w.actions.select(3)
+        drag.hand = () => {
+            labels.push(label.visible)
+            w.rowUnder = 5
+            takes.push(drag.comeBack(area, Qt.point(20, 20)))
+            w.rowUnder = 11
+            takes.push(drag.comeBack(area, Qt.point(20, 40)))
+            labels.push(label.visible)
+            compare(drag.text, "Move to Projects")
+            // The other area says late that it has left.
+            drag.leaveAgain(null)
+            labels.push(label.visible)
+            drag.leaveAgain(area)
+            labels.push(label.visible)
+            drag.passBy(area, Qt.point(300, 300))
+            compare(drag.text, "3 messages")
+            drag.comeBack(area, Qt.point(20, 40))
+            drag.dropBack()
+            return true
+        }
+        drag.begin(Qt.point(100, 100))
+        drag.follow(Qt.point(-1, 100))
+        w.actions.dragFiles = ["file:///tmp/a.eml"]
+        tryVerify(() => !drag.active)
+        compare(labels, [false, true, true, false])
+        compare(takes, [false, true])
+        compare(w.actions.calls, ["beginDrag", "endDrag", "dropOn 11"])
+        verify(!drag.comeBack(area, Qt.point(20, 40)), "nothing is dragged any more")
+    }
+
     function test_drag_label_stays_in_the_window() {
         const w = open()
         const drag = w.host.drag

@@ -51,6 +51,10 @@ pub mod ffi {
         #[cxx_name = "systemTimeFormat"]
         fn system_time_format() -> QString;
 
+        /// What the system writes between the thousands of a number.
+        #[cxx_name = "systemGroupSeparator"]
+        fn system_group_separator() -> QString;
+
         /// Puts a number on the application's icon, none for 0.
         #[allow(dead_code)] // on Windows alone
         #[cxx_name = "setIconNumber"]

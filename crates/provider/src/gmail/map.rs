@@ -12,14 +12,23 @@
 use my_mail_gmail::{Message, SystemLabel};
 use my_mail_mime::{MessageView, Mime};
 use my_mail_model::{
-    Classification, FlagStatus, Importance, Preview, References, RemoteMessage, Subject, Timestamp,
+    Classification, FlagStatus, Importance, MessageProtection, Preview, References, RemoteMessage,
+    Subject, Timestamp,
 };
 
 use super::labels::Labels;
+use crate::reading::protection_of;
 use crate::sync::{Placed, Whereabouts};
 
 /// The date of a message nobody gives one for.
 const NO_DATE: Timestamp = Timestamp::from_unix_millis(0);
+
+/// What the kind of the whole message says.
+fn protection(message: &MessageView<'_>) -> Option<MessageProtection> {
+    let kind = message.root().media_type();
+    let (media, subtype) = kind.as_str().split_once('/')?;
+    protection_of(media, subtype, message.parameter("smime-type"))
+}
 
 /// A message with where it is; `None` when my-mail cannot keep its id.
 pub(super) fn placed(message: &Message, labels: &Labels) -> Option<Placed> {
@@ -63,6 +72,7 @@ pub(super) fn placed(message: &Message, labels: &Labels) -> Option<Placed> {
             meeting: None,
             classification: Classification::Focused,
             size: message.size,
+            protection: view.and_then(protection),
         },
         place: Some(Whereabouts::Places(marks.places)),
         // An id never changes here, and Gmail says which conversation it is.

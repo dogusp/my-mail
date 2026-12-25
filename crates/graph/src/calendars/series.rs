@@ -12,6 +12,7 @@
 //!
 //! [`GraphClient::series_exceptions`] says beforehand which later meetings are affected.
 
+use my_mail_model::address_key;
 use serde::{Deserialize, Serialize};
 
 use super::draft::{EventChanges, EventDraft, Invitee, TransactionId, own_part};
@@ -66,16 +67,11 @@ impl EventDraft {
         }
         draft.hides_people = series.hides_people;
         let organizer = series.event.organizer.as_ref();
+        let organizer = organizer.map(|organizer| address_key(&organizer.address));
         draft.people = series
             .people
             .iter()
-            .filter(|person| {
-                organizer.is_none_or(|organizer| {
-                    !organizer
-                        .address
-                        .eq_ignore_ascii_case(&person.mailbox.address)
-                })
-            })
+            .filter(|person| organizer.as_ref() != Some(&address_key(&person.mailbox.address)))
             .map(|person| Invitee {
                 mailbox: person.mailbox.clone(),
                 kind: person.kind,
@@ -266,6 +262,18 @@ mod tests {
         assert!(cut.following.body.is_some() && cut.following.check().is_ok());
         assert_eq!(cut.following.rule.as_ref().unwrap().dates().count(), 6);
         assert_eq!(cut.split.before.as_ref().unwrap().dates().count(), 4);
+
+        // The organiser is not invited to the new one, however the address is written.
+        let mut named =
+            json!({"organizer": {"emailAddress": {"address": "me@m\u{fc}nchen.example"}}});
+        named["attendees"] = json!([
+            {"type": "required", "emailAddress": {"address": "ME@xn--mnchen-3ya.example"}},
+            {"type": "required", "emailAddress": {"address": "me@munchen.example"}}
+        ]);
+        let cut = SeriesCut::new(series(&named), day, transaction.clone()).unwrap();
+        let mut people = cut.following.people.iter();
+        assert_eq!(people.next().unwrap().mailbox.address, "me@munchen.example");
+        assert!(people.next().is_none());
 
         let online = json!({"isOnlineMeeting": true, "onlineMeetingProvider": "teamsForBusiness"});
         let cut = SeriesCut::new(series(&online), day, transaction.clone()).unwrap();

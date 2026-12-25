@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Seek as _, SeekFrom};
 use std::path::PathBuf;
 
-use my_mail_model::Timestamp;
+use my_mail_model::{FolderName, Timestamp};
 use my_mail_pst::{Contents, FolderKind, ItemKind, MessageId};
 use my_mail_pst_helper::{Error as HelperError, PstFile};
 
@@ -13,9 +13,12 @@ use crate::account::Ledger;
 use crate::archive::number_of;
 use crate::error::{OpenError, ReadError};
 use crate::found::{
-    Entry, FolderId, Found, Given, Key, Loss, Losses, Message, Role, State, What, Why,
+    Entry, FolderId, Found, Given, GivenItem, Key, Loss, Losses, Message, Role, ShelfFound, State,
+    What, Why,
 };
+use crate::items;
 use crate::record::{FileRecord, Print, SavedPath, Stamp};
+use crate::shelves::ItemNow;
 use crate::system;
 use crate::tree::{Node, TOP, Tree};
 
@@ -48,7 +51,7 @@ impl Outlook {
             })
         };
         let (handed, file, stamp, print) = opened.await?;
-        if known.is_some_and(|known| known != print) {
+        if known.is_some_and(|known| !known.is_untouched(&print)) {
             return Err(OpenError::Changed);
         }
         let pst = PstFile::open(handed, options).await?;
@@ -88,7 +91,7 @@ impl Outlook {
         let (file, stamp, print) = (self.file.try_clone()?, self.stamp, self.print);
         self.stamp = blocking(move || {
             let now = Stamp::of(&file.metadata()?);
-            if now != stamp && Print::of(&file)? != print {
+            if now != stamp && !print.has_same_content(&Print::of(&file)?) {
                 return Err(OpenError::Changed);
             }
             Ok(now)
@@ -105,7 +108,7 @@ impl Outlook {
         self.check().await?;
         let message = result?;
         let out = out.try_clone().map_err(ReadError::Output)?;
-        let number = blocking(move || number_of(&out))
+        let (number, has_date_line) = blocking(move || number_of(&out))
             .await
             .map_err(ReadError::Output)?;
         let mut losses = message
@@ -133,9 +136,41 @@ impl Outlook {
                 is_draft: message.is_draft,
                 ..State::default()
             },
-            labels: Vec::new(),
+            also_in: Vec::new(),
+            has_date_line,
         };
         Ok(Given::new(own, losses))
+    }
+
+    /// Reads an appointment or a contact.
+    pub(crate) async fn read_item(
+        &mut self,
+        at: u64,
+        now: &ItemNow,
+    ) -> Result<GivenItem, ReadError> {
+        let id = u32::try_from(at).map_err(|_| ReadError::Damaged)?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        let result = self
+            .pst
+            .write_item(MessageId::from_number(id), &mut out)
+            .await;
+        self.check().await?;
+        let thing = result?;
+        let mut text = out.into_inner();
+        // A first try can have been longer.
+        text.truncate(usize::try_from(thing.size).unwrap_or(usize::MAX));
+        let now = now.clone();
+        let item = tokio::task::spawn_blocking(move || match thing.kind {
+            ItemKind::Calendar => items::Item::event(&text, &now.as_now()),
+            _ => items::Item::contact(&text, false),
+        });
+        let item = item.await.map_err(std::io::Error::other);
+        let item = item.map_err(OpenError::from)??;
+        let losses = thing.losses.into_iter().map(|loss| Loss {
+            what: Why::Outlook(loss.what),
+            name: loss.name,
+        });
+        Ok(GivenItem::new(item, losses.collect()))
     }
 
     async fn write(
@@ -169,11 +204,29 @@ async fn blocking<T: Send + 'static, E: From<std::io::Error> + Send + 'static>(
     }
 }
 
+/// What a folder of the file is here.
+#[derive(Clone, Copy)]
+enum Place {
+    Folder(FolderId),
+    /// A calendar or contacts, by its number.
+    Shelf(u32, items::ItemKind),
+}
+
+impl Place {
+    /// The folder of messages it is.
+    const fn folder(self) -> Option<FolderId> {
+        match self {
+            Self::Folder(folder) => Some(folder),
+            Self::Shelf(..) => None,
+        }
+    }
+}
+
 /// A folder that is gone through.
 #[derive(Clone, Copy)]
 struct Open {
     theirs: my_mail_pst::FolderId,
-    own: FolderId,
+    own: Place,
     /// How many items are said to be in it, and how many came.
     items: u64,
     came: u64,
@@ -254,7 +307,7 @@ impl Look {
 
     /// Compares what came out of a folder with what was said to be in it.
     fn end(&mut self, folder: Open, is_whole: bool) {
-        let own = Some(folder.own);
+        let own = folder.own.folder();
         let missing = folder.items.saturating_sub(folder.came);
         if missing > 0 {
             self.ledger.left_out(What::Rest, Some(missing), own, None);
@@ -267,6 +320,7 @@ impl Look {
     fn start(&mut self, contents: Contents, is_cut_off: bool) {
         self.of = contents.mail();
         let mut tree = Tree::default();
+        let mut shelves = 0;
         let mut nodes: HashMap<my_mail_pst::FolderId, Node> = HashMap::new();
         let is_damaged = is_cut_off || contents.is_damaged;
         for folder in contents.folders {
@@ -279,6 +333,15 @@ impl Look {
                 Some(my_mail_pst::Role::Found) => Some(Role::Found),
                 _ => None,
             };
+            let kind = match folder.kind {
+                FolderKind::Calendar => Some(items::ItemKind::Calendar),
+                FolderKind::Contacts => Some(items::ItemKind::Contacts),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                self.shelf(shelves, kind, &folder);
+                shelves += 1;
+            }
             let name = if role == Some(Role::Found) {
                 FOUND
             } else {
@@ -294,7 +357,7 @@ impl Look {
                 let id = tree.tell(node, &mut |folder| ready.push_back(Found::Folder(folder)));
                 self.folders.push_back(Open {
                     theirs: folder.id,
-                    own: id,
+                    own: Place::Folder(id),
                     items: folder.items,
                     came: 0,
                 });
@@ -305,8 +368,6 @@ impl Look {
             }
         }
         for (what, count) in [
-            (What::Calendar, contents.left_out.calendar),
-            (What::Contacts, contents.left_out.contacts),
             (What::Tasks, contents.left_out.tasks),
             (What::Notes, contents.left_out.notes),
             (What::Journal, contents.left_out.journal),
@@ -329,31 +390,58 @@ impl Look {
         }
     }
 
+    /// A calendar or contacts, to be gone through like a folder of mail.
+    fn shelf(&mut self, number: u32, kind: items::ItemKind, folder: &my_mail_pst::Folder) {
+        self.ready.push_back(Found::Shelf(ShelfFound {
+            number,
+            name: FolderName::new(&folder.name),
+            kind,
+        }));
+        self.folders.push_back(Open {
+            theirs: folder.id,
+            own: Place::Shelf(number, kind),
+            items: folder.items,
+            came: 0,
+        });
+        self.of = self.of.saturating_add(folder.items);
+        self.ledger.saw(folder.items);
+        if folder.is_damaged {
+            self.ledger.left_out(What::Damaged, None, None, None);
+        }
+    }
+
     fn messages(&mut self, folder: &mut Open, items: &[my_mail_pst_helper::Item], file: u64) {
         let mut entries = Vec::new();
+        let mut at = Vec::new();
         for item in items {
-            let what = match item.kind {
-                ItemKind::Mail => {
+            let what = match (item.kind, folder.own) {
+                (ItemKind::Calendar, Place::Shelf(_, items::ItemKind::Calendar))
+                | (ItemKind::Contact, Place::Shelf(_, items::ItemKind::Contacts)) => {
+                    at.push(item.id.number().into());
+                    continue;
+                }
+                (ItemKind::Mail, Place::Folder(own)) => {
                     entries.push(Entry {
                         key: Key {
                             file: 0,
                             at: item.id.number().into(),
                         },
-                        folder: folder.own,
+                        folder: own,
                         date: item.date,
                         // Only a claim, so not more than there is.
                         size: item.size.unwrap_or(0).min(file),
                     });
                     continue;
                 }
-                ItemKind::Calendar => What::Calendar,
-                ItemKind::Contact => What::Contacts,
-                ItemKind::Task => What::Tasks,
-                ItemKind::Note => What::Notes,
-                ItemKind::Journal => What::Journal,
+                (ItemKind::Calendar, _) => What::Calendar,
+                (ItemKind::Contact, _) => What::Contacts,
+                (ItemKind::Task, _) => What::Tasks,
+                (ItemKind::Note, _) => What::Notes,
+                (ItemKind::Journal, _) => What::Journal,
                 _ => What::Other,
             };
-            self.ledger.left_out(what, Some(1), Some(folder.own), None);
+            self.ledger
+                .left_out(what, Some(1), folder.own.folder(), None);
         }
         let count = items.len() as u64;
         self.done += count;
@@ -361,7 +449,12 @@ impl Look {
         let more = (folder.came + count).saturating_sub(folder.items.max(folder.came));
         self.ledger.saw(more);
         folder.came += count;
-        self.ledger.gave(entries.len() as u64);
+        self.ledger.gave((entries.len() + at.len()) as u64);
+        if let Place::Shelf(shelf, _) = folder.own
+            && !at.is_empty()
+        {
+            self.ready.push_back(Found::Items { shelf, at });
+        }
         if !entries.is_empty() {
             self.ready.push_back(Found::Messages(entries));
         }

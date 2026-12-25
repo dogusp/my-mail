@@ -28,6 +28,8 @@ pub(crate) enum Value {
     Bytes(Vec<u8>),
     /// Several of those.
     ManyBytes(Vec<Vec<u8>>),
+    /// Several texts.
+    ManyTexts(Vec<Self>),
     /// A node inside this one.
     Object(u32),
     /// Another kind.
@@ -47,6 +49,8 @@ impl Value {
             0x001f => Self::Text16(bytes),
             0x0102 => Self::Bytes(bytes),
             0x1102 => Self::ManyBytes(many(&bytes)?),
+            0x101e => Self::ManyTexts(many(&bytes)?.into_iter().map(Self::Text8).collect()),
+            0x101f => Self::ManyTexts(many(&bytes)?.into_iter().map(Self::Text16).collect()),
             0x000d => Self::Object(u32_at(&bytes, 0)?),
             _ => Self::Other,
         })
@@ -266,10 +270,14 @@ mod tests {
         assert_eq!(read(0x1e, b"a"), Some(Value::Text8(b"a".to_vec())));
         assert_eq!(read(0x1f, b"a\0"), Some(Value::Text16(b"a\0".to_vec())));
         assert_eq!(read(0x102, b"a"), Some(Value::Bytes(b"a".to_vec())));
+        let one = [&[1, 0, 0, 0, 8, 0, 0, 0][..], b"a\0"].concat();
+        let texts = |text| Some(Value::ManyTexts(vec![text]));
+        assert_eq!(read(0x101f, &one), texts(Value::Text16(b"a\0".to_vec())));
+        assert_eq!(read(0x101e, &one), texts(Value::Text8(b"a\0".to_vec())));
         assert_eq!(read(0xd, &[5, 0, 0, 0, 9, 0, 0, 0]), Some(Value::Object(5)));
         assert_eq!(read(0x48, &[0; 16]), Some(Value::Other));
         // Too short.
-        for kind in [2, 3, 0x14, 0xb, 0x40, 0xd, 0x1102] {
+        for kind in [2, 3, 0x14, 0xb, 0x40, 0xd, 0x1102, 0x101e, 0x101f] {
             assert_eq!(read(kind, &[]), None);
         }
     }

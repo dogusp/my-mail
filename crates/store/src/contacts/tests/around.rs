@@ -279,7 +279,7 @@ async fn of_two_that_become_one_the_other_goes_last() {
             let waiting = world.store.waiting_items().await.unwrap();
             let stopped = waiting.iter().find(|one| one.state == ItemState::Failed);
             let stopped = stopped.unwrap();
-            assert_eq!(stopped.needed_by, 1);
+            assert_eq!(stopped.needed_by.len(), 1);
             assert!(world.store.let_item_change_go(stopped.id).await.unwrap());
         }
         world.work().await;
@@ -288,6 +288,18 @@ async fn of_two_that_become_one_the_other_goes_last() {
         assert_eq!(is_there, is_refused);
         world.check().await;
     }
+}
+
+/// What a question compares: the server's word stands beside what the user wishes.
+#[tokio::test]
+async fn what_the_server_says_is_known_beside_what_waits() {
+    let (mut world, _) = one(Kind::Files, "Ann Lee", "ann@example.com").await;
+    let ann = world.find(0, "Ann Lee").await;
+    act(&mut world, &ann, renamed(&ann, "Ann Fox")).await;
+    let shown = world.open(ann.id).await;
+    assert_eq!(shown.record.card.name.full(), "Ann Fox");
+    let there = world.store.contact_at_server(ann.id).await.unwrap();
+    assert_eq!(there.unwrap().card.name.full(), "Ann Lee");
 }
 
 /// Two steps that have nothing to do with each other do not wait.

@@ -2,8 +2,9 @@ import QtQuick
 import QtQuick.Templates as T
 import MyMail
 
-// A text button. `variant` is Button.Primary (`accentFill`: the one main action of a screen) or
-// Button.Secondary (a 1 px outline on whatever is behind it). `size` is Button.Regular (36, the
+// A text button. `variant` is Button.Primary (`accentFill`: the one main action of a screen),
+// Button.Secondary (a 1 px outline on whatever is behind it) or Button.Link (only `accent` words, for the lesser of several, as high as
+// those beside it). `size` is Button.Regular (36, the
 // default), Button.Large (44, first start), Button.Small (32, an account row) or Button.Compact
 // (30, inside a copy box). `Space` and `Enter` press it from the keyboard.
 // A click acts without taking the focus (DESIGN §4.3): the keyboard stays where the user was.
@@ -13,7 +14,8 @@ T.Button {
 
     enum Variant {
         Primary,
-        Secondary
+        Secondary,
+        Link
     }
 
     enum Size {
@@ -92,7 +94,8 @@ T.Button {
                : Theme.weightMedium
 
     readonly property color inkColor: !enabled ? Theme.faint : primary ? (onSelection ? Theme.accentFill : Theme.accentOn)
-                                    : destructive ? (hovered || down ? Theme.negativeHover : Theme.negative) : Theme.text
+                                    : destructive ? (hovered || down ? Theme.negativeHover : Theme.negative)
+                                    : variant === Button.Link ? (hovered || down ? Theme.accentHover : Theme.accent) : Theme.text
 
     contentItem: Text {
         id: label
@@ -125,7 +128,7 @@ T.Button {
         color: control.fill
         // Disabled, the primary drops its accent for `selectionInactive` and has no outline; the
         // secondary keeps its outline.
-        border.width: control.primary ? 0 : Theme.borderWidth
+        border.width: control.variant === Button.Secondary ? Theme.borderWidth : 0
         border.color: Theme.border
 
         Behavior on color {
@@ -156,6 +159,13 @@ T.Button {
     Keys.onReleased: (event) => { event.accepted = event.isAutoRepeat && event.key === Qt.Key_Space }
 
     readonly property KeyHold hold: KeyHold {}
+
+    // Gives it the keyboard where the user didn't go there and it sends, deletes, answers or confirms: the second press of a quick pair
+    // does nothing (DESIGN §4.3).
+    function takeKeys(reason: int) {
+        hold.rest()
+        forceActiveFocus(reason)
+    }
 
     Accessible.role: Accessible.Button
     Accessible.name: text

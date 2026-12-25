@@ -120,6 +120,10 @@ enum RunError {
     #[cfg(feature = "test-endpoints")]
     #[error("{TEST_PLATFORM_VAR} is not a usable address")]
     TestPlatform,
+    /// The same for the tests' Google and their server of contacts.
+    #[cfg(feature = "test-endpoints")]
+    #[error("{TEST_GOOGLE_VAR} or {TEST_DAV_VAR} names no usable server")]
+    TestServers,
     /// The same for the tests' server for remote pictures.
     #[cfg(feature = "test-endpoints")]
     #[error("{TEST_PICTURES_VAR} names no usable server")]
@@ -259,7 +263,9 @@ fn run_app(options: &Options) -> Result<(), RunError> {
         ..CoreConfig::default()
     };
     #[cfg(feature = "test-endpoints")]
-    test_pictures(std::env::var_os(TEST_PICTURES_VAR))?;
+    {
+        test_pictures(std::env::var_os(TEST_PICTURES_VAR))?;
+    }
     let (mut core, events) = Core::start(config).map_err(RunError::CoreStart)?;
     // Only now: another my-mail that runs already has its own file.
     if let Some(file) = crash_file
@@ -315,6 +321,8 @@ fn accounts_config() -> Result<AccountsConfig, RunError> {
     let config = AccountsConfig::system();
     #[cfg(feature = "test-endpoints")]
     let config = test_platform(config, std::env::var_os(TEST_PLATFORM_VAR))?;
+    #[cfg(feature = "test-endpoints")]
+    let config = test_servers(config)?;
     Ok(config)
 }
 
@@ -347,6 +355,57 @@ fn test_pictures(server: Option<OsString>) -> Result<(), RunError> {
     });
     let taken = fetcher.is_some_and(bridge::mail_engine::fetch_with);
     taken.then_some(()).ok_or(RunError::TestPictures)
+}
+
+/// The environment variable the tests name their made-up Google in: the addresses of its sign-in, mail, calendar and contacts,
+/// with a space between them.
+#[cfg(feature = "test-endpoints")]
+pub const TEST_GOOGLE_VAR: &str = "MY_MAIL_TEST_GOOGLE";
+
+/// The environment variable the tests name the network of their server of calendars and contacts in: the address of its name
+/// server, the ports that stand for others, and the file with the certificate authority (DER), as
+/// `127.0.0.1:5300 443:4433,80:8080 /tmp/root.der`.
+#[cfg(feature = "test-endpoints")]
+pub const TEST_DAV_VAR: &str = "MY_MAIL_TEST_DAV";
+
+/// `config` with the tests' servers, where they name some; what is named but unusable is an error.
+#[cfg(feature = "test-endpoints")]
+fn test_servers(config: AccountsConfig) -> Result<AccountsConfig, RunError> {
+    let named = |name| match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(RunError::TestServers),
+        Ok(text) => Ok(Some(text)),
+    };
+    let mut servers = my_mail_core::TestServers::default();
+    if let Some(text) = named(TEST_GOOGLE_VAR)? {
+        servers.google = Some(test_google(&text).ok_or(RunError::TestServers)?);
+    }
+    if let Some(text) = named(TEST_DAV_VAR)? {
+        servers.dav = Some(test_network(&text).ok_or(RunError::TestServers)?);
+    }
+    Ok(config.with_test_servers(servers))
+}
+
+#[cfg(feature = "test-endpoints")]
+fn test_google(text: &str) -> Option<my_mail_core::TestGoogle> {
+    let mut addresses = text.split(' ').map(url::Url::parse);
+    let mut next = || addresses.next()?.ok();
+    my_mail_core::TestGoogle::at(next()?, next()?, next()?, next()?)
+}
+
+#[cfg(feature = "test-endpoints")]
+fn test_network(text: &str) -> Option<my_mail_dav::TestNetwork> {
+    let mut words = text.splitn(3, ' ');
+    let dns: std::net::SocketAddr = words.next()?.parse().ok()?;
+    let port = |pair: &str| {
+        let (of, stands) = pair.split_once(':')?;
+        Some((of.parse().ok()?, stands.parse().ok()?))
+    };
+    let ports = words.next()?.split(',').map(port).collect::<Option<_>>()?;
+    let root = std::fs::read(words.next()?).ok()?;
+    dns.ip()
+        .is_loopback()
+        .then_some(my_mail_dav::TestNetwork { dns, ports, root })
 }
 
 /// `config` with the fake platform at `base`, which is Microsoft Graph too (under `/v1.0`);

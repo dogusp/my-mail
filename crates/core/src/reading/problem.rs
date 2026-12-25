@@ -89,6 +89,22 @@ impl Problem {
         }
     }
 
+    /// A mail my-mail was to send by itself did not go.
+    pub(crate) fn not_mailed() -> Self {
+        Self {
+            reason: ProblemReason::Unexpected,
+            details: "the mail was not sent".to_owned(),
+        }
+    }
+
+    /// The calendar did not take what was to be written there.
+    pub(crate) fn not_saved() -> Self {
+        Self {
+            reason: ProblemReason::Unexpected,
+            details: "the calendar did not take it".to_owned(),
+        }
+    }
+
     /// The account is not shown, so nothing is asked for it.
     pub(crate) fn no_account() -> Self {
         Self {

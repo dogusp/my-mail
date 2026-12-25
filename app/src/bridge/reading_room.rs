@@ -25,6 +25,8 @@ pub(crate) struct Room {
     results: bool,
     /// The agenda covers whichever it is, and leaves it as it was.
     agenda: bool,
+    /// The contacts do, in the same way.
+    contacts: bool,
     /// The user wants the pane.
     pane: bool,
     /// There is room for one pane only.
@@ -49,6 +51,7 @@ impl Room {
             outbox: false,
             results: false,
             agenda: false,
+            contacts: false,
             pane,
             one_pane: false,
             opened: false,
@@ -75,6 +78,10 @@ impl Room {
         self.agenda
     }
 
+    pub(crate) const fn contacts(&self) -> bool {
+        self.contacts
+    }
+
     pub(crate) fn set_outbox(&mut self, shown: bool) {
         let before = self.place();
         self.outbox = shown;
@@ -89,6 +96,10 @@ impl Room {
 
     pub(crate) fn set_agenda(&mut self, shown: bool) {
         self.agenda = shown;
+    }
+
+    pub(crate) fn set_contacts(&mut self, shown: bool) {
+        self.contacts = shown;
     }
 
     /// A message was opened from what stood there `before`, and leaves with it. What happens underneath is
@@ -261,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn the_agenda_leaves_everything_as_it_was() {
+    fn the_agenda_and_the_contacts_leave_everything_as_it_was() {
         let mut room = Room::new(false);
         room.set_results(true);
         room.open();
@@ -269,6 +280,10 @@ mod tests {
         room.set_agenda(true);
         assert!(room.agenda() && room.opened());
         room.set_agenda(false);
+        assert_eq!(room, before);
+        room.set_contacts(true);
+        assert!(room.contacts() && !room.agenda() && room.opened());
+        room.set_contacts(false);
         assert_eq!(room, before);
     }
 

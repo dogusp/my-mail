@@ -13,7 +13,7 @@
 mod common;
 
 use my_mail_dav::fake::{FakeDav, Fault, Manner, PASSWORD};
-use my_mail_dav::{Dav, Homes, Invitations, Kind, Known, Service};
+use my_mail_dav::{Collection, Dav, Homes, Invitations, Kind, Known, Service};
 use my_mail_ical::{Address, Calendar, Contact};
 
 const HERE: [u8; 4] = [127, 0, 0, 1];
@@ -347,7 +347,8 @@ async fn fastmail() {
                     ) + &calendar(
                         "D",
                         "/dav/calendars/user/ann%40example.org/shared/",
-                        "<D:displayname>Ben</D:displayname><D:current-user-privilege-set><D:privilege><D:read/>\
+                        "<D:displayname>Ben</D:displayname><D:owner><D:href>/dav/principals/user/ben@example.org/</D:href></D:owner>\
+                         <D:current-user-privilege-set><D:privilege><D:read/>\
                          </D:privilege></D:current-user-privilege-set>",
                     )),
                 ),
@@ -366,6 +367,11 @@ async fn fastmail() {
     let (_fake, dav, homes) = fastmail.sign_in().await;
     assert_eq!(homes.addresses().len(), 2);
     let list = dav.collections(&homes, &[]).await.unwrap().list;
+    let whose = |one: &Collection| one.owner.as_ref().and_then(|owner| homes.is_me(owner));
+    assert_eq!(
+        list.iter().map(whose).collect::<Vec<_>>(),
+        [None, Some(false)]
+    );
     assert_eq!(
         shown(&list),
         [

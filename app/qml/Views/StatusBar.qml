@@ -13,11 +13,13 @@ Item {
     signal signInRequested()
     signal outboxRequested()
     signal ageRequested()
+    signal importRequested()
 
     readonly property color dotColor: {
         switch (status.state) {
         case "synced": return Theme.positive
         case "offline":
+        case "keyring":
         case "slow": return Theme.warning
         case "needs-sign-in":
         case "problem": return Theme.negative
@@ -115,10 +117,23 @@ Item {
         }
 
         LinkButton {
+            id: importLink
+
+            objectName: "statusImport"
+            readonly property Item before: outboxLink.visible ? outboxLink : outboxLink.before
+            visible: bar.status.importText.length > 0
+            x: before.x + before.width + Theme.space16
+            anchors.verticalCenter: parent.verticalCenter
+            small: true
+            text: bar.status.importText
+            onClicked: bar.importRequested()
+        }
+
+        LinkButton {
             id: ageLink
 
             objectName: "statusAge"
-            readonly property Item before: outboxLink.visible ? outboxLink : outboxLink.before
+            readonly property Item before: importLink.visible ? importLink : importLink.before
             visible: bar.status.ageText.length > 0
             x: before.x + before.width + Theme.space16
             anchors.verticalCenter: parent.verticalCenter
@@ -167,5 +182,5 @@ Item {
     }
 
     Accessible.role: Accessible.StatusBar
-    Accessible.name: [status.text, status.waitingText, status.outboxText, status.ageText, status.folderText].filter(text => text.length > 0).join(". ")
+    Accessible.name: [status.text, status.waitingText, status.outboxText, status.importText, status.ageText, status.folderText].filter(text => text.length > 0).join(". ")
 }

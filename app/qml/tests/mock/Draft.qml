@@ -35,6 +35,9 @@ QtObject {
     property string askText
     property string askAction
     property string closeQuestion
+    // `{ lead, before, who, after, text, take, leave, remove }` and `[{ title, people: [{ name, address }] }]`
+    property var hiddenBar
+    property var hiddenPeople
     property bool closable: true
 
     property var calls: []
@@ -43,6 +46,8 @@ QtObject {
     signal contentWanted()
     signal settleWanted()
     signal mentionFound(string words)
+    signal hiddenWanted()
+    signal hiddenPeopleWanted()
     signal pictureReady(string name, var bytes, bool place)
 
     function record(call: string) {
@@ -116,6 +121,34 @@ QtObject {
     function answerAsk(anyway: bool) {
         record("answerAsk " + anyway)
         askKind = ""
+    }
+
+    // A file with people in its Bcc; `stopped` once Send was pressed.
+    function askAboutHidden(stopped: bool, signed: bool) {
+        hiddenBar = {
+            lead: stopped ? "Not sent yet." : "",
+            before: stopped ? "offer.eml still names" : "offer.eml names",
+            who: "2 people",
+            after: "in Bcc.",
+            text: signed ? "It is signed, so they can't be taken out without breaking the signature."
+                : stopped ? "" : "Whoever gets this mail could read their addresses.",
+            take: signed ? "" : stopped ? "Take them out and send" : "Take them out",
+            leave: stopped ? "Send as it is" : "Leave them in",
+            remove: signed ? "Remove the file" : ""
+        }
+        if (stopped)
+            hiddenWanted()
+    }
+
+    function actOnHidden(act: string) {
+        record("actOnHidden " + act)
+        if (act === "show") {
+            hiddenPeople = [{ title: "In the Bcc of offer.eml",
+                              people: [{ name: "Ben Ito", address: "ben@example.org" }, { name: "di@example.org", address: "" }] }]
+            hiddenPeopleWanted()
+        } else {
+            hiddenBar = { lead: "", before: "", who: "", after: "", text: "", take: "", leave: "", remove: "" }
+        }
     }
 
     function send() {

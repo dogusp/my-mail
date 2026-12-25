@@ -29,6 +29,7 @@ use super::value::Value;
 use super::{Touched, organise, overlay, snooze, steps};
 use crate::StoreError;
 use crate::db::Db;
+use crate::ids::{self, Known, MailFacts};
 
 /// The stamps, and how a folder lay in its bin ([`Way`]) when the user was asked. The triggers see every statement that says where
 /// something is, whichever part of the store wrote it.
@@ -330,6 +331,26 @@ pub(crate) fn end(
     Ok(())
 }
 
+/// Whether `server_id` waits to be deleted for good.
+pub(crate) fn waits(db: Db<'_>, account: &str, server_id: &str) -> Result<bool, StoreError> {
+    db.exists(
+        "SELECT 1 FROM message_deletions WHERE account_id = ?1 AND server_id = ?2",
+        [account, server_id],
+    )
+}
+
+/// A page says that `server_id` is not there any more. That is what the user wanted, and its deletion is over, unless the first of its steps was
+/// begun ([`super::begun`]): then it can be in the bin, and whoever began it has to look.
+pub(crate) fn left(db: Db<'_>, account: &str, server_id: &str) -> Result<(), StoreError> {
+    if db.exists(
+        "SELECT 1 FROM message_deletions WHERE account_id = ?1 AND server_id = ?2 AND begun IS NOT NULL",
+        [account, server_id],
+    )? {
+        return Ok(());
+    }
+    end(db, account, server_id, None)
+}
+
 /// The deletion of `server_id` is over, and nobody can say what became of the message: its id is no message's any more. The user is told that it
 /// was not where they saw it. A time it had waits for it.
 pub(crate) fn end_unknown(db: Db<'_>, account: &str, server_id: &str) -> Result<(), StoreError> {
@@ -401,7 +422,7 @@ pub(crate) fn delete(
              m.internet_id, coalesce(m.arrived_at, m.received_at), m.size \
              FROM deleting AS d JOIN messages AS m ON m.id = d.id WHERE true \
              ON CONFLICT DO UPDATE SET was_in = excluded.was_in, shown_in = excluded.shown_in, \
-             bin = excluded.bin, way = excluded.way, was_bin = NULL, was_way = NULL, step_id = excluded.step_id, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL",
+             bin = excluded.bin, way = excluded.way, was_bin = NULL, was_way = NULL, begun = NULL, step_id = excluded.step_id, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL",
             overlay::SERVER_FOLDER
         ),
         [step],
@@ -479,6 +500,8 @@ pub struct DeletionWork {
     /// The folders it may be in for that: where the server had it and where the user saw it. In any other
     /// it was taken out, and is not to be deleted.
     pub folders: Vec<SeenIn>,
+    /// By what it is known again when it is not where it was; `None` when not all of that is known.
+    pub facts: Option<MailFacts>,
 }
 
 /// The deletions of `account` that can be sent now, at most `limit`.
@@ -555,11 +578,16 @@ pub(crate) fn work(
                 folders.push(SeenIn { folder, bin });
             }
         }
+        let facts = match ids::known_of(db, account, &server_id)? {
+            Known::All(facts) => Some(facts),
+            Known::Part | Known::Nothing => None,
+        };
         work.push(DeletionWork {
             server_id: server_id
                 .parse()
                 .map_err(|_| db.invalid("message_deletions", "server_id"))?,
             folders,
+            facts,
         });
     }
     Ok(work)

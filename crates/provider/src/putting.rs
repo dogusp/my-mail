@@ -11,8 +11,10 @@
 //! - **An OK is no proof.** [`Putting::look`] reads back what was put and says what is missing in it. The losses are what is seen, not
 //!   what a provider is known for.
 //! - **Never twice, and nothing of anybody else's.** After a lost answer the message is looked for ([`Putting::find`]). A `Message-ID`, a
-//!   date and a size are a stranger's word: a message is ours when every byte is the same. By IMAP the same is true before one is
-//!   removed; at Gmail's API an id never means another message.
+//!   date and a size are a stranger's word: a message is there when every byte is the same.
+//! - **What is found is not ours.** The user can have the same message there, and every byte says nothing about who put it. Only what
+//!   the server's own answer named ([`PutEnd::Put`]) is ever removed, by that id, and by IMAP only while the folder is numbered as it was
+//!   then and the bytes are the same. At Gmail's API an id never means another message.
 //! - **Nothing is ever a draft**, starts a rule of the server's as far as it says, or tells anybody.
 //! - **The user comes first**: after each message there is a rest, in which the connection is free, and Gmail's units are those of the
 //!   background.
@@ -56,7 +58,7 @@ pub enum Permission {
 
 /// What a mailbox takes and keeps, as far as it is known beforehand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)] // Four things that have nothing to do with each other.
+#[allow(clippy::struct_excessive_bools)] // Five things that have nothing to do with each other.
 pub struct PutFacts {
     /// The largest message in bytes, when the server says it.
     pub largest: Option<u64>,
@@ -68,6 +70,9 @@ pub struct PutFacts {
     pub senders: usize,
     /// What was just put in may not be found yet: [`Found::NotYet`].
     pub search_lags: bool,
+    /// The server's answer names each message it takes. By IMAP that needs `UIDPLUS`. Without it nothing that was put in can be taken out
+    /// again: a message that is only found can be the user's.
+    pub names_messages: bool,
     /// [`Putting::remove`] deletes for good; otherwise mail goes into the bin, which has to be given but for Gmail.
     pub can_delete: bool,
     /// A message keeps the labels it is given.
@@ -127,12 +132,17 @@ pub struct OldMessage<'a> {
     /// What else it is to have: Gmail's labels, categories. At Gmail each is made before, by its whole name, like a folder at the top
     /// ([`Putting::make_folder`]): then the import knows which labels are its own.
     pub labels: &'a [CategoryName],
+    /// Once it is in: the moment nothing of its import had come in before. A mail sent since then in its conversation is the user's
+    /// answer. Without it every mail that was ever sent there counts as one. Only [`Putting::remove`] asks for it.
+    pub came_in: Option<Timestamp>,
 }
 
 /// What the server said to a message. Nothing of it is a proof ([`Putting::look`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutEnd {
-    /// It took it; here, if it said where. Without that it is looked for ([`Putting::find`]).
+    /// It took it; here, if it said where and the message was certainly not in the account before. Without that it is looked for
+    /// ([`Putting::find`]), and never removed. Nothing Google writes keeps Gmail from having one message for two that are the same,
+    /// and then its answer would name the user's own: there it is new only when Gmail says so itself.
     Put(Option<ServerId>),
     /// It will not have this one. Others may go well.
     Refused(PutRefusal, Option<String>),
@@ -212,9 +222,14 @@ pub struct KnownPage {
 /// What became of a message that was to be removed again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Removed {
-    /// It is gone, or in the bin.
+    /// It is gone, or in the bin; also when that was so before it was asked for.
     Gone,
-    /// It is in another folder by now, or nobody can say which it is. It stays.
+    /// It is in another folder by now, and stays there.
+    Moved,
+    /// The user has done something with it since: a flag, an answer, a category or another folder beside this one that it was not
+    /// given. It is theirs now, and stays.
+    Changed,
+    /// Nobody can say that it is the one that was put there: the folder was numbered anew, or other bytes are under its number. It stays.
     Left,
     /// The server would not, or did not say. It can be tried again.
     Failed,
@@ -471,9 +486,14 @@ impl Putting {
         }
     }
 
-    /// Takes messages out again that were put into this folder, those that are still in it. For good where the server can delete exactly
+    /// Takes messages out again that were put into this folder, those that are still in it. **Give it only ids that [`Self::put`] gave**:
+    /// one that was found ([`Self::find`]) can be the user's, though every byte is the same. An id counts only in the numbering of the
+    /// folder it was given in; after another one the message is [`Removed::Left`]. For good where the server can delete exactly
     /// those; otherwise into `bin`, without which they stay. At Gmail always into its own bin, by IMAP too, where it can't be found when
     /// the user hides it from IMAP: then they stay, as deleting would leave them in All Mail.
+    ///
+    /// What the user did something with since stays too ([`Removed::Changed`]). An answer is known by the message's own mark, and at Gmail,
+    /// which has none, by a mail in Sent of the same conversation.
     ///
     /// By IMAP each is read whole before, and one that is not the same in every byte is [`Removed::Left`]. Ask for some at a time.
     ///
@@ -517,6 +537,17 @@ fn closed() -> ProviderError {
 pub(crate) fn missing(wanted: &[CategoryName], has: &[CategoryName]) -> Vec<CategoryName> {
     let has = |name: &&CategoryName| !has.iter().any(|one| one.key() == name.key());
     wanted.iter().filter(has).cloned().collect()
+}
+
+/// How long before an import a mail is still taken for one sent after it: two clocks can differ, and a mail server knows days only.
+pub(crate) const SKEW_MILLIS: i64 = 24 * 60 * 60 * 1000;
+
+/// From when on an answer to one of these messages can be; `None` when that is not known, and then it can be from any time.
+pub(crate) fn answers_from(messages: &[(ServerId, OldMessage<'_>)]) -> Option<Timestamp> {
+    let moments = messages.iter().map(|(_, message)| message.came_in);
+    let first = moments.collect::<Option<Vec<_>>>()?.into_iter().min()?;
+    let from = first.unix_millis().saturating_sub(SKEW_MILLIS);
+    Some(Timestamp::from_unix_millis(from))
 }
 
 /// Whether both are the same second, as far as mail knows time.

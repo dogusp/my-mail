@@ -3,11 +3,13 @@
 //! control characters and nothing that turns text around.
 
 use my_mail_core::{
-    AttachedFile, Availability, BodyState, FileKind, FileProblem, FileState, Folded, Invitation,
-    InvitationAnswer, InvitationState, InvitationTime, Mailbox, ProblemReason, ReadMessage,
-    TextBody, is_bidi_control,
+    AnswerByMail, AnswerProgress, AttachedFile, Availability, BodyState, FileKind, FileProblem,
+    FileState, Folded, Invitation, InvitationAnswer, InvitationNote, InvitationState,
+    InvitationTime, Mailbox, ProblemReason, ReadMessage, TextBody, is_bidi_control,
 };
 
+use super::calendar_change_text;
+use super::invitation_text;
 use super::message_text::first_name;
 use super::reading_view::{Cell, Row};
 use super::when::{Calendar, Tile};
@@ -18,11 +20,20 @@ const MAX_PEOPLE: usize = 100;
 /// The most names in the line under the sender.
 const MAX_NAMES: usize = 5;
 
-/// `text` on one line: without control characters and what turns text around.
+/// What is said of the calendar where a mail is not believed.
+const UNCHANGED: &str = "Your calendar was not changed.";
+const LIST_UNCHANGED: &str = "Your guest list was not changed.";
+const STILL: &str = "The meeting is still in your calendar.";
+
+/// `text` on one line: without control characters, other ends of lines and paragraphs, and what turns text around.
 pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| !is_bidi_control(*c))
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| match c {
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
         .collect::<String>()
         .trim()
         .to_owned()
@@ -208,6 +219,14 @@ pub(crate) fn address_of(read: &ReadMessage, person: usize) -> Option<String> {
     Some(who.address.as_str().to_owned()).filter(|address| !address.is_empty())
 }
 
+/// That a mail has several different invitations, which have no card; empty for one or none.
+pub(crate) fn several_invitations(count: usize) -> String {
+    if count < 2 {
+        return String::new();
+    }
+    format!("{count} invitations came in this mail. They are below, as files.")
+}
+
 // ----- The body -----
 
 pub(crate) fn body_state(body: &BodyState) -> &'static str {
@@ -218,6 +237,7 @@ pub(crate) fn body_state(body: &BodyState) -> &'static str {
         BodyState::Offline => "offline",
         BodyState::Error(_) => "error",
         BodyState::Gone => "gone",
+        BodyState::Closed => "closed",
     }
 }
 
@@ -261,6 +281,9 @@ pub(crate) fn reason(reason: ProblemReason) -> &'static str {
         ProblemReason::ProposalPassed => "The time you proposed is over by now.",
         ProblemReason::MailboxUnavailable => "This account has no mailbox my-mail can reach.",
         ProblemReason::Storage => "my-mail couldn't read its data on this computer.",
+        ProblemReason::EncryptedElsewhere => {
+            "This draft was encrypted by another program, so my-mail can't open it for writing."
+        }
         _ => "Something unexpected went wrong. Trying again usually helps.",
     }
 }
@@ -347,19 +370,31 @@ fn in_units(bytes: u64, one: u64) -> String {
     }
 }
 
-/// A row of the attachments.
-pub(crate) fn file(file: &AttachedFile, state: Option<&FileState>) -> Vec<Cell> {
-    let still = match file.kind {
-        FileKind::File => size(file.size),
-        FileKind::Program => format!("{} · my-mail doesn't open programs", size(file.size)),
-        FileKind::CloudLink => "Link to a file".to_owned(),
+/// What stands under the name of a file, how it stands, and how much of it is here, from 0 to 1. `encrypted`: also by itself.
+/// `host`: where a link leads.
+pub(crate) fn file_line(
+    kind: FileKind,
+    host: Option<&str>,
+    bytes: u64,
+    encrypted: bool,
+    state: Option<&FileState>,
+) -> (String, &'static str, f64) {
+    let still = match kind {
+        FileKind::File if encrypted => format!("{} · encrypted too", size(bytes)),
+        FileKind::File => size(bytes),
+        FileKind::Program => format!("{} · my-mail doesn't open programs", size(bytes)),
+        // Its name is what somebody else wrote.
+        FileKind::CloudLink => host.map_or_else(
+            || "Link to a file".to_owned(),
+            |host| format!("Link to a file · opens {host}"),
+        ),
     };
-    let rest = match file.kind {
+    let rest = match kind {
         FileKind::File => "ready",
         FileKind::Program => "program",
         FileKind::CloudLink => "link",
     };
-    let (note, status, progress) = match state {
+    match state {
         Some(FileState::Downloading { received, total }) => {
             let total = (*total).max(*received);
             let (unit, one) = unit(total);
@@ -375,7 +410,13 @@ pub(crate) fn file(file: &AttachedFile, state: Option<&FileState>) -> Vec<Cell> 
         }
         Some(FileState::Failed(problem)) => (file_problem(problem).to_owned(), "failed", 0.0),
         _ => (still, rest, 0.0),
-    };
+    }
+}
+
+/// A row of the attachments.
+pub(crate) fn file(file: &AttachedFile, state: Option<&FileState>) -> Vec<Cell> {
+    let host = file.link_host.as_deref();
+    let (note, status, progress) = file_line(file.kind, host, file.size, file.is_encrypted, state);
     vec![
         file.name.as_str().into(),
         note.into(),
@@ -445,6 +486,11 @@ pub(crate) fn answer_id(answer: InvitationAnswer) -> &'static str {
     }
 }
 
+/// What stands above a message that is a file (DESIGN §3.43).
+pub(crate) fn is_a_file(name: &str) -> String {
+    format!("This message is a file: {name}. It is in none of your accounts.")
+}
+
 /// What the calendar has at the time of a meeting: `free` or `conflict`, and its words.
 pub(crate) fn availability(availability: &Availability) -> (&'static str, String) {
     match availability {
@@ -472,7 +518,7 @@ fn meeting_time(time: InvitationTime, calendar: &Calendar) -> (String, Tile) {
 }
 
 /// What was answered, or what became of the meeting; empty while it waits for an answer.
-fn outcome(invitation: &Invitation, calendar: &Calendar) -> String {
+fn outcome(invitation: &Invitation, is_offline: bool, calendar: &Calendar) -> String {
     match (invitation.state, invitation.answer) {
         (InvitationState::OutOfDate, _) => "A newer invitation replaced this one".to_owned(),
         (InvitationState::Proposal, given) => {
@@ -485,16 +531,293 @@ fn outcome(invitation: &Invitation, calendar: &Calendar) -> String {
                 |time| format!("{said} instead of {}", meeting_time(time, calendar).0),
             )
         }
-        (_, Some(given)) => match invitation.proposed {
-            Some((start, end)) => {
-                let (when, _) = calendar.meeting(start, end);
-                format!("{} and proposed {when}", answer(given))
-            }
-            None => answer(given).to_owned(),
-        },
+        // Lines of their own say these.
+        (InvitationState::Guest, _) => String::new(),
+        _ if stays(invitation) => String::new(),
+        (_, Some(_)) if invitation_text::is_not_taken(invitation) => {
+            let who = invitation.by_mail.as_ref().map(organiser_of);
+            let who = who.unwrap_or_else(|| "the organiser".to_owned());
+            format!(
+                "{} gets your answer, but your calendar didn't take it.",
+                upper(&who)
+            )
+        }
+        (_, Some(given)) => {
+            let said = match invitation.proposed {
+                Some((start, end)) => {
+                    let (when, _) = calendar.meeting(start, end);
+                    format!("{} and proposed {when}", answer(given))
+                }
+                None => answer(given).to_owned(),
+            };
+            told(invitation, &said, is_offline)
+        }
         (InvitationState::NotInCalendar, None) => "This meeting isn't in your calendar".to_owned(),
         _ => String::new(),
     }
+}
+
+/// The answer holds although the meeting changed otherwise.
+fn stays(invitation: &Invitation) -> bool {
+    let calendar = invitation.calendar.as_ref();
+    calendar.is_some_and(|calendar| calendar.stays.is_some())
+}
+
+/// What was answered, and whether the mail with it reaches the organiser.
+fn told(invitation: &Invitation, said: &str, is_offline: bool) -> String {
+    let who = invitation.by_mail.as_ref().map(organiser_of);
+    match (who, &invitation.progress) {
+        (Some(who), _) if can_send_again(invitation) => {
+            format!("{said}, but {who} wasn't told: the mail couldn't be sent.")
+        }
+        (Some(who), AnswerProgress::Waiting { delayed: true, .. }) if is_offline => {
+            format!("{said}. {} is told when you're back online.", upper(&who))
+        }
+        _ => said.to_owned(),
+    }
+}
+
+/// Who gets the answer, by first name: "Priya", or "the organiser".
+fn organiser_of(by_mail: &AnswerByMail) -> String {
+    let who = by_mail.to.as_ref().map(|who| named(who, false));
+    who.filter(|who| !who.is_empty())
+        .unwrap_or_else(|| "the organiser".to_owned())
+}
+
+/// Whether the mail with the answer was not sent, and the user can have it sent once more.
+pub(crate) fn can_send_again(invitation: &Invitation) -> bool {
+    let by_mail = invitation.by_mail.as_ref();
+    let is_in_outbox = by_mail.is_some_and(|by_mail| by_mail.draft.is_some());
+    is_in_outbox && matches!(invitation.progress, AnswerProgress::Failed(_))
+}
+
+/// Whether something speaks against what the mail says of itself, and is said aloud: the calendar has not followed it.
+pub(crate) fn is_warned(invitation: &Invitation) -> bool {
+    invitation.notes.iter().any(|note| {
+        matches!(
+            note,
+            InvitationNote::SenderFailed { .. } | InvitationNote::FromSomebodyElse { .. }
+        )
+    })
+}
+
+/// What the calendar has where the mail says something else, a line each.
+fn differences(invitation: &Invitation, calendar: &Calendar) -> String {
+    let mut lines = Vec::new();
+    // Beside a proposal its own words say it.
+    let there = invitation
+        .instead_of
+        .filter(|_| invitation.state != InvitationState::Proposal);
+    if let Some(there) = there {
+        let there = meeting_time(there, calendar).0;
+        let holds =
+            is_warned(invitation) || matches!(invitation.state, InvitationState::Cancelled { .. });
+        lines.push(if holds {
+            format!("In your calendar: {there}")
+        } else {
+            format!("instead of {there}")
+        });
+    }
+    let said = |of_mail: &str, there: &str| {
+        let (of_mail, there) = (clean(of_mail), clean(there));
+        let both = !of_mail.is_empty() && !there.is_empty();
+        both.then(|| format!("{of_mail} instead of {there}"))
+    };
+    for note in &invitation.notes {
+        if let InvitationNote::InCalendar {
+            title,
+            location,
+            repeats_otherwise,
+        } = note
+        {
+            let title = title.as_ref();
+            lines.extend(title.and_then(|there| said(&invitation.title, there.as_str())));
+            let location = location.as_ref();
+            lines.extend(location.and_then(|there| said(&invitation.location, there)));
+            let otherwise = "In your calendar it repeats in another way.";
+            lines.extend(repeats_otherwise.then(|| otherwise.to_owned()));
+        }
+    }
+    lines.join("\n")
+}
+
+/// The name somebody goes by in a sentence, first or whole; never a name that shows another address.
+pub(crate) fn named(who: &Mailbox, whole: bool) -> String {
+    let label = who.label();
+    clean(if whole || label == who.address.as_str() {
+        label
+    } else {
+        first_name(who)
+    })
+}
+
+/// Whether the mail really speaks for whoever it names (DESIGN §3.1, "Invitations my-mail judges by itself"): `warning` or `info`,
+/// and the words; both empty when there is nothing to say.
+///
+/// What speaks against the sender stands alone; what is only worth knowing stands together, in the order of the notes.
+fn doubt(invitation: &Invitation) -> (&'static str, String) {
+    // Of somebody to the user's own meeting.
+    let is_answer = matches!(
+        invitation.state,
+        InvitationState::Proposal | InvitationState::Guest
+    );
+    let place_there = invitation.notes.iter().find_map(|note| match note {
+        InvitationNote::InCalendar { location, .. } => location.as_deref(),
+        _ => None,
+    });
+    let is_unlike = invitation.instead_of.is_some()
+        || (invitation.notes.iter()).any(|note| matches!(note, InvitationNote::InCalendar { .. }));
+    let mut hints = Vec::new();
+    for note in &invitation.notes {
+        let sentences = match note {
+            InvitationNote::SenderUncertain {
+                organiser,
+                is_there,
+            } => {
+                let who = organiser.as_ref().map(|who| named(who, false));
+                let who = who.as_deref().unwrap_or("the organiser");
+                let place = place_there.map(clean).filter(|place| !place.is_empty());
+                let rest = match (invitation.state, place) {
+                    // Nothing is known of the calendar.
+                    _ if !is_there => ".".to_owned(),
+                    (InvitationState::Cancelled { .. }, _) => {
+                        ", so it is still in your calendar.".to_owned()
+                    }
+                    _ if invitation.instead_of.is_some() && invitation.can_answer => {
+                        ", so your calendar changes only when you answer.".to_owned()
+                    }
+                    (_, Some(place)) if invitation.instead_of.is_none() => {
+                        format!(", so your calendar still has {place}.")
+                    }
+                    _ => format!(". {UNCHANGED}"),
+                };
+                let words = format!("my-mail can't tell whether this really came from {who}{rest}");
+                hints.push(words);
+                continue;
+            }
+            InvitationNote::OtherMeetingThere { title, organiser } => {
+                let from = organiser.as_ref().map(address_or_name);
+                let from = from.map_or_else(String::new, |from| format!(" from {from}"));
+                hints.push(format!(
+                    "Your calendar already has {}{from} under the same number, so this one can't be added beside it.",
+                    calendar_change_text::quoted(&clean(title.as_str()))
+                ));
+                let goes_to = invitation.by_mail.as_ref().map(organiser_of);
+                hints.extend(goes_to.map(|who| format!("Your answer goes to {who} by mail.")));
+                continue;
+            }
+            InvitationNote::OrganiserUnreachable => {
+                hints.push(
+                    "The organiser left no mail address, so nobody can get an answer.".to_owned(),
+                );
+                continue;
+            }
+            InvitationNote::NotNamed => {
+                hints.push("You aren't on the guest list.".to_owned());
+                // Without somebody to answer nothing goes out.
+                let from = invitation.by_mail.as_ref().and_then(|by_mail| {
+                    by_mail.to.as_ref()?;
+                    by_mail.from.as_ref()
+                });
+                hints.extend(
+                    from.map(|from| format!("Your answer goes out as {}.", clean(from.as_str()))),
+                );
+                continue;
+            }
+            InvitationNote::FromSomebodyElse { .. } => from_somebody_else(note, is_answer),
+            InvitationNote::SenderFailed { person, is_there } => {
+                let calendar = match (is_answer, is_unlike) {
+                    (true, _) => LIST_UNCHANGED,
+                    (false, true) => UNCHANGED,
+                    (false, false) => STILL,
+                };
+                sender_failed(person.as_ref(), is_there.then_some(calendar))
+            }
+            _ => continue,
+        };
+        return ("warning", sentences.join(" "));
+    }
+    hints.extend(calendar_hint(invitation));
+    let kind = if hints.is_empty() { "" } else { "info" };
+    (kind, hints.join(" "))
+}
+
+/// A mail that speaks for somebody else than who sent it; no words for any other note.
+fn from_somebody_else(note: &InvitationNote, is_answer: bool) -> Vec<String> {
+    let InvitationNote::FromSomebodyElse {
+        person,
+        from,
+        is_cancellation,
+        is_there,
+    } = note
+    else {
+        return Vec::new();
+    };
+    let from = from.as_ref().map(address_or_name);
+    let from = from.unwrap_or_else(|| sender(None, false));
+    let mut sentences = vec![match person {
+        Some(guest) if is_answer => format!(
+            "This is an answer for {}, but it came from {from}.",
+            named(guest, true)
+        ),
+        Some(who) => format!(
+            "{} organises this meeting, but this mail came from {from}.",
+            named(who, true)
+        ),
+        None => format!("This mail came from {from}."),
+    }];
+    let calendar = match (is_answer, *is_cancellation) {
+        (true, _) => LIST_UNCHANGED,
+        (false, true) => STILL,
+        (false, false) => UNCHANGED,
+    };
+    sentences.extend(is_there.then(|| calendar.to_owned()));
+    let who = person.as_ref().map(|who| named(who, false));
+    sentences.extend(who.map(|who| format!("If in doubt, ask {who}.")));
+    sentences
+}
+
+/// A mail whose sender didn't pass the check; `calendar` is what is said of the calendar.
+fn sender_failed(person: Option<&Mailbox>, calendar: Option<&str>) -> Vec<String> {
+    let who = person.map(|who| named(who, false));
+    let mut sentences = vec![who.as_ref().map_or_else(
+        || "The sender of this mail didn't pass the check.".to_owned(),
+        |who| format!("This may not be from {who}: the sender of this mail didn't pass the check."),
+    )];
+    sentences.extend(calendar.map(str::to_owned));
+    sentences
+        .extend(who.map(|who| format!("If in doubt, ask {who}, by phone and not by answering.")));
+    sentences
+}
+
+/// Why the user is asked for what the calendar could do by itself, or when it will be known what is there.
+fn calendar_hint(invitation: &Invitation) -> Option<String> {
+    let calendar = invitation.calendar.as_ref()?;
+    if calendar.is_looking {
+        let looking = "my-mail is still looking whether this is in your calendar. The buttons come right after.";
+        return Some(looking.to_owned());
+    }
+    let guest = calendar.guest.as_ref().filter(|guest| !guest.is_on_list)?;
+    let who = named(&guest.person, false);
+    Some(format!(
+        "my-mail can't tell for certain that this came from {who}, so you add it to the guest list yourself."
+    ))
+}
+
+/// The address somebody is known by, or their name when they have none.
+fn address_or_name(who: &Mailbox) -> String {
+    match who.address.as_str() {
+        "" => clean(who.label()),
+        address => clean(address),
+    }
+}
+
+/// `text` with a capital at its start: "The organiser".
+fn upper(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
 }
 
 /// " “Q1 planning”" for a sentence, or nothing without a title.
@@ -505,8 +828,12 @@ pub(crate) fn quoted(title: &str) -> String {
     }
 }
 
-/// The row of an invitation.
-pub(crate) fn invitation(invitation: &Invitation, calendar: &Calendar) -> Vec<Cell> {
+/// The row of an invitation; `is_offline` when its account has no connection.
+pub(crate) fn invitation(
+    invitation: &Invitation,
+    is_offline: bool,
+    calendar: &Calendar,
+) -> Vec<Cell> {
     let (mut when, date) = invitation
         .time
         .map(|time| meeting_time(time, calendar))
@@ -526,13 +853,17 @@ pub(crate) fn invitation(invitation: &Invitation, calendar: &Calendar) -> Vec<Ce
     }
     let (availability, availability_text) = availability(&invitation.availability);
     // What somebody else answered is not the user's to change.
-    let given = invitation
-        .answer
-        .filter(|_| invitation.state != InvitationState::Proposal);
+    let given = invitation.answer.filter(|_| {
+        !matches!(
+            invitation.state,
+            InvitationState::Proposal | InvitationState::Guest
+        )
+    });
     let title = clean(&invitation.title);
     let cancelled = matches!(invitation.state, InvitationState::Cancelled { .. });
     let in_calendar = invitation.state == InvitationState::Cancelled { in_calendar: true };
-    vec![
+    let (doubt, doubt_text) = doubt(invitation);
+    let mut cells: Vec<Cell> = vec![
         if title.is_empty() {
             "(No title)".into()
         } else {
@@ -546,9 +877,15 @@ pub(crate) fn invitation(invitation: &Invitation, calendar: &Calendar) -> Vec<Ce
         availability_text.into(),
         Cell::Flag(invitation.can_answer),
         given.map_or("", answer_id).into(),
-        outcome(invitation, calendar).into(),
+        outcome(invitation, is_offline, calendar).into(),
         Cell::Flag(invitation.can_propose),
         Cell::Flag(cancelled),
         Cell::Flag(in_calendar),
-    ]
+        differences(invitation, calendar).into(),
+        doubt.into(),
+        doubt_text.into(),
+        Cell::Flag(can_send_again(invitation)),
+    ];
+    cells.extend(invitation_text::cells(invitation));
+    cells
 }

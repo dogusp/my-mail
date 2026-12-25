@@ -14,14 +14,32 @@ pub const MAX_RECENT: usize = 8;
 /// A longer one is not kept: it was pasted, not typed, and nobody picks it from a list.
 const MAX_CHARS: usize = 256;
 
+/// What was searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Searched {
+    /// The mail.
+    Mail,
+    /// The events of the calendars.
+    Events,
+}
+
+impl Searched {
+    const fn table(self) -> &'static str {
+        match self {
+            Self::Mail => "recent_searches",
+            Self::Events => "recent_event_searches",
+        }
+    }
+}
+
 impl Store {
     /// The last searches, the newest first; at most [`MAX_RECENT`].
     ///
     /// # Errors
     ///
     /// The read errors of [`Store::accounts`].
-    pub async fn recent_searches(&self) -> Result<Vec<String>, StoreError> {
-        self.call(|connection, path| list(Db::new(connection, path)))
+    pub async fn recent_searches(&self, of: Searched) -> Result<Vec<String>, StoreError> {
+        self.call(move |connection, path| list(Db::new(connection, path), of))
             .await
     }
 
@@ -31,31 +49,39 @@ impl Store {
     /// # Errors
     ///
     /// The write errors of [`Store::add_account`].
-    pub async fn remember_search(&self, text: String) -> Result<Vec<String>, StoreError> {
+    pub async fn remember_search(
+        &self,
+        of: Searched,
+        text: String,
+    ) -> Result<Vec<String>, StoreError> {
         self.call(move |connection, path| {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let transaction = begin(connection, path)?;
-            let db = Db::new(&transaction, path);
+            let (db, table) = (Db::new(&transaction, path), of.table());
             if !text.is_empty() && text.chars().count() <= MAX_CHARS {
                 let same = text.to_lowercase();
-                for known in list(db)? {
+                for known in list(db, of)? {
                     if known.to_lowercase() == same {
-                        db.run("DELETE FROM recent_searches WHERE text = ?1", [known])?;
+                        db.run(&format!("DELETE FROM {table} WHERE text = ?1"), [known])?;
                     }
                 }
                 // After all others, also when the clock was set back.
                 db.run(
-                    "INSERT INTO recent_searches (text, used_at) VALUES (?1, \
-                     max(?2, (SELECT coalesce(max(used_at), 0) + 1 FROM recent_searches)))",
+                    &format!(
+                        "INSERT INTO {table} (text, used_at) VALUES (?1, \
+                         max(?2, (SELECT coalesce(max(used_at), 0) + 1 FROM {table})))"
+                    ),
                     params![text, Timestamp::now().unix_millis()],
                 )?;
                 db.run(
-                    "DELETE FROM recent_searches WHERE text NOT IN \
-                     (SELECT text FROM recent_searches ORDER BY used_at DESC LIMIT ?1)",
+                    &format!(
+                        "DELETE FROM {table} WHERE text NOT IN \
+                         (SELECT text FROM {table} ORDER BY used_at DESC LIMIT ?1)"
+                    ),
                     [i64::try_from(MAX_RECENT).unwrap_or(i64::MAX)],
                 )?;
             }
-            let all = list(db)?;
+            let all = list(db, of)?;
             transaction
                 .commit()
                 .map_err(|error| StoreError::from_sqlite(path, error))?;
@@ -69,22 +95,26 @@ impl Store {
     /// # Errors
     ///
     /// The write errors of [`Store::add_account`].
-    pub async fn forget_searches(&self, only: Option<String>) -> Result<Vec<String>, StoreError> {
+    pub async fn forget_searches(
+        &self,
+        of: Searched,
+        only: Option<String>,
+    ) -> Result<Vec<String>, StoreError> {
         self.call(move |connection, path| {
-            let db = Db::new(connection, path);
+            let (db, table) = (Db::new(connection, path), of.table());
             match only {
-                Some(text) => db.run("DELETE FROM recent_searches WHERE text = ?1", [text])?,
-                None => db.run("DELETE FROM recent_searches", [])?,
+                Some(text) => db.run(&format!("DELETE FROM {table} WHERE text = ?1"), [text])?,
+                None => db.run(&format!("DELETE FROM {table}"), [])?,
             };
-            list(db)
+            list(db, of)
         })
         .await
     }
 }
 
-fn list(db: Db<'_>) -> Result<Vec<String>, StoreError> {
+fn list(db: Db<'_>, of: Searched) -> Result<Vec<String>, StoreError> {
     db.all(
-        "SELECT text FROM recent_searches ORDER BY used_at DESC",
+        &format!("SELECT text FROM {} ORDER BY used_at DESC", of.table()),
         [],
         |row| row.get(0),
     )

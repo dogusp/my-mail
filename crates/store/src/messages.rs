@@ -24,9 +24,9 @@ use std::path::Path;
 
 use my_mail_model::{
     AccountId, CategoryName, ClaimedAddress, Classification, DeltaCursor, DisplayName, FlagStatus,
-    FolderId, FolderRole, Importance, InternetId, MAX_RECIPIENTS, Mailbox, MeetingMessage,
-    MessageId, MessagePatch, MessageSummary, Places, Preview, RemoteMessage, SUMMARY_RECIPIENTS,
-    ServerId, Subject, Timestamp,
+    FolderId, FolderRole, Importance, MAX_RECIPIENTS, Mailbox, MeetingMessage, MessageId,
+    MessagePatch, MessageProtection, MessageSummary, Places, Preview, RemoteMessage,
+    SUMMARY_RECIPIENTS, ServerId, Subject, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
@@ -40,7 +40,9 @@ use crate::db::Db;
 use crate::folders;
 use crate::mailbox_sync;
 use crate::missing;
+use crate::protected;
 use crate::sync::{self, Scope, SyncState};
+use crate::threads::{self, MailNames};
 
 const TABLE: &str = "messages";
 
@@ -49,7 +51,8 @@ pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.account_id, m.folder_id, m.ser
      m.conversation_id, m.from_name, m.from_address, m.sender_name, m.sender_address, m.subject, \
      m.preview, m.received_at, m.sent_at, m.is_read, m.is_draft, m.flag, m.importance, \
      m.has_attachments, m.meeting, m.classification, m.size, m.flag_start, m.flag_due, \
-     m.stands_at, m.arrived_at";
+     m.stands_at, m.arrived_at, m.protection, \
+     EXISTS (SELECT 1 FROM opened_messages o WHERE o.message_id = m.id AND o.subject IS NOT NULL)";
 
 /// One change in a page of a folder's message delta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,9 +60,9 @@ pub enum MessageChange {
     /// The message is new in the folder, or changed: it is written as given (and moved here if
     /// the account held it in another folder).
     Upsert(RemoteMessage),
-    /// As [`Self::Upsert`], from a server that gives a message another id when it is moved: with the `Message-ID`, by which it is
-    /// found again.
-    UpsertNamed(RemoteMessage, Option<InternetId>),
+    /// As [`Self::Upsert`], from a server that gives a message another id when it is moved, or does not say which conversation it is of: with the
+    /// ids it carries, by which it is found again and joined to the others.
+    UpsertNamed(RemoteMessage, MailNames),
     /// The message changed: the fields the patch carries are written over the stored ones. Only
     /// for a message stored in this folder. Any other is skipped ([`MessagesApplied::skipped`]):
     /// a patch is never a whole message, and it does not move one either, because what changed
@@ -102,7 +105,8 @@ pub struct MessagesApplied {
     pub changed: Vec<MessageId>,
     /// Messages removed from the folder, by the page or by the end of a full pass.
     pub removed: Vec<MessageId>,
-    /// Other folders that lost messages to this one (moved on the server).
+    /// Other folders whose lists show something else: they lost messages to this one (moved on the server), or messages in them are of another
+    /// conversation since one came that answers them.
     pub moved_from: Vec<FolderId>,
     /// Updates of messages the account does not hold, which were skipped.
     pub skipped: usize,
@@ -242,6 +246,8 @@ pub(crate) struct RawRow {
     flag_due: Option<i64>,
     stands_at: Option<i64>,
     arrived_at: Option<i64>,
+    protection: Option<i64>,
+    hides_subject: bool,
 }
 
 impl RawRow {
@@ -273,6 +279,8 @@ impl RawRow {
             flag_due: row.get(22)?,
             stands_at: row.get(23)?,
             arrived_at: row.get(24)?,
+            protection: row.get(25)?,
+            hides_subject: row.get(26)?,
         })
     }
 
@@ -297,6 +305,12 @@ impl RawRow {
             })),
             _ => Err(invalid(column)),
         };
+        let protection = self
+            .protection
+            .map(|value| protected::from_column(value).ok_or_else(|| invalid("protection")))
+            .transpose()?;
+        // What a server makes a preview of is the closed form.
+        let is_closed = protection == Some(MessageProtection::Encrypted);
         Ok(MessageSummary {
             id: MessageId::from_raw(self.id).ok_or_else(|| invalid("id"))?,
             account: self
@@ -315,7 +329,7 @@ impl RawRow {
             to,
             to_count,
             subject: Subject::new(&self.subject),
-            preview: Preview::new(&self.preview),
+            preview: Preview::new(if is_closed { "" } else { &self.preview }),
             received_at: Timestamp::from_unix_millis(self.arrived_at.unwrap_or(self.received_at)),
             sent_at: self.sent_at.map(Timestamp::from_unix_millis),
             read: bool_from_column(self.is_read).ok_or_else(|| invalid("is_read"))?,
@@ -344,6 +358,8 @@ impl RawRow {
             },
             snoozed_until: None,
             woken_at: self.stands_at.map(Timestamp::from_unix_millis),
+            protection,
+            hides_subject: self.hides_subject,
         })
     }
 }
@@ -551,6 +567,7 @@ pub(crate) fn as_the_server_has_it(db: Db<'_>, id: i64) -> Result<Option<AtServe
         meeting: stored.meeting,
         classification: stored.classification,
         size: stored.size,
+        protection: None,
     };
     Ok(Some(AtServer {
         message,
@@ -688,14 +705,14 @@ pub(crate) fn apply(
     for change in page.changes {
         match change {
             change @ (MessageChange::Upsert(_) | MessageChange::UpsertNamed(..)) => {
-                let (message, internet_id) = match change {
-                    MessageChange::UpsertNamed(message, internet_id) => (message, internet_id),
-                    MessageChange::Upsert(message) => (message, None),
+                let (message, names) = match change {
+                    MessageChange::UpsertNamed(message, names) => (message, names),
+                    MessageChange::Upsert(message) => (message, MailNames::default()),
                     _ => continue,
                 };
-                let internet_id = internet_id.as_ref();
                 let db = Db::new(&transaction, path);
-                let written = write_whole(db, &account, &folder, &message, internet_id, pass)?;
+                let (written, joined) = write_whole(db, &account, &folder, &message, &names, pass)?;
+                moved_from.extend(joined);
                 if let Written::Changed(id, _) = &written {
                     overlay::stays(db, id.raw(), folder_id.raw())?;
                 }
@@ -745,6 +762,7 @@ pub(crate) fn apply(
     }
     if applied.completed_full_pass {
         applied.removed.extend(end_full_pass(db, folder_id, pass)?);
+        threads::sweep(db, &account, folder_id)?;
     }
     applied.asks = overlay::asks(db)?;
     moved_from.remove(&folder_id);
@@ -791,31 +809,31 @@ fn update(
     Ok(Some(written))
 }
 
-/// Writes a message a page of `folder` has whole, with its `Message-ID` when the server said it.
+/// Writes a message a page of `folder` has whole, with the ids it carries when the server said them. Answers too in which folders messages are of
+/// another conversation since.
 pub(crate) fn write_whole<'a>(
     db: Db<'_>,
     account: &str,
     at: impl Into<At<'a>>,
     message: &RemoteMessage,
-    internet_id: Option<&InternetId>,
+    names: &MailNames,
     pass: i64,
-) -> Result<Written, StoreError> {
+) -> Result<(Written, BTreeSet<FolderId>), StoreError> {
     let at = at.into();
     missing::forget(db.connection, db.path, at.folder.id, &message.server_id)?;
     let written = upsert(db.connection, db.path, account, at, message, pass)?;
-    if let (Written::Added(id) | Written::Changed(id, _), Some(internet_id)) =
-        (&written, internet_id)
-    {
-        db.run(
-            "UPDATE messages SET internet_id = ?2 WHERE id = ?1 AND internet_id IS NOT ?2",
-            params![id.raw(), internet_id.as_str()],
-        )?;
+    let mut joined = BTreeSet::new();
+    if let Written::Added(id) | Written::Changed(id, _) = &written {
+        threads::note(db, id.raw(), names)?;
+        if message.conversation.is_none() {
+            joined = threads::join(db, account, id.raw())?;
+        }
     }
     if let Written::Added(id) = &written {
         snooze::claim(db, id.raw())?;
         crate::rules::note_new(db, at.folder, *id)?;
     }
-    Ok(written)
+    Ok((written, joined))
 }
 
 /// A full pass of `folder` ended: what it did not see is not there any more. A message the user is
@@ -920,23 +938,25 @@ pub(crate) fn write_correspondent(db: Db<'_>, id: i64) -> Result<(), StoreError>
     Ok(())
 }
 
-/// Writes a message over its row; the values of [`INSERT_ROW`] in the same order.
-const UPDATE_ROW: &str = "UPDATE messages SET folder_id = ?2, conversation_id = ?4, from_name = ?5, \
+/// Writes a message over its row; the values of [`INSERT_ROW`] in the same order. A server that does not say the conversation takes none away.
+const UPDATE_ROW: &str = "UPDATE messages SET folder_id = ?2, \
+     conversation_id = coalesce(?4, conversation_id), from_name = ?5, \
      from_address = ?6, sender_name = ?7, sender_address = ?8, subject = ?9, \
      preview = ?10, correspondent_key = ?11, subject_key = ?12, \
      received_at = coalesce(stands_at, ?13), \
      arrived_at = CASE WHEN stands_at IS NULL THEN NULL ELSE ?13 END, \
      sent_at = ?14, is_read = ?15, is_draft = ?16, flag = ?17, importance = ?18, \
      has_attachments = ?19, meeting = coalesce(?20, meeting), classification = ?21, size = ?22, \
-     sync_mark = ?23, flag_start = ?24, flag_due = ?25, places = ?26 WHERE account_id = ?1 AND server_id = ?3";
+     sync_mark = ?23, flag_start = ?24, flag_due = ?25, places = ?26, \
+     protection = coalesce(protection, ?27) WHERE account_id = ?1 AND server_id = ?3";
 
 const INSERT_ROW: &str = "INSERT INTO messages (account_id, folder_id, server_id, conversation_id, \
      from_name, from_address, sender_name, sender_address, subject, preview, \
      correspondent_key, subject_key, received_at, sent_at, is_read, is_draft, flag, \
      importance, has_attachments, meeting, classification, size, sync_mark, \
-     flag_start, flag_due, places) \
+     flag_start, flag_due, places, protection) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26) RETURNING id";
+     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27) RETURNING id";
 
 /// Writes `message` of the account keyed `account`, as of full pass `pass`: the server has it there (`at`).
 pub(crate) fn upsert<'a>(
@@ -1014,6 +1034,7 @@ pub(crate) fn upsert<'a>(
         shown.flag.start,
         shown.flag.due,
         shown.labels.map(|labels| labels.places.bits()),
+        message.protection.map(protected::to_column),
     ];
     let written = if let Some((id, old_folder)) = existing {
         connection

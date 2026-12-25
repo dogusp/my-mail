@@ -20,7 +20,7 @@ mod view;
 use my_mail_gmail::GmailConfig;
 use my_mail_graph::{AccessTokens, GraphConfig};
 use my_mail_imap::ImapServer;
-use my_mail_model::{AccountId, DavServer, EmailAddress, FolderRole};
+use my_mail_model::{AccountId, DavServer, EmailAddress, FolderRole, ServerId};
 use my_mail_net::TlsClient;
 use my_mail_provider::gmail::AnyTokens;
 use my_mail_provider::imap::AnyCredentials;
@@ -31,8 +31,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub use actions::{
     AccountCategories, ActionCommand, ActionDone, ActionEvent, ActionFailed, ActionUndone,
-    Category, CategoryProblem, FolderProblem, NamedFolder, Question, QuestionId, QuestionKind,
-    Selection, SelectionFacts, UndoHistory, WaitingChanges,
+    Category, CategoryProblem, FolderProblem, MOST_DRAGGED, NamedFolder, Question, QuestionId,
+    QuestionKind, Selection, SelectionFacts, UndoHistory, WaitingChanges,
 };
 pub use view::{
     AccountFolders, AccountSync, ConversationAnswer, FavouriteFolder, Favourites, FolderRow,
@@ -43,6 +43,7 @@ pub use view::{
 use crate::Event;
 use crate::accounts::tokens::{Mailboxes, Reached};
 use crate::calendar::clients::{CalendarsAt, NoCalendars};
+use crate::contacts::clients::{ContactsAt, NoContacts};
 use crate::driver::Work;
 use crate::event::EventSink;
 use crate::notify;
@@ -107,7 +108,7 @@ pub(crate) trait Mailbox: AccessTokens + Clone {
         At::Microsoft
     }
 
-    /// The outgoing server by which mails leave the account; `None` where the provider itself is told to send, or for as long as nobody
+    /// The outgoing server by which mails leave the account; `None` where the provider itself is told to send (Microsoft, Gmail), or for as long as nobody
     /// knows where that server is.
     fn outgoing(&self) -> Option<Post> {
         None
@@ -128,6 +129,14 @@ pub(crate) trait Mailbox: AccessTokens + Clone {
         _server: Option<&DavServer>,
     ) -> impl Future<Output = Result<CalendarsAt, NoCalendars>> + Send {
         std::future::ready(Ok(CalendarsAt::Microsoft))
+    }
+
+    /// Where the account's contacts are, with what signs in there. `server` is the one beside its mail server, if it has one.
+    fn contacts_at(
+        &self,
+        _server: Option<&DavServer>,
+    ) -> impl Future<Output = Result<ContactsAt, NoContacts>> + Send {
+        std::future::ready(Ok(ContactsAt::Microsoft))
     }
 }
 
@@ -159,11 +168,6 @@ impl At {
     pub(crate) const fn is_microsoft(&self) -> bool {
         matches!(self, Self::Microsoft)
     }
-
-    /// Whether my-mail knows a way to send from there. One that is only out of reach has one.
-    pub(crate) const fn can_send(&self) -> bool {
-        !matches!(self, Self::Gmail(..))
-    }
 }
 
 /// What the hub is told.
@@ -175,6 +179,11 @@ pub(crate) enum Input {
     Wrote {
         account: AccountId,
         roles: &'static [FolderRole],
+    },
+    /// Old mail came into these folders of the account, which may be new.
+    Imported {
+        account: AccountId,
+        folders: Vec<ServerId>,
     },
     /// The writing hub hid or brought back messages here.
     Touched(Touched),
@@ -275,6 +284,10 @@ fn without_mail(command: &ActionCommand) -> Option<ActionEvent> {
             request: *request,
             facts: SelectionFacts::default(),
         },
+        ActionCommand::NameMessages { request, .. } => ActionEvent::MessagesNamed {
+            request: *request,
+            messages: Vec::new(),
+        },
         ActionCommand::CreateFolder { request, .. }
         | ActionCommand::RenameFolder { request, .. }
         | ActionCommand::MoveFolder { request, .. } => ActionEvent::FolderAnswer {
@@ -294,4 +307,4 @@ fn without_mail(command: &ActionCommand) -> Option<ActionEvent> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

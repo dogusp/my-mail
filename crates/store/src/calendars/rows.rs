@@ -25,6 +25,7 @@ pub(crate) const OWN: i64 = 1 << 4;
 pub(crate) const CANCELLED: i64 = 1 << 5;
 pub(crate) const TENTATIVE: i64 = 1 << 6;
 pub(crate) const WANTS_ANSWER: i64 = 1 << 7;
+pub(crate) const CAN_JOIN: i64 = 1 << 8;
 
 pub(crate) fn calendar_id(db: Db<'_>, raw: i64) -> Result<CalendarId, StoreError> {
     CalendarId::from_raw(raw).ok_or_else(|| db.invalid("calendars", "id"))
@@ -105,6 +106,7 @@ pub(crate) fn signs(event: &EventRecord) -> i64 {
         (!matches!(event.kind, EventKind::Single), REPEATS),
         (event.has_people(), PEOPLE),
         (event.online != Online::No, ONLINE),
+        (event.online.join_link().is_some(), CAN_JOIN),
         (event.has_files, FILES),
         (event.is_own, OWN),
         (event.is_cancelled, CANCELLED),

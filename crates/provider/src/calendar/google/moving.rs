@@ -52,7 +52,7 @@ const KNOWN: [&str; 28] = [
 ];
 
 /// What of an event has no word here, by Google's names.
-fn other(record: &Record) -> Vec<String> {
+pub(super) fn other(record: &Record) -> Vec<String> {
     let stored: Option<serde_json::Value> = serde_json::from_str(&record.to_stored()).ok();
     let said = stored.as_ref().and_then(|stored| stored.get("event"));
     let said = said.and_then(serde_json::Value::as_object);
@@ -81,7 +81,7 @@ fn other(record: &Record) -> Vec<String> {
 /// The most of a place that is read ([`my_mail_google`] cuts there): one that long can be longer.
 const LONGEST_PLACE: usize = 1_023;
 
-fn lengths(record: &Record) -> [(EventField, usize, usize); 2] {
+pub(super) fn lengths(record: &Record) -> [(EventField, usize, usize); 2] {
     let length = |text: &str| text.chars().count();
     [
         (EventField::Title, length(&record.title), MAX_SUBJECT_CHARS),

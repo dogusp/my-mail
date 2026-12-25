@@ -17,8 +17,8 @@
 use std::path::Path;
 
 use my_mail_model::{
-    AccountId, DeltaCursor, Folder, FolderId, FolderName, FolderRole, RemoteFolder, ServerId,
-    Timestamp, Whereabouts,
+    AccountId, CategoryName, DeltaCursor, Folder, FolderId, FolderName, FolderRole, RemoteFolder,
+    ServerId, Timestamp, Whereabouts,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tracing::debug;
@@ -28,7 +28,7 @@ use crate::actions::labels::Shown;
 use crate::actions::{Touched, organise, pace};
 use crate::db::Db;
 use crate::sync::{self, Scope, SyncState};
-use crate::{ids, roles};
+use crate::{ids, own_client, roles};
 
 const TABLE: &str = "folders";
 
@@ -46,6 +46,9 @@ pub enum FolderChange {
     /// The folder is gone (deleted, or no longer visible): it is removed with its subfolders
     /// and their messages.
     Remove(ServerId),
+    /// The folder is gone from the list and its mail is not: the account is followed by its labels from now on, and the folder is the label of this
+    /// name. As [`Self::Remove`], but what the user did there goes on.
+    BecameLabel(ServerId, CategoryName),
 }
 
 /// A page of an account's folder delta, in the server's order.
@@ -293,6 +296,8 @@ pub(crate) fn apply(
     let state = sync::begin_page(&transaction, path, Scope::FolderList, &key)?;
     let mut applied = FoldersApplied::default();
     let mut removals = Vec::new();
+    let mut labels = Vec::new();
+    let mut all_mail = None;
     if !matches!(state.state.cursor, Some(DeltaCursor::Next(_))) {
         // This round began after they were said to be gone.
         Db::new(&transaction, path).run(
@@ -306,12 +311,16 @@ pub(crate) fn apply(
                 let (folder, address) = match change {
                     FolderChange::UpsertAt(folder, address) => (folder, Some(address)),
                     FolderChange::Upsert(folder) => (folder, None),
-                    FolderChange::Remove(_) => continue,
+                    FolderChange::Remove(_) | FolderChange::BecameLabel(..) => continue,
                 };
+                let is_archive = folder.role == FolderRole::Archive;
                 let (id, added) = upsert(&transaction, path, &key, &folder, state.pass)?;
                 if let Some(address) = address {
                     let db = Db::new(&transaction, path);
                     ids::write_address(db, &key, folder.server_id.as_str(), &address)?;
+                }
+                if is_archive {
+                    all_mail = Some(id.raw());
                 }
                 if added {
                     applied.added.push(id);
@@ -320,9 +329,14 @@ pub(crate) fn apply(
                 }
             }
             FolderChange::Remove(server_id) => removals.push(server_id),
+            FolderChange::BecameLabel(server_id, label) => {
+                removals.push(server_id.clone());
+                labels.push((server_id, label));
+            }
         }
     }
     let db = Db::new(&transaction, path);
+    own_client::folders_became_labels(db, &key, &labels, all_mail, now, &mut applied.touched)?;
     let is_last = matches!(page.cursor, DeltaCursor::Done(_));
     take_leave(db, &key, &removals, is_last, now, &mut applied)?;
     let (pass, was_full_pass) = (state.pass, state.state.full_pass);
@@ -428,6 +442,15 @@ fn remove(
         }
     }
     Ok(())
+}
+
+/// Writes one folder of the server's list outside of a page. Answers its number.
+pub(crate) fn write_one(
+    db: Db<'_>,
+    account: &str,
+    folder: &RemoteFolder,
+) -> Result<i64, StoreError> {
+    upsert(db.connection, db.path, account, folder, 0).map(|(id, _)| id.raw())
 }
 
 /// Writes `folder` into the account keyed `account`, and returns its id and whether it is new.

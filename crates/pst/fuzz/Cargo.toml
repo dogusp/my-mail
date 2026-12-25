@@ -4,7 +4,8 @@
 #   cargo +nightly fuzz run pst_message -- -max_total_time=120 -max_len=600
 #
 # (run from crates/pst; see the `testing` skill). `pst_open` takes the bytes of a file, and needs the seeds that
-# `cargo +nightly run --bin seeds` writes; the others change a file that the tests' own writer makes.
+# `cargo +nightly run --bin seeds` writes; those for `pst_item` it writes too. The others change a file that the
+# tests' own writer makes.
 
 [package]
 name = "my-mail-pst-fuzz"
@@ -20,6 +21,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 # The writer of the test files packs blocks with it.
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+my-mail-ical = { path = "../../ical" }
 my-mail-mime = { path = "../../mime" }
 my-mail-pst = { path = ".." }
 
@@ -44,6 +46,13 @@ bench = false
 [[bin]]
 name = "pst_message"
 path = "fuzz_targets/pst_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pst_item"
+path = "fuzz_targets/pst_item.rs"
 test = false
 doc = false
 bench = false

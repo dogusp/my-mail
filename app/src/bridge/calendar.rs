@@ -7,11 +7,17 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{
     QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QStringList, QVariant, QVector,
 };
-use my_mail_core::calendar::{By, CalendarCommand, CalendarEvent, Wall};
-use my_mail_core::{Command, Day, Event, Timestamp};
+use my_mail_core::calendar::{Act, By, CalendarChange, CalendarCommand, Key, Wall};
+use my_mail_core::{CalendarId, Command, Day, Event, SettingChange, Timestamp};
 
+use super::calendar_change_text::Doing;
 use super::calendar_rows::{DayFace, Piece};
-use super::calendar_view::{Bar, CalendarLogic, Effect, Face};
+use super::calendar_search::qobject::CalendarSearch;
+use super::calendar_view::editing::{Line, NewEvent};
+use super::calendar_view::{Bar, BarAction, CalendarLogic, Effect, Face};
+use super::event_desk::Opening;
+use super::event_forms;
+use super::event_windows;
 use super::hub;
 use super::list_rows::{Step, plan};
 use super::sign_in::send;
@@ -63,6 +69,7 @@ pub mod qobject {
         #[qproperty(QVariant, days, READ, NOTIFY)]
         #[qproperty(QStringList, weeks, READ, NOTIFY)]
         #[qproperty(QStringList, hours, READ, NOTIFY)]
+        #[qproperty(bool, week_numbers, READ, NOTIFY)]
         #[qproperty(QStringList, second_hours, READ, NOTIFY)]
         #[qproperty(QString, zone_here, READ, NOTIFY)]
         #[qproperty(QString, zone_there, READ, NOTIFY)]
@@ -84,6 +91,13 @@ pub mod qobject {
         #[qproperty(QString, widest_time, READ, NOTIFY)]
         #[qproperty(bool, marks, READ, NOTIFY)]
         #[qproperty(QVariant, bars, READ, NOTIFY)]
+        #[qproperty(bool, dragging, READ, NOTIFY)]
+        #[qproperty(QString, drag_day_text, READ, NOTIFY)]
+        #[qproperty(QString, drag_time_text, READ, NOTIFY)]
+        #[qproperty(i32, edit_row, READ, NOTIFY)]
+        #[qproperty(QString, edit_text, READ, NOTIFY)]
+        #[qproperty(QString, edit_problem, READ, NOTIFY)]
+        #[qproperty(QVariant, menu, READ, NOTIFY)]
         type CalendarView = super::CalendarViewRust;
 
         /// Somebody sees the calendar, or no longer does.
@@ -120,6 +134,10 @@ pub mod qobject {
         /// Taller (1) or lower (-1) hours.
         #[qinvokable]
         fn taller_hours(self: Pin<&mut CalendarView>, step: i32);
+
+        /// Whether the numbers of the weeks are shown.
+        #[qinvokable]
+        fn set_week_numbers(self: &CalendarView, on: bool);
 
         /// The next stop of the keys; `screen` is how many minutes of the day are on it.
         #[qinvokable]
@@ -185,6 +203,87 @@ pub mod qobject {
         /// Where it ends.
         #[qinvokable]
         fn bottom_at(self: &CalendarView, row: i32) -> i32;
+
+        /// `Ctrl+N`: a new event at the time that is chosen, or at the next full hour.
+        #[qinvokable]
+        fn new_event(self: Pin<&mut CalendarView>);
+
+        /// `Ctrl+Shift+Q`: the form of a meeting at that time, which begins in its people.
+        #[qinvokable]
+        fn new_meeting(self: Pin<&mut CalendarView>);
+
+        /// A double click on an event, and `Ctrl+O`.
+        #[qinvokable]
+        fn open_window(self: Pin<&mut CalendarView>, row: i32);
+
+        /// A letter or a digit begins an event; false for every other key.
+        #[qinvokable]
+        fn type_title(self: Pin<&mut CalendarView>, text: &QString) -> bool;
+
+        /// The title of the chosen event is typed over it.
+        #[qinvokable]
+        fn rename(self: Pin<&mut CalendarView>);
+
+        /// This is its title now.
+        #[qinvokable]
+        fn accept_title(self: Pin<&mut CalendarView>, text: &QString);
+
+        /// It stays as it was.
+        #[qinvokable]
+        fn cancel_title(self: Pin<&mut CalendarView>);
+
+        /// `Delete`.
+        #[qinvokable]
+        fn delete_chosen(self: Pin<&mut CalendarView>);
+
+        /// "Move to a calendar…".
+        #[qinvokable]
+        fn move_to_calendar(self: Pin<&mut CalendarView>);
+
+        /// Fills `menu` for a piece, or for the free time that is chosen with -1.
+        #[qinvokable]
+        fn open_menu(self: Pin<&mut CalendarView>, row: i32);
+
+        /// A line of it was chosen.
+        #[qinvokable]
+        fn run_menu(self: Pin<&mut CalendarView>, id: &QString);
+
+        /// The pointer takes an event, or its lower edge, at a time of a day.
+        #[qinvokable]
+        fn grab(self: Pin<&mut CalendarView>, row: i32, day: i32, minute: i32, at_end: bool);
+
+        /// It is there now; `fine` in steps of five minutes.
+        #[qinvokable]
+        fn drag_to(self: Pin<&mut CalendarView>, day: i32, minute: i32, fine: bool);
+
+        /// What is held is put down where it is.
+        #[qinvokable]
+        #[cxx_name = "drop"]
+        fn drop_held(self: Pin<&mut CalendarView>);
+
+        /// It goes back to its place.
+        #[qinvokable]
+        fn put_back(self: Pin<&mut CalendarView>);
+
+        /// It is put down on a calendar of the left pane.
+        #[qinvokable]
+        fn drop_on_calendar(self: Pin<&mut CalendarView>, id: &QString);
+
+        /// A key moves the chosen event: `earlier`, `later`, `day-before` or `day-after`.
+        #[qinvokable]
+        fn nudge(self: Pin<&mut CalendarView>, what: &QString);
+
+        /// The quick look at the event of this piece.
+        #[qsignal]
+        fn look_requested(self: Pin<&mut CalendarView>, row: i32);
+
+        /// The calendars the chosen event can go to.
+        #[qsignal]
+        fn target_requested(self: Pin<&mut CalendarView>);
+
+        /// The panel of a new event, beside this piece.
+        #[qsignal]
+        fn quick_requested(self: Pin<&mut CalendarView>, row: i32);
 
         /// The keys came to another place.
         #[qsignal]
@@ -330,8 +429,8 @@ pub(super) fn cell(piece: &Piece, role: &str) -> QVariant {
         "current" => is(piece.current),
         "moreText" => text(&piece.more),
         "spokenName" => text(&piece.spoken),
-        // The core moves no events yet: none is held, and none can be.
-        "held" | "movable" => text(""),
+        "held" => text(piece.held),
+        "movable" => text(piece.movable),
         _ => QVariant::default(),
     }
 }
@@ -361,23 +460,60 @@ fn days_value(days: &[DayFace]) -> QVariant {
 
 fn bars_value(bars: &[Bar]) -> QVariant {
     list(bars.iter().map(|bar| {
+        let actions = bar.actions.iter().map(|action| {
+            object([
+                ("id", text(action.id())),
+                ("text", text(action.text())),
+                ("kind", text(action.kind())),
+                ("opens", QVariant::from(&(*action == BarAction::ShowWhich))),
+            ])
+        });
         object([
             ("id", text(&bar.id)),
-            ("icon", text("warning")),
+            ("icon", text(bar.icon)),
             ("text", text(&bar.text)),
-            (
-                "actions",
-                list([object([
-                    ("id", text("sign-in")),
-                    ("text", text("Sign in")),
-                    ("kind", text("secondary")),
-                ])]),
-            ),
+            ("actions", list(actions)),
         ])
     }))
 }
 
+/// The lines of a menu, as `Menu` draws them.
+pub(super) fn menu_value(lines: &[Line]) -> QVariant {
+    list(lines.iter().map(|line| {
+        menu_line(
+            line.id,
+            line.text,
+            "",
+            line.keys,
+            line.group,
+            line.destructive,
+        )
+    }))
+}
+
+/// A line of a menu, with words under it or none.
+pub(super) fn menu_line(
+    id: &str,
+    words: &str,
+    below: &str,
+    keys: &str,
+    group: &str,
+    destructive: bool,
+) -> QVariant {
+    object([
+        ("command", text(id)),
+        ("text", text(words)),
+        ("below", text(below)),
+        ("keys", text(keys)),
+        ("icon", text("")),
+        ("destructive", QVariant::from(&destructive)),
+        ("group", text(group)),
+        ("available", QVariant::from(&true)),
+    ])
+}
+
 /// The Rust side of `CalendarView`.
+#[allow(clippy::struct_excessive_bools)] // The QML properties.
 pub struct CalendarViewRust {
     state: QString,
     page_title: QString,
@@ -389,6 +525,7 @@ pub struct CalendarViewRust {
     days: QVariant,
     weeks: QStringList,
     hours: QStringList,
+    week_numbers: bool,
     second_hours: QStringList,
     zone_here: QString,
     zone_there: QString,
@@ -410,6 +547,13 @@ pub struct CalendarViewRust {
     widest_time: QString,
     marks: bool,
     bars: QVariant,
+    dragging: bool,
+    drag_day_text: QString,
+    drag_time_text: QString,
+    edit_row: i32,
+    edit_text: QString,
+    edit_problem: QString,
+    menu: QVariant,
     /// The pieces as Qt knows them.
     rows: Vec<Piece>,
     face: Face,
@@ -431,6 +575,7 @@ impl Default for CalendarViewRust {
             days: days_value(&[]),
             weeks: QStringList::default(),
             hours: face.hours.to_qt(),
+            week_numbers: false,
             second_hours: QStringList::default(),
             zone_here: QString::default(),
             zone_there: QString::default(),
@@ -452,6 +597,13 @@ impl Default for CalendarViewRust {
             widest_time: QString::from(face.widest_time),
             marks: false,
             bars: bars_value(&[]),
+            dragging: false,
+            drag_day_text: QString::default(),
+            drag_time_text: QString::default(),
+            edit_row: -1,
+            edit_text: QString::default(),
+            edit_problem: QString::default(),
+            menu: menu_value(&[]),
             rows: Vec::new(),
             face,
             logic,
@@ -468,15 +620,7 @@ impl cxx_qt::Initialize for qobject::CalendarView {
             return;
         };
         context.dispatcher.attach(Box::new(move |event: &Event| {
-            if !matches!(
-                event,
-                Event::Accounts(_)
-                    | Event::Calendar(
-                        CalendarEvent::Shown(_)
-                            | CalendarEvent::Chosen(_)
-                            | CalendarEvent::Calendars(_)
-                    )
-            ) {
+            if !CalendarLogic::wants(event) {
                 return Delivery::Delivered;
             }
             let event = event.clone();
@@ -491,6 +635,8 @@ impl cxx_qt::Initialize for qobject::CalendarView {
             }
         }));
         send(Command::QueryAccounts);
+        // What was left at the last end may have been said before this was there.
+        send(Command::Calendar(CalendarCommand::TellAfter));
     }
 }
 
@@ -508,6 +654,19 @@ macro_rules! show {
             tell($view.as_mut());
         }
     }};
+}
+
+/// Shows an event the user came to from outside of the calendar: the card, or a reminder.
+pub(crate) fn show_event(key: Key, day: Option<Day>) {
+    match (key, day) {
+        (Key::Old(event), _) => {
+            hub::calendar_view(qobject::CalendarView::show_agenda);
+            hub::agenda(move |agenda| agenda.open_at(&event));
+        }
+        (key, Some(day)) => hub::calendar_view(move |view| view.show_chosen(key, day)),
+        (_, None) => hub::calendar_view(qobject::CalendarView::show_agenda),
+    }
+    hub::run_command("show-calendar");
 }
 
 impl qobject::CalendarView {
@@ -555,7 +714,28 @@ impl qobject::CalendarView {
                     let row = if at_piece { self.current_row } else { -1 };
                     self.as_mut().day_list_requested(row);
                 }
+                // What was written and not sent is written on.
+                Effect::Look(Key::Draft(draft), _) => event_forms::open(Opening::Resume(draft)),
+                Effect::Look(key, row) => {
+                    hub::event_details(move |details| details.look(key));
+                    self.as_mut().look_requested(row);
+                }
+                Effect::Window(key) => event_windows::open(key),
+                Effect::Act(act, about) => {
+                    hub::calendar_question(move |question| question.ask(act, about));
+                }
+                Effect::Quick(time, typed) => {
+                    hub::quick_event(move |quick| quick.begin(time, &typed));
+                }
+                Effect::Form(how) => event_forms::open(how),
+                Effect::ChooseCalendar(key, calendar) => {
+                    hub::calendar_target(move |target| target.expect(key, calendar, None));
+                    self.as_mut().target_requested();
+                }
                 Effect::Tell(notice) => hub::tell(notice),
+                Effect::ShowWhat(id) => hub::calendar_question(move |question| {
+                    question.with(|logic| logic.show_since(id));
+                }),
                 Effect::SignIn(account) => hub::sign_in_again(account),
                 Effect::AddAccount => self.as_mut().account_wanted(),
             }
@@ -574,6 +754,7 @@ impl qobject::CalendarView {
         show!(self, before, next, {
             days of days => days_changed = days_value(&next.days),
             weeks of weeks => weeks_changed = next.weeks.to_qt(),
+            week_numbers of week_numbers => week_numbers_changed = next.week_numbers,
             hours of hours => hours_changed = next.hours.to_qt(),
             second_hours of second_hours => second_hours_changed = next.second_hours.to_qt(),
             zone_here of zone_here => zone_here_changed = QString::from(&next.zone_here),
@@ -595,6 +776,12 @@ impl qobject::CalendarView {
             widest_time of widest_time => widest_time_changed = QString::from(next.widest_time),
             marks of marks => marks_changed = next.marks,
             bars of bars => bars_changed = bars_value(&next.bars),
+            drag_day_text of edit => drag_day_text_changed = QString::from(&next.edit.day),
+            drag_time_text of edit => drag_time_text_changed = QString::from(&next.edit.time),
+            dragging of edit => dragging_changed = next.edit.dragging,
+            edit_text of edit => edit_text_changed = QString::from(&next.edit.text),
+            edit_problem of edit => edit_problem_changed = QString::from(next.edit.problem),
+            edit_row of edit => edit_row_changed = next.edit.row.map_or(-1, qt_index),
             title_text of title => title_text_changed = QString::from(&next.title),
             week_text of week => week_text_changed = QString::from(&next.week),
             page_title of page_title => page_title_changed = QString::from(next.page_title),
@@ -676,18 +863,29 @@ impl qobject::CalendarView {
         self.with(CalendarLogic::lay_out);
     }
 
+    /// Goes elsewhere in the calendar: what was searched for gives way to it (DESIGN §3.30).
+    fn leave_for(self: Pin<&mut Self>, call: impl FnOnce(&mut CalendarLogic)) {
+        hub::calendar_search(CalendarSearch::close);
+        self.act(call);
+    }
+
     /// Another day was named, or the list of a day leads to it.
     pub(crate) fn go_to(self: Pin<&mut Self>, day: Day) {
-        self.act(|logic| logic.go_to(day));
+        self.leave_for(|logic| logic.go_to(day));
     }
 
     pub(crate) fn show_day(self: Pin<&mut Self>, day: Day) {
-        self.act(|logic| logic.show_day(day));
+        self.leave_for(|logic| logic.show_day(day));
     }
 
     /// The card leads to the agenda.
     pub(crate) fn show_agenda(self: Pin<&mut Self>) {
-        self.act(|logic| logic.show_view("agenda"));
+        self.leave_for(|logic| logic.show_view("agenda"));
+    }
+
+    /// Shows an event on its day, chosen.
+    fn show_chosen(self: Pin<&mut Self>, key: Key, day: Day) {
+        self.leave_for(move |logic| logic.show_chosen(key, day));
     }
 
     /// The list of a day was closed.
@@ -697,6 +895,10 @@ impl qobject::CalendarView {
 
     fn set_shown(self: Pin<&mut Self>, shown: bool) {
         self.act(|logic| logic.set_shown(shown));
+        if !shown {
+            hub::calendar_search(CalendarSearch::close);
+        }
+        hub::status(move |status| status.show_calendar(shown));
         hub::agenda(move |agenda| agenda.calendar_open(shown));
     }
 
@@ -709,11 +911,11 @@ impl qobject::CalendarView {
 
     fn show_view(self: Pin<&mut Self>, view: &QString) {
         let view = view.to_string();
-        self.act(|logic| logic.show_view(&view));
+        self.leave_for(|logic| logic.show_view(&view));
     }
 
     fn go(self: Pin<&mut Self>, step: i32) {
-        self.act(|logic| logic.go(step, By::View));
+        self.leave_for(|logic| logic.go(step, By::View));
     }
 
     fn go_by(self: Pin<&mut Self>, what: &QString, step: i32) {
@@ -722,11 +924,11 @@ impl qobject::CalendarView {
         } else {
             By::Week
         };
-        self.act(|logic| logic.go(step, by));
+        self.leave_for(|logic| logic.go(step, by));
     }
 
     fn go_today(self: Pin<&mut Self>) {
-        self.act(CalendarLogic::go_today);
+        self.leave_for(CalendarLogic::go_today);
     }
 
     fn taller_hours(self: Pin<&mut Self>, step: i32) {
@@ -735,13 +937,18 @@ impl qobject::CalendarView {
         });
     }
 
+    /// The core shows the view anew with them.
+    fn set_week_numbers(&self, on: bool) {
+        hub::change_setting(SettingChange::Calendar(CalendarChange::WeekNumbers(on)));
+    }
+
     fn move_keys(self: Pin<&mut Self>, direction: &QString, screen: i32) {
         let direction = direction.to_string();
         self.act(|logic| logic.press(&direction, screen));
     }
 
     fn stretch(self: Pin<&mut Self>, step: i32) {
-        self.act(|logic| logic.stretch(step));
+        self.with(|logic, calendar, wall| logic.stretch(step, calendar, wall));
     }
 
     fn open(self: Pin<&mut Self>, row: i32) {
@@ -751,7 +958,7 @@ impl qobject::CalendarView {
     }
 
     fn open_chosen(self: Pin<&mut Self>) {
-        self.act(CalendarLogic::open_chosen);
+        self.with(CalendarLogic::open_chosen);
     }
 
     fn press_time(self: Pin<&mut Self>, day: i32, minute: i32) {
@@ -763,11 +970,128 @@ impl qobject::CalendarView {
     }
 
     fn release_time(self: Pin<&mut Self>) {
-        self.act(CalendarLogic::release_time);
+        self.with(CalendarLogic::release_time);
     }
 
     fn let_go_time(self: Pin<&mut Self>) {
-        self.act(CalendarLogic::release_time);
+        self.act(CalendarLogic::let_go_time);
+    }
+
+    /// Does something that shows in the pieces.
+    fn edit(self: Pin<&mut Self>, call: impl FnOnce(&mut CalendarLogic, &Calendar, &Wall)) {
+        self.with(|logic, calendar, wall| {
+            call(logic, calendar, wall);
+            logic.lay_out(calendar, wall);
+        });
+    }
+
+    fn type_title(mut self: Pin<&mut Self>, text: &QString) -> bool {
+        let text = text.to_string();
+        let mut begins = false;
+        self.as_mut()
+            .with(|logic, calendar, wall| begins = logic.type_title(&text, calendar, wall));
+        begins
+    }
+
+    fn rename(self: Pin<&mut Self>) {
+        self.edit(|logic, _, _| logic.rename(None));
+    }
+
+    fn accept_title(self: Pin<&mut Self>, text: &QString) {
+        let text = text.to_string();
+        self.edit(|logic, _, wall| logic.accept_title(&text, wall));
+    }
+
+    fn cancel_title(self: Pin<&mut Self>) {
+        self.edit(|logic, _, _| logic.cancel_title());
+    }
+
+    fn delete_chosen(self: Pin<&mut Self>) {
+        self.with(|logic, _, wall| logic.delete(None, wall));
+    }
+
+    /// Something the quick look decided about an event.
+    pub(crate) fn perform(self: Pin<&mut Self>, key: &Key, act: Act, doing: Doing) {
+        self.with(|logic, _, wall| logic.perform(key, act, doing, wall));
+    }
+
+    fn move_to_calendar(self: Pin<&mut Self>) {
+        self.act(|logic| logic.choose_calendar(None));
+    }
+
+    /// The calendar an event goes to was chosen.
+    pub(crate) fn move_to(self: Pin<&mut Self>, key: Key, to: CalendarId, name: &str) {
+        self.edit(|logic, _, wall| logic.move_to(to, name, Some(key), wall));
+    }
+
+    fn open_menu(mut self: Pin<&mut Self>, row: i32) {
+        let mut lines = Vec::new();
+        self.as_mut()
+            .act(|logic| lines = logic.menu(usize::try_from(row).ok()));
+        self.as_mut().rust_mut().menu = menu_value(&lines);
+        self.menu_changed();
+    }
+
+    fn run_menu(self: Pin<&mut Self>, id: &QString) {
+        let id = id.to_string();
+        self.edit(|logic, calendar, wall| logic.run_menu(&id, calendar, wall));
+    }
+
+    fn grab(self: Pin<&mut Self>, row: i32, day: i32, minute: i32, at_end: bool) {
+        self.edit(|logic, _, _| logic.grab(row, day, minute, at_end));
+    }
+
+    fn drag_to(self: Pin<&mut Self>, day: i32, minute: i32, fine: bool) {
+        self.edit(|logic, _, _| logic.drag_to(day, minute, fine));
+    }
+
+    fn drop_held(self: Pin<&mut Self>) {
+        self.edit(CalendarLogic::drop_held);
+    }
+
+    pub(crate) fn put_back(self: Pin<&mut Self>) {
+        self.edit(|logic, _, _| logic.put_back());
+    }
+
+    pub(crate) fn landed(self: Pin<&mut Self>) {
+        self.edit(|logic, _, _| logic.landed());
+    }
+
+    fn drop_on_calendar(self: Pin<&mut Self>, id: &QString) {
+        let to = id.to_string().parse().ok().and_then(CalendarId::from_raw);
+        if let Some(to) = to {
+            self.edit(|logic, _, wall| logic.move_held_to(to, wall));
+        } else {
+            self.put_back();
+        }
+    }
+
+    fn nudge(self: Pin<&mut Self>, what: &QString) {
+        let what = what.to_string();
+        self.edit(|logic, calendar, wall| logic.nudge(&what, calendar, wall));
+    }
+
+    /// The panel has a new event, which stands in the grid; `begins` when it was just opened.
+    pub(crate) fn set_new(mut self: Pin<&mut Self>, new: Option<NewEvent>, begins: bool) {
+        self.as_mut().edit(|logic, _, _| logic.set_new(new));
+        if begins {
+            let row = self.logic.new_piece().map_or(-1, qt_index);
+            self.quick_requested(row);
+        }
+    }
+
+    fn open_window(self: Pin<&mut Self>, row: i32) {
+        if let Ok(row) = usize::try_from(row) {
+            self.act(|logic| logic.open_window(row));
+        }
+    }
+
+    fn new_event(self: Pin<&mut Self>) {
+        self.with(|logic, calendar, wall| logic.begin_new("", None, calendar, wall));
+    }
+
+    fn new_meeting(self: Pin<&mut Self>) {
+        self.with(CalendarLogic::new_meeting);
     }
 
     fn press_day(self: Pin<&mut Self>, day: i32) {
@@ -786,10 +1110,18 @@ impl qobject::CalendarView {
         self.act(CalendarLogic::page_acted);
     }
 
-    fn bar_acted(self: Pin<&mut Self>, bar: &QString, action: &QString) {
-        if action.to_string() == "sign-in" {
-            let bar = bar.to_string();
-            self.act(|logic| logic.bar_acted(&bar));
+    /// The button of a bar. Its menu is there when this returns.
+    fn bar_acted(mut self: Pin<&mut Self>, bar: &QString, action: &QString) {
+        let (bar, action) = (bar.to_string(), action.to_string());
+        let mut lines = None;
+        self.as_mut()
+            .with(|logic, _, wall| lines = logic.bar_acted(&bar, &action, wall));
+        if let Some(lines) = lines {
+            let lines = lines
+                .iter()
+                .map(|(id, title)| menu_line(id, title, "", "", "1", false));
+            self.as_mut().rust_mut().menu = list(lines);
+            self.menu_changed();
         }
     }
 

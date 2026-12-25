@@ -40,6 +40,8 @@ pub struct CalendarAbilities {
     pub moving: bool,
     /// Whether people get a mail is a choice.
     pub telling_is_a_choice: bool,
+    /// The working hours that are set at Google can be read.
+    pub working_hours: bool,
     /// How an event can show its owner to others.
     pub show_as: &'static [ShowAs],
 }
@@ -62,6 +64,7 @@ impl CalendarAbilities {
             files: false,
             moving: true,
             telling_is_a_choice: true,
+            working_hours: Feature::CalendarSettings.is_granted(granted),
             show_as: &[ShowAs::Busy, ShowAs::Free],
         })
     }
@@ -78,11 +81,9 @@ mod tests {
         let some = of(
             "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly",
         );
-        assert!(!some.unwrap().free_busy);
-        assert!(
-            of("https://www.googleapis.com/auth/calendar")
-                .unwrap()
-                .free_busy
-        );
+        let some = some.unwrap();
+        assert!(!some.free_busy && !some.working_hours);
+        let all = of("https://www.googleapis.com/auth/calendar").unwrap();
+        assert!(all.free_busy && all.working_hours);
     }
 }

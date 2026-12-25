@@ -807,6 +807,33 @@ fn what_was_put_off_is_sent_when_its_time_comes() {
     assert_eq!(table.turn(), Turn::Do(Job::Changes));
 }
 
+/// A whole mailbox can be in doubt: it is asked about slowly, and the user waits for none of it.
+#[test]
+fn what_is_in_doubt_is_asked_about_between_everything_else() {
+    let mut table = Table::settled();
+    table.agenda.asks();
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+    table.done(&Job::Changes, Outcome::Checked);
+    assert_eq!(table.wait(), Some(10 * SECOND));
+    table.agenda.changed();
+    assert_eq!(
+        table.turn(),
+        Turn::Do(Job::Changes),
+        "the user did something"
+    );
+    table.done(&Job::Changes, Outcome::Sent { folders: false });
+    table.done(&Job::Changes, Outcome::Checked);
+    table.pass(10 * SECOND);
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+    // Done while a piece was being asked about: it doesn't wait for the next.
+    table.agenda.started(Job::Changes, table.now);
+    table.agenda.changed();
+    table
+        .agenda
+        .finished(&Job::Changes, Outcome::Checked, table.now);
+    assert_eq!(table.turn(), Turn::Do(Job::Changes));
+}
+
 #[test]
 fn changes_wait_after_a_failure_until_the_user_changes_something_else() {
     let mut table = Table::settled();
@@ -1115,6 +1142,39 @@ fn a_mailbox_with_one_cursor_is_looked_at_as_often_as_the_inbox() {
     assert_eq!(table.turn(), Turn::Do(Job::Mailbox));
     table.done(&Job::Mailbox, page(false));
     assert_eq!(table.turn(), Turn::Do(Job::Changes));
+}
+
+#[test]
+fn an_account_can_turn_out_to_be_one_mailbox_and_back() {
+    let mut table = Table::settled();
+    table.agenda.read_by(SyncScope::Folder);
+    assert!(table.wait().is_some(), "nothing changed");
+    // The round of the folders says so, and its list comes right after.
+    table.pass(SyncConfig::default().folders_every);
+    while table.turn() != Turn::Do(Job::Folders) {
+        let Turn::Do(job) = table.turn() else {
+            panic!("the folders are due");
+        };
+        table.done(&job, page(false));
+    }
+    table.agenda.started(Job::Folders, table.now);
+    table.agenda.read_by(SyncScope::Mailbox);
+    let folders = Outcome::Folders(of_mailbox(true, true));
+    table.agenda.finished(&Job::Folders, folders, table.now);
+    assert_eq!(table.turn(), Turn::Do(Job::Mailbox));
+    assert_eq!(table.activity(), Activity::Syncing);
+    while let Turn::Do(job) = table.turn() {
+        table.done(&job, page(false));
+    }
+    assert_eq!(table.activity(), Activity::UpToDate);
+
+    // A round that failed after it was found out: nothing is read before the list is there.
+    table.agenda.read_by(SyncScope::Folder);
+    table.pass(SyncConfig::default().folders_every);
+    assert_eq!(table.turn(), Turn::Do(Job::Folders));
+    let folders = Outcome::Folders(of_mailbox(true, true));
+    table.done(&Job::Folders, folders);
+    assert!(matches!(table.turn(), Turn::Do(Job::Messages { .. })));
 }
 
 #[test]

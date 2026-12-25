@@ -24,8 +24,7 @@ pub struct EventKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AgendaCommand {
-    /// Tell everything again: answered with [`AgendaEvent::Agenda`] and [`AgendaEvent::Card`], and
-    /// [`AgendaEvent::Details`] when some are open.
+    /// Tell everything again: answered with [`AgendaEvent::Agenda`], and [`AgendaEvent::Details`] when some are open.
     Query,
     /// The agenda came on the screen, or left it. While it is there, [`AgendaEvent::Now`] comes
     /// every minute, for the line at the present time.
@@ -67,8 +66,6 @@ pub enum AgendaEvent {
     /// Today and the next 7 days, whenever something in them changed: also by itself, when a
     /// meeting begins or ends, when "Join" appears, and at midnight.
     Agenda(Agenda),
-    /// The card under the folders, whenever it says something else.
-    Card(Card),
     /// The details that are open, first and whenever they changed.
     Details(Box<EventDetails>),
     /// The event whose details were asked for or open is not in the calendar any more, or was
@@ -94,7 +91,6 @@ impl AgendaEvent {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::Agenda(_) => "Agenda.Agenda",
-            Self::Card(_) => "Agenda.Card",
             Self::Details(_) => "Agenda.Details",
             Self::DetailsGone { .. } => "Agenda.DetailsGone",
             Self::Now(_) => "Agenda.Now",
@@ -276,15 +272,6 @@ pub struct Upcoming {
     pub ahead: u8,
 }
 
-/// The next-meeting card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Card {
-    /// What it says.
-    pub content: CardContent,
-    /// When it was read, if it may not be so any more.
-    pub as_of: Option<AsOf>,
-}
-
 /// How old what is shown is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AsOf {
@@ -292,81 +279,6 @@ pub struct AsOf {
     pub read_at: Timestamp,
     /// There is no connection.
     pub offline: bool,
-}
-
-/// What the card says.
-#[derive(Clone, PartialEq, Eq)]
-pub enum CardContent {
-    /// There is no card: no calendar is known, or the user does not want it.
-    Hidden,
-    /// A meeting that goes on, or the next one today.
-    Meeting(CardMeeting),
-    /// Nothing but what lasts all day is left today.
-    AllDay {
-        /// The first of them.
-        id: EventKey,
-        /// Its title.
-        title: String,
-        /// How many more there are.
-        more: usize,
-    },
-    /// Today's meetings are over.
-    NothingElseToday,
-    /// There was no meeting today; tomorrow's first, if there is one.
-    NothingToday {
-        /// Tomorrow's first.
-        tomorrow: Option<CardMeeting>,
-    },
-}
-
-impl fmt::Debug for CardContent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Hidden => f.write_str("Hidden"),
-            Self::Meeting(meeting) => f.debug_tuple("Meeting").field(meeting).finish(),
-            Self::AllDay { id, more, .. } => f
-                .debug_struct("AllDay")
-                .field("id", id)
-                .field("more", more)
-                .finish_non_exhaustive(),
-            Self::NothingElseToday => f.write_str("NothingElseToday"),
-            Self::NothingToday { tomorrow } => f
-                .debug_struct("NothingToday")
-                .field("tomorrow", tomorrow)
-                .finish(),
-        }
-    }
-}
-
-/// A meeting on the card.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CardMeeting {
-    /// Which.
-    pub id: EventKey,
-    /// The title; may be empty.
-    pub title: String,
-    /// Its start.
-    pub start: Timestamp,
-    /// Its end.
-    pub end: Timestamp,
-    /// "in 12 min", "ends in 9 min" or a time.
-    pub countdown: Countdown,
-    /// Where it is; "Join" is there when it is online.
-    pub place: Place,
-    /// The title of a meeting it overlaps with that is not over: the next to begin, else one that
-    /// goes on.
-    pub overlaps: Option<String>,
-}
-
-impl fmt::Debug for CardMeeting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CardMeeting")
-            .field("id", &self.id)
-            .field("countdown", &self.countdown)
-            .field("place", &self.place)
-            .field("overlaps", &self.overlaps.is_some())
-            .finish_non_exhaustive()
-    }
 }
 
 /// How far a meeting is: in minutes (1 to 59) when that is under an hour, else as a time.

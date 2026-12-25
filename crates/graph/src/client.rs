@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
 use bytes::Bytes;
 use my_mail_auth::AccessToken;
 use my_mail_model::Timestamp;
@@ -23,6 +24,7 @@ use crate::folders::{self, FOLDER_SELECT, FolderChange, FolderId, FolderRecord, 
 use crate::in_hand::InHand;
 use crate::limiter::Limiter;
 use crate::messages::{self, MESSAGE_SELECT, MessageChange, MessageId, MessageRecord};
+use crate::pages::{ListPage, parse_list};
 use crate::retry;
 use crate::tokens::{AccessTokens, Redacted};
 use crate::{challenge, profile, text};
@@ -245,6 +247,8 @@ pub(crate) struct Call {
     url: Url,
     prefer: Vec<HeaderValue>,
     body: Option<Bytes>,
+    /// What the body is: JSON, or `text/plain` for a message as it travels, in base64.
+    media_type: &'static str,
     kind: Request,
     repeat: Repeat,
     /// How many of the mailbox's requests it counts as (a batch is run by Graph up to four
@@ -268,6 +272,7 @@ impl Call {
             url,
             prefer: Vec::new(),
             body: None,
+            media_type: "application/json",
             kind: Request::Plain,
             repeat,
             weight: 1,
@@ -309,6 +314,15 @@ impl Call {
     pub(crate) fn json(mut self, body: &serde_json::Value) -> Self {
         self.body = Some(Bytes::from(body.to_string()));
         self
+    }
+
+    /// With a whole message, which Microsoft takes in base64.
+    pub(crate) fn mime(mut self, message: &[u8]) -> Self {
+        self.body = Some(Bytes::from(
+            base64::engine::general_purpose::STANDARD.encode(message),
+        ));
+        self.media_type = "text/plain";
+        self.upload()
     }
 
     /// With a `Prefer` preference.
@@ -711,14 +725,41 @@ impl<T: AccessTokens> GraphClient<T> {
             .await
     }
 
-    async fn page_of<C>(
+    /// A page of whole items of an ordinary list (not of a delta round): the items as they came, and the link to the next page. One that is
+    /// too large by itself is there as its id alone.
+    pub(crate) async fn whole_items_list(
         &self,
         url: Url,
         prefer: &[HeaderValue],
-        parse: fn(&serde_json::Value) -> Result<C, &'static str>,
+    ) -> Result<ListPage, GraphError> {
+        let (body, shortens) = self
+            .sized(url, prefer, &self.inner.whole_items, true)
+            .await?;
+        let page = parse_list(&body.bytes).map_err(|problem| unexpected(body.status, problem))?;
+        let items = page.items.into_iter().map(|item| {
+            if shortens && is_shortened(&item) {
+                serde_json::json!({ "id": item.get("id") })
+            } else {
+                item
+            }
+        });
+        Ok(ListPage {
+            items: items.collect(),
+            next: page
+                .next
+                .map(|link| self.checked_answer_link(link))
+                .transpose()?,
+        })
+    }
+
+    /// Asks for a page, with fewer items when it is larger than an answer may be. The flag says that texts were left out of it.
+    async fn sized(
+        &self,
+        url: Url,
+        prefer: &[HeaderValue],
         size: &PageSize,
         leaves_out: bool,
-    ) -> Result<Page<C>, GraphError> {
+    ) -> Result<(Body, bool), GraphError> {
         let mut shortens = false;
         let body = loop {
             let asked = size.now();
@@ -742,6 +783,18 @@ impl<T: AccessTokens> GraphClient<T> {
             }
         };
         size.fitted(self.inner.config.page_size);
+        Ok((body, shortens))
+    }
+
+    async fn page_of<C>(
+        &self,
+        url: Url,
+        prefer: &[HeaderValue],
+        parse: fn(&serde_json::Value) -> Result<C, &'static str>,
+        size: &PageSize,
+        leaves_out: bool,
+    ) -> Result<Page<C>, GraphError> {
+        let (body, shortens) = self.sized(url, prefer, size, leaves_out).await?;
         let status = body.status;
         let frame =
             delta::parse_frame(&body.bytes).map_err(|problem| unexpected(status, problem))?;
@@ -1008,7 +1061,7 @@ impl<T: AccessTokens> GraphClient<T> {
             builder
                 .header(ACCEPT, "application/json")
                 // Microsoft lists it as required for the delta functions, even on a GET.
-                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_TYPE, call.media_type)
                 .timeout(limit)
         };
         if call.eventual {

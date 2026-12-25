@@ -10,8 +10,8 @@ ListModel {
     property list<string> available: []
     property var calls: []
     // The commands whose effect is in the window.
-    readonly property var windowCommands: ["toggle-folders", "main-menu", "automatic-replies", "new-version", "about", "next-pane", "previous-pane", "open-settings",
-                                           "show-mail", "show-calendar", "search"]
+    readonly property var windowCommands: ["toggle-folders", "main-menu", "automatic-replies", "import-export", "new-version", "about", "next-pane", "previous-pane", "open-settings",
+                                           "show-mail", "show-calendar", "show-contacts", "new-event", "new-contact", "search"]
 
     signal requested(string commandId)
 
@@ -35,7 +35,8 @@ ListModel {
                      ["sync-now", "F9"], ["sync-now", "F5"], ["next-tab", "Ctrl+Tab"],
                      ["previous-tab", "Ctrl+Shift+Tab"], ["go-to-inbox", "Ctrl+Shift+I"],
                      ["next-message", "Ctrl+."], ["previous-message", "Ctrl+Shift+."],
-                     ["open-settings", "Ctrl+,"], ["show-mail", "Ctrl+1"], ["show-calendar", "Ctrl+2"],
+                     ["open-settings", "Ctrl+,"], ["show-mail", "Ctrl+1"], ["show-calendar", "Ctrl+2"], ["show-contacts", "Ctrl+3"],
+                     ["new-event", "Ctrl+Shift+A"], ["new-contact", "Ctrl+Shift+C"],
                      ["search", "Ctrl+E"], ["search", "F3"], ["zoom-in", "Ctrl++"],
                      ["zoom-in", "Ctrl+="], ["zoom-out", "Ctrl+-"], ["zoom-reset", "Ctrl+0"]]
         const names = []

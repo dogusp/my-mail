@@ -68,6 +68,30 @@ TestCase {
         const picker = w.manage.picker
         picker.calls = []
         const question = findChild(w.manage, "labelQuestion")
+        verify(!part(w.manage, "labelNote").visible, "all of them are shown")
+        picker.hiddenLabels = ["Clients"]
+        picker.fill()
+        const row = at => part(w.manage, "manageList").itemAtIndex(at)
+        tryVerify(() => row(0) !== null && row(1) !== null)
+        const first = row(0)
+        const note = findChild(first, "labelNote")
+        verify(note.visible)
+        compare(note.text, "Hidden in the folder list")
+        verify(!note.truncated)
+        compare(first.Accessible.name, "Clients, Hidden in the folder list, 128 messages")
+        verify(!findChild(row(1), "labelNote").visible)
+        // A long name gives way, and stays beside it.
+        picker.all = [["A label with a name that is far too long for a row of this small dialog ".repeat(3), "blue", 0, 128]]
+                     .concat(picker.all.slice(1))
+        picker.hiddenLabels = [picker.all[0][0]]
+        picker.fill()
+        tryVerify(() => row(0) !== null && row(0).name === picker.all[0][0])
+        const long = row(0)
+        const beside = findChild(long, "labelNote")
+        verify(beside.width > 0)
+        const end = beside.mapToItem(long, beside.width, 0).x
+        verify(end < findChild(long, "manageCount").mapToItem(long, 0, 0).x)
+        part(w.manage, "manageList").currentIndex = 0
         keyClick(Qt.Key_Down)
         keyClick(Qt.Key_Delete)
         tryVerify(() => question.opened)
@@ -84,6 +108,86 @@ TestCase {
         picker.fill()
         question.finish(true, true)
         compare(picker.calls, ["deleteCategory 0"])
+    }
+
+    function openNewLabel(w: var): Item {
+        w.categories.gmail()
+        openCategories(w)
+        type("Norway")
+        keyClick(Qt.Key_Return)
+        const name = part(w.category, "newCategoryName")
+        tryVerify(() => name.input.activeFocus)
+        return name
+    }
+
+    // "Inside" (§3.36): the labels in the place of the page, one step back at a time.
+    function test_a_new_label_goes_into_another() {
+        const w = open()
+        const name = openNewLabel(w)
+        const place = part(w.category, "newLabelPlace")
+        verify(place.visible)
+        compare(place.value, "Personal (top level)")
+        keyClick(Qt.Key_Tab)
+        verify(place.activeFocus)
+        keyClick(Qt.Key_Return)
+        const field = part(w.category, "labelsField")
+        tryVerify(() => field.activeFocus)
+        compare(field.placeholderText, "Find a label")
+        verify(!part(w.category, "labelsShowAll").visible, "one is chosen")
+        verify(!name.visible)
+        verify(part(w.category, "label-0").text.includes("top level"))
+        type("tra")
+        compare(w.categories.places.length, 1)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => name.input.activeFocus)
+        compare(place.value, "Travel")
+        compare(name.text, "Norway", "it stays as it was typed")
+        keyClick(Qt.Key_Return)
+        tryCompare(w.category, "visible", false)
+        verify(w.categories.calls.includes("create Norway"))
+    }
+
+    function test_esc_leaves_the_places_and_then_the_page() {
+        const w = open()
+        const name = openNewLabel(w)
+        const place = part(w.category, "newLabelPlace")
+        mouseClick(findChild(place, "selectButton"))
+        const field = part(w.category, "labelsField")
+        tryVerify(() => field.activeFocus)
+        type("xyz")
+        compare(part(w.category, "labelsNone").text, "No label matches “xyz”.")
+        keyClick(Qt.Key_Return)
+        verify(field.activeFocus, "there is nothing to choose")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => name.input.activeFocus)
+        verify(w.category.opened)
+        compare(place.value, "Personal (top level)")
+        keyClick(Qt.Key_Escape)
+        compare(w.categories.page, "categories")
+    }
+
+    function test_a_category_lies_in_nothing() {
+        const w = open()
+        openCategories(w)
+        type("offsite")
+        keyClick(Qt.Key_Return)
+        verify(!part(w.category, "newLabelPlace").visible)
+    }
+
+    function test_labels_among_the_folders() {
+        const w = open()
+        w.folders.labels = [["Receipts", "orange"], ["Travel", "blue"]]
+        w.folder.show("move", w.anchor, true)
+        tryCompare(w.folder, "opened", true)
+        type("receipts")
+        const row = part(w.folder, "folder-0")
+        compare(row.text, "Receipts")
+        compare(row.iconName, "")
+        const dot = findChild(row, "labelDot")
+        verify(dot.visible)
+        compare(dot.width, dot.height, "round")
+        keyClick(Qt.Key_Return)
+        compare(w.folders.calls.slice(-1), ["choose 0"])
     }
 
     function init() {
@@ -113,9 +217,16 @@ TestCase {
     // --- Another time for a meeting ------------------------------------------------------------------
 
     function openProposal(w: var, fromKeyboard: bool) {
-        w.proposal.show(w.anchor, fromKeyboard)
+        w.proposal.show(w.anchor, fromKeyboard, null)
         tryCompare(w.proposal, "opened", true)
         verify(part(w.proposal, "dayGrid").activeFocus)
+    }
+
+    function test_the_panel_goes_when_another_place_has_the_proposal() {
+        const w = open()
+        openProposal(w, false)
+        w.meeting.startAt("calendar", 1, "")
+        tryCompare(w.proposal, "visible", false)
     }
 
     function test_another_time_by_keyboard() {

@@ -2,12 +2,13 @@
 //! it for one draft ([`Courier`]).
 //!
 //! The rest of the writing core never asks which provider an account is at. What differs is which way a mail goes,
-//! and that decides here what is done for it and when one of its files is where it has to be.
+//! and that decides here what is done for it and when one of its files is where it has to be. Drafts whose mail leaves from
+//! this computer have a courier of their own ([`super::versions`]).
 
 use std::future::Future;
 
 use my_mail_graph::{AttachmentUpload, MessageId};
-use my_mail_store::{DraftFile, DraftRow};
+use my_mail_store::{DraftFile, DraftRow, Protection};
 
 use super::record::graph_id;
 use super::server_draft::{self, Cleared, Contents, End, Found, Leave};
@@ -28,6 +29,17 @@ impl Way {
     pub(super) const fn from(at: &At) -> Self {
         if at.is_microsoft() {
             Self::ServerDraft
+        } else {
+            Self::Parcel
+        }
+    }
+
+    /// The way of this draft, when its account's is `self`. What is signed or encrypted is made here, wherever it is from, and never saved
+    /// readable at a server; and so is a mail about a meeting, which is no draft anywhere. A version of it that was laid there as a message is
+    /// so removed as one, also when the draft is not encrypted any more.
+    pub(super) fn of(self, row: &DraftRow) -> Self {
+        if row.protection == Protection::None && row.copies.is_empty() && row.meeting.is_none() {
+            self
         } else {
             Self::Parcel
         }
@@ -122,6 +134,8 @@ mod tests {
     /// A file with these: the server's, its copy here, taken out by the user.
     fn file(on_server: bool, is_here: bool, dropped: bool) -> DraftFile {
         DraftFile {
+            sealed_size: None,
+            sealed_for: None,
             id: 1,
             name: SafeFileName::new("plan.pdf"),
             media_type: "application/pdf".to_owned(),
@@ -133,6 +147,7 @@ mod tests {
             sha256: None,
             origin: None,
             dropped,
+            hidden: None,
         }
     }
 

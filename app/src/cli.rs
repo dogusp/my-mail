@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::fmt;
 
-use my_mail_core::{ParseThemePreferenceError, Task, ThemePreference};
+use my_mail_core::{ParseThemePreferenceError, Task, ThemePreference, file_link};
 
 /// The environment variable that sets the theme when `--theme` is not given.
 pub(crate) const THEME_ENV: &str = "MY_MAIL_THEME";
@@ -28,7 +28,7 @@ pub(crate) struct Options {
     /// The colour theme: from `--theme`, else from `MY_MAIL_THEME`, else as the settings say.
     pub theme: Option<ThemePreference>,
     /// A `mailto:` link to write to, as the desktop hands it over (`Exec=my-mail %u`). It is as it
-    /// came: the core reads it. Or the option of a [`Task`], which goes the same way.
+    /// came: the core reads it. Or the option of a [`Task`], or the address of a file with a message, which go the same way.
     pub link: Option<String>,
 }
 
@@ -73,10 +73,10 @@ impl std::error::Error for CliError {}
 /// The text `--help` prints.
 pub(crate) fn usage() -> String {
     format!(
-        "Usage: my-mail [OPTIONS] [MAILTO-LINK]\n\
+        "Usage: my-mail [OPTIONS] [MAILTO-LINK | FILE.eml]\n\
          \n\
          A mail client for Microsoft 365 and Outlook.com. With a mailto: link it writes a\n\
-         message to its address.\n\
+         message to its address, and a message that is a file (.eml) it shows.\n\
          \n\
          Options:\n\
          \x20 --theme <system|light|dark>  Colour theme (default: as in the settings)\n\
@@ -114,6 +114,10 @@ pub(crate) fn parse(
 
     let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
+        if let Some(file) = file_link(&arg) {
+            link.get_or_insert(file);
+            continue;
+        }
         let Some(text) = arg.to_str() else {
             // Not ours: ours are all plain ASCII.
             continue;
@@ -221,14 +225,26 @@ mod tests {
         assert_eq!(options.theme, None);
         let shown = format!("{options:?}");
         assert!(!shown.contains("example"), "{shown}");
-        for other in [
-            "mailt",
-            "https://example.com/",
-            "é€mailto:",
-            "file:///mailto:",
-        ] {
+        for other in ["mailt", "https://example.com/", "é€mailto:"] {
             assert_eq!(parse(args(&[other]), None), Ok(run(None)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_file_with_a_message_goes_where_a_link_goes() {
+        let folder = std::env::current_dir().unwrap();
+        for line in [
+            &["offer.eml"][..],
+            &["-platform", "wayland", "offer.eml", "mailto:b"],
+        ] {
+            let Ok(Invocation::Run(options)) = parse(args(line), None) else {
+                panic!("not understood");
+            };
+            let link = options.link.unwrap();
+            assert!(link.starts_with("file:///") && link.ends_with("/offer.eml"));
+            assert_eq!(file_link(folder.join("offer.eml").as_os_str()), Some(link));
+        }
+        assert_eq!(parse(args(&["notes.txt"]), None), Ok(run(None)));
     }
 
     #[test]
@@ -522,7 +538,7 @@ mod tests {
     #[test]
     fn usage_is_plain_text_that_fits_a_terminal() {
         let text = usage();
-        assert!(text.starts_with("Usage: my-mail [OPTIONS] [MAILTO-LINK]\n"));
+        assert!(text.starts_with("Usage: my-mail [OPTIONS] [MAILTO-LINK | FILE.eml]\n"));
         assert!(text.ends_with('\n'));
         for line in text.lines() {
             assert!(line.len() <= 80, "too wide: {line:?}");

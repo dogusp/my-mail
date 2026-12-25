@@ -1353,6 +1353,32 @@ fn who_is_missing_in_a_kept_header_is_told() {
     );
     let none = kept("");
     assert_eq!(kinds(&none).len(), 3);
+    // Outlook has the letters of a domain, and the header what was sent.
+    let to = |address: &str| {
+        let text_of = format!(
+            "From: mara@example.com\r\nDate: Mon, 3 Mar 2014 10:12:00 +0000\r\nTo: {address}\r\n"
+        );
+        let mut message = with([(0x007d, Some(text(&text_of)))]);
+        message.recipients = vec![recipient(1, "Alex", "alex@b\u{fc}cher.example")];
+        go(message).0.losses.len()
+    };
+    assert_eq!(to("Alex@xn--bcher-kva.example"), 0);
+    assert_eq!(to("alex@bucher.example"), 1);
+}
+
+#[test]
+fn a_sender_who_is_the_author_is_not_named_twice() {
+    let sent_by = |address: &str| {
+        let (_, message) = go(with([
+            (0x5d02, Some(text("mara@b\u{fc}cher.example"))),
+            (0x0065, Some(text("mara@b\u{fc}cher.example"))),
+            (0x0c1e, Some(text("SMTP"))),
+            (0x0c1f, Some(text(address))),
+        ]));
+        header(&message).contains("Sender:")
+    };
+    assert!(!sent_by("Mara@xn--bcher-kva.example"));
+    assert!(sent_by("mara@bucher.example"));
 }
 
 #[test]

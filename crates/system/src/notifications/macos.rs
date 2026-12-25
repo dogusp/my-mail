@@ -15,8 +15,8 @@ use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
     UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
     UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier,
-    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNNotificationInterruptionLevel, UNNotificationPresentationOptions, UNNotificationRequest,
+    UNNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 use tokio::sync::mpsc;
 
@@ -40,12 +40,16 @@ define_class!(
         fn will_present(
             &self,
             _center: &UNUserNotificationCenter,
-            _notification: &UNNotification,
+            notification: &UNNotification,
             done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            done.call((
-                UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,
-            ));
+            let level = notification.request().content().interruptionLevel();
+            let list = UNNotificationPresentationOptions::List;
+            done.call((if level == UNNotificationInterruptionLevel::Passive {
+                list
+            } else {
+                list | UNNotificationPresentationOptions::Banner
+            },));
         }
 
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
@@ -164,6 +168,10 @@ impl Center {
         content.setTitle(&NSString::from_str(notification.title));
         content.setBody(&NSString::from_str(notification.body));
         content.setCategoryIdentifier(&NSString::from_str(&self.category(notification)));
+        if notification.is_quiet {
+            // One with the same identifier takes the place of the earlier one.
+            content.setInterruptionLevel(UNNotificationInterruptionLevel::Passive);
+        }
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
             &NSString::from_str(&notification.key.to_string()),
             &content,

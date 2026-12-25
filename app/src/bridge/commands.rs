@@ -16,7 +16,7 @@ use my_mail_core::{ActionCommand, Command, FolderId, MailAction, MailCommand, Se
 use super::acting::{self, Choice};
 use super::actions_text::act;
 use super::commands_view::{
-    self, Does, SELECT_MESSAGES, SNOOZE_DATE, does, offered, ready, takes_out,
+    self, COPY_TO_FOLDER, Does, SELECT_MESSAGES, SNOOZE_DATE, does, key_ready, offered, takes_out,
 };
 use super::compose::run;
 use super::hub;
@@ -131,7 +131,7 @@ impl Default for CommandsRust {
         let rows = commands_view::rows().map(|(command, keys)| Held {
             id: command.id,
             keys,
-            ready: acting::with(|acting| ready(command.id, acting)),
+            ready: acting::with(|acting| key_ready(command.id, keys, acting)),
         });
         Self {
             available,
@@ -183,6 +183,7 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
         Does::OpenWindow(message) => {
             hub::open_messages(move |windows| windows.open_message(message));
         }
+        Does::MakeRule(message) => hub::rule_editor(move |editor| editor.like(message)),
         Does::GoOn(draft) => run(|desk| desk.go_on_here(draft)),
         Does::ViewSource(message) => {
             hub::message_source(move |source| source.open(message));
@@ -191,6 +192,7 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
         Does::SaveAs(message, subject) => {
             hub::message_source(move |source| source.save(message, &subject));
         }
+        Does::CopyToFolder => hub::request(COPY_TO_FOLDER),
         Does::UndoToast => hub::undo_toast(),
         Does::Favourite(folder, favourite) => {
             send(Command::Mail(MailCommand::SetFavourite {
@@ -210,6 +212,8 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
             let shown = hub::settings().reading_pane_shown;
             hub::change_setting(SettingChange::ReadingPaneShown(!shown));
         }
+        // The palette is the keyboard's.
+        Does::SharedCalendar => hub::shared_calendar(|shared| shared.begin(None, true)),
         Does::Theme(theme) => hub::change_setting(SettingChange::Theme(theme)),
         Does::Write(account) => run(|desk| desk.write(account)),
         Does::Respond(message, kind) => {
@@ -241,7 +245,8 @@ pub(crate) fn act_on(choice: Option<Choice>, action: MailAction) {
     let Some(selection) = selection else {
         return;
     };
-    let takes_out = selected && takes_out(&action) && !asks_first(&action);
+    let takes_out =
+        selected && acting::with(|acting| takes_out(&action, acting)) && !asks_first(&action);
     if action == MailAction::Delete && !drafts.is_empty() {
         // Before the messages, whose toast then waits for theirs.
         run(|desk| desk.throw_away(drafts, messages));
@@ -271,8 +276,8 @@ impl qobject::Commands {
     pub(crate) fn refresh(mut self: Pin<&mut Self>) {
         let root = QModelIndex::default();
         for row in 0..self.rows.len() {
-            let id = self.rows[row].id;
-            let ready = acting::with(|acting| ready(id, acting));
+            let Held { id, keys, .. } = self.rows[row];
+            let ready = acting::with(|acting| key_ready(id, keys, acting));
             if self.rows[row].ready != ready {
                 self.as_mut().rust_mut().rows[row].ready = ready;
                 let at = self.index(qt_index(row), 0, &root);

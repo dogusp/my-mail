@@ -89,6 +89,10 @@ pub enum SearchCommand {
     ForgetRecent(String),
     /// Forgets them all.
     ClearRecents,
+    /// Asks whether encrypted mail is found by its text; answered with [`SearchEvent::InsideEncrypted`], again whenever it changes.
+    QueryInsideEncrypted,
+    /// Whether encrypted messages that are opened are found by their words from now on. Off: what was kept of them goes at once.
+    FindInsideEncrypted(bool),
 }
 
 impl fmt::Debug for SearchCommand {
@@ -116,8 +120,28 @@ impl fmt::Debug for SearchCommand {
             Self::QueryRecents => f.write_str("QueryRecents"),
             Self::ForgetRecent(_) => f.write_str("ForgetRecent"),
             Self::ClearRecents => f.write_str("ClearRecents"),
+            Self::QueryInsideEncrypted => f.write_str("QueryInsideEncrypted"),
+            Self::FindInsideEncrypted(is_on) => {
+                f.debug_tuple("FindInsideEncrypted").field(is_on).finish()
+            }
         }
     }
+}
+
+/// Whether encrypted messages are found by their text ("Find encrypted mail by its text").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InsideEncrypted {
+    /// No: nothing of their text is kept.
+    #[default]
+    Off,
+    /// Those that were opened since it was switched on.
+    On,
+    /// It was switched off, and what was kept is being deleted.
+    Leaving,
+    /// Not all of what was kept could be deleted, so it is still on.
+    NotLeft,
+    /// It is off: switching it on could not be written down.
+    NotOn,
 }
 
 /// The most rows one [`SearchCommand::RequestRows`] reads.
@@ -290,6 +314,8 @@ pub enum SearchEvent {
     },
     /// The recent searches, the newest first.
     Recents(Vec<String>),
+    /// Whether encrypted mail is found by its text.
+    InsideEncrypted(InsideEncrypted),
     /// This computer's mail could not be searched.
     Failed {
         /// The search.
@@ -310,6 +336,7 @@ impl SearchEvent {
             Self::OpenFailed { .. } => "Search::OpenFailed",
             Self::Choices { .. } => "Search::Choices",
             Self::Recents(_) => "Search::Recents",
+            Self::InsideEncrypted(_) => "Search::InsideEncrypted",
             Self::Failed { .. } => "Search::Failed",
         }
     }

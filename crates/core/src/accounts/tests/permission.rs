@@ -15,6 +15,7 @@ const SHARED: &str = "Calendars.ReadWrite.Shared";
 
 pub(super) fn allow(bench: &Bench, account: AccountId, permission: Permission) {
     bench.send(Command::Permission(PermissionCommand::Allow {
+        attempt: crate::SignInAttempt::default(),
         account,
         permission,
         window: ParentWindow::none(),
@@ -89,6 +90,7 @@ async fn an_account_is_not_asked_for_what_it_does_not_use() {
     let mut bench = Bench::start().await;
     bench.platform.signs_in(&Person::work(1));
     bench.send(Command::StartSignIn {
+        attempt: crate::SignInAttempt::default(),
         target: crate::SignInTarget::Ours,
         window: ParentWindow::none(),
     });
@@ -172,6 +174,7 @@ async fn signing_in_again_asks_for_the_mail_alone_and_loses_nothing() {
     let account = bench.add(&Person::work(1)).await.id;
     allowed(&mut bench, account, Permission::Contacts).await;
     bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account,
         window: ParentWindow::none(),
     });
@@ -265,13 +268,10 @@ async fn an_account_from_before_is_asked_and_somebody_else_changes_nothing() {
 
 #[test]
 fn only_what_is_among_them_has_a_state() {
-    let permissions = AccountPermissions {
-        account: AccountId::random(),
-        states: Permission::ALL.map(|one| match one {
-            Permission::Contacts => PermissionState::Needed,
-            _ => PermissionState::Allowed,
-        }),
-    };
+    let permissions = AccountPermissions::new(AccountId::random(), |one| match one {
+        Permission::Contacts => PermissionState::Needed,
+        _ => PermissionState::Allowed,
+    });
     assert_eq!(
         of(&permissions, PermissionState::Needed),
         [Permission::Contacts]

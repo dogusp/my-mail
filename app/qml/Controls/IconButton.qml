@@ -91,8 +91,20 @@ T.Button {
         }
     }
 
-    Keys.onReturnPressed: (event) => { control.animateClick(); event.accepted = true }
-    Keys.onEnterPressed: (event) => { control.animateClick(); event.accepted = true }
+    // As in Button: while a key is held it presses once.
+    Keys.onReturnPressed: (event) => { if (!hold.repeats(event) && !control.down) control.animateClick(); event.accepted = true }
+    Keys.onEnterPressed: (event) => { if (!hold.repeats(event) && !control.down) control.animateClick(); event.accepted = true }
+    Keys.onSpacePressed: (event) => { event.accepted = hold.repeats(event) }
+    Keys.onReleased: (event) => { event.accepted = event.isAutoRepeat && event.key === Qt.Key_Space }
+
+    readonly property KeyHold hold: KeyHold {}
+
+    // Gives it the keyboard where the user didn't go there and it sends, deletes, answers or confirms: the second press of a quick pair
+    // does nothing (DESIGN §4.3).
+    function takeKeys(reason: int) {
+        hold.rest()
+        forceActiveFocus(reason)
+    }
 
     Accessible.role: Accessible.Button
     Accessible.name: text

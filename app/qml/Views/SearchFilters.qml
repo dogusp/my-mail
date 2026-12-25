@@ -14,6 +14,8 @@ FocusScope {
 
     required property var search
     required property var dates
+    // Those of the search among the events.
+    property bool amongEvents: false
 
     // The filters that open choices before they are set.
     readonly property list<string> choosing: ["from", "date", "folder", "calendar"]
@@ -154,6 +156,7 @@ FocusScope {
 
         objectName: "datesPanel"
         dates: filters.dates
+        amongEvents: filters.amongEvents
     }
 
     Accessible.role: Accessible.Grouping

@@ -10,7 +10,7 @@ QtObject {
     property var cells: Array.from({ length: 35 }, (_, at) => ({
         number: String(at === 0 ? 30 : at > 31 ? at - 31 : at), today: at === 15, outside: at === 0 || at > 31, shown: at >= 14 && at <= 18,
         spoken: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][at % 7] + " "
-                + (at === 0 ? "30 November" : at > 31 ? (at - 31) + " January" : at + " December") + (at === 15 ? ", today" : "")
+                + (at === 0 ? "30 November" : at > 31 ? (at - 31) + " January" : at + " December") + (at === 15 ? ", today" : "") + ", week " + (49 + Math.floor(at / 7))
     }))
     property int cursor: 15
     property var calls: []

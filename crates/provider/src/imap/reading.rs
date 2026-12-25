@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use my_mail_imap::{
     Content, FolderRef, ImapError, MessageRecord, Part, PartKind, PartPath, Structure, UidSet,
 };
-use my_mail_mime::{Block, FileRole, Mime, Protection, TransferDecoder, TransferEncoding};
+use my_mail_mime::{
+    Block, FileRole, MessageView, Mime, Protection, TransferDecoder, TransferEncoding,
+};
 use my_mail_model::{InternetId, SafeFileName, ServerId};
 use my_mail_store::{AttachmentKind, AttachmentRecord, BodyKind};
 use sha2::{Digest as _, Sha256};
@@ -292,25 +294,29 @@ pub(crate) struct Shown {
     /// The pieces of the text, each as HTML and as plain text.
     texts: Vec<(Option<String>, Option<String>)>,
     pub(crate) files: Vec<File>,
+    /// Whether something in it is signed or encrypted.
+    pub(crate) is_protected: bool,
+    /// The numbers of what is encrypted.
+    pub(crate) encrypted: Vec<String>,
 }
 
 impl Shown {
     pub(crate) fn of(mime: &Mime) -> Self {
         let mut shown = Self::default();
-        shown.add(mime, None);
+        shown.add(mime.message(), None);
         shown
     }
 
     /// Adds a message, or what was signed in one as part `inside`.
-    fn add(&mut self, mime: &Mime, inside: Option<&str>) {
-        let root = mime.message().root();
+    pub(crate) fn add(&mut self, message: MessageView<'_>, inside: Option<&str>) {
+        let root = message.root();
         let number = |path: &my_mail_mime::PartPath| match inside {
             None => path.to_string(),
             // A part that is one leaf has the number it has outside.
             Some(outer) if !root.is_multipart() => outer.to_owned(),
             Some(outer) => format!("{outer}.{path}"),
         };
-        let content = mime.message().content();
+        let content = message.content();
         for block in &content.blocks {
             let protected = match block {
                 Block::Text(text) => {
@@ -320,11 +326,12 @@ impl Shown {
                 Block::Protected(protected) => protected,
                 _ => continue,
             };
+            self.is_protected = true;
             let part = match protected.protection() {
                 Protection::Signed { signed, .. } => {
                     // Too much in each other to be read: nothing of it is shown, and it can be saved as a message.
                     if let (Ok(own), Some(path)) = (signed.read(), signed.path()) {
-                        self.add(&own, Some(&number(path)));
+                        self.add(own.message(), Some(&number(path)));
                     }
                     continue;
                 }
@@ -334,6 +341,7 @@ impl Shown {
                 // Written into the text itself: it stands there as it came.
                 self.texts.push((None, Some(text.text)));
             } else if let Some(path) = part.path() {
+                self.encrypted.push(number(path));
                 self.files.push(File {
                     path: number(path),
                     name: part.file_name(),
@@ -363,7 +371,7 @@ impl Shown {
     }
 
     /// The whole text, as HTML when any of it is.
-    fn body(self) -> (BodyKind, String) {
+    pub(crate) fn body(self) -> (BodyKind, String) {
         if self.texts.iter().any(|(html, _)| html.is_some()) {
             let pieces = self.texts.into_iter().map(|(html, text)| {
                 html.unwrap_or_else(|| as_html(text.as_deref().unwrap_or_default()))
@@ -998,6 +1006,7 @@ pub(crate) fn body_of(mime: &Mime, incoming: &str) -> Body {
     let message = mime.message();
     let shown = Shown::of(mime);
     let invitation = invitation_of(mime, &shown.files, incoming);
+    let is_protected = shown.is_protected;
     let (kind, content) = shown.body();
     Body {
         kind,
@@ -1025,6 +1034,7 @@ pub(crate) fn body_of(mime: &Mime, incoming: &str) -> Body {
         meeting: None,
         invitation,
         is_whole: true,
+        is_protected,
     }
 }
 

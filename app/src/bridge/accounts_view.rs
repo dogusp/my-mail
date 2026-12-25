@@ -251,8 +251,8 @@ impl Moves {
 }
 
 /// The question before an account is removed with something only this computer has (DESIGN §3.10): its
-/// title and what would be lost. Snoozed mail is on the server, but only my-mail knows when it comes back.
-pub(crate) fn removal_question(facts: &RemovalFacts) -> [String; 2] {
+/// title, what would be lost, and with `stops` which files are no longer brought in. Snoozed mail is on the server, but only my-mail knows when it comes back.
+pub(crate) fn removal_question(facts: &RemovalFacts, stops: &str) -> [String; 2] {
     let mut lost = Vec::new();
     match facts.unsent {
         0 => {}
@@ -280,6 +280,7 @@ pub(crate) fn removal_question(facts: &RemovalFacts) -> [String; 2] {
         }
     }
     text.push('.');
+    text.push_str(stops);
     [format!("Remove {}?", facts.account.address), text]
 }
 
@@ -319,7 +320,7 @@ impl Removal {
     }
 
     /// The core said what would be lost.
-    pub(crate) fn told(&mut self, facts: &RemovalFacts) -> Answered {
+    pub(crate) fn told(&mut self, facts: &RemovalFacts, stops: &str) -> Answered {
         let account = facts.account.id;
         if *self != Self::Asked(account) {
             return Answered::Nothing;
@@ -329,7 +330,7 @@ impl Removal {
             return Answered::Remove(account);
         }
         *self = Self::Open(account);
-        Answered::Ask(removal_question(facts))
+        Answered::Ask(removal_question(facts, stops))
     }
 
     /// The core could not say what would be lost; the account stays.
@@ -504,7 +505,7 @@ mod tests {
                 ..facts(&sam, changes, unsent)
             };
             assert_eq!(
-                removal_question(&facts),
+                removal_question(&facts, ""),
                 ["Remove sam.lee@example.org?".to_owned(), text]
             );
         }
@@ -519,7 +520,7 @@ mod tests {
             snoozed: 1,
             ..facts(&sam, 0, 0)
         };
-        assert!(matches!(removal.told(&facts), Answered::Ask(_)));
+        assert!(matches!(removal.told(&facts, ""), Answered::Ask(_)));
     }
 
     #[test]
@@ -529,10 +530,13 @@ mod tests {
         assert!(removal.ask(sam.id));
         assert!(!removal.ask(sam.id), "a second Delete asks nothing more");
         assert!(!removal.ask(alex.id), "one at a time");
-        assert_eq!(removal.told(&facts(&alex, 0, 0)), Answered::Nothing);
-        assert_eq!(removal.told(&facts(&sam, 0, 0)), Answered::Remove(sam.id));
+        assert_eq!(removal.told(&facts(&alex, 0, 0), ""), Answered::Nothing);
         assert_eq!(
-            removal.told(&facts(&sam, 0, 0)),
+            removal.told(&facts(&sam, 0, 0), ""),
+            Answered::Remove(sam.id)
+        );
+        assert_eq!(
+            removal.told(&facts(&sam, 0, 0), ""),
             Answered::Nothing,
             "never removed twice"
         );
@@ -546,8 +550,8 @@ mod tests {
         for remove in [true, false] {
             assert!(removal.ask(sam.id));
             assert_eq!(
-                removal.told(&facts(&sam, 1, 0)),
-                Answered::Ask(removal_question(&facts(&sam, 1, 0)))
+                removal.told(&facts(&sam, 1, 0), ""),
+                Answered::Ask(removal_question(&facts(&sam, 1, 0), ""))
             );
             assert!(!removal.ask(alex.id), "the question is open");
             assert_eq!(removal.answer(remove), remove.then_some(sam.id));
@@ -561,8 +565,8 @@ mod tests {
         let mut removal = Removal::default();
         assert!(removal.ask(sam.id));
         assert_eq!(removal.answer(true), None, "nothing was asked yet");
-        assert_eq!(removal.told(&facts(&sam, 1, 0)), Answered::Nothing);
-        assert_eq!(removal.told(&facts(&sam, 0, 0)), Answered::Nothing);
+        assert_eq!(removal.told(&facts(&sam, 1, 0), ""), Answered::Nothing);
+        assert_eq!(removal.told(&facts(&sam, 0, 0), ""), Answered::Nothing);
     }
 
     #[test]
@@ -589,7 +593,10 @@ mod tests {
 
         // Gone while the question is open.
         assert!(removal.ask(sam.id));
-        assert!(matches!(removal.told(&facts(&sam, 0, 1)), Answered::Ask(_)));
+        assert!(matches!(
+            removal.told(&facts(&sam, 0, 1), ""),
+            Answered::Ask(_)
+        ));
         removal.failed(sam.id);
         assert!(!removal.shown(&both), "the question stays");
         assert!(removal.shown(&only_alex));

@@ -183,7 +183,7 @@ fn the_first_card_names_the_kind_that_was_pressed() {
 fn microsoft_needs_no_address_and_goes_on_in_the_other_object() {
     let mut view = AddingView::default();
     let effects = view.choose_kind("microsoft", "", window());
-    assert_eq!(effects[0], Effect::Started(Start::Ours));
+    assert!(matches!(effects[0], Effect::Started(_, Start::Ours)));
     assert!(matches!(
         effects[1],
         Effect::Send(Command::StartSignIn { .. })
@@ -201,8 +201,35 @@ fn microsoft_needs_no_address_and_goes_on_in_the_other_object() {
         },
     );
     assert_eq!(view.card().state, "microsoft");
-    assert_eq!(view.back(), [Effect::Send(Command::CancelSignIn)]);
+    assert_eq!(view.back(), [Effect::CancelSignIn]);
     assert_eq!(view.address(), "alex@example.com");
+}
+
+/// The core speaks of it by the number that was remembered.
+#[test]
+fn a_sign_in_is_remembered_with_the_number_it_is_sent_with() {
+    let mut view = AddingView::default();
+    let mut numbers = Vec::new();
+    for effects in [
+        view.choose_kind("microsoft", "", window()),
+        view.start("alex@example.com", window()),
+        view.renew(&club(), window()),
+    ] {
+        let Effect::Started(remembered, _) = effects[0] else {
+            panic!("{effects:?}");
+        };
+        let sent = match &effects[1] {
+            Effect::Send(
+                Command::StartSignIn { attempt, .. }
+                | Command::SignInAgain { attempt, .. }
+                | Command::Adding(AddingCommand::Start { attempt, .. }),
+            ) => *attempt,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(remembered, sent);
+        assert!(!numbers.contains(&sent), "a new one each time");
+        numbers.push(sent);
+    }
 }
 
 #[test]
@@ -409,6 +436,8 @@ fn googles_problems_have_their_cards() {
             },
             "wrong-account",
         ),
+        (GoogleProblem::NotYet, "not-yet"),
+        (GoogleProblem::NotYetAt(at_dav()), "not-yet"),
         (
             GoogleProblem::Other {
                 details: "500".to_owned(),
@@ -786,7 +815,7 @@ fn a_new_password_begins_again_where_the_core_has_nothing_left() {
     let account = club();
     let mut view = AddingView::default();
     let effects = view.renew(&account, window());
-    assert_eq!(effects[0], Effect::Started(Start::Again(account.clone())));
+    assert!(matches!(&effects[0], Effect::Started(_, Start::Again(of)) if *of == account));
     assert!(matches!(
         effects[1],
         Effect::Send(Command::SignInAgain { .. })
@@ -826,6 +855,162 @@ fn a_new_password_begins_again_where_the_core_has_nothing_left() {
     assert!(
         matches!(sent(&effects)[..], [AddingCommand::Start { address, .. }] if address == "club@example.org")
     );
+}
+
+#[test]
+fn an_account_with_an_app_password_goes_through_the_five_steps() {
+    let account = AccountSummary {
+        server: Some("imap.gmail.com".to_owned()),
+        ..club()
+    };
+    let mut view = AddingView::default();
+    let set_up = AddingCommand::SetUpOwnClient {
+        account: account.id,
+        agreed: leaving(Some("dav.example.org"), None),
+    };
+    let effects = view.set_up_own_client(&account, leaving(Some("dav.example.org"), None));
+    assert_eq!(sent(&effects), [&set_up]);
+    assert_eq!(view.card().state, "opening");
+    let steps = AddingState::OwnClient {
+        address: account.address.clone(),
+        account: Some(account.clone()),
+        problem: None,
+    };
+    told(&mut view, &steps);
+    assert_eq!(view.card().state, "own-client");
+    // It has one already.
+    let links: Vec<&str> = view.card().links.iter().map(|link| link.0).collect();
+    assert_eq!(links, [action::PASTE]);
+    let ready = AddingState::ClientReady {
+        client_id: "1.apps.googleusercontent.com".to_owned(),
+        account: None,
+    };
+    told(&mut view, &ready);
+    assert_eq!(view.card().title, "Your Google client is ready");
+    told(&mut view, &AddingState::LookingAtGmail);
+    assert_eq!(view.card().title, "", "no account is added");
+    assert_eq!(actions(&view), [action::CANCEL]);
+    told(&mut view, &AddingState::Google(GoogleProblem::NotYet));
+    let again = press(&mut view, action::TRY_AGAIN);
+    assert_eq!(sent(&again), [&AddingCommand::TryAgain]);
+    let waits = view.card().clone();
+    told(
+        &mut view,
+        &AddingState::Google(GoogleProblem::NotYetAt(at_dav())),
+    );
+    let at_server = view.card();
+    assert_eq!(
+        at_server.text,
+        "A change to your calendar or contacts hasn't reached dav.example.org yet. my-mail changes nothing until that is done."
+    );
+    assert_eq!(
+        (&at_server.title, &at_server.note, &at_server.buttons),
+        (&waits.title, &waits.note, &waits.buttons)
+    );
+    told(&mut view, &AddingState::NoKeyring);
+    let again = press(&mut view, action::RESTART);
+    assert_eq!(sent(&again), [&set_up]);
+    let effects = told(
+        &mut view,
+        &AddingState::Renewed {
+            account: account.clone(),
+            left_out: LeftOut::default(),
+        },
+    );
+    assert!(effects.contains(&Effect::Finished(Some(account.id))));
+}
+
+fn at_dav() -> ServerName {
+    server("dav.", "example.org")
+}
+
+fn leaving(calendars: Option<&str>, contacts: Option<&str>) -> Leaving {
+    let name = |host: &str| {
+        let (before, domain) = host.split_once('.').unwrap();
+        server(&format!("{before}."), domain)
+    };
+    Leaving {
+        calendars: calendars.map(name),
+        contacts: contacts.map(name),
+        stars: 0,
+    }
+}
+
+/// The words the owner approved, and the same for one of the two or for two servers.
+#[test]
+fn the_question_names_what_leaves_and_where_it_stays() {
+    let (dav, cards) = (Some("dav.example.org"), Some("cards.example.net"));
+    let end = "but my-mail doesn't show it in this account any more.";
+    let of = |calendars, contacts| cards::about_leaving(&leaving(calendars, contacts));
+    let both = of(dav, dav);
+    assert_eq!(both.title, "Your other calendars leave my-mail");
+    assert_eq!(both.act, "Set it up anyway…");
+    assert_eq!(
+        both.text,
+        format!(
+            "This account's calendars and contacts come from dav.example.org. With your own Google client they come from Google. \
+             Nothing is deleted at dav.example.org, {end}"
+        )
+    );
+    let apart = of(dav, cards);
+    assert_eq!(apart.title, both.title);
+    assert_eq!(
+        apart.text,
+        format!(
+            "This account's calendars come from dav.example.org, and its contacts from cards.example.net. With your own Google \
+             client they come from Google. Nothing is deleted at dav.example.org and cards.example.net, {end}"
+        )
+    );
+    let calendars = of(dav, None);
+    assert_eq!(calendars.title, both.title);
+    assert!(
+        calendars
+            .text
+            .starts_with("This account's calendars come from dav.example.org. ")
+    );
+    let contacts = of(None, cards);
+    assert_eq!(contacts.title, "Your other contacts leave my-mail");
+    assert!(
+        contacts
+            .text
+            .starts_with("This account's contacts come from cards.example.net. ")
+    );
+    assert_eq!(of(None, None), cards::Question::default());
+
+    // Stars that no server has are named, when there are some.
+    for (stars, words) in [
+        (1, "1 star that is only on this computer goes with them."),
+        (2, "2 stars that are only on this computer go with them."),
+    ] {
+        let with_stars = Leaving {
+            stars,
+            ..leaving(None, cards)
+        };
+        let text = cards::about_leaving(&with_stars).text;
+        assert_eq!(text, format!("{} {words}", contacts.text));
+    }
+}
+
+#[test]
+fn servers_that_came_since_are_asked_about_on_the_card() {
+    let account = AccountSummary {
+        server: Some("imap.gmail.com".to_owned()),
+        ..club()
+    };
+    let mut view = AddingView::default();
+    view.set_up_own_client(&account, Leaving::default());
+    let leaving = leaving(Some("dav.example.org"), None);
+    told(&mut view, &AddingState::OthersLeave(leaving));
+    assert_eq!(view.card().state, "others-leave");
+    assert_eq!(view.card().title, "Your other calendars leave my-mail");
+    // The safe answer comes first, and is no main button.
+    assert_eq!(actions(&view), [action::CANCEL, action::SET_UP_ANYWAY]);
+    assert_eq!(
+        sent(&press(&mut view, action::SET_UP_ANYWAY)),
+        [&AddingCommand::SetUpAnyway]
+    );
+    let cancelled = press(&mut view, action::CANCEL);
+    assert_eq!(sent(&cancelled), [&AddingCommand::Cancel]);
 }
 
 #[test]

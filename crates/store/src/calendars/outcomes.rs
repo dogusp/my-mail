@@ -5,8 +5,8 @@
 //! server gave what was new, and the new name of the occurrence it means.
 
 use my_mail_model::{
-    CalendarOutcome, CalendarWork, ContactOutcome, EventNews, EventOutcome, EventSaved, EventWork,
-    ItemChangeId, MoveOutcome, Moved, OccurrenceKey, RemoteId, Timestamp, Told,
+    CalendarOutcome, CalendarWork, ContactOutcome, DraftId, EventNews, EventOutcome, EventSaved,
+    EventWork, ItemChangeId, MoveOutcome, Moved, OccurrenceKey, RemoteId, Timestamp, Told,
 };
 use rusqlite::params;
 
@@ -18,6 +18,7 @@ use super::rows::{self, ChangeRow, EventRow};
 use super::saw;
 use super::shown::{self, Touched};
 use crate::db::Db;
+use crate::meeting_orders::{self, NewMeetingOrder, takes};
 use crate::{Store, StoreError};
 
 /// The user has to be told that somebody changed the event meanwhile.
@@ -28,6 +29,8 @@ pub const GONE: &str = "gone";
 pub const CALENDAR_GONE: &str = "calendar_gone";
 /// Occurrences that were called off would come back.
 pub const WOULD_COME_BACK: &str = "would_come_back";
+/// Something would be lost the user was not shown.
+pub const LOSES_SOMETHING: &str = "loses_something";
 /// The series was moved, and which occurrence was meant is not certain any more.
 pub const WHICH_OCCURRENCE: &str = "which_occurrence";
 
@@ -80,7 +83,8 @@ pub enum ItemEnd {
 
 impl Store {
     /// Stores how a change ended. `notice` is what has to be said or done about it afterwards (a mail to the guests, what was lost
-    /// in a cut); it is stored in the same transaction, so that a crash does not lose it.
+    /// in a cut); it is stored in the same transaction, so that a crash does not lose it. So is the mail with the user's answer to a
+    /// meeting ([`Store::take_meeting`]), put into the outbox when the server leaves that to my-mail.
     ///
     /// # Errors
     ///
@@ -92,17 +96,45 @@ impl Store {
         notice: Option<String>,
         now: Timestamp,
     ) -> Result<ItemEnd, StoreError> {
+        let notices = notice.into_iter().collect();
+        let done = self.item_change_told(id, outcome, notices, Vec::new(), now);
+        Ok(done.await?.0)
+    }
+
+    /// As [`Store::item_change_done`], with the `mails` that tell the guests what the server doesn't: the outcome and they are stored
+    /// together or not at all. So a change whose outcome is known has its mails in the outbox, once, however often my-mail stops on the
+    /// way. When the change was not on its way there is none, as they were queued with its outcome before.
+    ///
+    /// The mails that were queued are returned with how it ended.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::item_change_done`].
+    pub async fn item_change_told(
+        &self,
+        id: ItemChangeId,
+        outcome: ItemOutcome,
+        notices: Vec<String>,
+        mails: Vec<NewMeetingOrder>,
+        now: Timestamp,
+    ) -> Result<(ItemEnd, Vec<DraftId>), StoreError> {
         let mut outcome = outcome;
         for news in all_news(&mut outcome) {
             news::latest_first(news);
         }
         self.step_with(Safe::AtOnce, outcome, move |db, outcome| {
-            item_done(db, id, outcome, notice.as_deref(), now)
+            let end = item_done(db, id, outcome, &notices, now)?;
+            if end != ItemEnd::Over {
+                return Ok((end, Vec::new()));
+            }
+            let queued = mails.iter().map(|mail| meeting_orders::queue(db, mail));
+            Ok((end, queued.collect::<Result<_, _>>()?))
         })
         .await
     }
 
-    /// What is still to be said or done after changes.
+    /// What is still to be said or done after changes. What a mail in the outbox is doing is not among it
+    /// ([`Store::queue_for_notices`]).
     ///
     /// # Errors
     ///
@@ -111,7 +143,11 @@ impl Store {
         self.call(|connection, path| {
             let db = Db::new(connection, path);
             let rows: Vec<(i64, String, Option<i64>, String, i64)> = db.all(
-                "SELECT id, account_id, event_id, what, at FROM item_notices ORDER BY id",
+                &format!(
+                    "SELECT id, account_id, event_id, what, at FROM item_notices AS n \
+                     WHERE NOT {} ORDER BY id",
+                    meeting_orders::IS_ANSWERED
+                ),
                 [],
                 |row| {
                     Ok((
@@ -288,12 +324,12 @@ fn done(
 }
 
 /// What [`Store::item_change_done`] does. In the caller's transaction, so that what follows from an outcome elsewhere, a mail to the
-/// organiser above all, is stored with it or not at all.
+/// guests above all, is stored with it or not at all.
 fn item_done(
     db: Db<'_>,
     id: ItemChangeId,
     outcome: &ItemOutcome,
-    notice: Option<&str>,
+    notices: &[String],
     now: Timestamp,
 ) -> Result<ItemEnd, StoreError> {
     let Some(change) =
@@ -301,8 +337,11 @@ fn item_done(
     else {
         return Ok(ItemEnd::Unknown);
     };
+    let answer = takes::Waiting::of(db, change.id)?;
     let end = done(db, &change, outcome, now)?;
-    if let Some(what) = notice {
+    takes::follow(db, answer, &change.call, outcome, end)?;
+    crate::imports::things::change_is_over(db, &change, outcome, end)?;
+    for what in notices {
         // The event of a finished change can be another row by now, or none.
         let event = change.makes.or(change.event);
         db.run(
@@ -353,6 +392,7 @@ fn event_done(
             return ask_the_user(db, change, news, CHANGED_ELSEWHERE);
         }
         EventOutcome::WouldComeBack(_) => return ask_the_user(db, change, &[], WOULD_COME_BACK),
+        EventOutcome::WouldLose(news) => return ask_the_user(db, change, news, LOSES_SOMETHING),
         EventOutcome::Gone => return event_gone(db, change, work),
     };
     saved_event(db, change, work, saved)?;
@@ -638,7 +678,10 @@ fn finish(
     let all = ChangeRow::all(db)?;
     let placed = changes::Placed::all(db, &all)?;
     if let Some(one) = placed.iter().find(|one| one.change.id == change.id) {
-        for other in placed.iter().filter(|other| one.ends(other)) {
+        let ended: Vec<_> = placed.iter().filter(|other| one.ends(other)).collect();
+        let going: Vec<_> = ended.iter().map(|other| other.change).collect();
+        saw::remember(db, &going, Some(&done))?;
+        for other in ended {
             db.run("DELETE FROM item_changes WHERE id = ?1", [other.change.id])?;
             handed::settle(db, other.change.id)?;
         }
@@ -730,6 +773,7 @@ fn move_done(db: Db<'_>, change: &ChangeRow, outcome: &MoveOutcome) -> Result<It
 }
 
 fn moved_event(db: Db<'_>, change: &ChangeRow, moved: &Moved) -> Result<(), StoreError> {
+    saw::remember_before_move(db, change)?;
     let mut touched = Touched::default();
     let new = moved.there.iter().find_map(|news| match news {
         EventNews::Event(stored) if stored.event.key().is_none() => Some(&stored.event.id),

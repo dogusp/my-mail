@@ -188,7 +188,7 @@ impl Serve for Liar {
                 }
                 list(folder, after, most)
             }
-            Request::Message(id) => {
+            Request::Message(id) | Request::Item(id) => {
                 self.asked += 1;
                 return self.message(id.number(), output);
             }

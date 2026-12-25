@@ -4,18 +4,20 @@
 use std::collections::HashMap;
 
 use my_mail_core::{
-    AccountFolders, AccountId, AccountKind, AccountSummary, Activity, Event, Favourites, FolderId,
-    FolderRole, FolderRow, MailEvent, ProblemKind, Provider, SyncStatus,
+    AccountCategories, AccountFolders, AccountId, AccountKind, AccountSummary, ActionEvent,
+    Activity, Category, Event, Favourites, FolderId, FolderRole, FolderRow, LabelId, ListScope,
+    MailEvent, ProblemKind, Provider, SyncStatus, Tags,
 };
 
 use super::writing_text::AtServer;
 
 /// The accounts, their folders and how their sync stands.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct MailData {
     accounts: Vec<AccountSummary>,
     trees: HashMap<AccountId, AccountFolders>,
     favourites: Option<Favourites>,
+    categories: HashMap<AccountId, AccountCategories>,
     syncs: HashMap<AccountId, SyncStatus>,
 }
 
@@ -28,6 +30,7 @@ impl MailData {
                 // An account that left has no event of its own.
                 let here = |id: &AccountId| accounts.iter().any(|account| account.id == *id);
                 self.trees.retain(|id, _| here(id));
+                self.categories.retain(|id, _| here(id));
                 self.syncs.retain(|id, _| here(id));
             }
             Event::Mail(MailEvent::Folders(tree)) => {
@@ -35,6 +38,9 @@ impl MailData {
             }
             Event::Mail(MailEvent::Favourites(favourites)) => {
                 self.favourites = Some(favourites.clone());
+            }
+            Event::Mail(MailEvent::Did(ActionEvent::Categories(list))) => {
+                self.categories.insert(list.account, list.clone());
             }
             Event::Mail(MailEvent::Sync(sync)) => {
                 self.syncs.insert(sync.account, sync.status.clone());
@@ -53,10 +59,67 @@ impl MailData {
         self.accounts.iter().find(|account| account.id == id)
     }
 
+    /// The accounts alone, with whether each has to sign in again: for what shows their names and none of their folders.
+    pub(crate) fn names(&self) -> Self {
+        let named = |account: &AccountSummary| AccountSummary {
+            needs_sign_in: self.needs_sign_in(account.id),
+            ..account.clone()
+        };
+        Self {
+            accounts: self.accounts.iter().map(named).collect(),
+            ..Self::default()
+        }
+    }
+
     /// Whether an account has labels in place of categories.
     pub(crate) fn has_labels(&self, id: AccountId) -> bool {
-        self.account(id)
-            .is_some_and(|account| account.kind.has_labels())
+        self.categories
+            .get(&id)
+            .is_some_and(|told| told.tags == Tags::Labels)
+    }
+
+    /// An account's categories, or its labels.
+    pub(crate) fn categories(&self, id: AccountId) -> &[Category] {
+        self.categories
+            .get(&id)
+            .map_or(&[], |told| told.categories.as_slice())
+    }
+
+    /// They as the core told them last.
+    pub(crate) fn told_categories(&self, id: AccountId) -> Option<&AccountCategories> {
+        self.categories.get(&id)
+    }
+
+    /// A label, or a category, with its account.
+    pub(crate) fn label(&self, id: LabelId) -> Option<(AccountId, &Category)> {
+        self.categories.values().find_map(|told| {
+            Some((
+                told.account,
+                told.categories.iter().find(|one| one.id == id)?,
+            ))
+        })
+    }
+
+    /// The account a list is of; `None` for one of all accounts.
+    pub(crate) fn account_of(&self, scope: ListScope) -> Option<AccountId> {
+        match scope {
+            ListScope::Folder(id) => self.folder(id).map(|(account, _)| account),
+            ListScope::Label(id) => self.label(id).map(|(account, _)| account),
+            ListScope::AllInboxes | ListScope::Flagged | ListScope::Drafts => None,
+        }
+    }
+
+    /// What a list is called; empty as long as nobody knows it.
+    pub(crate) fn name_of(&self, scope: ListScope) -> &str {
+        match scope {
+            ListScope::AllInboxes => "All inboxes",
+            ListScope::Flagged => "Flagged",
+            ListScope::Drafts => "Drafts",
+            ListScope::Label(id) => self.label(id).map_or("", |(_, label)| label.name.as_str()),
+            ListScope::Folder(id) => self
+                .folder(id)
+                .map_or("", |(_, folder)| folder.name.as_str()),
+        }
     }
 
     /// An account's folders; `None` before the core has told them.
@@ -83,6 +146,24 @@ impl MailData {
         self.trees
             .values()
             .find_map(|tree| Some((tree.account, tree.rows.iter().find(|row| row.id == id)?)))
+    }
+
+    /// Whether a folder is Deleted Items or lies in it, at any depth.
+    pub(crate) fn is_in_bin(&self, id: FolderId) -> bool {
+        self.trees.values().any(|tree| {
+            let Some(at) = tree.rows.iter().position(|row| row.id == id) else {
+                return false;
+            };
+            // The folders above it stand before it, each less deep than the one before.
+            let mut depth = usize::MAX;
+            tree.rows[..=at].iter().rev().any(|row| {
+                let is_above = row.depth < depth;
+                if is_above {
+                    depth = row.depth;
+                }
+                is_above && row.role == FolderRole::DeletedItems
+            })
+        })
     }
 
     /// An account's Inbox.
@@ -248,6 +329,27 @@ pub(crate) mod tests {
 
     use super::*;
 
+    pub(crate) fn label(id: i64, name: &str, shown: bool) -> Category {
+        Category {
+            id: LabelId::from_raw(id).expect("an id"),
+            name: my_mail_core::CategoryName::new(name).expect("a name"),
+            colour: my_mail_core::CategoryColour::NONE,
+            messages: 48,
+            unread: 0,
+            shown,
+        }
+    }
+
+    /// The core told these labels of `account`.
+    pub(crate) fn labels_of(account: AccountId, categories: Vec<Category>) -> Event {
+        let told = AccountCategories {
+            account,
+            tags: Tags::Labels,
+            categories,
+        };
+        Event::Mail(MailEvent::Did(ActionEvent::Categories(told)))
+    }
+
     pub(crate) fn account(kind: AccountKind, address: &str) -> AccountSummary {
         AccountSummary {
             id: AccountId::random(),
@@ -277,6 +379,28 @@ pub(crate) mod tests {
             total: unread + 2,
             loaded: true,
         }
+    }
+
+    #[test]
+    fn what_lies_in_the_bin_is_known_at_any_depth() {
+        let mut data = MailData::default();
+        let one = account(AccountKind::MailServer, "ada@example.com");
+        let row = |id, role, depth| FolderRow {
+            depth,
+            ..folder(id, "Folder", role, 0)
+        };
+        let rows = vec![
+            row(1, FolderRole::Inbox, 0),
+            row(2, FolderRole::Regular, 1),
+            row(3, FolderRole::DeletedItems, 0),
+            row(4, FolderRole::Regular, 1),
+            row(5, FolderRole::Regular, 2),
+            row(6, FolderRole::Regular, 0),
+            row(7, FolderRole::Regular, 1),
+        ];
+        data.apply(&tree(&one, rows));
+        let is_in: Vec<bool> = (1..=8).map(|id| data.is_in_bin(folder_id(id))).collect();
+        assert_eq!(is_in, [false, false, true, true, true, false, false, false]);
     }
 
     pub(crate) fn tree(account: &AccountSummary, rows: Vec<FolderRow>) -> Event {

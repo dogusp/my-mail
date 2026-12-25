@@ -25,8 +25,9 @@ Item {
     signal removeRequested()
     signal retryRequested()
 
+    // The keyboard comes from a card that left, or from Send: a quick second press takes nothing out.
     function focusRemove(reason: int) {
-        remove.forceActiveFocus(reason)
+        remove.takeKeys(reason)
     }
 
     implicitWidth: Theme.scaled(Theme.attachmentCardWidth)

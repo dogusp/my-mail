@@ -8,8 +8,8 @@ use my_mail_model::{
 use proptest::prelude::*;
 
 use super::super::*;
-use super::cases::{act, ask, end, one_event};
-use super::world::{Fate, Kind, World, key, time};
+use super::cases::{act, ask, change, end, one_event, shown};
+use super::world::{Fate, Item, Kind, World, key, time};
 
 const KINDS: [Kind; 3] = [Kind::There, Kind::Apart, Kind::Files];
 
@@ -101,6 +101,7 @@ impl Scene {
         let wish = |wish: EventWish| EventWork::Change {
             seen: self.seen.clone(),
             wish: Box::new(wish),
+            loses: Box::default(),
         };
         let work = match work {
             Work::Title => wish(EventWish {
@@ -184,6 +185,47 @@ async fn what_an_answer_brings_of_others_is_asked_about() {
                     assert!(is_theirs, "{what}");
                 }
             }
+        }
+    }
+}
+
+/// The server made an event and nobody heard of it. Somebody else gave it another title before the user's own later one could go out.
+#[tokio::test]
+async fn a_later_title_asks_when_the_new_event_got_another_one_elsewhere() {
+    for kind in KINDS {
+        for is_renamed in [false, true] {
+            let what = format!("{kind:?} {is_renamed}");
+            let mut world = World::new(kind).await;
+            let made = world.create(0, "lunch", 10, None).await;
+            assert!(matches!(made, ItemsAdded::Step(_)), "{what}");
+            world.count().await;
+            let event = shown(&world, "lunch").await.event;
+            let open = world.store.open_event(event, None).await.unwrap();
+            let name = open.unwrap().event.id;
+            act(&mut world, 0, event, change(name.as_str(), "ours")).await;
+            assert!(world.ask(0, Fate::LostAnswer).await, "{what}");
+            let on_server: Vec<String> = world.server.items.keys().cloned().collect();
+            let [made] = on_server.as_slice() else {
+                panic!("{what}: {on_server:?}")
+            };
+            if is_renamed {
+                let rename = |item: &mut Item| "theirs".clone_into(&mut item.title);
+                world.server.change(made, rename);
+            }
+            while world.ask(0, Fate::Fine).await {}
+            let waiting = world.store.waiting_items().await.unwrap();
+            let states: Vec<_> = waiting
+                .iter()
+                .map(|one| (one.state, one.problem.as_deref()))
+                .collect();
+            let asks = (ItemState::Question, Some(super::super::CHANGED_ELSEWHERE));
+            let (expected, title) = if is_renamed {
+                (vec![asks], "theirs")
+            } else {
+                (Vec::new(), "ours")
+            };
+            assert_eq!(states, expected, "{what}");
+            assert_eq!(world.server.items[made].title, title, "{what}");
         }
     }
 }
@@ -318,6 +360,7 @@ async fn a_plain_occurrence_is_changed_as_its_series_has_it() {
             title: Some(title.to_owned()),
             ..EventWish::default()
         }),
+        loses: Box::default(),
     };
     let one = titled(Some(key(SECOND)), "this one");
     act(&mut scene.world, 0, series, one).await;
@@ -474,4 +517,340 @@ async fn what_an_own_change_hides_is_asked_about() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+const HIDDEN: (ItemState, &str) = (ItemState::Question, "changed_elsewhere");
+
+impl Scene {
+    /// Theirs lies under the first of the user's, so nobody sees it.
+    async fn with_theirs_hidden(kind: Kind, about: About, later: Option<Work>) -> Self {
+        let mut scene = Self::new(kind, about).await;
+        scene.change(Work::Title).await;
+        scene.elsewhere(if about == About::Occurrence {
+            Theirs::OccurrenceTitle
+        } else {
+            Theirs::Title
+        });
+        scene.world.sync().await;
+        scene.world.count().await;
+        let rows = scene.world.view().await;
+        assert!(rows.iter().all(|row| row.title.as_str() != "theirs"));
+        if let Some(later) = later {
+            scene.change(later).await;
+        }
+        scene
+    }
+
+    async fn first(&self) -> crate::WaitingItem {
+        let waiting = self.world.store.waiting_items().await.unwrap();
+        waiting.into_iter().next().unwrap()
+    }
+
+    async fn ask_all(&mut self) {
+        while self.world.ask(0, Fate::Fine).await {}
+    }
+
+    fn has_theirs(&self) -> bool {
+        let item = self.world.server.items.get(&self.name);
+        item.is_some_and(|item| {
+            let of_its_own = item.own.values().flatten().any(|own| own.0 == "theirs");
+            item.title == "theirs" || of_its_own
+        })
+    }
+
+    /// The last of the user's changes asks, and theirs is there.
+    async fn asks_about_theirs(&self, what: &str) {
+        let states = self.states().await;
+        let last = states
+            .last()
+            .map(|(state, problem)| (*state, problem.as_deref().unwrap_or_default()));
+        assert_eq!(last, Some(HIDDEN), "{what}");
+        assert!(self.has_theirs(), "{what}");
+    }
+}
+
+/// What an own change hid stays hidden however that change ends: refused and let go, asked about and let go, or taken back.
+#[tokio::test]
+async fn what_was_hidden_stays_so_when_the_change_that_hid_it_goes() {
+    for kind in KINDS {
+        for about in ABOUT {
+            for later in [Work::Title, Work::Time, Work::Delete] {
+                for asked in [false, true] {
+                    let what = format!("{kind:?} {about:?} {later:?} asked {asked}");
+                    let mut scene = Scene::with_theirs_hidden(kind, about, Some(later)).await;
+                    let first = scene.first().await.id;
+                    if asked {
+                        scene.ask_all().await;
+                        assert_eq!(scene.states().await[0].0, ItemState::Question, "{what}");
+                    } else {
+                        let failed = scene.world.store.item_change_failed(first, "no".to_owned());
+                        failed.await.unwrap();
+                    }
+                    let gone = scene.world.store.let_item_change_go(first).await;
+                    assert!(gone.unwrap(), "{what}");
+                    scene.ask_all().await;
+                    scene.asks_about_theirs(&what).await;
+                    // Yes is yes: it is not asked a second time.
+                    let one = scene.first().await;
+                    scene.world.keep_mine(&one).await;
+                    scene.ask_all().await;
+                    assert_eq!(scene.states().await, [], "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// Another call in its place was no word about what somebody else wrote, nor was the answer to another question.
+#[tokio::test]
+async fn only_the_answer_about_others_agrees_to_what_they_wrote() {
+    for kind in KINDS {
+        for about in ABOUT {
+            for later in [None, Some(Work::Delete)] {
+                for is_question in [false, true] {
+                    let what = format!("{kind:?} {about:?} {later:?} question {is_question}");
+                    let mut scene = Scene::with_theirs_hidden(kind, about, later).await;
+                    let first = scene.first().await;
+                    let store = &scene.world.store;
+                    let who = "invitations_undecided".to_owned();
+                    if is_question {
+                        store.item_change_question(first.id, who).await.unwrap();
+                    } else {
+                        store.item_change_failed(first.id, who).await.unwrap();
+                    }
+                    // What is known now has theirs in it, and nobody showed it to them.
+                    let now = store.item_kept(first.id).await.unwrap();
+                    let decided = store.replace_item_change(first.id, first.call, now).await;
+                    assert!(decided.unwrap(), "{what}");
+                    scene.ask_all().await;
+                    assert!(scene.has_theirs(), "{what}");
+                    let (state, problem) = scene.states().await.remove(0);
+                    assert_eq!((state, problem.as_deref().unwrap()), HIDDEN, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The same for one that takes another's place, when the text of the first is that of what is known now.
+#[tokio::test]
+async fn one_in_place_of_another_asks_about_what_that_one_hid() {
+    for kind in KINDS {
+        for about in ABOUT {
+            let mut scene = Scene::with_theirs_hidden(kind, about, None).await;
+            let first = scene.first().await;
+            let store = &scene.world.store;
+            let whole = store.item_change_question(first.id, "whole_series".to_owned());
+            whole.await.unwrap();
+            let change = crate::NewItemChange {
+                account: first.account,
+                call: first.call,
+                kept: store.item_kept(first.id).await.unwrap(),
+            };
+            let exchanged = store.exchange_item_change(first.id, change).await.unwrap();
+            assert!(matches!(exchanged, Some(crate::ItemsAdded::Step(_))));
+            scene.ask_all().await;
+            scene
+                .asks_about_theirs(&format!("{kind:?} {about:?}"))
+                .await;
+        }
+    }
+}
+
+/// Anything that can happen to changes that wait.
+#[derive(Debug, Clone, Copy)]
+enum Turn {
+    Mine(Work),
+    /// The title, which the user's own can hide.
+    Theirs,
+    Beside(Theirs),
+    Read,
+    Count,
+    Ask(usize, Fate),
+    /// "Yes" to whatever the first one asks.
+    Yes,
+    /// One of them stops: refused, or with a question about something else.
+    Stop(usize, bool),
+    /// Another call takes the place of one that stopped.
+    Replace(usize),
+    LetGo(usize),
+    /// The last step is taken back.
+    Undo,
+}
+
+fn turn() -> impl Strategy<Value = Turn> {
+    let work = prop_oneof![Just(Work::Title), Just(Work::Time), Just(Work::Delete)];
+    let beside = prop_oneof![Just(Theirs::Notes), Just(Theirs::CalledOff)];
+    prop_oneof![
+        4 => work.prop_map(Turn::Mine),
+        2 => Just(Turn::Theirs),
+        1 => beside.prop_map(Turn::Beside),
+        3 => Just(Turn::Read),
+        1 => Just(Turn::Count),
+        4 => (0_usize..3, fate()).prop_map(|(which, fate)| Turn::Ask(which, fate)),
+        1 => Just(Turn::Yes),
+        2 => (0_usize..3, any::<bool>()).prop_map(|(which, asks)| Turn::Stop(which, asks)),
+        2 => (0_usize..3).prop_map(Turn::Replace),
+        2 => (0_usize..3).prop_map(Turn::LetGo),
+        1 => Just(Turn::Undo),
+    ]
+}
+
+impl Scene {
+    /// Whether the user can still change it.
+    async fn is_open(&self) -> bool {
+        let store = &self.world.store;
+        let waiting = store.waiting_items().await.unwrap();
+        let is_deleted = |one: &crate::WaitingItem| {
+            let ItemCall::Event(call) = &one.call else {
+                return false;
+            };
+            matches!(call.work, EventWork::Delete { .. })
+        };
+        let item = self.world.server.items.get(&self.name);
+        let is_off = item.is_none_or(|item| {
+            self.about == About::Occurrence && item.own.get(&SECOND) == Some(&None)
+        });
+        !is_off
+            && !waiting.iter().any(is_deleted)
+            && store.open_event(self.event, None).await.unwrap().is_some()
+    }
+
+    /// Does it, and says whether the user was asked about what others wrote, and said yes.
+    async fn turn(&mut self, turn: Turn) -> bool {
+        let waiting = self.world.store.waiting_items().await.unwrap();
+        let store = &self.world.store;
+        match turn {
+            Turn::Mine(work) => {
+                if self.written < 4 && self.is_open().await {
+                    self.change(work).await;
+                }
+            }
+            Turn::Theirs if self.has_theirs() => {}
+            Turn::Theirs if self.about == About::Occurrence => {
+                self.elsewhere(Theirs::OccurrenceTitle);
+            }
+            Turn::Theirs => self.elsewhere(Theirs::Title),
+            Turn::Beside(Theirs::CalledOff) if self.about == About::Occurrence => {}
+            Turn::Beside(theirs) => self.elsewhere(theirs),
+            Turn::Read => self.world.sync().await,
+            Turn::Count => self.world.count().await,
+            Turn::Ask(which, fate) => {
+                self.world.ask(which, fate).await;
+            }
+            Turn::Yes => {
+                let one = waiting
+                    .into_iter()
+                    .find(|one| one.state == ItemState::Question);
+                let Some(one) = one.filter(|_| self.world.server.items.contains_key(&self.name))
+                else {
+                    return false;
+                };
+                let is_of_others = one.problem.as_deref() == Some(HIDDEN.1);
+                self.world.keep_mine(&one).await;
+                return is_of_others;
+            }
+            Turn::Stop(which, asks) => {
+                let Some(one) = waiting.get(which) else {
+                    return false;
+                };
+                if one.state == ItemState::Ready && which == 0 {
+                    let why = "something else".to_owned();
+                    if asks {
+                        store.item_change_question(one.id, why).await.unwrap();
+                    } else {
+                        store.item_change_failed(one.id, why).await.unwrap();
+                    }
+                }
+            }
+            Turn::Replace(which) => {
+                let one = waiting.into_iter().nth(which);
+                // What asks about others is answered by yes.
+                if let Some(one) = one.filter(|one| one.problem.as_deref() != Some(HIDDEN.1)) {
+                    let now = store.item_kept(one.id).await.unwrap();
+                    let replaced = store.replace_item_change(one.id, one.call, now).await;
+                    replaced.unwrap();
+                }
+            }
+            Turn::LetGo(which) => {
+                if let Some(one) = waiting.get(which) {
+                    store.let_item_change_go(one.id).await.unwrap();
+                }
+            }
+            Turn::Undo => {
+                if let Some(one) = waiting.last() {
+                    store.undo_item_step(one.step).await.unwrap();
+                }
+            }
+        }
+        false
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 400,
+        failure_persistence: None,
+        max_shrink_iters: 1000,
+        ..ProptestConfig::default()
+    })]
+
+    /// However changes end, and whatever else is asked: a title of somebody else that was never on the user's screen is not gone before they said
+    /// yes to that.
+    #[test]
+    fn what_was_never_seen_is_never_gone(
+        kind in kind(),
+        about in about(),
+        turns in proptest::collection::vec(turn(), 3..16),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let gone = runtime.block_on(async {
+            let mut scene = Scene::new(kind, about).await;
+            let mut is_unseen = false;
+            for turn in turns {
+                let was_there = scene.has_theirs();
+                let is_agreed = scene.turn(turn).await;
+                let is_there = scene.has_theirs();
+                is_unseen = (is_unseen || (is_there && !was_there)) && !is_agreed;
+                let rows = scene.world.view().await;
+                is_unseen &= rows.iter().all(|row| row.title.as_str() != "theirs");
+                if is_unseen && !is_there {
+                    return Some(scene.states().await);
+                }
+            }
+            None
+        });
+        prop_assert!(gone.is_none(), "gone, never seen: {gone:?}");
+    }
+}
+
+/// Who saw it with the first of their changes and said yes is not asked again with each later one of the same.
+#[tokio::test]
+async fn a_yes_is_one_for_the_later_changes_of_the_same_too() {
+    for kind in KINDS {
+        for about in ABOUT {
+            let what = format!("{kind:?} {about:?}");
+            let mut scene = Scene::with_theirs_hidden(kind, about, Some(Work::Time)).await;
+            scene.change(Work::Title).await;
+            let mut questions = 0;
+            loop {
+                scene.ask_all().await;
+                let waiting = scene.world.store.waiting_items().await.unwrap();
+                let Some(one) = waiting
+                    .into_iter()
+                    .find(|one| one.state == ItemState::Question)
+                else {
+                    break;
+                };
+                questions += 1;
+                assert!(questions < 5, "{what}: {one:#?}");
+                scene.world.keep_mine(&one).await;
+            }
+            assert_eq!(scene.states().await, [], "{what}");
+            // A list of this server says nothing of the words of an occurrence. They are read with the question, for the first time, and nobody
+            // can tell since when they are there: so each asks.
+            let has_new_words = (kind, about) == (Kind::There, About::Occurrence);
+            assert_eq!(questions, if has_new_words { 3 } else { 1 }, "{what}");
+        }
+    }
 }

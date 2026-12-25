@@ -8,6 +8,8 @@ PickerPopup {
     id: panel
 
     required property var dates
+    // For the search among the events: a year ahead can be chosen too (§3.30).
+    property bool amongEvents: false
 
     // Opens it under the chip in place of the menu that offered it: the focus goes back to what had it
     // before the menu.
@@ -15,7 +17,10 @@ PickerPopup {
         const byKeyboard = menu.openedFromKeyboard
         returnFocusTo = menu.returnFocusTo
         menu.returnFocusTo = null
-        dates.open()
+        if (amongEvents)
+            dates.openForEvents()
+        else
+            dates.open()
         openUnder(chip, byKeyboard)
     }
 

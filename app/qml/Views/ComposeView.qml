@@ -16,6 +16,8 @@ FocusScope {
 
     required property ComposeParts parts
     property bool inline: false
+    // The core's `GroupPeople` of this draft: who is in a group's chip. None while there are no groups to write to.
+    property var groupPeople: null
     // The keys that are not the text's own; in the reading pane only while the focus is in here.
     property bool listening: !inline || activeFocus
     readonly property var draft: parts.draft
@@ -24,8 +26,8 @@ FocusScope {
     readonly property int labelWidth: inline && !draft.ccShown && !draft.bccShown ? Theme.composeLabelInline
                                                                                   : Theme.composeLabelWidth
     // All of it without scrolling, for whoever gives it its height.
-    readonly property real naturalHeight: actionBar.height + fields.contentHeight + formatBar.height
-                                          + noteSpace + missing.space + notice.space + textPart.contentHeight + tray.height
+    readonly property real naturalHeight: actionBar.height + protectionBar.height + fields.contentHeight + formatBar.height
+                                          + noteSpace + missing.space + notice.space + hidden.space + textPart.contentHeight + tray.naturalHeight
 
     // What is said over the text, with its distance.
     readonly property real noteSpace: (notes.item as Item)?.visible ? notes.height + Theme.space12 : 0
@@ -115,6 +117,12 @@ FocusScope {
         }
     }
 
+    RecipientGroupMenu {
+        id: groupMenu
+
+        people: view.groupPeople
+    }
+
     component Field: RecipientField {
         id: field
 
@@ -123,6 +131,7 @@ FocusScope {
         suggestions: view.parts.suggestions
         problem: view.draft.problemField === fieldName ? view.draft.problemText : ""
         readOnly: view.draft.held
+        onMenuRequested: (row, chip, byKeyboard) => groupMenu.showFor(recipients, row, chip, byKeyboard)
 
         Line {
             width: parent.width
@@ -145,6 +154,14 @@ FocusScope {
                 view.settle()
         }
 
+        // Send stopped because of people in the Bcc of a file.
+        function onHiddenWanted() {
+            Qt.callLater(hidden.takeFocus)
+        }
+        function onHiddenPeopleWanted() {
+            hidden.showPeople()
+        }
+
         // What has to be put right gets the focus.
         function onProblemTextChanged() {
             if (view.draft.problemText.length === 0)
@@ -158,10 +175,23 @@ FocusScope {
             if (view.draft.askKind === "subject")
                 view.focusSubject()
             else if (["files", "both", "file"].includes(view.draft.askKind))
-                notice.actionButton.forceActiveFocus(Qt.TabFocusReason)
+                notice.takeKeys(Qt.TabFocusReason)
             else if (view.draft.askKind === "" && view.visible && notice.used)
                 textPart.focusText(Qt.OtherFocusReason)
             notice.used = view.draft.askKind !== "" && view.draft.askKind !== "people"
+        }
+    }
+
+    Connections {
+        target: view.parts.protection
+
+        // Send stopped: what the bar says has to be answered first.
+        function onBarWanted() {
+            Qt.callLater(protectionBar.takeFocus)
+        }
+        function onHelpWanted(what: string) {
+            if (what === "files")
+                fileCards.keepFocus(0)
         }
     }
 
@@ -173,7 +203,7 @@ FocusScope {
         anchors.left: parent.left
         anchors.right: parent.right
         // However many people there are, half of the room stays the text's.
-        height: Math.min(contentHeight, Math.max(Theme.controlXl, Math.round((view.height - actionBar.height) / 2)))
+        height: Math.min(contentHeight, Math.max(Theme.controlXl, Math.round((view.height - actionBar.height - protectionBar.height) / 2)))
         contentWidth: width
         contentHeight: rows.height
         boundsBehavior: Flickable.StopAtBounds
@@ -389,6 +419,29 @@ FocusScope {
         }
     }
 
+    // --- People in the Bcc of an attached message --------------------------------------------------
+    ComposeHidden {
+        id: hidden
+
+        readonly property real space: visible ? height + Theme.space12 : 0
+
+        anchors.top: formatBar.bottom
+        anchors.topMargin: view.noteSpace + missing.space + notice.space + Theme.space12
+        anchors.left: parent.left
+        anchors.leftMargin: Theme.space16
+        anchors.right: parent.right
+        anchors.rightMargin: Theme.space16
+        asked: view.draft.hiddenBar ?? null
+        people: view.draft.hiddenPeople ?? []
+        onActed: (act) => {
+            // An answer may send the mail: the core has all of it first.
+            if (act !== "show")
+                view.settle()
+            view.draft.actOnHidden(act)
+        }
+        onFocusLeft: textPart.focusText(Qt.OtherFocusReason)
+    }
+
     // --- The text --------------------------------------------------------------------------------
     ComposeText {
         id: textPart
@@ -396,11 +449,13 @@ FocusScope {
         objectName: "composeText"
         linkButton: formatBar.linkButton
         anchors.top: formatBar.bottom
-        anchors.topMargin: view.noteSpace + missing.space + notice.space
+        anchors.topMargin: view.noteSpace + missing.space + notice.space + hidden.space
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: tray.top
         draft: view.draft
+        quoteNotice: view.parts.protection?.quote ?? null
+        onQuoteNoticeActed: (action) => view.parts.protection.act(action)
         paddingHorizontal: view.inline ? Theme.space16 : Theme.space24
         paddingVertical: view.inline ? Theme.space14 : Theme.space18
     }
@@ -432,9 +487,10 @@ FocusScope {
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         visible: view.parts.files.count > 0
+        // Without scrolling. In the reading pane the view's own height comes of it, so it must not come of that.
+        readonly property real naturalHeight: visible ? cards.height + 2 * Theme.space12 : 0
         // Many files scroll, so the text keeps its room.
-        height: visible ? Math.min(cards.height, Math.max(Theme.controlXl, Math.round(view.height / 4)))
-                          + 2 * Theme.space12 : 0
+        height: visible ? Math.min(naturalHeight, Math.max(Theme.controlXl, Math.round(view.height / 4)) + 2 * Theme.space12) : 0
 
         Line {
             width: parent.width
@@ -530,6 +586,7 @@ FocusScope {
         anchors.left: parent.left
         anchors.right: parent.right
         draft: view.draft
+        protection: view.parts.protection
         inline: view.inline
         onSendRequested: view.send()
         onPopOutRequested: view.popOut()
@@ -540,11 +597,24 @@ FocusScope {
         }
     }
 
+    // --- Who can read it (DESIGN §3.40) ------------------------------------------------------------
+    ComposeProtection {
+        id: protectionBar
+
+        objectName: "protectionBar"
+        anchors.top: actionBar.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        protection: view.parts.protection
+        // What it was about is settled: Send is next, and takes a press of its own.
+        onFocusLeft: actionBar.sendButton.takeKeys(Qt.TabFocusReason)
+    }
+
     ComposeFrom {
         id: fromRow
 
         objectName: "fromRow"
-        anchors.top: actionBar.bottom
+        anchors.top: protectionBar.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         visible: !view.inline
@@ -584,6 +654,11 @@ FocusScope {
         // A Mac's program for mail sends with it (DESIGN §4.7).
         enabled: view.listening && !OwnKeys.mac
         onActivated: view.draft.discard()
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+Y"
+        enabled: view.listening && (view.parts.protection?.can ?? false)
+        onActivated: actionBar.encryptButton.toggle()
     }
     Shortcut {
         sequence: "Ctrl+Shift+A"

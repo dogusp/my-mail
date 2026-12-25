@@ -8,6 +8,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{
     QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant, QVector,
 };
+use my_mail_core::calendar::CalendarEvent;
 use my_mail_core::{AgendaCommand, AgendaEvent, Command, Event, EventKey, Timestamp};
 
 use super::agenda_view::{AgendaView, Effect, Face, Row, next};
@@ -219,9 +220,9 @@ impl cxx_qt::Initialize for qobject::Agenda {
             if !matches!(
                 event,
                 Event::Accounts(_)
+                    | Event::Calendar(CalendarEvent::Card(_) | CalendarEvent::LinkFailed { .. })
                     | Event::Agenda(
                         AgendaEvent::Agenda(_)
-                            | AgendaEvent::Card(_)
                             | AgendaEvent::Now(_)
                             | AgendaEvent::LinkFailed { .. }
                     )

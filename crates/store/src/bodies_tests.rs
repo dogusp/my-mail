@@ -776,10 +776,10 @@ async fn a_conversation_has_the_answers_too() {
         ids.insert(name, id);
     }
     bench.message(recent("alone")).await;
-    let read = async |folder| {
+    let read = async |folder: FolderId| {
         store
             .conversation_to_read(ConversationKey {
-                folder,
+                place: folder.into(),
                 conversation: "talk".parse().unwrap(),
             })
             .await
@@ -970,5 +970,186 @@ proptest! {
             }
             Ok(())
         })?;
+    }
+}
+
+mod protected {
+    use my_mail_model::{MessageProtection, Preview};
+
+    use super::*;
+    use crate::OpenedNote;
+
+    const SOURCE: &[u8] = b"Subject: ...\r\n\r\nclosed";
+
+    fn note(subject: Option<&str>, key: Option<u8>) -> OpenedNote {
+        OpenedNote {
+            protection: MessageProtection::Encrypted,
+            subject: subject.map(Subject::new),
+            key: key.map(|key| vec![key]),
+        }
+    }
+
+    impl Bench {
+        async fn keep_closed(&self, id: MessageId, source: &[u8]) -> Keeping {
+            let revision = self.revision(id).await;
+            let source = Arc::new(source.to_vec());
+            let body = Arc::new(text("closed"));
+            let kept = self
+                .store
+                .keep_protected_body(id, revision, body, source)
+                .await;
+            kept.unwrap()
+        }
+
+        async fn summary(&self, id: MessageId) -> MessageSummary {
+            self.store
+                .message_to_read(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .message
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_stays_as_it_came_for_as_long_as_its_body() {
+        let bench = Bench::new().await;
+        let id = bench.message(recent("m")).await;
+        assert_eq!(bench.store.source(id).await.unwrap(), None);
+        assert_eq!(bench.keep_closed(id, SOURCE).await, Keeping::Kept);
+        assert_eq!(
+            bench.store.source(id).await.unwrap().as_deref(),
+            Some(SOURCE)
+        );
+        let bytes = (SOURCE.len() + "closed".len()) as u64;
+        assert_eq!(bench.store.space().await.unwrap(), [(bench.account, bytes)]);
+        bench.store.tidy_bodies(None, false).await.unwrap();
+        assert!(bench.store.source(id).await.unwrap().is_some());
+
+        // Another one in its place, and then a body with nothing protected in it.
+        bench.keep_closed(id, b"again").await;
+        assert_eq!(
+            bench.store.source(id).await.unwrap().as_deref(),
+            Some(&b"again"[..])
+        );
+        bench.keep(id, text("open")).await;
+        assert_eq!(bench.store.source(id).await.unwrap(), None);
+        assert_eq!(bench.store.space().await.unwrap(), [(bench.account, 4)]);
+
+        let gone = MessageId::from_raw(999).unwrap();
+        let revision = bench.revision(id).await;
+        let kept =
+            bench
+                .store
+                .keep_protected_body(gone, revision, Arc::new(text("x")), Arc::new(vec![1]));
+        assert_eq!(kept.await.unwrap(), Keeping::Gone);
+        assert!(
+            !bench
+                .store
+                .note_opened(gone, note(None, None))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_subject_inside_stays_whatever_the_server_says() {
+        let bench = Bench::new().await;
+        let outside = |subject: &str| RemoteMessage {
+            subject: Subject::new(subject),
+            preview: Preview::new("MIAGCSqGSIb3DQEHA6CA"),
+            protection: Some(MessageProtection::Signed),
+            ..recent("m")
+        };
+        let id = bench.message(outside("...")).await;
+        assert_eq!(
+            bench.summary(id).await.protection,
+            Some(MessageProtection::Signed)
+        );
+        assert!(!bench.summary(id).await.hides_subject);
+        bench.keep_closed(id, SOURCE).await;
+        let news = bench
+            .store
+            .note_opened(id, note(Some("Board minutes"), Some(7)));
+        assert!(news.await.unwrap());
+        let shown = async || {
+            let summary = bench.summary(id).await;
+            (
+                summary.subject.as_str().to_owned(),
+                summary.preview.as_str().to_owned(),
+                summary.protection,
+                summary.hides_subject,
+            )
+        };
+        let expected = (
+            "Board minutes".to_owned(),
+            String::new(),
+            Some(MessageProtection::Encrypted),
+            true,
+        );
+        assert_eq!(shown().await, expected);
+        // The body is as current as before, also when the list says the outer subject again or another one.
+        for subject in ["...", "[...]"] {
+            bench.message(outside(subject)).await;
+            assert_eq!(shown().await, expected);
+            assert!(bench.store.body(id).await.unwrap().unwrap().1);
+        }
+        // Opened again there is nothing new, and one that stays closed takes nothing away.
+        let again = bench
+            .store
+            .note_opened(id, note(Some("Board minutes"), None));
+        assert!(!again.await.unwrap());
+        assert!(!bench.store.note_opened(id, note(None, None)).await.unwrap());
+        assert_eq!(shown().await, expected);
+        assert_eq!(bench.store.messages_opened_with(vec![7]).await.unwrap(), 1);
+        assert_eq!(bench.store.messages_opened_with(vec![8]).await.unwrap(), 0);
+        // Another preview is news of the body, as with any message.
+        let other = RemoteMessage {
+            preview: Preview::new("other"),
+            ..outside("...")
+        };
+        bench.message(other).await;
+        assert!(!bench.store.body(id).await.unwrap().unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn that_a_subject_is_hidden_is_news_also_when_it_stood_there() {
+        let bench = Bench::new().await;
+        let id = bench.message(recent("m")).await;
+        let own = bench.summary(id).await.subject;
+        let opened = |subject: Option<&str>| bench.store.note_opened(id, note(subject, None));
+        assert!(opened(None).await.unwrap(), "that it is encrypted");
+        assert!(!bench.summary(id).await.hides_subject);
+        assert!(opened(Some(own.as_str())).await.unwrap());
+        assert!(!opened(Some(own.as_str())).await.unwrap());
+        let summary = bench.summary(id).await;
+        assert!(summary.hides_subject);
+        assert_eq!(summary.subject, own);
+        // Whoever acts on the chosen message hears it too.
+        let chosen = crate::Chosen::Messages(vec![id]);
+        let facts = bench.store.describe(chosen).await.unwrap();
+        assert_eq!((facts.subject, facts.hides_subject), (Some(own), true));
+    }
+
+    #[tokio::test]
+    async fn a_chosen_key_is_remembered_for_its_part() {
+        let bench = Bench::new().await;
+        let id = bench.message(recent("m")).await;
+        let choose = async |part: &str, key: u8| {
+            let kept = bench.store.choose_key_for(id, part.to_owned(), vec![key]);
+            kept.await.unwrap();
+        };
+        choose("", 1).await;
+        choose("2.1", 2).await;
+        choose("", 3).await;
+        assert_eq!(
+            bench.store.chosen_keys(id).await.unwrap(),
+            [(String::new(), vec![3]), ("2.1".to_owned(), vec![2])]
+        );
+        let gone = MessageId::from_raw(999).unwrap();
+        let kept = bench.store.choose_key_for(gone, String::new(), vec![1]);
+        kept.await.unwrap();
+        let chosen = bench.store.chosen_keys(gone).await.unwrap();
+        assert_eq!(chosen, [] as [(String, Vec<u8>); 0]);
     }
 }

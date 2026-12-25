@@ -9,6 +9,8 @@ PickerPopup {
     id: popup
 
     required property var picker
+    // Which window it is in: an event's own, by its name, or the calendar.
+    property string owner
 
     function show(anchor: Item, fromKeyboard: bool) {
         picker.open()
@@ -25,6 +27,11 @@ PickerPopup {
 
         function onFinished() {
             popup.close()
+        }
+        // There is one list of them: another window has it now.
+        function onOwnerChanged() {
+            if (popup.visible && popup.picker.owner !== popup.owner)
+                popup.close()
         }
     }
 

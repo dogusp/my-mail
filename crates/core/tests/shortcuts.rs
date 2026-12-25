@@ -1,10 +1,13 @@
 //! The list of shortcuts (`?`) has every key there is: each key of the commands, and each key the
-//! interface handles itself, is in it or among the exceptions here, with the reason.
+//! interface handles itself, is in it or among the exceptions here, with the reason. And the other way:
+//! what it lists for the calendar, the contacts and the rules is done there.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use my_mail_core::commands::{COMMANDS, Keyboard, message_window_shortcuts_on, shortcuts_on};
+use my_mail_core::commands::{
+    COMMANDS, KeyPlace, Keyboard, PLACE_KEYS, message_window_shortcuts_on, place_keys, shortcuts_on,
+};
 
 /// Keys of commands that are not in the list.
 const NOT_LISTED: &[(&str, &str)] = &[
@@ -30,7 +33,6 @@ enum Key {
 use Key::{Listed, Own};
 
 const WRITING: &str = "for writing: DESIGN §4.2 and the tooltips there";
-const CALENDAR: &str = "while the calendar is shown: DESIGN §4.4";
 const HERE: &str = "for what has the focus, as in every program";
 const MENU: &str = "in the menu of its row";
 const MAC: &str = "only on a Mac: DESIGN §4.7";
@@ -47,31 +49,16 @@ const HANDLED: &[(&str, &str, Key)] = &[
     ("CalendarPane", "F10", Listed("Shift+F10")),
     ("CalendarPane", "F2", Listed("F2")),
     ("CalendarPane", "Menu", Listed("Shift+F10")),
-    ("CalendarQuestionDialog", "Ctrl+Enter", Own(CALENDAR)),
-    ("CalendarQuestionDialog", "Ctrl+Return", Own(CALENDAR)),
-    ("CalendarQuick", "Ctrl", Own(CALENDAR)),
-    ("CalendarQuick", "Q", Own(CALENDAR)),
-    ("CalendarScreen", "1", Own(CALENDAR)),
-    ("CalendarScreen", "5", Own(CALENDAR)),
-    ("CalendarScreen", "Alt", Own(CALENDAR)),
-    ("CalendarScreen", "Colon", Own(CALENDAR)),
-    ("CalendarScreen", "Ctrl", Own(CALENDAR)),
-    ("CalendarScreen", "Delete", Listed("Delete")),
-    ("CalendarScreen", "Equal", Own(CALENDAR)),
+    ("CalendarQuestionDialog", "Ctrl+Enter", Listed("Ctrl+Enter")),
+    (
+        "CalendarQuestionDialog",
+        "Ctrl+Return",
+        Listed("Ctrl+Enter"),
+    ),
     ("CalendarScreen", "F10", Listed("Shift+F10")),
-    ("CalendarScreen", "F2", Listed("F2")),
-    ("CalendarScreen", "G", Own(CALENDAR)),
-    ("CalendarScreen", "Greater", Own(CALENDAR)),
     ("CalendarScreen", "Menu", Listed("Shift+F10")),
-    ("CalendarScreen", "Minus", Own(CALENDAR)),
-    ("CalendarScreen", "N", Own(CALENDAR)),
-    ("CalendarScreen", "O", Own(CALENDAR)),
-    ("CalendarScreen", "Period", Own(CALENDAR)),
-    ("CalendarScreen", "Plus", Own(CALENDAR)),
-    ("CalendarScreen", "Q", Own(CALENDAR)),
-    ("CalendarScreen", "T", Own(CALENDAR)),
-    ("CalendarScreen", "V", Own(CALENDAR)),
-    ("CalendarWindow", "Ctrl+W", Own(CALENDAR)),
+    ("CalendarWindow", "Ctrl+W", Listed("Ctrl+W")),
+    ("ComposeEncrypt", "Alt", Own(WRITING)),
     ("ComposeView", "Alt+S", Own(WRITING)),
     ("ComposeView", "Ctrl+Enter", Own(WRITING)),
     ("ComposeView", "Ctrl+Return", Own(WRITING)),
@@ -80,17 +67,31 @@ const HANDLED: &[(&str, &str, Key)] = &[
     ("ComposeView", "Ctrl+Shift+B", Own(WRITING)),
     ("ComposeView", "Ctrl+Shift+C", Own(WRITING)),
     ("ComposeView", "Ctrl+Shift+D", Own(WRITING)),
+    ("ComposeView", "Ctrl+Shift+Y", Own(WRITING)),
     ("ComposeWindow", "Ctrl+W", Own(WRITING)),
+    ("ContactFormDialog", "Ctrl+S", Listed("Ctrl+S")),
+    ("ContactsList", "A", Listed("Ctrl+A")),
+    ("ContactsList", "Ctrl", Listed("Ctrl+Space")),
+    ("ContactsList", "F10", Listed("Shift+F10")),
+    ("ContactsList", "Menu", Listed("Shift+F10")),
+    ("ContactsPlaces", "Delete", Listed("Delete")),
+    ("ContactsPlaces", "F10", Listed("Shift+F10")),
+    ("ContactsPlaces", "F2", Listed("F2")),
+    ("ContactsPlaces", "Menu", Listed("Shift+F10")),
+    ("ContactsScreen", "Alt", Listed("Alt+Left")),
     ("Dialog", "Alt+Left", Listed("Alt+Left")),
     ("Dialog", "Ctrl+[", Own(MAC)),
     ("EventForm", "Alt+S", Own(WRITING)),
-    ("EventForm", "Ctrl+Enter", Own(WRITING)),
-    ("EventForm", "Ctrl+Return", Own(WRITING)),
+    ("EventForm", "Ctrl+Enter", Listed("Ctrl+Enter")),
+    ("EventForm", "Ctrl+Return", Listed("Ctrl+Enter")),
     ("EventForm", "Ctrl+Shift+A", Own(WRITING)),
     ("EventForm", "Ctrl+Shift+D", Own(WRITING)),
-    ("EventWindow", "Ctrl+Shift+V", Own(CALENDAR)),
     ("FieldMenu", "F10", Listed("Shift+F10")),
     ("FieldMenu", "Menu", Listed("Shift+F10")),
+    ("FilesFolders", "Alt", Own(TESTED)),
+    ("FilesFolders", "Ctrl", Own(TESTED)),
+    ("FilesLabels", "Alt", Own(HERE)),
+    ("FilesLabels", "Ctrl", Own(TESTED)),
     ("FilterChip", "Backspace", Own(HERE)),
     ("FilterChip", "Delete", Own(HERE)),
     ("FolderPane", "Alt", Own(MENU)),
@@ -100,8 +101,10 @@ const HANDLED: &[(&str, &str, Key)] = &[
     ("FolderPane", "Menu", Listed("Shift+F10")),
     ("Main", "Ctrl+W", Own(MAC)),
     ("MainScreen", "Alt+Left", Listed("Alt+Left")),
+    ("MainScreen", "Ctrl", Listed("Ctrl+N")),
     ("MainScreen", "Ctrl+[", Own(MAC)),
     ("MainScreen", "Esc", Own(HERE)),
+    ("MainScreen", "N", Listed("Ctrl+N")),
     ("MenuItem", "Alt", Own(TESTED)),
     ("MenuItem", "Ctrl", Own(TESTED)),
     ("MessageList", "A", Listed("Ctrl+A")),
@@ -120,7 +123,9 @@ const HANDLED: &[(&str, &str, Key)] = &[
     ("PlainTextBox", "Ctrl", Own(TESTED)),
     ("RecipientChip", "Backspace", Own(HERE)),
     ("RecipientChip", "Delete", Own(HERE)),
+    ("RecipientChip", "F10", Listed("Shift+F10")),
     ("RecipientChip", "F2", Own(HERE)),
+    ("RecipientChip", "Menu", Listed("Shift+F10")),
     ("RecipientField", "Alt", Own(TESTED)),
     ("RecipientField", "Backspace", Own(HERE)),
     ("RecipientField", "Ctrl", Own(TESTED)),
@@ -145,10 +150,14 @@ const HANDLED: &[(&str, &str, Key)] = &[
     ("RichTextArea", "U", Own(WRITING)),
     ("RichTextArea", "V", Own(WRITING)),
     ("RichTextArea", "Y", Own(WRITING)),
+    ("RulesEditor", "Ctrl+S", Listed("Ctrl+S")),
     ("SearchBox", "Delete", Own(HERE)),
     ("SearchResults", "F10", Listed("Shift+F10")),
     ("SearchResults", "Menu", Listed("Shift+F10")),
     ("SettingsDialog", "Ctrl+,", Listed("Ctrl+,")),
+    ("SettingsPeople", "Delete", Own(HERE)),
+    ("SettingsRules", "F10", Listed("Shift+F10")),
+    ("SettingsRules", "Menu", Listed("Shift+F10")),
     ("Stepper", "Minus", Own(HERE)),
     ("Stepper", "Plus", Own(HERE)),
     ("ToastHost", "Ctrl+Z", Listed("Ctrl+Z")),
@@ -220,7 +229,8 @@ fn handled(qml: &str) -> BTreeSet<String> {
                 keys.insert(name.to_owned());
             }
         }
-        if line.starts_with("sequence") {
+        // What the core's table gives is no key of the file's own.
+        if line.starts_with("sequence") && !line.contains("Session.placeKey(") {
             let written = line.split('"').skip(1).step_by(2);
             keys.extend(written.map(|key| key.replace("\\\\", "\\")));
         }
@@ -258,4 +268,152 @@ fn every_key_the_interface_handles_is_listed_or_an_exception() {
             Own(why) => assert_ne!(*why, ""),
         }
     }
+}
+
+fn qml(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/qml");
+    std::fs::read_to_string(path.join(file)).unwrap()
+}
+
+/// The code of a function of a QML file.
+fn function<'a>(text: &'a str, name: &str) -> &'a str {
+    let start = text
+        .find(&format!("function {name}("))
+        .unwrap_or_else(|| panic!("no function {name}"));
+    let line = text[..start].rfind('\n').map_or(0, |at| at + 1);
+    // It ends with the brace that stands as far in as it begins.
+    let end = format!("\n{}}}\n", &text[line..start]);
+    &text[start..start + text[start..].find(&end).unwrap()]
+}
+
+/// What a `switch` or an `if` in it does something for.
+fn cases(code: &str) -> Vec<&str> {
+    ["case \"", "action === \""]
+        .into_iter()
+        .flat_map(|mark| code.split(mark).skip(1))
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect()
+}
+
+/// What the views do for the keys of their place: the file, and the functions that do it.
+const DONE: &[(KeyPlace, &str, &[&str])] = &[
+    (
+        KeyPlace::Calendar,
+        "Views/CalendarScreen.qml",
+        &["runInGrid", "goAnywhere"],
+    ),
+    (KeyPlace::Contacts, "Views/ContactsScreen.qml", &["run"]),
+    (KeyPlace::Rules, "Views/SettingsRules.qml", &["run"]),
+];
+
+/// Where a form hears a key of its place.
+const IN_FORMS: &[(KeyPlace, &str, &str, &str)] = &[
+    (KeyPlace::Calendar, "send", "EventForm", "Ctrl+Enter"),
+    (KeyPlace::Calendar, "close", "CalendarWindow", "Ctrl+W"),
+    (KeyPlace::Contacts, "save", "ContactFormDialog", "Ctrl+S"),
+    (KeyPlace::Rules, "save", "RulesEditor", "Ctrl+S"),
+];
+
+#[test]
+fn what_is_listed_for_a_place_is_done_there_and_the_other_way() {
+    for (place, file, functions) in DONE {
+        let text = qml(file);
+        let mut done: Vec<&str> = functions
+            .iter()
+            .flat_map(|name| cases(function(&text, name)))
+            .collect();
+        done.sort_unstable();
+        let mut listed: Vec<&str> = place_keys(*place)
+            .filter(|one| !one.in_form)
+            .map(|one| one.id)
+            .collect();
+        listed.sort_unstable();
+        // Each of them once.
+        assert_eq!(done, listed, "{file}");
+        assert!(
+            text.contains(&format!("Session.placeAction(\"{}\", ", place.id())),
+            "{file} asks the core what a key does"
+        );
+    }
+    // What is heard wherever the keyboard is in the calendar is named twice there.
+    let calendar = qml("Views/CalendarScreen.qml");
+    let named = function(&calendar, "isAnywhere").split('"');
+    let named: BTreeSet<&str> = named.skip(1).step_by(2).collect();
+    let done: BTreeSet<&str> = cases(function(&calendar, "goAnywhere"))
+        .into_iter()
+        .collect();
+    assert_eq!(named, done);
+}
+
+#[test]
+fn what_a_form_hears_is_listed_as_its_key() {
+    let forms = PLACE_KEYS.iter().filter(|one| one.in_form);
+    let listed: Vec<_> = forms.map(|one| (one.place, one.id)).collect();
+    let heard: Vec<_> = IN_FORMS
+        .iter()
+        .map(|(place, id, ..)| (*place, *id))
+        .collect();
+    assert_eq!(listed, heard);
+    for (place, id, file, key) in IN_FORMS {
+        let mut of_place = place_keys(*place);
+        let one = of_place.find(|one| one.id == *id).unwrap();
+        // The same on a Mac, where Ctrl is written for ⌘.
+        for keyboard in [Keyboard::Linux, Keyboard::Mac] {
+            assert_eq!(one.first_on(keyboard), *key, "{file}");
+        }
+        assert!(
+            handled(&qml(&format!("Views/{file}.qml"))).contains(*key),
+            "{file}"
+        );
+    }
+}
+
+/// No view asks for something the table doesn't have, for the words behind a button.
+#[test]
+fn what_the_views_ask_the_table_for_is_in_it() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/qml/Views");
+    let mut asked = 0;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for call in text.split("Session.placeKey(\"").skip(1) {
+            let (place, rest) = call.split_once("\", ").unwrap();
+            let place = KeyPlace::named(place).unwrap_or_else(|| panic!("{place}"));
+            // The views of the bar are named by a variable.
+            let id = rest.strip_prefix('"').and_then(|rest| rest.split_once('"'));
+            if let Some((id, _)) = id {
+                let is_there = place_keys(place).any(|one| one.id == id);
+                assert!(is_there, "{}: {id}", path.display());
+                asked += 1;
+            }
+        }
+    }
+    assert!(asked > 10, "they were found: {asked}");
+}
+
+/// The QML tests press keys against a stand-in of the core, which has the same table.
+#[test]
+fn the_stand_in_has_the_same_keys() {
+    let text = qml("tests/mock/Session.qml");
+    let (_, rest) = text.split_once("// place keys: start\n").unwrap();
+    let (written, _) = rest.split_once("        // place keys: end").unwrap();
+    let list = |keys: &[&str]| {
+        let quoted: Vec<String> = keys.iter().map(|key| format!("\"{key}\"")).collect();
+        format!("[{}]", quoted.join(", "))
+    };
+    let mut wanted = String::new();
+    for one in PLACE_KEYS {
+        wanted.push_str(&format!(
+            "        [\"{}\", \"{}\", {}, {}, {}],\n",
+            one.place.id(),
+            one.id,
+            list(one.keys),
+            list(one.keys_on(Keyboard::Mac)),
+            one.in_form
+        ));
+    }
+    assert!(
+        written == wanted,
+        "app/qml/tests/mock/Session.qml, between the two marks, has to be:\n{wanted}"
+    );
 }

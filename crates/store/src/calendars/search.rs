@@ -2,13 +2,15 @@
 //! later than it is written, as cleaning a description takes time.
 
 use my_mail_model::{
-    CalendarId, Description, EventId, OccurrenceKey, OccurrenceTime, Subject, Timestamp,
+    CalendarId, Day, Description, EventId, OccurrenceKey, OccurrenceTime, Subject, Timestamp,
 };
 use my_mail_search::fold;
 use rusqlite::params;
 
 use super::rows::{self, DAY, EventRow};
-use super::{shown, view};
+use super::shown;
+use super::view::{self, COLUMNS, ViewRow, ViewSpan};
+use crate::address;
 use crate::db::Db;
 use crate::search::fill::plain;
 use crate::{Store, StoreError};
@@ -51,6 +53,45 @@ pub struct FoundEvents {
     pub coming: Vec<FoundEvent>,
     /// What is over, the last one first.
     pub earlier: Vec<FoundEvent>,
+}
+
+/// What is looked for among the events. `Debug` shows no words.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EventSearch {
+    /// The words; an event has all of them, each as the beginning of one of its own.
+    pub text: String,
+    /// Only in this calendar; `None` for all that are shown.
+    pub calendar: Option<CalendarId>,
+    /// Only what touches this part of time.
+    pub span: ViewSpan,
+    /// The present: what has ended by then is over.
+    pub now: Timestamp,
+    /// The day it is: a whole day before it is over.
+    pub today: Day,
+    /// At most so many in each part.
+    pub most: u32,
+}
+
+impl std::fmt::Debug for EventSearch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventSearch")
+            .field("calendar", &self.calendar)
+            .field("span", &self.span)
+            .field("most", &self.most)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a search found, as the views have it. A series is one row in each part.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EventsFound {
+    /// What is still to come or going on, the next one first.
+    pub coming: Vec<ViewRow>,
+    /// What is over, the last one first.
+    pub earlier: Vec<ViewRow>,
+    /// There is more than was asked for.
+    pub is_cut_off: bool,
 }
 
 /// The words of an event before they are made plain.
@@ -114,18 +155,14 @@ impl Store {
         .await
     }
 
-    /// The events that have every one of these words, in the calendars that are shown, at most so many in each part.
+    /// The events that have every one of these words, in the calendars that are shown.
     ///
     /// # Errors
     ///
     /// The read errors of [`Store::accounts`].
-    pub async fn find_events(
-        &self,
-        text: String,
-        now: Timestamp,
-        most: u32,
-    ) -> Result<FoundEvents, StoreError> {
-        self.call(move |connection, path| find(Db::new(connection, path), &text, now, most))
+    pub async fn search_events(&self, search: EventSearch) -> Result<EventsFound, StoreError> {
+        self.views()
+            .read(move |connection, path| find(Db::new(connection, path), &search))
             .await
     }
 }
@@ -218,7 +255,10 @@ fn words_of(db: Db<'_>, rows: Vec<(i64, i64)>) -> Result<Vec<Words>, StoreError>
     Ok(found)
 }
 
-fn as_shown(db: Db<'_>, row: &EventRow) -> Result<Option<my_mail_model::EventRecord>, StoreError> {
+pub(super) fn as_shown(
+    db: Db<'_>,
+    row: &EventRow,
+) -> Result<Option<my_mail_model::EventRecord>, StoreError> {
     let Some(calendar) = rows::calendar(db, row.calendar)? else {
         return Ok(None);
     };
@@ -279,7 +319,8 @@ pub(crate) fn events_with(
 ) -> Result<FoundEvents, StoreError> {
     let phrases: Vec<String> = keys
         .iter()
-        .map(|key| fold(key))
+        .flat_map(|key| address::written(key))
+        .map(|key| fold(&key))
         .filter(|key| !key.trim().is_empty())
         .map(|key| format!("\"{}\"", key.replace('"', "\"\"")))
         .collect();
@@ -318,12 +359,63 @@ pub(crate) fn events_with(
     )
 }
 
-fn find(db: Db<'_>, text: &str, now: Timestamp, most: u32) -> Result<FoundEvents, StoreError> {
-    let Some(query) = query(text) else {
-        return Ok(FoundEvents::default());
+fn find(db: Db<'_>, search: &EventSearch) -> Result<EventsFound, StoreError> {
+    let Some(query) = query(&search.text) else {
+        return Ok(EventsFound::default());
     };
-    let which = "e.id IN (SELECT rowid FROM event_index WHERE event_index MATCH ?1)";
-    found(db, which, &query, now, most)
+    let mut found = EventsFound {
+        coming: rows_of(db, search, &query, true)?,
+        earlier: rows_of(db, search, &query, false)?,
+        is_cut_off: false,
+    };
+    let most = usize::try_from(search.most).unwrap_or(usize::MAX);
+    found.is_cut_off = found.coming.len() > most || found.earlier.len() > most;
+    found.coming.truncate(most);
+    found.earlier.truncate(most);
+    Ok(found)
+}
+
+/// One part of what a search found, and one row more than is wanted when there is more.
+fn rows_of(
+    db: Db<'_>,
+    search: &EventSearch,
+    query: &str,
+    is_coming: bool,
+) -> Result<Vec<ViewRow>, StoreError> {
+    let (which, order, compare) = if is_coming {
+        ("min", "ASC", ">")
+    } else {
+        ("max", "DESC", "<=")
+    };
+    // SQLite gives the other columns of the row that has the least or the greatest.
+    let sql = format!(
+        "SELECT {COLUMNS}, {which}(o.starts * CASE o.all_day WHEN 1 THEN {DAY} ELSE 1 END) AS at \
+         FROM events AS e JOIN occurrences AS o ON o.event_id = e.id \
+         JOIN calendars AS c ON c.id = o.calendar_id JOIN accounts AS a ON a.id = c.account_id \
+         WHERE e.id IN (SELECT rowid FROM event_index WHERE event_index MATCH ?1) \
+           AND o.is_shown = 1 AND c.is_hidden = 0 AND c.gone_since IS NULL AND a.removal_pending = 0 \
+           AND (?8 IS NULL OR c.id = ?8) \
+           AND CASE o.all_day \
+             WHEN 1 THEN o.ends {compare} ?3 AND o.ends > ?6 AND o.starts < ?7 \
+             ELSE o.ends {compare} ?2 AND (o.ends > ?4 OR (o.ends = o.starts AND o.starts >= ?4)) AND o.starts < ?5 END \
+         GROUP BY e.calendar_id, coalesce(e.series, e.remote_id) ORDER BY at {order}, e.id LIMIT ?9"
+    );
+    let rows = db.all(
+        &sql,
+        params![
+            query,
+            search.now.unix_millis(),
+            search.today.epoch_days(),
+            search.span.from.unix_millis(),
+            search.span.until.unix_millis(),
+            search.span.first.epoch_days(),
+            search.span.end.epoch_days(),
+            search.calendar.map(CalendarId::raw),
+            search.most.saturating_add(1),
+        ],
+        view::raw,
+    )?;
+    rows.into_iter().map(|row| row.row(db)).collect()
 }
 
 /// The events that `condition` with `value` for `?1` is true of.

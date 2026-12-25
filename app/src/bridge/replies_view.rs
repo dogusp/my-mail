@@ -717,7 +717,7 @@ impl TimesView {
         TimesFace {
             value: calendar.hour(self.time.0, self.time.1),
             problem: if self.unread {
-                "Write a time like 8:00"
+                "Type a time like 08:00."
             } else {
                 ""
             },
@@ -756,6 +756,10 @@ pub(crate) struct ZonesFace {
 /// The time zones that match, then always this computer's and the mailbox's.
 #[derive(Debug, Default)]
 pub(crate) struct ZonesView {
+    /// "None" stands over one's own zones: one can do without.
+    has_none: bool,
+    /// Something else was typed, and what stands here is what matched before: `Enter` waits for the answer.
+    is_stale: bool,
     query: String,
     rows: Vec<ZoneRow>,
     found: bool,
@@ -763,10 +767,34 @@ pub(crate) struct ZonesView {
 }
 
 impl ZonesView {
-    pub(crate) fn search(&mut self, text: &str) -> Command {
+    /// With "None", which has no id.
+    pub(crate) fn with_none() -> Self {
+        Self {
+            has_none: true,
+            ..Self::default()
+        }
+    }
+
+    /// What is looked for now.
+    pub(crate) fn query(&mut self, text: &str) -> String {
+        self.is_stale = text.trim() != self.query;
         text.trim().clone_into(&mut self.query);
-        let text = self.query.clone();
+        self.query.clone()
+    }
+
+    pub(crate) fn search(&mut self, text: &str) -> Command {
+        let text = self.query(text);
         Command::Replies(RepliesCommand::FindZone { text })
+    }
+
+    /// "None" is there until something else is looked for: `Enter` after a slip of the fingers doesn't choose it.
+    fn none(&self) -> Option<ZoneRow> {
+        let is_meant = "none".starts_with(&self.query.to_lowercase());
+        (self.has_none && is_meant).then(|| ZoneRow {
+            city: "None".to_owned(),
+            marks: super::shortcuts_view::marks("None", &self.query),
+            ..ZoneRow::default()
+        })
     }
 
     pub(crate) fn told(&mut self, zones: &[Zone]) {
@@ -782,6 +810,7 @@ impl ZonesView {
         };
         let mut rows: Vec<ZoneRow> = zones.iter().filter(|zone| !is_own(zone)).map(row).collect();
         let matches = rows.len();
+        rows.extend(self.none());
         rows.extend(zones.iter().filter(is_own).map(row));
         if matches > 0 {
             rows[0].heading = "Matches";
@@ -792,6 +821,7 @@ impl ZonesView {
         self.found = matches > 0 || rows.iter().any(|row| !row.marks.is_empty());
         self.rows = rows;
         self.marked = 0;
+        self.is_stale = false;
     }
 
     pub(crate) fn rows(&self) -> &[ZoneRow] {
@@ -806,6 +836,9 @@ impl ZonesView {
     }
 
     pub(crate) fn choose(&self, row: i32) -> Option<&str> {
+        if self.is_stale {
+            return None;
+        }
         let row = self.rows.get(usize::try_from(row).ok()?)?;
         Some(&row.id)
     }
@@ -819,8 +852,13 @@ impl ZonesView {
                 format!("No city or time zone matches “{}”.", self.query)
             },
             marked_row: marked.map_or(-1, |_| i32::try_from(self.marked).unwrap_or(-1)),
-            marked_text: marked
-                .map_or_else(String::new, |row| format!("{}, {}", row.city, row.note)),
+            marked_text: marked.map_or_else(String::new, |row| {
+                if row.note.is_empty() {
+                    row.city.clone()
+                } else {
+                    format!("{}, {}", row.city, row.note)
+                }
+            }),
         }
     }
 }

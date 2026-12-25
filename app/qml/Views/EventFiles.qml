@@ -8,7 +8,7 @@ import MyMail
 Item {
     id: tray
 
-    // The core's `DraftFiles`.
+    // The core's `EventDraftFiles`.
     required property var files
     // The height of the window: many files scroll, so the text keeps its room.
     required property real room
@@ -16,6 +16,17 @@ Item {
 
     // The last file left: the keyboard goes back to the text.
     signal emptied()
+
+    // The first file that can't go along gets the keyboard.
+    function focusWrong() {
+        for (let at = 0; at < fileCards.count; at++) {
+            const card = fileCards.itemAt(at) as AttachmentCard
+            if (card?.wrong) {
+                card.focusRemove(Qt.OtherFocusReason)
+                return
+            }
+        }
+    }
 
     visible: files.count > 0
     height: visible ? Math.min(cards.height, Math.max(Theme.controlXl, Math.round(room / 4))) + 2 * Theme.space12 : 0
@@ -82,6 +93,12 @@ Item {
         function onAnnouncement(text: string) {
             tray.Accessible.announce(text)
         }
+    }
+
+    // What was wrong already when the form opened, told once somebody can hear it.
+    Component.onCompleted: {
+        if (files.problems.length > 0)
+            Qt.callLater(() => tray.Accessible.announce(tray.files.problems))
     }
 
     Accessible.role: Accessible.List

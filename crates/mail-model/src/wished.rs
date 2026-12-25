@@ -163,6 +163,8 @@ impl EventRecord {
             Some(true) if event.online == Online::No => event.online = Online::Pending,
             _ => {}
         }
+        // Whether any is left when some go is only known at the server.
+        event.has_files |= wish.files.as_ref().is_some_and(|wish| !wish.add.is_empty());
         event
     }
 
@@ -287,6 +289,7 @@ fn change(id: &mut RemoteId, from: &RemoteId, to: &RemoteId) {
 fn seen_mut(work: &mut EventWork) -> Option<&mut EventSeen> {
     match work {
         EventWork::Create { .. } => None,
+        EventWork::Take { seen, .. } => seen.as_mut(),
         EventWork::Change { seen, .. }
         | EventWork::Answer { seen, .. }
         | EventWork::Delete { seen, .. }
@@ -381,6 +384,8 @@ impl MoveCall {
         Some(Self {
             from: from.clone(),
             account: (there != now).then_some(there),
+            // Within one account there is one answer.
+            called_off: self.called_off.filter(|_| there != now),
             ..self.clone()
         })
     }
@@ -537,7 +542,10 @@ impl EventWork {
         match self {
             Self::Change { wish, .. } => wish.time.is_some() || wish.repeats.is_some(),
             Self::Cut { .. } | Self::End { .. } => true,
-            Self::Create { .. } | Self::Answer { .. } | Self::Delete { .. } => false,
+            // A change by mail can, and until the server has it nothing of that is shown.
+            Self::Create { .. } | Self::Answer { .. } | Self::Delete { .. } | Self::Take { .. } => {
+                false
+            }
         }
     }
 

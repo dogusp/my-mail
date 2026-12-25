@@ -10,7 +10,10 @@
 mod asking;
 mod cut;
 mod managing;
-mod moving;
+pub(super) mod moving;
+mod saving;
+mod taking;
+mod visible;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,8 +25,8 @@ use my_mail_dav::{
     Known, Mark, Outcome, Problem, Waiting, name_for,
 };
 use my_mail_ical::{
-    Address, AlarmAction, Calendar, CalendarTime, Component, Event, Organizer, Property, Series,
-    Status, Trigger,
+    Address, AlarmAction, Calendar, CalendarTime, Component, Differences, Event, Organizer,
+    Property, Series, Status, Trigger,
 };
 use my_mail_model::{
     Answer, CalendarAbilities, CalendarHabits, CalendarRecord, CalendarRights, CategoryName,
@@ -40,6 +43,10 @@ use super::{
     Attempt, CalendarList, CalendarRound, Cursor, FORM, aside, check_rule, remote_id, rules, times,
     words,
 };
+
+pub(super) use saving::Reading;
+pub use taking::is_answered_by_mail;
+pub use visible::{looks_as_wished, moved_looks_the_same};
 
 pub(super) const HABITS: CalendarHabits = CalendarHabits {
     counted_by: CountedBy::Us,
@@ -87,6 +94,14 @@ struct File {
     listed: Option<String>,
     text: String,
     is_whole: bool,
+}
+
+/// The meeting in what was kept of an event at a `CalDAV` server, as a message about it is judged against it. `None` for what
+/// another provider kept, for a task, and for a file that was not read whole, which is never written.
+#[must_use]
+pub fn meeting_of(kept: &Kept) -> Option<Series> {
+    let item = read_item(kept).ok().filter(Item::is_whole)?;
+    item.file.series.into_iter().next()
 }
 
 pub(super) fn read_item(kept: &Kept) -> Result<Item<Calendar>, Refusal> {
@@ -195,7 +210,8 @@ const fn telling(asked: Telling) -> my_mail_dav::Telling {
     use my_mail_dav::Telling as Dav;
     match asked {
         Telling::People => Dav::People,
-        Telling::Nobody => Dav::Nobody,
+        // The second never comes as far as this (`Client::settled`): it would be refused, and nobody told.
+        Telling::Nobody | Telling::ByServerOnly => Dav::Nobody,
         Telling::Chosen(TellingChoice::ByMail) => Dav::Chosen(Choice::ByMail),
         Telling::Chosen(TellingChoice::Nobody) => Dav::Chosen(Choice::Nobody),
     }
@@ -229,6 +245,8 @@ struct Writer<'a> {
     me: &'a [Address],
     own: &'a TimeZone,
     at: Timestamp,
+    /// my-mail tells the people, by mail: so they can be told more than a file has room for.
+    is_by_mail: bool,
 }
 
 impl Writer<'_> {
@@ -275,6 +293,10 @@ impl CalDav {
         let me = Address::mailbox(self.me.as_str());
         let others = homes.addresses().iter().filter(|other| !other.is_same(&me));
         std::iter::once(me.clone()).chain(others.cloned()).collect()
+    }
+
+    pub(super) async fn own_addresses(&self) -> Result<Vec<Address>, CalendarError> {
+        Ok(self.addresses(&self.homes().await?))
     }
 
     async fn list(&self, known: &[Href]) -> Result<my_mail_dav::Collections, DavError> {
@@ -326,13 +348,19 @@ impl CalDav {
     }
 
     pub(super) async fn abilities(&self) -> Result<CalendarAbilities, CalendarError> {
-        let can = self.homes().await?.abilities();
+        let mut homes = self.homes().await?;
+        if homes.abilities().invitations == my_mail_dav::Invitations::Unknown {
+            // Once more: if it still doesn't say who invites people, the user is asked before anything is changed.
+            homes = self.ask_homes().await?;
+        }
+        let can = homes.abilities();
         Ok(CalendarAbilities {
             invitations: invitations(can.invitations),
             telling_is_a_choice: false,
             free_busy: can.free_busy,
             colleagues_calendars: false,
-            cancel_message: false,
+            // The mail that calls it off carries it; a server has no place for it.
+            cancel_message: can.invitations == my_mail_dav::Invitations::ByMail,
             propose_time: false,
             categories: true,
             private: true,
@@ -361,8 +389,9 @@ impl CalDav {
         let found = self.list(&known).await?;
         // Some are for tasks only.
         let main = self.main(&found).await?;
+        let homes = self.homes().await?;
         let events = found.list.iter().filter(|one| one.takes_events);
-        let all: Vec<_> = events.map(|one| calendar(one, main.as_ref())).collect();
+        let all: Vec<_> = events.map(|one| calendar(one, &main, &homes)).collect();
         let count = all.len();
         let calendars: Vec<_> = all.into_iter().flatten().collect();
         Ok(CalendarList {
@@ -373,7 +402,7 @@ impl CalDav {
 
     /// The main calendar among those `found`: where the server puts invitations. Where it names none, the only one that can take
     /// events is it, as there would be no place for them without it.
-    async fn main(&self, found: &my_mail_dav::Collections) -> Result<Option<Href>, DavError> {
+    async fn main(&self, found: &my_mail_dav::Collections) -> Result<Main, DavError> {
         let homes = self.homes().await?;
         let named = match self.client.invitations_calendar(&homes).await {
             // It does not say. Anything else that goes wrong leaves it open, and is no reason to delete one.
@@ -390,7 +419,22 @@ impl CalDav {
             .iter()
             .filter(|one| one.takes_events && one.rights.add);
         let only = own.next().filter(|_| own.next().is_none());
-        Ok(named.or_else(|| only.map(|one| one.href.clone())))
+        Ok(match (named, only) {
+            (Some(named), _) => Main::Named(named),
+            (None, Some(only)) => Main::Only(only.href.clone()),
+            (None, None) => Main::Unknown,
+        })
+    }
+
+    pub(super) async fn has_events(&self, calendar: &RemoteId) -> Result<bool, CalendarError> {
+        let href: Href = calendar
+            .as_str()
+            .parse()
+            .map_err(|_| Refusal::Invalid("no calendar of a server"))?;
+        let at = self.collection(&href, true).await?;
+        // Everything there is, by name alone.
+        let all = self.client.changes(&at, None, &Known::new()).await?;
+        Ok(!all.changed.is_empty() || all.doubtful > 0)
     }
 
     pub(super) async fn round(
@@ -513,6 +557,8 @@ impl CalDav {
             me: &me,
             own: &self.own,
             at: call.at,
+            is_by_mail: homes.abilities().invitations == my_mail_dav::Invitations::ByMail
+                || call.telling == Telling::Chosen(TellingChoice::ByMail),
         };
         let at = self.collection(calendar, false).await?;
         let asked = telling(call.telling);
@@ -521,6 +567,10 @@ impl CalDav {
             let name = name_for::<Calendar>(&key.id());
             let made = self.client.create(homes, &at, &name, &file, asked).await?;
             return Ok(self.outcome(made, &me));
+        }
+        if let EventWork::Take { .. } = &call.work {
+            // It takes several calls; the others need not carry them.
+            return Box::pin(self.take(call, &writer, &at, homes)).await;
         }
         let seen = call.work.seen().ok_or(Refusal::Kept)?;
         let mut item = read_item(from.ok_or(Refusal::Kept)?)?;
@@ -632,7 +682,8 @@ fn read_file(item: &Item<Calendar>, me: &[Address], own: &TimeZone) -> Option<Ve
     let reader = Reader {
         id: &id,
         series,
-        item,
+        version: item.version(),
+        is_whole: item.is_whole(),
         me,
         own,
     };
@@ -817,7 +868,9 @@ impl Writer<'_> {
         let mut file = item.file.clone();
         let series = file.series.first_mut().ok_or(Refusal::Kept)?;
         let made = match &call.work {
-            EventWork::Create { .. } | EventWork::Cut { .. } => return Err(Refusal::Kept),
+            EventWork::Create { .. } | EventWork::Cut { .. } | EventWork::Take { .. } => {
+                return Err(Refusal::Kept);
+            }
             EventWork::End { seen } => self.end(series, seen)?,
             EventWork::Change { wish, .. } => self.change(series, seen, wish)?,
             EventWork::Answer { reply, .. } => self.answer(series, seen, reply, call.telling)?,
@@ -862,7 +915,6 @@ impl Writer<'_> {
             return Err(Refusal::NotYours);
         }
         let before = series.clone();
-        let is_news = wish.time.is_some() || wish.place.is_some() || wish.repeats.is_some();
         let event = if let Some(key) = seen.occurrence {
             let id = times::instance(key).ok_or(Refusal::Kept)?;
             let Some(event) = series.change(id, self.own) else {
@@ -881,11 +933,38 @@ impl Writer<'_> {
         if *series == before {
             return Ok(Made::Nothing);
         }
-        let event = match seen.occurrence.and_then(times::instance) {
+        let which = seen.occurrence.and_then(times::instance);
+        let old = before.about(which, self.own);
+        let has_new_time = |event: &Event| {
+            let old = old.as_ref();
+            old.is_none_or(|old| Differences::of(old, event).time)
+        };
+        let event = match which {
             Some(id) => series.change(id, self.own),
             None => series.master_mut(),
         };
-        self.stamp(event.ok_or(Refusal::Kept)?, is_news);
+        let event = event.ok_or(Refusal::Kept)?;
+        let is_another_time = has_new_time(event);
+        // Whoever is uninvited could not be invited again with the version they were taken out of.
+        let is_somebody_out = old.as_ref().is_some_and(|old| {
+            let there = event.attendees();
+            let mut were = old.attendees().into_iter();
+            were.any(|was| !there.iter().any(|one| one.address.is_same(&was.address)))
+        });
+        let is_news = is_another_time
+            || is_somebody_out
+            || wish.time.is_some()
+            || wish.place.is_some()
+            || wish.repeats.is_some();
+        self.stamp(event, is_news);
+        if is_another_time && is_own {
+            // What they answered was about the other time. With the whole, its single ones moved too.
+            if which.is_some() {
+                event.ask_again();
+            } else {
+                series.events_mut().for_each(Event::ask_again);
+            }
+        }
         Ok(Made::Changed)
     }
 
@@ -1087,7 +1166,7 @@ impl Writer<'_> {
 
     fn delete(&self, series: &mut Series, seen: &EventSeen, note: &str) -> Result<Made, Refusal> {
         let has_people = series.events().any(Event::has_people);
-        if has_people && !note.trim().is_empty() {
+        if has_people && !note.trim().is_empty() && !self.is_by_mail {
             return Err(Refusal::Unsupported(EventField::Note));
         }
         let Some(key) = seen.occurrence else {
@@ -1140,14 +1219,47 @@ fn reminder(alarm: &my_mail_ical::Alarm) -> Option<Reminder> {
     })
 }
 
-fn calendar(said: &Collection, main: Option<&Href>) -> Option<CalendarRecord> {
+/// The main calendar of the account, and how that is known.
+enum Main {
+    /// The server says that it puts invitations there.
+    Named(Href),
+    /// The only one events can be added to.
+    Only(Href),
+    Unknown,
+}
+
+impl Main {
+    fn is(&self, one: &Href) -> bool {
+        matches!(self, Self::Named(main) | Self::Only(main) if main == one)
+    }
+
+    fn is_named(&self, one: &Href) -> bool {
+        matches!(self, Self::Named(main) if main == one)
+    }
+}
+
+/// Whether it is the user's own. The rights don't say it: whoever shares a calendar can let others do everything in it, and a server gives
+/// the user every right to its copy of one they subscribed to.
+fn is_own(said: &Collection, homes: &Homes, main: &Main) -> bool {
+    // Where the user's own invitations land is theirs, whoever is said to own it: a server can know one person under two addresses.
+    if main.is_named(&said.href) {
+        return true;
+    }
+    let is_mine = said.owner.as_ref().and_then(|owner| homes.is_me(owner));
+    // Where nobody says whose it is, whoever may only read or write in it has it from somebody else.
+    !said.is_subscribed
+        && !said.is_shared
+        && is_mine.unwrap_or(main.is(&said.href) || said.rights.rename)
+}
+
+fn calendar(said: &Collection, main: &Main, homes: &Homes) -> Option<CalendarRecord> {
     let digits = said
         .colour
         .as_deref()
         .and_then(|colour| colour.strip_prefix('#'));
     let colour = digits.and_then(|digits| u32::from_str_radix(digits, 16).ok());
     let can = |right: bool| right && !said.is_subscribed;
-    let is_main = main == Some(&said.href);
+    let is_main = main.is(&said.href);
     Some(CalendarRecord {
         calendar: RemoteCalendar {
             id: remote_id(said.href.as_str())?,
@@ -1158,6 +1270,7 @@ fn calendar(said: &Collection, main: Option<&Href>) -> Option<CalendarRecord> {
                 Rgb([red, green, blue])
             }),
             is_main,
+            is_own: is_own(said, homes, main),
             rights: CalendarRights {
                 see_details: said.rights.read,
                 see_private: said.rights.read,
@@ -1175,12 +1288,15 @@ fn calendar(said: &Collection, main: Option<&Href>) -> Option<CalendarRecord> {
 }
 
 /// A file while its events are read.
-struct Reader<'a> {
-    id: &'a RemoteId,
-    series: &'a Series,
-    item: &'a Item<Calendar>,
-    me: &'a [Address],
-    own: &'a TimeZone,
+pub(super) struct Reader<'a> {
+    pub(super) id: &'a RemoteId,
+    pub(super) series: &'a Series,
+    /// The version the server gave it, if it is one of a server's.
+    pub(super) version: Option<&'a str>,
+    /// Everything in it was understood.
+    pub(super) is_whole: bool,
+    pub(super) me: &'a [Address],
+    pub(super) own: &'a TimeZone,
 }
 
 impl Reader<'_> {
@@ -1205,7 +1321,8 @@ impl Reader<'_> {
         Some((id, kind))
     }
 
-    fn event(&self, event: &Event) -> Option<EventRecord> {
+    /// What one of its events says. `None` without a time that can be read.
+    pub(super) fn event(&self, event: &Event) -> Option<EventRecord> {
         let (start, end) = (event.start()?, event.end()?);
         let zones = self.series.zones();
         let (time, zone_is_guessed) = times::event_time(&start, &end, Some(zones), self.own)?;
@@ -1239,7 +1356,7 @@ impl Reader<'_> {
             .find(|link| link.url.scheme() == "https");
         Some(EventRecord {
             id,
-            version: self.item.version().and_then(|version| version.parse().ok()),
+            version: self.version.and_then(|version| version.parse().ok()),
             uid: event.uid(),
             kind,
             title: Subject::new(&event.summary()),
@@ -1275,7 +1392,7 @@ impl Reader<'_> {
             has_files: event.attachments().next().is_some(),
             is_cancelled: event.status() == Status::Cancelled,
             is_tentative: event.status() == Status::Tentative,
-            changeable: match (self.item.is_whole(), is_own) {
+            changeable: match (self.is_whole, is_own) {
                 (false, _) => Changeable::Nothing,
                 (true, true) => Changeable::All,
                 (true, false) => Changeable::OwnPart,

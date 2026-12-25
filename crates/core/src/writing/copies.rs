@@ -23,7 +23,8 @@ pub(super) fn is_damaged(store: &Store, file: &DraftFile) -> bool {
     };
     match sum(copy) {
         Ok((size, sha256)) => {
-            let is_other = size != file.size || file.sha256.is_some_and(|noted| noted != sha256);
+            let is_other = size != file.sealed_size.unwrap_or(file.size)
+                || file.sha256.is_some_and(|noted| noted != sha256);
             if is_other {
                 tracing::error!("the copy of an attached file is not what was attached");
             }

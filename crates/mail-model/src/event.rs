@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::text::clean_line;
 use crate::{
-    Answer, AttendeeKind, CategoryName, Day, EmailAddress, EventTime, ItemVersion, Mailbox,
-    MeetingService, OccurrenceKey, Privacy, RemoteCalendar, RemoteId, RepeatRule, Repeats,
+    Answer, AttendeeKind, CategoryName, Day, EmailAddress, EventTime, FilesWish, ItemVersion,
+    Mailbox, MeetingService, OccurrenceKey, Privacy, RemoteCalendar, RemoteId, RepeatRule, Repeats,
     ShortMonths, ShowAs, Subject, Timestamp,
 };
 
@@ -191,13 +191,17 @@ impl Reminders {
     /// The one that is shown and changed: of those on the screen before the start, or at it, the earliest. In minutes.
     #[must_use]
     pub fn shown(&self, usual: &[Reminder]) -> Option<u32> {
-        let minutes = self.all(usual).iter().filter_map(|reminder| {
+        self.on_screen(usual).max()
+    }
+
+    /// Each of those on the screen before the start, or at it, in minutes: the user is reminded that often.
+    pub fn on_screen<'a>(&'a self, usual: &'a [Reminder]) -> impl Iterator<Item = u32> + 'a {
+        self.all(usual).iter().filter_map(|reminder| {
             let ReminderAt::BeforeStart(minutes) = reminder.at else {
                 return None;
             };
             u32::try_from(minutes).ok().filter(|_| !reminder.by_mail)
-        });
-        minutes.max()
+        })
     }
 }
 
@@ -216,6 +220,20 @@ pub enum Online {
     },
     /// It is, and the link is still to come.
     Pending,
+}
+
+impl Online {
+    /// The link "Join" opens: only that of a meeting service that is known ([`meeting_service`](crate::meeting_service)). Any other is
+    /// a link like those in a mail, which nobody opens without seeing where it leads.
+    #[must_use]
+    pub fn join_link(&self) -> Option<(url::Url, MeetingService)> {
+        let Self::Link { url, .. } = self else {
+            return None;
+        };
+        let url = url::Url::parse(url).ok()?;
+        let service = crate::meeting_service(&url)?;
+        Some((url, service))
+    }
 }
 
 impl fmt::Debug for Online {
@@ -433,6 +451,7 @@ pub enum EventField {
     Categories,
     Reminder,
     Online,
+    Files,
     /// The words with an answer or a cancellation.
     Note,
     /// Another time proposed with an answer.
@@ -488,6 +507,9 @@ pub struct EventWish {
     pub reminder: Option<Option<u32>>,
     /// Whether it is held online at the calendar's own service ([`CalendarRecord::makes_links`]).
     pub online: Option<bool>,
+    /// Files that come to it or go. Only where [`CalendarAbilities::files`](crate::CalendarAbilities::files) says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<FilesWish>,
 }
 
 impl EventWish {
@@ -527,6 +549,7 @@ impl EventWish {
             (self.categories.is_some(), EventField::Categories),
             (self.reminder.is_some(), EventField::Reminder),
             (self.online.is_some(), EventField::Online),
+            (self.files.is_some(), EventField::Files),
         ]
         .into_iter()
         .filter_map(|(is_there, field)| is_there.then_some(field))
@@ -602,6 +625,9 @@ pub enum Telling {
     /// What the user chose when the server did not say who sends the invitations. It says whether people hear of it, and
     /// is `People` or `Nobody` as soon as the server does say it.
     Chosen(TellingChoice),
+    /// Nobody may hear of it in this account, but the user is fine with a server that can't keep quiet. The provider's side makes it `People`
+    /// at such a server, and "nobody" at every other one, so that my-mail itself writes to nobody.
+    ByServerOnly,
 }
 
 /// The user's choice where the server does not say who tells people.
@@ -615,10 +641,13 @@ pub enum TellingChoice {
 }
 
 impl Telling {
-    /// Whether people are to hear of it.
+    /// Whether people are to hear of it, or may.
     #[must_use]
     pub const fn is_wanted(self) -> bool {
-        matches!(self, Self::People | Self::Chosen(TellingChoice::ByMail))
+        matches!(
+            self,
+            Self::People | Self::Chosen(TellingChoice::ByMail) | Self::ByServerOnly
+        )
     }
 }
 
@@ -705,6 +734,9 @@ pub enum EventOutcome {
     },
     /// Nothing is changed: these later occurrences were called off, and the server would bring them back in a new series.
     WouldComeBack(Vec<OccurrenceKey>),
+    /// Nothing was written: the change would take something from the series the user was not shown. These are the occurrences that
+    /// differ, as they are now.
+    WouldLose(Vec<EventNews>),
 }
 
 /// Something that was written.
@@ -714,7 +746,8 @@ pub struct EventSaved {
     pub news: Vec<EventNews>,
     /// Who was told.
     pub told: Told,
-    /// Everything that was wished is there. A server that keeps less than it is given makes it `false`.
+    /// Everything that was wished is there. A server that keeps less than it is given makes it `false`. Of the guests it says nothing where
+    /// [`Told::Unknown`] does.
     pub is_as_wished: bool,
 }
 
@@ -743,6 +776,34 @@ pub enum OccurrenceTime {
 mod tests {
     use super::*;
     use crate::{ClaimedAddress, Clock, DisplayName, LocalTime};
+
+    /// Whatever stands in an event, only a meeting of a known service is one press away.
+    #[test]
+    fn only_a_known_service_is_joined() {
+        let link = |url: &str| Online::Link {
+            url: url.to_owned(),
+            service: None,
+        };
+        let zoom = link("https://zoom.us/j/123456789");
+        let (url, service) = zoom.join_link().unwrap();
+        assert_eq!(url.as_str(), "https://zoom.us/j/123456789");
+        assert_eq!(service, MeetingService::Zoom);
+        // What the event says of the service is somebody else's word.
+        let false_name = Online::Link {
+            url: "https://example.com/j/123456789".to_owned(),
+            service: Some(MeetingService::Zoom),
+        };
+        for online in [
+            false_name,
+            link("http://zoom.us/j/123456789"),
+            link("tel:+4930123456"),
+            link("no link"),
+            Online::No,
+            Online::Pending,
+        ] {
+            assert_eq!(online.join_link(), None, "{online:?}");
+        }
+    }
 
     fn record() -> EventRecord {
         let day = Day::new(2026, 12, 15).unwrap();
@@ -873,6 +934,7 @@ mod tests {
         ]);
         assert_eq!(mixed.shown(&usual), Some(30));
         assert_eq!(mixed.all(&usual).len(), 6);
+        assert_eq!(mixed.on_screen(&usual).collect::<Vec<_>>(), [15, 30]);
         assert_eq!(
             Reminders::Own(vec![own(before(-5), false)]).shown(&usual),
             None
@@ -925,6 +987,10 @@ mod tests {
                 online: Some(false),
                 ..own.clone()
             },
+            EventWish {
+                files: Some(crate::FilesWish::default()),
+                ..own.clone()
+            },
         ];
         for wish in others {
             assert!(!wish.is_own_part(), "{wish:?}");
@@ -951,6 +1017,7 @@ mod tests {
     fn only_a_choice_to_tell_tells() {
         assert!(Telling::People.is_wanted());
         assert!(Telling::Chosen(TellingChoice::ByMail).is_wanted());
+        assert!(Telling::ByServerOnly.is_wanted());
         assert!(!Telling::Nobody.is_wanted());
         assert!(!Telling::Chosen(TellingChoice::Nobody).is_wanted());
     }

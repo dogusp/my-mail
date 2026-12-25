@@ -9,6 +9,7 @@ use std::time::Duration;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -28,11 +29,12 @@ pub(super) struct Names {
 }
 
 impl Names {
-    pub(super) async fn start() -> Self {
+    /// They are answered for as long as `tasks` runs.
+    pub(super) async fn start(tasks: &mut JoinSet<()>) -> Self {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = socket.local_addr().unwrap();
         let records = Records::default();
-        tokio::spawn(answer(socket, Arc::clone(&records)));
+        tasks.spawn(answer(socket, Arc::clone(&records)));
         Self { records, address }
     }
 
@@ -192,7 +194,7 @@ pub(super) struct Response {
     pub(super) wait: Duration,
 }
 
-/// Serves until the test ends.
+/// Serves until it is ended from outside.
 pub(super) async fn serve<F>(listener: TcpListener, acceptor: TlsAcceptor, handle: F)
 where
     F: Fn(Request) -> Option<Response> + Clone + Send + Sync + 'static,

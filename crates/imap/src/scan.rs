@@ -82,6 +82,10 @@ trait Reader: Send {
     fn take(&mut self, uids: &UidSet, lean: bool, incoming: Incoming) -> Option<Untagged>;
     /// Every message read so far.
     fn seen(&mut self) -> &UidSet;
+    /// Whether the memory is used up.
+    fn is_full(&self) -> bool {
+        false
+    }
 }
 
 /// A message as a list needs it.
@@ -166,6 +170,34 @@ pub struct MessageFlags {
     pub flags: Flags,
     /// The number of its last change.
     pub modseq: Option<ModSeq>,
+    /// At Gmail its labels. `None` elsewhere, and where the server told the flags by themselves.
+    pub gmail: Option<GmailData>,
+}
+
+/// What Gmail calls the messages asked for. Every UID is in exactly one of the four, as in [`MessageBatch`].
+#[derive(Debug, Clone, Default)]
+pub struct GmailIdBatch {
+    /// The ids, by UID.
+    pub found: Vec<GmailIds>,
+    /// The messages that are not there any more.
+    pub gone: UidSet,
+    /// Messages that are there, and whose ids the server does not give.
+    pub unreadable: UidSet,
+    /// Those not looked at yet: ask again with these.
+    pub left: UidSet,
+    /// What the server said when it was away or busy for some of those.
+    pub busy: Option<ServerReply>,
+}
+
+/// What Gmail calls one message, in every folder the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GmailIds {
+    /// Where it was asked for.
+    pub uid: Uid,
+    /// Its number, the same as in the Gmail API, which writes it in hexadecimal digits.
+    pub message: u64,
+    /// That of its conversation.
+    pub thread: Option<u64>,
 }
 
 /// The beginning of a message's text.
@@ -221,6 +253,15 @@ impl Connection {
             .uids(uids)
             .word(items)
             .expecting(answers, literal)
+    }
+
+    /// What is asked for to know a message's flags. At Gmail a label is as good as a flag.
+    pub(crate) fn flag_items(&self) -> &'static str {
+        if self.can(Feature::Gmail) {
+            "(UID FLAGS X-GM-LABELS)"
+        } else {
+            "(UID FLAGS)"
+        }
     }
 
     /// The UIDs of every message in the folder. As many as the folder has: a list that is shorter or
@@ -597,47 +638,94 @@ impl Connection {
         uids: &UidSet,
     ) -> Result<FlagBatch, ImapError> {
         self.at(folder).await?;
-        let mut batch = FlagBatch::default();
-        let mut reading = FlagReading::default();
+        let mut reading = FlagReading {
+            with_labels: self.can(Feature::Gmail),
+            ..FlagReading::default()
+        };
+        let rest = self.read_portions(uids, &mut reading).await?;
+        let mut found = reading.found;
+        found.sort_by_key(|flags| flags.uid);
+        found.dedup_by_key(|flags| flags.uid);
+        let postponed: UidSet = reading.postponed.into_iter().collect();
+        let postponed = postponed.difference(&found.iter().map(|flags| flags.uid).collect());
+        Ok(FlagBatch {
+            found,
+            gone: rest.gone,
+            unreadable: rest.unreadable,
+            left: rest.left.union(&postponed),
+            busy: rest.busy,
+        })
+    }
+
+    /// What Gmail calls messages, the newest first: an id that stays the same in every folder, and in its API.
+    ///
+    /// # Errors
+    ///
+    /// [`ImapError::Unsupported`] at a server that is not Gmail, and as [`Connection::messages`].
+    pub async fn gmail_ids(
+        &mut self,
+        folder: FolderRef<'_>,
+        uids: &UidSet,
+    ) -> Result<GmailIdBatch, ImapError> {
+        if !self.can(Feature::Gmail) {
+            return Err(ImapError::Unsupported(Feature::Gmail));
+        }
+        self.at(folder).await?;
+        let mut reading = GmailIdReading::default();
+        let rest = self.read_portions(uids, &mut reading).await?;
+        let mut found = reading.found;
+        found.sort_by_key(|ids| ids.uid);
+        found.dedup_by_key(|ids| ids.uid);
+        Ok(GmailIdBatch {
+            found,
+            gone: rest.gone,
+            unreadable: rest.unreadable,
+            left: rest.left,
+            busy: rest.busy,
+        })
+    }
+
+    /// Reads a little about each of many messages, thousands with one command. What was read before the server failed is
+    /// kept, and the others are left.
+    async fn read_portions(
+        &mut self,
+        uids: &UidSet,
+        reader: &mut dyn Reader,
+    ) -> Result<Rest, ImapError> {
+        let mut all = Rest::default();
         let mut asked = uids.portions(self.flags_at_once(), MAX_SET);
         while let Some(portion) = asked.pop() {
-            let rest = match self.read(portion.clone(), &mut reading).await {
+            let rest = match self.read(portion.clone(), &mut *reader).await {
                 Ok(rest) => rest,
                 Err(ImapError::Unavailable(reply))
-                    if reply.means_later() && !reading.found.is_empty() =>
+                    if reply.means_later() && !reader.seen().is_empty() =>
                 {
-                    batch.left = batch.left.union(&portion);
-                    batch.busy = Some(reply);
+                    all.left = all.left.union(&portion);
+                    all.busy = Some(reply);
                     break;
                 }
                 // Nothing of this portion; the ones before are worth keeping, and it will be asked for
                 // first the next time.
                 Err(ImapError::Refused(_) | ImapError::Unavailable(_) | ImapError::Incomplete)
-                    if !reading.found.is_empty() =>
+                    if !reader.seen().is_empty() =>
                 {
-                    batch.left = batch.left.union(&portion);
+                    all.left = all.left.union(&portion);
                     break;
                 }
                 Err(error) => return Err(error),
             };
-            batch.gone = batch.gone.union(&rest.gone);
-            batch.unreadable = batch.unreadable.union(&rest.unreadable);
-            batch.left = batch.left.union(&rest.left);
-            batch.busy = batch.busy.or(rest.busy);
-            if !reading.postponed.is_empty() {
+            all.gone = all.gone.union(&rest.gone);
+            all.unreadable = all.unreadable.union(&rest.unreadable);
+            all.left = all.left.union(&rest.left);
+            all.busy = all.busy.or(rest.busy);
+            if reader.is_full() {
                 break;
             }
         }
-        batch.left = asked
+        all.left = asked
             .iter()
-            .fold(batch.left, |left, portion| left.union(portion));
-        batch.found = reading.found;
-        batch.found.sort_by_key(|flags| flags.uid);
-        batch.found.dedup_by_key(|flags| flags.uid);
-        let postponed: UidSet = reading.postponed.into_iter().collect();
-        let postponed = postponed.difference(&batch.found.iter().map(|flags| flags.uid).collect());
-        batch.left = batch.left.union(&postponed);
-        Ok(batch)
+            .fold(all.left, |left, portion| left.union(portion));
+        Ok(all)
     }
 
     fn flags_at_once(&self) -> u64 {
@@ -941,6 +1029,8 @@ impl Reader for Reading {
 /// Flags as they come in.
 #[derive(Default)]
 struct FlagReading {
+    /// Whether the labels at Gmail belong to it.
+    with_labels: bool,
     found: Vec<MessageFlags>,
     new: Vec<Uid>,
     seen: UidSet,
@@ -950,19 +1040,27 @@ struct FlagReading {
 
 impl Reader for FlagReading {
     fn command(&self, connection: &Connection, uids: &UidSet, _: bool) -> Command {
-        connection.fetch(uids, "(UID FLAGS)", 0)
+        connection.fetch(uids, connection.flag_items(), 0)
     }
 
     fn take(&mut self, uids: &UidSet, _: bool, incoming: Incoming) -> Option<Untagged> {
         let Incoming::Data(Untagged::Fetch(mut message)) = incoming else {
             return keep_nothing(incoming);
         };
-        let uid = message.uid.filter(|uid| uids.contains(*uid));
-        let (Some(uid), Some(flags)) = (uid, message.flags.take()) else {
+        let has_labels = message
+            .gmail
+            .as_ref()
+            .is_some_and(|gmail| gmail.labels.is_some());
+        let uid = message
+            .uid
+            .filter(|uid| uids.contains(*uid) && (has_labels || !self.with_labels));
+        let (Some(uid), true) = (uid, message.flags.is_some()) else {
             return Some(Untagged::Fetch(message));
         };
+        let flags = message.flags.take().unwrap_or_default();
         self.new.push(uid);
-        self.weight = self.weight.saturating_add(flags.weight());
+        let labels = message.gmail.as_ref().map_or(0, GmailData::weight);
+        self.weight = self.weight.saturating_add(flags.weight() + labels);
         if self.weight > MEMORY {
             self.postponed.push(uid);
         } else {
@@ -970,8 +1068,52 @@ impl Reader for FlagReading {
                 uid,
                 flags,
                 modseq: message.modseq,
+                gmail: message.gmail,
             });
         }
+        None
+    }
+
+    fn seen(&mut self) -> &UidSet {
+        if !self.new.is_empty() {
+            self.seen = self.seen.union(&self.new.drain(..).collect());
+        }
+        &self.seen
+    }
+
+    fn is_full(&self) -> bool {
+        !self.postponed.is_empty()
+    }
+}
+
+/// Gmail's ids as they come in.
+#[derive(Default)]
+struct GmailIdReading {
+    found: Vec<GmailIds>,
+    new: Vec<Uid>,
+    seen: UidSet,
+}
+
+impl Reader for GmailIdReading {
+    fn command(&self, connection: &Connection, uids: &UidSet, _: bool) -> Command {
+        connection.fetch(uids, "(UID X-GM-MSGID X-GM-THRID)", 0)
+    }
+
+    fn take(&mut self, uids: &UidSet, _: bool, incoming: Incoming) -> Option<Untagged> {
+        let Incoming::Data(Untagged::Fetch(message)) = incoming else {
+            return keep_nothing(incoming);
+        };
+        let uid = message.uid.filter(|uid| uids.contains(*uid));
+        let gmail = message.gmail.as_ref();
+        let (Some(uid), Some(id)) = (uid, gmail.and_then(|gmail| gmail.message_id)) else {
+            return Some(Untagged::Fetch(message));
+        };
+        self.new.push(uid);
+        self.found.push(GmailIds {
+            uid,
+            message: id,
+            thread: gmail.and_then(|gmail| gmail.thread_id),
+        });
         None
     }
 
@@ -997,13 +1139,7 @@ impl Reading {
             .as_ref()
             .and_then(|structure| structure.as_ref().ok())
             .map_or(0, |structure| structure.parts().iter().map(weight).sum());
-        let labels = message
-            .gmail
-            .as_ref()
-            .and_then(|gmail| gmail.labels.as_ref())
-            .map_or(0, |labels| {
-                labels.iter().map(|label| label.len() + 24).sum()
-            });
+        let labels = message.gmail.as_ref().map_or(0, GmailData::weight);
         let weight = header.len() + flags.weight() + parts + labels;
         if self.weight > 0 && self.weight + weight > MEMORY {
             self.postponed.push(uid);
@@ -1068,7 +1204,8 @@ impl<'a> FlagSink<'a> {
         let Some(flags) = message.flags.take() else {
             return Some(Untagged::Fetch(message));
         };
-        self.weight = self.weight.saturating_add(flags.weight());
+        let labels = message.gmail.as_ref().map_or(0, GmailData::weight);
+        self.weight = self.weight.saturating_add(flags.weight() + labels);
         if self.overflowed || self.weight > MEMORY || self.found.len() >= self.most {
             self.overflowed = true;
         } else {
@@ -1076,6 +1213,7 @@ impl<'a> FlagSink<'a> {
                 uid,
                 flags,
                 modseq: message.modseq,
+                gmail: message.gmail,
             });
         }
         None

@@ -17,7 +17,7 @@ use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
 
 /// The calendars of an account whose mail is a `M`.
-pub(super) type Client<M> = Calendars<M, AnyTokens>;
+pub(crate) type Client<M> = Calendars<M, AnyTokens>;
 
 /// Where the calendars of an account are.
 pub(crate) enum CalendarsAt {
@@ -67,10 +67,10 @@ impl From<DavError> for NoCalendars {
 
 /// Makes the clients.
 #[derive(Clone)]
-pub(super) struct CalendarClients<M> {
+pub(crate) struct CalendarClients<M> {
     /// The mail's, for the calendars that are where the mail is.
-    pub(super) mail: Clients<M>,
-    pub(super) store: Store,
+    pub(crate) mail: Clients<M>,
+    pub(crate) store: Store,
 }
 
 impl<M> fmt::Debug for CalendarClients<M> {
@@ -83,7 +83,7 @@ impl<M> fmt::Debug for CalendarClients<M> {
 
 impl<M: Mailbox> CalendarClients<M> {
     /// The calendars of `account`, with what `mailbox` signs in with. No server is asked yet.
-    pub(super) async fn make(
+    pub(crate) async fn make(
         &self,
         account: AccountId,
         mailbox: &M,

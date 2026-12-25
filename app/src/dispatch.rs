@@ -9,7 +9,8 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use my_mail_core::{Event, Events, QuitReason};
+use my_mail_core::contacts::ContactsEvent;
+use my_mail_core::{Event, Events, QuitReason, RulesEvent};
 
 /// Whether a sink could take an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,29 @@ pub(crate) enum Delivery {
 /// Receives events on the pump's thread. It must not block: it only hands the event on.
 pub(crate) type Sink = Box<dyn FnMut(&Event) -> Delivery + Send>;
 
+/// What the core says once and nobody can ask for: an answer to something that began by itself. The core runs before the interface is there,
+/// so it waits here for the object that tells the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Once {
+    /// The removal of an account could not be finished.
+    Accounts,
+    /// A change of a contact stopped.
+    Contacts,
+    /// A rule is gone, or may not be changed.
+    Rules,
+}
+
+impl Once {
+    fn of(event: &Event) -> Option<Self> {
+        match event {
+            Event::AccountsProblem(_) => Some(Self::Accounts),
+            Event::Contacts(ContactsEvent::Ended(_)) => Some(Self::Contacts),
+            Event::Rules(RulesEvent::Gone | RulesEvent::Forbidden { .. }) => Some(Self::Rules),
+            _ => None,
+        }
+    }
+}
+
 /// Fans the core's events out to the interface's objects.
 #[derive(Default)]
 pub(crate) struct Dispatcher {
@@ -35,6 +59,22 @@ struct Inner {
     /// A quit request that arrived while nobody was attached (a signal during start-up). It is
     /// handed to the first sink that attaches, so that early `SIGTERM` still closes the app.
     pending_quit: Option<QuitReason>,
+    /// What was said once before its object was there, each thing once.
+    early: Vec<Event>,
+    /// Whose object is there.
+    present: Vec<Once>,
+}
+
+impl Inner {
+    fn attach(&mut self, mut sink: Sink) {
+        if let Some(reason) = self.pending_quit.take()
+            && sink(&Event::QuitRequested(reason)) == Delivery::Gone
+        {
+            self.pending_quit = Some(reason);
+            return;
+        }
+        self.sinks.push(sink);
+    }
 }
 
 impl Dispatcher {
@@ -44,15 +84,22 @@ impl Dispatcher {
     }
 
     /// Attaches `sink`. If a quit request is waiting, the sink receives it at once.
-    pub(crate) fn attach(&self, mut sink: Sink) {
+    pub(crate) fn attach(&self, sink: Sink) {
+        self.lock().attach(sink);
+    }
+
+    /// The same for the object that tells the user of `once`: it receives what came of that before it was there, in its order.
+    pub(crate) fn attach_for(&self, once: Once, mut sink: Sink) {
         let mut inner = self.lock();
-        if let Some(reason) = inner.pending_quit.take()
-            && sink(&Event::QuitRequested(reason)) == Delivery::Gone
-        {
-            inner.pending_quit = Some(reason);
-            return;
+        let is_of_it = |event: &Event| Once::of(event) == Some(once);
+        while let Some(first) = inner.early.iter().position(is_of_it) {
+            if sink(&inner.early[first]) == Delivery::Gone {
+                return;
+            }
+            inner.early.remove(first);
         }
-        inner.sinks.push(sink);
+        inner.present.push(once);
+        inner.attach(sink);
     }
 
     /// Hands `event` to every attached sink, in the order they attached, and forgets the sinks
@@ -66,6 +113,12 @@ impl Dispatcher {
             && inner.sinks.is_empty()
         {
             inner.pending_quit = Some(*reason);
+        }
+        if let Some(once) = Once::of(event)
+            && !inner.present.contains(&once)
+            && !inner.early.contains(event)
+        {
+            inner.early.push(event.clone());
         }
     }
 
@@ -97,7 +150,10 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use my_mail_core::{Command, Core, CoreConfig, Phase, Status};
+    use my_mail_core::{
+        AccountAction, AccountId, AccountKind, AccountSummary, AccountsProblem, Command, Core,
+        CoreConfig, Phase, Status,
+    };
 
     use super::*;
 
@@ -167,6 +223,56 @@ mod tests {
         let (later, later_rx) = recording();
         dispatcher.attach(later);
         assert!(later_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn what_is_said_once_waits_for_the_object_that_tells_it() {
+        let gone = || Event::Rules(RulesEvent::Gone);
+        let forbidden = Event::Rules(RulesEvent::Forbidden {
+            account: AccountId::random(),
+        });
+        let failed = Event::AccountsProblem(AccountsProblem {
+            action: AccountAction::Remove,
+            account: AccountSummary {
+                id: AccountId::random(),
+                display_name: "Sam Lee".into(),
+                address: "sam.lee@example.org".into(),
+                initials: "SL".into(),
+                kind: AccountKind::Personal,
+                server: None,
+                own_registration: false,
+                needs_sign_in: false,
+            },
+            details: "the keyring is locked".into(),
+        });
+        let dispatcher = Dispatcher::default();
+        let (other, other_rx) = recording();
+        dispatcher.attach(other);
+        for event in [&gone(), &failed, &gone(), &forbidden, &status(Phase::Ready)] {
+            dispatcher.dispatch(event);
+        }
+        // Whoever was there heard it, and what isn't for this one goes on waiting.
+        assert_eq!(other_rx.try_iter().count(), 5);
+        let (lost, lost_rx) = recording();
+        drop(lost_rx);
+        dispatcher.attach_for(Once::Rules, lost);
+        assert_eq!(dispatcher.sink_count(), 1, "a gone sink is not attached");
+        let (rules, rules_rx) = recording();
+        dispatcher.attach_for(Once::Rules, rules);
+        assert_eq!(rules_rx.try_iter().collect::<Vec<_>>(), [gone(), forbidden]);
+        let (accounts, accounts_rx) = recording();
+        dispatcher.attach_for(Once::Accounts, accounts);
+        assert_eq!(accounts_rx.try_iter().collect::<Vec<_>>(), [failed]);
+
+        // From now on it comes as everything does, and is kept for nobody.
+        dispatcher.dispatch(&gone());
+        assert_eq!(rules_rx.try_iter().collect::<Vec<_>>(), [gone()]);
+        let (later, later_rx) = recording();
+        dispatcher.attach_for(Once::Rules, later);
+        assert_eq!(later_rx.try_iter().count(), 0);
+        let (contacts, contacts_rx) = recording();
+        dispatcher.attach_for(Once::Contacts, contacts);
+        assert_eq!(contacts_rx.try_iter().count(), 0);
     }
 
     #[test]

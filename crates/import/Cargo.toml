@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 # The number of a message (`Message-ID`).
 my-mail-compose.workspace = true
+# Calendars and contacts.
+my-mail-ical.workspace = true
 # How the process that reads Outlook files can fail.
 my-mail-confine.workspace = true
 # mbox files, line ends and the header of a message.
@@ -23,6 +25,8 @@ my-mail-pst-helper.workspace = true
 icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # The ends of lines in files of many GB: everything that is read is looked through for signs of damage.
 memchr = "2.8.4"
+# The times of events.
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 serde.workspace = true
 # Whether a file is still the one that was looked at.
 sha2.workspace = true

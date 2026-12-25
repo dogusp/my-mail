@@ -265,7 +265,19 @@ fn office(offset: &str) -> String {
 
 #[test]
 fn the_zones_of_both_sides_stay() {
-    let in_office = |text: String| text.replace("Europe/Berlin", "Office");
+    // A name of any letters, as it is written where a zone is described and beside a time.
+    for (there, beside) in [
+        ("Office", "Office"),
+        (r"Main\, Office", r#""Main, Office""#),
+        (r"Main\, Office", r"Main\, Office"),
+    ] {
+        both_zones_stay(there, beside);
+    }
+}
+
+fn both_zones_stay(there: &str, beside: &str) {
+    let office = |offset| office(offset).replace("Office", there);
+    let in_office = |text: String| text.replace("Europe/Berlin", beside);
     let mine = office("-0800")
         + &in_office(daily(1, FIRST, ""))
         + &in_office(moved(16, 8, 5, "20261209T000000Z"));
@@ -289,8 +301,15 @@ fn the_zones_of_both_sides_stay() {
         let again = Calendar::read(text.as_bytes()).unwrap().series.remove(0);
         for series in [after, again] {
             // Beside that of the new series on that day, where it is at another hour now.
-            assert!(times(&series, "2026-12-16", "2026-12-17").contains(&one[0].to_owned()));
-            assert_eq!(times(&series, "2026-12-15", "2026-12-16")[0], first);
+            assert!(
+                times(&series, "2026-12-16", "2026-12-17").contains(&one[0].to_owned()),
+                "{beside}"
+            );
+            assert_eq!(
+                times(&series, "2026-12-15", "2026-12-16")[0],
+                first,
+                "{beside}"
+            );
         }
     }
 }

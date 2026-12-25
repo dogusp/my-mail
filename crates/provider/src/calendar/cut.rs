@@ -5,7 +5,7 @@ use jiff::tz::TimeZone;
 use my_mail_ical::{CalendarTime, CannotCut, Series};
 use my_mail_model::{
     Answer, CutLosses, CutPart, Day, EventKind, EventRecord, EventWish, Invited, LinkLoss,
-    LostAnswer, LostChange, OccurrenceKey, Online, Reminders, RepeatEnd,
+    LostAnswer, LostChange, OccurrenceKey, Online, Reminders, RepeatEnd, address_key,
 };
 
 use super::error::Refusal;
@@ -146,10 +146,7 @@ pub(super) fn asked_about(losses: &CutLosses, wish: Option<&EventWish>) -> CutLo
     if let Some(people) = &wish.people {
         losses.answers.retain(|lost| {
             let is_them = |who: &my_mail_model::Invitee| {
-                lost.who
-                    .address
-                    .as_str()
-                    .eq_ignore_ascii_case(who.address.as_str())
+                address_key(lost.who.address.as_str()) == address_key(who.address.as_str())
             };
             people.iter().any(is_them)
         });
@@ -239,5 +236,55 @@ pub(super) fn whole(wish: &EventWish, day: Day, first: Day) -> Result<Box<EventW
 pub(super) fn set<T: Clone>(place: &mut T, wished: Option<&T>) {
     if let Some(wished) = wished {
         place.clone_from(wished);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use my_mail_model::{AttendeeKind, ClaimedAddress, Invitee, Mailbox};
+
+    use super::*;
+
+    #[test]
+    fn whoever_is_still_invited_is_asked_again_however_the_address_is_written() {
+        let answer = |address: &str| LostAnswer {
+            who: Mailbox {
+                name: "Lena".into(),
+                address: ClaimedAddress::new(address),
+            },
+            answer: Answer::Accepted,
+            note: String::new(),
+            guests: 0,
+        };
+        let losses = CutLosses {
+            answers: vec![
+                answer("lena@m\u{fc}nchen.example"),
+                answer("\u{212a}im@example.com"),
+            ],
+            ..CutLosses::default()
+        };
+        let invited = |addresses: &[&str]| EventWish {
+            people: Some(
+                addresses
+                    .iter()
+                    .map(|address| Invitee {
+                        address: address.parse().unwrap(),
+                        name: String::new(),
+                        kind: AttendeeKind::Required,
+                    })
+                    .collect(),
+            ),
+            ..EventWish::default()
+        };
+        let asked = |addresses: &[&str]| {
+            let left = asked_about(&losses, Some(&invited(addresses)));
+            left.answers.len()
+        };
+        assert_eq!(asked(&["Lena@xn--mnchen-3ya.example"]), 1);
+        assert_eq!(asked(&["lena@munchen.example", "kim@example.com"]), 0);
+        assert_eq!(
+            asked(&["LENA@m\u{fc}nchen.example", "\u{212a}im@example.com"]),
+            2
+        );
     }
 }

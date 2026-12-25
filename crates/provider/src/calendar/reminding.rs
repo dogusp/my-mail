@@ -3,7 +3,7 @@
 
 use my_mail_gmail::AccessTokens as GoogleTokens;
 use my_mail_graph::AccessTokens as GraphTokens;
-use my_mail_model::{RemoteId, Timestamp};
+use my_mail_model::{OccurrenceKey, RemoteId, Timestamp};
 
 use super::error::{CalendarError, Refusal};
 use super::{Calendars, Span};
@@ -40,6 +40,24 @@ impl<M: GraphTokens, G: GoogleTokens> Calendars<M, G> {
         }
         match self {
             Self::Microsoft(client) => client.reminders(span).await.map(Some),
+            Self::Google(_) | Self::Dav(_) => Ok(None),
+        }
+    }
+
+    /// The id of one occurrence of a series where reminders hold on every device: they name the occurrence, and what is stored of a
+    /// series does not. `None` when the series has none like it any more, and where each device has its own reminders.
+    ///
+    /// # Errors
+    ///
+    /// Any [`CalendarError`].
+    pub async fn occurrence_id(
+        &self,
+        calendar: &RemoteId,
+        series: &RemoteId,
+        key: OccurrenceKey,
+    ) -> Result<Option<RemoteId>, CalendarError> {
+        match self {
+            Self::Microsoft(client) => client.occurrence_id(calendar, series, key).await,
             Self::Google(_) | Self::Dav(_) => Ok(None),
         }
     }

@@ -115,6 +115,7 @@ pub(crate) fn remote_message(server_id: &str, received_at: i64) -> RemoteMessage
         meeting: None,
         classification: Classification::Focused,
         size: Some(1000),
+        protection: None,
     }
 }
 

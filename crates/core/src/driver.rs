@@ -16,7 +16,10 @@ use crate::app;
 use crate::calendar;
 use crate::chooser;
 use crate::command::Message;
+use crate::contacts;
 use crate::event::EventSink;
+use crate::export;
+use crate::import;
 use crate::keys;
 use crate::mail;
 use crate::notify;
@@ -81,15 +84,19 @@ pub(crate) struct AccountsLink {
     pub(crate) keys: Option<mpsc::UnboundedSender<keys::Input>>,
 }
 
-/// The hubs of the agenda, of the calendar, of the notifications, of what is kept here, of automatic replies and of rules.
+/// The hubs of the agenda, of the calendar, of the contacts, of the notifications, of what is kept here, of automatic replies, of rules,
+/// of what comes in from files and of what is saved as files.
 #[derive(Debug, Clone)]
 pub(crate) struct Daily {
     pub(crate) agenda: mpsc::UnboundedSender<agenda::Input>,
     pub(crate) calendar: mpsc::UnboundedSender<calendar::Input>,
+    pub(crate) contacts: mpsc::UnboundedSender<contacts::Input>,
     pub(crate) notify: mpsc::UnboundedSender<notify::Input>,
     pub(crate) storage: mpsc::UnboundedSender<storage::Input>,
     pub(crate) replies: mpsc::UnboundedSender<replies::Input>,
     pub(crate) rules: mpsc::UnboundedSender<rules::Input>,
+    pub(crate) import: mpsc::UnboundedSender<import::Input>,
+    pub(crate) export: mpsc::UnboundedSender<export::Input>,
 }
 
 impl Daily {
@@ -115,6 +122,8 @@ impl Daily {
         let _ = self.agenda.send(agenda::Input::Shutdown(reply));
         let (reply, calendar) = oneshot::channel();
         let _ = self.calendar.send(calendar::Input::Shutdown(reply));
+        let (reply, contacts) = oneshot::channel();
+        let _ = self.contacts.send(contacts::Input::Shutdown(reply));
         let (reply, notify) = oneshot::channel();
         let _ = self.notify.send(notify::Input::Shutdown(reply));
         let (reply, storage) = oneshot::channel();
@@ -123,7 +132,13 @@ impl Daily {
         let _ = self.replies.send(replies::Input::Shutdown(reply));
         let (reply, rules) = oneshot::channel();
         let _ = self.rules.send(rules::Input::Shutdown(reply));
-        let _ = tokio::join!(agenda, calendar, notify, storage, replies, rules);
+        let (reply, import) = oneshot::channel();
+        let _ = self.import.send(import::Input::Shutdown(reply));
+        let (reply, export) = oneshot::channel();
+        let _ = self.export.send(export::Input::Shutdown(reply));
+        let _ = tokio::join!(
+            agenda, calendar, contacts, notify, storage, replies, rules, import, export
+        );
     }
 }
 
@@ -178,6 +193,20 @@ impl MailCore {
     pub(crate) fn with_portal(mut self, portal: Bus) -> Self {
         self.portal = portal;
         self
+    }
+
+    fn import(&self, command: import::ImportCommand, events: &EventSink) {
+        let hub = self.daily().map(|daily| &daily.import);
+        route(hub, command, import::Input::Command, |command| {
+            import::answer_without_mail(command, events);
+        });
+    }
+
+    fn export(&self, command: export::ExportCommand, events: &EventSink) {
+        let hub = self.daily().map(|daily| &daily.export);
+        route(hub, command, export::Input::Command, |command| {
+            export::answer_without_mail(command, events);
+        });
     }
 
     fn daily(&self) -> Option<&Daily> {
@@ -261,6 +290,8 @@ impl MailCore {
                     rules::answer_without_mail(command, events);
                 });
             }
+            Command::Import(command) => self.import(command, events),
+            Command::Export(command) => self.export(command, events),
             // Without mail there is nothing to be told of.
             Command::Notify(command) => {
                 if let Some(daily) = self.daily() {
@@ -362,6 +393,12 @@ impl Handler for MailCore {
                     calendar::answer_without_mail(command, events);
                 });
             }
+            Command::Contacts(command) => {
+                let hub = self.daily().map(|daily| &daily.contacts);
+                route(hub, command, contacts::Input::Command, |command| {
+                    contacts::answer_without_mail(command, events);
+                });
+            }
             Command::App(command) => {
                 let hub = self.app.as_ref().map(|(hub, _)| hub);
                 route(hub, command, app::Input::Command, |_| {
@@ -374,10 +411,11 @@ impl Handler for MailCore {
                     search::answer_without_mail(command, events);
                 });
             }
-            Command::Keys(command) => {
+            Command::Keys(task, command) => {
                 let hub = self.accounts.as_ref().and_then(|link| link.keys.as_ref());
-                let alone = |command: &_| keys::answer_without_mail(command, events);
-                route(hub, command, keys::Input::Command, alone);
+                let alone = |(_, command): &(_, _)| keys::answer_without_mail(command, events);
+                let input = |(task, command)| keys::Input::Command(task, command);
+                route(hub, (task, command), input, alone);
             }
             Command::DescribeRemoval { account } if self.writing().is_some() => {
                 return self.describe_removal(account);
@@ -385,17 +423,15 @@ impl Handler for MailCore {
             command @ (Command::Storage(_)
             | Command::Replies(_)
             | Command::Rules(_)
+            | Command::Import(_)
+            | Command::Export(_)
             | Command::Notify(_)) => self.handle_daily(command, events),
-            command => match &self.accounts {
-                Some(accounts) => {
-                    if accounts.inputs.send(Input::Command(command)).is_err() {
-                        tracing::error!("the account manager has stopped; the command is dropped");
-                    }
-                }
-                None => {
+            command => {
+                let hub = self.accounts.as_ref().map(|link| &link.inputs);
+                route(hub, command, Input::Command, |_| {
                     tracing::debug!("the core manages no accounts here; the command is ignored");
-                }
-            },
+                });
+            }
         }
         None
     }
@@ -797,7 +833,10 @@ mod tests {
     fn without_accounts_the_list_is_empty_and_account_commands_are_ignored() {
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(Message::Command(Command::QueryAccounts)).unwrap();
-        tx.send(Message::Command(Command::CancelSignIn)).unwrap();
+        tx.send(Message::Command(Command::CancelSignIn {
+            attempt: crate::SignInAttempt::default(),
+        }))
+        .unwrap();
         tx.send(Message::Shutdown).unwrap();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         block_on(run(MailCore::default(), rx, EventSink::new(event_tx)));
@@ -874,8 +913,13 @@ mod tests {
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         // Forwarding to a stopped manager is logged, not a failure.
         assert!(
-            core.handle(Command::CancelSignIn, &EventSink::new(event_tx))
-                .is_none()
+            core.handle(
+                Command::CancelSignIn {
+                    attempt: crate::SignInAttempt::default()
+                },
+                &EventSink::new(event_tx)
+            )
+            .is_none()
         );
         block_on(core.shutdown().unwrap());
     }
@@ -931,9 +975,24 @@ mod tests {
         });
     }
 
+    /// A hub gets this command, and is told to stop after it.
+    macro_rules! its_command_and_then_the_end {
+        ($hub:ident, $of:ident, $command:pat) => {
+            assert!(matches!(
+                $hub.recv().await,
+                Some($of::Input::Command($command))
+            ));
+            let Some($of::Input::Shutdown(reply)) = $hub.recv().await else {
+                panic!("it is told to stop");
+            };
+            reply.send(()).unwrap();
+        };
+    }
+
     #[test]
     fn the_agenda_and_the_notifications_get_their_commands_and_stop_first() {
         use crate::calendar::CalendarCommand;
+        use crate::contacts::ContactsCommand;
         use crate::{AgendaCommand, NotifyCommand, RepliesCommand, RulesCommand, StorageCommand};
         // The hub hears that it is to stop, and answers.
         macro_rules! is_told_to_stop {
@@ -947,10 +1006,13 @@ mod tests {
         let (inputs, mut manager) = mpsc::unbounded_channel();
         let (agenda, mut agenda_hub) = mpsc::unbounded_channel();
         let (calendar, mut calendar_hub) = mpsc::unbounded_channel();
+        let (contacts, mut contacts_hub) = mpsc::unbounded_channel();
         let (notify, mut notify_hub) = mpsc::unbounded_channel();
         let (storage, mut storage_hub) = mpsc::unbounded_channel();
         let (replies, mut replies_hub) = mpsc::unbounded_channel();
         let (rules, mut rules_hub) = mpsc::unbounded_channel();
+        let (import, mut import_hub) = mpsc::unbounded_channel();
+        let (export, mut export_hub) = mpsc::unbounded_channel();
         let link = AccountsLink {
             inputs,
             initial: Vec::new(),
@@ -961,10 +1023,13 @@ mod tests {
             daily: Some(Daily {
                 agenda,
                 calendar,
+                contacts,
                 notify,
                 storage,
                 replies,
                 rules,
+                import,
+                export,
             }),
             search: None,
             keys: None,
@@ -978,9 +1043,12 @@ mod tests {
             Command::Agenda(show.clone()),
             Command::Notify(active.clone()),
             Command::Calendar(CalendarCommand::Refresh),
+            Command::Contacts(ContactsCommand::Hide),
             Command::Storage(StorageCommand::FreeUp),
             Command::Replies(RepliesCommand::Close),
             Command::Rules(RulesCommand::Close),
+            Command::Import(import::ImportCommand::Close),
+            Command::Export(export::ExportCommand::Close),
         ] {
             assert!(core.handle(command, &events).is_none());
         }
@@ -1001,26 +1069,13 @@ mod tests {
                 Some(notify::Input::Command(command)) if command == active
             ));
             is_told_to_stop!(agenda_hub, agenda::Input::Shutdown);
-            assert!(matches!(
-                calendar_hub.recv().await,
-                Some(calendar::Input::Command(CalendarCommand::Refresh))
-            ));
-            is_told_to_stop!(calendar_hub, calendar::Input::Shutdown);
-            assert!(matches!(
-                storage_hub.recv().await,
-                Some(storage::Input::Command(StorageCommand::FreeUp))
-            ));
-            assert!(matches!(
-                replies_hub.recv().await,
-                Some(replies::Input::Command(RepliesCommand::Close))
-            ));
-            is_told_to_stop!(storage_hub, storage::Input::Shutdown);
-            is_told_to_stop!(replies_hub, replies::Input::Shutdown);
-            assert!(matches!(
-                rules_hub.recv().await,
-                Some(rules::Input::Command(RulesCommand::Close))
-            ));
-            is_told_to_stop!(rules_hub, rules::Input::Shutdown);
+            its_command_and_then_the_end!(calendar_hub, calendar, CalendarCommand::Refresh);
+            its_command_and_then_the_end!(contacts_hub, contacts, ContactsCommand::Hide);
+            its_command_and_then_the_end!(storage_hub, storage, StorageCommand::FreeUp);
+            its_command_and_then_the_end!(replies_hub, replies, RepliesCommand::Close);
+            its_command_and_then_the_end!(rules_hub, rules, RulesCommand::Close);
+            its_command_and_then_the_end!(import_hub, import, import::ImportCommand::Close);
+            its_command_and_then_the_end!(export_hub, export, export::ExportCommand::Close);
             // The other one is gone: that holds nothing up.
             assert!(manager.is_empty());
             drop(notify_hub);
@@ -1055,8 +1110,9 @@ mod tests {
         let events = EventSink::new(tx);
         let mut core = MailCore::default();
         let list = ListId(4);
+        let folder = FolderId::from_raw(1).unwrap();
         let conversation = ConversationKey {
-            folder: FolderId::from_raw(1).unwrap(),
+            place: folder.into(),
             conversation: "talk".parse().unwrap(),
         };
         for command in [
@@ -1081,11 +1137,11 @@ mod tests {
                 limit: 10,
             },
             MailCommand::SetFavourite {
-                folder: conversation.folder,
+                folder,
                 favourite: true,
             },
             MailCommand::SetCollapsed {
-                row: PaneRow::Folder(conversation.folder),
+                row: PaneRow::Folder(folder),
                 collapsed: true,
             },
         ] {

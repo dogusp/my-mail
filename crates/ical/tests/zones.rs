@@ -219,3 +219,87 @@ fn the_first_and_the_last_day_of_a_zone_without_midnight() {
         "2026-03-29T01:00:00"
     );
 }
+
+/// A calendar whose zone, described as `there`, is five hours before UTC and is named by `line`.
+fn five_hours(there: &str, line: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTIMEZONE\nTZID:{there}\nBEGIN:STANDARD\nDTSTART:19700101T000000\n\
+         TZOFFSETFROM:+0500\nTZOFFSETTO:+0500\nEND:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT\nUID:1\n\
+         DTSTART{line}:20261215T090000\nDTEND{line}:20261215T100000\nEND:VEVENT\nEND:VCALENDAR\n"
+    )
+}
+
+/// Where a zone is described its name is text and escaped; beside a time it is in quotes, or in none.
+#[test]
+fn a_name_with_letters_that_are_escaped_is_found() {
+    let start = |calendar: &Calendar| {
+        let start = calendar.series[0].master().unwrap().start().unwrap();
+        // In Berlin it would be 08:00.
+        calendar.zones().moment(&start, &berlin()).unwrap()
+    };
+    for (there, line) in [
+        (r"Mine\, here", r#";TZID="Mine, here""#),
+        (r"Mine\, here", r";TZID=Mine, here"),
+        // Not escaped, or escaped in both places.
+        (r"Mine, here", r#";TZID="Mine, here""#),
+        (r"Mine, here", r";TZID=Mine, here"),
+        (r"Mine\, here", r#";TZID="Mine\, here""#),
+        (r"Mine\, here", r";TZID=Mine\, here"),
+        (r"Mine\; here", r#";TZID="Mine; here""#),
+        (r"(GMT+05.00) A\, B\; C", r#";TZID="(GMT+05.00) A, B; C""#),
+        (r"My\\Own", r";TZID=My\Own"),
+        (r"My\new", r";TZID=My\new"),
+        (r" Mine\, here ", r#";TZID=" Mine, here ""#),
+        (r#"The "best" one"#, r";TZID=The ^'best^' one"),
+        ("Plain", ";TZID=Plain"),
+    ] {
+        let calendar = Calendar::read(five_hours(there, line).as_bytes()).unwrap();
+        assert_eq!(
+            start(&calendar),
+            at("2026-12-15T04:00:00Z"),
+            "{there} {line}"
+        );
+        // Written and read again it is the same, and the zone is there once.
+        let text = calendar.to_text();
+        assert_eq!(text.matches("BEGIN:VTIMEZONE").count(), 1, "{text}");
+        let again = Calendar::read(text.as_bytes()).unwrap();
+        assert_eq!(start(&again), start(&calendar), "{text}");
+        // An event alone takes it along.
+        let alone = calendar.series[0].to_calendar().to_text();
+        assert_eq!(alone.matches("BEGIN:VTIMEZONE").count(), 1, "{alone}");
+        let alone = Calendar::read(alone.as_bytes()).unwrap();
+        assert_eq!(start(&alone), start(&calendar));
+    }
+    // Two names stay two.
+    let other = five_hours(r"Mine\, here", ";TZID=Mine");
+    let other = Calendar::read(other.as_bytes()).unwrap();
+    assert_eq!(start(&other), at("2026-12-15T08:00:00Z"));
+}
+
+/// A name of the system's behind a path with such letters: the description that is made for others has them escaped.
+#[test]
+fn a_description_that_is_made_has_its_name_escaped() {
+    let path = "/example.org, Ltd/Europe/Berlin";
+    let start = CalendarTime::parse("20261215T090000", Some(path)).unwrap();
+    let event = Event::new("1", &start, &start, at("2026-01-01T00:00:00Z"));
+    let text = Series::new(event).to_calendar().to_text();
+    let text = text.replace("\r\n ", "");
+    assert!(
+        text.contains("TZID:/example.org\\, Ltd/Europe/Berlin\r\n"),
+        "{text}"
+    );
+    // The file's rules are false for that place, so others get the right ones by the same name.
+    let false_ones = five_hours(
+        r"/example.org\, Ltd/Europe/Berlin",
+        &format!(";TZID=\"{path}\""),
+    );
+    let calendar = Calendar::read(false_ones.as_bytes()).unwrap();
+    let start = calendar.series[0].master().unwrap().start().unwrap();
+    assert!(calendar.zones().is_disputed(&start));
+    let text = calendar.to_text().replace("\r\n ", "");
+    assert!(!text.contains("+0500"), "{text}");
+    assert!(
+        text.contains("TZID:/example.org\\, Ltd/Europe/Berlin\r\n"),
+        "{text}"
+    );
+}

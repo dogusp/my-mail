@@ -8,6 +8,7 @@
 //! value printed by accident shows no one.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use my_mail_auth::Tenant;
 use my_mail_discover::Provider;
@@ -134,6 +135,20 @@ fn upper(letter: char) -> char {
         first
     } else {
         mapped.find(|c| c.is_uppercase()).unwrap_or(first)
+    }
+}
+
+/// The number of a sign-in. Whoever starts one gives it a new one; what is said of it and what stops it carries the same,
+/// so that what is late for a sign-in that is over does nothing to the one that came after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SignInAttempt(u64);
+
+impl SignInAttempt {
+    /// A number that no other sign-in of this run has.
+    #[must_use]
+    pub fn next() -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Self(LAST.fetch_add(1, Ordering::Relaxed) + 1)
     }
 }
 
@@ -427,6 +442,10 @@ pub enum KeyringState {
     /// They can: no bar.
     #[default]
     Open,
+    /// my-mail was updated, and the system asks the user whether the new version may read them: macOS only. The card "macOS will ask for your
+    /// password" (`docs/DESIGN.md` §3.46) comes first. "Continue" is [`Command::UnlockKeyring`](crate::Command::UnlockKeyring), which brings
+    /// the system's question up, and "Not now" [`Command::LeaveKeyring`](crate::Command::LeaveKeyring).
+    NewVersion,
     /// The keyring is locked: "Unlock…" is [`Command::UnlockKeyring`](crate::Command::UnlockKeyring).
     Locked,
     /// The user pressed "Unlock…" and it is locked still. my-mail doesn't ask again by itself.

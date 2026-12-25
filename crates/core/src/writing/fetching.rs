@@ -2,10 +2,13 @@
 //! another account. The mailboxes it may come from can be at any provider.
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 
 use my_mail_model::{AccountId, DraftId};
 use my_mail_provider::{self as provider, Client};
-use my_mail_store::{DraftFile, Store};
+use my_mail_store::{Copied, DraftFile, Protection, Store, StoreError};
+
+use super::closing::{Closer, NotClosed};
 
 use super::server_draft::Trouble;
 use super::view::FileFault;
@@ -16,15 +19,13 @@ use my_mail_graph::MAX_ATTACHMENT_BYTES;
 pub(super) struct Sources<M> {
     pub(super) store: Store,
     pub(super) clients: BTreeMap<AccountId, Client<M>>,
+    /// For the files of an encrypted draft.
+    pub(super) closer: Option<Closer>,
 }
 
 impl<M: Mailbox> Sources<M> {
-    /// The file of the draft `draft` with its content here.
-    pub(super) async fn fetch(
-        &self,
-        draft: DraftId,
-        file: DraftFile,
-    ) -> Result<DraftFile, Trouble> {
+    /// The content of `file`, in a copy that no draft has yet.
+    async fn download(&self, file: &DraftFile) -> Result<Copied, Trouble> {
         if file.origin.is_none() {
             return Err(Trouble::File(FileFault::CutOff));
         }
@@ -67,7 +68,49 @@ impl<M: Mailbox> Sources<M> {
         let copy = tokio::task::spawn_blocking(move || store.seal_draft_file(copy, &to))
             .await
             .map_err(|_| stopped())??;
-        self.store.fill_draft_file(file.id, copy).await?;
+        Ok(copy)
+    }
+
+    /// The content of a file that another message has. Nothing readable of it stays on the disk.
+    pub(super) async fn bytes(&self, file: &DraftFile) -> Result<Vec<u8>, Trouble> {
+        let copy = self.download(file).await?;
+        let store = self.store.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let mut bytes = Vec::new();
+            let read = store.open_draft_copy(&copy)?.read_to_end(&mut bytes);
+            Ok::<_, StoreError>(read.map(|_| bytes))
+        });
+        let unreadable = || Trouble::File(FileFault::Unreadable);
+        read.await
+            .map_err(|_| unreadable())??
+            .map_err(|_| unreadable())
+    }
+
+    /// The file of the draft `draft` with its content here, encrypted when the draft is.
+    pub(super) async fn fetch(
+        &self,
+        draft: DraftId,
+        file: DraftFile,
+    ) -> Result<DraftFile, Trouble> {
+        let stopped = || Trouble::File(FileFault::Unreadable);
+        let copy = self.download(&file).await?;
+        let protection = self.store.draft(draft).await?.map(|row| row.protection);
+        if protection == Some(Protection::Encrypted) {
+            let closer = self.closer.as_ref().ok_or_else(stopped)?;
+            let closed = closer.turn(copy, None, true).await;
+            let (copy, from) = closed.map_err(|error| match error {
+                NotClosed::Store(error) => Trouble::Store(error),
+                error => {
+                    tracing::warn!(%error, "a file that was fetched could not be encrypted");
+                    stopped()
+                }
+            })?;
+            // Turned into an encrypted one, it says of what.
+            let from = from.ok_or_else(stopped)?;
+            self.store.fill_sealed_file(file.id, copy, from).await?;
+        } else {
+            self.store.fill_draft_file(file.id, copy).await?;
+        }
         let row = self.store.draft(draft).await?;
         row.into_iter()
             .flat_map(|row| row.files)

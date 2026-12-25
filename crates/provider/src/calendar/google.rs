@@ -7,8 +7,10 @@
 
 mod asking;
 mod cut;
+mod invited;
 mod managing;
 mod moving;
+mod saving;
 
 use jiff::tz::TimeZone;
 use my_mail_gmail::AccessTokens;
@@ -32,6 +34,9 @@ use super::{
     words,
 };
 use crate::error::ErrorKind;
+
+pub use invited::google_meeting;
+pub(super) use saving::Reading;
 
 pub(super) const HABITS: CalendarHabits = CalendarHabits {
     counted_by: CountedBy::Us,
@@ -147,6 +152,14 @@ impl<G> Google<G> {
         Self { client, can, own }
     }
 
+    pub(super) const fn reads_working_hours(&self) -> bool {
+        self.can.working_hours
+    }
+
+    pub(super) const fn client(&self) -> &CalendarClient<G> {
+        &self.client
+    }
+
     pub(super) fn abilities(&self) -> CalendarAbilities {
         CalendarAbilities {
             invitations: Invitations::ByServer,
@@ -255,6 +268,10 @@ impl<G: AccessTokens> Google<G> {
         })
     }
 
+    pub(super) async fn has_events(&self, calendar: &RemoteId) -> Result<bool, CalendarError> {
+        Ok(self.client.has_events(&calendar_id(calendar)?).await?)
+    }
+
     pub(super) async fn write(
         &self,
         call: &EventCall,
@@ -293,9 +310,10 @@ impl<G: AccessTokens> Google<G> {
             return Ok(EventOutcome::ChangedElsewhere(self.news(&record)));
         }
         match &call.work {
-            EventWork::Create { .. } | EventWork::Cut { .. } | EventWork::End { .. } => {
-                Err(Refusal::Kept.into())
-            }
+            EventWork::Create { .. }
+            | EventWork::Cut { .. }
+            | EventWork::End { .. }
+            | EventWork::Take { .. } => Err(Refusal::Kept.into()),
             EventWork::Change { wish, .. } => self.change(&at, &record, wish, call.telling).await,
             EventWork::Answer { reply, .. } => self.answer(&at, &record, reply, call.telling).await,
             EventWork::Delete { note, .. } => {
@@ -713,6 +731,8 @@ fn calendar(said: &my_mail_google::Calendar) -> Option<CalendarRecord> {
                 Rgb([red, green, blue])
             }),
             is_main: said.is_primary,
+            // Whoever may only write in it, or was given it to read, has it from somebody else.
+            is_own: said.is_primary || rights.can_rename,
             rights: CalendarRights {
                 see_details: rights.can_see_details,
                 see_private: rights.can_see_private,

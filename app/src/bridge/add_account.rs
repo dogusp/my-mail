@@ -7,7 +7,8 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::{
-    AccountSummary, Encryption, Event, ServerFields, Timestamp, TypedPassword, TypedServers,
+    AccountSummary, Command, Encryption, Event, Leaving, ServerFields, Timestamp, TypedPassword,
+    TypedServers,
 };
 
 use super::acting;
@@ -371,7 +372,7 @@ impl cxx_qt::Initialize for qobject::AddAccount {
         context.dispatcher.attach(Box::new(move |event: &Event| {
             if !matches!(
                 event,
-                Event::Adding(_) | Event::SignIn(_) | Event::FileChosen { .. }
+                Event::Adding(_) | Event::SignIn { .. } | Event::FileChosen { .. }
             ) {
                 return Delivery::Delivered;
             }
@@ -424,8 +425,10 @@ impl qobject::AddAccount {
                 let calendar = Calendar::system(Timestamp::now());
                 view.told(state, &|at| calendar.time_of_day(at))
             }
-            Event::SignIn(state) => {
-                view.sign_in_told(state);
+            Event::SignIn { attempt, state } => {
+                if hub::read(|shared| shared.is_latest(*attempt)) {
+                    view.sign_in_told(state);
+                }
                 Vec::new()
             }
             Event::FileChosen { request, chosen } => view.file_chosen(*request, chosen),
@@ -436,7 +439,12 @@ impl qobject::AddAccount {
     fn carry_out(self: Pin<&mut Self>, effect: Effect) {
         match effect {
             Effect::Send(command) => send(command),
-            Effect::Started(start) => hub::change(|shared| shared.started(start)),
+            Effect::Started(attempt, start) => {
+                hub::change(|shared| shared.started(attempt, start));
+            }
+            Effect::CancelSignIn => send(Command::CancelSignIn {
+                attempt: hub::read(hub::Shared::attempt),
+            }),
             Effect::Open(page) => hub::open_web_link(page),
             Effect::Copy(text) => copy_to_clipboard(&QString::from(&text)),
             Effect::Announce(text) => self.announcement(QString::from(&text)),
@@ -524,6 +532,17 @@ impl qobject::AddAccount {
     pub(crate) fn renew(mut self: Pin<&mut Self>, account: &AccountSummary) {
         self.as_mut()
             .with(|view| view.renew(account, parent_window()));
+        self.opened();
+    }
+
+    /// "Set it up…" on the page of an account with an app password at Gmail.
+    pub(crate) fn set_up_own_client(
+        mut self: Pin<&mut Self>,
+        account: &AccountSummary,
+        agreed: Leaving,
+    ) {
+        self.as_mut()
+            .with(|view| view.set_up_own_client(account, agreed));
         self.opened();
     }
 

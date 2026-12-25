@@ -1,14 +1,10 @@
 import QtQml
 
-// A stand-in for the core's `EventRepeat` in the QML tests: every second Wednesday, as on the board.
+// A stand-in for the core's `EventRepeat` (ARCHITECTURE §9.14) in the QML tests: every second Wednesday, as on the board.
 QtObject {
     id: repeat
 
-    property var dates: RepliesDay {
-        chosen: ({ "until": "2027-03-31" })
-        end: "until"
-        Component.onCompleted: open("until")
-    }
+    property string formId
     property int every: 2
     property string everyText: String(every)
     property var everies: Array.from({ length: 12 }, (_, at) => ({ text: String(at + 1), chosen: at + 1 === every }))

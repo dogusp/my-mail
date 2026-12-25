@@ -9,15 +9,17 @@ use std::sync::Arc;
 
 use my_mail_graph::TimeSpan;
 use my_mail_model::{
-    AccountId, ClaimedAddress, ConversationKey, Day, FolderId, FolderRole, Mailbox, MessageId,
-    MessageSummary, SUMMARY_RECIPIENTS, SafeFileName, ServerId, Subject, Timestamp,
+    AccountId, ClaimedAddress, ConversationKey, Day, DraftId, EmailAddress, EventId, FolderId,
+    FolderRole, Mailbox, MessageId, MessageSummary, OccurrenceKey, SUMMARY_RECIPIENTS,
+    SafeFileName, ServerId, Subject, Timestamp,
 };
 use my_mail_pictures::Picture;
 use my_mail_sanitize::{Link, RemoteContent, Sanitized};
-use my_mail_store::{InvitationAnswer, PictureSender as AllowedSender};
+use my_mail_store::{InvitationAnswer, OwnKeyId, PictureSender as AllowedSender};
 
 use super::sender;
 use crate::ParentWindow;
+use crate::protection::{Marked, ProtectionView};
 use crate::search::ServerMessage;
 
 /// One showing of a message or a conversation. The interface takes a new number each time it opens
@@ -65,6 +67,14 @@ pub enum ReadingCommand {
         /// The showing that ends.
         pane: PaneId,
     },
+    /// Read a message that is a file (`.eml`) and in none of the accounts. Answered with [`ReadingEvent::FromFile`] or
+    /// [`ReadingEvent::NoMessage`]. It is there until its window is closed.
+    TakeFile {
+        /// The file.
+        path: PathBuf,
+        /// The system's token for its window; comes back with the answer.
+        activation: Option<String>,
+    },
     /// Unfold up to 100 messages of a long conversation, the newest of those that
     /// [`Folded`] stands for; answered with [`ReadingEvent::Shown`].
     ShowMore {
@@ -107,6 +117,33 @@ pub enum ReadingCommand {
     /// sender cannot be trusted to be who it says ([`ReadMessage::can_always_show_pictures`]) they load
     /// this once only.
     AlwaysShowPictures {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+    },
+    /// "Try this key", where a message doesn't say which of one's keys it is for. The key is tried once and not another by itself.
+    TryKey {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// The part it is for, as [`ProtectedFrame::part`](crate::protection::ProtectedFrame::part) has it; empty for the message itself.
+        part: String,
+        /// One of the choices.
+        key: OwnKeyId,
+    },
+    /// "Open it": an encrypted text that somebody wrote into the message.
+    OpenPart {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// [`ProtectedFrame::part`](crate::protection::ProtectedFrame::part).
+        part: String,
+    },
+    /// "Look it up": ask the authority of the signature's certificate whether it was withdrawn. It is asked for nothing else.
+    LookUp {
         /// The showing.
         pane: PaneId,
         /// The message.
@@ -167,6 +204,19 @@ pub enum ReadingCommand {
         /// The file to write.
         to: PathBuf,
     },
+    /// Fetch messages as files that can be dragged out of my-mail. Answered with [`ReadingEvent::DragOut`], unless other ones
+    /// are asked for before, or [`EndDragOut`](Self::EndDragOut) comes.
+    DragOut {
+        /// The interface's number for the request, repeated in the answer.
+        request: u64,
+        /// The messages.
+        messages: Vec<MessageId>,
+    },
+    /// The messages were let go.
+    EndDragOut {
+        /// Whether another program was given the files: it may still read them, so they stay for a day.
+        taken: bool,
+    },
     /// Read a message as it is on the wire. Answered with [`ReadingEvent::Source`], unless another
     /// one is asked for before, or [`CloseSource`](Self::CloseSource) comes.
     QuerySource {
@@ -195,6 +245,20 @@ pub enum ReadingCommand {
         /// A few words to the organiser; may be empty.
         comment: String,
     },
+    /// The same, after the user said that the mail with it may go readable ([`ReadingEvent::AnswerAsks`]). It is asked again when it is
+    /// somebody else by now.
+    AnswerReadably {
+        /// The message.
+        message: MessageId,
+        /// The answer.
+        answer: InvitationAnswer,
+        /// Another time, from and to.
+        propose: Option<(Timestamp, Timestamp)>,
+        /// A few words to the organiser; may be empty.
+        comment: String,
+        /// Whom the user was asked about.
+        agreed: Marked,
+    },
     /// Take the answer back.
     UndoAnswer {
         /// The message.
@@ -202,6 +266,17 @@ pub enum ReadingCommand {
     },
     /// Take a cancelled meeting out of the calendar.
     RemoveFromCalendar {
+        /// The message.
+        message: MessageId,
+    },
+    /// Do what the card's own button says ([`InvitationCalendar::offer`]): bring the calendar up to date, add the meeting, or write a
+    /// guest's answer beside their name. [`UndoAnswer`](Self::UndoAnswer) takes it back while it waits.
+    TakeIntoCalendar {
+        /// The message.
+        message: MessageId,
+    },
+    /// Try once more to write the user's answer into the calendar ([`CalendarTrouble::NotTaken`]). No second mail goes out.
+    TryCalendarAgain {
         /// The message.
         message: MessageId,
     },
@@ -239,24 +314,33 @@ impl ReadingCommand {
             Self::Close { .. } => "Close",
             Self::OpenWindow { .. } => "OpenWindow",
             Self::CloseWindow { .. } => "CloseWindow",
+            Self::TakeFile { .. } => "TakeFile",
             Self::ShowMore { .. } => "ShowMore",
             Self::SetOpen { .. } => "SetOpen",
             Self::TryAgain { .. } => "TryAgain",
             Self::FetchAhead { .. } => "FetchAhead",
             Self::ShowPictures { .. } => "ShowPictures",
             Self::AlwaysShowPictures { .. } => "AlwaysShowPictures",
+            Self::TryKey { .. } => "TryKey",
+            Self::OpenPart { .. } => "OpenPart",
+            Self::LookUp { .. } => "LookUp",
             Self::BlockPictures { .. } => "BlockPictures",
             Self::OpenLink { .. } => "OpenLink",
             Self::OpenAttachment { .. } => "OpenAttachment",
             Self::SaveAttachment { .. } => "SaveAttachment",
             Self::SaveAllAttachments { .. } => "SaveAllAttachments",
             Self::SaveMessage { .. } => "SaveMessage",
+            Self::DragOut { .. } => "DragOut",
+            Self::EndDragOut { .. } => "EndDragOut",
             Self::QuerySource { .. } => "QuerySource",
             Self::CloseSource => "CloseSource",
             Self::CancelAttachment { .. } => "CancelAttachment",
             Self::AnswerInvitation { .. } => "AnswerInvitation",
+            Self::AnswerReadably { .. } => "AnswerReadably",
             Self::UndoAnswer { .. } => "UndoAnswer",
             Self::RemoveFromCalendar { .. } => "RemoveFromCalendar",
+            Self::TakeIntoCalendar { .. } => "TakeIntoCalendar",
+            Self::TryCalendarAgain { .. } => "TryCalendarAgain",
             Self::QueryCalendar { .. } => "QueryCalendar",
             Self::QueryAllowedSenders => "QueryAllowedSenders",
             Self::BlockSender { .. } => "BlockSender",
@@ -311,6 +395,16 @@ pub enum ReadingEvent {
         /// The showing.
         pane: PaneId,
     },
+    /// What of a message is signed or encrypted, before the body it is about, and again when that changes: when a key was compared, for one.
+    /// Of a message in which nothing is, nothing is told.
+    Protection {
+        /// The showing.
+        pane: PaneId,
+        /// The message.
+        message: MessageId,
+        /// What is said of it.
+        protection: Box<ProtectionView>,
+    },
     /// A message's body, or why there is none.
     Body {
         /// The showing.
@@ -350,6 +444,13 @@ pub enum ReadingEvent {
         /// Where it is.
         result: Result<PathBuf, FileProblem>,
     },
+    /// The files of messages that are dragged, one for each and all of them, or why not.
+    DragOut {
+        /// The request's number.
+        request: u64,
+        /// Where they are.
+        result: Result<Vec<PathBuf>, FileProblem>,
+    },
     /// A message as it is on the wire.
     Source {
         /// The request's number.
@@ -379,6 +480,20 @@ pub enum ReadingEvent {
         message: MessageId,
         /// The answer.
         answer: InvitationAnswer,
+    },
+    /// An answer by mail did not go, and nothing was stored: the user always encrypts to `marked`, and mails about meetings can't be
+    /// encrypted. With [`ReadingCommand::AnswerReadably`] it goes all the same.
+    AnswerAsks {
+        /// The message with the invitation.
+        message: MessageId,
+        /// The answer the user gave.
+        answer: InvitationAnswer,
+        /// The other time in it.
+        propose: Option<(Timestamp, Timestamp)>,
+        /// The words in it.
+        comment: String,
+        /// Who would get it.
+        marked: Marked,
     },
     /// A meeting could not be taken out of the calendar.
     RemoveFromCalendarFailed {
@@ -423,6 +538,25 @@ pub enum ReadingEvent {
         /// The message.
         message: MessageId,
     },
+    /// The message in a file can be shown: open a window for it ([`ReadingCommand::OpenWindow`]), or bring the one it has
+    /// to the front.
+    FromFile {
+        /// Its number, as long as its window is open ([`is_from_file`](super::is_from_file)).
+        message: MessageId,
+        /// The file.
+        path: PathBuf,
+        /// Its name.
+        name: SafeFileName,
+        /// The system's token for the window.
+        activation: Option<String>,
+    },
+    /// The file is no message, or can't be read.
+    NoMessage {
+        /// The file.
+        path: PathBuf,
+        /// The system's token for the window that says so.
+        activation: Option<String>,
+    },
     /// Whose pictures always load, the newest first.
     AllowedSenders(Vec<AllowedSender>),
 }
@@ -434,20 +568,25 @@ impl ReadingEvent {
         match self {
             Self::Shown(_) => "Reading.Shown",
             Self::Gone { .. } => "Reading.Gone",
+            Self::Protection { .. } => "Reading.Protection",
             Self::Body { .. } => "Reading.Body",
             Self::Attachments { .. } => "Reading.Attachments",
             Self::File { .. } => "Reading.File",
             Self::SaveAllFailed { .. } => "Reading.SaveAllFailed",
             Self::MessageSaved { .. } => "Reading.MessageSaved",
+            Self::DragOut { .. } => "Reading.DragOut",
             Self::Source { .. } => "Reading.Source",
             Self::Invitation { .. } => "Reading.Invitation",
             Self::SeveralInvitations { .. } => "Reading.SeveralInvitations",
             Self::AnswerSent { .. } => "Reading.AnswerSent",
+            Self::AnswerAsks { .. } => "Reading.AnswerAsks",
             Self::RemoveFromCalendarFailed { .. } => "Reading.RemoveFromCalendarFailed",
             Self::Calendar { .. } => "Reading.Calendar",
             Self::LinkQuestion { .. } => "Reading.LinkQuestion",
             Self::LinkFailed { .. } => "Reading.LinkFailed",
             Self::Seen { .. } => "Reading.Seen",
+            Self::FromFile { .. } => "Reading.FromFile",
+            Self::NoMessage { .. } => "Reading.NoMessage",
             Self::AllowedSenders(_) => "Reading.AllowedSenders",
         }
     }
@@ -569,6 +708,8 @@ impl ReadMessage {
                 size: message.size,
                 snoozed_until: None,
                 woken_at: None,
+                protection: None,
+                hides_subject: false,
             },
             to: message.to.clone(),
             cc: message.cc.clone(),
@@ -597,6 +738,8 @@ pub enum BodyState {
     Error(Problem),
     /// The message was moved or deleted elsewhere.
     Gone,
+    /// It is encrypted and stays closed. Why, [`ReadingEvent::Protection`] says.
+    Closed,
 }
 
 impl fmt::Debug for BodyState {
@@ -608,6 +751,7 @@ impl fmt::Debug for BodyState {
             Self::Offline => f.write_str("Offline"),
             Self::Error(problem) => f.debug_tuple("Error").field(problem).finish(),
             Self::Gone => f.write_str("Gone"),
+            Self::Closed => f.write_str("Closed"),
         }
     }
 }
@@ -646,6 +790,8 @@ pub enum RemotePictures {
     Blocked,
     /// They may load.
     Allowed,
+    /// It has some, and they never load: an address can carry the text of an encrypted message away.
+    Never,
 }
 
 /// A plain-text body.
@@ -710,6 +856,11 @@ pub struct AttachedFile {
     pub size: u64,
     /// What can be done with it.
     pub kind: FileKind,
+    /// It came encrypted, and is written to the disk readable only when it is saved or opened.
+    pub is_encrypted: bool,
+    /// Of a [`FileKind::CloudLink`] where it leads: the host of the address that is opened, as the internet writes it (`xn--…` where it is
+    /// not ASCII), so that no letter looks like another. The name of the file is a stranger's and says nothing of that.
+    pub link_host: Option<String>,
 }
 
 impl fmt::Debug for AttachedFile {
@@ -834,6 +985,8 @@ pub enum ProblemReason {
     MailboxUnavailable,
     /// The mail kept on this computer could not be read.
     Storage,
+    /// Another program encrypted this draft, so it can't be written on here.
+    EncryptedElsewhere,
     /// Anything else.
     Unexpected,
 }
@@ -869,6 +1022,127 @@ pub struct Invitation {
     pub availability: Availability,
     /// What the card says besides, in this order; only of an invitation that my-mail judged itself.
     pub notes: Vec<InvitationNote>,
+    /// The answer goes to the organiser as a mail; `None` where the server tells them.
+    pub by_mail: Option<AnswerByMail>,
+    /// What is said of the user's calendar and can be done there; only of an invitation that my-mail judged itself.
+    pub calendar: Option<InvitationCalendar>,
+}
+
+/// What the card of an invitation that my-mail judged itself says of the user's calendar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InvitationCalendar {
+    /// Nobody can say yet whether the meeting is there. It is asked again by itself, and the buttons come then.
+    pub is_looking: bool,
+    /// The meeting there, or another one of the same number ([`InvitationNote::OtherMeetingThere`]).
+    pub event: Option<EventThere>,
+    /// What a button of its own does with [`ReadingCommand::TakeIntoCalendar`], or with [`ReadingCommand::RemoveFromCalendar`].
+    pub offer: Option<CalendarOffer>,
+    /// How that does, once it was pressed.
+    pub progress: CalendarProgress,
+    /// The user's press or answer is held, and [`ReadingCommand::UndoAnswer`] takes it back.
+    pub can_undo: bool,
+    /// It was pressed in this showing, and the calendar has it.
+    pub is_up_to_date: bool,
+    /// The user's answer, which holds although something else about the meeting changed.
+    pub stays: Option<InvitationAnswer>,
+    /// An answer is written into the calendar, and the mail with it goes out after that.
+    pub takes_answer: bool,
+    /// Something went wrong with the user's answer.
+    pub trouble: Option<CalendarTrouble>,
+    /// With [`InvitationState::Guest`]: who answered what.
+    pub guest: Option<GuestAnswer>,
+}
+
+/// Where a meeting is in the user's calendar, for "Show in calendar".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventThere {
+    /// Which event; of a series the whole.
+    pub id: EventId,
+    /// Which day of a series the mail is about; `None` for all of it.
+    pub occurrence: Option<OccurrenceKey>,
+    /// The day it is on there.
+    pub day: Day,
+}
+
+/// What a button of a card does to the calendar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarOffer {
+    /// "Update my calendar": what the mail says is written there. Nobody gets a mail.
+    Update,
+    /// "Add to calendar": the organiser can't be told, so there is nothing to answer.
+    Add,
+    /// "Add to the guest list": what a guest answered is written beside their name.
+    GuestList,
+    /// "Remove from calendar", of a meeting that was cancelled.
+    Remove,
+}
+
+/// How something does that a button of a card started.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CalendarProgress {
+    /// Nothing is on its way.
+    #[default]
+    None,
+    /// It is stored and goes to the calendar's server; until then [`ReadingCommand::UndoAnswer`] takes it back.
+    Waiting,
+    /// The server is writing it.
+    Saving,
+    /// It could not be written.
+    Failed(Problem),
+}
+
+/// What went wrong with an answer that was to go into the calendar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarTrouble {
+    /// The organiser gets the answer, and the calendar didn't take it. [`ReadingCommand::TryCalendarAgain`] tries again.
+    NotTaken,
+    /// The same, and it can't be tried again: the server would tell the organiser a second time.
+    NotTakenForGood,
+    /// The meeting was changed before the answer went out, so nobody got it, and the user is asked again.
+    OtherTime,
+    /// The meeting was deleted from the calendar before the answer went out, so nobody got it, and the user is asked again.
+    Gone,
+}
+
+/// What a guest answered to the user's own meeting. `Debug` shows no name and no words.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GuestAnswer {
+    /// The guest.
+    pub person: Mailbox,
+    /// Their answer.
+    pub answer: InvitationAnswer,
+    /// What they wrote with it; may be empty.
+    pub note: String,
+    /// The meeting has it already.
+    pub is_on_list: bool,
+}
+
+impl fmt::Debug for GuestAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestAnswer")
+            .field("answer", &self.answer)
+            .field("is_on_list", &self.is_on_list)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How an answer goes that my-mail sends by mail. The notices about it are [`Notice`](crate::writing::Notice)s. `Debug` shows no address.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnswerByMail {
+    /// Whom it goes to.
+    pub to: Option<Mailbox>,
+    /// The address it comes from.
+    pub from: Option<EmailAddress>,
+    /// The mail, while it is not known to be out: [`WritingCommand::SendAgain`](crate::writing::WritingCommand::SendAgain) sends one that failed.
+    pub draft: Option<DraftId>,
+}
+
+impl fmt::Debug for AnswerByMail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnswerByMail")
+            .field("draft", &self.draft)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Something the card of an invitation that came by mail says besides (DESIGN §3.1, "Invitations my-mail judges by itself").
@@ -949,6 +1223,8 @@ impl fmt::Debug for Invitation {
             .field("progress", &self.progress)
             .field("availability", &self.availability)
             .field("notes", &self.notes)
+            .field("by_mail", &self.by_mail)
+            .field("calendar", &self.calendar)
             .finish_non_exhaustive()
     }
 }
@@ -971,6 +1247,8 @@ pub enum InvitationState {
     Own,
     /// Somebody's answer to the user's own meeting that proposes another time.
     Proposal,
+    /// Somebody's plain answer to it, which nobody can tell for certain to be theirs ([`InvitationCalendar::guest`]).
+    Guest,
 }
 
 /// When a meeting is.

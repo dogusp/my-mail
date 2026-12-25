@@ -22,7 +22,7 @@ ListModel {
         const address = named ? named[2] : words
         const name = named ? named[1].trim() : words
         const invalid = !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)
-        append({ name: name, address: address, invalid: invalid,
+        append({ name: name, address: address, invalid: invalid, readable: "",
                  spokenName: name + (name === address ? "" : ", " + address)
                              + (invalid ? ". This isn't a valid address" : "") })
     }

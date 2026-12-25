@@ -169,6 +169,11 @@ local_id! {
 }
 
 local_id! {
+    /// my-mail's own id for a label, or for a category of an account's list. It stays when the label gets another name.
+    LabelId
+}
+
+local_id! {
     /// my-mail's own id for a mail being written, from its first letter until it is sent.
     DraftId
 }

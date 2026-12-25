@@ -37,6 +37,7 @@ fuzz_target!(|field: &str| {
         encrypts_until: None,
         said: None,
         subkeys: vec![],
+        is_unclear: false,
     };
     match write("mara@example.org", &key, &facts) {
         Some(again) => assert_eq!(sender([&again[..]], &mara), Some(own)),

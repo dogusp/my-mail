@@ -205,10 +205,8 @@ async fn google_takeout() {
     ]));
     assert!(seen.entries.iter().all(|entry| entry.date == date(DAY)));
     let (message, _, _) = read(&mut source, &seen.entries[1]).await;
-    assert_eq!(
-        message.labels,
-        ["Important", "Opened", "Work/Travel", "Inbox"]
-    );
+    assert_eq!(message.also_in, ["Inbox"]);
+    assert!(message.has_date_line);
     assert_eq!(message.number.unwrap().as_str(), "<a@example.com>");
     assert!(message.state.is_read);
     assert_eq!(seen.losses.question, None);

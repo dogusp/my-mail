@@ -6,7 +6,8 @@ import MyMail
 
 // A question of the calendar as a dialog (DESIGN §3.29): its title and words, what would go (`lines`), two ways to choose from
 // (`cards`), a message, and its buttons. All of it is the core's; only what there is shows. The middle scrolls when it is long, the
-// buttons stay. `Ctrl+Enter` is the main button from anywhere in it.
+// buttons stay. `Ctrl+Enter` is the main button from anywhere in it. The next question can take the place of one that was answered, so
+// for a moment (`settled`) nothing is agreed to: the second half of a double click was meant for the one before.
 Dialog {
     id: dialog
 
@@ -18,13 +19,21 @@ Dialog {
 
     readonly property bool small: question.size === "small"
 
+    readonly property bool settled: !rest.running
+
+    // Another question stands here now.
+    function begin() {
+        rest.restart()
+    }
     function act() {
-        if (!question.canAct)
+        if (!question.canAct || !settled)
             return
         done()
         question.act(message)
     }
     function other() {
+        if (!settled)
+            return
         done()
         question.other()
     }
@@ -48,6 +57,12 @@ Dialog {
             onActivated: dialog.act()
         }
 
+        Timer {
+            id: rest
+
+            interval: Theme.questionRest
+        }
+
         Flickable {
             id: middle
 
@@ -59,6 +74,18 @@ Dialog {
             boundsBehavior: Flickable.StopAtBounds
             interactive: contentHeight > height
             clip: interactive
+
+            // What the keyboard comes to is brought into sight: a day or a button of a line can stand below.
+            readonly property Item focused: Window.activeFocusItem
+            onFocusedChanged: {
+                let one = focused
+                while (one && one !== column)
+                    one = one.parent
+                if (!one || !interactive)
+                    return
+                const top = focused.mapToItem(column, 0, 0).y
+                contentY = Math.max(0, Math.min(top, Math.max(contentY, top + focused.height - height)))
+            }
 
             T.ScrollBar.vertical: ScrollBar {}
 
@@ -111,6 +138,7 @@ Dialog {
                             width: column.width
                             loss: modelData
                             onOpened: (day) => dialog.question.openDay(index, day)
+                            onActed: dialog.question.actLine(index)
                         }
                     }
                 }

@@ -145,7 +145,9 @@ TestCase {
             { tag: "light primary", theme: "light", variant: Button.Primary, fill: "accentFill",
               text: "accentOn", border: 0 },
             { tag: "light secondary", theme: "light", variant: Button.Secondary, fill: "none",
-              text: "text", border: 1 }
+              text: "text", border: 1 },
+            { tag: "dark link", theme: "dark", variant: Button.Link, fill: "none", text: "accent", border: 0 },
+            { tag: "light link", theme: "light", variant: Button.Link, fill: "none", text: "accent", border: 0 }
         ]
     }
 
@@ -174,6 +176,8 @@ TestCase {
             { tag: "secondary, dark", dark: true, variant: Button.Secondary, hoverFill: "none",
               pressFill: "none", hover: "hover", press: "press", rest: "none" },
             { tag: "secondary, light", dark: false, variant: Button.Secondary, hoverFill: "none",
+              pressFill: "none", hover: "hover", press: "press", rest: "none" },
+            { tag: "link", dark: false, variant: Button.Link, hoverFill: "none",
               pressFill: "none", hover: "hover", press: "press", rest: "none" }
         ]
     }
@@ -247,6 +251,42 @@ TestCase {
         verify(hold.repeats(press), "a repeat that says it is a press")
         wait(hold.gap + 20)
         verify(!hold.repeats(press))
+    }
+    Component {
+        id: givenComponent
+
+        Row {
+            Button { objectName: "button"; text: "Send" }
+            TextButton { objectName: "text"; text: "Encrypt" }
+            IconButton { objectName: "icon"; text: "Remove"; iconName: "window-close" }
+            ToolbarButton { objectName: "toolbar"; text: "Delete"; iconName: "delete" }
+        }
+    }
+    function test_a_button_that_was_given_the_keyboard_waits_for_a_press_of_its_own_data() {
+        const rows = []
+        for (const name of ["button", "text", "icon", "toolbar"]) {
+            for (const [key, said] of [[Qt.Key_Return, "Return"], [Qt.Key_Enter, "Enter"], [Qt.Key_Space, "Space"]])
+                rows.push({ tag: name + ", " + said, name: name, key: key })
+        }
+        return rows
+    }
+    function test_a_button_that_was_given_the_keyboard_waits_for_a_press_of_its_own(data) {
+        const button = findChild(createTemporaryObject(givenComponent, testCase), data.name)
+        const spy = clickSpy(button)
+        button.takeKeys(Qt.TabFocusReason)
+        verify(button.visualFocus, "it has the keyboard, with the ring")
+        keyClick(data.key)
+        // Longer than a press takes to become a click.
+        wait(button.hold.gap + 20)
+        compare(spy.count, 0, "meant for what was there before")
+        keyClick(data.key)
+        tryCompare(spy, "count", 1)
+        // Whoever goes there by himself waits for nothing.
+        button.focus = false
+        wait(button.hold.gap + 20)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(data.key)
+        tryCompare(spy, "count", 2)
     }
     function test_keys_that_come_while_it_is_pressed_are_one_press() {
         const button = makeButton()

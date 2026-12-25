@@ -3,11 +3,11 @@
 //! A row is one piece on the screen; an event of three days in two weeks of a month is two. A piece is known by its event and where it
 //! belongs, so that a change touches only the pieces it is about and the views make nothing anew for the rest.
 
-use my_mail_core::EventPhase;
 use my_mail_core::calendar::{
-    Bar, Block, Cursor, DayList, Grid, GridDay, Key, MOST_BARS, MonthCell, MonthGrid, On, Row,
-    ShownDay, ShownView, ViewBody,
+    Bar, Block, Cursor, DayList, Grid, GridDay, HALF_HOUR, Key, MOST_BARS, MonthCell, MonthGrid,
+    On, Row, ShownDay, ShownView, ViewBody,
 };
+use my_mail_core::{Day, EventPhase, OccurrenceTime};
 
 use super::agenda_text;
 use super::calendar_text::{self as words, Words};
@@ -27,6 +27,8 @@ pub(crate) enum PieceKey {
     More(usize, usize),
     /// Those over the hours of a day without room.
     MoreBars(usize),
+    /// What is dragged, where it would go; or a new event.
+    Floating,
 }
 
 /// One piece, as the model shows it.
@@ -63,6 +65,10 @@ pub(crate) struct Piece {
     pub(crate) current: bool,
     pub(crate) more: String,
     pub(crate) spoken: String,
+    /// `lifted` for the old place of what is dragged, `new` for where it would go.
+    pub(crate) held: &'static str,
+    /// What a drag does: `move`, or nothing.
+    pub(crate) movable: &'static str,
 }
 
 impl Piece {
@@ -98,6 +104,8 @@ impl Piece {
             current: false,
             more: String::new(),
             spoken: String::new(),
+            held: "",
+            movable: "",
         }
     }
 
@@ -128,7 +136,7 @@ impl Piece {
     }
 
     /// Whether the event of `row` is on it.
-    fn shows(&self, row: &Key) -> bool {
+    pub(super) fn shows(&self, row: &Key) -> bool {
         matches!(&self.key, PieceKey::Bar(key, _) | PieceKey::Timed(key, _) if key == row)
     }
 
@@ -139,7 +147,74 @@ impl Piece {
     }
 }
 
-/// The pieces of a view, without a choice. A narrow month has marks, and this many have room before a "+2" of one digit. The agenda has a list of its own.
+/// Where an event would stand that isn't laid out by the core: the one that is dragged, or a new one. It lies over the others, as wide as
+/// its day. Nothing on a day that isn't shown.
+pub(crate) fn floating(
+    row: &Row,
+    view: &ShownView,
+    words: &Words<'_>,
+    lane: usize,
+) -> Option<Piece> {
+    let place = |day: Day| view.days.iter().position(|shown| shown.day == day);
+    let is_month = matches!(view.body, ViewBody::Month(_));
+    let in_week = |on: usize| {
+        if is_month {
+            (on / WEEK, on % WEEK)
+        } else {
+            (0, on)
+        }
+    };
+    let piece = match row.time {
+        OccurrenceTime::AllDay(first, until) => {
+            let shown = view.days.iter().enumerate();
+            let on: Vec<usize> = shown
+                .filter(|(_, day)| day.day >= first && day.day < until.max(first.plus(1)))
+                .map(|(index, _)| index)
+                .collect();
+            let (from, to) = (*on.first()?, *on.last()?);
+            let (week, day) = in_week(from);
+            let days = if is_month {
+                (to - from + 1).min(WEEK - day)
+            } else {
+                to - from + 1
+            };
+            Piece {
+                week,
+                days,
+                lane,
+                from_earlier: view.days.get(from).is_some_and(|day| day.day != first),
+                goes_on: from + days <= to,
+                ..Piece::of(PieceKey::Floating, "bar", day, row, &view.rows, words)
+            }
+        }
+        OccurrenceTime::Timed(start, end) => {
+            let (from, to) = (words.wall.at(start), words.wall.at(end));
+            let (week, day) = in_week(place(from.day)?);
+            let until = if to.day > from.day { 1_440 } else { to.minute };
+            Piece {
+                week,
+                lane: if is_month { lane } else { 0 },
+                top: from.minute.min(1_440 - HALF_HOUR),
+                bottom: until.max(from.minute + HALF_HOUR).min(1_440),
+                from: from.minute,
+                until,
+                goes_on: to.day > from.day && to.minute > 0,
+                ..Piece::of(
+                    PieceKey::Floating,
+                    if is_month { "line" } else { "block" },
+                    day,
+                    row,
+                    &view.rows,
+                    words,
+                )
+            }
+        }
+    };
+    Some(piece)
+}
+
+/// The pieces of a view, without a choice. A narrow month has marks, and this many have room before a "+2" of one digit. The agenda
+/// has a list of its own.
 pub(crate) fn pieces(view: &ShownView, words: &Words<'_>, marks: Option<usize>) -> Vec<Piece> {
     match &view.body {
         ViewBody::Hours(grid) => hours(view, grid, words),

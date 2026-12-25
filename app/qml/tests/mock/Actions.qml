@@ -22,6 +22,7 @@ QtObject {
     property string editText
     property string editProblem
     property string dragText
+    property list<string> dragFiles
     property var notes: ({ junk: false, flag: "", snooze: "", labels: false, categories: [] })
 
     signal accountRequested(string command, string accountId)
@@ -80,6 +81,7 @@ QtObject {
         return [line(0, "sync-now", "Sync now", "F9", "retry", place !== "signed-out"),
                 line(0, "command-palette", "Command palette…", "Ctrl+K", "command", true),
                 line(1, "automatic-replies", "Automatic replies…", "", "away", true),
+                line(1, "import-export", "Import and export…", "", "save", true),
                 line(2, "open-settings", "Settings", "Ctrl+,", "settings", true),
                 line(2, "shortcuts", "Keyboard shortcuts", "?", "keyboard", true),
                 line(3, "new-version", "Check for a new version…", "", "new-version", true),
@@ -200,8 +202,9 @@ QtObject {
     function beginDrag() {
         record("beginDrag")
     }
-    function endDrag() {
-        record("endDrag")
+    function endDrag(went: string) {
+        record(("endDrag " + went).trim())
+        dragFiles = []
     }
     function canDrop(row: int): bool {
         return takers[row] !== undefined

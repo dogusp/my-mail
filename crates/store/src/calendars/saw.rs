@@ -59,7 +59,8 @@ pub(super) struct Seen {
     apart: BTreeMap<String, Says>,
     /// And those that do not take place.
     off: BTreeSet<String>,
-    /// The user's own changes before this one hid from them what somebody else had written.
+    /// The user's own changes before this one hid from them what somebody else had written. **It stays so however those end**: done, refused,
+    /// taken back or let go. Only the user's yes, when they were asked about that, ends it ([`note_agreed`]).
     #[serde(default)]
     is_hiding: bool,
     /// What the server said when the user, asked whether to go on over what somebody else wrote, said yes.
@@ -191,6 +192,8 @@ impl Written {
             EventWork::Answer { .. } => {
                 written.parts.extend([Part::ShowAs, Part::Reminders]);
             }
+            // The user read what came before they took it. What was taken by itself is news to them.
+            EventWork::Take { .. } => written.is_all = !work.is_by_itself(),
             EventWork::Delete { .. } => {}
         }
         if let Some(event) = change.event.filter(|_| change.makes.is_none()) {
@@ -219,6 +222,7 @@ impl Written {
             categories,
             reminder,
             online,
+            files,
         } = wish;
         let parts = [
             (title.is_some(), Part::Title),
@@ -231,6 +235,7 @@ impl Written {
             (categories.is_some(), Part::Categories),
             (reminder.is_some(), Part::Reminders),
             (online.is_some(), Part::Online),
+            (files.is_some(), Part::Files),
         ];
         let written = parts.into_iter().filter(|(is_written, _)| *is_written);
         self.parts.extend(written.map(|(_, part)| part));
@@ -418,6 +423,25 @@ impl Seen {
     }
 }
 
+/// What there is to see of an event with everything of its series, the user's own waiting changes laid over it: the same again as long
+/// as nobody else writes to it ([`Store::event_sight`](crate::Store::event_sight)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventSight(Seen);
+
+impl EventSight {
+    pub(super) fn of(db: Db<'_>, event: i64) -> Result<Option<Self>, StoreError> {
+        let Some(row) = EventRow::of(db, event)? else {
+            return Ok(None);
+        };
+        let calendar = rows::calendar(db, row.calendar)?;
+        let root = EventRow::root(db, row.calendar, row.family())?;
+        let (Some(calendar), Some(root)) = (calendar, root) else {
+            return Ok(None);
+        };
+        Seen::whole(db, &calendar, &root, i64::MAX).map(|seen| Some(Self(seen)))
+    }
+}
+
 /// Notes what the user sees now of what a change is about.
 pub(super) fn note(db: Db<'_>, change: i64) -> Result<(), StoreError> {
     let Some(change) = ChangeRow::of(db, change)? else {
@@ -426,9 +450,11 @@ pub(super) fn note(db: Db<'_>, change: i64) -> Result<(), StoreError> {
     let Some(mut seen) = Seen::before(db, &change)? else {
         return write(db, change.id, None);
     };
-    seen.is_hiding = hides(db, &change, &Written::default())?;
+    let was = noted(db, change.id)?;
+    seen.is_hiding =
+        was.as_ref().is_some_and(|was| was.is_hiding) || hides(db, &change, &Written::default())?;
     // What they said yes to stays that.
-    seen.agreed = noted(db, change.id)?.and_then(|seen| seen.agreed);
+    seen.agreed = was.and_then(|was| was.agreed);
     write(db, change.id, Some(&seen))
 }
 
@@ -447,6 +473,104 @@ pub(super) fn note_agreed(db: Db<'_>, change: i64) -> Result<(), StoreError> {
         ..seen
     };
     write(db, change.id, Some(&seen))
+}
+
+/// Before `going` go: the changes after them learn that these hid something, as nobody can tell it any more once they are gone. `written` was
+/// written by one of the user's own that is done.
+pub(super) fn remember(
+    db: Db<'_>,
+    going: &[&ChangeRow],
+    written: Option<&Done>,
+) -> Result<(), StoreError> {
+    let nothing = Written::default();
+    let written = written.map_or(&nothing, |done| &done.written);
+    for change in going {
+        for event in [change.event, change.makes].into_iter().flatten() {
+            let Some(row) = EventRow::of(db, event)? else {
+                continue;
+            };
+            for later in super::changes::family_changes(db, &row)? {
+                let is_left = later.id > change.id && going.iter().all(|one| one.id != later.id);
+                if is_left && hides(db, &later, written)? {
+                    hide(db, later.id)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Before an event is another one, in another calendar: the changes after `moving` that were not made of what there is to see now learn that
+/// somebody else wrote. Afterwards everything about it is new, and nobody could tell.
+pub(super) fn remember_before_move(db: Db<'_>, moving: &ChangeRow) -> Result<(), StoreError> {
+    let row = moving.event.map(|event| EventRow::of(db, event));
+    let Some(row) = row.transpose()?.flatten() else {
+        return Ok(());
+    };
+    for later in super::changes::family_changes(db, &row)? {
+        if later.id <= moving.id {
+            continue;
+        }
+        let is_other = match (Seen::before(db, &later)?, noted(db, later.id)?) {
+            (Some(now), Some(was)) => !now.is_same(&was),
+            _ => false,
+        };
+        if is_other || hides(db, &later, &Written::default())? {
+            hide(db, later.id)?;
+        }
+    }
+    Ok(())
+}
+
+/// The user was asked what somebody else wrote where `asked` is, and saw it: `later`, about the same, hides nothing of that any more. What still lies
+/// under another change is noted after this ([`note`]).
+pub(super) fn shown_with(db: Db<'_>, later: i64, asked: &ChangeRow) -> Result<(), StoreError> {
+    let Some(change) = ChangeRow::of(db, later)? else {
+        return Ok(());
+    };
+    let of = asked.event.map(|event| EventRow::of(db, event));
+    let is_of_all = of
+        .transpose()?
+        .flatten()
+        .is_some_and(|row| row.key.is_empty());
+    if !is_of_all && change.event != asked.event {
+        // They saw one occurrence, and this is about another one, or about all.
+        return Ok(());
+    }
+    match noted(db, later)? {
+        Some(seen) => {
+            let seen = Seen {
+                is_hiding: false,
+                ..seen
+            };
+            write(db, later, Some(&seen))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Something of what a change is about was not on the screen when it was made.
+pub(super) fn hide(db: Db<'_>, change: i64) -> Result<(), StoreError> {
+    let seen = Seen {
+        is_hiding: true,
+        ..noted(db, change)?.unwrap_or_default()
+    };
+    write(db, change, Some(&seen))
+}
+
+/// Whether somebody else wrote something of what `change` is about that the user does not see as long as it waits: under it, or under an
+/// earlier one of theirs.
+pub(super) fn is_hidden(db: Db<'_>, change: &ChangeRow) -> Result<bool, StoreError> {
+    let nothing = Written::default();
+    let was = noted(db, change.id)?;
+    if let Some(agreed) = was.as_ref().and_then(|was| was.agreed.as_ref())
+        && beneath(db, change)?.as_ref() == Some(agreed)
+    {
+        return Ok(false);
+    }
+    Ok(was.is_some_and(|was| was.is_hiding)
+        || !is_known(db, change, &nothing)?
+        || hides(db, change, &nothing)?)
 }
 
 /// The server's word about what a change is about, without any change of the user's.

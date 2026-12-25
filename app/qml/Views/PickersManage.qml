@@ -143,6 +143,8 @@ Dialog {
         required property string name
         required property string colour
         required property string messagesText
+        // "Hidden in the folder list", of a label.
+        required property string note
         readonly property bool cursor: ListView.isCurrentItem
 
         function chooseColour(fromKeyboard: bool) {
@@ -201,11 +203,15 @@ Dialog {
             }
 
             AnyScriptLabel {
+                id: called
+
+                // Up to the number, less what the note takes: that gets two thirds of it at most.
+                readonly property real room: Math.max(0, count.x - x - Theme.space8)
+
                 anchors.left: colourButton.right
                 anchors.leftMargin: Theme.space8
-                anchors.right: count.left
-                anchors.rightMargin: Theme.space8
                 anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, hidden.visible ? room - hidden.width - Theme.space8 : room)
                 horizontalAlignment: Text.AlignLeft
                 textStyle: Label.Base
                 weight: Theme.weightMedium
@@ -214,8 +220,24 @@ Dialog {
             }
 
             Label {
+                id: hidden
+
+                objectName: "labelNote"
+                visible: text.length > 0
+                anchors.left: called.right
+                anchors.leftMargin: Theme.space8
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, Math.max(0, called.room * 2 / 3 - Theme.space8))
+                textStyle: Label.Sm
+                tone: Label.Muted
+                text: row.note
+                elide: Text.ElideRight
+            }
+
+            Label {
                 id: count
 
+                objectName: "manageCount"
                 anchors.right: remove.left
                 anchors.rightMargin: Theme.space8
                 anchors.verticalCenter: parent.verticalCenter
@@ -244,7 +266,7 @@ Dialog {
         }
 
         Accessible.role: Accessible.ListItem
-        Accessible.name: name + ", " + messagesText
+        Accessible.name: [name, note, messagesText].filter(part => part.length > 0).join(", ")
         Accessible.focusable: true
         Accessible.focused: cursor && rows.activeFocus
     }

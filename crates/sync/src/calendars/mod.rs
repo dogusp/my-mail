@@ -8,6 +8,7 @@
 //! - `engine`: the task, its handle and its work;
 //! - `ending`: what an answer of the server, or none, means for a change;
 //! - `after`: what is still to be said or done once a change is made;
+//! - `mails`: the mails to guests the server doesn't tell, stored together with the change they are about;
 //! - `counting`: when series take place, worked out beside all that.
 //!
 //! **Nothing is sent twice.** That a change is asked for is on the disk before the request goes out, and what came of it before
@@ -20,13 +21,16 @@ mod after;
 mod counting;
 pub(crate) mod ending;
 mod engine;
+mod files;
+mod mails;
 pub(crate) mod plan;
 
-pub use after::Afterwards;
+pub use after::{Afterwards, HeldBack};
 pub use ending::{
-    INVITATIONS_UNDECIDED, LOSES_SOMETHING, SERVER_MAY_TELL, WHOLE_SERIES, WOULD_TELL,
+    INVITATIONS_UNDECIDED, LOSES_SOMETHING, SERVER_MAY_TELL, WHOLE_SERIES, WOULD_TELL, WhyNot,
 };
 pub use engine::{CalendarEngine, CalendarNotices, CalendarParts, Clock, OtherAccounts};
+pub use mails::{GuestMails, Writing, Written};
 pub use plan::CalendarStatus;
 
 use std::time::Duration;
@@ -52,6 +56,10 @@ pub enum CalendarNotice {
     },
     /// How the account's calendars stand changed.
     Status(CalendarStatus),
+    /// These of the calendars that were opened from colleagues can't be read any more, as whose they are no longer shares them or the
+    /// account no longer has the permission. All of them, whenever that is others than before; none at the start. What was read of
+    /// them stays, and it says nothing about the account.
+    Closed(Vec<CalendarId>),
     /// The provider refuses the account's sign-in: nothing is asked any more until the engine is replaced after a new one.
     SignInAgain {
         /// What the next sign-in has to ask for, as Microsoft sent it.

@@ -7,10 +7,11 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use my_mail_model::{AccountId, FolderId, FolderRole};
+use my_mail_model::{AccountId, CategoryName, FolderId, FolderRole, LabelId, ListScope};
 
 use crate::commands::{self, COMMANDS, CommandId, On, Situation, Unavailable, availability, label};
-use crate::mail::AccountFolders;
+use crate::label_tree::nest;
+use crate::mail::{AccountFolders, Category};
 use crate::settings::ThemePreference;
 
 /// A setting, or a page of them, that can be gone to.
@@ -49,11 +50,27 @@ pub struct FolderPlace {
     pub snoozed: bool,
 }
 
+/// A label that can be gone to or put on messages in place of the Inbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelPlace {
+    /// The label.
+    pub id: LabelId,
+    /// Its account.
+    pub account: AccountId,
+    /// Its whole name.
+    pub name: CategoryName,
+    /// Its name under the label it is nested in.
+    pub nested: String,
+    /// How many labels it is under.
+    pub depth: usize,
+}
+
 /// Where one can go.
 #[derive(Debug, Clone, Default)]
 pub struct Places {
     accounts: Vec<(AccountId, String)>,
     folders: Vec<FolderPlace>,
+    labels: Vec<LabelPlace>,
     /// The folders last moved to, the latest first.
     recent: Vec<FolderId>,
     settings: Vec<SettingPlace>,
@@ -103,6 +120,59 @@ impl Places {
             places.recent.extend(&tree.recent);
         }
         places
+    }
+
+    /// The same with the labels of `account`.
+    #[must_use]
+    pub fn with_labels(mut self, account: AccountId, labels: &[Category]) -> Self {
+        let names: Vec<&str> = labels.iter().map(|label| label.name.as_str()).collect();
+        self.labels.extend(nest(&names).into_iter().map(|row| {
+            let label = &labels[row.index];
+            LabelPlace {
+                id: label.id,
+                account,
+                name: label.name.clone(),
+                nested: row.name,
+                depth: row.depth,
+            }
+        }));
+        self
+    }
+
+    /// The label.
+    #[must_use]
+    pub fn label(&self, id: LabelId) -> Option<&LabelPlace> {
+        self.labels.iter().find(|label| label.id == id)
+    }
+
+    /// The labels of the picker, after the folders of [`Self::pick`]: with nothing typed as a tree, otherwise the matches, the best first.
+    #[must_use]
+    pub fn pick_labels(
+        &self,
+        account: Option<AccountId>,
+        without: Option<LabelId>,
+        query: &str,
+        limit: usize,
+    ) -> Vec<LabelHit> {
+        let query = Query::new(query);
+        let mut found: Vec<(u32, LabelHit)> = self
+            .labels
+            .iter()
+            .filter(|label| account.is_none_or(|account| label.account == account))
+            .filter(|label| Some(label.id) != without)
+            .filter_map(|label| {
+                let (score, marks) = if query.is_empty() {
+                    (0, Vec::new())
+                } else {
+                    let (score, marks, _) = query.find(label.name.as_str(), &[], "")?;
+                    (score, marks)
+                };
+                let label = label.clone();
+                Some((score, LabelHit { label, marks }))
+            })
+            .collect();
+        found.sort_by_key(|(score, _)| Reverse(*score));
+        found.into_iter().take(limit).map(|(_, hit)| hit).collect()
     }
 
     /// The folder.
@@ -155,6 +225,15 @@ impl Places {
         found.sort_by_key(|(score, _)| Reverse(*score));
         found.into_iter().take(limit).map(|(_, hit)| hit).collect()
     }
+}
+
+/// A label in the picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelHit {
+    /// The label.
+    pub label: LabelPlace,
+    /// The byte ranges of its whole name that matched.
+    pub marks: Vec<Range<usize>>,
 }
 
 /// A folder in the picker.
@@ -214,6 +293,10 @@ pub enum Target {
     GoToFolder(FolderId),
     /// Moves the selection there.
     MoveToFolder(FolderId),
+    /// Opens a label's list.
+    GoToLabel(LabelId),
+    /// Gives the selection this label in place of the Inbox.
+    MoveToLabel(LabelId),
     /// Empties a folder that is not open: Deleted Items or Junk Email.
     EmptyFolder(FolderId),
     /// Opens an account's Inbox.
@@ -469,6 +552,8 @@ impl Palette {
             // It is open.
             .filter(|command| command.id != CommandId::CommandPalette)
             .filter(|command| self.offered.contains(&command.id))
+            // Outside a label's own list there is nothing it could be about.
+            .filter(|command| command.id != CommandId::RemoveLabel || now.in_label)
             .map(|command| Candidate {
                 target: Target::Command(command.id),
                 name: label(command.id, now),
@@ -492,6 +577,7 @@ impl Palette {
             for folder in &self.places.folders {
                 self.folder(folder, &mut all);
             }
+            self.labels(&mut all);
             return all;
         }
         all.extend(self.places.settings.iter().map(|setting| Candidate {
@@ -507,6 +593,7 @@ impl Palette {
         for folder in &self.places.folders {
             self.folder(folder, &mut all);
         }
+        self.labels(&mut all);
         all.extend(self.places.accounts.iter().map(|(id, name)| Candidate {
             target: Target::GoToAccount(*id),
             name: format!("Go to {name}"),
@@ -518,6 +605,45 @@ impl Palette {
             kind: 4,
         }));
         all
+    }
+
+    fn labels(&self, all: &mut Vec<Candidate>) {
+        let now = &self.situation;
+        for label in &self.places.labels {
+            let account = self.places.accounts.iter();
+            let account = account
+                .clone()
+                .find(|(id, _)| *id == label.account)
+                .map_or("", |(_, name)| name.as_str());
+            let candidate = |target, name, place, icon, kind| Candidate {
+                target,
+                name,
+                words: Vec::new(),
+                place,
+                keys: "",
+                icon,
+                unavailable: None,
+                kind,
+            };
+            if now.selection.messages > 0 && now.selection.account == Some(label.account) {
+                all.push(candidate(
+                    Target::MoveToLabel(label.id),
+                    format!("Move to {}", label.name),
+                    account.to_owned(),
+                    "move",
+                    2,
+                ));
+            }
+            if now.list != Some(ListScope::Label(label.id)) && !self.in_message_window {
+                all.push(candidate(
+                    Target::GoToLabel(label.id),
+                    format!("Go to {}", label.name),
+                    format!("Label in {account}"),
+                    "tag",
+                    3,
+                ));
+            }
+        }
     }
 
     fn folder(&self, folder: &FolderPlace, all: &mut Vec<Candidate>) {
@@ -607,6 +733,13 @@ impl Candidate {
             unavailable: self.unavailable,
         }
     }
+}
+
+/// How well a name fits what is typed, and where: the higher, the better. Everything fits nothing typed.
+#[must_use]
+pub fn find_in_name(typed: &str, name: &str) -> Option<(u32, Vec<Range<usize>>)> {
+    let (score, marks, _) = Query::new(typed).find(name, &[], "")?;
+    Some((score, marks))
 }
 
 /// What was typed, word by word, without case.
@@ -1080,6 +1213,132 @@ mod tests {
         assert!(places.folder(id(3)).unwrap().in_trash);
     }
 
+    fn label_id(raw: i64) -> LabelId {
+        LabelId::from_raw(raw).unwrap()
+    }
+
+    /// Work has labels, one inside another; Personal has one.
+    fn with_labels() -> Places {
+        let label = |raw, name| Category {
+            id: label_id(raw),
+            name: CategoryName::new(name).unwrap(),
+            colour: my_mail_model::CategoryColour::NONE,
+            messages: 3,
+            unread: 0,
+            shown: true,
+        };
+        places()
+            .with_labels(
+                account(1),
+                &[
+                    label(1, "Travel/Norway"),
+                    label(2, "Reports"),
+                    label(3, "Travel"),
+                ],
+            )
+            .with_labels(account(2), &[label(4, "Travel")])
+    }
+
+    #[test]
+    fn the_picker_has_the_labels_as_a_tree_or_the_matches() {
+        let places = with_labels();
+        let picked = |account, without, query| -> Vec<(i64, String, usize)> {
+            places
+                .pick_labels(account, without, query, 9)
+                .into_iter()
+                .map(|hit| (hit.label.id.raw(), hit.label.nested, hit.label.depth))
+                .collect()
+        };
+        let row = |id, name: &str, depth| (id, name.to_owned(), depth);
+        assert_eq!(
+            picked(Some(account(1)), None, ""),
+            [
+                row(2, "Reports", 0),
+                row(3, "Travel", 0),
+                row(1, "Norway", 1)
+            ]
+        );
+        assert_eq!(
+            picked(None, Some(label_id(3)), "tra").len(),
+            2,
+            "not the one that is open"
+        );
+        let found = places.pick_labels(None, None, "nor", 9);
+        assert_eq!(ends(&found[0].marks), [(7, 10)], "in its whole name");
+        assert_eq!(picked(None, None, "xyz"), []);
+        assert_eq!(places.pick_labels(None, None, "", 2).len(), 2);
+        assert_eq!(places.label(label_id(4)).unwrap().account, account(2));
+        assert!(places.label(label_id(9)).is_none());
+    }
+
+    #[test]
+    fn labels_are_gone_to_and_moved_to() {
+        let search = |now: Situation, query: &str| {
+            Palette::new(now, with_labels(), Recents::default(), all()).search(query, 30)
+        };
+        let hits = search(selected(1), "travel");
+        let shown: Vec<(&Target, &str, &str)> = hits
+            .iter()
+            .map(|hit| (&hit.target, hit.name.as_str(), hit.place.as_str()))
+            .collect();
+        for one in [
+            (
+                Target::GoToLabel(label_id(3)),
+                "Go to Travel",
+                "Label in Work",
+            ),
+            (
+                Target::GoToLabel(label_id(1)),
+                "Go to Travel/Norway",
+                "Label in Work",
+            ),
+            (
+                Target::GoToLabel(label_id(4)),
+                "Go to Travel",
+                "Label in Personal",
+            ),
+            (Target::MoveToLabel(label_id(3)), "Move to Travel", "Work"),
+        ] {
+            assert!(shown.contains(&(&one.0, one.1, one.2)), "{one:?}");
+        }
+        // Not one of another account, nor anything without a selection, nor the one that is open.
+        assert!(
+            !shown
+                .iter()
+                .any(|one| *one.0 == Target::MoveToLabel(label_id(4)))
+        );
+        let mut open = selected(0);
+        open.list = Some(ListScope::Label(label_id(3)));
+        let hits = search(open.clone(), "travel");
+        let moves = |hit: &Hit| matches!(hit.target, Target::MoveToLabel(_));
+        assert!(!hits.iter().any(moves));
+        assert!(
+            !hits
+                .iter()
+                .any(|hit| hit.target == Target::GoToLabel(label_id(3)))
+        );
+
+        // What takes a label off is only there where one is open.
+        let removes = |now: Situation| {
+            search(now, "remove the label")
+                .iter()
+                .any(|hit| hit.target == Target::Command(CommandId::RemoveLabel))
+        };
+        assert!(!removes(selected(1)));
+        let mut inside = selected(1);
+        inside.in_label = true;
+        assert!(removes(inside.clone()));
+        let window =
+            Palette::new(inside, with_labels(), Recents::default(), all()).in_message_window();
+        let hits = window.search("travel", 30);
+        assert!(hits.iter().any(moves));
+        assert!(
+            !hits
+                .iter()
+                .any(|hit| matches!(hit.target, Target::GoToLabel(_)))
+        );
+    }
+
     #[test]
     fn several_words_match_in_any_order() {
         let query = Query::new("items GO");
@@ -1117,6 +1376,16 @@ mod tests {
             let typed: String = name.chars().take(length).collect();
             prop_assert!(Query::new(&typed).find(&name, &[], "").is_some());
         }
+    }
+
+    #[test]
+    fn a_name_is_found_with_its_place() {
+        assert_eq!(find_in_name("", "Team"), Some((0, Vec::new())));
+        let (_, marks) = find_in_name("te", "Work Team").unwrap();
+        assert_eq!((marks.len(), marks[0].clone()), (1, 5..7));
+        assert_eq!(find_in_name("x", "Team"), None);
+        let score = |typed, name| find_in_name(typed, name).map(|(score, _)| score);
+        assert!(score("te", "Team") > score("te", "Work Team"));
     }
 
     #[test]

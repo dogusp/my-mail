@@ -981,6 +981,42 @@ async fn what_the_editor_did_not_show_is_not_written_over() {
 
 /// It takes the rule and leaves one of its conditions out: it fits more mail than the user wrote, and they are told, also when it can't be
 /// asked for the folder.
+/// Microsoft names some people of an organisation by an address of Exchange's own: it goes back as it came.
+#[tokio::test]
+async fn exchange_s_own_address_goes_back_unchanged() {
+    const BOSS: &str =
+        "/O=EXAMPLE/OU=EXCHANGE ADMINISTRATIVE GROUP (FYDIBOHF23SPDLT)/CN=RECIPIENTS/CN=0A1B-BOSS";
+    let mut bench = Bench::at_microsoft().await;
+    let person = json!([{"emailAddress": {"name": "Oskar Falk", "address": BOSS}}]);
+    bench
+        .microsoft
+        .put("Boss", "x", &json!({"markAsRead": true}));
+    bench.microsoft.state().rules[0]["conditions"] = json!({"fromAddresses": person});
+    bench.open();
+    let row = bench.settled().await.rules.remove(0);
+    let people = row.rule.tests[0].people();
+    assert_eq!(
+        (people[0].name.as_str(), people[0].address.as_str()),
+        ("Oskar Falk", BOSS)
+    );
+    let rule = Rule {
+        name: "The boss".to_owned(),
+        ..row.rule
+    };
+    let known = bench.seen(row.id).await;
+    bench.save(known, rule, false);
+    assert!(matches!(bench.answer().await, RulesEvent::Saved { .. }));
+    bench
+        .page(|page| page.rules[0].name == "The boss" && !page.rules[0].is_waiting)
+        .await;
+    let there = bench.microsoft.rules().remove(0);
+    assert_eq!(there["displayName"], "The boss");
+    assert_eq!(
+        there["conditions"]["fromAddresses"][0]["emailAddress"]["address"],
+        BOSS
+    );
+}
+
 #[tokio::test]
 async fn a_condition_the_server_leaves_out_is_said() {
     for hides_folders in [false, true] {
@@ -1097,22 +1133,28 @@ async fn no_rule_made_here_forwards() {
 #[tokio::test]
 async fn at_google_a_rule_is_a_filter_or_runs_here() {
     let gmail = FakeGmail::start().await;
-    let label = gmail.add_label("Travel");
+    gmail.add_label("Travel");
     // Nobody waits for the next minute.
     let budget = QuotaBudget::new(u32::MAX, 0);
     let config = GmailConfig::default()
         .with_endpoint(gmail.endpoint())
         .with_budget(budget);
     let server = Server::Gmail(Box::new(config), AnyTokens::new(gmail.tokens()));
-    let mut bench = Bench::with(server, label.as_str()).await;
+    let mut bench = Bench::with(server, "all-mail").await;
     bench.open();
     assert_eq!(bench.settled().await.server, Some(RulesAt::Google));
-    let id = bench.saved(bench.rule("", has("booking"))).await;
+    let mut travel = bench.rule("", has("booking"));
+    let label = RuleAction::Categorise(vec!["Travel".to_owned()]);
+    travel.actions.push(label);
+    let id = bench.saved(travel.clone()).await;
     let page = bench
         .page(|page| page.rules.len() == 1 && !page.rules[0].is_waiting)
         .await;
     let row = &page.rules[0];
     assert!(row.name.is_empty() && row.runs == RuleHome::Google);
+    // It comes back as it was made.
+    let kept = bench.store.rule(id).await.unwrap().unwrap();
+    assert!(kept.rule.is_like(&travel), "{kept:?}");
     // Off is deleted there and kept here.
     let filters = || {
         let asked = gmail.take_asked();
@@ -1149,6 +1191,42 @@ async fn at_google_a_rule_is_a_filter_or_runs_here() {
     assert_eq!(page.rules[1].runs, RuleHome::Here);
 }
 
+/// A filter somebody made in Gmail that gives a label and skips the Inbox.
+#[tokio::test]
+async fn a_filter_made_at_google_names_its_label() {
+    let gmail = FakeGmail::start().await;
+    let label = gmail.add_label("Travel");
+    gmail.add_filter(&json!({
+        "criteria": {"subject": "ferry"},
+        "action": {"addLabelIds": [label.as_str()], "removeLabelIds": ["INBOX"]}
+    }));
+    let config = GmailConfig::default()
+        .with_endpoint(gmail.endpoint())
+        .with_budget(QuotaBudget::new(u32::MAX, 0));
+    let server = Server::Gmail(Box::new(config), AnyTokens::new(gmail.tokens()));
+    let mut bench = Bench::with(server, "all-mail").await;
+    bench.open();
+    let page = bench.page(|page| page.rules.len() == 1).await;
+    let row = &page.rules[0];
+    assert!(row.lock.is_none() && row.problem.is_none());
+    assert!(
+        row.sentence.ends_with("category Travel · move to all-mail"),
+        "{}",
+        row.sentence
+    );
+    let kept = bench.store.rule(row.id).await.unwrap().unwrap();
+    assert_eq!(
+        kept.rule.actions,
+        [
+            RuleAction::Categorise(vec!["Travel".to_owned()]),
+            RuleAction::MoveTo(RuleFolder {
+                name: FolderName::new("all-mail"),
+                ..bench.folder()
+            })
+        ]
+    );
+}
+
 // ----- On this computer -----
 
 #[tokio::test]
@@ -1180,6 +1258,59 @@ async fn new_mail_is_sorted_here_once() {
     let off = bench.arrives("off", "Booking off").await;
     bench.all_sorted().await;
     assert_eq!(bench.folder_of(off).await, bench.inbox);
+}
+
+/// Two rules delete mail: one looks for somebody in a way that fits nobody, the other for a size no message has. Both came from another my-mail or
+/// were made elsewhere, so the editor would not have taken them.
+#[tokio::test]
+async fn a_rule_that_never_acted_is_saved_and_does_not_begin_to() {
+    let mut bench = Bench::new(Server::Other).await;
+    bench.open();
+    let dead = RuleTest::FromHas(vec!["Green <green@example.com>".to_owned()]);
+    let size = RuleTest::Size {
+        least: Some(9),
+        most: Some(5),
+    };
+    for test in [dead, size] {
+        let mut rule = bench.rule("Never", test);
+        rule.actions = vec![RuleAction::Delete];
+        rule.exceptions = vec![has("booking  odd")];
+        let id = bench.saved(bench.rule("Never", has("later"))).await;
+        let stored = rule.to_stored().unwrap();
+        bench.execute(&format!(
+            "UPDATE rules SET rule = '{stored}' WHERE id = {}",
+            id.raw()
+        ));
+        let before = bench.store.rule(id).await.unwrap().unwrap();
+        assert_eq!(before.rule, rule);
+        bench.save(bench.seen(id).await, rule.clone(), false);
+        let account = bench.account;
+        let is_new = false;
+        assert_eq!(
+            bench.answer().await,
+            RulesEvent::Saved {
+                account,
+                id,
+                is_new
+            }
+        );
+        assert_eq!(bench.store.rule(id).await.unwrap().unwrap(), before);
+        // With a change it has to be right.
+        rule.one_is_enough = true;
+        bench.save(bench.seen(id).await, rule.clone(), false);
+        let mistakes = vec![RuleMistake::CannotMatch(my_mail_model::RuleLine::Test(0))];
+        assert_eq!(
+            bench.answer().await,
+            RulesEvent::NotSaved { account, mistakes }
+        );
+        assert_eq!(bench.store.rule(id).await.unwrap().unwrap(), before);
+        // The line that was not touched is kept to the last letter.
+        rule.tests = vec![has("a  b")];
+        bench.save(bench.seen(id).await, rule.clone(), false);
+        assert!(matches!(bench.answer().await, RulesEvent::Saved { .. }));
+        let now = bench.store.rule(id).await.unwrap().unwrap().rule;
+        assert!(now.exceptions == rule.exceptions && now.tests == [has("a b")]);
+    }
 }
 
 #[tokio::test]
@@ -1452,6 +1583,31 @@ async fn what_is_excepted_while_its_text_loads_is_not_deleted() {
     assert_eq!(bench.folder_of(two).await, bench.inbox);
 }
 
+/// The rule may go to the server, and there anybody could read the word.
+#[tokio::test]
+async fn a_rule_like_a_message_takes_no_word_of_a_hidden_subject() {
+    let mut bench = Bench::new(Server::Other).await;
+    let message = bench.arrives("one", "...").await;
+    let note = my_mail_store::OpenedNote {
+        protection: my_mail_model::MessageProtection::Encrypted,
+        subject: Some(my_mail_model::Subject::new("Booking")),
+        key: None,
+    };
+    assert!(bench.store.note_opened(message, note).await.unwrap());
+    bench.send(RulesCommand::Like {
+        request: 1,
+        message,
+    });
+    let RulesEvent::Like {
+        like: Some(like), ..
+    } = bench.answer().await
+    else {
+        panic!()
+    };
+    assert_eq!(like.word, None);
+    assert!(like.from.is_some());
+}
+
 #[tokio::test]
 async fn running_on_the_inbox_is_one_step_the_user_can_undo() {
     let mut bench = Bench::new(Server::Other).await;
@@ -1468,12 +1624,33 @@ async fn running_on_the_inbox_is_one_step_the_user_can_undo() {
     let RulesEvent::Found {
         request: 7,
         messages,
+        first,
         unread: 0,
     } = found
     else {
         panic!("{found:?}")
     };
     assert!(messages.len() == 2 && messages.contains(&one) && messages.contains(&two));
+    let subjects: Vec<&str> = first.iter().map(|one| one.subject.as_str()).collect();
+    assert!(
+        subjects.len() == 2 && subjects.contains(&"Booking 1") && subjects.contains(&"Booking 2")
+    );
+    // What a rule for mail like the first could look for.
+    bench.send(RulesCommand::Like {
+        request: 8,
+        message: one,
+    });
+    let RulesEvent::Like {
+        request: 8,
+        like: Some(like),
+    } = bench.answer().await
+    else {
+        panic!()
+    };
+    assert_eq!(like.account, bench.account);
+    assert_eq!(like.word.as_deref(), Some("booking"));
+    assert!(like.from.is_some_and(|from| from.address.contains('@')));
+    assert!(!format!("{:?}", first[0]).contains("Booking"));
     bench.save(None, rule, true);
     let RulesEvent::Saved { id, .. } = bench.answer().await else {
         panic!()

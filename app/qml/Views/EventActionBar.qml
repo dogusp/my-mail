@@ -6,9 +6,12 @@ Item {
     id: bar
 
     required property var form
+    // Whether files can be put into it.
+    property bool attaches: true
     readonly property bool roomy: width >= Theme.composeLabelsMinWidth
 
     signal sendRequested()
+    signal discardRequested()
 
     implicitHeight: Math.max(Theme.actionBarHeight, leading.implicitHeight + 2 * Theme.space8)
 
@@ -25,7 +28,7 @@ Item {
             text: bar.form.actText
             iconName: bar.form.sends ? "send" : ""
             shortcut: "Ctrl+Enter"
-            enabled: !bar.form.held
+            enabled: bar.form.canSend
             onClicked: bar.sendRequested()
             // Where its words have no room they are here.
             Accessible.description: bar.roomy ? "" : bar.form.keptText
@@ -47,11 +50,12 @@ Item {
         }
         ToolbarButton {
             objectName: "formAttach"
+            visible: bar.attaches
             anchors.verticalCenter: parent.verticalCenter
             iconName: "attachment"
             text: "Attach"
             shortcut: "Ctrl+Shift+A"
-            enabled: !bar.form.held && !bar.form.ownPart
+            enabled: !bar.form.held
             onClicked: bar.form.attachFiles()
         }
         ToolbarButton {
@@ -80,13 +84,27 @@ Item {
         }
     }
 
+    Icon {
+        objectName: "formWaits"
+        visible: kept.visible && bar.form.waits
+        anchors.right: kept.left
+        anchors.rightMargin: Theme.space6
+        anchors.verticalCenter: parent.verticalCenter
+        glyph: "clock"
+        size: Theme.iconSm
+        color: Theme.muted
+    }
     Label {
+        id: kept
+
+        readonly property real marked: bar.form.waits ? Theme.iconSm + Theme.space6 : 0
+
         objectName: "formKept"
         visible: bar.roomy && text.length > 0
         anchors.right: discard.left
         anchors.rightMargin: Theme.space8
         anchors.verticalCenter: parent.verticalCenter
-        width: Math.max(0, Math.min(implicitWidth, discard.x - leading.x - leading.width - Theme.space24))
+        width: Math.max(0, Math.min(implicitWidth, discard.x - leading.x - leading.width - Theme.space24 - marked))
         textStyle: Label.Sm
         tone: Label.Muted
         text: bar.form.keptText
@@ -102,7 +120,9 @@ Item {
         iconName: "delete"
         text: "Discard"
         shortcut: "Ctrl+Shift+D"
-        enabled: !bar.form.held
-        onClicked: bar.form.discard()
+        enabled: bar.form.canDiscard
+        onClicked: bar.discardRequested()
+        // Off, it says why, as the words beside it do.
+        Accessible.description: enabled ? "Shortcut: " + Session.shownKeys(shortcut) : bar.form.keptText
     }
 }

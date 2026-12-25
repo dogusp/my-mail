@@ -18,6 +18,11 @@ pub enum Choice<'a> {
     Folder,
     /// Any number of files; with extensions only those, under a name for them.
     Files(Option<(&'a str, &'a [&'a str])>),
+    /// One file with one of these extensions, under a name for them.
+    File(&'a str, &'a [&'a str]),
+    /// Any number of files, any of them: those with these extensions, under a name for them, are shown first. A Mac has no
+    /// such choice in its panel and shows all.
+    FilesFirst(&'a str, &'a [&'a str]),
 }
 
 /// Asks with `title` over the dialog, and waits as long as it takes. Nothing when the user chose nothing, or no dialog
@@ -33,10 +38,22 @@ pub async fn choose(title: &str, choice: Choice<'_>) -> Vec<PathBuf> {
     let chosen = match choice {
         Choice::SaveAs(name) => one(dialog.set_file_name(name).save_file().await),
         Choice::Folder => one(dialog.set_can_create_directories(true).pick_folder().await),
+        Choice::File(name, extensions) => {
+            one(dialog.add_filter(name, extensions).pick_file().await)
+        }
         Choice::Files(only) => {
             let dialog = match only {
                 Some((name, extensions)) => dialog.add_filter(name, extensions),
                 None => dialog,
+            };
+            dialog.pick_files().await.unwrap_or_default()
+        }
+        Choice::FilesFirst(name, extensions) => {
+            let dialog = if cfg!(windows) {
+                let dialog = dialog.add_filter(name, extensions);
+                dialog.add_filter("All files", &["*"])
+            } else {
+                dialog
             };
             dialog.pick_files().await.unwrap_or_default()
         }

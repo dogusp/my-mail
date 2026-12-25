@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Templates as T
 import MyMail
 
-// An attached file (DESIGN §3.1): its name and size, and Save. Pressing the card asks for the file
+// An attached file of a message or of an event (DESIGN §3.1, §3.28): its name and size, and Save. Pressing the card asks for the file
 // to be opened with the desktop's program for it; a program is only ever saved, with its button. While it is
 // fetched a line shows how far it is; when that failed the button tries again.
 T.Button {
@@ -17,6 +17,9 @@ T.Button {
     readonly property bool failed: status === "failed"
     // A link to a file in the cloud: it opens in the browser, and there is nothing to save.
     readonly property bool link: status === "link"
+    // It is only named: it can be had nowhere from here.
+    readonly property bool elsewhere: status === "elsewhere"
+    readonly property bool still: program || elsewhere
 
     signal openRequested()
     signal saveRequested()
@@ -28,13 +31,13 @@ T.Button {
     rightPadding: Theme.space8
     topPadding: Theme.space8
     bottomPadding: Theme.space8
-    focusPolicy: program ? Qt.NoFocus : Qt.TabFocus
+    focusPolicy: still ? Qt.NoFocus : Qt.TabFocus
     hoverEnabled: enabled
 
     onClicked: {
         if (failed)
             retryRequested()
-        else if (!program)
+        else if (!still)
             openRequested()
     }
 
@@ -52,8 +55,8 @@ T.Button {
 
             anchors.left: icon.right
             anchors.leftMargin: Theme.space10
-            anchors.right: card.link ? parent.right : actionButton.left
-            anchors.rightMargin: card.link ? Theme.space4 : Theme.space10
+            anchors.right: actionButton.visible ? actionButton.left : parent.right
+            anchors.rightMargin: !actionButton.visible ? Theme.space4 : Theme.space10
             anchors.verticalCenter: parent.verticalCenter
 
             AnyScriptLabel {
@@ -68,6 +71,7 @@ T.Button {
 
             Label {
                 objectName: "attachmentNote"
+                visible: text.length > 0
                 width: parent.width
                 horizontalAlignment: Text.AlignLeft
                 textStyle: Label.Sm
@@ -81,7 +85,7 @@ T.Button {
             id: actionButton
 
             objectName: "attachmentAction"
-            visible: !card.link
+            visible: !card.link && !card.elsewhere
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             iconName: card.failed ? "retry" : "save"
@@ -97,7 +101,7 @@ T.Button {
 
     background: Rectangle {
         radius: Theme.radiusControl
-        color: card.program ? Theme.none
+        color: card.still ? Theme.none
              : card.down ? Theme.press : card.hovered ? Theme.hover : Theme.none
         border.width: Theme.borderWidth
         border.color: Theme.border
@@ -139,9 +143,9 @@ T.Button {
     Keys.onReturnPressed: (event) => { card.animateClick(); event.accepted = true }
     Keys.onEnterPressed: (event) => { card.animateClick(); event.accepted = true }
 
-    Accessible.role: program ? Accessible.Grouping : Accessible.Button
-    Accessible.name: name + ", " + note
-    Accessible.description: program ? toolTip.text : failed ? "Try again" : "Open"
-    Accessible.focusable: !program
+    Accessible.role: still ? Accessible.Grouping : Accessible.Button
+    Accessible.name: note.length > 0 ? name + ", " + note : name
+    Accessible.description: program ? toolTip.text : elsewhere ? "" : failed ? "Try again" : "Open"
+    Accessible.focusable: !still
     Accessible.onPressAction: card.click()
 }

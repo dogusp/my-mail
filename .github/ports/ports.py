@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """What .github/workflows/ports.yml does on Windows and macOS: tries one part after another and writes down what fails.
 
-    ports.py crates <name> [--no-run] [--features <list>] <package>...
-                                    builds the packages, all that can be built, and runs the tests that were built
+    ports.py crates <name> [--no-run] [--features <list>] [--only <names> | --without <names>] <package>...
+                                    builds the packages, all that can be built, and runs the tests that were built; --only: those
+                                    with one of these words in their names (`a::,b::`), --without: all the others
     ports.py run <name> [--msvc] -- <command>...    one command; --msvc: with Microsoft's compiler in the environment
     ports.py shims <name> <qt>      compiles each C++ file of the app by itself, after a build of the app
     ports.py qt <system> <folder>   downloads and unpacks the archives of qt.txt
@@ -101,8 +102,13 @@ def options(arguments, *names):
 
 
 def crates(name, *arguments):
-    given, packages = options(arguments, "no-run!", "features")
+    given, packages = options(arguments, "no-run!", "features", "only", "without")
     part = Part(name)
+    chosen_tests = []
+    if "only" in given:
+        chosen_tests = ["--", *given["only"].split(",")]
+    elif "without" in given:
+        chosen_tests = ["--", *(word for one in given["without"].split(",") for word in ("--skip", one))]
     metadata = subprocess.run(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"],
         cwd=ROOT, check=True, stdout=subprocess.PIPE,
@@ -156,7 +162,7 @@ def crates(name, *arguments):
         ran = "built, tests run"
         for some_packages, targets in runs:
             start = part.log.tell()
-            code, _ = part.run(cargo("test", "--locked", "--no-fail-fast", chosen=some_packages) + targets)
+            code, _ = part.run(cargo("test", "--locked", "--no-fail-fast", chosen=some_packages) + targets + chosen_tests)
             if code:
                 with open(OUT / f"{name}.log", encoding="utf-8") as log:
                     log.seek(start)
@@ -164,6 +170,8 @@ def crates(name, *arguments):
                 known += expected
                 good = good and bool(expected)
     notes = [f"{ran}: {', '.join(whole)}"] if whole else []
+    notes += [f"only the tests of {given['only']}"] if "only" in given else []
+    notes += [f"without the tests of {given['without']}"] if "without" in given else []
     notes += [f"{package}: not built: {', '.join(missing)}" for package, missing in some.items()]
     notes += [f"not built at all, by a fault of its own or of what it needs: {', '.join(none)}"] if none else []
     notes += [f"no such package: {', '.join(unknown)}"] if unknown else []
@@ -250,6 +258,13 @@ def groups(workflow):
     named = set(re.findall(r"\bmy-mail[a-z-]*", "\n".join(calls)))
     faults = [f"{name} is in no group of {workflow}" for name in sorted(there - named)]
     faults += [f"{name} is in {workflow} and is no crate" for name in sorted(named - there)]
+    # What one job takes of a crate's tests, another one leaves to it: the same words, so that none is run by nobody.
+    halves = {"only": set(), "without": set()}
+    for call in calls:
+        for which, words in re.findall(r"--(only|without)\s+(\S+)", call):
+            halves[which] |= {(words, name) for name in re.findall(r"\bmy-mail[a-z-]*", call)}
+    for words, name in sorted(halves["only"] ^ halves["without"]):
+        faults.append(f"{name}: the tests of {words} are not in one group and left out of the other")
     linux = re.compile(r'^#!?\[cfg\(target_os = "linux"\)\]$', re.MULTILINE)
     for test in sorted((ROOT / "app" / "tests").glob("*.rs")):
         text = test.read_text(encoding="utf-8")

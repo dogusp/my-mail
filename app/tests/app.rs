@@ -519,6 +519,38 @@ fn an_unusable_picture_server_stops_the_app() {
     }
 }
 
+/// The same for the made-up Google and the made-up servers of calendars and contacts.
+#[test]
+fn unusable_test_servers_stop_the_app() {
+    let here = env!("CARGO_MANIFEST_DIR").to_owned() + "/Cargo.toml";
+    let own = "http://127.0.0.1:1/";
+    let google = [
+        String::new(),
+        own.to_owned(),
+        format!("{own} {own} {own} nowhere"),
+        format!("{own} {own} http://example.com/ {own}"),
+    ];
+    let dav = [
+        String::new(),
+        format!("127.0.0.1:1 443:2 {here}x"),
+        format!("127.0.0.1:1 443 {here}"),
+        format!("nowhere 443:2 {here}"),
+        format!("192.0.2.1:53 443:2 {here}"),
+    ];
+    let google = google.map(|bad| (my_mail::TEST_GOOGLE_VAR, bad));
+    let dav = dav.map(|bad| (my_mail::TEST_DAV_VAR, bad));
+    for (name, bad) in google.into_iter().chain(dav) {
+        let output = app()
+            .env(name, &bad)
+            .output()
+            .expect("the application runs");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{bad:?}: {text}");
+        assert!(text.contains("MY_MAIL_TEST_GOOGLE"), "{bad:?}: {text}");
+        assert!(!text.contains("core started"), "nothing starts: {text}");
+    }
+}
+
 /// The tests' builds read a fake identity platform from the environment; one that is set but not
 /// usable stops the app before any window, rather than signing in against Microsoft.
 #[test]

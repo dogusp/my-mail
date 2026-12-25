@@ -9,7 +9,7 @@ use rusqlite::{Connection, Error, ErrorCode, MAIN_DB, OpenFlags};
 use tracing::{debug, warn};
 
 use crate::files::{self, DataDirectory};
-use crate::{StoreError, schema};
+use crate::{StoreError, address, schema};
 
 /// How long a statement waits for another process's lock before it fails with
 /// [`StoreError::Busy`]. Writes are short; five seconds only passes when something is wrong.
@@ -191,6 +191,7 @@ pub(crate) fn open_to_read(data: &DataDirectory) -> Result<Connection, StoreErro
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
         .map_err(sqlite)?;
+    address::register(&connection).map_err(sqlite)?;
     Ok(connection)
 }
 

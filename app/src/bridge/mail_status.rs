@@ -6,9 +6,10 @@ use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use my_mail_core::{AppEvent, Command, Event, MailCommand, MailEvent, Timestamp};
+use my_mail_core::calendar::CalendarCommand;
+use my_mail_core::{AppCommand, AppEvent, Command, Event, MailCommand, Timestamp};
 
-use super::mail_status_view::{Face, StatusView};
+use super::mail_status_view::{Face, News, StatusView};
 use super::sign_in::send;
 use super::{clock, hub};
 use crate::context;
@@ -34,6 +35,7 @@ pub mod qobject {
         #[qproperty(QString, outbox_text, READ, NOTIFY)]
         #[qproperty(QString, hint, READ, NOTIFY)]
         #[qproperty(QString, sign_in_account, READ, NOTIFY)]
+        #[qproperty(QString, import_text, READ, NOTIFY)]
         #[qproperty(QString, age_text, READ, NOTIFY)]
         type MailStatus = super::MailStatusRust;
 
@@ -61,6 +63,7 @@ pub struct MailStatusRust {
     /// "Esc goes back to Inbox" while a search is shown, else empty.
     hint: QString,
     sign_in_account: QString,
+    import_text: QString,
     age_text: QString,
     shown: Face,
     view: StatusView,
@@ -91,12 +94,11 @@ impl cxx_qt::Initialize for qobject::MailStatus {
                     Err(_) => Delivery::Gone,
                 };
             }
-            if !matches!(event, Event::Accounts(_) | Event::Mail(MailEvent::Sync(_))) {
+            let Some(news) = News::of(event) else {
                 return Delivery::Delivered;
-            }
-            let event = event.clone();
+            };
             let shown = thread.queue(move |mut status| {
-                if status.as_mut().rust_mut().view.apply(&event) {
+                if status.as_mut().rust_mut().view.take(news) {
                     status.show();
                 }
             });
@@ -107,10 +109,20 @@ impl cxx_qt::Initialize for qobject::MailStatus {
         }));
         send(Command::QueryAccounts);
         send(Command::Mail(MailCommand::Query));
+        send(Command::App(AppCommand::TellAge));
+        // The changes that wait or weren't saved: they are said only when they change, which may have been before.
+        send(Command::Calendar(CalendarCommand::TellAfter));
     }
 }
 
 impl qobject::MailStatus {
+    /// "Bringing in mail · 38%"; empty while nothing is.
+    pub(crate) fn show_import(mut self: Pin<&mut Self>, text: String) {
+        if self.as_mut().rust_mut().view.set_import_text(text) {
+            self.show();
+        }
+    }
+
     /// A minute went by.
     fn minute(self: Pin<&mut Self>) {
         self.show();
@@ -118,6 +130,7 @@ impl qobject::MailStatus {
         hub::reading(super::reading::qobject::Reading::minute);
         hub::window_readings(super::reading::qobject::Reading::minute);
         hub::agenda_minute();
+        hub::mail_files(super::mail_files::qobject::MailFiles::refresh);
         hub::search(super::search::qobject::Search::minute);
     }
 
@@ -151,9 +164,27 @@ impl qobject::MailStatus {
         self.show();
     }
 
+    /// The calendar stands in the place of mail, or doesn't: how it stands with the calendars counts there.
+    pub(crate) fn show_calendar(mut self: Pin<&mut Self>, shown: bool) {
+        self.as_mut().rust_mut().view.set_calendar_shown(shown);
+        self.show();
+    }
+
+    /// It is read what comes along with an event that is moved, or that is over.
+    pub(crate) fn show_checking(mut self: Pin<&mut Self>, checking: bool) {
+        self.as_mut().rust_mut().view.set_checking(checking);
+        self.show();
+    }
+
     /// What today holds, while the agenda is shown in place of the folder; `None` when it is not.
     pub(crate) fn show_agenda(mut self: Pin<&mut Self>, text: Option<String>) {
         self.as_mut().rust_mut().view.set_agenda_text(text);
+        self.show();
+    }
+
+    /// The list of contacts and how many of their changes wait, while they are shown in place of the folder; `None` when they are not.
+    pub(crate) fn show_contacts(mut self: Pin<&mut Self>, contacts: Option<(String, u32)>) {
+        self.as_mut().rust_mut().view.set_contacts(contacts);
         self.show();
     }
 
@@ -161,6 +192,12 @@ impl qobject::MailStatus {
     /// when they are not.
     pub(crate) fn show_search(mut self: Pin<&mut Self>, text: Option<(String, String)>) {
         self.as_mut().rust_mut().view.set_search_text(text);
+        self.show();
+    }
+
+    /// The same for a search among the events, which stands over the calendar.
+    pub(crate) fn show_event_search(mut self: Pin<&mut Self>, text: Option<(String, String)>) {
+        self.as_mut().rust_mut().view.set_event_search_text(text);
         self.show();
     }
 
@@ -209,6 +246,10 @@ impl qobject::MailStatus {
         if before.sign_in_account != next.sign_in_account {
             self.as_mut().rust_mut().sign_in_account = QString::from(&next.sign_in_account);
             self.as_mut().sign_in_account_changed();
+        }
+        if before.import_text != next.import_text {
+            self.as_mut().rust_mut().import_text = QString::from(&next.import_text);
+            self.as_mut().import_text_changed();
         }
         if before.age_text != next.age_text {
             self.as_mut().rust_mut().age_text = QString::from(&next.age_text);

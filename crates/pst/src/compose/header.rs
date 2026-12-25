@@ -11,7 +11,7 @@ use my_mail_compose::{MessageIdHeader, Recipient, ThreadHeaders};
 use my_mail_mime::{
     MAX_HEADER_BYTES, MAX_HEADER_FIELDS, MessageView, Mime, Outgoing, Seed, SentTime, WriteOptions,
 };
-use my_mail_model::{EmailAddress, Importance, Subject, Timestamp};
+use my_mail_model::{EmailAddress, Importance, Subject, Timestamp, address_key};
 
 use super::people::{People, Person};
 use super::{Composer, Header, Pages, id};
@@ -380,7 +380,7 @@ impl<R: Read + Seek> Composer<'_, R> {
         let there = there.iter().flat_map(|field| &field.mailboxes);
         let addresses = there
             .clone()
-            .map(|own| own.address.as_str().to_lowercase())
+            .map(|own| own.address.key())
             .collect::<HashSet<_>>();
         let names = there
             .map(|own| own.name.as_str().to_lowercase())
@@ -389,7 +389,7 @@ impl<R: Read + Seek> Composer<'_, R> {
         let is_smaller = addresses.len() < known.clone().count();
         for person in known {
             let is_there = match &person.address {
-                Some(address) => addresses.contains(&address.as_str().to_lowercase()),
+                Some(address) => addresses.contains(&address_key(address.as_str())),
                 // By the name alone, unless the header has as many people anyway.
                 None => names.contains(&person.name.to_lowercase()) || !is_smaller,
             };

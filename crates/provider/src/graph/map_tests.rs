@@ -125,6 +125,7 @@ async fn a_whole_message_keeps_every_field() {
         meeting: Some(MeetingMessage::Request),
         classification: Classification::Other,
         size: None,
+        protection: None,
     };
     assert_eq!(message(&record).unwrap(), expected);
 }

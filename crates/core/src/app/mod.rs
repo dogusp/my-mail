@@ -11,6 +11,7 @@
 
 mod crash_names;
 mod details;
+mod file_link;
 mod hub;
 mod instance;
 mod newest;
@@ -24,6 +25,7 @@ use std::sync::{Arc, OnceLock};
 use my_mail_model::{Day, Timestamp};
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub use file_link::file_link;
 pub use newest::{NewVersion, months_since, released};
 pub(crate) use note::Remembered;
 pub use note::{crash_file, default_state_directory};

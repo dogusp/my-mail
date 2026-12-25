@@ -110,6 +110,8 @@ Item {
             const byKeyboard = host.fromKeyboard
             switch (command) {
             case "move": folders.show("move", anchor, byKeyboard); break
+            // In the place of moving, for a message that is a file.
+            case "copy-to-folder": folders.show("copy", host.anchorFor("move"), byKeyboard); break
             case "go-to-folder": folders.show("go-to", null, byKeyboard); break
             case "categories": categories.show(anchor, byKeyboard); break
             case "manage-categories": management.show(byKeyboard); break
@@ -117,7 +119,7 @@ Item {
             case "snooze": times.show("snooze", anchor, byKeyboard); break
             case "snooze-date": times.showDate("snooze", anchor, byKeyboard); break
             case "propose-time":
-                proposal.show(host.proposalAnchor, host.proposalAnchor ? host.proposalFromKeyboard : byKeyboard)
+                proposal.show(host.proposalAnchor, host.proposalAnchor ? host.proposalFromKeyboard : byKeyboard, null)
                 host.proposalAnchor = null
                 break
             case "command-palette": panel.show(); break

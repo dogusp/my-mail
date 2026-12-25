@@ -150,7 +150,7 @@ impl Item {
     }
 }
 
-fn rule(every: i64, times: i64) -> RepeatRule {
+pub(super) fn rule(every: i64, times: i64) -> RepeatRule {
     RepeatRule {
         every: u32::try_from(every).unwrap(),
         on: RepeatOn::Days,
@@ -353,6 +353,7 @@ pub(super) fn calendar_record(name: &str, is_main: bool) -> CalendarRecord {
             name: name.to_owned(),
             colour: None,
             is_main,
+            is_own: true,
             rights: CalendarRights {
                 change: true,
                 ..CalendarRights::default()
@@ -778,7 +779,10 @@ impl World {
 
     /// The user was asked, and wants what they wished: from what is there now.
     pub(super) async fn keep_mine(&mut self, one: &crate::WaitingItem) {
-        let news = self.server.news(&Self::meant(&one.call), true);
+        // An occurrence with an id of its own is read with its series.
+        let meant = Self::meant(&one.call);
+        let name = meant.split('@').next().unwrap();
+        let news = self.server.news(name, true);
         let calendar = self.calendars[0];
         self.store.put_read_event(calendar, news).await.unwrap();
         let kept = self.kept_for(&one.call, one.event.unwrap()).await;
@@ -1132,7 +1136,7 @@ fn counted(what: &Counting) -> Vec<OccurrenceRow> {
 
 impl Server {
     /// What a call comes to. One that arrived before comes to the same, and changes nothing.
-    fn call(&mut self, asked: &AskedItem) -> ItemOutcome {
+    pub(super) fn call(&mut self, asked: &AskedItem) -> ItemOutcome {
         let text = format!("{:?}", asked.call);
         match &asked.call {
             ItemCall::Event(call) => {
@@ -1328,7 +1332,7 @@ impl Server {
     /// Whether an event is as it was wished, as the provider says it: of what was wished alone.
     fn is_as_wished(&self, call: &EventCall, name: &str) -> bool {
         let (title, at, wish) = match &call.work {
-            EventWork::Change { seen, wish } => {
+            EventWork::Change { seen, wish, .. } => {
                 let item = &self.items[name];
                 let own = Self::planned_of(seen).map(|planned| {
                     let own = item.own.get(&planned).cloned().flatten();
@@ -1483,7 +1487,7 @@ impl Server {
     }
 }
 
-fn saved(news: Vec<EventNews>) -> EventSaved {
+pub(super) fn saved(news: Vec<EventNews>) -> EventSaved {
     EventSaved {
         news,
         told: Told::Nobody,

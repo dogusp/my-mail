@@ -12,11 +12,11 @@
 use my_mail_model::{AccountId, DraftId, Timestamp};
 
 use crate::db::Db;
-use crate::{StoreError, calendars, contacts, losses, parcels, rules, writing};
+use crate::{StoreError, calendars, contacts, imports, losses, parcels, rules, writing};
 
 /// The tables with nothing but copies from the server, and with what the user did to them that is not there yet, which is counted
 /// first. What hangs on their rows goes with them. A test knows the tables that stay, and fails for one that is in neither list.
-const COPIES: [&str; 18] = [
+const COPIES: [&str; 20] = [
     // What the user didn't want was beside the old mailbox.
     "account_dav_declined",
     // What was learned about the outgoing server is asked again.
@@ -28,6 +28,7 @@ const COPIES: [&str; 18] = [
     "draft_copies",
     "folder_list_sync",
     "folders",
+    "labels",
     "mailbox_missing",
     "mailbox_sync",
     "meeting_answers",
@@ -36,6 +37,7 @@ const COPIES: [&str; 18] = [
     "sender_rules",
     "sending_pace",
     "snoozes",
+    "thread_ids",
     "step_changes",
 ];
 
@@ -79,13 +81,17 @@ impl Losses {
 }
 
 /// What would be lost if `account` were another mailbox.
-fn losses(db: Db<'_>, account: &str) -> Result<Losses, StoreError> {
+pub(crate) fn losses(db: Db<'_>, account: &str) -> Result<Losses, StoreError> {
     let not_there = losses::of(db, account)?;
     // Calendars and contacts have servers of their own, and stay.
     let elsewhere = calendars::waiting_steps(db, account)?
         .saturating_add(contacts::waiting_steps(db, account)?);
     let thrown_away = db.count(
-        "SELECT count(*) FROM drafts WHERE account_id = ?1 AND dropped = 1 AND (server_id IS NOT NULL OR asked = 1)",
+        &format!(
+            "SELECT count(*) FROM drafts AS d WHERE account_id = ?1 AND dropped = 1 \
+             AND (server_id IS NOT NULL OR asked = 1 OR {})",
+            crate::draft_copies::HAS_ANY
+        ),
         [account],
     )?;
     Ok(Losses {
@@ -160,10 +166,11 @@ pub(crate) fn leave(
             [&key],
         )?;
     }
+    imports::leave(db, &key, Timestamp::now())?;
     // The other names of the old mailbox. Its own address is what the user typed.
     db.run(
         "DELETE FROM account_addresses WHERE account_id = ?1 \
-         AND address_key <> (SELECT lower(address) FROM accounts WHERE id = ?1)",
+         AND address_key(address_key) <> (SELECT address_key(address) FROM accounts WHERE id = ?1)",
         [&key],
     )?;
     Ok(())

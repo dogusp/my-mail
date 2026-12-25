@@ -15,17 +15,20 @@ use my_mail_model::{
 };
 use rusqlite::params;
 
+use super::files;
 use super::handed::{self, ToldGuests};
 use super::large::{Safe, columns};
 use super::outcomes::ItemEnd;
 use super::rows::{self, ChangeRow, EventRow};
 use super::saw;
+use super::saw::EventSight;
 use super::seen::{self, Words};
 use super::shown::{self, Touched};
 use crate::actions::pace;
 use crate::contacts::changes as contacts;
 use crate::contacts::shown::Touched as TouchedContacts;
 use crate::db::Db;
+use crate::meeting_orders::takes;
 use crate::{Store, StoreError};
 
 /// One thing that is to be written to a calendar or an address book.
@@ -71,10 +74,15 @@ impl ItemCall {
         }
     }
 
-    pub(super) const fn key(&self) -> Option<&NewItemKey> {
+    pub(crate) const fn key(&self) -> Option<&NewItemKey> {
         match self {
             Self::Event(EventCall {
-                work: EventWork::Create { key, .. } | EventWork::Cut { key, .. },
+                work:
+                    EventWork::Create { key, .. }
+                    | EventWork::Cut { key, .. }
+                    | EventWork::Take {
+                        seen: None, key, ..
+                    },
                 ..
             })
             | Self::Move(MoveCall { key, .. })
@@ -108,7 +116,8 @@ impl ItemCall {
             self,
             Self::Calendar(_)
                 | Self::Event(EventCall {
-                    work: EventWork::Create { .. },
+                    // What comes by mail is judged against what the server has.
+                    work: EventWork::Create { .. } | EventWork::Take { .. },
                     ..
                 })
         )
@@ -184,6 +193,8 @@ pub enum ItemsAdded {
     Step(i64),
     /// The event is being moved: nothing else can be changed about it until that is over.
     StillMoving,
+    /// Somebody else wrote to the event since the user saw it ([`Store::add_seen_change`]). Nothing is stored.
+    Changed,
     /// The event, the calendar, or somebody a change of contacts names is not there any more, or is just being deleted.
     Gone,
 }
@@ -213,12 +224,28 @@ pub struct WaitingItem {
     pub retry_at: Option<Timestamp>,
     /// Why it stopped, in the core's words.
     pub problem: Option<String>,
-    /// How many other changes would go with it if it were let go, as they are about what it makes.
-    pub needed_by: u32,
+    /// The other changes that would go with it if it were let go, as they are about what it makes.
+    pub needed_by: Vec<ItemChangeId>,
+    /// It is one of an import ([`Store::send_import_thing`]): when it stops nobody is asked, and what became of it is told there.
+    pub is_import: bool,
     /// What guests may have got of it already; nothing where nobody was to hear of it. Whoever lets it go is told so.
     pub told: ToldGuests,
     /// What guests may have got already of the same with a change that is let go, and would get a second time with this one.
     pub told_before: ToldGuests,
+    /// The calendar refused the user's answer to a meeting, and it went out by mail instead. It can't be tried again: the server would tell the
+    /// organiser a second time.
+    pub is_mailed_instead: bool,
+}
+
+/// What came of [`Store::let_item_change_go_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetGone {
+    /// It is gone, with those the user agreed to.
+    Gone,
+    /// It is on its way.
+    OnItsWay,
+    /// Others need it that the user was not told of: nothing was done.
+    MoreGoes,
 }
 
 /// A change whose turn it is.
@@ -274,6 +301,138 @@ impl Store {
     ) -> Result<ItemsAdded, StoreError> {
         self.step_with(Safe::AtOnce, changes, move |db, changes| {
             add(db, changes, due_at)
+        })
+        .await
+    }
+
+    /// What there is to see of an event now, for [`Self::add_seen_change`]. `None` when it is not there any more.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn event_sight(
+        &self,
+        event: my_mail_model::EventId,
+    ) -> Result<Option<EventSight>, StoreError> {
+        self.call(move |connection, path| EventSight::of(Db::new(connection, path), event.raw()))
+            .await
+    }
+
+    /// Stores a change of an event the user saw as `sight`. Nobody else may have written to it since: then nothing is stored, and it is
+    /// [`ItemsAdded::Changed`]. That an earlier change of their own reached the server meanwhile is no difference: this one goes with what
+    /// is known of the event now.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn add_seen_change(
+        &self,
+        change: NewItemChange,
+        event: my_mail_model::EventId,
+        sight: EventSight,
+        due_at: Option<Timestamp>,
+    ) -> Result<ItemsAdded, StoreError> {
+        self.step_with(Safe::AtOnce, vec![change], move |db, changes| {
+            add_seen(db, changes, event, &sight, due_at)
+        })
+        .await
+    }
+
+    /// Stores what was written in a form, as [`Self::add_seen_change`] or, without an event the user saw, [`Self::add_item_changes`] does,
+    /// and ends the draft with it, which only waits for Undo from then on: whatever happens, it is there once, as one or as the other, and nobody is invited twice.
+    /// When the draft is not there any more it was sent already, or its account is gone: then nothing is stored, and it is
+    /// [`ItemsAdded::Gone`].
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn send_event_draft(
+        &self,
+        draft: i64,
+        change: NewItemChange,
+        seen: Option<(my_mail_model::EventId, EventSight)>,
+        due_at: Option<Timestamp>,
+    ) -> Result<ItemsAdded, StoreError> {
+        self.step_with(Safe::AtOnce, vec![change], move |db, changes| {
+            if !db.exists(
+                "SELECT 1 FROM event_drafts WHERE id = ?1 AND sent_step IS NULL",
+                [draft],
+            )? {
+                return Ok(ItemsAdded::Gone);
+            }
+            let added = match &seen {
+                Some((event, sight)) => add_seen(db, changes, *event, sight, due_at)?,
+                None => add(db, changes, due_at)?,
+            };
+            if let ItemsAdded::Step(step) = added {
+                let can_come_back = db.run(
+                    "UPDATE event_drafts SET sent_step = ?2 WHERE id = ?1 \
+                     AND EXISTS (SELECT 1 FROM item_changes WHERE step = ?2 AND state = 'held')",
+                    params![draft, step],
+                )?;
+                if can_come_back == 0 {
+                    db.run("DELETE FROM event_drafts WHERE id = ?1", [draft])?;
+                }
+            }
+            Ok(added)
+        })
+        .await
+    }
+
+    /// Takes a step back, and keeps what was sent with it from a form as a draft again, under the number it had: that number comes back
+    /// with it. Whether it was taken back is as with [`Self::undo_item_step`]: when it is too late there is no draft either.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn undo_sent_draft(&self, step: i64) -> Result<(bool, Option<i64>), StoreError> {
+        self.durable_step(move |db| {
+            // It would go with its change.
+            let draft: Option<i64> = db.first(
+                "UPDATE event_drafts SET sent_step = NULL WHERE sent_step = ?1 RETURNING id",
+                [step],
+                |row| row.get(0),
+            )?;
+            if undo(db, step)? {
+                return Ok((true, draft));
+            }
+            if let Some(draft) = draft {
+                db.run(
+                    "UPDATE event_drafts SET sent_step = ?2 WHERE id = ?1",
+                    params![draft, step],
+                )?;
+            }
+            Ok((false, None))
+        })
+        .await
+    }
+
+    /// The mail guests may have got already of what this change would bring, with another one that was let go or has no certain end.
+    /// Whoever wishes the same anew is told so first. Nothing is stored.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn told_before(&self, change: NewItemChange) -> Result<ToldGuests, StoreError> {
+        // What is kept of the event says nothing about it, and can be large.
+        let change = NewItemChange {
+            kept: None,
+            ..change
+        };
+        self.step(move |db| {
+            db.run("SAVEPOINT only_looked_at", [])?;
+            let told = add(db, std::slice::from_ref(&change), None).and_then(|added| match added {
+                ItemsAdded::Step(step) => match ChangeRow::of(db, step)? {
+                    Some(change) => handed::with_others(db, &change),
+                    None => Ok(ToldGuests::default()),
+                },
+                ItemsAdded::StillMoving | ItemsAdded::Changed | ItemsAdded::Gone => {
+                    Ok(ToldGuests::default())
+                }
+            });
+            db.run("ROLLBACK TO only_looked_at", [])?;
+            db.run("RELEASE only_looked_at", [])?;
+            told
         })
         .await
     }
@@ -418,7 +577,8 @@ impl Store {
     ///
     /// `is_about_it` says that the server answered about this very change. After [`MOST_TRIES`] of these it is given up, and
     /// stays as failed. A server that is busy or away, a lost connection or a missing sign-in never end a change, however long
-    /// that lasts. Says where the change stands now; `None` when it was not on its way.
+    /// that lasts. Says where the change stands now; `None` when it was not on its way. One that may have been done before
+    /// ([`Store::item_change_doubted`]) can be a question then.
     ///
     /// # Errors
     ///
@@ -430,21 +590,27 @@ impl Store {
         problem: Option<String>,
         is_about_it: bool,
     ) -> Result<Option<ItemState>, StoreError> {
+        self.durable_step(move |db| again(db, id.raw(), retry_at, problem.as_deref(), is_about_it))
+            .await
+    }
+
+    /// The same when **nobody knows whether it was done**, so that people may have heard of it. Of an answer to a meeting
+    /// ([`Store::take_meeting`]) that is remembered: when it is given up later, no mail goes to an organiser whom the server may have told, and
+    /// the change is a question ([`FATE_UNKNOWN`](super::FATE_UNKNOWN)).
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn item_change_doubted(
+        &self,
+        id: ItemChangeId,
+        retry_at: Timestamp,
+        problem: Option<String>,
+        is_about_it: bool,
+    ) -> Result<Option<ItemState>, StoreError> {
         self.durable_step(move |db| {
-            let tries: Option<u32> = db.first(
-                "UPDATE item_changes SET state = 'ready', retry_at = ?2, problem = ?3, tries = tries + ?4 \
-                 WHERE id = ?1 AND state = 'asked' RETURNING tries",
-                params![id.raw(), retry_at.unix_millis(), problem, is_about_it],
-                |row| row.get(0),
-            )?;
-            let Some(tries) = tries else {
-                return Ok(None);
-            };
-            if tries < MOST_TRIES {
-                return Ok(Some(ItemState::Ready));
-            }
-            stop(db, id.raw(), ItemState::Failed, problem.as_deref().unwrap_or(""))?;
-            Ok(Some(ItemState::Failed))
+            takes::doubt(db, id.raw())?;
+            again(db, id.raw(), retry_at, problem.as_deref(), is_about_it)
         })
         .await
     }
@@ -476,7 +642,9 @@ impl Store {
         .await
     }
 
-    /// Nothing of the change was done, and asking again would not help. It stays until the user tries again or lets it go.
+    /// Nothing of the change was done, and asking again would not help. It stays until the user tries again or lets it go. An answer to
+    /// a meeting that waited for it ([`Store::take_meeting`]) goes to the organiser all the same, unless an earlier try may have told them: then
+    /// it is a question, as in [`Store::item_change_doubted`].
     ///
     /// # Errors
     ///
@@ -486,11 +654,17 @@ impl Store {
         id: ItemChangeId,
         problem: String,
     ) -> Result<(), StoreError> {
-        self.durable_step(move |db| stop(db, id.raw(), ItemState::Failed, &problem))
-            .await
+        self.durable_step(move |db| {
+            stop(db, id.raw(), ItemState::Failed, &problem)?;
+            if !takes::refused(db, id.raw())? {
+                stop(db, id.raw(), ItemState::Question, super::FATE_UNKNOWN)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
-    /// Something has to be asked before the change can be made.
+    /// Something has to be asked before the change can be made. What was handed out for it stays known: an earlier try can have been done.
     ///
     /// # Errors
     ///
@@ -504,8 +678,30 @@ impl Store {
             .await
     }
 
+    /// The same when it was handed out as something new ([`AskedItem::last_at`] is `None`), and **refused on this computer before anything of it was
+    /// sent**: guests got no mail by it, and what the user decides goes out as something new.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn item_change_not_sent(
+        &self,
+        id: ItemChangeId,
+        problem: String,
+    ) -> Result<(), StoreError> {
+        self.durable_step(move |db| {
+            let asked = |change: &ChangeRow| change.state == ItemState::Asked;
+            if let Some(change) = ChangeRow::of(db, id.raw())?.filter(asked) {
+                handed::not_sent(db, &change)?;
+            }
+            stop(db, id.raw(), ItemState::Question, &problem)
+        })
+        .await
+    }
+
     /// Tries a failed change again, as the same call. One that may have been done and can't be asked in the same words any more
-    /// ([`KEPT_LOST`]) is looked for instead.
+    /// ([`KEPT_LOST`]) is looked for instead. Nothing happens to an answer that went out by mail in its place, when its server would tell
+    /// the organiser once more ([`WaitingItem::is_mailed_instead`]).
     ///
     /// # Errors
     ///
@@ -517,6 +713,9 @@ impl Store {
             };
             if change.is_lost() {
                 return super::large::read_again(db, &change);
+            }
+            if takes::is_final(db, &change)? {
+                return Ok(());
             }
             db.run(
                 "UPDATE item_changes SET state = 'ready', tries = 0, retry_at = NULL, problem = NULL \
@@ -551,6 +750,53 @@ impl Store {
         .await
     }
 
+    /// Takes a change that failed or asked something away with those that need what it would have made, and stores another in its
+    /// place, both or neither. `None` when it is on its way, or over.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn exchange_item_change(
+        &self,
+        id: ItemChangeId,
+        change: NewItemChange,
+    ) -> Result<Option<ItemsAdded>, StoreError> {
+        self.step_with(Safe::AtOnce, vec![change], move |db, changes| {
+            let Some(change) = ChangeRow::of(db, id.raw())? else {
+                return Ok(None);
+            };
+            // Nobody asked them about that, and the other one is made of what is known now.
+            let is_hidden = saw::is_hidden(db, &change)?;
+            if !let_go(db, id.raw())? {
+                return Ok(None);
+            }
+            let added = add(db, changes, None)?;
+            if let ItemsAdded::Step(step) = added
+                && is_hidden
+            {
+                saw::hide(db, step)?;
+            }
+            Ok(Some(added))
+        })
+        .await
+    }
+
+    /// What is known now of the event a change is about: a plan is made anew with it. `None` when there is none any more.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn item_kept(&self, id: ItemChangeId) -> Result<Option<Kept>, StoreError> {
+        self.call(move |connection, path| {
+            let db = Db::new(connection, path);
+            match ChangeRow::of(db, id.raw())? {
+                Some(change) => kept_now(db, &change),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
     /// Gives up a change that failed or asked something, and those that need what it would have made. `false` when it is on
     /// its way.
     ///
@@ -560,15 +806,30 @@ impl Store {
     pub async fn let_item_change_go(&self, id: ItemChangeId) -> Result<bool, StoreError> {
         self.durable_step(move |db| let_go(db, id.raw())).await
     }
+
+    /// The same by a user who was told of `others` ([`WaitingItem::needed_by`]): when more would go by now, nothing is done.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn let_item_change_go_with(
+        &self,
+        id: ItemChangeId,
+        others: Vec<ItemChangeId>,
+    ) -> Result<LetGone, StoreError> {
+        self.durable_step(move |db| let_go_with(db, id.raw(), Some(&others)))
+            .await
+    }
 }
 
 fn waiting(db: Db<'_>, one: &Placed<'_>, all: &[Placed<'_>]) -> Result<WaitingItem, StoreError> {
     let going = going_with(one, all);
+    let is_mailed_instead = takes::is_final(db, one.change)?;
     let change = one.change.clone();
     let event = change.makes.or(change.event);
     let is_telling = match &change.call {
         ItemCall::Event(call) => call.telling.is_wanted(),
-        ItemCall::Move(call) => call.telling.is_wanted(),
+        ItemCall::Move(call) => call.tells_people(),
         ItemCall::Calendar(_) | ItemCall::Contact(_) => false,
     };
     let (told, told_before) = if is_telling {
@@ -597,10 +858,44 @@ fn waiting(db: Db<'_>, one: &Placed<'_>, all: &[Placed<'_>]) -> Result<WaitingIt
         due_at: change.due_at,
         retry_at: change.retry_at,
         problem: change.problem,
-        needed_by: u32::try_from(going.len() - 1).unwrap_or(u32::MAX),
+        needed_by: going
+            .iter()
+            .skip(1)
+            .map(|other| rows::change_id(db, other.change.id))
+            .collect::<Result<_, _>>()?,
+        is_import: crate::imports::things::is_of_import(db, one.change.id)?,
         told,
         told_before,
+        is_mailed_instead,
     })
+}
+
+/// What [`Store::item_change_again`] does.
+fn again(
+    db: Db<'_>,
+    id: i64,
+    retry_at: Timestamp,
+    problem: Option<&str>,
+    is_about_it: bool,
+) -> Result<Option<ItemState>, StoreError> {
+    let tries: Option<u32> = db.first(
+        "UPDATE item_changes SET state = 'ready', retry_at = ?2, problem = ?3, tries = tries + ?4 \
+         WHERE id = ?1 AND state = 'asked' RETURNING tries",
+        params![id, retry_at.unix_millis(), problem, is_about_it],
+        |row| row.get(0),
+    )?;
+    let Some(tries) = tries else {
+        return Ok(None);
+    };
+    if tries < MOST_TRIES {
+        return Ok(Some(ItemState::Ready));
+    }
+    stop(db, id, ItemState::Failed, problem.unwrap_or(""))?;
+    if is_about_it && !takes::refused(db, id)? {
+        stop(db, id, ItemState::Question, super::FATE_UNKNOWN)?;
+        return Ok(Some(ItemState::Question));
+    }
+    Ok(Some(ItemState::Failed))
 }
 
 /// Writes the text that goes with a change, or takes it away.
@@ -645,7 +940,7 @@ fn calendar_row(
     )
 }
 
-fn add(
+pub(crate) fn add(
     db: Db<'_>,
     changes: &[NewItemChange],
     due_at: Option<Timestamp>,
@@ -707,6 +1002,7 @@ fn add(
             keep_or_lose(db, &row, change.kept.as_ref())?;
             crate::contacts::outcomes::note_hidden(db, &row)?;
         }
+        files::go_with(db, id, &change.call)?;
         note_seen(db, id, &change.call, change.kept.as_ref(), false)?;
         for event in [place.event, place.makes].into_iter().flatten() {
             touch_event(db, event, &mut touched)?;
@@ -887,9 +1183,18 @@ fn place(db: Db<'_>, change: &NewItemChange) -> Result<Option<Place>, StoreError
                     let series = EventRow::root(db, calendar, seen.id.as_str())?;
                     (series.map(|series| series.id), None)
                 }
+                EventWork::Take {
+                    seen: None, key, ..
+                } => {
+                    let made = make(db, calendar, key)?;
+                    (Some(made), Some(made))
+                }
                 EventWork::Change { seen, .. }
                 | EventWork::Answer { seen, .. }
-                | EventWork::Delete { seen, .. } => (about(db, calendar, seen)?, None),
+                | EventWork::Delete { seen, .. }
+                | EventWork::Take {
+                    seen: Some(seen), ..
+                } => (about(db, calendar, seen)?, None),
             };
             Ok(event.map(|event| Place {
                 calendar: Some(calendar),
@@ -1110,6 +1415,9 @@ impl Queue {
 }
 
 fn after_start(db: Db<'_>, account: AccountId, queue: Queue) -> Result<usize, StoreError> {
+    if queue == Queue::Calendars {
+        takes::doubt_all(db, account)?;
+    }
     db.run(
         "UPDATE item_changes SET state = 'ready' WHERE account_id = ?1 AND state = 'asked' AND (kind = 'contact') = ?2",
         params![account.to_string(), queue == Queue::Contacts],
@@ -1372,8 +1680,8 @@ fn lost(db: Db<'_>, change: &ChangeRow) -> Result<Option<Vec<u8>>, StoreError> {
 /// The contact a change is about has another id from now on, and what the user saw names the one before, so no call can go with it. They are
 /// asked only when it isn't shown as it was. To be called before anything is written of it.
 pub(crate) fn renumbered(db: Db<'_>, change: &ChangeRow) -> Result<(), StoreError> {
-    let is_refused =
-        change.state == ItemState::Failed && change.problem.as_deref() == Some(super::GONE);
+    let is_refused = matches!(change.state, ItemState::Failed | ItemState::Ready)
+        && change.problem.as_deref() == Some(super::GONE);
     if is_refused {
         // It wasn't gone, only not there under that id: nothing was done, and it is asked for again.
         db.run(
@@ -1543,6 +1851,9 @@ fn ask(
         [change.id],
     )?;
     let last_at = handed::before(db, change)?;
+    if last_at.is_some() {
+        crate::imports::things::is_asked_again(db, change.id)?;
+    }
     handed::note(db, change, now)?;
     let asked = AskedItem {
         call: change.call.clone(),
@@ -1550,6 +1861,28 @@ fn ask(
         last_at,
     };
     Ok(Some((asked, words)))
+}
+
+/// Stores changes of an event the user saw as `sight`, when that is what there is to see.
+fn add_seen(
+    db: Db<'_>,
+    changes: &[NewItemChange],
+    event: my_mail_model::EventId,
+    sight: &EventSight,
+    due_at: Option<Timestamp>,
+) -> Result<ItemsAdded, StoreError> {
+    if EventSight::of(db, event.raw())?.as_ref() != Some(sight) {
+        return Ok(ItemsAdded::Changed);
+    }
+    let mut changes = changes.to_vec();
+    for change in &mut changes {
+        // The text of a plan is that of the plan.
+        if change.call.needs_kept() && !change.call.has_plan() && change.kept.is_some() {
+            let row = EventRow::of(db, event.raw())?;
+            change.kept = row.map(|row| rows::kept(db, &row)).transpose()?.flatten();
+        }
+    }
+    add(db, &changes, due_at)
 }
 
 fn undo(db: Db<'_>, step: i64) -> Result<bool, StoreError> {
@@ -1579,6 +1912,7 @@ pub(crate) fn take_out(db: Db<'_>, ids: &[i64], all: &[ChangeRow]) -> Result<(),
     let mut calendars = Vec::new();
     let (gone, left): (Vec<_>, Vec<_>) = all.iter().partition(|change| ids.contains(&change.id));
     let later = saw::untouched(db, &gone)?;
+    saw::remember(db, &gone, None)?;
     contacts::strip(db, &gone, &left, &mut people)?;
     for change in gone {
         contacts::touch(db, change, &mut people)?;
@@ -1613,6 +1947,11 @@ fn replace(db: Db<'_>, id: i64, call: &ItemCall, kept: Option<&Kept>) -> Result<
         .to_text()
         .ok_or_else(|| db.invalid("item_changes", "call"))?;
     let later = saw::untouched(db, &[&change])?;
+    let asked = asked_by(db, &change, kept)?;
+    if asked != Asked::OfOthers {
+        saw::remember(db, &[&change], None)?;
+    }
+    let is_hidden = asked == Asked::Lost && saw::is_hidden(db, &change)?;
     // Whom it named until now, too.
     let mut before = TouchedContacts::default();
     contacts::touch(db, &change, &mut before)?;
@@ -1623,22 +1962,24 @@ fn replace(db: Db<'_>, id: i64, call: &ItemCall, kept: Option<&Kept>) -> Result<
     }
     // These words were never asked. What was handed out for the change before stays written.
     db.run(
-        "UPDATE item_changes SET seen = NULL, call = ?2, state = 'ready', began = 0, tries = 0, plan = plan + 1, stage = 0, retry_at = NULL, \
+        "UPDATE item_changes SET call = ?2, state = 'ready', began = 0, tries = 0, plan = plan + 1, stage = 0, retry_at = NULL, \
            problem = NULL WHERE id = ?1",
         params![id, text],
     )?;
-    // What it went with until now goes first, or it would be taken for what is known.
-    keep(db, id, kept.filter(|_| call.needs_kept()))?;
-    if kept.is_none()
-        && call.needs_kept()
-        && !call.has_plan()
-        && let Some(change) = ChangeRow::of(db, id)?
-    {
-        // They decided by what is known now, and not by what will be when it is asked.
-        keep_or_lose(db, &change, kept_now(db, &change)?.as_ref())?;
+    files::go_with(db, id, call)?;
+    if asked != Asked::Nothing {
+        take_as_seen(
+            db,
+            id,
+            call,
+            kept,
+            (asked == Asked::Lost).then_some(is_hidden),
+        )?;
     }
-    note_seen(db, id, call, seen::of(db, id)?.kept.as_ref(), true)?;
     for later in later {
+        if asked == Asked::OfOthers {
+            saw::shown_with(db, later, &change)?;
+        }
         saw::note(db, later)?;
     }
     contacts::work_out(db, before)?;
@@ -1647,8 +1988,74 @@ fn replace(db: Db<'_>, id: i64, call: &ItemCall, kept: Option<&Kept>) -> Result<
     Ok(true)
 }
 
+/// What the user knew when they decided about a change that had stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// They were asked about what somebody else wrote, or shown what a plan comes to with it.
+    OfOthers,
+    /// They were asked something else, or nothing: the change stays compared with what they saw when they made it.
+    Nothing,
+    /// The same, but nothing is there to compare it with: whether something is hidden from them is what is known.
+    Lost,
+}
+
+fn asked_by(db: Db<'_>, change: &ChangeRow, kept: Option<&Kept>) -> Result<Asked, StoreError> {
+    let problem: Option<Option<String>> = db.first(
+        "SELECT problem FROM item_changes WHERE id = ?1",
+        [change.id],
+        |row| row.get(0),
+    )?;
+    let is_of_others = change.state == ItemState::Question
+        && problem.flatten().is_some_and(|problem| {
+            crate::contacts::outcomes::fields_changed_elsewhere(&problem).is_some()
+        });
+    let is_plan = change.call.has_plan();
+    Ok(if is_of_others || (is_plan && kept.is_some()) {
+        Asked::OfOthers
+    } else if !is_plan && change.call.needs_kept() && seen::of(db, change.id)?.kept.is_some() {
+        Asked::Nothing
+    } else {
+        Asked::Lost
+    })
+}
+
+/// The user decided by what is known now, and not by what will be when it is asked. `hidden` is `None` when they were asked about others;
+/// otherwise it says whether these wrote something under the change, which stays something they did not see.
+fn take_as_seen(
+    db: Db<'_>,
+    id: i64,
+    call: &ItemCall,
+    kept: Option<&Kept>,
+    hidden: Option<bool>,
+) -> Result<(), StoreError> {
+    db.run("UPDATE item_changes SET seen = NULL WHERE id = ?1", [id])?;
+    // What it went with until now goes first, or it would be taken for what is known.
+    keep(db, id, kept.filter(|_| call.needs_kept()))?;
+    if kept.is_none()
+        && call.needs_kept()
+        && !call.has_plan()
+        && let Some(change) = ChangeRow::of(db, id)?
+    {
+        keep_or_lose(db, &change, kept_now(db, &change)?.as_ref())?;
+    }
+    if hidden.is_some()
+        && let ItemCall::Contact(call) = call
+    {
+        crate::contacts::outcomes::all_hidden(db, id, &call.work)?;
+    }
+    let kept = seen::of(db, id)?.kept;
+    note_seen(db, id, call, kept.as_ref(), hidden != Some(true))?;
+    if hidden == Some(true) {
+        saw::hide(db, id)?;
+    }
+    Ok(())
+}
+
 /// A change with those that cannot be without it.
-fn going_with<'a, 'b>(one: &'b Placed<'a>, all: &'b [Placed<'a>]) -> Vec<&'b Placed<'a>> {
+pub(crate) fn going_with<'a, 'b>(
+    one: &'b Placed<'a>,
+    all: &'b [Placed<'a>],
+) -> Vec<&'b Placed<'a>> {
     let mut going = vec![one];
     for later in all.iter().filter(|later| later.change.id > one.change.id) {
         // A change of contacts can go on without somebody who is never made.
@@ -1663,19 +2070,34 @@ fn going_with<'a, 'b>(one: &'b Placed<'a>, all: &'b [Placed<'a>]) -> Vec<&'b Pla
     going
 }
 
-fn let_go(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
+pub(crate) fn let_go(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
+    Ok(let_go_with(db, id, None)? == LetGone::Gone)
+}
+
+/// `agreed`: the only others that may go too; `None` for whoever they are.
+fn let_go_with(
+    db: Db<'_>,
+    id: i64,
+    agreed: Option<&[ItemChangeId]>,
+) -> Result<LetGone, StoreError> {
     let all = ChangeRow::all(db)?;
     let placed = Placed::all(db, &all)?;
     let Some(one) = placed.iter().find(|one| one.change.id == id) else {
-        return Ok(true);
+        return Ok(LetGone::Gone);
     };
     if !matches!(one.change.state, ItemState::Question | ItemState::Failed) {
-        return Ok(false);
+        return Ok(LetGone::OnItsWay);
     }
     let ids: Vec<_> = going_with(one, &placed)
         .iter()
         .map(|one| one.change.id)
         .collect();
+    let is_told = |other: &i64| {
+        *other == id || agreed.is_none_or(|agreed| agreed.iter().any(|one| one.raw() == *other))
+    };
+    if !ids.iter().all(is_told) {
+        return Ok(LetGone::MoreGoes);
+    }
     take_out(db, &ids, &all)?;
-    Ok(true)
+    Ok(LetGone::Gone)
 }

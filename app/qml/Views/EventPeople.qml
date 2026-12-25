@@ -9,6 +9,10 @@ Column {
     id: list
 
     required property var details
+    // A press on a name asks for the small card (DESIGN §3.38).
+    property bool opensPeople: false
+
+    signal personRequested(string address, string name, Item place, Item asker, bool byKeyboard)
 
     visible: details.peopleText.length > 0
 
@@ -87,6 +91,19 @@ Column {
                 elide: Text.ElideRight
                 maximumLineCount: 1
                 Accessible.ignored: true
+            }
+            PersonPress {
+                id: personPress
+
+                objectName: "personPress"
+                visible: list.opensPeople && (person.modelData.address ?? "").length > 0
+                anchors.left: personName.left
+                anchors.right: personName.right
+                anchors.verticalCenter: personName.verticalCenter
+                height: Theme.space24
+                who: person.modelData.spokenName
+                onCardRequested: (byKeyboard) =>
+                    list.personRequested(person.modelData.address, person.modelData.name, personName, personPress, byKeyboard)
             }
             Label {
                 id: optional

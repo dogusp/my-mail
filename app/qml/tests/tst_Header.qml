@@ -231,7 +231,7 @@ TestCase {
 
     // --- The main menu -----------------------------------------------------------------------------------
 
-    readonly property list<string> lines: ["sync-now", "command-palette", "automatic-replies", "open-settings", "shortcuts", "new-version", "about"]
+    readonly property list<string> lines: ["sync-now", "command-palette", "automatic-replies", "import-export", "open-settings", "shortcuts", "new-version", "about"]
 
     function chosenLine(host) {
         const menu = host.host.mainMenu
@@ -258,7 +258,7 @@ TestCase {
             texts.push(item.text)
             compare(findChild(item, "itemIcon").glyph, item.entry.icon)
         }
-        compare(texts, ["Sync now", "Command palette…", "Automatic replies…", "Settings", "Keyboard shortcuts",
+        compare(texts, ["Sync now", "Command palette…", "Automatic replies…", "Import and export…", "Settings", "Keyboard shortcuts",
                         "Check for a new version…", "About my-mail"])
         mouseClick(button)
         tryVerify(() => !menu.visible)

@@ -3,6 +3,8 @@
 use my_mail_model::{Capabilities, SentCopy};
 use my_mail_store::SentCopies;
 
+use super::adding::Leaving;
+
 /// What the page shows beside the account's row. The folders it names are in
 /// [`MailEvent::Folders`](crate::MailEvent::Folders) with their roles.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +18,11 @@ pub struct AccountPage {
     pub sent_copies: SentCopies,
     /// The server doesn't say which folder is which, and nobody has looked at my-mail's guesses.
     pub folders_guessed: bool,
+    /// "Set it up…": an account at Gmail with an app password can have the user's own Google client in its place
+    /// ([`AddingCommand::SetUpOwnClient`](crate::AddingCommand::SetUpOwnClient)).
+    pub can_have_own_client: bool,
+    /// The servers of its own that would leave it with that. The user is asked about them first.
+    pub leaving: Leaving,
     /// The change before this page could not be written down: everything is as it was. For "Details".
     pub not_saved: Option<String>,
 }

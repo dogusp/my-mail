@@ -9,7 +9,9 @@ use super::organise::{NewParent, RemoteCategory};
 use super::queue::Answer;
 use super::*;
 use crate::mailbox_sync::{self, MailboxChange, MailboxPage};
-use crate::testing::{add_account, add_folders, database, path, remote_folder, remote_message};
+use crate::testing::{
+    add_account, add_folders, add_messages, database, path, remote_folder, remote_message,
+};
 use crate::{messages, providers};
 
 const NOW: Timestamp = Timestamp::from_unix_millis(1_700_000_000_000);
@@ -29,6 +31,15 @@ fn id(text: &str) -> ServerId {
 
 fn name(text: &str) -> CategoryName {
     CategoryName::new(text).unwrap()
+}
+
+/// Given the label `called` and taken out of the Inbox, or out of `folders`.
+fn out_of(called: &str, inbox: bool, folders: &[&str]) -> ActionKind {
+    ActionKind::Label {
+        name: name(called),
+        inbox,
+        folders: folders.iter().map(|name| FolderName::new(name)).collect(),
+    }
 }
 
 fn places(all: &[Place]) -> Places {
@@ -349,10 +360,10 @@ fn a_list_takes_nothing_away() {
     let page = bench.page(vec![listed("new", same)]);
     assert!(page.changed.is_empty() && page.asks);
     assert_eq!(bench.categories("new"), ["Trip"], "until the answer");
-    assert!(matches!(bench.work(), Some(Work::Ask(ids)) if ids == [id("new")]));
+    assert!(matches!(bench.work(), Some(Work::Check(ids)) if ids == [id("new")]));
 }
 
-/// The places of what is here from before the update are not known, so whatever a page says of it is not enough.
+/// The places of what is here from before the update are not known, so what a page says of it is not enough, unless it is of the folder that shows it.
 #[test]
 fn a_message_without_places_is_asked_for() {
     let mut bench = Bench::new();
@@ -360,7 +371,7 @@ fn a_message_without_places_is_asked_for() {
     for change in [
         MailboxChange::Listed {
             server_id: id("own"),
-            marks: marks(&[Place::Inbox], false, &[]),
+            marks: marks(&[Place::Sent], false, &[]),
         },
         MailboxChange::Marked {
             server_id: id("new"),
@@ -401,6 +412,127 @@ fn a_label_is_renamed_and_deleted_on_every_message() {
     assert!(bench.labels(&[label("1", "Journeys")]));
     assert_eq!(bench.categories("a"), ["Journeys"]);
     assert!(!bench.labels(&[label("1", "Journeys")]));
+}
+
+/// A whole mailbox from before places were noted is read anew. What the lists have where it is shown here takes its places from them, and only the
+/// rest is asked about.
+#[test]
+fn the_lists_say_the_places_of_what_is_here_from_before() {
+    let mut bench = Bench::new();
+    let (inbox, all) = (Place::Inbox, [Place::Inbox, Place::Sent]);
+    bench.act("new", &MailAction::Read(false));
+    bench.db(|db| {
+        db.run("UPDATE messages SET places = NULL", [])?;
+        db.run("UPDATE message_shadows SET places = NULL", [])
+    });
+    let listed = |server_id: &str, marks: Marks| MailboxChange::Listed {
+        server_id: id(server_id),
+        marks,
+    };
+    let page = bench.page(vec![
+        listed("own", marks(&all, false, &[])),
+        listed("old", marks(&[], false, &["Trip"])),
+        listed("new", marks(&[inbox], false, &[])),
+    ]);
+    assert!(!page.asks);
+    assert_eq!(bench.places("own"), Some(places(&all)));
+    assert_eq!(bench.places("old"), Some(Places::default()));
+    assert_eq!(bench.places("new"), Some(places(&[inbox])));
+    assert!(!bench.message("new").read, "what the user did holds");
+    bench.send_all();
+    assert_eq!(bench.waits(), 0);
+
+    // Another device moved this one meanwhile.
+    bench.db(|db| db.run("UPDATE messages SET places = NULL", []));
+    let page = bench.page(vec![listed("old", marks(&[inbox], false, &["Trip"]))]);
+    assert!(page.asks && page.changed.is_empty());
+    assert_eq!(bench.work(), Some(Work::Check(vec![id("old")])));
+}
+
+/// What is in doubt can be a whole mailbox: the user's own changes go first, those the server had no time for too, and it goes on after a restart
+/// where it was.
+#[test]
+fn what_the_user_did_goes_before_what_is_in_doubt() {
+    let mut bench = Bench::new();
+    let many: Vec<String> = (0..50).map(|number| format!("m{number}")).collect();
+    let page = many.iter().map(|one| mail(one, &[Place::Inbox], &[]));
+    bench.page(page.collect());
+    let doubts = many.iter().map(|one| MailboxChange::Doubt(id(one)));
+    bench.page(doubts.collect());
+    bench.act("new", &MailAction::Read(false));
+    let is_the_users = |work: &Option<Work>| matches!(work, Some(Work::Messages(_)));
+    assert!(is_the_users(&bench.work()));
+    // The server answers nothing at all. What the user did is tried every other time, and each of the others has its turn as well.
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..60 {
+        let Some(Work::Check(ids)) = bench.work() else {
+            panic!("one piece of the others");
+        };
+        assert!(ids.len() <= 20);
+        seen.extend(ids);
+        let asked = bench.work();
+        assert_eq!(asked, Some(Work::Ask(vec![id("new")])));
+    }
+    assert_eq!(seen.len(), 50, "each of them had its turn");
+}
+
+/// A draft in the inbox is shown in Drafts, and a message in the bin forgets no place. The folder alone would not bring them back.
+#[test]
+fn undo_brings_back_every_place() {
+    let (drafts, inbox, bin, sent) = (Place::Drafts, Place::Inbox, Place::Bin, Place::Sent);
+    for many in [false, true] {
+        for (before, action) in [
+            (&[drafts, inbox][..], MailAction::Archive),
+            (&[drafts, inbox], MailAction::Delete),
+            (&[bin, inbox, sent], MailAction::Archive),
+            (&[Place::Snoozed, inbox], MailAction::Archive),
+        ] {
+            for is_sent in [false, true] {
+                let mut bench = Bench::new();
+                bench.page(vec![mail("a", before, &[]), mail("b", before, &[])]);
+                let names: &[&str] = if many { &["a", "b"] } else { &["a"] };
+                let ids = names.iter().map(|name| bench.number(name));
+                let ids = ids.map(|id| MessageId::from_raw(id).unwrap()).collect();
+                bench.db(|db| act(db, &Chosen::Messages(ids), &action, NOW));
+                assert_ne!(bench.places("a"), Some(places(before)), "{before:?}");
+                if is_sent {
+                    bench.send_all();
+                }
+                bench.db(|db| undo(db, None)).unwrap();
+                assert_eq!(bench.places("a"), Some(places(before)), "{before:?}");
+                if is_sent {
+                    let Some(Work::Messages(work)) = bench.work() else {
+                        panic!("nothing is sent");
+                    };
+                    assert_eq!(work.len(), names.len());
+                    let is_exact = |send: &Send| {
+                        matches!(send, Send::Move { places: Some(back), .. }
+                        if places(before).without(places(&[drafts, sent])) == back.without(places(&[drafts, sent])))
+                    };
+                    assert!(is_exact(&work[0].sends[0]), "{work:?}");
+                    let report: Vec<_> = work
+                        .into_iter()
+                        .map(|one| (one, vec![Sent::Done]))
+                        .collect();
+                    bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
+                }
+                assert_eq!(bench.waits(), 0, "{before:?}");
+                assert_eq!(bench.places("a"), Some(places(before)));
+            }
+        }
+    }
+}
+
+/// One move takes the place of another that was not sent: what the server gets is the second alone, and that is what is shown.
+#[test]
+fn a_second_move_leaves_what_it_leaves_at_the_server() {
+    let mut bench = Bench::new();
+    let there = [Place::Bin, Place::Inbox, Place::Sent];
+    bench.act("own", &MailAction::Archive);
+    bench.act("own", &MailAction::Delete);
+    assert_eq!(bench.places("own"), Some(places(&there)));
+    let bin = bench.bin;
+    assert!(matches!(&bench.sends()[..], [Send::Move { folder, .. }] if *folder == bin));
 }
 
 /// One label is gone and another has its name since: which messages have that one nobody can say, so the server is asked.
@@ -466,6 +598,141 @@ fn a_snoozed_message_keeps_being_sent_mail() {
     assert_eq!(bench.folder("own"), bench.inbox);
     let back = places(&[Place::Inbox, Place::Sent]);
     assert_eq!(bench.places("own"), Some(back));
+}
+
+impl Bench {
+    /// "new" sleeps, here and at Gmail, whose label for that is made.
+    fn asleep() -> Self {
+        let mut bench = Self::new();
+        let until = Timestamp::from_unix_millis(NOW.unix_millis() + 1000);
+        bench.act("new", &MailAction::Snooze(until));
+        let made = RemoteFolder {
+            name: FolderName::new(SNOOZED),
+            ..remote_folder("Label_1", FolderRole::Regular)
+        };
+        bench.folder_answer(FolderResult::Made(made));
+        bench.send_all();
+        assert_eq!(bench.waits(), 0);
+        bench
+    }
+
+    /// What Gmail says to the folder that is asked for next.
+    fn folder_answer(&mut self, result: FolderResult) {
+        let Some(Work::Folder(work)) = self.work() else {
+            panic!("no folder is asked for");
+        };
+        self.db(|db| organise::folder_done(db, work.folder, result, NOW, &mut Touched::default()));
+    }
+
+    /// Gmail, which has it in `there`, is told to put it into the Inbox.
+    fn is_put_back(&mut self, server_id: &str, there: &[Place]) {
+        if let Some(Work::Ask(ids) | Work::Check(ids)) = self.work() {
+            assert_eq!(ids.len(), 1);
+            let (account, message) = (self.account, Box::new(remote_message(server_id, 1)));
+            let answer = Answer::There(message, Whereabouts::Places(places(there)));
+            self.db(|db| queue::learn(db, account, &ids[0], &answer, NOW, &mut Touched::default()));
+        }
+        let Some(Work::Messages(mut work)) = self.work() else {
+            panic!("it stays outside the Inbox at Gmail");
+        };
+        let one = work.remove(0);
+        let is_back =
+            |send: &Send| matches!(send, Send::Move { folder, .. } if *folder == self.inbox);
+        assert!(one.sends.iter().any(is_back), "{:?}", one.sends);
+        let report = [(one.clone(), vec![Sent::Done; one.sends.len()])];
+        self.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
+        self.send_all();
+        assert_eq!(self.waits(), 0);
+    }
+}
+
+/// Another folder that Gmail does not make has nothing to do with those that sleep.
+#[test]
+fn a_folder_that_is_refused_wakes_nobody() {
+    let mut bench = Bench::asleep();
+    let account = bench.account;
+    let state = |bench: &mut Bench| {
+        let message = bench.message("new");
+        (message.folder, message.snoozed_until, bench.places("new"))
+    };
+    let before = state(&mut bench);
+    assert!(before.1.is_some());
+    bench
+        .db(|db| create_folder(db, account, None, "Plans", None, NOW))
+        .unwrap();
+    bench.folder_answer(FolderResult::Refused(FailureReason::NotAllowed, None));
+    assert_eq!(state(&mut bench), before);
+    assert_eq!((bench.waits(), bench.work()), (0, None));
+}
+
+/// Gmail doesn't make the label for snoozed mail: nothing was snoozed, and it is in the Inbox here as it still is there.
+#[test]
+fn without_its_label_nothing_is_snoozed() {
+    let mut bench = Bench::new();
+    let was = bench.places("new");
+    let until = Timestamp::from_unix_millis(NOW.unix_millis() + 1000);
+    bench.act("new", &MailAction::Snooze(until));
+    bench.folder_answer(FolderResult::Refused(FailureReason::NotAllowed, None));
+    assert_eq!(bench.folder("new"), bench.inbox);
+    assert_eq!(bench.places("new"), was);
+    assert_eq!(bench.message("new").snoozed_until, None);
+    assert_eq!((bench.waits(), bench.work()), (0, None));
+}
+
+/// Somebody deletes the label at Gmail. Its messages are in the mailbox still, and so they are here: awake, in the Inbox of both, but for what is in the bin.
+#[test]
+fn snoozed_messages_outlive_their_label() {
+    let mut bench = Bench::new();
+    let until = Timestamp::from_unix_millis(NOW.unix_millis() + 1000);
+    for name in ["own", "old"] {
+        bench.act(name, &MailAction::Snooze(until));
+    }
+    let Some(Work::Folder(work)) = bench.work() else {
+        panic!("the label is made first");
+    };
+    let made = RemoteFolder {
+        name: FolderName::new(SNOOZED),
+        ..remote_folder("Label_1", FolderRole::Regular)
+    };
+    bench.db(|db| {
+        let touched = &mut Touched::default();
+        organise::folder_done(db, work.folder, FolderResult::Made(made), NOW, touched)
+    });
+    bench.send_all();
+    // One of them is in the bin by now, and has the label there too.
+    bench.act("old", &MailAction::Delete);
+    bench.send_all();
+    let binned = places(&[Place::Snoozed, Place::Bin]);
+    assert_eq!(bench.places("old"), Some(binned));
+
+    for _ in 0..2 {
+        let page = crate::FolderPage {
+            changes: vec![crate::FolderChange::Remove("Label_1".parse().unwrap())],
+            cursor: my_mail_model::DeltaCursor::Done("folders".parse().unwrap()),
+        };
+        let account = bench.account;
+        crate::folders::apply(
+            &mut bench.connection,
+            std::path::Path::new("mail.db"),
+            account,
+            page,
+            NOW,
+        )
+        .unwrap();
+    }
+    // At Gmail it had left the Inbox, and is put back there.
+    let back = places(&[Place::Inbox, Place::Sent]);
+    assert_eq!(bench.folder("own"), bench.inbox);
+    assert_eq!(bench.places("own"), Some(back));
+    bench.is_put_back("own", &[Place::Sent]);
+    assert_eq!(bench.places("own"), Some(back));
+    assert_eq!(bench.folder("own"), bench.inbox);
+    assert_eq!(bench.folder("old"), bench.bin);
+    assert_eq!(bench.places("old"), Some(places(&[Place::Bin])));
+    assert!(!bench.db(|db| db.exists("SELECT 1 FROM snoozes", [])));
+    // Snoozed again, it gets a new label.
+    bench.act("own", &MailAction::Snooze(until));
+    assert!(matches!(bench.work(), Some(Work::Folder(_))));
 }
 
 /// Where the folders at the top lie in nothing, new ones are made there and others are moved there all the same (IMAP too).
@@ -631,4 +898,167 @@ fn a_message_that_left_is_asked_for() {
         off: marks(&[], true, &[]),
     };
     assert!(bench.page(vec![read]).asks);
+}
+
+/// Out of the Inbox and under the label, in one step that Undo takes back whole. The message is counted once although two things of it
+/// change, and where nothing leaves the Inbox it is only labelled.
+#[test]
+fn moving_to_a_label_labels_and_takes_out_of_the_inbox() {
+    let mut bench = Bench::new();
+    let to = || MailAction::MoveToLabel(name("Work"));
+    let done = bench.act("new", &to());
+    let step = done.done.expect("a step");
+    assert_eq!(step.kind, out_of("Work", true, &[]));
+    assert_eq!((step.messages, step.account), (1, Some(bench.account)));
+    assert_eq!(bench.places("new"), Some(Places::default()));
+    assert_eq!(bench.categories("new"), ["Work"]);
+
+    let undone = bench.db(|db| undo(db, None)).unwrap();
+    assert_eq!(undone.kind, out_of("Work", true, &[]));
+    assert_eq!((undone.messages, undone.account), (1, Some(bench.account)));
+    assert_eq!(bench.places("new"), Some(places(&[Place::Inbox])));
+    assert_eq!(bench.categories("new"), [] as [&str; 0]);
+    assert_eq!(bench.waits(), 0);
+
+    let archived = bench.act("old", &to()).done.expect("a step");
+    let added = ActionKind::Categories {
+        added: vec![name("Work")],
+        removed: Vec::new(),
+    };
+    assert_eq!(archived.kind, added);
+    assert_eq!(bench.categories("old"), ["Trip", "Work"]);
+}
+
+/// What did not arrive says whose it was: the words differ between a label and a category.
+#[test]
+fn a_failure_says_its_account() {
+    let mut bench = Bench::new();
+    bench.act("new", &MailAction::MoveToLabel(name("Work")));
+    let Some(Work::Messages(work)) = bench.work() else {
+        panic!("nothing is sent");
+    };
+    let refused = Sent::Refused(FailureReason::NotAllowed, None);
+    let report: Vec<_> = work
+        .into_iter()
+        .map(|one| {
+            let answers = vec![refused.clone(); one.sends.len()];
+            (one, answers)
+        })
+        .collect();
+    bench.db(|db| queue::sent(db, &report, None, NOW, &mut Touched::default()));
+    let failures = bench.db(steps::failures);
+    let [failure] = &failures[..] else {
+        panic!("{failures:?}");
+    };
+    assert_eq!(failure.kind, out_of("Work", true, &[]));
+    assert_eq!(
+        (failure.failed, failure.messages, failure.account),
+        (1, 1, Some(bench.account))
+    );
+    assert_eq!(bench.places("new"), Some(places(&[Place::Inbox])));
+    assert_eq!(bench.categories("new"), [] as [&str; 0]);
+}
+
+/// A message leaves Spam, the bin and Snoozed for a label too, and what was done says so. Undo brings it back there.
+#[test]
+fn moving_to_a_label_says_what_the_message_came_out_of() {
+    let to = || MailAction::MoveToLabel(name("Work"));
+    let snooze = MailAction::Snooze(Timestamp::from_unix_millis(NOW.unix_millis() + 1000));
+    for (before, folder) in [
+        (Some(MailAction::Junk), "SPAM"),
+        (Some(MailAction::Delete), "TRASH"),
+        (Some(snooze), SNOOZED),
+        (None, SNOOZED),
+    ] {
+        // The last time the label for snoozed mail is made at Gmail already.
+        let mut bench = before.as_ref().map_or_else(Bench::asleep, |_| Bench::new());
+        if let Some(before) = before {
+            bench.act("new", &before);
+        }
+        let there = (bench.folder("new"), bench.places("new"));
+        let done = bench.act("new", &to()).done.expect("a step");
+        assert_eq!(done.kind, out_of("Work", false, &[folder]));
+        assert_eq!(done.messages, 1, "{folder}");
+        assert_eq!(bench.places("new"), Some(Places::default()), "{folder}");
+        assert_eq!(bench.categories("new"), ["Work"]);
+        assert_eq!(bench.message("new").snoozed_until, None);
+        bench.db(|db| undo(db, None)).unwrap();
+        assert_eq!((bench.folder("new"), bench.places("new")), there);
+        assert_eq!(bench.categories("new"), [] as [&str; 0]);
+    }
+
+    // Several at once, from several places: each is told once, and one that leaves nothing is not.
+    let mut bench = Bench::new();
+    bench.page(vec![
+        mail("spam", &[Place::Spam], &[]),
+        mail("spam2", &[Place::Spam], &[]),
+        mail("gone", &[Place::Bin], &[]),
+    ]);
+    let all = ["new", "spam", "spam2", "gone", "old"].map(|one| bench.number(one));
+    let all = all.map(|id| MessageId::from_raw(id).unwrap()).to_vec();
+    let done = bench.db(|db| act(db, &Chosen::Messages(all), &to(), NOW));
+    let done = done.done.expect("a step");
+    assert_eq!(done.kind, out_of("Work", true, &["SPAM", "TRASH"]));
+    assert_eq!(done.messages, 5);
+}
+
+/// A label is no place for the mail of an account that has none: it stays as it is, without a category of that name, and the user hears why.
+#[test]
+fn messages_of_an_account_without_labels_are_refused() {
+    let mut bench = Bench::new();
+    let other = add_account(&mut bench.connection, 2).id;
+    let folders = vec![
+        remote_folder("in", FolderRole::Inbox),
+        remote_folder("archive", FolderRole::Archive),
+    ];
+    let folders = add_folders(&mut bench.connection, other, folders);
+    add_messages(
+        &mut bench.connection,
+        folders[0],
+        vec![remote_message("theirs", 1)],
+    );
+    let theirs = bench.db(|db| overlay::find(db, &other.to_string(), "theirs"));
+    let theirs = MessageId::from_raw(theirs.unwrap()).unwrap();
+    let ours = MessageId::from_raw(bench.number("new")).unwrap();
+    let to = MailAction::MoveToLabel(name("Work"));
+    let untouched = |bench: &Bench| {
+        let theirs = messages::summary(&bench.connection, path(), theirs);
+        let theirs = theirs.unwrap().unwrap();
+        assert_eq!(theirs.folder, folders[0]);
+        assert!(theirs.categories.is_empty());
+    };
+
+    let done = bench.db(|db| act(db, &Chosen::Messages(vec![ours, theirs]), &to, NOW));
+    let done = done.done.expect("ours is moved");
+    assert_eq!(done.kind, out_of("Work", true, &[]));
+    assert_eq!(done.messages, 1);
+    assert_eq!(bench.categories("new"), ["Work"]);
+    assert_eq!(bench.places("new"), Some(Places::default()));
+    untouched(&bench);
+    bench.send_all();
+    let failures = bench.db(steps::failures);
+    let [failure] = &failures[..] else {
+        panic!("{failures:?}");
+    };
+    assert_eq!((failure.failed, failure.messages), (1, 2));
+    assert_eq!(failure.reason, FailureReason::OtherAccount);
+    assert_eq!(failure.kind, out_of("Work", true, &[]));
+    assert_eq!(failure.account, Some(other));
+    let back = failure.back_in.as_ref().map(FolderName::as_str);
+    assert_eq!(back, Some("in"));
+    assert_eq!(bench.waits(), 0);
+
+    // Nothing else was chosen: nothing is done, and nothing can be undone.
+    let acted = bench.db(|db| act(db, &Chosen::Messages(vec![theirs]), &to, NOW));
+    assert_eq!(acted.done, None);
+    untouched(&bench);
+    let failures = bench.db(steps::failures);
+    let [failure] = &failures[..] else {
+        panic!("{failures:?}");
+    };
+    assert_eq!((failure.failed, failure.messages), (1, 1));
+    assert_eq!(failure.reason, FailureReason::OtherAccount);
+    assert_eq!(failure.kind, out_of("Work", false, &[]));
+    assert_eq!(failure.account, Some(other));
+    assert_eq!(bench.waits(), 0);
 }

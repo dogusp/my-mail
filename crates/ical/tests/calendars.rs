@@ -545,3 +545,21 @@ fn nothing_private_is_in_the_debug_output() {
         assert!(!text.contains(private), "{private}");
     }
 }
+
+#[test]
+fn a_description_can_be_said_as_html_too() {
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260701T100000Z\r\n\
+        STYLED-DESCRIPTION;VALUE=TEXT;FMTTYPE=text/html:<p>Old</p>\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let mut calendar = Calendar::read(text.as_bytes()).unwrap();
+    let event = calendar.series[0].events_mut().next().unwrap();
+    let html = "<p>Bring; the, \"oars\"</p>\n<b>now</b>";
+    event.set_description("Bring the oars now");
+    event.set_html(html);
+    let again = Calendar::read(calendar.to_text().as_bytes()).unwrap();
+    let own = again.series[0].events().next().unwrap();
+    assert_eq!(own.html().as_deref(), Some(html));
+    assert_eq!(own.description(), "Bring the oars now");
+    let event = calendar.series[0].events_mut().next().unwrap();
+    event.set_html(" ");
+    assert_eq!(event.html(), None);
+}

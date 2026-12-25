@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use my_mail_model::{
     AccountId, Capabilities, Classification, ConversationKey, FolderId, FolderRole, Grouping,
-    ListFilter, ListScope, ListView, folder_tree,
+    LabelId, ListFilter, ListScope, ListView, folder_tree,
 };
 use my_mail_provider::Client;
 use my_mail_store::{ConversationWindow, FolderCounts, MAX_WINDOW, Store, StoreError, WindowStart};
@@ -221,6 +221,12 @@ impl<M: Mailbox> Hub<M> {
                             engine.wrote(roles);
                         }
                     }
+                    Some(Input::Imported { account, folders }) => {
+                        let running = self.running.get(&account);
+                        if let Some(engine) = running.and_then(|one| one.engine.as_ref()) {
+                            engine.filled(folders);
+                        }
+                    }
                     Some(Input::Touched(touched)) => {
                         self.touched(&touched);
                         self.tell_at = Some(Instant::now());
@@ -319,6 +325,8 @@ impl<M: Mailbox> Hub<M> {
                     // The old engine may have been stopped between storing a page and telling
                     // of it.
                     self.stale.folders.insert(id);
+                    // Another way in may have labels where there were categories.
+                    self.stale.categories.insert(id);
                     self.stale.favourites = true;
                     self.whole_list();
                 }
@@ -399,6 +407,18 @@ impl<M: Mailbox> Hub<M> {
         {
             self.close_list(ListClosed::FolderGone);
         }
+        if let Some(open) = &self.open
+            && let ListScope::Label(label) = open.view.scope
+            && !self.has_label(label).await.unwrap_or(false)
+        {
+            self.close_list(ListClosed::FolderGone);
+        }
+    }
+
+    /// Whether `label` is there and belongs to an account that is shown.
+    async fn has_label(&self, label: LabelId) -> Result<bool, StoreError> {
+        let label = self.store.label(label).await?;
+        Ok(label.is_some_and(|label| self.running.contains_key(&label.account)))
     }
 
     /// Whether `folder` is stored and belongs to an account that is shown.
@@ -604,6 +624,11 @@ impl<M: Mailbox> Hub<M> {
         {
             return Err(StoreError::FolderNotFound { id });
         }
+        if let ListScope::Label(id) = view.scope
+            && !self.has_label(id).await?
+        {
+            return Err(StoreError::LabelNotFound { id });
+        }
         self.list_state(view).await
     }
 
@@ -689,6 +714,7 @@ impl<M: Mailbox> Hub<M> {
                 // Their colours are in the rows too, which the list's own event brings along.
                 self.stale.categories.insert(account);
                 self.stale.steps = true;
+                self.labels_changed();
             }
             Notice::Addresses => {
                 let to_me = |open: &OpenList| open.view.filter == ListFilter::ToMe;
@@ -715,7 +741,8 @@ impl<M: Mailbox> Hub<M> {
             ListScope::Folder(open) => open == *folder,
             ListScope::AllInboxes => role(folder).is_none_or(|role| role == FolderRole::Inbox),
             ListScope::Drafts => role(folder).is_none_or(|role| role == FolderRole::Drafts),
-            ListScope::Flagged => true,
+            // Which labels a message has the page doesn't tell here, nor which it had.
+            ListScope::Flagged | ListScope::Label(_) => true,
         };
         if page.folders.iter().any(reads) {
             open.changes.removed(&page.removed);
@@ -728,6 +755,14 @@ impl<M: Mailbox> Hub<M> {
             return;
         }
         self.stale.list = true;
+    }
+
+    /// A label got another name or is gone: the list of one is read again, and closes when it is the one that is gone.
+    pub(super) fn labels_changed(&mut self) {
+        let label = |open: &OpenList| matches!(open.view.scope, ListScope::Label(_));
+        if self.open.as_ref().is_some_and(label) {
+            self.whole_list();
+        }
     }
 
     /// The open list has to be read again.
@@ -827,7 +862,13 @@ impl<M: Mailbox> Hub<M> {
             };
             let is_imap = matches!(running.client, Some(Client::Imap(_)));
             match write_abilities(&self.store, account, can, is_imap).await {
-                Ok(()) => running.can = Some(can),
+                Ok(()) => {
+                    // Whether they are labels is told with the categories.
+                    if running.can.map(|can| can.tags) != Some(can.tags) {
+                        self.stale.categories.insert(account);
+                    }
+                    running.can = Some(can);
+                }
                 Err(error) => {
                     tracing::warn!(%error, "what an account can do was not kept");
                     if unreadable(&error) {
@@ -985,7 +1026,9 @@ impl<M: Mailbox> Hub<M> {
                     conversations,
                 }));
             }
-            Err(StoreError::FolderNotFound { .. }) => self.close_list(ListClosed::FolderGone),
+            Err(StoreError::FolderNotFound { .. } | StoreError::LabelNotFound { .. }) => {
+                self.close_list(ListClosed::FolderGone);
+            }
             Err(error) => return Err(error),
         }
         Ok(())
@@ -1005,7 +1048,7 @@ impl<M: Mailbox> Hub<M> {
             return (change, Vec::new());
         }
         let messages = added.iter().chain(changed).copied().collect();
-        match self.store.conversations_of(messages).await {
+        match self.store.conversations_of(view.scope, messages).await {
             Ok(conversations) => (change, conversations),
             Err(error) => {
                 unreadable(&error);
@@ -1042,10 +1085,18 @@ impl<M: Mailbox> Hub<M> {
             ListScope::Folder(folder) => folder == *id,
             ListScope::AllInboxes => held.role == FolderRole::Inbox,
             ListScope::Drafts => held.role == FolderRole::Drafts,
-            // What is flagged may be in any folder.
-            ListScope::Flagged => true,
+            // What is flagged, or has a label, may be in any folder.
+            ListScope::Flagged | ListScope::Label(_) => true,
         };
-        for (id, held) in self.running.values().flat_map(|running| &running.folders) {
+        let label_of = match view.scope {
+            ListScope::Label(id) => self.store.label(id).await?.map(|label| label.account),
+            _ => None,
+        };
+        let running = self
+            .running
+            .iter()
+            .filter(|(id, _)| label_of.is_none_or(|of| of == **id));
+        for (id, held) in running.flat_map(|(_, running)| &running.folders) {
             if wanted(id, held) {
                 state.messages = state.messages.saturating_add(held.counts.total);
                 state.unread = state.unread.saturating_add(held.counts.unread);
@@ -1058,7 +1109,7 @@ impl<M: Mailbox> Hub<M> {
                 .running
                 .values()
                 .any(|running| running.folders.is_empty());
-        if view.scope == ListScope::Flagged {
+        if matches!(view.scope, ListScope::Flagged | ListScope::Label(_)) {
             state.unread = self.store.list_count(all).await?;
             state.messages = self
                 .store
@@ -1080,7 +1131,10 @@ impl<M: Mailbox> Hub<M> {
 }
 
 fn reason(error: &StoreError) -> ListClosed {
-    if matches!(error, StoreError::FolderNotFound { .. }) {
+    if matches!(
+        error,
+        StoreError::FolderNotFound { .. } | StoreError::LabelNotFound { .. }
+    ) {
         ListClosed::FolderGone
     } else {
         tracing::warn!(%error, "a message list could not be opened");
@@ -1093,7 +1147,9 @@ fn reason(error: &StoreError) -> ListClosed {
 fn window_problem(error: &StoreError) -> WindowProblem {
     match error {
         // The folder went a moment ago; the event that closes the list is on its way.
-        StoreError::FolderNotFound { .. } => WindowProblem::ListClosed,
+        StoreError::FolderNotFound { .. } | StoreError::LabelNotFound { .. } => {
+            WindowProblem::ListClosed
+        }
         StoreError::RowKeyMismatch { .. } => WindowProblem::BadStart,
         error => {
             tracing::warn!(%error, "a window of the message list could not be read");

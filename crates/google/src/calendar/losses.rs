@@ -5,6 +5,7 @@
 //! nobody has heard of. Left out is only what this file lists, with the reason.
 
 use my_mail_ical::{Attendee, CalendarTime, MeetingService};
+use my_mail_model::address_key;
 use serde_json::{Map, Value};
 
 use super::draft::EventDraft;
@@ -520,7 +521,7 @@ fn answers_of(series: &EventRecord) -> Vec<LostAnswer> {
     let answered = invited(&said).into_iter().filter_map(|entry| {
         let mut people = series.people.iter();
         let person = people.find(|person| {
-            let address = person.address.email().map(|address| address.to_lowercase());
+            let address = person.address.email().map(|address| address_key(&address));
             address.is_some() && address == entry.address
         })?;
         (entry.has_answered() && !entry.is_own).then(|| LostAnswer {

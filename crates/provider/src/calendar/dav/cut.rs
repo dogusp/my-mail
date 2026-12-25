@@ -28,6 +28,7 @@ impl CalDav {
             me: &me,
             own: &self.own,
             at: my_mail_model::Timestamp::from_unix_millis(0),
+            is_by_mail: false,
         };
         let series = writer.to_cut(&item)?;
         match cut::standing(series, key, &self.own)? {
@@ -51,7 +52,8 @@ impl CalDav {
         let reader = Reader {
             id: &id,
             series,
-            item: &item,
+            version: item.version(),
+            is_whole: item.is_whole(),
             me: &me,
             own: &self.own,
         };

@@ -125,6 +125,9 @@ pub enum MailAction {
     },
     /// Move to a folder of the messages' own account.
     MoveTo(FolderId),
+    /// Give the messages of a mailbox with labels this one, and take them out of the Inbox, Snoozed, Spam and the bin; other labels stay.
+    /// Messages of an account without labels are left as they are ([`FailureReason::OtherAccount`]).
+    MoveToLabel(CategoryName),
     /// Move to the Archive folder.
     Archive,
     /// Move to Deleted Items.
@@ -163,6 +166,15 @@ pub enum ActionKind {
     Move {
         /// Its name.
         folder: FolderName,
+    },
+    /// Given this label and taken out of where they were. What was in none of these places was only given it: [`Self::Categories`].
+    Label {
+        /// The label.
+        name: CategoryName,
+        /// Some were in the Inbox.
+        inbox: bool,
+        /// The other folders they came out of, as the server calls them: Snoozed, Spam, the bin.
+        folders: Vec<FolderName>,
     },
     /// Moved to Archive.
     Archive,

@@ -11,8 +11,11 @@
 //!   or the message is sealed here and its bytes are handed over;
 //! - **sealing** (`seal`): a mail for an outgoing server is made here, whole, before it goes, and with every file
 //!   it goes with here (`fetching`);
-//! - **the carrier** (`carrier`): hands the sealed bytes to that server, and says what is known then;
+//! - **the carrier** (`carrier`): hands the sealed bytes to that server, and says what is known then; at Gmail they are laid into a
+//!   draft, and that is sent (`laying`);
 //! - **opening** (`open`): answers, drafts of the server's and of this computer;
+//! - **an encrypted draft at its server** (`own_draft`): the message it is there, and how that is opened again;
+//! - **mails about meetings** (`meeting`), which nobody writes: answers to invitations, and what an organiser tells the guests;
 //! - **people** (`people`): whom to write to;
 //! - **signatures** (`signatures`): the user's, with their pictures;
 //! - **how it is written down** (`record`) and **the values** the interface sends and receives
@@ -22,27 +25,33 @@
 //! on this computer before anything else happens to it), and **a message is never sent twice by
 //! itself** (an attempt is written down before it is made, and one without an answer is only looked for).
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "step 5 of the plan for parcels hands over what is sealed"
-    )
-)]
+pub(crate) mod attached;
 mod carrier;
+mod closed_for;
+mod closing;
 mod copies;
 mod courier;
 mod fetching;
+mod guard;
+mod held_back;
 mod hub;
+mod laying;
+mod listening;
+mod mailing;
+mod meeting;
 mod open;
+mod own_draft;
 mod parcels;
 mod people;
+mod protecting;
 mod record;
 mod seal;
 mod server_draft;
 mod signatures;
+mod versions;
 mod view;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use my_mail_compose::PictureSource;
@@ -51,16 +60,20 @@ use my_mail_store::{NotOnServer, Store, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub(crate) use meeting::{MeetingLetter, MeetingTask, NotQueued, OrderNews, OrderState, order_of};
 pub use my_mail_compose::{
     AnswerKind, FailureReason, Field, InvalidRecipient, MailLink, MailLinkError, Recipient,
     RecipientEntry, RecipientList, RecipientProblem, SignatureId, UndoWindow,
 };
 pub use my_mail_model::DraftId;
+pub use my_mail_store::{HiddenFate, HiddenPeople};
 pub use view::{
-    AccountSignatures, Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress,
-    FileRow, MailTask, Missing, Notice, OutboxMessage, OutboxState, OutboxTask, PictureFrom,
-    Question, SaveState, SendBlocker, ShownSignature, SignatureChange, SignatureRow, Signatures,
-    Start, Suggestion, WritingCommand, WritingEvent,
+    AboutMeeting, AccountSignatures, Closed, ComposeId, Content, DraftKind, DraftState, FileFault,
+    FileProgress, FileRow, HiddenIn, MailProtection, MailTask, MeetingMailKind, Missing, NewKey,
+    Notice, OutboxMessage, OutboxState, OutboxTask, OwnKeyTrouble, PictureFrom, ProtectionBar,
+    Question, QuoteNotice, SaveState, SendBlocker, ShownSignature, SignatureChange, SignatureRow,
+    Signatures, Start, Suggestion, TypedPassphrase, WritingCommand, WritingEvent,
+    WritingProtection,
 };
 
 use crate::Settings;
@@ -68,10 +81,14 @@ use crate::accounts::manager;
 use crate::accounts::tokens::Mailboxes;
 use crate::driver::Work;
 use crate::event::EventSink;
+use crate::keys::ForDrafts;
 use crate::mail::clients::Clients;
 use crate::mail::{self, Mailbox};
 use crate::notify;
-use crate::reading::Problem;
+pub use crate::protection::key_name;
+use crate::protection::{Opens, Protects};
+use crate::reading::files::Copies;
+use crate::reading::{self, FromFiles, Problem};
 
 /// How the writing hub works.
 #[derive(Debug, Clone)]
@@ -81,6 +98,8 @@ pub struct WritingConfig {
     pub save_after: Duration,
     /// How long a mail that changes all the time stays unsaved at most.
     pub save_at_least: Duration,
+    /// How long at least lies between two versions of an open mail at a server that gets all of it each time, its files too.
+    pub save_there_every: Duration,
     /// How long Send, Close and Discard wait for the interface to give the newest text.
     pub text_patience: Duration,
     /// How long after a failure for want of a connection it is tried again, when the system does not say
@@ -94,6 +113,8 @@ pub struct WritingConfig {
     pub reached_pauses: [Duration; 6],
     /// How long a draft that was thrown away can be brought back: longer than its toast is shown.
     pub undo_discard: Duration,
+    /// How long somebody who wants to remove a key waits for what is under way with an encrypted draft.
+    pub key_patience: Duration,
     /// How long is looked for a message whose sending got no answer before the user is asked.
     pub send_patience: Duration,
     /// How long a draft that was thrown away, and whose creation got no answer, is looked for: the server may
@@ -148,6 +169,7 @@ impl Default for WritingConfig {
         Self {
             save_after: Duration::from_secs(2),
             save_at_least: Duration::from_secs(10),
+            save_there_every: Duration::from_mins(1),
             text_patience: Duration::from_secs(5),
             retry_after: Duration::from_secs(15),
             pauses: [
@@ -165,6 +187,7 @@ impl Default for WritingConfig {
                 Duration::from_hours(1),
             ],
             undo_discard: Duration::from_secs(30),
+            key_patience: Duration::from_secs(20),
             send_patience: my_mail_graph::SEND_PATIENCE,
             late_patience: Duration::from_mins(10),
             look_holds: my_mail_graph::CHECK_HOLDS,
@@ -209,6 +232,8 @@ pub(crate) enum Input {
         account: AccountId,
         reply: oneshot::Sender<Result<NotOnServer, StoreError>>,
     },
+    /// A mail about a meeting, for another hub.
+    Meeting(MeetingTask),
     /// Keep everything, send what can be sent at once, stop, then answer. The store may be closed after
     /// that.
     Shutdown(oneshot::Sender<()>),
@@ -234,9 +259,23 @@ pub(crate) struct Parts<M> {
     pub(crate) notify: Option<mpsc::UnboundedSender<notify::Input>>,
     /// The mail hub, which looks for what was written.
     pub(crate) mail: mpsc::UnboundedSender<mail::Input>,
+    /// The reading hub, which shows how an answer to an invitation goes.
+    pub(crate) reading: Option<mpsc::UnboundedSender<reading::Input>>,
+    /// The messages that are files and open, which can be answered and forwarded.
+    pub(crate) from_files: FromFiles,
+    /// Where my-mail puts what is dragged out of it and opened: a message from there goes without its Bcc, and nobody is asked.
+    pub(crate) copies: Copies,
     /// The accounts, whose page shows who keeps copies in Sent. They end on their own.
     pub(crate) accounts: Option<mpsc::WeakUnboundedSender<manager::Input>>,
     pub(crate) events: EventSink,
+    /// What encrypts and signs. `None` where the keys can't be opened: then no account has one.
+    pub(crate) protects: Option<Arc<dyn Protects>>,
+    /// Opens the encrypted message that is answered.
+    pub(crate) opens: Option<Arc<dyn Opens>>,
+    /// Another number whenever something about keys changed.
+    pub(crate) key_news: Option<watch::Receiver<u64>>,
+    /// What the keys say of one that is to be removed. `None` where nobody has keys.
+    pub(crate) keys_say: Option<mpsc::UnboundedReceiver<ForDrafts>>,
 }
 
 /// Makes the hub.

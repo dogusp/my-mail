@@ -98,8 +98,8 @@ pub(crate) fn write_categories(db: Db<'_>, id: i64, names: &[String]) -> Result<
     db.run("DELETE FROM message_categories WHERE message_id = ?1", [id])?;
     for (position, name) in (0_i64..).zip(names) {
         db.run(
-            "INSERT INTO message_categories (message_id, position, name, name_key) \
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO message_categories (message_id, position, name, name_key, account_id, received_at) \
+             SELECT ?1, ?2, ?3, ?4, account_id, received_at FROM messages WHERE id = ?1",
             params![id, position, name, name.to_lowercase()],
         )?;
     }
@@ -311,6 +311,11 @@ pub(crate) fn change(db: Db<'_>, id: i64, value: &Value, step: i64) -> Result<bo
             Value::Categories(Delta::default()),
             Value::Categories(delta.against(&now.categories)),
         ),
+        Value::Place { .. } => {
+            let mut moved = now.clone();
+            moved.set(value);
+            (now.way_back(&moved), value.clone())
+        }
         value => (now.get(field), value.clone()),
     };
     note(db, step, id, &was, &value)?;
@@ -351,6 +356,39 @@ pub(crate) fn change(db: Db<'_>, id: i64, value: &Value, step: i64) -> Result<bo
     show(db, id, &now, &then)?;
     settle(db, id)?;
     Ok(true)
+}
+
+/// Has `value` wait for message `id`, which has a shadow and no change of that field.
+pub(crate) fn put_change(db: Db<'_>, id: i64, step: i64, value: &Value) -> Result<(), StoreError> {
+    db.run(
+        "INSERT INTO message_changes (message_id, field, step_id, value) VALUES (?1, ?2, ?3, ?4)",
+        params![id, value.field().column(), step, value.write()],
+    )?;
+    Ok(())
+}
+
+/// Has `delta` of step `step` wait for message `id` beside what waits of its categories: one after the other, as the steps were.
+pub(crate) fn join_categories(
+    db: Db<'_>,
+    id: i64,
+    step: i64,
+    delta: &Delta,
+) -> Result<(), StoreError> {
+    let (step, all) = match change_of(db, id, Field::Categories)? {
+        Some(Change {
+            step: other,
+            value: Value::Categories(there),
+        }) => {
+            drop_change(db, id, Field::Categories)?;
+            if other <= step {
+                (step, there.then(delta))
+            } else {
+                (other, delta.then(&there))
+            }
+        }
+        _ => (step, delta.clone()),
+    };
+    put_change(db, id, step, &Value::Categories(all))
 }
 
 /// The step whose change of `field` waits for message `id`.
@@ -401,6 +439,17 @@ fn words(db: Db<'_>, id: i64, field: Field) -> Result<Vec<Change>, StoreError> {
     .collect()
 }
 
+/// As [`words`]. Snoozing again what is snoozed changes only its time, and says all the same that it is to be in the Snoozed folder.
+fn all_words(db: Db<'_>, id: i64, field: Field) -> Result<Vec<Change>, StoreError> {
+    let mut all = words(db, id, field)?;
+    if field == Field::Place {
+        let snoozed = |word: &Change| matches!(word.value, Value::Snooze { until: Some(_), .. });
+        all.extend(words(db, id, Field::Snooze)?.into_iter().filter(snoozed));
+        all.sort_by_key(|word| word.step);
+    }
+    Ok(all)
+}
+
 /// Two rows are one message: what the user changed of `from` is changed of `to` as well, which stays. Of one field the later
 /// word holds, also when the server has that one already and only the earlier still waits; categories are given and taken one after
 /// the other. What is shown is for the caller to bring up to date.
@@ -421,8 +470,8 @@ pub(crate) fn hand_over(db: Db<'_>, from: i64, to: i64) -> Result<(), StoreError
         Field::Categories,
         Field::Place,
     ] {
-        let ours = (change_of(db, to, field)?, words(db, to, field)?);
-        let others = (change_of(db, from, field)?, words(db, from, field)?);
+        let ours = (change_of(db, to, field)?, all_words(db, to, field)?);
+        let others = (change_of(db, from, field)?, all_words(db, from, field)?);
         let last = |words: &[Change]| words.last().map_or(0, |word| word.step);
         let waiting = if field == Field::Categories {
             let left = |change: Option<Change>, words: &[Change]| {
@@ -463,10 +512,7 @@ pub(crate) fn hand_over(db: Db<'_>, from: i64, to: i64) -> Result<(), StoreError
         };
         drop_change(db, to, field)?;
         if let Some(change) = waiting {
-            db.run(
-                "INSERT INTO message_changes (message_id, field, step_id, value) VALUES (?1, ?2, ?3, ?4)",
-                params![to, field.column(), change.step, change.value.write()],
-            )?;
+            put_change(db, to, change.step, &change.value)?;
         }
     }
     if theirs.is_some_and(|shadow| shadow.unsure) {

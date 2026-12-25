@@ -43,6 +43,7 @@ pub(super) fn change(name: &str, title: &str) -> EventWork {
             title: Some(title.to_owned()),
             ..EventWish::default()
         }),
+        loses: Box::default(),
     }
 }
 
@@ -76,7 +77,7 @@ pub(super) async fn only(world: &World) -> WaitingItem {
     waiting.remove(0)
 }
 
-fn calendar_work(world: &mut World, work: CalendarWork) -> ItemCall {
+pub(super) fn calendar_work(world: &mut World, work: CalendarWork) -> ItemCall {
     ItemCall::Calendar(CalendarCall {
         work,
         at: world.tick(),
@@ -89,7 +90,7 @@ fn remove(calendar: &str) -> CalendarWork {
     }
 }
 
-async fn names(world: &World) -> Vec<String> {
+pub(super) async fn names(world: &World) -> Vec<String> {
     let calendars = world.store.calendars().await.unwrap();
     calendars
         .into_iter()
@@ -660,11 +661,8 @@ async fn the_users_answer_to_a_question_is_a_call_of_its_own() {
             .await
             .unwrap()
     );
-    world
-        .store
-        .item_change_question(waiting, CHANGED_ELSEWHERE.to_owned())
-        .await
-        .unwrap();
+    let elsewhere = ItemOutcome::Event(EventOutcome::ChangedElsewhere(Vec::new()));
+    assert_eq!(end(&world, waiting, elsewhere).await, ItemEnd::Question);
     assert_eq!(shown(&world, "brunch").await.waits, Waits::Question);
     assert_eq!(world.store.items_to_ask(moment(100)).await.unwrap(), []);
     assert!(
@@ -680,6 +678,58 @@ async fn the_users_answer_to_a_question_is_a_call_of_its_own() {
     assert_eq!((asked.call, asked.kept), (call, kept));
     // The one before it was asked for, so this one is looked for first.
     assert!(asked.last_at.is_some());
+}
+
+/// A meeting of a whole series was changed by the time it was sent: nothing was written, what the server has now is kept, and the user is
+/// asked.
+#[tokio::test]
+async fn what_would_be_lost_by_now_is_a_question() {
+    let (mut world, name) = one_event(Kind::Apart, "lunch", 10, None).await;
+    let event = shown(&world, "lunch").await.event;
+    act(&mut world, 0, event, change(&name, "brunch")).await;
+    let waiting = only(&world).await.id;
+    ask(&world, waiting).await;
+    let theirs = event_news(&name, "theirs");
+    let outcome = ItemOutcome::Event(EventOutcome::WouldLose(vec![theirs]));
+    assert_eq!(end(&world, waiting, outcome).await, ItemEnd::Question);
+    let asks = only(&world).await;
+    assert_eq!(asks.state, ItemState::Question);
+    assert_eq!(asks.problem.as_deref(), Some(crate::LOSES_SOMETHING));
+    assert_eq!(world.store.items_to_ask(moment(100)).await.unwrap(), []);
+    // The wish is still shown, and without it there is what the server said.
+    assert_eq!(shown(&world, "brunch").await.waits, Waits::Question);
+    assert!(world.store.let_item_change_go(waiting).await.unwrap());
+    assert_eq!(shown(&world, "theirs").await.event, event);
+}
+
+fn event_news(name: &str, title: &str) -> EventNews {
+    EventNews::Event(Box::new(StoredEvent {
+        event: record(&id(name), title, 10, EventKind::Single),
+        kept: Some(Kept::new("newer".to_owned())),
+        kept_with: None,
+    }))
+}
+
+/// The client refused it before anything went out: there is nothing to look for, and nobody is warned of mail that never left.
+#[tokio::test]
+async fn what_was_refused_before_it_was_sent_is_something_new() {
+    let (mut world, name) = one_event(Kind::Apart, "lunch", 10, None).await;
+    let event = shown(&world, "lunch").await.event;
+    let mut call = world.event_call(0, change(&name, "brunch"));
+    if let ItemCall::Event(call) = &mut call {
+        call.telling = Telling::People;
+    }
+    world.add(call.clone(), Some(event), None).await;
+    let waiting = only(&world).await.id;
+    ask(&world, waiting).await;
+    assert!(only(&world).await.told.invited, "it can be on its way");
+    let question = world.store.item_change_not_sent(waiting, "who".to_owned());
+    question.await.unwrap();
+    assert_eq!(only(&world).await.told, ToldGuests::default());
+    let kept = Some(Kept::new("seen".to_owned()));
+    let replaced = world.store.replace_item_change(waiting, call, kept).await;
+    assert!(replaced.unwrap());
+    assert_eq!(ask(&world, waiting).await.last_at, None);
 }
 
 #[tokio::test]
@@ -715,6 +765,7 @@ pub(super) fn to_other(world: &mut World, name: &str) -> ItemCall {
         to: id("other"),
         key: world.key(),
         telling: Telling::Nobody,
+        called_off: None,
         at: world.tick(),
     })
 }
@@ -861,6 +912,7 @@ async fn an_occurrence_keeps_its_change_when_its_series_moves() {
                 time: Some(time(hour)),
                 ..EventWish::default()
             }),
+            loses: Box::default(),
         };
         act(&mut world, 0, event, at(12)).await;
         let mut one = change(&name, "exam");
@@ -1287,6 +1339,9 @@ async fn no_view_looks_up_event_by_event() {
         for sql in view::row_statements() {
             plans.push(plan(&sql, 6)?.join(" / "));
         }
+        for sql in view::afar_statements() {
+            plans.push(plan(&sql, 4)?.join(" / "));
+        }
         Ok(plans)
     });
     let plans = plans.await.unwrap();
@@ -1299,6 +1354,8 @@ async fn no_view_looks_up_event_by_event() {
             "SEARCH o USING COVERING INDEX occurrences_long (all_day=? AND ends>?)",
             "SEARCH o USING COVERING INDEX occurrences_drawn (all_day=? AND starts=? AND ends=? AND calendar_id=? AND event_id=? AND key=?)",
             "SEARCH o USING PRIMARY KEY (event_id=? AND key=?)",
+            "SEARCH o USING COVERING INDEX occurrences_drawn (all_day=? AND starts>?)",
+            "SEARCH o USING INDEX occurrences_long (all_day=? AND ends>?)",
         ]
     );
 }
@@ -1377,13 +1434,27 @@ async fn index(world: &World) {
     while world.store.index_waiting().await.unwrap() {}
 }
 
+/// These words, wherever they are, at this hour.
+pub(super) fn looks_for(words: &str, now: i64) -> EventSearch {
+    EventSearch {
+        text: words.to_owned(),
+        calendar: None,
+        span: span(-400, 400),
+        now: moment(now),
+        today: Day::from_epoch_days(now.div_euclid(24)).unwrap(),
+        most: 10,
+    }
+}
+
+fn titles(events: &[ViewRow]) -> Vec<&str> {
+    events.iter().map(|one| one.title.as_str()).collect()
+}
+
 async fn found(world: &World, words: &str, now: i64) -> (Vec<String>, Vec<String>) {
-    let found = world
-        .store
-        .find_events(words.to_owned(), moment(now), 10)
-        .await
-        .unwrap();
-    let titles = |events: Vec<FoundEvent>| {
+    let found = world.store.search_events(looks_for(words, now)).await;
+    let found = found.unwrap();
+    assert!(!found.is_cut_off);
+    let titles = |events: Vec<ViewRow>| {
         events
             .into_iter()
             .map(|one| one.title.as_str().to_owned())
@@ -1474,6 +1545,129 @@ async fn events_are_found_by_all_their_words_with_what_waits() {
     assert_eq!(left, 1, "words of events that are gone");
 }
 
+/// A series is one row in each part: the next of it, and the last one that is over. Whole days are over when their day is.
+#[tokio::test]
+async fn a_search_goes_by_days_calendar_and_place_in_the_row() {
+    let mut world = World::new(Kind::Files).await;
+    let whole = event("holiday", |event| {
+        event.title = my_mail_model::Subject::new("planning day");
+        event.time = whole_days(2, 3);
+    });
+    let timed = |name: &str, hour: i64| {
+        EventNews::Event(Box::new(StoredEvent {
+            event: record(
+                &id(name),
+                &format!("planning {name}"),
+                hour,
+                EventKind::Single,
+            ),
+            kept: None,
+            kept_with: None,
+        }))
+    };
+    page(
+        &mut world,
+        0,
+        vec![whole, timed("early", 10), timed("late", 100)],
+        0,
+    )
+    .await;
+    page(&mut world, 1, vec![timed("there", 60)], 0).await;
+    index(&world).await;
+    let find = |search| {
+        let store = world.store.clone();
+        async move { store.search_events(search).await.unwrap() }
+    };
+    let all = find(looks_for("planning", 36)).await;
+    assert_eq!(titles(&all.earlier), ["planning early"]);
+    let coming = ["planning day", "planning there", "planning late"];
+    assert_eq!(titles(&all.coming), coming);
+    // On its evening the whole day still goes on.
+    let all = find(looks_for("planning", 71)).await;
+    assert_eq!(titles(&all.coming), ["planning day", "planning late"]);
+    let all = find(looks_for("planning", 73)).await;
+    assert_eq!(titles(&all.coming), ["planning late"]);
+    assert_eq!(
+        titles(&all.earlier),
+        ["planning there", "planning day", "planning early"]
+    );
+
+    // What only touches the days counts.
+    let within = |first, until| EventSearch {
+        span: span(first, until),
+        ..looks_for("planning", 0)
+    };
+    assert_eq!(titles(&find(within(0, 1)).await.coming), ["planning early"]);
+    assert_eq!(
+        titles(&find(within(2, 3)).await.coming),
+        ["planning day", "planning there"]
+    );
+    assert_eq!(find(within(5, 9)).await, EventsFound::default());
+
+    let calendars = world.store.calendars().await.unwrap();
+    let there = all.earlier[0].calendar;
+    let only = EventSearch {
+        calendar: Some(there),
+        ..looks_for("planning", 0)
+    };
+    assert_eq!(titles(&find(only.clone()).await.coming), ["planning there"]);
+    assert!(calendars.iter().any(|one| one.id == there));
+    assert!(world.store.show_calendar(there, false).await.unwrap());
+    assert_eq!(find(only).await, EventsFound::default(), "it is hidden");
+
+    let two = EventSearch {
+        most: 2,
+        ..looks_for("planning", 0)
+    };
+    let some = find(two.clone()).await;
+    assert!(some.is_cut_off);
+    assert_eq!(titles(&some.coming), ["planning early", "planning day"]);
+    let three = EventSearch { most: 3, ..two };
+    assert!(!find(three.clone()).await.is_cut_off);
+    assert!(!format!("{three:?}").contains("planning"));
+}
+
+#[tokio::test]
+async fn when_the_user_works_is_kept_by_account() {
+    use my_mail_model::{Weekday, Weekdays, WorkTimes};
+    let world = World::new(Kind::Apart).await;
+    let store = &world.store;
+    let account = store.calendars().await.unwrap()[0].account;
+    assert_eq!(store.work_times().await.unwrap(), []);
+    let days: Weekdays = [Weekday::Monday, Weekday::Sunday].into_iter().collect();
+    let times = WorkTimes::new(days, 480, 1_440, Some("Europe/Berlin".to_owned())).unwrap();
+    store
+        .keep_work_times(account, Some(times.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.work_times().await.unwrap(),
+        [(account, times.clone())]
+    );
+    let shorter = WorkTimes {
+        until: 960,
+        zone: None,
+        ..times
+    };
+    store
+        .keep_work_times(account, Some(shorter.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.work_times().await.unwrap(),
+        [(account, shorter.clone())]
+    );
+    store.set_removal_pending(account, true).await.unwrap();
+    assert_eq!(store.work_times().await.unwrap(), []);
+    store.set_removal_pending(account, false).await.unwrap();
+    store.keep_work_times(account, None).await.unwrap();
+    assert_eq!(store.work_times().await.unwrap(), []);
+    // One that has gone meanwhile is no error.
+    let gone = my_mail_model::AccountId::random();
+    store.keep_work_times(gone, Some(shorter)).await.unwrap();
+    assert_eq!(store.work_times().await.unwrap(), []);
+}
+
 #[tokio::test]
 async fn an_event_being_written_and_put_off_reminders_outlive_a_restart() {
     let (mut world, name) = one_event(Kind::Apart, "lunch", 10, None).await;
@@ -1486,6 +1680,7 @@ async fn an_event_being_written_and_put_off_reminders_outlive_a_restart() {
         is_change: true,
         fields: "{}".to_owned(),
         time: my_mail_model::OccurrenceTime::Timed(moment(1), moment(2)),
+        files: Vec::new(),
         changed_at: moment(3),
     };
     let number = world.store.keep_event_draft(draft.clone()).await.unwrap();
@@ -1501,6 +1696,7 @@ async fn an_event_being_written_and_put_off_reminders_outlive_a_restart() {
     let mark = ReminderMark {
         event,
         key: None,
+        minutes: 30,
         snoozed_until: Some(moment(8)),
     };
     let time = my_mail_model::OccurrenceTime::Timed(moment(10), moment(11));
@@ -1522,6 +1718,63 @@ async fn an_event_being_written_and_put_off_reminders_outlive_a_restart() {
     assert_eq!(world.store.reminder_marks().await.unwrap(), []);
     world.store.drop_event_draft(number).await.unwrap();
     assert_eq!(world.store.event_drafts().await.unwrap(), []);
+}
+
+/// Who hides a calendar tidies the view, and still wants to be reminded.
+#[tokio::test]
+async fn what_is_ahead_has_hidden_calendars_and_says_what_events_are_called() {
+    let mut world = World::new(Kind::Apart).await;
+    let one = Item::new(0, "lunch", 10, None);
+    let name = world.server.create(one);
+    let series = world
+        .server
+        .create(Item::new(0, "course", 14, Some((1, 3))));
+    let hidden = world.server.create(Item::new(1, "walk", 12, None));
+    world.sync().await;
+    world.count().await;
+    let look = CalendarLook {
+        is_hidden: true,
+        ..CalendarLook::default()
+    };
+    let other = world.calendars[1];
+    world.store.set_calendar_look(other, look).await.unwrap();
+
+    assert!(world.view().await.iter().all(|row| row.calendar != other));
+    let ahead = world.store.events_ahead(span(0, 100)).await.unwrap();
+    let titles: Vec<_> = ahead
+        .view
+        .rows
+        .iter()
+        .map(|row| row.title.as_str())
+        .collect();
+    assert_eq!(titles, ["lunch", "walk", "course", "course", "course"]);
+    let called = |title: &str| {
+        let row = ahead
+            .view
+            .rows
+            .iter()
+            .find(|row| row.title.as_str() == title);
+        ahead.names[&row.unwrap().event].clone()
+    };
+    assert_eq!(called("lunch").remote, Some(id(&name)));
+    assert_eq!(called("walk").remote, Some(id(&hidden)));
+    assert_ne!(called("lunch"), called("walk"));
+    // Its occurrences have ids of their own, which only the server knows: they are looked for with this one.
+    let course = called("course");
+    assert_eq!((course.remote, course.is_series), (Some(id(&series)), true));
+    assert!(course.calendar.is_some() && course.calendar == called("lunch").calendar);
+    assert!(!called("lunch").is_series);
+    assert!(!format!("{:?}", called("lunch")).contains(&name));
+
+    // One that is being made has no id there yet.
+    world.create(0, "new", 30, None).await;
+    let ahead = world.store.events_ahead(span(0, 100)).await.unwrap();
+    let new = ahead
+        .view
+        .rows
+        .iter()
+        .find(|row| row.title.as_str() == "new");
+    assert_eq!(ahead.names[&new.unwrap().event].remote, None);
 }
 
 // Accounts.
@@ -1734,12 +1987,77 @@ async fn how_many_changes_go_with_one_that_is_let_go_is_said() {
         act(&mut world, 0, row.event, change(new.as_str(), title)).await;
     }
     let waiting = world.store.waiting_items().await.unwrap();
-    let needed: Vec<_> = waiting.iter().map(|one| one.needed_by).collect();
+    let needed: Vec<_> = waiting.iter().map(|one| one.needed_by.clone()).collect();
     assert_eq!(
         needed,
-        [2, 0, 0],
+        [vec![waiting[1].id, waiting[2].id], Vec::new(), Vec::new()],
         "a change of an event is not lost with another change of it"
     );
+}
+
+/// The user agreed to those they were told of. What came since needs a yes of its own.
+#[tokio::test]
+async fn no_more_goes_with_a_change_than_the_user_was_told_of() {
+    let mut world = World::new(Kind::Apart).await;
+    world.create(0, "new", 10, None).await;
+    world.count().await;
+    let row = shown(&world, "new").await;
+    let open = world.store.open_event(row.event, None).await.unwrap();
+    let new = open.unwrap().event.id;
+    act(&mut world, 0, row.event, change(new.as_str(), "newer")).await;
+    let told = world.store.waiting_items().await.unwrap();
+    let first = told[0].id;
+    let let_go = |others| world.store.let_item_change_go_with(first, others);
+    assert_eq!(
+        let_go(told[0].needed_by.clone()).await.unwrap(),
+        LetGone::OnItsWay
+    );
+    world
+        .store
+        .item_change_failed(first, "why".to_owned())
+        .await
+        .unwrap();
+    act(&mut world, 0, row.event, change(new.as_str(), "newest")).await;
+
+    let let_go = |others| world.store.let_item_change_go_with(first, others);
+    let before = world.store.waiting_items().await.unwrap();
+    assert_eq!(before.len(), 3);
+    for others in [Vec::new(), told[0].needed_by.clone()] {
+        assert_eq!(let_go(others).await.unwrap(), LetGone::MoreGoes);
+        assert_eq!(world.store.waiting_items().await.unwrap(), before);
+    }
+    let all = before[0].needed_by.clone();
+    assert_eq!(all.len(), 2);
+    assert_eq!(let_go(all).await.unwrap(), LetGone::Gone);
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+    assert_eq!(world.screen().await, []);
+    // One that is over takes nothing with it.
+    assert_eq!(let_go(Vec::new()).await.unwrap(), LetGone::Gone);
+}
+
+/// Of those the user agreed to one is over by now: nothing stands in the way.
+#[tokio::test]
+async fn fewer_may_go_with_a_change_than_the_user_was_told_of() {
+    let mut world = World::new(Kind::Apart).await;
+    world.create(0, "new", 10, None).await;
+    world.count().await;
+    let row = shown(&world, "new").await;
+    let open = world.store.open_event(row.event, None).await.unwrap();
+    let new = open.unwrap().event.id;
+    act(&mut world, 0, row.event, change(new.as_str(), "newer")).await;
+    let told = world.store.waiting_items().await.unwrap();
+    let (first, others) = (told[0].id, told[0].needed_by.clone());
+    for id in [told[0].id, told[1].id] {
+        world
+            .store
+            .item_change_failed(id, "why".to_owned())
+            .await
+            .unwrap();
+    }
+    assert!(world.store.let_item_change_go(told[1].id).await.unwrap());
+    let gone = world.store.let_item_change_go_with(first, others).await;
+    assert_eq!(gone.unwrap(), LetGone::Gone);
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
 }
 
 /// Answers of the agenda of before and those from here never overtake each other.
@@ -2369,6 +2687,7 @@ async fn a_round_from_before_our_call_does_not_bring_old_occurrences_back() {
             time: Some(time(12)),
             ..EventWish::default()
         }),
+        loses: Box::default(),
     };
     act(&mut world, 0, event, moved).await;
     assert!(world.ask(0, Fate::Fine).await);
@@ -2502,6 +2821,7 @@ async fn a_wish_for_a_series_shows_on_all_that_say_nothing_else() {
             title: Some("special".to_owned()),
             ..EventWish::default()
         }),
+        loses: Box::default(),
     };
     act(&mut world, 0, one.event, special).await;
     assert!(world.ask(0, Fate::Fine).await);
@@ -2949,6 +3269,7 @@ async fn rounds_of_another_window_do_not_bring_old_occurrences_back() {
             time: Some(time(12)),
             ..EventWish::default()
         }),
+        loses: Box::default(),
     };
     act(&mut world, 0, event, moved).await;
     assert!(world.ask(0, Fate::Fine).await);
@@ -3074,6 +3395,7 @@ async fn after_our_call_each_window_speaks_for_what_lies_in_it() {
             time: Some(time(12)),
             ..EventWish::default()
         }),
+        loses: Box::default(),
     };
     act(&mut world, 0, event, moved).await;
     assert!(world.ask(0, Fate::Fine).await);
@@ -3169,4 +3491,169 @@ async fn a_file_that_already_waits_is_let_go_by_a_change_too() {
     assert!(let_go.await.unwrap());
     world.store.drop_loose_contents().await.unwrap();
     assert_eq!(files(&world).await, (1, 1), "the event has it still");
+}
+
+/// What was written in a form, about this event or a new one.
+fn written(world: &World, event: Option<EventId>) -> EventDraftRow {
+    EventDraftRow {
+        id: None,
+        account: world.account,
+        calendar: Some(world.calendars[0]),
+        event,
+        is_change: event.is_some(),
+        fields: "{\"title\":1}".to_owned(),
+        time: OccurrenceTime::Timed(moment(1), moment(2)),
+        files: Vec::new(),
+        changed_at: moment(3),
+    }
+}
+
+#[tokio::test]
+async fn what_was_written_is_sent_once_and_undo_brings_it_back() {
+    let (mut world, name) = one_event(Kind::Apart, "lunch", 10, None).await;
+    let event = shown(&world, "lunch").await.event;
+    let row = written(&world, Some(event));
+    let draft = world.store.keep_event_draft(row.clone()).await.unwrap();
+    let row = EventDraftRow {
+        id: Some(draft),
+        ..row
+    };
+    let work = change(&name, "dinner");
+    let call = world.event_call(0, work);
+    let kept = world.store.open_event(event, None).await.unwrap();
+    let new = NewItemChange {
+        account: world.account,
+        call,
+        kept: kept.unwrap().kept,
+    };
+    let sight = world.store.event_sight(event).await.unwrap().unwrap();
+    let send = |seen| {
+        let store = world.store.clone();
+        let new = new.clone();
+        async move {
+            store
+                .send_event_draft(draft, new, seen, Some(moment(9)))
+                .await
+        }
+    };
+    let ItemsAdded::Step(step) = send(Some((event, sight.clone()))).await.unwrap() else {
+        panic!("it is stored")
+    };
+    assert_eq!(world.store.event_drafts().await.unwrap(), []);
+    // Pressed twice: nobody hears of it twice.
+    let again = send(Some((event, sight.clone()))).await.unwrap();
+    assert_eq!(again, ItemsAdded::Gone);
+    assert_eq!(send(None).await.unwrap(), ItemsAdded::Gone);
+    assert_eq!(world.store.waiting_items().await.unwrap().len(), 1);
+
+    let back = world.store.undo_sent_draft(step).await;
+    assert_eq!(back.unwrap(), (true, Some(draft)));
+    assert_eq!(
+        world.store.event_drafts().await.unwrap(),
+        std::slice::from_ref(&row)
+    );
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+    let back = world.store.undo_sent_draft(step).await;
+    assert_eq!(back.unwrap(), (false, None), "it was taken back already");
+
+    // Somebody else wrote to the event: nothing is stored, and what was written stays.
+    world
+        .server
+        .change(&name, |item| "supper".clone_into(&mut item.title));
+    world.sync().await;
+    let send = world
+        .store
+        .send_event_draft(draft, new, Some((event, sight)), None);
+    assert_eq!(send.await.unwrap(), ItemsAdded::Changed);
+    assert_eq!(
+        world.store.event_drafts().await.unwrap(),
+        std::slice::from_ref(&row)
+    );
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+}
+
+/// What only waits for Undo is no draft any more, and it goes when the change is handed out or let go.
+#[tokio::test]
+async fn what_was_sent_waits_for_undo_as_long_as_there_is_one() {
+    let mut world = World::new(Kind::Apart).await;
+    let mut send = Vec::new();
+    for number in [4, 5] {
+        let draft = world.store.keep_event_draft(written(&world, None)).await;
+        let work = EventWork::Create {
+            key: world.key(),
+            draft: Box::new(EventDraft {
+                time: time(number),
+                says: EventWish::default(),
+            }),
+        };
+        let new = NewItemChange {
+            account: world.account,
+            call: world.event_call(0, work),
+            kept: None,
+        };
+        let sent = world
+            .store
+            .send_event_draft(draft.unwrap(), new, None, Some(moment(9)));
+        let ItemsAdded::Step(step) = sent.await.unwrap() else {
+            panic!("it is stored")
+        };
+        send.push(step);
+    }
+    let kept = async |world: &World| {
+        let count = "SELECT count(*) FROM event_drafts WHERE sent_step IS NOT NULL";
+        let count = world.store.step(|db| db.count(count, []));
+        count.await.unwrap()
+    };
+    assert_eq!(kept(&world).await, 2);
+    let losses = world.store.not_on_server(world.account).await.unwrap();
+    assert_eq!(losses.event_drafts, 0, "the change is counted already");
+    assert!(world.store.undo_item_step(send[0]).await.unwrap());
+    assert_eq!(kept(&world).await, 1);
+    let state = "UPDATE item_changes SET state = 'ready'";
+    world.store.step(|db| db.run(state, [])).await.unwrap();
+    assert_eq!(kept(&world).await, 0);
+    let back = world.store.undo_sent_draft(send[1]).await.unwrap();
+    assert_eq!(back, (false, None));
+}
+
+/// Its time for Undo is over: there is no draft beside what was sent.
+#[tokio::test]
+async fn what_is_on_its_way_does_not_come_back() {
+    let mut world = World::new(Kind::Apart).await;
+    let row = written(&world, None);
+    let draft = world.store.keep_event_draft(row.clone()).await.unwrap();
+    let key = world.key();
+    let work = EventWork::Create {
+        key,
+        draft: Box::new(EventDraft {
+            time: time(4),
+            says: EventWish::default(),
+        }),
+    };
+    let new = NewItemChange {
+        account: world.account,
+        call: world.event_call(0, work),
+        kept: None,
+    };
+    let sent = world.store.send_event_draft(draft, new, None, None).await;
+    let ItemsAdded::Step(step) = sent.unwrap() else {
+        panic!("it is stored")
+    };
+    let back = world.store.undo_sent_draft(step).await;
+    assert_eq!(back.unwrap(), (false, None));
+    assert_eq!(world.store.event_drafts().await.unwrap(), []);
+}
+
+/// A calendar and an event that went meanwhile are none, and what was written is kept without them.
+#[tokio::test]
+async fn what_is_written_outlives_its_event_and_its_calendar() {
+    let (mut world, name) = one_event(Kind::Apart, "lunch", 10, None).await;
+    let event = shown(&world, "lunch").await.event;
+    world.server.delete(&name);
+    world.sync().await;
+    let row = written(&world, Some(event));
+    let draft = world.store.keep_event_draft(row).await.unwrap();
+    let kept = world.store.event_drafts().await.unwrap();
+    assert_eq!((kept[0].id, kept[0].event), (Some(draft), None));
+    assert!(kept[0].is_change, "it is never sent as a new one unasked");
 }

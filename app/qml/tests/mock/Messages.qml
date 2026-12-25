@@ -159,7 +159,7 @@ ListModel {
                       draft: false, conversationCount: 1, expanded: false, importance: false,
                       invitation: false, attachments: false, flagged: false, spokenName: "",
                       checked: false, category: "", categoryColour: "", categoryOthers: 0, dueText: "",
-                      overdue: false, moreText: "", hereText: "" }
+                      overdue: false, moreText: "", hereText: "", locked: false, sealed: false }
         Object.assign(row, values)
         if (row.initials.length === 0)
             row.initials = row.sender.split(" ").map(word => word.charAt(0)).join("").slice(0, 2)

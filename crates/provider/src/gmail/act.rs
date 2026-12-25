@@ -17,13 +17,13 @@ use my_mail_model::{
     CategoryColour, CategoryName, FailureReason, FlagStatus, Place, Places, ServerId, Whereabouts,
 };
 use my_mail_store::{
-    Answer, CategoryResult, CategoryTask, CategoryWork, DeletionResult, DeletionWork, FolderResult,
-    MessageWork, Send, SenderResult, Sent,
+    Answer, CategoryResult, CategoryTask, CategoryWork, DeletionResult, DeletionWork, MessageWork,
+    Send, SenderResult, Sent,
 };
 
-use super::labels::{Labels, Target, label_of, target};
+use super::labels::{Labels, Target};
 use super::{GmailMailbox, colours, is_of_one_item, map, message_id};
-use crate::changes::{CategorySent, Deleted, FolderSent, MessagesSent, Told};
+use crate::changes::{CategorySent, Deleted, MessagesSent, Told};
 use crate::error::ProviderError;
 
 /// What a failed request means for the change it carried.
@@ -98,21 +98,23 @@ impl Labelling {
     }
 
     /// The labels a message has in a folder, and has not: as [`Places::of_move`] says, and the store counts on.
-    fn into(folder: Target) -> Self {
-        let (on, off) = Places::of_move(match folder {
+    fn into(folder: Target, places: Option<Places>, all: &Labels) -> Self {
+        let place = match folder {
             Target::In(place) => Some(place),
             Target::AllMail => None,
-        });
+        };
+        let (on, off) = places.map_or_else(|| Places::of_move(place), Places::of_return);
         // The bin has a request of its own.
         let bin = on.contains(Place::Bin);
         let labels = |places: Places| {
-            let all = Place::ALL
+            Place::ALL
                 .into_iter()
-                .filter(|place| places.contains(*place));
-            all.filter_map(label_of).map(SystemLabel::id).collect()
+                .filter(|place| places.contains(*place))
+                .filter_map(|place| all.of_place(place))
+                .collect()
         };
         Self {
-            add: if bin { BTreeSet::new() } else { labels(on) },
+            add: labels(on.without(Place::Bin.into())),
             remove: labels(off),
             bin,
         }
@@ -385,6 +387,12 @@ impl GmailMailbox {
             .filter_map(|one| message_id(&one.server_id))
             .collect();
         let now = self.labels_on(&with_categories, stop).await?;
+        let moves = |send: &Send| matches!(send, Send::Move { .. });
+        let labels = if work.iter().any(|one| one.sends.iter().any(moves)) {
+            self.labels_to_move().await?
+        } else {
+            Arc::default()
+        };
         let mut pieces = Vec::with_capacity(work.len());
         for one in work {
             let id = message_id(&one.server_id);
@@ -403,9 +411,11 @@ impl GmailMailbox {
                         *status == FlagStatus::Flagged,
                     )),
                     Send::Focus(_) => Err(Sent::Refused(FailureReason::NotAllowed, None)),
-                    Send::Move { server_id, .. } => {
-                        if let Some(folder) = target(server_id) {
-                            Ok(Labelling::into(folder))
+                    Send::Move {
+                        server_id, places, ..
+                    } => {
+                        if let Some(folder) = labels.target(server_id) {
+                            Ok(Labelling::into(folder, *places, &labels))
                         } else {
                             result.folder_gone = true;
                             Err(Sent::Refused(FailureReason::FolderGone, None))
@@ -713,7 +723,8 @@ impl GmailMailbox {
             CategoryTask::ReadList => {
                 return match self.client.labels().await {
                     Ok(labels) => {
-                        let list = Labels::new(labels).categories().to_vec();
+                        let snoozed = self.known().snoozed.clone();
+                        let list = Labels::new(labels, snoozed.as_ref()).categories().to_vec();
                         Ok(CategorySent::List(list, None))
                     }
                     Err(error) => category_trouble(error),
@@ -750,7 +761,7 @@ impl GmailMailbox {
         self.known().labels = None;
         match answer {
             Ok(Some(label)) => Ok(CategorySent::Result(
-                Labels::new(vec![label])
+                Labels::new(vec![label], None)
                     .categories()
                     .first()
                     .map_or(CategoryResult::Failing, |one| {
@@ -761,11 +772,6 @@ impl GmailMailbox {
             Err(error) => category_trouble(error),
         }
     }
-}
-
-/// Folders are Gmail's own, all six.
-pub(crate) const fn change_folder() -> FolderSent {
-    FolderSent::Result(FolderResult::Refused(FailureReason::NotAllowed, None))
 }
 
 /// Nobody's mail goes to Focused or Other here.

@@ -2,6 +2,8 @@
 //! `$batch`), folders, categories and the senders of Focused and Other. Statuses and codes as in
 //! Microsoft's reference.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 use wiremock::{Request, ResponseTemplate};
 
@@ -39,6 +41,42 @@ fn gone() -> Answer {
     refused(404, "ErrorItemNotFound")
 }
 
+/// Where a message that was given whole is kept, as it came.
+const WHOLE: &str = "whole";
+
+/// A message given as MIME, in Base64: what its header says of it, and the message itself.
+fn whole_message(body: &[u8]) -> Value {
+    let whole = String::from_utf8(BASE64.decode(body).unwrap()).unwrap();
+    let (header, _) = whole.split_once("\r\n\r\n").unwrap();
+    let header = header.replace("\r\n ", " ").replace("\r\n\t", " ");
+    let line = |name: &str| {
+        header.split("\r\n").find_map(|line| {
+            let (own, value) = line.split_once(": ")?;
+            own.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    };
+    let people = |name: &str| -> Value {
+        let line = line(name).unwrap_or_default();
+        let all = line.split(',').filter(|one| !one.trim().is_empty());
+        all.map(|one| {
+            let address = one.rsplit('<').next().unwrap_or(one);
+            let address = address.trim().trim_end_matches('>');
+            json!({"emailAddress": {"name": address, "address": address}})
+        })
+        .collect()
+    };
+    json!({
+        "subject": line("subject").unwrap_or_default(),
+        "internetMessageId": line("message-id"),
+        "toRecipients": people("to"),
+        "ccRecipients": people("cc"),
+        "bccRecipients": people("bcc"),
+        "body": {"contentType": "text", "content": ""},
+        WHOLE: whole,
+    })
+}
+
 /// The parts of an address after `/me/`.
 fn segments(path: &str) -> Vec<String> {
     let me = path.strip_prefix("/me/").unwrap();
@@ -74,7 +112,15 @@ impl State {
     pub(super) fn answer_write(&mut self, request: &Request) -> ResponseTemplate {
         let method = request.method.to_string();
         let path = request.url.path().to_owned();
-        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let is_whole = request
+            .headers
+            .get("content-type")
+            .is_some_and(|kind| kind == "text/plain");
+        let body: Value = if is_whole {
+            whole_message(&request.body)
+        } else {
+            serde_json::from_slice(&request.body).unwrap_or_default()
+        };
         let path = path.strip_prefix("/v1.0").unwrap().to_owned();
         if path != "/$batch" {
             let (status, answer) = self.write(&method, &path, &body);
@@ -427,6 +473,8 @@ impl State {
                 "ccRecipients",
                 "bccRecipients",
                 "singleValueExtendedProperties",
+                "internetMessageId",
+                WHOLE,
             ] {
                 if let Some(value) = body.get(name) {
                     own.insert(name.to_owned(), value.clone());
@@ -477,12 +525,29 @@ impl State {
             .iter()
             .filter(|(_, message)| {
                 let key = message.properties.get("singleValueExtendedProperties");
-                key.and_then(|key| key[0]["value"].as_str())
-                    .is_some_and(|key| filter.contains(key))
+                let key = key.and_then(|key| key[0]["value"].as_str());
+                let name = message.properties.get("internetMessageId");
+                let name = name.and_then(Value::as_str);
+                key.into_iter().chain(name).any(|one| filter.contains(one))
             })
             .map(|(id, _)| self.message_json(id, None))
             .collect();
         json!({ "value": found })
+    }
+
+    /// The messages of a folder that were made elsewhere and given to it whole, the oldest first.
+    pub(crate) fn wholes(&self, folder: &str) -> Vec<String> {
+        let mut inside: Vec<_> = self
+            .messages
+            .values()
+            .filter(|message| message.folder == folder)
+            .collect();
+        inside.sort_by_key(|message| message.received);
+        let whole = |message: &&super::Message| {
+            let whole = message.properties.get(WHOLE)?.as_str()?;
+            Some(whole.to_owned())
+        };
+        inside.iter().filter_map(whole).collect()
     }
 
     /// The subjects and the HTML of the messages in a folder, the oldest first.

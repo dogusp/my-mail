@@ -9,7 +9,9 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{
     QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant, QVector,
 };
-use my_mail_core::{AccountId, Command, Event, FolderId, ListScope, MailCommand, MailEvent};
+use my_mail_core::{
+    AccountId, ActionEvent, Command, Event, FolderId, LabelId, ListScope, MailCommand, MailEvent,
+};
 
 use super::acting::{self, PaneRow};
 use super::commands_view::Naming;
@@ -147,7 +149,7 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 11] = [
+const ROLES: [&str; 12] = [
     "kind",
     "name",
     "provider",
@@ -159,6 +161,7 @@ const ROLES: [&str; 11] = [
     "needsSignIn",
     "current",
     "spokenName",
+    "colour",
 ];
 const FIRST_ROLE: i32 = 256;
 
@@ -194,7 +197,10 @@ impl cxx_qt::Initialize for qobject::Folders {
                 event,
                 Event::Accounts(_)
                     | Event::Mail(
-                        MailEvent::Folders(_) | MailEvent::Favourites(_) | MailEvent::Sync(_)
+                        MailEvent::Folders(_)
+                            | MailEvent::Favourites(_)
+                            | MailEvent::Sync(_)
+                            | MailEvent::Did(ActionEvent::Categories(_))
                     )
             ) {
                 return Delivery::Delivered;
@@ -360,6 +366,12 @@ impl qobject::Folders {
         self.after(effects);
     }
 
+    /// Opens a label from elsewhere: the picker, the palette.
+    pub(crate) fn show_label(mut self: Pin<&mut Self>, label: LabelId) {
+        let effects = self.as_mut().rust_mut().view.show_label(label);
+        self.after(effects);
+    }
+
     /// Opens an account's Inbox.
     pub(crate) fn go_to_account(mut self: Pin<&mut Self>, account: AccountId) {
         let effects = self.as_mut().rust_mut().view.show_account(account);
@@ -462,6 +474,7 @@ impl qobject::Folders {
             8 => QVariant::from(&row.needs_sign_in),
             9 => QVariant::from(&row.current),
             10 => text(&row.spoken_name),
+            11 => text(row.colour),
             _ => QVariant::default(),
         }
     }

@@ -4,13 +4,18 @@
 use std::collections::HashMap;
 
 use my_mail_core::Event;
-use my_mail_core::writing::{DraftId, OutboxMessage, WritingCommand, WritingEvent};
+use my_mail_core::writing::{
+    DraftId, FailureReason, OutboxMessage, OutboxState, TypedPassphrase, WritingCommand,
+    WritingEvent,
+};
 
+use super::draft_protection_view::Unlocking;
 use super::mail_data::MailData;
+use super::protection_text::WRONG_PASSPHRASE;
 use super::reading_text::clean;
 use super::row_steps::qt_index;
 use super::when::Calendar;
-use super::writing_text::{self as words, Explained};
+use super::writing_text::{self as words, AtServer, Explained};
 
 /// A row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,9 +33,15 @@ pub(crate) struct Row {
 
 /// The chosen message, and the count above the list.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is a property of its own"
+)]
 pub(crate) struct Face {
     pub(crate) count_text: String,
     pub(crate) current_row: i32,
+    /// It can become a draft again.
+    pub(crate) can_edit: bool,
     pub(crate) kind: &'static str,
     pub(crate) subject: String,
     pub(crate) sender: String,
@@ -45,6 +56,12 @@ pub(crate) struct Face {
     pub(crate) progress: f64,
     pub(crate) actions: Vec<&'static str>,
     pub(crate) action_texts: Vec<&'static str>,
+    /// The passphrase of our key is asked for; whether it is being tried, and why the last one didn't open it.
+    pub(crate) asks_passphrase: bool,
+    pub(crate) unlocking: bool,
+    /// Another one for each message and each passphrase that was used.
+    pub(crate) passphrase_piece: String,
+    pub(crate) passphrase_problem: &'static str,
 }
 
 /// What the object does after a call.
@@ -57,6 +74,9 @@ pub(crate) enum Effect {
     SignIn(my_mail_core::AccountId),
     /// It was deleted; the toast can bring it back.
     Deleted(DraftId),
+    /// Our key is to be brought in, or looked at in the settings.
+    BringIn,
+    KeySettings,
     /// How many wait and how many need the user: the folder pane and the status bar show it.
     Counts(usize, usize),
     Announce(String),
@@ -72,6 +92,9 @@ pub(crate) struct OutboxView {
     /// What was said of the chosen message last.
     said: Option<(DraftId, String)>,
     counts: (usize, usize),
+    /// The message our key is opened for, and how far that is.
+    unlocking: Option<(DraftId, Unlocking)>,
+    attempts: u32,
     effects: Vec<Effect>,
 }
 
@@ -94,6 +117,10 @@ impl OutboxView {
                 if self.message(*draft).is_some() =>
             {
                 self.texts.insert(*draft, text.clone());
+            }
+            Event::Writing(WritingEvent::UnlockedToSend { draft, is_done }) => {
+                let refused = (*draft, Unlocking::Refused);
+                self.unlocking = (!is_done).then_some(refused);
             }
             _ => {}
         }
@@ -134,9 +161,9 @@ impl OutboxView {
         };
         // Percents and seconds are not news.
         let account = self.data.name(message.account);
-        let title = words::explained_at(
+        let title = card(
+            message,
             self.data.at_server(message.account).as_ref(),
-            &message.state,
             account,
             &Calendar::system(my_mail_core::Timestamp::now()),
         )
@@ -207,14 +234,19 @@ impl OutboxView {
             return;
         };
         let (draft, account) = (message.draft, message.account);
-        let offered = words::explained(
-            &message.state,
+        let offered = card(
+            message,
+            None,
             "",
             &Calendar::system(my_mail_core::Timestamp::now()),
         )
         .actions;
-        if !matches!(action, "edit" | "delete") && !offered.iter().any(|(name, _)| *name == action)
-        {
+        let is_offered = match action {
+            "edit" => can_edit(message),
+            "delete" => true,
+            action => offered.iter().any(|(name, _)| *name == action),
+        };
+        if !is_offered {
             // Its state changed while the button was pressed: sending it now could send it twice.
             tracing::debug!("a message of the outbox that has moved on");
             return;
@@ -227,12 +259,31 @@ impl OutboxView {
             "again" => Effect::Send(WritingCommand::SendAgain { draft }),
             "sent" => Effect::Send(WritingCommand::WasSent { draft }),
             "copy" => Effect::Send(WritingCommand::CopyAgain { draft }),
+            "unlock" => return self.open_key(draft, None),
+            "bring-in" => Effect::BringIn,
+            "settings" => Effect::KeySettings,
             "without-file" => Effect::Send(WritingCommand::SendWithoutFiles {
                 draft,
                 files: message.state.named_files().to_vec(),
             }),
             _ => return,
         });
+    }
+
+    /// The passphrase of our key, for the chosen message.
+    pub(crate) fn unlock(&mut self, words: TypedPassphrase) {
+        if let Some(draft) = self.chosen {
+            self.open_key(draft, Some(words));
+        }
+    }
+
+    fn open_key(&mut self, draft: DraftId, words: Option<TypedPassphrase>) {
+        if !matches!(self.unlocking, Some((_, Unlocking::Waits))) {
+            self.unlocking = Some((draft, Unlocking::Waits));
+            self.attempts = self.attempts.wrapping_add(1);
+            self.effects
+                .push(Effect::Send(WritingCommand::UnlockToSend { draft, words }));
+        }
     }
 
     pub(crate) fn rows(&self, calendar: &Calendar) -> Vec<Row> {
@@ -276,12 +327,24 @@ impl OutboxView {
         };
         let name = self.data.name(message.account);
         let server = self.data.at_server(message.account);
-        let card: Explained = words::explained_at(server.as_ref(), &message.state, name, calendar);
+        let card = card(message, server.as_ref(), name, calendar);
         let account = self.data.account(message.account);
         let sender = account.map_or("", |account| &*account.display_name);
         let address = account.map_or("", |account| &*account.address);
+        let asks_passphrase = matches!(
+            message.state,
+            OutboxState::Failed {
+                reason: FailureReason::KeyLocked,
+                ..
+            }
+        );
+        let unlocking = self
+            .unlocking
+            .filter(|(draft, _)| *draft == message.draft)
+            .map_or(Unlocking::Nothing, |(_, how)| how);
         Face {
             count_text,
+            can_edit: can_edit(message),
             current_row: self.current().map_or(-1, qt_index),
             kind: words::outbox_state(&message.state, name, calendar).0,
             subject: subject(&message.subject),
@@ -296,8 +359,37 @@ impl OutboxView {
             progress: card.progress,
             actions: card.actions.iter().map(|(action, _)| *action).collect(),
             action_texts: card.actions.iter().map(|(_, text)| *text).collect(),
+            asks_passphrase,
+            unlocking: unlocking == Unlocking::Waits,
+            passphrase_piece: format!("{}-{}", message.draft, self.attempts),
+            passphrase_problem: if asks_passphrase && unlocking == Unlocking::Refused {
+                WRONG_PASSPHRASE
+            } else {
+                ""
+            },
         }
     }
+}
+
+/// Whether it can become a draft again. my-mail wrote a mail about a meeting by itself: what it says is what was done in the
+/// calendar, and an answer that says something else is given at the invitation.
+const fn can_edit(message: &OutboxMessage) -> bool {
+    !message.is_about_meeting
+}
+
+/// What is said above a message, and what can be done about it.
+fn card(
+    message: &OutboxMessage,
+    server: Option<&AtServer>,
+    account: &str,
+    calendar: &Calendar,
+) -> Explained {
+    let mut card = words::explained_at(server, &message.state, account, calendar);
+    if !can_edit(message) {
+        card.actions.retain(|(action, _)| *action != "edit");
+        card.has_primary &= !card.actions.is_empty();
+    }
+    card
 }
 
 fn subject(subject: &str) -> String {
@@ -312,6 +404,7 @@ impl Default for Face {
         Self {
             count_text: String::new(),
             current_row: -1,
+            can_edit: false,
             kind: "",
             subject: String::new(),
             sender: String::new(),
@@ -325,6 +418,10 @@ impl Default for Face {
             progress: -1.0,
             actions: Vec::new(),
             action_texts: Vec::new(),
+            asks_passphrase: false,
+            unlocking: false,
+            passphrase_piece: String::new(),
+            passphrase_problem: "",
         }
     }
 }

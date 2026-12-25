@@ -1,6 +1,6 @@
 //! The user guide's list of shortcuts is the one of the code.
 
-use my_mail_core::commands::{COMMANDS, Group};
+use my_mail_core::commands::{COMMANDS, Group, KeyPlace, PLACE_KEYS, place_keys};
 use my_mail_search::{Query, Term};
 
 const START: &str = "<!-- shortcuts: start -->\n";
@@ -28,6 +28,14 @@ fn list() -> String {
             text.extend(rows);
         }
     }
+    for place in KeyPlace::ALL {
+        let title = place.group().title();
+        text.extend(["\n**", title, "**\n\n| Action | Keys |\n| --- | --- |\n"]);
+        text.extend(place_keys(place).map(|one| {
+            // The rest is the same key on other keyboards.
+            format!("| {} | `{}` |\n", one.name, one.keys[0])
+        }));
+    }
     text.push('\n');
     text
 }
@@ -39,7 +47,10 @@ fn the_guide_lists_every_shortcut() {
     let (written, _) = rest.split_once(END).expect("where the list ends");
     let wanted = list();
     let with_keys = COMMANDS.iter().filter(|command| !command.keys.is_empty());
-    assert_eq!(wanted.matches("| `").count(), with_keys.count());
+    assert_eq!(
+        wanted.matches("| `").count(),
+        with_keys.count() + PLACE_KEYS.len()
+    );
     assert!(
         written == wanted,
         "docs/GUIDE.md, between the two marks, has to be:\n{wanted}"

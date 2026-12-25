@@ -50,6 +50,82 @@ QtObject {
         return keys
     }
 
+    // The core's table of what keys do in a place (`PLACE_KEYS`): the place, what is done, the keys, those of a Mac, and whether only
+    // a form hears them. crates/core/tests/shortcuts.rs fails when it is another one, and says what has to stand here.
+    readonly property var placeTable: [
+        // place keys: start
+        ["calendar", "new-event", ["Ctrl+N"], ["Ctrl+N"], false],
+        ["calendar", "new-meeting", ["Ctrl+Shift+Q"], ["Ctrl+Alt+N"], false],
+        ["calendar", "day", ["Ctrl+Alt+1"], ["Ctrl+Alt+1"], false],
+        ["calendar", "work-week", ["Ctrl+Alt+2"], ["Ctrl+Alt+2"], false],
+        ["calendar", "week", ["Ctrl+Alt+3"], ["Ctrl+Alt+3"], false],
+        ["calendar", "month", ["Ctrl+Alt+4"], ["Ctrl+Alt+4"], false],
+        ["calendar", "agenda", ["Ctrl+Alt+5"], ["Ctrl+Alt+5"], false],
+        ["calendar", "today", ["Ctrl+T", "Alt+Shift+Home"], ["Ctrl+T"], false],
+        ["calendar", "go-to-date", ["Ctrl+G"], ["Ctrl+Shift+T"], false],
+        ["calendar", "earlier", ["Ctrl+Left"], ["Ctrl+Alt+Left"], false],
+        ["calendar", "later", ["Ctrl+Right"], ["Ctrl+Alt+Right"], false],
+        ["calendar", "week-back", ["Alt+Up"], ["Ctrl+Alt+Up"], false],
+        ["calendar", "week-on", ["Alt+Down"], ["Ctrl+Alt+Down"], false],
+        ["calendar", "month-back", ["Alt+PgUp"], ["Ctrl+Alt+PgUp"], false],
+        ["calendar", "month-on", ["Alt+PgDown"], ["Ctrl+Alt+PgDown"], false],
+        ["calendar", "next-event", ["Ctrl+.", "Ctrl+>", "Ctrl+:"], ["Meta+]"], false],
+        ["calendar", "previous-event", ["Ctrl+Shift+.", "Ctrl+Shift+>", "Ctrl+Shift+:"], ["Meta+["], false],
+        ["calendar", "open-window", ["Ctrl+O"], ["Ctrl+O"], false],
+        ["calendar", "rename", ["F2"], ["F2"], false],
+        ["calendar", "delete", ["Delete"], ["Backspace", "Delete"], false],
+        ["calendar", "shorter", ["Shift+Up"], ["Shift+Up"], false],
+        ["calendar", "longer", ["Shift+Down"], ["Shift+Down"], false],
+        ["calendar", "move-earlier", ["Ctrl+Shift+Up"], ["Meta+Alt+Up"], false],
+        ["calendar", "move-later", ["Ctrl+Shift+Down"], ["Meta+Alt+Down"], false],
+        ["calendar", "move-day-back", ["Ctrl+Shift+Left"], ["Meta+Alt+Left"], false],
+        ["calendar", "move-day-on", ["Ctrl+Shift+Right"], ["Meta+Alt+Right"], false],
+        ["calendar", "move-to-calendar", ["Ctrl+Shift+V"], ["Ctrl+Shift+M"], false],
+        ["calendar", "taller", ["Ctrl++", "Ctrl+=", "Ctrl+Shift++", "Ctrl+Shift+="], ["Ctrl++", "Ctrl+=", "Ctrl+Shift++", "Ctrl+Shift+="], false],
+        ["calendar", "lower", ["Ctrl+-"], ["Ctrl+-"], false],
+        ["calendar", "send", ["Ctrl+Enter", "Alt+S"], ["Ctrl+Enter", "Alt+S"], true],
+        ["calendar", "close", ["Ctrl+W"], ["Ctrl+W"], true],
+        ["contacts", "new-contact", ["Ctrl+N"], ["Ctrl+N"], false],
+        ["contacts", "write", ["Ctrl+R"], ["Ctrl+R"], false],
+        ["contacts", "edit", ["F2"], ["F2"], false],
+        ["contacts", "delete", ["Delete"], ["Backspace", "Delete"], false],
+        ["contacts", "save", ["Ctrl+S"], ["Ctrl+S"], true],
+        ["rules", "up", ["Alt+Up"], ["Alt+Up"], false],
+        ["rules", "down", ["Alt+Down"], ["Alt+Down"], false],
+        ["rules", "switch", ["Space"], ["Space"], false],
+        ["rules", "edit", ["Enter"], ["Enter"], false],
+        ["rules", "delete", ["Delete"], ["Backspace", "Delete"], false],
+        ["rules", "save", ["Ctrl+S"], ["Ctrl+S"], true],
+        // place keys: end
+    ]
+    readonly property var keyNumbers: ({
+        "Backspace": Qt.Key_Backspace, "Delete": Qt.Key_Delete, "Enter": Qt.Key_Return, "Space": Qt.Key_Space, "Home": Qt.Key_Home,
+        "Left": Qt.Key_Left, "Up": Qt.Key_Up, "Right": Qt.Key_Right, "Down": Qt.Key_Down, "PgUp": Qt.Key_PageUp,
+        "PgDown": Qt.Key_PageDown, "F2": Qt.Key_F2
+    })
+    readonly property var heldNumbers: ({
+        "Shift": Qt.ShiftModifier, "Ctrl": Qt.ControlModifier, "Alt": Qt.AltModifier, "Meta": Qt.MetaModifier
+    })
+    function keysAt(row: var): var {
+        return system === "macos" ? row[3] : row[2]
+    }
+    function placeAction(place: string, key: int, modifiers: int): string {
+        const pressed = key === Qt.Key_Enter ? Qt.Key_Return : key
+        const isIt = keys => {
+            // The key itself can be a plus.
+            const at = keys.lastIndexOf("+", keys.length - 2)
+            const name = keys.slice(at + 1)
+            const held = at < 0 ? [] : keys.slice(0, at).split("+")
+            return (keyNumbers[name] ?? name.charCodeAt(0)) === pressed
+                && held.reduce((all, one) => all | heldNumbers[one], 0) === (modifiers & ~Qt.KeypadModifier)
+        }
+        return placeTable.find(row => row[0] === place && !row[4] && keysAt(row).some(isIt))?.[1] ?? ""
+    }
+    function placeKey(place: string, action: string): string {
+        const row = placeTable.find(row => row[0] === place && row[1] === action)
+        return row ? keysAt(row)[0] : ""
+    }
+
     // The focus reports the window sends (the real object logs them).
     property var focusReports: []
     function focusMoved(item: string, kind: string) {

@@ -35,7 +35,7 @@ pub enum AccountKind {
 /// The mail servers of Google, which an account with an app password is reached at.
 const GOOGLE_SERVERS: [&str; 2] = ["imap.gmail.com", "imap.googlemail.com"];
 /// The domains whose addresses Google gives to anybody. Every other one at Google is an organisation's.
-const GMAIL_DOMAINS: [&str; 2] = ["gmail.com", "googlemail.com"];
+pub(crate) const GMAIL_DOMAINS: [&str; 2] = ["gmail.com", "googlemail.com"];
 
 impl AccountKind {
     /// The kind of the accounts of `tenant`: personal for Microsoft's directory of personal
@@ -87,16 +87,17 @@ impl AccountKind {
         matches!(self, Self::WorkOrSchool | Self::Personal)
     }
 
-    /// Whether what the user sorts mail by is called a label there, not a category (DESIGN §3.36).
-    #[must_use]
-    pub const fn has_labels(self) -> bool {
-        matches!(self, Self::Gmail | Self::GoogleWorkspace)
-    }
-
     /// Whether my-mail can have the server answer while the user is away: at Microsoft so far.
     #[must_use]
     pub const fn has_automatic_replies(self) -> bool {
         self.is_microsoft()
+    }
+
+    /// Whether a colleague's calendar can be opened by their address: at Microsoft's work and school accounts. Google's come into the
+    /// account's list by themselves, and at a server of one's own nobody can say whose are there.
+    #[must_use]
+    pub const fn opens_shared_calendars(self) -> bool {
+        matches!(self, Self::WorkOrSchool)
     }
 }
 
@@ -455,10 +456,13 @@ mod tests {
             let address: EmailAddress = address.parse().unwrap();
             assert_eq!(AccountKind::of(&identity, &address), kind, "{address}");
             assert!(!kind.is_microsoft() && !kind.has_automatic_replies());
+            assert!(!kind.opens_shared_calendars(), "{address}");
         }
         for kind in [K::Personal, K::WorkOrSchool] {
             assert!(kind.is_microsoft() && kind.has_automatic_replies());
         }
+        assert!(K::WorkOrSchool.opens_shared_calendars());
+        assert!(!K::Personal.opens_shared_calendars());
         assert_eq!(K::Gmail.word(), K::Personal.word());
         assert_eq!(K::GoogleWorkspace.word(), K::WorkOrSchool.word());
         assert_eq!(K::MailServer.word(), None);

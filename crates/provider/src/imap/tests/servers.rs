@@ -158,6 +158,7 @@ async fn what_the_user_does_is_done() {
             Send::Move {
                 folder: FolderId::from_raw(1).unwrap(),
                 server_id: target.clone(),
+                places: None,
             },
         ],
     };
@@ -189,6 +190,7 @@ async fn what_the_user_does_is_done() {
             folder: from.clone(),
             bin: Some(from.clone()),
         }],
+        facts: None,
     };
     let deleted = mine.delete_forever(vec![deletion]).await;
     if mine.capabilities().delete_forever {
@@ -426,6 +428,7 @@ async fn a_change_of_a_message_that_just_went_is_not_said_to_be_done() {
     let to = |name: &str| Send::Move {
         folder: FolderId::from_raw(1).unwrap(),
         server_id: holder.token(name),
+        places: None,
     };
     let act = async |message: &RemoteMessage, send: Send| {
         let work = MessageWork {

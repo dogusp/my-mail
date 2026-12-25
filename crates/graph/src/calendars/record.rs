@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use my_mail_model::Timestamp;
+use my_mail_model::{Timestamp, address_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -305,14 +305,12 @@ impl EventRecord {
     #[must_use]
     pub fn has_people(&self) -> bool {
         let organizer = self.event.organizer.as_ref();
+        let organizer = organizer.map(|organizer| address_key(&organizer.address));
         self.unread_people > 0
-            || self.people.iter().any(|person| {
-                organizer.is_none_or(|organizer| {
-                    !organizer
-                        .address
-                        .eq_ignore_ascii_case(&person.mailbox.address)
-                })
-            })
+            || self
+                .people
+                .iter()
+                .any(|person| organizer.as_ref() != Some(&address_key(&person.mailbox.address)))
     }
 
     /// Whether changing or deleting it is up to the user. Of somebody else's meeting, what is the user's own can
@@ -426,7 +424,7 @@ impl EventRecord {
                 .iter()
                 .map(|person| {
                     (
-                        person.mailbox.address.to_lowercase(),
+                        address_key(&person.mailbox.address),
                         person.kind.graph_name(),
                     )
                 })
@@ -724,6 +722,15 @@ mod tests {
         alone["attendees"] = json!([person("jonas", "required", "none")]);
         assert!(record(&alone).has_people());
         assert!(!record(&json!({})).has_people());
+        let at = |address: &str| json!({"emailAddress": {"address": address}});
+        let one = record(&json!({
+            "organizer": at("me@m\u{fc}nchen.example"), "attendees": [at("me@xn--mnchen-3ya.example")]
+        }));
+        assert!(!one.has_people());
+        let two = record(&json!({
+            "organizer": at("me@m\u{fc}nchen.example"), "attendees": [at("me@munchen.example")]
+        }));
+        assert!(two.has_people());
     }
 
     #[test]
@@ -949,6 +956,14 @@ mod tests {
             person("jonas", "required", "accepted")
         ]);
         assert!(!before.was_changed_in(&record(&answered)));
+        let at = |domain: &str| {
+            let mut person = person("jonas", "required", "none");
+            person["emailAddress"]["address"] = json!(format!("jonas@{domain}"));
+            with("attendees", json!([person]))
+        };
+        let (written, sent) = (at("m\u{fc}nchen.example"), at("xn--mnchen-3ya.example"));
+        assert!(!written.was_changed_in(&sent));
+        assert!(written.was_changed_in(&at("munchen.example")));
         for (name, value) in [
             ("subject", json!("Another")),
             (

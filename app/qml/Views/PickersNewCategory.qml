@@ -3,7 +3,8 @@ import MyMail
 
 // A new category (DESIGN §3.13): its name, one of Outlook's 25 colours, whose name stands over
 // them, and "Create and add" (or "Create", from the management dialog). The core (`CategoryPicker`)
-// proposes the name and the colour, and says what is wrong with a name.
+// proposes the name and the colour, and says what is wrong with a name. A label can go in another one:
+// "Inside" opens the labels in the place of the page (§3.36).
 Column {
     id: page
 
@@ -11,18 +12,57 @@ Column {
     // The step has one before it to go back to.
     property bool canGoBack: true
     readonly property alias nameInput: nameField.input
+    // Where a new label goes is being chosen.
+    property bool choosingPlace: false
 
     signal backRequested()
     signal cancelled()
 
     function start() {
+        choosingPlace = false
         nameField.text = picker.newName
+    }
+
+    // The name stays as it was typed.
+    function leavePlaces() {
+        choosingPlace = false
+        nameField.input.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    // One step back at a time.
+    Keys.onEscapePressed: (event) => {
+        event.accepted = choosingPlace
+        if (choosingPlace)
+            leavePlaces()
     }
 
     spacing: Theme.space14
 
     PickersHeader {
-        visible: page.canGoBack
+        visible: page.choosingPlace
+        width: parent.width
+        title: "Inside"
+        onBackRequested: page.leavePlaces()
+    }
+
+    PickersLabels {
+        id: places
+
+        objectName: "newLabelPlaces"
+        visible: page.choosingPlace
+        width: parent.width
+        name: "Inside"
+        rows: page.picker.places
+        emptyText: page.picker.placesEmpty
+        onSearched: (text) => page.picker.findPlace(text)
+        onChosen: (row) => {
+            page.picker.choosePlace(row)
+            page.leavePlaces()
+        }
+    }
+
+    PickersHeader {
+        visible: page.canGoBack && !page.choosingPlace
         width: parent.width
         title: page.picker.labels ? "New label" : "New category"
         onBackRequested: page.backRequested()
@@ -30,7 +70,7 @@ Column {
 
     Label {
         objectName: "newCategoryTitle"
-        visible: !page.canGoBack
+        visible: !page.canGoBack && !page.choosingPlace
         width: parent.width
         textStyle: Label.Base
         weight: Theme.weightSemiBold
@@ -42,13 +82,29 @@ Column {
         id: nameField
 
         objectName: "newCategoryName"
+        visible: !page.choosingPlace
         width: parent.width
         label: "Name"
         problem: page.picker.problem
         onAccepted: page.picker.create(text)
     }
 
+    SelectField {
+        objectName: "newLabelPlace"
+        visible: page.picker.labels && !page.choosingPlace
+        width: parent.width
+        label: "Inside"
+        iconName: "tag"
+        value: page.picker.newPlace
+        onOpenRequested: {
+            page.choosingPlace = true
+            places.start()
+            places.field.forceActiveFocus(Qt.TabFocusReason)
+        }
+    }
+
     Column {
+        visible: !page.choosingPlace
         width: parent.width
         spacing: Theme.space6
 
@@ -69,6 +125,8 @@ Column {
         }
 
         Label {
+            // At Gmail they are no categories of Outlook.
+            visible: !page.picker.labels
             width: parent.width
             topPadding: Theme.space8
             textStyle: Label.Sm
@@ -79,6 +137,7 @@ Column {
     }
 
     PickersButtons {
+        visible: !page.choosingPlace
         width: parent.width
         actionText: page.picker.createActionText
         onCancelled: page.cancelled()

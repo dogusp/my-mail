@@ -10,19 +10,25 @@ import MyMail
 FocusScope {
     id: view
 
-    // The core's `EventForm`, with `EventRepeat`, `FreeTimes`, the day pickers and the zones.
+    // The core's `EventDraft`, with `EventRepeat`, the day pickers (the first day, the last, and the last of a series) and the zones.
     required property var form
     required property var repeat
-    required property var freeTimes
     required property var startDay
     required property var endDay
+    required property var untilDay
+    // `FreeTimes`; without it nothing of "When everybody can" is there.
+    property var freeTimes: null
     required property var zones
-    // `Recipients` of the people and of the optional ones, `Suggestions`, `DraftFiles`, and the words as a `Draft` has them.
+    // `EventGuests` of the people and of the optional ones, and the words as a `Draft` has them.
     required property var people
     required property var optionalPeople
-    required property var suggestions
-    required property var files
     required property var words
+    // `EventSuggestions` and `EventDraftFiles`; without them nobody is suggested, and nothing can be attached.
+    property var suggestions: null
+    property var files: null
+
+    readonly property bool hasTimes: freeTimes !== null
+    readonly property bool attaches: files !== null && form.attaches
 
     readonly property bool wide: steps.firstShown && steps.secondShown
     readonly property bool roomy: body.width >= Theme.composeLabelsMinWidth
@@ -56,12 +62,17 @@ FocusScope {
         settle()
         form.send()
     }
+    // What is thrown away can be brought back: all of what was typed.
+    function discard() {
+        settle()
+        form.discard()
+    }
     function find() {
         startFinding("")
         steps.open(findButton, Qt.TabFocusReason)
     }
     function startFinding(chosen: string) {
-        if (finding)
+        if (finding || !hasTimes)
             return
         freeTimes.begin()
         foundWith = chosen
@@ -80,17 +91,20 @@ FocusScope {
             freeTimes.use()
         finding = false
         if (!steps.back(Qt.TabFocusReason))
-            times.focusTimes(Qt.TabFocusReason)
+            focusTimes(Qt.TabFocusReason)
+    }
+    function focusTimes(reason: int) {
+        (times.item as EventFreeTimes)?.focusTimes(reason)
     }
 
     // The form, and the times beside it or in its place (§3.44).
     PaneSteps {
         id: steps
 
-        narrow: view.width < Theme.scaled(Theme.onePaneBelow)
+        narrow: !view.hasTimes || view.width < Theme.scaled(Theme.onePaneBelow)
         area: view
         secondPart: page
-        onSecondEntered: (reason) => times.focusTimes(reason)
+        onSecondEntered: (reason) => view.focusTimes(reason)
         onFirstEntered: (reason) => findButton.forceActiveFocus(reason)
         onOpenedChanged: {
             if (opened)
@@ -106,7 +120,7 @@ FocusScope {
         if (!activeFocus || (item.visible && item !== view && item !== page))
             return
         if (steps.secondShown)
-            times.focusTimes(Qt.OtherFocusReason)
+            focusTimes(Qt.OtherFocusReason)
         else
             title.forceActiveFocus(Qt.OtherFocusReason)
     }
@@ -116,11 +130,23 @@ FocusScope {
         target: view.form
 
         function onProblemRaised() {
+            if (view.form.problemField === "files") {
+                (tray.item as EventFiles)?.focusWrong()
+                return
+            }
             const field = { when: start.input, until: end.input, calendar: calendars, people: peopleField.input }[view.form.problemField]
             field?.forceActiveFocus(Qt.OtherFocusReason)
         }
         function onAnnouncement(text: string) {
             view.Accessible.announce(text)
+        }
+        // What was typed while it waited goes along.
+        function onFilesAttached(sends: bool) {
+            view.settle()
+            if (sends)
+                view.form.send()
+            else
+                view.form.close()
         }
         function onHeldChanged() {
             if (view.form.held)
@@ -186,7 +212,9 @@ FocusScope {
         width: parent.width
         height: implicitHeight
         form: view.form
+        attaches: view.attaches
         onSendRequested: view.send()
+        onDiscardRequested: view.discard()
 
         Line {
             anchors.bottom: parent.bottom
@@ -246,7 +274,10 @@ FocusScope {
                     y: Theme.space12
                     width: parent.width - 2 * x
                     notice: view.form.notice
-                    onChosen: (id) => view.form.act(id)
+                    onChosen: (id) => {
+                        view.settle()
+                        view.form.act(id)
+                    }
                 }
             }
 
@@ -260,7 +291,8 @@ FocusScope {
                     inset: 0
                     width: Math.min(implicitWidth, parent.width)
                     source: view.form
-                    enabled: !view.form.held && !view.form.ownPart && view.form.calendarNote.length === 0
+                    // With one there is nothing to choose.
+                    enabled: !view.fixed && view.form.calendarNote.length === 0 && view.form.calendars.length > 1
                     invalid: view.form.problemField === "calendar"
                     problem: view.form.calendarNote
                 }
@@ -331,11 +363,12 @@ FocusScope {
                 fieldName: "people"
                 recipients: view.people
                 suggestions: view.suggestions
-                readOnly: view.fixed
+                readOnly: view.fixed || view.form.peopleFixed
+                note: view.form.peopleNote
                 problem: view.form.problemField === "people" ? view.form.problemText : ""
                 trailing: ToolbarButton {
                     objectName: "formShowOptional"
-                    visible: !view.form.optionalShown && !view.fixed
+                    visible: !view.form.optionalShown && !view.fixed && !view.form.peopleFixed
                     text: "Optional"
                     onClicked: {
                         view.form.showOptional()
@@ -346,6 +379,19 @@ FocusScope {
                 Line {
                     anchors.bottom: parent.bottom
                 }
+            }
+            Label {
+                objectName: "formPeopleNote"
+                visible: text.length > 0
+                // Under the names.
+                x: Theme.space16 + view.labelWidth + Theme.space8
+                width: parent.width - x - Theme.space12
+                topPadding: Theme.space4
+                bottomPadding: Theme.space8
+                textStyle: Label.Sm
+                tone: Label.Muted
+                text: view.form.peopleNote
+                wrapMode: Text.Wrap
             }
             RecipientField {
                 id: optionalField
@@ -358,7 +404,7 @@ FocusScope {
                 fieldName: "optional"
                 recipients: view.optionalPeople
                 suggestions: view.suggestions
-                readOnly: view.fixed
+                readOnly: view.fixed || view.form.peopleFixed
 
                 Line {
                     anchors.bottom: parent.bottom
@@ -546,12 +592,12 @@ FocusScope {
                 // In place of the panel.
                 Flow {
                     objectName: "formFree"
-                    visible: !view.wide
+                    visible: view.hasTimes && !view.wide
                     width: parent.width
                     spacing: Theme.space8
 
                     Icon {
-                        visible: view.freeTimes.shortText.length > 0 && view.freeTimes.shortGood
+                        visible: freeLine.visible && (view.freeTimes?.shortGood ?? false)
                         height: Theme.controlSm
                         glyph: "check"
                         color: Theme.positive
@@ -565,8 +611,8 @@ FocusScope {
                         height: Math.max(implicitHeight, Theme.controlSm)
                         verticalAlignment: Text.AlignVCenter
                         textStyle: Label.Md
-                        tone: view.freeTimes.shortGood ? Label.Positive : Label.Soft
-                        text: view.freeTimes.shortText
+                        tone: view.freeTimes?.shortGood ?? false ? Label.Positive : Label.Soft
+                        text: view.freeTimes?.shortText ?? ""
                         wrapMode: Text.Wrap
                     }
                     TextMetrics {
@@ -581,7 +627,7 @@ FocusScope {
                         objectName: "formFind"
                         small: true
                         strong: true
-                        text: view.freeTimes.openText
+                        text: view.freeTimes?.openText ?? ""
                         enabled: !view.fixed
                         onClicked: view.find()
                     }
@@ -647,7 +693,7 @@ FocusScope {
                         x: freeIcon.width + Theme.space6
                         anchors.verticalCenter: parent.verticalCenter
                         textStyle: Label.Md
-                        tone: view.form.placeGood ? Label.Positive : Label.Soft
+                        tone: view.form.placeGood ? Label.Positive : Label.Warning
                         text: view.form.placeNote
                     }
                 }
@@ -663,7 +709,7 @@ FocusScope {
                     text: view.roomy ? view.form.categoryText : ""
                     spokenName: "Category: " + view.form.categoryText
                     leftPadding: Theme.space10 + (dot.visible ? dot.width : tag.width) + (view.roomy ? Theme.space8 : 0)
-                    enabled: !view.form.held
+                    enabled: !view.form.held && view.form.categories.length > 0
                     choices: view.form.categories
                     onPicked: (index) => view.form.chooseCategory(index)
 
@@ -690,7 +736,7 @@ FocusScope {
                     leftPadding: 0
                     name: "Shows as"
                     text: view.form.showsAsText
-                    enabled: !view.form.held
+                    enabled: !view.form.held && view.form.showsAs.length > 0
                     choices: view.form.showsAs
                     onPicked: (index) => view.form.chooseShowsAs(index)
                 }
@@ -736,17 +782,21 @@ FocusScope {
         }
     }
 
-    EventFiles {
+    Loader {
         id: tray
 
-        objectName: "formFiles"
-        visible: steps.firstShown && files.count > 0
+        active: view.files !== null
+        visible: steps.firstShown
         width: body.width
         anchors.bottom: parent.bottom
-        files: view.files
-        room: view.height
-        narrow: !view.roomy
-        onEmptied: writing.focusText(Qt.OtherFocusReason)
+        sourceComponent: EventFiles {
+            objectName: "formFiles"
+            visible: steps.firstShown && files.count > 0
+            files: view.files
+            room: view.height
+            narrow: !view.roomy
+            onEmptied: writing.focusText(Qt.OtherFocusReason)
+        }
     }
 
     // --- When everybody can ---
@@ -813,16 +863,19 @@ FocusScope {
                 anchors.bottom: parent.bottom
             }
         }
-        EventFreeTimes {
+        Loader {
             id: times
 
-            objectName: "formFreeTimes"
+            active: view.hasTimes
             anchors.top: pageBar.bottom
             anchors.bottom: pageFoot.top
             width: parent.width
-            titled: view.wide
-            times: view.freeTimes
-            enabled: !view.fixed
+            sourceComponent: EventFreeTimes {
+                objectName: "formFreeTimes"
+                titled: view.wide
+                times: view.freeTimes
+                enabled: !view.fixed
+            }
         }
         Item {
             id: pageFoot
@@ -852,7 +905,7 @@ FocusScope {
                 anchors.verticalCenter: parent.verticalCenter
                 textStyle: Label.Md
                 tone: Label.Muted
-                text: view.freeTimes.chosenText
+                text: view.freeTimes?.chosenText ?? ""
                 elide: Text.ElideRight
             }
         }
@@ -906,6 +959,7 @@ FocusScope {
         id: repeatPanel
 
         repeat: view.repeat
+        untilDay: view.untilDay
     }
 
     // As in the writing window, before a button or a field can take them; a panel or a menu that is open has the keys itself.
@@ -918,11 +972,12 @@ FocusScope {
     }
     Key {
         sequence: "Ctrl+Shift+A"
-        onActivated: if (!view.form.ownPart) view.form.attachFiles()
+        onActivated: if (view.attaches) view.form.attachFiles()
     }
     Key {
+        enabled: view.activeFocus && view.form.canDiscard && steps.firstShown
         sequence: "Ctrl+Shift+D"
-        onActivated: view.form.discard()
+        onActivated: view.discard()
     }
 
     Accessible.role: Accessible.Pane

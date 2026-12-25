@@ -8,12 +8,13 @@ use std::fmt;
 use std::path::PathBuf;
 
 use my_mail_discover::{Address, AddressProblem, Help, Problem, Server, Side, Trouble, split_host};
-use my_mail_model::{AccountId, Encryption};
+use my_mail_model::{AccountId, DavServer, DavServers, Encryption};
 use my_mail_net::{Fingerprint, Host};
 use my_mail_store::Losses;
+use secrecy::zeroize::Zeroize as _;
 use secrecy::{ExposeSecret as _, SecretString};
 
-use super::view::{AccountSummary, LocalProblem, ParentWindow};
+use super::view::{AccountSummary, LocalProblem, ParentWindow, SignInAttempt};
 
 /// A password on its way from its field to the core. It is wiped from memory when it is dropped.
 #[derive(Clone)]
@@ -22,8 +23,11 @@ pub struct TypedPassword(SecretString);
 impl TypedPassword {
     /// What stands in the field.
     #[must_use]
-    pub fn new(text: String) -> Self {
-        Self(text.into())
+    pub fn new(mut text: String) -> Self {
+        // Copied into memory of just its size: making `text` itself smaller could leave a copy behind that nobody wipes.
+        let password = Self(SecretString::from(text.as_str()));
+        text.zeroize();
+        password
     }
 
     pub(crate) fn into_secret(self) -> SecretString {
@@ -67,6 +71,8 @@ impl fmt::Debug for TypedPassword {
 pub enum AddingCommand {
     /// "Continue" under the address. Replaces whatever sign-in is in progress.
     Start {
+        /// The number of the sign-in it becomes when the address is one of Microsoft's: a new one.
+        attempt: SignInAttempt,
         /// What was typed.
         address: String,
         /// The window the browser is opened for, if it comes to that.
@@ -83,6 +89,16 @@ pub enum AddingCommand {
         /// The account.
         account: AccountId,
     },
+    /// "Set it up…" on an account at Gmail that has an app password: its mail stays, and it gets the user's own Google client.
+    SetUpOwnClient {
+        /// The account.
+        account: AccountId,
+        /// What the user has said yes to losing sight of. Where the account has other servers than these, nothing begins:
+        /// [`AddingState::OthersLeave`].
+        agreed: Leaving,
+    },
+    /// "Set it up anyway…", after [`AddingState::OthersLeave`].
+    SetUpAnyway,
     /// "Change anyway", after [`AddingState::WouldLose`].
     ChangeAnyway,
     /// "With an app password", then "Continue".
@@ -148,6 +164,8 @@ impl fmt::Debug for AddingCommand {
             Self::Start { .. } => "Start",
             Self::NewPassword { .. } => "NewPassword",
             Self::ChangeServers { .. } => "ChangeServers",
+            Self::SetUpOwnClient { .. } => "SetUpOwnClient",
+            Self::SetUpAnyway => "SetUpAnyway",
             Self::ChangeAnyway => "ChangeAnyway",
             Self::UseAppPassword => "UseAppPassword",
             Self::UseOwnClient => "UseOwnClient",
@@ -273,6 +291,57 @@ impl ServerName {
 impl fmt::Debug for ServerName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ServerName([hidden])")
+    }
+}
+
+/// The servers of the user's own that an account's calendars and contacts come from. They leave the account when it gets the user's own Google
+/// client, as Google has its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Leaving {
+    /// Where the calendars are, if they are at one.
+    pub calendars: Option<ServerName>,
+    /// Where the contacts are.
+    pub contacts: Option<ServerName>,
+    /// How many stars of these contacts are only on this computer: they go with them.
+    pub stars: u32,
+}
+
+impl Leaving {
+    /// With so many `stars` that are only on this computer.
+    pub(crate) fn of(servers: &DavServers, stars: u32) -> Self {
+        let name = |server: &DavServer| {
+            let url = url::Url::parse(server.address()).ok();
+            let host = url.and_then(|url| Host::new(url.host_str()?).ok());
+            host.map_or_else(
+                // Something is there all the same.
+                || ServerName {
+                    before: String::new(),
+                    domain: server.address().to_owned(),
+                },
+                |host| ServerName::of_host(&host),
+            )
+        };
+        Self {
+            calendars: servers.calendars.as_ref().map(name),
+            contacts: servers.contacts.as_ref().map(name),
+            stars: if servers.contacts.is_some() { stars } else { 0 },
+        }
+    }
+
+    /// Whether nothing leaves.
+    #[must_use]
+    pub const fn is_nothing(&self) -> bool {
+        self.calendars.is_none() && self.contacts.is_none()
+    }
+
+    /// Whether who agreed to this has agreed to `other` too.
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        let covers = |agreed: &Option<ServerName>, there: &Option<ServerName>| {
+            there.is_none() || agreed == there
+        };
+        covers(&self.calendars, &other.calendars)
+            && covers(&self.contacts, &other.contacts)
+            && self.stars >= other.stars
     }
 }
 
@@ -451,6 +520,11 @@ pub enum GoogleProblem {
         /// The account it was for.
         expected: AccountSummary,
     },
+    /// The account keeps its app password for now ([`AddingCommand::SetUpOwnClient`]): a mail may be on its way, or a change is, and only the
+    /// old way in can tell. Nothing was changed; [`AddingCommand::TryAgain`] goes on with the same sign-in.
+    NotYet,
+    /// The same, as a change to the account's calendars or contacts has not reached the server of the user's own that they are at.
+    NotYetAt(ServerName),
     /// Anything else.
     Other {
         /// For "Details".
@@ -621,6 +695,9 @@ pub enum AddingState {
         /// How much of what.
         losses: Losses,
     },
+    /// The account is to get the user's own Google client, and these servers would leave it with that. Nothing was changed;
+    /// [`AddingCommand::SetUpAnyway`] goes on.
+    OthersLeave(Leaving),
     /// The account was removed meanwhile.
     AccountGone,
     /// This computer's list of trusted certificates could not be read, so no server can be trusted. Nothing was asked.
@@ -668,6 +745,7 @@ impl AddingState {
             Self::Renewed { .. } => "Renewed",
             Self::ServersChanged { .. } => "ServersChanged",
             Self::WouldLose { .. } => "WouldLose",
+            Self::OthersLeave(_) => "OthersLeave",
             Self::AccountGone => "AccountGone",
             Self::NoCertificates { .. } => "NoCertificates",
             Self::Local { .. } => "Local",

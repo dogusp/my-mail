@@ -24,6 +24,9 @@ Flow {
         return null
     }
 
+    // Its hold: some of these answer an invitation or ask somebody for something.
+    readonly property KeyHold firstHold: (first as Button)?.hold ?? (first as TextButton)?.hold ?? null
+
     // Copying says so on its button for a moment.
     property string copied
 
@@ -60,6 +63,8 @@ Flow {
                 id: button
 
                 Button {
+                    id: control
+
                     objectName: "action-" + place.modelData.id
                     // As wide with either word, so nothing moves.
                     implicitWidth: Math.ceil(Math.max(implicitContentWidth, whole.advanceWidth + 1)) + leftPadding + rightPadding
@@ -71,6 +76,11 @@ Flow {
                     onClicked: row.press(place.modelData.id, this, visualFocus)
                     Accessible.description: place.modelData.note ?? ""
 
+                    ToolTip {
+                        objectName: "tip-" + place.modelData.id
+                        visible: text.length > 0 && (control.hovered || control.visualFocus)
+                        text: place.modelData.note ?? ""
+                    }
                     TextMetrics {
                         id: whole
 

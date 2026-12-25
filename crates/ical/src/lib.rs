@@ -35,6 +35,7 @@ mod content;
 mod error;
 mod event;
 mod free_busy;
+mod gather;
 mod itip;
 mod links;
 mod meeting;
@@ -56,6 +57,7 @@ pub use content::{Component, Document, MAX_BYTES, MAX_DEPTH, MAX_PIECES, Paramet
 pub use error::ReadError;
 pub use event::{Attachment, Class, Event, Occurrence, Repeats, ShowAs, Status};
 pub use free_busy::{Busy, FreeBusy, free_busy, free_busy_request};
+pub use gather::Gathering;
 pub use itip::{
     Claim, Delegate, Differences, FromAttendee, Ignored, InMail, Known, Message, Method, Parties,
     SentBy, Unlike, Update, Verdict,

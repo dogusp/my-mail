@@ -11,6 +11,11 @@
 //! **Comparing flags** is for servers that do not say which changed: the newest five hundred at every look, all of them once
 //! an hour, and what is the same as last time is not told.
 //!
+//! **A Gmail account whose labels are followed** is one mailbox: the three folders that hold every message once are read as any folder is, one
+//! after the other, and the cursor has a part for each. Of a message that came from one into another, both tell. Where a message is and
+//! its labels come with its flags. Google does not say whether a label counts as a change (`CONDSTORE`), so the newest messages are compared once an
+//! hour all the same.
+//!
 //! **A message marked as deleted is not there.** Without `UIDPLUS` it stays in its folder for ever after it was moved, and the user
 //! did take it away.
 
@@ -19,14 +24,15 @@ use std::hash::RandomState;
 use std::time::Duration;
 
 use my_mail_imap::{
-    Connection, FolderCheck, FolderRef, ImapError, KnownFolder, MessageFlags, MessageRecord,
-    SyncLevel, Uid, UidSet, UidValidity,
+    Connection, FolderCheck, FolderRef, GmailData, ImapError, KnownFolder, MessageFlags,
+    MessageRecord, SyncLevel, Uid, UidSet, UidValidity,
 };
 use my_mail_model::{DeltaCursor, MessagePatch, ServerId};
 use tokio::time::Instant;
 
-use super::cursor::{KnownUids, Position, Previews};
+use super::cursor::{KnownUids, MAX_BYTES, Position, Previews};
 use super::ids::message_id;
+use super::labelled::Labelled;
 use super::{ImapMailbox, NAME, map, preview, validity_of};
 use crate::error::ProviderError;
 use crate::sync::{MessageNews, NewsPage};
@@ -50,6 +56,11 @@ const COMPARE_EVERY: Duration = Duration::from_hours(1);
 const MOST_REMOVED: u64 = 500_000;
 /// What a folder that holds no messages has for a cursor.
 const NOTHING: &str = "none";
+/// The first word of the cursor of a whole mailbox, to tell another form of a later version.
+const MAILBOX: &str = "gl1";
+/// How many bytes the position has in each of the folders that hold a mailbox: All Mail, Spam and the bin. Together their text stays below the store's
+/// limit for a cursor.
+const ROOMS: [usize; 3] = [9_000, 1_400, 1_400];
 
 /// What is remembered of a folder beside its cursor.
 pub(super) struct Memory {
@@ -77,8 +88,13 @@ impl Memory {
     }
 
     /// Notes the flags; whether they are others than those told before.
-    fn is_news(&mut self, uid: Uid, flags: &my_mail_imap::Flags) -> bool {
-        let digest = map::flags_digest(&self.hasher, flags);
+    fn is_news(
+        &mut self,
+        uid: Uid,
+        flags: &my_mail_imap::Flags,
+        labels: Option<&GmailData>,
+    ) -> bool {
+        let digest = map::flags_digest(&self.hasher, flags, labels);
         self.flags.insert(uid, digest) != Some(digest)
     }
 }
@@ -88,6 +104,8 @@ struct Making<'a> {
     folder: &'a ServerId,
     at: FolderRef<'a>,
     memory: Memory,
+    /// The labels, where they are followed.
+    labelled: Option<&'a Labelled>,
     /// Whether the flags have to be remembered.
     remembers: bool,
     news: Vec<MessageNews>,
@@ -106,6 +124,11 @@ impl Making<'_> {
         }
     }
 
+    /// The labels of a message, as far as they are followed.
+    fn labels<'g>(&self, gmail: Option<&'g GmailData>) -> Option<&'g GmailData> {
+        gmail.filter(|_| self.labelled.is_some())
+    }
+
     fn part(&mut self, uid: Uid, patch: MessagePatch) {
         self.news.push(MessageNews::Part {
             id: self.id(uid),
@@ -116,14 +139,20 @@ impl Making<'_> {
 
     fn flags(&mut self, found: &[MessageFlags], always: bool) {
         for one in found {
-            let is_news = !self.remembers || self.memory.is_news(one.uid, &one.flags);
+            let labels = self.labels(one.gmail.as_ref());
+            let is_news = !self.remembers || self.memory.is_news(one.uid, &one.flags, labels);
             if !(is_news || always) {
                 continue;
             }
             if one.flags.deleted {
                 self.news.push(MessageNews::Removed(self.id(one.uid)));
             } else {
-                self.part(one.uid, map::flags_patch(&one.flags));
+                let (patch, place) = map::flags_news(self.labelled, self.folder, one);
+                self.news.push(MessageNews::Part {
+                    id: self.id(one.uid),
+                    patch: Box::new(patch),
+                    place,
+                });
             }
         }
     }
@@ -145,18 +174,19 @@ impl Making<'_> {
         // The newest first, as they are read.
         for record in records.iter().rev() {
             if self.remembers {
-                self.memory.is_news(record.uid, &record.flags);
+                let labels = self.labels(record.gmail.as_ref());
+                self.memory.is_news(record.uid, &record.flags, labels);
             }
-            self.news.push(if record.flags.deleted {
-                MessageNews::Removed(self.id(record.uid))
-            } else {
-                MessageNews::Whole(Box::new(map::placed(
-                    self.folder,
-                    self.at.validity,
-                    record,
-                    words.get(&record.uid),
-                )))
-            });
+            if record.flags.deleted {
+                self.news.push(MessageNews::Removed(self.id(record.uid)));
+                continue;
+            }
+            let words = words.get(&record.uid);
+            let validity = self.at.validity;
+            match map::placed_by(self.labelled, self.folder, validity, record, words) {
+                Some(placed) => self.news.push(MessageNews::Whole(Box::new(placed))),
+                None => self.part(record.uid, MessagePatch::default()),
+            }
         }
         for uid in unreadable.iter() {
             self.part(uid, MessagePatch::default());
@@ -199,7 +229,93 @@ fn newest(uids: &UidSet, last: Uid, count: u64) -> (UidSet, Option<Uid>) {
     (now, later.last())
 }
 
+/// How far a mailbox is read whose labels are followed: which of its folders is next, and the cursor of each.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MailboxPosition {
+    turn: usize,
+    parts: [Option<String>; ROOMS.len()],
+}
+
+impl MailboxPosition {
+    fn write(&self) -> String {
+        let parts = self.parts.iter().map(|part| part.as_deref().unwrap_or(""));
+        let parts: Vec<&str> = parts.collect();
+        // No cursor of a folder has a dot in it.
+        format!("{MAILBOX}.{}.{}", self.turn, parts.join("."))
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let mut words = text.split('.');
+        if words.next()? != MAILBOX {
+            return None;
+        }
+        let turn = words
+            .next()?
+            .parse()
+            .ok()
+            .filter(|turn| *turn < ROOMS.len())?;
+        let mut parts: [Option<String>; ROOMS.len()] = Default::default();
+        for part in &mut parts {
+            *part = Some(words.next()?.to_owned()).filter(|part| !part.is_empty());
+        }
+        words.next().is_none().then_some(Self { turn, parts })
+    }
+}
+
+/// A page of one folder.
+struct FolderNews {
+    news: Vec<MessageNews>,
+    /// The cursor to go on from.
+    text: String,
+    more: bool,
+}
+
 impl ImapMailbox {
+    /// The next page of what is new in a Gmail account whose labels are followed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::message_page`]; [`ErrorKind::CursorExpired`](crate::ErrorKind::CursorExpired) also for the cursor of another kind.
+    pub async fn mailbox_page(
+        &self,
+        cursor: Option<&DeltaCursor>,
+    ) -> Result<NewsPage, ProviderError> {
+        let labelled = self.labelled_now().await?;
+        let labelled = labelled.as_deref().ok_or(ProviderError::WrongScope(NAME))?;
+        let mut position = match cursor {
+            Some(cursor) => {
+                MailboxPosition::read(cursor.link().as_str()).ok_or(ImapError::StartOver)?
+            }
+            None => MailboxPosition::default(),
+        };
+        let turn = position.turn;
+        let holder = labelled.holders().get(turn).ok_or(ImapError::StartOver)?;
+        let page = self
+            .folder_page(
+                &holder.token,
+                position.parts[turn].as_deref(),
+                Some(labelled),
+                ROOMS[turn],
+            )
+            .await?;
+        position.parts[turn] = Some(page.text);
+        let mut more = page.more;
+        if !more {
+            position.turn = (turn + 1) % ROOMS.len();
+            more = position.turn > 0;
+        }
+        let link = link(&position.write())?;
+        Ok(NewsPage {
+            is_live: false,
+            news: page.news,
+            cursor: if more {
+                DeltaCursor::Next(link)
+            } else {
+                DeltaCursor::Done(link)
+            },
+        })
+    }
+
     /// The next page of what is new in a folder.
     ///
     /// # Errors
@@ -212,15 +328,40 @@ impl ImapMailbox {
         folder: &ServerId,
         cursor: Option<&DeltaCursor>,
     ) -> Result<NewsPage, ProviderError> {
-        let place = self.place(folder)?;
-        if !place.holds_messages {
-            return Ok(NewsPage {
-                is_live: false,
-                news: Vec::new(),
-                cursor: DeltaCursor::Done(link(NOTHING)?),
-            });
+        if self.is_labelled() {
+            // Told of one folder, it would be another message than the one of the mailbox.
+            return Err(ProviderError::WrongScope(NAME));
         }
         let cursor = cursor.map(|cursor| cursor.link().as_str());
+        let page = self.folder_page(folder, cursor, None, MAX_BYTES).await?;
+        let link = link(&page.text)?;
+        Ok(NewsPage {
+            is_live: false,
+            news: page.news,
+            cursor: if page.more {
+                DeltaCursor::Next(link)
+            } else {
+                DeltaCursor::Done(link)
+            },
+        })
+    }
+
+    /// The same of one folder, with its own cursor, which gets at most `room` bytes.
+    async fn folder_page(
+        &self,
+        folder: &ServerId,
+        cursor: Option<&str>,
+        labelled: Option<&Labelled>,
+        room: usize,
+    ) -> Result<FolderNews, ProviderError> {
+        let place = self.place(folder)?;
+        if !place.holds_messages {
+            return Ok(FolderNews {
+                news: Vec::new(),
+                text: NOTHING.to_owned(),
+                more: false,
+            });
+        }
         let position = cursor
             .map(|text| Position::read(text).ok_or(ImapError::StartOver))
             .transpose()?;
@@ -241,7 +382,9 @@ impl ImapMailbox {
             folder,
             at,
             memory,
-            remembers: connection.sync_level() == SyncLevel::Plain
+            labelled,
+            remembers: labelled.is_some()
+                || connection.sync_level() == SyncLevel::Plain
                 || connection
                     .open_folder()
                     .is_some_and(|open| open.name == place.name && open.highest_modseq.is_none()),
@@ -255,18 +398,13 @@ impl ImapMailbox {
             Some(position) => look(&mut making, &mut connection, position).await?,
         };
         self.learn(&connection);
-        let text = next.write();
-        let link = link(&text)?;
-        making.memory.cursor = text;
+        let text = next.write(room);
+        making.memory.cursor.clone_from(&text);
         self.known().folders.insert(folder.clone(), making.memory);
-        Ok(NewsPage {
-            is_live: false,
+        Ok(FolderNews {
             news: making.news,
-            cursor: if more {
-                DeltaCursor::Next(link)
-            } else {
-                DeltaCursor::Done(link)
-            },
+            text,
+            more,
         })
     }
 }
@@ -299,7 +437,7 @@ async fn begin(
             });
         }
     };
-    making.remembers = found.seen_up_to.is_none();
+    making.remembers = found.seen_up_to.is_none() || making.labelled.is_some();
     let position = Position {
         validity: making.at.validity,
         // What came after the folder was opened is in the list already, and is no news the next time.
@@ -321,7 +459,7 @@ async fn go_on(
     position: Position,
 ) -> Result<(Position, bool), ImapError> {
     making.memory.known = known(making, connection, &position).await?;
-    making.remembers = position.modseq.is_none();
+    making.remembers = position.modseq.is_none() || making.labelled.is_some();
     read_older(making, connection, position, PAGE, false).await
 }
 
@@ -397,7 +535,8 @@ async fn look(
     if found.removed.len() > MOST_REMOVED {
         return Err(ImapError::StartOver);
     }
-    making.remembers = found.level == SyncLevel::Plain;
+    let is_plain = found.level == SyncLevel::Plain;
+    making.remembers = is_plain || making.labelled.is_some();
     if !making.remembers {
         making.memory.flags.clear();
         making.memory.compared = None;
@@ -418,13 +557,20 @@ async fn look(
     position.modseq = found.seen_up_to;
 
     let mut more = later.is_some();
-    if !found.flags_complete && position.comparing.is_none() {
-        let is_due = !making.remembers
-            || making
-                .memory
-                .compared
-                .is_none_or(|at| at.elapsed() >= COMPARE_EVERY);
-        if is_due {
+    let was_long_ago = making
+        .memory
+        .compared
+        .is_none_or(|at| at.elapsed() >= COMPARE_EVERY);
+    if found.flags_complete {
+        // Of a label nobody promises that it counts as a change.
+        if making.labelled.is_some() && was_long_ago && position.comparing.is_none() && !more {
+            let (some, _) = had.split_newest(COMPARED_ALWAYS);
+            let gone = compare(making, connection, some).await?;
+            now_known = now_known.difference(&gone);
+            making.memory.compared = Some(Instant::now());
+        }
+    } else if position.comparing.is_none() {
+        if !is_plain || was_long_ago {
             position.comparing = had.last();
         } else {
             let (some, _) = had.split_newest(COMPARED_ALWAYS);

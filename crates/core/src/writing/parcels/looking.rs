@@ -1,7 +1,9 @@
 //! Looking for a sealed mail whose sending got no answer, by what its server shows: whether it was sent.
 //!
-//! - **Only "it was sent" is ever found out.** That it is nowhere proves nothing: a server may keep no copy, or keep it later. So
-//!   nothing is sent again by it, and the user decides.
+//! - **At a mail server only "it was sent" is ever found out.** That it is nowhere proves nothing: a server may keep no copy, or keep it
+//!   later. So nothing is sent again by it, and the user decides.
+//! - **At Gmail the draft it was sent from says more.** While it is there the mail did not go, and the same draft goes again by itself:
+//!   it goes once at most, also when the first request comes through late.
 //! - It is looked for at once and at the times of [`WritingConfig::look_pauses`], counted from the moment from which nobody knew; then
 //!   the user is asked. After a restart the looks begin again, and one from yesterday is looked for once.
 //! - **While the question is open the looking goes on**, seldom and without a word: a copy that comes late, an answer or a report that it
@@ -10,21 +12,28 @@
 //!
 //! [`WritingConfig::look_pauses`]: crate::writing::WritingConfig::look_pauses
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use my_mail_compose::{Evidence, State};
+use my_mail_compose::{Evidence, State, Wait};
+use my_mail_graph::SendState;
 use my_mail_model::{AccountId, DraftId, FolderRole, ServerId, Timestamp};
+use my_mail_provider::gmail_post::{AtGmail, GmailLook, GmailPost, GmailPostError};
 use my_mail_provider::imap::{FolderPosition, ImapMailbox, SentLook, SentMessage};
 use my_mail_provider::{Client, ProviderError};
-use my_mail_store::{CopyState, ParcelEnd, ParcelRow, ParcelState, SentEnd, Store, StoreError};
+use my_mail_store::{ParcelRow, ParcelState, SentEnd, Store, StoreError};
 use tokio::time::Instant;
 
-use super::{Job, Parcel, What, Work};
+use super::{Job, Parcel, STORE_AGAIN, What, Work, later};
 use crate::mail::Mailbox;
 use crate::reading::Problem;
+use crate::writing::carrier::NotHanded;
 use crate::writing::courier::Way;
 use crate::writing::hub::{Hub, Report};
-use crate::writing::server_draft::End;
+use crate::writing::laying;
+use crate::writing::mailing::{self, AtMicrosoft};
+use crate::writing::server_draft::{End, Leave};
+use crate::writing::versions::folder_at;
 
 /// How far the looking for a mail is.
 pub(super) struct Search {
@@ -64,6 +73,8 @@ impl Search {
 pub(in crate::writing) enum Sought {
     /// It was sent.
     Sent,
+    /// It was not: its draft is still at Gmail as it was.
+    StillThere,
     /// Nothing says so, which proves nothing.
     Nothing,
     /// There was no answer.
@@ -77,18 +88,25 @@ pub(in crate::writing) enum NotSeen {
     Provider(#[from] ProviderError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Gmail(#[from] GmailPostError),
+    /// The sealed mail cannot be read.
+    #[error(transparent)]
+    Sealed(#[from] NotHanded),
     #[error("there is no mailbox to look in")]
     NoMailbox,
     #[error("the mailbox has no folder for sent mail")]
     NoFolder,
 }
 
-/// The mailbox behind an outgoing server.
+/// The mailbox behind an outgoing server, or Gmail.
 pub(super) struct Behind {
     pub(super) store: Store,
     account: AccountId,
     /// `None`: it cannot be reached now.
     mailbox: Option<ImapMailbox>,
+    gmail: Option<GmailPost>,
+    microsoft: Option<Arc<dyn AtMicrosoft>>,
 }
 
 impl Behind {
@@ -97,24 +115,7 @@ impl Behind {
     }
 
     pub(super) async fn folder(&self, role: FolderRole) -> Result<Option<ServerId>, StoreError> {
-        let folders = self.store.folders(self.account).await?;
-        let mut folders = folders.into_iter();
-        let folder = folders.find(|folder| folder.role == role);
-        let Some(folder) = folder.map(|folder| folder.server_id) else {
-            return Ok(None);
-        };
-        // The sync tells the mailbox where its folders are, and right after a start it did not yet.
-        if let Some(mailbox) = &self.mailbox
-            && mailbox.paths().path(&folder).is_none()
-            && let Some(path) = self
-                .store
-                .folder_addresses(self.account)
-                .await?
-                .get(&folder)
-        {
-            mailbox.paths().learn(&folder, path);
-        }
-        Ok(Some(folder))
+        folder_at(&self.store, self.account, self.mailbox.as_ref(), role).await
     }
 
     /// Where Sent ends now. A mail goes without that, too: the looks for it are less thorough then.
@@ -135,6 +136,12 @@ impl Behind {
 
     /// Looks for these parts of a mail.
     async fn seek(self, parcels: Vec<ParcelRow>) -> Sought {
+        if let Some(post) = &self.gmail {
+            return self.seek_at_gmail(post, &parcels).await;
+        }
+        if let Some(post) = &self.microsoft {
+            return self.seek_at_microsoft(&**post, &parcels).await;
+        }
         for parcel in &parcels {
             match self.is_sent(parcel).await {
                 Ok(true) => {}
@@ -150,6 +157,64 @@ impl Behind {
         } else {
             Sought::Sent
         }
+    }
+
+    /// The same at Gmail. What not all of them say is said of none.
+    async fn seek_at_gmail(&self, post: &GmailPost, parcels: &[ParcelRow]) -> Sought {
+        let mut all = None;
+        for parcel in parcels {
+            let one = match self.look_at_gmail(post, parcel).await {
+                Ok(one) => one,
+                Err(error) => {
+                    tracing::warn!(%error, "it could not be looked whether a mail was sent");
+                    return Sought::NoAnswer;
+                }
+            };
+            if one == Sought::Nothing || all.is_some_and(|all| all != one) {
+                return Sought::Nothing;
+            }
+            all = Some(one);
+        }
+        all.unwrap_or(Sought::Nothing)
+    }
+
+    /// The same at Microsoft, where the message keeps its number when it is sent.
+    async fn seek_at_microsoft(&self, post: &dyn AtMicrosoft, parcels: &[ParcelRow]) -> Sought {
+        let mut all = None;
+        for parcel in parcels.iter().filter(|one| !one.is_certainly_here()) {
+            let one = match mailing::noted(parcel) {
+                Some(at) => match post.state(&at).await {
+                    Ok(SendState::Sent) => Sought::Sent,
+                    Ok(SendState::StillDraft) => Sought::StillThere,
+                    Ok(SendState::Gone) => Sought::Nothing,
+                    Err(error) => {
+                        tracing::warn!(%error, "it could not be looked whether a mail was sent");
+                        return Sought::NoAnswer;
+                    }
+                },
+                None => Sought::Nothing,
+            };
+            if one == Sought::Nothing || all.is_some_and(|all| all != one) {
+                return Sought::Nothing;
+            }
+            all = Some(one);
+        }
+        all.unwrap_or(Sought::Nothing)
+    }
+
+    async fn look_at_gmail(&self, post: &GmailPost, parcel: &ParcelRow) -> Result<Sought, NotSeen> {
+        // Without a draft that was asked to be sent it left another way, before the account was here.
+        let at = laying::noted(parcel).filter(AtGmail::was_handed_over);
+        let Some(at) = at.filter(|_| !parcel.is_certainly_here()) else {
+            return Ok(Sought::Nothing);
+        };
+        let letter = laying::read(&self.store, parcel).await?;
+        Ok(match post.settle(&letter, &at).await? {
+            GmailLook::Sent(_) => Sought::Sent,
+            GmailLook::StillDraft { is_changed: false } => Sought::StillThere,
+            // What is there is somebody else's by now.
+            GmailLook::StillDraft { is_changed: true } | GmailLook::Unsure => Sought::Nothing,
+        })
     }
 
     /// Whether Sent or the Inbox shows that it was sent. One of them is enough, also when the other does not answer.
@@ -243,20 +308,24 @@ impl<M> Parcel<M> {
 }
 
 impl<M: Mailbox> Hub<M> {
-    /// The mailbox of `account`, which is at a mail server.
+    /// The mailbox of `account`, which is at a mail server or at Gmail.
     pub(super) fn behind(&self, account: AccountId) -> Option<Behind> {
-        let mailbox = match self.client(account)? {
-            Ok(Client::Imap(mailbox)) => Some(mailbox),
-            Ok(_) => None,
+        let (mut mailbox, mut gmail) = (None, None);
+        let mut microsoft: Option<Arc<dyn AtMicrosoft>> = None;
+        match self.client(account)? {
+            Ok(Client::Imap(there)) => mailbox = Some(there),
+            Ok(Client::Gmail(there)) => gmail = Some(GmailPost::new(&there)),
+            Ok(Client::Graph(there)) => microsoft = Some(Arc::new(there)),
             Err(error) => {
                 tracing::debug!(%error, "the mailbox behind an outgoing server cannot be asked");
-                None
             }
-        };
+        }
         Some(Behind {
             store: self.store.clone(),
             account,
             mailbox,
+            gmail,
+            microsoft,
         })
     }
 
@@ -284,7 +353,8 @@ impl<M: Mailbox> Hub<M> {
         };
         let parcels = parcel.row.parcels.iter();
         let parcels: Vec<_> = parcels
-            .filter(|one| one.state != ParcelState::Sent)
+            // A part whose turn has not come is nowhere yet, and says nothing of the one before it.
+            .filter(|one| one.state != ParcelState::Sent && !one.is_certainly_here())
             .cloned()
             .collect();
         let patience = self.config.look_patience;
@@ -313,6 +383,9 @@ impl<M: Mailbox> Hub<M> {
             parcel.looked_at = Some(now);
             return;
         }
+        if sought == Sought::StillThere && matches!(item.state(), State::Unknown(_)) {
+            return self.goes_again(id, now).await;
+        }
         let Some(search) = &mut parcel.search else {
             return;
         };
@@ -324,26 +397,88 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    /// It was sent after all.
-    async fn found_out(&mut self, id: DraftId, now: Instant) {
+    /// It was certainly not sent so far, so it goes again by itself, as the same draft. That an attempt of it was never settled stays
+    /// noted, for the request can still be on its way.
+    async fn goes_again(&mut self, id: DraftId, now: Instant) {
+        let pauses = self.config.pauses;
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
-        let Some(item) = &mut parcel.item else {
+        let Some(before) = parcel.item else {
             return;
         };
-        if let Err(error) = item.verified(Evidence::Sent) {
+        // That it may arrive twice was agreed to for the attempt that is over: a further one is not covered by it.
+        parcel.leave = Leave::default();
+        let at = Timestamp::now();
+        let mut item = before;
+        if let Err(error) = item.verified(Evidence::NotSent) {
             tracing::error!(%error, "a mail was found that nobody looked for");
             return;
         }
-        parcel.search = None;
-        let parcels = parcel.row.parcels.iter();
-        let found = parcels.filter(|one| one.state != ParcelState::Sent);
-        let ends = found.map(|one| (one.id, ParcelEnd::Sent(CopyState::Looking)));
-        parcel.ends.extend(ends.collect::<Vec<_>>());
+        if let State::Failed(reason) = item.state() {
+            (parcel.item, parcel.search, parcel.looked) = (Some(item), None, true);
+            if self.write_item(id).await.is_err() {
+                self.withhold().await;
+            }
+            return self.tell_failure(id, reason);
+        }
+        let pause = pauses[parcel.tries.min(pauses.len() - 1)];
+        let wait = Wait::Until(later(at, Some(pause)));
+        let _ = item.wait_for(wait);
+        parcel.item = Some(item);
+        let row = parcel.outbox_row();
+        let written = match row {
+            Some(row) => self.store.send_parcels_again(id, row).await,
+            None => Ok(false),
+        };
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        if !matches!(written, Ok(true)) {
+            if let Err(error) = written {
+                tracing::error!(%error, "the outbox could not be written");
+            }
+            // Nobody knows, as it is stored; the next look finds the same.
+            parcel.item = Some(before);
+            if let Some(search) = &mut parcel.search {
+                search.next = now + STORE_AGAIN;
+            }
+            return;
+        }
+        tracing::info!("a mail is still a draft at Gmail and goes again");
+        (parcel.search, parcel.looked_at, parcel.looked) = (None, None, false);
+        parcel.waits(wait, now, at, &pauses);
+        self.reload(id).await;
+    }
+
+    /// It was sent after all.
+    async fn found_out(&mut self, id: DraftId, now: Instant) {
+        let copy = self.copy_after(id);
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        let is_more = parcel.has_more();
+        let Some(item) = &mut parcel.item else {
+            return;
+        };
+        // Those whose turn has not come go on.
+        let is_fine = if is_more {
+            !matches!(item.state(), State::Unknown(_)) || item.send_again().is_ok()
+        } else {
+            item.verified(Evidence::Sent).is_ok()
+        };
+        if !is_fine {
+            tracing::error!("a mail was found that nobody looked for");
+            return;
+        }
+        (parcel.search, parcel.looked_at) = (None, None);
+        let ends = parcel.ends_of_doubt(copy);
+        parcel.ends.extend(ends);
         // What the store refuses is offered to it again, and until then it says that nobody knows, which sends nothing.
         let _ = self.write_item(id).await;
-        self.sent(id, now).await;
+        if !is_more {
+            self.sent(id, now).await;
+        }
     }
 
     /// The user wants to know now.

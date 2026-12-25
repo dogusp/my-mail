@@ -7,7 +7,7 @@ use my_mail_provider::calendar::{BusyTime, CalendarError, Refusal, Span};
 use serde_json::json;
 
 use crate::with_series;
-use crate::world::{BEN, Fake, LENA, World, at, done, hour, titled};
+use crate::world::{BEN, Fake, LENA, World, at, done, hour, key, titled};
 
 fn span(from: &str, until: &str) -> Span {
     let (from, until) = (at(from), at(until));
@@ -341,10 +341,54 @@ async fn a_reminder_put_off_or_done_is_so_on_every_device() {
         assert!(!world.client.snooze(&gone, until).await.unwrap());
         assert!(!world.client.dismiss(&gone).await.unwrap());
 
-        // One occurrence by itself.
+        // One without a reminder.
         let made = world.create(hour(3, 17, 9), titled("Lunch"), Telling::Nobody);
         done(made.await.unwrap());
         assert_eq!(due(&world).await, []);
+    }
+}
+
+/// Of a series each occurrence has its own reminder, under an id that has to be asked for.
+#[tokio::test]
+async fn one_occurrence_is_put_off_by_itself() {
+    let month = span("2027-03-01T00:00:00Z", "2027-04-30T00:00:00Z");
+    for mut world in World::all().await {
+        let name = world.name;
+        with_series(&mut world).await;
+        let seen = world.seen("Stand-up", Some(key(3, 22, 9)));
+        let one = key(3, 22, 9);
+        let ask = |world: &World, key| {
+            let (client, calendar, series) = (
+                world.client.clone(),
+                world.calendar.clone(),
+                seen.id.clone(),
+            );
+            async move { client.occurrence_id(&calendar, &series, key).await }
+        };
+        if !world.is_microsoft() {
+            assert_eq!(ask(&world, one).await.unwrap(), None, "{name}");
+            continue;
+        }
+        world.set_elsewhere(
+            &seen.id,
+            &json!({"isReminderOn": true, "reminderMinutesBeforeStart": 15}),
+        );
+        let id = ask(&world, one).await.unwrap().unwrap();
+        assert_ne!(id, seen.id);
+        let before = world.client.reminders(month).await.unwrap().unwrap().all;
+        assert!(before.iter().any(|due| due.event == id));
+        assert!(world.client.dismiss(&id).await.unwrap());
+        let after = world.client.reminders(month).await.unwrap().unwrap().all;
+        assert_eq!(after.len(), before.len() - 1);
+        assert!(after.iter().all(|due| due.event != id));
+        // There is none at this hour.
+        assert_eq!(ask(&world, key(3, 22, 11)).await.unwrap(), None);
+        let Fake::Microsoft(fake) = &world.fake else {
+            unreachable!()
+        };
+        fake.mailbox()
+            .fail("/instances", 1, wiremock::ResponseTemplate::new(403));
+        assert!(ask(&world, one).await.is_err());
     }
 }
 

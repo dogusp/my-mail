@@ -47,9 +47,24 @@ pub(crate) fn shell(mime: &Mime, around: &Around) -> Option<Shell> {
             found.or_else(|| of_server(message.root()))
         }
         Around::List => of(mime, before_footer(&message)?.protection()),
-        Around::Part(path) => of(mime, mime.part(path)?.protection()),
+        Around::Part(path) => of(mime, protection_of(mime, path)),
         Around::Inside => of(mime, message.protection()),
     }
+}
+
+/// Whoever lists the parts of a message knows an encrypted one by where its data is: in OpenPGP the last of the two parts that are one
+/// together.
+fn protection_of<'m>(mime: &'m Mime, path: &PartPath) -> Option<Protection<'m>> {
+    let own = || mime.part(path)?.protection();
+    let around = || {
+        let path_of_data = path.to_string();
+        let (outer, _) = path_of_data.rsplit_once('.')?;
+        let protection = mime.part(&outer.parse().ok()?)?.protection()?;
+        let is_its =
+            matches!(&protection, Protection::PgpEncrypted { data } if data.path() == Some(path));
+        is_its.then_some(protection)
+    };
+    own().or_else(around)
 }
 
 fn of(mime: &Mime, protection: Option<Protection<'_>>) -> Option<Shell> {
@@ -200,6 +215,22 @@ mod tests {
         }
         let certificates = "Content-Type: application/pkcs7-mime; smime-type=certs-only\n\nx";
         assert_eq!(around(certificates, &Around::Message), None);
+    }
+
+    #[test]
+    fn an_encrypted_part_is_known_by_its_data_too() {
+        let sealed = multipart("encrypted", "e", &[VERSION_1, DATA]);
+        let sealed = sealed.replacen(
+            "boundary=e",
+            "protocol=\"application/pgp-encrypted\"; boundary=e",
+            1,
+        );
+        let among = multipart("mixed", "m", &[FOOTER, &sealed, FOOTER]);
+        let at = |path: &str| around(&among, &Around::Part(path.parse().unwrap()));
+        assert_eq!((at("2"), at("2.2")), (Some("pgp"), Some("pgp")));
+        for other in ["1", "2.1", "2.3", "3"] {
+            assert_eq!(at(other), None, "{other}");
+        }
     }
 
     #[test]

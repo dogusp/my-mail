@@ -51,7 +51,7 @@ pub struct ShortcutsRust {
 
 impl Default for ShortcutsRust {
     fn default() -> Self {
-        let all = sheet("", false);
+        let all = sheet("", false, None);
         let keys = command(CommandId::CommandPalette).shown_keys();
         Self {
             groups: groups(&all),
@@ -86,8 +86,8 @@ fn line(line: &Line) -> QVariant {
 
 impl qobject::Shortcuts {
     fn search(mut self: Pin<&mut Self>, text: &QString) {
-        let in_window = acting::with(|acting| acting.in_window);
-        let next = sheet(&text.to_string(), in_window);
+        let (in_window, place) = acting::with(|acting| (acting.in_window, acting.key_place()));
+        let next = sheet(&text.to_string(), in_window, place);
         let before = std::mem::replace(&mut self.as_mut().rust_mut().sheet, next.clone());
         if before.sections != next.sections {
             self.as_mut().rust_mut().groups = groups(&next);

@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use my_mail_model::address_key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -340,7 +341,7 @@ impl EventChanges {
             words.sort_unstable();
             words
         };
-        let address = |mailbox: &Mailbox| mailbox.address.trim().to_lowercase();
+        let address = |mailbox: &Mailbox| address_key(mailbox.address.trim());
         let organizer = record.event.organizer.as_ref().map(address);
         let is_there = |people: &Vec<Invitee>| {
             let wanted = people.iter().map(|person| address(&person.mailbox));
@@ -992,6 +993,14 @@ mod tests {
             online: None,
         };
         assert!(whole.are_in(&record));
+        let mut there = record.clone();
+        there.people[0].mailbox.address = "jonas@m\u{fc}nchen.example".to_owned();
+        let invited = |address: &str| EventChanges {
+            people: Some(vec![person("lena@example.com"), person(address)]),
+            ..EventChanges::default()
+        };
+        assert!(invited("Jonas@xn--mnchen-3ya.example").are_in(&there));
+        assert!(!invited("jonas@munchen.example").are_in(&there));
         let differing: [fn(&mut EventChanges); 13] = [
             |c| c.body = Some(BodyContent::Text("Exchange rewrote it".to_owned())),
             |c| c.subject = Some("Another".to_owned()),

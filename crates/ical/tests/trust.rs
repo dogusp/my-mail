@@ -614,6 +614,18 @@ fn an_address_in_other_letters() {
             "j\u{f6}rg@example.org",
             true,
         ),
+        (
+            "mailto:kim@m\u{fc}nchen.example",
+            "mailto:Kim@xn--mnchen-3ya.example",
+            "kim@M\u{dc}NCHEN.example",
+            true,
+        ),
+        (
+            "mailto:kim@munchen.example",
+            "mailto:kim@munchen.example",
+            "kim@m\u{fc}nchen.example",
+            false,
+        ),
         // The Kelvin sign.
         (
             "mailto:kim@example.org",

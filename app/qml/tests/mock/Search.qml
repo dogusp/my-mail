@@ -144,7 +144,8 @@ ListModel {
         const row = Object.assign({ kind: "message", loaded: true, heading: "", sender: "", initials: "", address: "",
                                     action: "", when: "", subject: "", preview: "", unread: false, selected: false,
                                     draft: false, conversationCount: 1, importance: false, invitation: false,
-                                    attachments: false, flagged: false, hereText: "" }, changes)
+                                    attachments: false, flagged: false, hereText: "",
+                                    locked: false, sealed: false }, changes)
         for (const key of ["sender", "address", "subject", "preview"])
             row[key + "Marks"] = row[key + "Marks"] ?? marksOf(key, row[key])
         row.spokenName = row.kind === "person" ? row.sender + ", " + row.address

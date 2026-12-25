@@ -65,6 +65,34 @@ async fn files_that_are_no_mail() {
     assert!(matches!(refused(&[fine, wrong]).await, OpenError::Unknown));
 }
 
+#[tokio::test]
+async fn what_is_packed_is_told_apart() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut tar = vec![0; 512];
+    tar[..5].copy_from_slice(b"a.eml");
+    tar[257..262].copy_from_slice(b"ustar");
+    for (name, bytes) in [
+        ("takeout.zip", &b"PK\x03\x04\x14\0\0\0"[..]),
+        ("empty.zip", b"PK\x05\x06\0\0"),
+        ("spanned.zip", b"PK\x07\x08\0\0"),
+        ("takeout.tgz", b"\x1f\x8b\x08\0"),
+        ("a.7z", b"7z\xbc\xaf\x27\x1c\0"),
+        ("a.rar", b"Rar!\x1a\x07\x01\0"),
+        ("a.bz2", b"BZh91AY"),
+        ("a.xz", b"\xfd7zXZ\0\0"),
+        ("a.zst", b"\x28\xb5\x2f\xfd\0"),
+        ("a.tar", &tar),
+        // The name decides nothing.
+        ("a.mbox", b"PK\x03\x04\x14\0\0\0"),
+    ] {
+        let path = put(folder.path(), name, bytes);
+        assert!(
+            matches!(refused(&[path]).await, OpenError::Packed),
+            "{name}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn links_and_strange_things_in_a_folder_are_left_out() {
@@ -226,12 +254,13 @@ async fn it_goes_on_after_a_restart_with_the_same_file_only() {
     };
     assert_eq!(read(&mut again, &entry).await, expected);
 
-    // Touched, but not changed.
+    // Touched, but not changed. Whoever reads it goes on; in another run nobody knows what was written meanwhile.
     let file = File::options().write(true).open(&path).unwrap();
     let times = FileTimes::new().set_modified(SystemTime::now() - Duration::from_hours(5));
     file.set_times(times).unwrap();
     assert_eq!(read(&mut again, &entry).await.2, expected.2);
-    Source::resume(record.clone(), options()).await.unwrap();
+    let error = Source::resume(record.clone(), options()).await.unwrap_err();
+    assert!(matches!(error, OpenError::Changed));
 
     // Moved, and chosen again.
     let moved = folder.path().join("moved");
@@ -241,6 +270,14 @@ async fn it_goes_on_after_a_restart_with_the_same_file_only() {
     let record = record.moved_to(std::slice::from_ref(&moved));
     assert_eq!(record.places(), std::slice::from_ref(&moved));
     Source::resume(record.clone(), options()).await.unwrap();
+    // From now on the time of the copy counts.
+    let noted = record.clone().with_times();
+    Source::resume(noted.clone(), options()).await.unwrap();
+    let file = File::options().write(true).open(&moved).unwrap();
+    file.set_modified(SystemTime::now()).unwrap();
+    Source::resume(record.clone(), options()).await.unwrap();
+    let error = Source::resume(noted, options()).await.unwrap_err();
+    assert!(matches!(error, OpenError::Changed));
 
     // One more message came.
     let mut file = File::options().append(true).open(&moved).unwrap();
@@ -261,12 +298,20 @@ async fn a_place_where_no_message_begins_is_a_changed_file() {
     let path = put(folder.path(), "Inbox", mails(60_000));
     let (_, seen) = looked(&path).await;
     let record = stored(&seen);
-    assert!(std::fs::metadata(&path).unwrap().len() > 3 << 20);
-    // In the middle, where the checksum does not reach.
-    let entry = &seen.entries[30_000];
+    let metadata = std::fs::metadata(&path).unwrap();
+    let between = metadata.len() - (2 << 20);
+    assert!(between > 2 << 20);
+    // In the middle, where the checksum does not reach; and the time says nothing.
+    let is_unseen = |at: u64| {
+        let within = at.saturating_sub(1 << 20) % (between / 16);
+        within > 64 << 10 && within + 4 < between / 16
+    };
+    let mut middle = seen.entries[30_000..].iter();
+    let entry = middle.find(|entry| is_unseen(entry.key.at)).unwrap();
     let mut file = File::options().write(true).open(&path).unwrap();
     file.seek(SeekFrom::Start(entry.key.at)).unwrap();
     file.write_all(b"xxxx").unwrap();
+    file.set_modified(metadata.modified().unwrap()).unwrap();
     let mut source = Source::resume(record, options()).await.unwrap();
     let error = failed(&mut source, entry).await;
     assert!(matches!(error, ReadError::Source(OpenError::Changed)));

@@ -12,6 +12,7 @@ use rusqlite::params;
 
 use super::rows;
 use crate::StoreError;
+use crate::address;
 use crate::db::Db;
 
 /// An address of more contacts than this says nothing about who somebody is.
@@ -51,11 +52,13 @@ impl Affected {
 
     /// Everything of an address book comes or goes.
     pub(super) fn place(&mut self, db: Db<'_>, place: i64) -> Result<(), StoreError> {
-        // Those who share nothing with anybody are nobody's business.
+        // Those who share nothing with anybody are nobody's business. An address with letters beyond ASCII can be written in
+        // another way there, and is looked at below.
         let keys: Vec<String> = db.all(
-            "SELECT DISTINCT a.address_key FROM contacts AS c JOIN contact_addresses AS a ON a.contact_id = c.id \
-             WHERE c.place_id = ?1 AND EXISTS (SELECT 1 FROM contact_addresses AS b \
-               WHERE b.address_key = a.address_key AND b.contact_id <> c.id)",
+            "SELECT DISTINCT address_key(a.address_key) FROM contacts AS c JOIN contact_addresses AS a ON a.contact_id = c.id \
+             WHERE c.place_id = ?1 AND (a.address_key GLOB '*[^ -~]*' OR a.address_key LIKE '%xn--%' \
+               OR EXISTS (SELECT 1 FROM contact_addresses AS b \
+                 WHERE b.address_key = a.address_key AND b.contact_id <> c.id))",
             [place],
             |row| row.get(0),
         )?;
@@ -77,7 +80,7 @@ impl Affected {
 
     fn keys(&mut self, db: Db<'_>, contact: i64) -> Result<(), StoreError> {
         let keys: Vec<String> = db.all(
-            "SELECT address_key FROM contact_addresses WHERE contact_id = ?1",
+            "SELECT address_key(address_key) FROM contact_addresses WHERE contact_id = ?1",
             [contact],
             |row| row.get(0),
         )?;
@@ -104,7 +107,7 @@ fn seen(db: Db<'_>, contact: i64) -> Result<Option<Seen>, StoreError> {
         return Ok(None);
     };
     let keys = db.all(
-        "SELECT DISTINCT address_key FROM contact_addresses WHERE contact_id = ?1",
+        "SELECT DISTINCT address_key(address_key) FROM contact_addresses WHERE contact_id = ?1",
         [contact],
         |row| row.get(0),
     )?;
@@ -119,23 +122,31 @@ fn seen(db: Db<'_>, contact: i64) -> Result<Option<Seen>, StoreError> {
 /// Who has an address, and is to be seen: one more than [`MOST_HOLDERS`] at most.
 fn holders(db: Db<'_>, key: &str) -> Result<Vec<i64>, StoreError> {
     let most = i64::try_from(MOST_HOLDERS + 1).unwrap_or(i64::MAX);
-    db.all(
-        "SELECT DISTINCT a.contact_id FROM contact_addresses AS a JOIN contacts AS c ON c.id = a.contact_id \
-         WHERE a.address_key = ?1 AND c.person > 0 ORDER BY a.contact_id LIMIT ?2",
-        params![key, most],
-        |row| row.get(0),
-    )
+    let mut all = BTreeSet::new();
+    for key in address::written(key) {
+        all.extend(db.all(
+            "SELECT DISTINCT a.contact_id FROM contact_addresses AS a JOIN contacts AS c ON c.id = a.contact_id \
+             WHERE a.address_key = ?1 AND c.person > 0 ORDER BY a.contact_id LIMIT ?2",
+            params![key, most],
+            |row| row.get::<_, i64>(0),
+        )?);
+    }
+    Ok(all.into_iter().take(MOST_HOLDERS + 1).collect())
 }
 
 /// Those of an address that joins nobody who are one person with somebody: it can have joined them until now.
 fn joined_holders(db: Db<'_>, key: &str) -> Result<Vec<i64>, StoreError> {
-    db.all(
-        "SELECT DISTINCT a.contact_id FROM contact_addresses AS a JOIN contacts AS c ON c.id = a.contact_id \
-         WHERE a.address_key = ?1 AND c.person > 0 AND (c.person <> c.id OR EXISTS \
-           (SELECT 1 FROM contacts AS o WHERE o.person = c.id AND o.id <> c.id))",
-        [key],
-        |row| row.get(0),
-    )
+    let mut all = BTreeSet::new();
+    for key in address::written(key) {
+        all.extend(db.all(
+            "SELECT DISTINCT a.contact_id FROM contact_addresses AS a JOIN contacts AS c ON c.id = a.contact_id \
+             WHERE a.address_key = ?1 AND c.person > 0 AND (c.person <> c.id OR EXISTS \
+               (SELECT 1 FROM contacts AS o WHERE o.person = c.id AND o.id <> c.id))",
+            [key],
+            |row| row.get::<_, i64>(0),
+        )?);
+    }
+    Ok(all.into_iter().collect())
 }
 
 /// Everybody who is connected with those affected, through addresses that join, or was one person with them until now.

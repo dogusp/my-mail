@@ -397,6 +397,8 @@ async fn a_contact_with_another_id_stays_the_same_one() {
     world.check().await;
     let after = world.find(0, "Ann Fox").await;
     assert_eq!((after.id, after.is_star_here), (open.id, true));
+    let row = world.store.contact_row(open.id).await.unwrap().unwrap();
+    assert!(row.is_favourite && row.is_star_here);
     assert_eq!(after.record.id.as_str(), to);
     let waiting = only(&world).await;
     let crate::ItemCall::Contact(call) = &waiting.call else {
@@ -484,6 +486,41 @@ async fn one_person_in_two_accounts_is_one_row_until_they_are_separated() {
         .unwrap();
     world.check().await;
     assert_eq!(all(&world).await, ["Ann Lee"]);
+}
+
+/// "münchen.example" is sent as "xn--mnchen-3ya.example"; "munchen.example" is somebody else's.
+#[tokio::test]
+async fn one_address_written_in_two_ways_is_one_person() {
+    let mut world = World::new(&[Kind::Items, Kind::Names]).await;
+    world.servers[0].add(Somebody::new(0, "Ann Lee", &["ann@m\u{fc}nchen.example"]));
+    world.servers[0].add(Somebody::new(0, "Ann Other", &["ann@munchen.example"]));
+    world.sync().await;
+    // As it was kept before.
+    let old = "UPDATE contact_addresses SET address_key = lower(address) WHERE ?1 = ''";
+    run_sql(&world.store, old, String::new()).await;
+    world.servers[1].add(Somebody::new(0, "Ann", &["ANN@xn--mnchen-3ya.example"]));
+    world.sync().await;
+    assert_eq!(all(&world).await, ["Ann Lee", "Ann Other"]);
+    let asked = [
+        "ann@M\u{dc}NCHEN.example",
+        "ann@xn--mnchen-3ya.example",
+        "ann@munchen.example",
+    ];
+    let asked = asked.map(str::to_owned).to_vec();
+    let found = world.store.contacts_with(asked).await.unwrap();
+    let names: Vec<_> = found
+        .iter()
+        .flatten()
+        .map(|one| one.name.as_str())
+        .collect();
+    assert_eq!(names, ["Ann Lee", "Ann Lee", "Ann Other"]);
+    // And when an account goes: the two are looked at again.
+    let account = world.accounts[1];
+    let store = world.store.clone();
+    store.set_removal_pending(account, true).await.unwrap();
+    assert_eq!(all(&world).await, ["Ann Lee", "Ann Other"]);
+    store.set_removal_pending(account, false).await.unwrap();
+    assert_eq!(all(&world).await, ["Ann Lee", "Ann Other"]);
 }
 
 #[tokio::test]
@@ -606,6 +643,21 @@ async fn a_new_contact_in_a_new_group_is_there_at_once_and_goes_with_it() {
     };
     world.add(vec![(0, "main", work, None)], false).await;
     assert_eq!(world.boards().await, [(0, "board".to_owned(), 1)]);
+    let board = world.store.contact_groups().await.unwrap()[0].id;
+    let gone = my_mail_model::ContactId::from_raw(999).unwrap();
+    let stands = world
+        .store
+        .contacts_stand(vec![gone, ann.id])
+        .await
+        .unwrap();
+    assert_eq!(stands[0], []);
+    let [one] = &stands[1][..] else {
+        panic!("{stands:?}");
+    };
+    assert_eq!(
+        (one.contact, one.account, &*one.groups),
+        (ann.id, ann.account, &[board][..])
+    );
     // The group is not made before its member is, and without it when that is let go.
     let first = world
         .store
@@ -1343,6 +1395,51 @@ async fn a_moved_contact_with_a_begun_change_leaves_cleanly() {
     }
 }
 
+/// The user's own note waits, and somebody else's arrives under it, where the user can't see it. They delete the contact, and give their own note up
+/// when the server refuses it. The other note is not deleted before they were asked; with nobody else there nothing is asked.
+#[tokio::test]
+async fn what_arrived_under_a_change_given_up_is_asked_about() {
+    for is_there_another in [true, false] {
+        for has_new_name in [true, false] {
+            let case = format!("another {is_there_another}, a new name {has_new_name}");
+            let (mut world, name) = one(Kind::Items, "Ann Lee", "ann@example.com").await;
+            let open = world.find(0, "Ann Lee").await;
+            act(&mut world, &open, noted(&open, "mine")).await;
+            let own = only(&world).await.id;
+            world.servers[0].change(&name, |one| {
+                if is_there_another {
+                    "theirs".clone_into(&mut one.notes);
+                }
+                if has_new_name {
+                    "Ann Fox".clone_into(&mut one.name);
+                }
+            });
+            world.sync().await;
+            let shown = if has_new_name { "Ann Fox" } else { "Ann Lee" };
+            let open = world.find(0, shown).await;
+            assert_eq!(open.record.card.notes, "mine", "{case}");
+            act(&mut world, &open, deleted(&open)).await;
+            let store = world.store.clone();
+            let now = moment(world.tick().unix_millis() + 100);
+            store.ask_item_change(own, now).await.unwrap().unwrap();
+            store
+                .item_change_failed(own, "refused".to_owned())
+                .await
+                .unwrap();
+            assert!(store.let_item_change_go(own).await.unwrap());
+            world.work().await;
+            let is_left = world.servers[0].there.people.contains_key(&name);
+            assert_eq!(is_left, is_there_another, "{case}");
+            let waiting = store.waiting_items().await.unwrap();
+            assert_eq!(waiting.len(), usize::from(is_there_another), "{case}");
+            if let Some(one) = waiting.first() {
+                let fields = fields_changed_elsewhere(one.problem.as_deref().unwrap());
+                assert_eq!(fields.unwrap(), [ContactField::Notes], "{case}");
+            }
+        }
+    }
+}
+
 /// The text the user saw is broken on the disk before their change was asked for, and somebody else writes meanwhile. Nobody can say any more
 /// that they didn't touch the same, so nothing is written and the user is asked.
 #[tokio::test]
@@ -1444,18 +1541,19 @@ async fn an_empty_list_for_a_moment_costs_nothing() {
         world.find(0, "Bea Low").await,
     );
     store.set_star_here(ann.id, true).await.unwrap();
+    let account = world.accounts[0];
     act(&mut world, &bea, renamed(&bea, "Bea Fox")).await;
     nobody_for_a_moment(&mut world).await;
     assert_eq!(store.contact_counts().await.unwrap().favourites, 0);
-    let stars = world.accounts[0].to_string();
-    let stars = store.step(move |db| super::super::stars_here(db, &stars));
-    assert_eq!(stars.await.unwrap(), 0, "nobody is there to lose one");
+    let stars = async || store.stars_here(account).await.unwrap();
+    assert_eq!(stars().await, 0, "nobody is there to lose one");
     world.anew(0, 0).await;
     world.sync().await;
     world.work().await;
     assert_eq!(all(&world).await, ["Ann Lee", "Bea Fox"]);
     let again = world.find(0, "Ann Lee").await;
     assert_eq!((again.id, again.is_star_here), (ann.id, true));
+    assert_eq!(stars().await, 1);
 }
 
 /// Whoever is really gone takes the star along: at once when the server says so, and after a while when lists only leave them out.
@@ -1573,5 +1671,206 @@ async fn a_change_refused_under_an_old_id_goes_to_the_new_one() {
             let asked = store.ask_item_change(change, world.tick()).await.unwrap();
             assert!(asked.unwrap().kept.is_some());
         }
+    }
+}
+
+/// The server gives the contact another id while a call is out and nobody knows whether it arrived: the change goes on with the new one.
+#[tokio::test]
+async fn a_change_that_is_out_follows_a_contact_to_its_new_id() {
+    let (mut world, name) = one(Kind::Items, "Ann Lee", "ann@example.com").await;
+    let open = world.find(0, "Ann Lee").await;
+    act(&mut world, &open, renamed(&open, "Ann Fox")).await;
+    assert!(world.ask(0, Fate::LostRequest).await);
+    let to = world.servers[0].rename(&name);
+    world.sync().await;
+    world.work().await;
+    assert_eq!(world.servers[0].there.people[&to].name, "Ann Fox");
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+    assert_eq!(all(&world).await, ["Ann Fox"]);
+}
+
+/// The same for a deletion: whether the list with the new id comes before the call that finds nobody, or after it.
+#[tokio::test]
+async fn a_deletion_follows_a_contact_to_its_new_id() {
+    for (is_out, is_known) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut world, name) = one(Kind::Items, "Ann Lee", "ann@example.com").await;
+        let open = world.find(0, "Ann Lee").await;
+        act(&mut world, &open, deleted(&open)).await;
+        if is_out {
+            assert!(world.ask(0, Fate::LostRequest).await);
+        }
+        let to = world.servers[0].rename(&name);
+        if is_known {
+            world.sync().await;
+        }
+        world.work().await;
+        if !is_known {
+            let left = only(&world).await;
+            assert_eq!(
+                (left.state, left.problem.as_deref()),
+                (ItemState::Ready, Some(crate::GONE))
+            );
+            assert_eq!(all(&world).await, Vec::<String>::new());
+            world.sync().await;
+            assert_eq!(all(&world).await, Vec::<String>::new());
+            world.work().await;
+        }
+        assert!(
+            !world.servers[0].there.people.contains_key(&to),
+            "{is_out} {is_known}"
+        );
+        assert_eq!(world.store.waiting_items().await.unwrap(), []);
+        world.sync().await;
+        assert_eq!(all(&world).await, Vec::<String>::new());
+    }
+}
+
+/// What somebody else wrote is asked about under the new id too.
+#[tokio::test]
+async fn a_deletion_that_followed_asks_when_it_says_something_else() {
+    let (mut world, name) = one(Kind::Items, "Ann Lee", "ann@example.com").await;
+    let open = world.find(0, "Ann Lee").await;
+    act(&mut world, &open, deleted(&open)).await;
+    let to = world.servers[0].rename(&name);
+    world.work().await;
+    world.servers[0].change(&to, |one| "theirs".clone_into(&mut one.notes));
+    world.sync().await;
+    world.work().await;
+    assert_eq!(only(&world).await.state, ItemState::Question);
+    assert!(world.servers[0].there.people.contains_key(&to));
+}
+
+/// Somebody else deleted it as well: that is certain once a list that has to know it names no other id.
+#[tokio::test]
+async fn a_deletion_of_what_is_gone_ends_after_a_later_list() {
+    let (mut world, name) = one(Kind::Items, "Ann Lee", "ann@example.com").await;
+    let open = world.find(0, "Ann Lee").await;
+    act(&mut world, &open, deleted(&open)).await;
+    world.servers[0].delete(&name);
+    world.work().await;
+    assert_eq!(only(&world).await.problem.as_deref(), Some(crate::GONE));
+    world.now += 2 * LATER;
+    world.work().await;
+    assert_eq!(
+        only(&world).await.state,
+        ItemState::Ready,
+        "no list came since"
+    );
+    world.sync().await;
+    world.now += LATER;
+    world.work().await;
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+    assert_eq!(all(&world).await, Vec::<String>::new());
+}
+
+/// Who joins or leaves a group is found under the new id, too.
+#[tokio::test]
+async fn who_joins_or_leaves_a_group_is_followed_to_a_new_id() {
+    for joins in [true, false] {
+        for is_out in [false, true] {
+            let (mut world, name) = one(Kind::Items, "Ann Lee", "ann@example.com").await;
+            let board = world.servers[0].add_board("Board");
+            if !joins {
+                world.servers[0].regroup(&name, &board, true, true);
+            }
+            world.sync().await;
+            world.read_whole().await;
+            let open = world.find(0, "Ann Lee").await;
+            let ann = Member {
+                place: id("main"),
+                id: open.record.id.clone(),
+                uid: None,
+            };
+            let members = vec![ann];
+            let (join, leave) = if joins {
+                (members, Vec::new())
+            } else {
+                (Vec::new(), members)
+            };
+            let group = GroupKey::Item(board.parse().unwrap());
+            act(
+                &mut world,
+                &open,
+                ContactWork::ChangeMembers { group, join, leave },
+            )
+            .await;
+            if is_out {
+                assert!(world.ask(0, Fate::LostRequest).await);
+            }
+            let to = world.servers[0].rename(&name);
+            if is_out {
+                world.sync().await;
+            }
+            world.work().await;
+            world.read_whole().await;
+            world.sync().await;
+            world.work().await;
+            let is_in = world.servers[0].there.people[&to].groups.contains(&board);
+            assert_eq!(is_in, joins, "{is_out}");
+            assert_eq!(world.store.waiting_items().await.unwrap(), []);
+        }
+    }
+}
+
+/// Somebody new joins a group before the server has them: the group is told the name it knows them by.
+#[tokio::test]
+async fn somebody_new_joins_a_group_by_the_uid_they_get() {
+    let mut world = World::new(&[Kind::Files]).await;
+    let board = world.servers[0].add_board("Board");
+    world.sync().await;
+    create(&mut world, "Ann Lee", "ann@example.com").await;
+    let ann = Member {
+        place: id("main"),
+        id: world.find(0, "Ann Lee").await.record.id,
+        uid: None,
+    };
+    let work = ContactWork::ChangeMembers {
+        group: GroupKey::Item(id(&board)),
+        join: vec![ann],
+        leave: Vec::new(),
+    };
+    world.add(vec![(0, "main", work, None)], false).await;
+    assert!(world.ask(0, Fate::Fine).await);
+    let left = only(&world).await;
+    let ItemCall::Contact(call) = &left.call else {
+        panic!("{left:?}");
+    };
+    let ContactWork::ChangeMembers { join, .. } = &call.work else {
+        panic!("{call:?}");
+    };
+    let there = world.find(0, "Ann Lee").await.record;
+    assert!(there.uid.is_some());
+    assert_eq!((&join[0].id, &join[0].uid), (&there.id, &there.uid));
+}
+
+/// A change without an answer goes on under the contact's new id, and under no other, also when somebody deleted the contact after that.
+#[tokio::test]
+async fn a_change_without_an_answer_names_only_the_same_contact() {
+    for is_deleted in [false, true] {
+        let (mut world, name) = one(Kind::Items, "Ann Lee", "ann@example.com").await;
+        world.servers[0].add(Somebody::new(0, "Bob Ray", &["bob@example.com"]));
+        world.sync().await;
+        let open = world.find(0, "Ann Lee").await;
+        act(&mut world, &open, renamed(&open, "Ann Fox")).await;
+        assert!(world.ask(0, Fate::LostRequest).await);
+        let to = world.servers[0].rename(&name);
+        world.now += LATER;
+        // Nobody is there under the id it was sent with, and then a list says which one it is now.
+        assert!(world.ask(0, Fate::Fine).await);
+        assert_eq!(only(&world).await.state, ItemState::Failed);
+        world.sync().await;
+        if is_deleted {
+            world.servers[0].delete(&to);
+        }
+        world.now += LATER;
+        // The world itself compares this call with the one before.
+        assert!(world.ask(0, Fate::Fine).await);
+        let there = &world.servers[0].there.people;
+        let bob = there.values().find(|one| one.name == "Bob Ray");
+        assert!(bob.is_some_and(|one| one.emails == ["bob@example.com"]));
+        assert_eq!(
+            there.get(&to).map(|one| &*one.name),
+            (!is_deleted).then_some("Ann Fox")
+        );
     }
 }

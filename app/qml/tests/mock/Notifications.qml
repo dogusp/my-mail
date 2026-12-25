@@ -7,6 +7,7 @@ QtObject {
     property bool showNotifications: true
     property string level: "full"
     property bool showNextMeeting: true
+    property bool showReminders: true
     property bool showIconNumber: true
     property int unread: 0
 
@@ -23,6 +24,10 @@ QtObject {
     function setShowNextMeeting(show: bool) {
         record("setShowNextMeeting " + show)
         showNextMeeting = show
+    }
+    function setShowReminders(show: bool) {
+        record("setShowReminders " + show)
+        showReminders = show
     }
     function setShowIconNumber(show: bool) {
         record("setShowIconNumber " + show)

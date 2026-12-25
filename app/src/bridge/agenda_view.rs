@@ -7,9 +7,10 @@
 
 use std::collections::HashSet;
 
+use my_mail_core::calendar::{CalendarEvent, CardContent};
 use my_mail_core::{
-    Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, CalendarTime, CardContent, Countdown,
-    Day, Event, EventKey, EventPhase, Known, ParentWindow, Timestamp, Trouble,
+    Agenda, AgendaCommand, AgendaDay, AgendaEvent, AgendaRow, CalendarTime, Countdown, Day, Event,
+    EventKey, EventPhase, Known, ParentWindow, Timestamp, Trouble,
 };
 
 use super::agenda_text as words;
@@ -165,7 +166,7 @@ impl AgendaView {
                 self.agenda = Some(agenda.clone());
                 self.keep_the_choice(calendar);
             }
-            Event::Agenda(AgendaEvent::Card(card)) => {
+            Event::Calendar(CalendarEvent::Card(card)) => {
                 self.starts_in = match &card.content {
                     CardContent::Meeting(meeting) => match meeting.countdown {
                         Countdown::StartsIn(minutes) => Some(minutes),
@@ -180,10 +181,22 @@ impl AgendaView {
                     self.now = Some(*now);
                 }
             }
-            Event::Agenda(AgendaEvent::LinkFailed { link, .. }) => {
+            Event::Agenda(AgendaEvent::LinkFailed { link, .. })
+            | Event::Calendar(CalendarEvent::LinkFailed {
+                link: Some(link), ..
+            }) => {
                 self.effects.push(Effect::Tell(Notice {
                     text: "Couldn't open your browser.".to_owned(),
                     offer: Some(("Copy the link", Offer::Copy(link.0.clone()))),
+                    error: true,
+                    undoable: false,
+                }));
+            }
+            Event::Calendar(CalendarEvent::LinkFailed { link: None, .. }) => {
+                self.effects.push(Effect::Tell(Notice {
+                    text: "This meeting has no link that my-mail knows. Open the event to see its text."
+                        .to_owned(),
+                    offer: None,
                     error: true,
                     undoable: false,
                 }));

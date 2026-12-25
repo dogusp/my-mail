@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::list::CalendarPlace;
 use super::record::{EventRecord, parse_record, whole_select};
 use crate::calendar::IN_UTC;
-use crate::client::{GraphClient, IMMUTABLE_IDS, unexpected};
+use crate::client::{Call, GraphClient, IMMUTABLE_IDS, unexpected};
 use crate::error::GraphError;
 use crate::tokens::AccessTokens;
 
@@ -43,6 +43,22 @@ impl<T: AccessTokens> GraphClient<T> {
             return Err(unexpected(200, "events by other names than was asked for"));
         }
         Ok(found)
+    }
+
+    /// Whether anything is in a calendar, whenever it is: `events` of a calendar are its single events and its series, of every time
+    /// (<https://learn.microsoft.com/graph/api/calendar-list-events>).
+    ///
+    /// # Errors
+    ///
+    /// Any [`GraphError`]; "not found" when the calendar is gone.
+    pub async fn has_events(&self, calendar: &CalendarPlace) -> Result<bool, GraphError> {
+        let mut url = self.calendar_url(calendar, &["events"]);
+        url.query_pairs_mut()
+            .append_pair("$select", "id")
+            .append_pair("$top", "1");
+        let ask = |url| Call::get(url).prefer(IMMUTABLE_IDS);
+        let (found, _) = self.first_items(url, 1, ask).await?;
+        Ok(!found.is_empty())
     }
 }
 

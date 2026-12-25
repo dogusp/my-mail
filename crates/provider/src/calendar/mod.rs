@@ -13,23 +13,28 @@
 //!
 //! What only one of them does is in its own file and in [`CalendarHabits`].
 
+mod bringing;
 mod busy;
 mod copying;
 mod counting;
 mod cut;
 mod dav;
 mod error;
+mod files;
 mod google;
 mod graph;
+mod mailing;
 mod managing;
 mod moving;
 mod occurrences;
 mod reading;
 mod reminding;
 mod rules;
+mod saving;
 mod shared;
 mod times;
 mod words;
+mod working;
 mod zones;
 
 use jiff::tz::TimeZone;
@@ -39,16 +44,23 @@ use my_mail_google::CalendarClient;
 use my_mail_graph::GraphClient;
 use my_mail_model::{
     AccountKind, Answer, CalendarAbilities, CalendarHabits, CalendarRecord, CutStart, EmailAddress,
-    EventCall, EventNews, EventOutcome, EventTime, EventWish, EventWork, Kept, OccurrenceKey,
-    RemoteId, RepeatRule, StoredEvent, Timestamp, stored,
+    EventCall, EventNews, EventOutcome, EventTime, EventWish, EventWork, Kept, MAX_CAME,
+    OccurrenceKey, RemoteId, RepeatRule, Reply, StoredEvent, TakenBy, Telling, Timestamp,
+    WholeLosses, WholeStart, WorkTimes, stored,
 };
 use serde::{Deserialize, Serialize};
 
+pub use bringing::{BroughtEvent, BroughtInto, EventLoss, bring_event, can_be_quiet};
 pub use busy::{BusyTime, PersonsTime};
+pub use dav::{is_answered_by_mail, looks_as_wished, meeting_of, moved_looks_the_same};
 pub use error::{CalendarError, Refusal};
-pub use graph::colleague;
+pub use files::EventCopies;
+pub use google::google_meeting;
+pub use graph::{Colleague, colleague, whose};
+pub use mailing::meeting_in;
 pub use occurrences::Occurrences;
 pub use reminding::{DueReminder, DueReminders};
+pub use saving::{CalendarReading, SaveLoss, SavedEvent, SavedEvents};
 pub use shared::Opened;
 pub use zones::zone_rules;
 
@@ -274,6 +286,22 @@ where
         }
     }
 
+    /// When the user works, as the mailbox has it. `None` where it says nothing, or nothing that a day has room for.
+    ///
+    /// Of Google's nothing is known without [`Feature::CalendarSettings`](my_mail_google::Feature::CalendarSettings).
+    ///
+    /// # Errors
+    ///
+    /// Any [`CalendarError`].
+    pub async fn work_times(&self) -> Result<Option<WorkTimes>, CalendarError> {
+        match self {
+            Self::Microsoft(client) => client.work_times().await,
+            Self::Google(client) => client.work_times().await,
+            // No CalDAV server says it.
+            Self::Dav(_) => Ok(None),
+        }
+    }
+
     /// Every calendar. `known` are those stored: a server that leaves one out of its list is asked for it by name.
     ///
     /// # Errors
@@ -310,6 +338,19 @@ where
         }
     }
 
+    /// Whether anything is in a calendar, whenever it is and whether or not my-mail can read it.
+    ///
+    /// # Errors
+    ///
+    /// Any [`CalendarError`]; [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) when the calendar is gone.
+    pub async fn has_events(&self, calendar: &RemoteId) -> Result<bool, CalendarError> {
+        match self {
+            Self::Microsoft(client) => client.has_events(calendar).await,
+            Self::Google(client) => client.has_events(calendar).await,
+            Self::Dav(client) => client.has_events(calendar).await,
+        }
+    }
+
     /// What it comes to when the occurrence `key` of a series and all later ones are changed to `wish`, or deleted when there
     /// is none. Nothing is written. `kept` is what was kept of the series as the user saw it.
     ///
@@ -329,12 +370,34 @@ where
         wish: Option<&EventWish>,
     ) -> Result<CutStart, CalendarError> {
         if let Some(wish) = wish {
-            self.check_wish(wish, wish.time.as_ref(), false)?;
+            self.check_wish(calendar, wish, wish.time.as_ref(), false)?;
         }
         match self {
             Self::Microsoft(client) => Box::pin(client.plan_cut(calendar, kept, key, wish)).await,
             Self::Google(client) => Box::pin(client.plan_cut(calendar, kept, key, wish)).await,
             Self::Dav(client) => client.plan_cut(kept, key, wish).await,
+        }
+    }
+
+    /// What it comes to when a whole series is changed to `wish`. Nothing is written. `kept` is what was kept of the series as the
+    /// user saw it. Microsoft alone sets back every occurrence that differs, when the time or the repeating is changed; everywhere
+    /// else nothing is lost, and nobody is asked.
+    ///
+    /// # Errors
+    ///
+    /// Any [`CalendarError`].
+    pub async fn plan_whole(
+        &self,
+        calendar: &RemoteId,
+        kept: &Kept,
+        wish: &EventWish,
+    ) -> Result<WholeStart, CalendarError> {
+        self.check_wish(calendar, wish, wish.time.as_ref(), false)?;
+        match self {
+            Self::Microsoft(client) if wish.time.is_some() || wish.repeats.is_some() => {
+                Box::pin(client.plan_whole(calendar, kept)).await
+            }
+            _ => Ok(WholeStart::Ready(WholeLosses::default())),
         }
     }
 
@@ -351,17 +414,49 @@ where
         from: Option<&Kept>,
         attempt: Attempt,
     ) -> Result<EventOutcome, CalendarError> {
+        self.write_with(call, from, attempt, &EventCopies::new())
+            .await
+    }
+
+    /// As [`Self::write`], with where the files are that the call names
+    /// ([`FilesWish::add`](my_mail_model::FilesWish::add)). They are at the server before anybody is invited or told.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write`]; [`Refusal::FileGone`] when one of them is not what the user chose any more.
+    pub async fn write_with(
+        &self,
+        call: &EventCall,
+        from: Option<&Kept>,
+        attempt: Attempt,
+        copies: &EventCopies,
+    ) -> Result<EventOutcome, CalendarError> {
         self.check(call)?;
+        let files = files::carried(call, copies).await?;
         let from = match (&call.work, from) {
-            (EventWork::Create { .. }, None) => None,
+            // At Microsoft and Google the server judges what comes by mail.
+            (EventWork::Take { .. }, _) if !matches!(self, Self::Dav(_)) => {
+                return Err(Refusal::NotOffered.into());
+            }
+            (EventWork::Take { .. }, _) | (EventWork::Create { .. }, None) => None,
             (EventWork::Create { .. }, Some(_)) => {
                 return Err(Refusal::Invalid("a new event that was there before").into());
             }
             (_, Some(kept)) => Some(kept),
             (_, None) => return Err(Refusal::Kept.into()),
         };
+        let settled;
+        let call = if call.telling == Telling::ByServerOnly {
+            settled = EventCall {
+                telling: self.settled(call.telling).await?,
+                ..call.clone()
+            };
+            &settled
+        } else {
+            call
+        };
         match self {
-            Self::Microsoft(client) => client.write(call, from, attempt).await,
+            Self::Microsoft(client) => client.write(call, from, attempt, &files).await,
             Self::Google(client) => client.write(call, from, attempt).await,
             Self::Dav(client) => client.write(call, from, attempt).await,
         }
@@ -369,10 +464,12 @@ where
 
     fn check_wish(
         &self,
+        calendar: &RemoteId,
         wish: &EventWish,
         time: Option<&EventTime>,
         is_new: bool,
     ) -> Result<(), Refusal> {
+        self.check_files(calendar, wish)?;
         if let Some(time) = time {
             times::check(time, is_new, self.zone())?;
             if let Some(Some(rule)) = &wish.repeats {
@@ -391,40 +488,56 @@ where
     fn check(&self, call: &EventCall) -> Result<(), Refusal> {
         match &call.work {
             EventWork::Create { draft, .. } => {
-                self.check_wish(&draft.says, Some(&draft.time), true)
+                self.check_wish(&call.calendar, &draft.says, Some(&draft.time), true)
             }
             EventWork::Change { wish, .. } if wish.is_empty() => {
                 Err(Refusal::Invalid("a change that changes nothing"))
             }
-            EventWork::Change { seen, wish } => {
+            EventWork::Change { seen, wish, .. } => {
                 if seen.occurrence.is_some() && wish.repeats.is_some() {
                     return Err(Refusal::Invalid("one occurrence does not repeat"));
                 }
-                self.check_wish(wish, wish.time.as_ref(), false)
+                self.check_wish(&call.calendar, wish, wish.time.as_ref(), false)
             }
-            EventWork::Answer { reply, .. } if reply.answer == Answer::None => {
-                Err(Refusal::Invalid("an answer that is none"))
-            }
-            EventWork::Answer { reply, .. } => match reply.proposes {
-                Some(_) if reply.answer == Answer::Accepted => {
-                    Err(Refusal::Invalid("a yes to one time that proposes another"))
-                }
-                Some((from, until)) if until <= from => {
-                    Err(Refusal::Invalid("a time that ends before it begins"))
-                }
-                _ => Ok(()),
-            },
+            EventWork::Answer { reply, .. } => check_reply(reply),
             EventWork::Cut { seen, wish, .. } => {
                 if seen.occurrence.is_none() {
                     return Err(Refusal::Invalid("a cut at no occurrence"));
                 }
-                self.check_wish(wish, wish.time.as_ref(), false)
+                self.check_wish(&call.calendar, wish, wish.time.as_ref(), false)
             }
             EventWork::End { seen } if seen.occurrence.is_none() => {
                 Err(Refusal::Invalid("an end at no occurrence"))
             }
+            EventWork::Take {
+                came, answer, by, ..
+            } => {
+                if came.text.len() > MAX_CAME {
+                    return Err(Refusal::Invalid("a mail with too much in it"));
+                }
+                match answer {
+                    Some(_) if *by == TakenBy::Itself => {
+                        Err(Refusal::Invalid("an answer nobody gave"))
+                    }
+                    Some(reply) => check_reply(reply),
+                    None => Ok(()),
+                }
+            }
             EventWork::Delete { .. } | EventWork::End { .. } => Ok(()),
         }
+    }
+}
+
+fn check_reply(reply: &Reply) -> Result<(), Refusal> {
+    match reply.proposes {
+        _ if reply.answer == Answer::None => Err(Refusal::Invalid("an answer that is none")),
+        Some(_) if reply.answer == Answer::Accepted => {
+            Err(Refusal::Invalid("a yes to one time that proposes another"))
+        }
+        Some((from, until)) if until <= from => {
+            Err(Refusal::Invalid("a time that ends before it begins"))
+        }
+        _ => Ok(()),
     }
 }
 

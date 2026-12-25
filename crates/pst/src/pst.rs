@@ -1,10 +1,10 @@
-//! An open file: its header, its password, and the writing of one message.
+//! An open file: its header, its password, and the writing of one message or item.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, Write};
 use std::sync::Arc;
 
-use crate::compose::{self, Written};
+use crate::compose::{self, Loss, Written, items};
 use crate::error::{Damage, Fault, whole};
 use crate::folders::{Known, NextRows};
 use crate::ids::{MESSAGE, MessageId, STORE, kind};
@@ -12,9 +12,9 @@ use crate::ltp::{Props, Table, is_heap};
 use crate::ndb::cache::Cache;
 use crate::ndb::crc::crc32;
 use crate::ndb::crypt::Crypt;
-use crate::ndb::{Format, Ndb, Node};
+use crate::ndb::{Format, Listed, Ndb, Node};
 use crate::text::decode;
-use crate::{MessageError, Output, Patch, PstError};
+use crate::{ItemKind, MessageError, Output, Patch, PstError};
 
 /// `PidTagPstPassword`.
 const PASSWORD: u16 = 0x67ff;
@@ -95,6 +95,20 @@ pub struct Pst<R> {
     pub(crate) is_complete: bool,
     /// How many bytes of messages were written.
     written: u64,
+    /// What is the same for all appointments and contacts, once one was written.
+    items: Option<Arc<items::Known>>,
+}
+
+/// What became of an appointment or a contact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WrittenItem {
+    /// Which of the two it is.
+    pub kind: ItemKind,
+    /// How many bytes were written.
+    pub size: u64,
+    /// What is missing.
+    pub losses: Vec<Loss>,
 }
 
 impl<R> std::fmt::Debug for Pst<R> {
@@ -152,6 +166,7 @@ impl<R: Read + Seek> Pst<R> {
             tables: Cache::new(OPEN_TABLES),
             next_rows: NextRows::default(),
             written: 0,
+            items: None,
         })
     }
 
@@ -252,6 +267,65 @@ impl<R: Read + Seek> Pst<R> {
         message: MessageId,
         out: &mut dyn Output,
     ) -> Result<Written, MessageError> {
+        let written = self.write(message, out, |this, node, out| {
+            compose::write(&mut this.ndb, this.options, node.node, out)
+        })?;
+        let ((written, number), size) = written;
+        if let Some(number) = number {
+            let patch = Patch {
+                at: number.at,
+                size,
+                bytes: number.text.as_bytes(),
+            };
+            out.patch(patch).map_err(MessageError::Output)?;
+        }
+        Ok(Written { size, ..written })
+    }
+
+    /// Writes an appointment as iCalendar (RFC 5545), or a contact or a list of contacts as vCard 3.0 (RFC 2426), and says
+    /// what became of it.
+    ///
+    /// The same item of the same file always gives the same bytes. An appointment keeps the name it has everywhere, so two
+    /// copies of it in one file have one name; a contact has none, and gets one that is made from its place in this file. A
+    /// list names its members by those.
+    ///
+    /// Zones are named as IANA names them, without a description, where Outlook's name for them is known. A rule that ends
+    /// says the last day it holds on. All of it is put together in memory; files of more than 20 MB in all are left out,
+    /// and said to be. Tasks, notes and entries of a journal cannot be written.
+    ///
+    /// # Errors
+    /// As [`write_message`](Self::write_message), and [`MessageError::NoItem`].
+    pub fn write_item(
+        &mut self,
+        item: MessageId,
+        out: &mut dyn Output,
+    ) -> Result<WrittenItem, MessageError> {
+        let (written, size) = self.write(item, out, |this, node, out| {
+            let known = match &this.items {
+                Some(known) => Arc::clone(known),
+                None => Arc::new(items::Known::read(&mut this.ndb)?),
+            };
+            let known = this.items.insert(known);
+            let options = this.options;
+            let written = items::read(&mut this.ndb, options, known, node.nid, node.node)?;
+            out.write_all(written.text.as_bytes())
+                .map_err(MessageError::Output)?;
+            Ok(written)
+        })?;
+        Ok(WrittenItem {
+            kind: written.kind,
+            size,
+            losses: written.losses,
+        })
+    }
+
+    /// Lets `write` write what is in a node, with its limits, and counts it.
+    fn write<T>(
+        &mut self,
+        message: MessageId,
+        out: &mut dyn Output,
+        write: impl FnOnce(&mut Self, Listed, &mut dyn Write) -> Result<T, MessageError>,
+    ) -> Result<(T, u64), MessageError> {
         if self.is_locked() {
             return Err(MessageError::PasswordNeeded);
         }
@@ -278,23 +352,10 @@ impl<R: Read + Seek> Pst<R> {
             most: most.min(total),
             is_over: false,
         };
-        let written = compose::write(&mut self.ndb, self.options, node.node, &mut out);
+        let written = write(self, node, &mut out);
         self.written = self.written.saturating_add(out.count);
         match written {
-            Ok((written, number)) => {
-                if let Some(number) = number {
-                    let patch = Patch {
-                        at: number.at,
-                        size: out.count,
-                        bytes: number.text.as_bytes(),
-                    };
-                    out.out.patch(patch).map_err(MessageError::Output)?;
-                }
-                Ok(Written {
-                    size: out.count,
-                    ..written
-                })
-            }
+            Ok(written) => Ok((written, out.count)),
             Err(_) if out.is_over && total <= most => Err(MessageError::TotalReached),
             Err(_) if out.is_over => Err(MessageError::TooLarge),
             Err(error) => Err(error),

@@ -13,11 +13,13 @@ pub(crate) mod fill;
 mod find;
 pub(crate) mod reader;
 mod recent;
+mod weigh;
 
+pub(crate) use fill::problem;
 pub use find::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MailQuery, SNIPPET_CHARS, SearchOrder,
 };
-pub use recent::MAX_RECENT;
+pub use recent::{MAX_RECENT, Searched};
 
 /// The tables of the index and what keeps them, for the migrations after `my_mail_search::SCHEMA`.
 ///
@@ -92,6 +94,17 @@ pub(crate) const KEEPING: &str = "
             ON CONFLICT (message_id) DO UPDATE SET news = news + 1;
     END;
 ";
+
+/// The index anew with the first three letters of words (`my_mail_search::three_letters!`): every message is indexed again, the newest first, while
+/// my-mail runs.
+pub(crate) const THREE_LETTERS: &str = concat!(
+    my_mail_search::three_letters!(),
+    "
+    DELETE FROM search_prints;
+    INSERT INTO search_queue (message_id, received_at) SELECT id, received_at FROM messages WHERE true
+        ON CONFLICT (message_id) DO UPDATE SET news = news + 1;
+"
+);
 
 #[cfg(test)]
 mod tests;

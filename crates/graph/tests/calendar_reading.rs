@@ -1169,3 +1169,69 @@ async fn an_event_is_found_by_the_name_everybody_has_for_it() {
     let error = client.events_with_uid(&gone, "x").await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotFound);
 }
+
+/// Page after page, by the server's own links; what makes no sense is named by its id, and the ids alone come many at a time.
+#[tokio::test]
+async fn everything_in_a_calendar_is_read_page_after_page() {
+    let server = MockServer::start().await;
+    let at = format!("/v1.0/me/calendars/{TEAM}/events");
+    let whole: Value = serde_json::from_str(&fixture("calendar-event.json", &server)).unwrap();
+    let id = whole["id"].as_str().unwrap().to_owned();
+    let next = format!("{}{at}?$skiptoken=two", server.uri());
+    let pages = [
+        (value!({ "value": [whole], "@odata.nextLink": next }), true),
+        (value!({ "value": [{ "id": "broken" }, 7] }), false),
+    ];
+    for (page, is_first) in pages {
+        let own = Mock::given(method("GET")).and(path(at.clone()));
+        let own = if is_first {
+            own.and(query_param_is_missing("$skiptoken"))
+        } else {
+            own.and(query_param("$skiptoken", "two"))
+        };
+        own.respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .mount(&server)
+            .await;
+    }
+    let client = client(&server);
+    let first = client.every_event(&team(), None).await.unwrap();
+    assert_eq!(first.events.len(), 1);
+    assert!(first.unreadable.is_empty());
+    let second = client
+        .every_event(&team(), first.next.as_ref())
+        .await
+        .unwrap();
+    assert!(second.events.is_empty() && second.next.is_none());
+    assert_eq!(second.unreadable, [Some(event("broken")), None]);
+
+    let first = client.every_event_id(&team(), None).await.unwrap();
+    assert_eq!(first.ids, [event(&id)]);
+    let second = client
+        .every_event_id(&team(), first.next.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(second.ids, [event("broken")]);
+    assert!(second.next.is_none());
+
+    let asked = query(&requests(&server).await[2]);
+    for (name, value) in [("$select", "id"), ("$top", "1000")] {
+        assert!(
+            asked.contains(&(name.to_owned(), value.to_owned())),
+            "{asked:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_calendar_that_is_gone_is_not_an_empty_one() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    let client = client(&server);
+    let gone = client.every_event(&team(), None).await.unwrap_err();
+    assert_eq!(gone.kind(), ErrorKind::NotFound);
+    let gone = client.every_event_id(&team(), None).await.unwrap_err();
+    assert_eq!(gone.kind(), ErrorKind::NotFound);
+}

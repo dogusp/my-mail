@@ -1,14 +1,18 @@
 //! What the main window reminds of (ARCHITECTURE §9.13; DESIGN §3.23, §3.24): automatic replies that go
-//! out, mail links, the keys of the first days, and what was open when my-mail stopped. Plain Rust, tested
+//! out, a keyring that is not open (§3.48), mail links, the keys of the first days, and what was open when my-mail stopped. Plain Rust, tested
 //! without Qt.
 
 use my_mail_core::commands::{CommandId, command};
+use my_mail_core::keys::{KeyReminder, KeysCommand, KeysEvent, KeysTask};
 use my_mail_core::writing::{DraftId, WritingCommand, WritingEvent};
 use my_mail_core::{
-    AccountId, AppCommand, AppEvent, Command, Event, MailLink, MessageId, Recipient, ReminderOf,
-    RepliesCommand, RepliesEvent, Started, Stopped, Task, TaughtKey, Timestamp,
+    AccountId, AppCommand, AppEvent, Command, Event, ImportCommand, KeyringState, MailLink,
+    MessageId, ReadingCommand, ReadingEvent, Recipient, ReminderOf, RepliesCommand, RepliesEvent,
+    Started, Stopped, Task, TaughtKey, Timestamp,
 };
 
+use super::acting::OpenFile;
+use super::keys_view::reminder_words;
 use super::mail_data::MailData;
 use super::reading_view::{Notice, Offer};
 use super::replies_text::reminder;
@@ -25,6 +29,8 @@ pub(crate) enum Effect {
     Tell(Notice),
     /// The main window comes to the front, with the desktop's permission for that.
     Raise(String),
+    /// The step about this key opens over the window.
+    ShowKey(KeyReminder),
     /// The window opens Settings → Automatic replies.
     ShowReplies,
     /// A mail to what a link asks for, with the desktop's permission to put it in front.
@@ -36,14 +42,24 @@ pub(crate) enum Effect {
     /// These were open when my-mail stopped, then.
     Drafts(Vec<DraftId>, Timestamp),
     Messages(Vec<MessageId>),
+    /// A message that is a file gets a window, with the desktop's permission to put it in front.
+    File(OpenFile, String),
 }
 
 /// What the object shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools)] // one flag per property
 pub(crate) struct Face {
     pub(crate) main_window: bool,
+    pub(crate) keyring_text: &'static str,
+    pub(crate) keyring_action: &'static str,
+    /// The card "macOS will ask for your password" is wanted.
+    pub(crate) warns_of_question: bool,
     pub(crate) replies_text: String,
     pub(crate) replies_action: &'static str,
+    pub(crate) key_text: String,
+    pub(crate) key_action: &'static str,
+    pub(crate) key_can_wait: bool,
     pub(crate) ask_mail_links: bool,
     pub(crate) waiting_text: String,
     pub(crate) teach_keys: bool,
@@ -53,8 +69,14 @@ pub(crate) struct Face {
 #[allow(clippy::struct_excessive_bools)] // each is asked on its own
 pub(crate) struct NoticesView {
     data: MailData,
+    /// Whether the sign-ins can be read.
+    keyring: KeyringState,
+    /// The user has said on the card what they want, and the core answers next.
+    card_answered: bool,
     /// Whose automatic replies go out now.
     on: Vec<ReminderOf>,
+    /// What is to be said of a key.
+    key: Option<KeyReminder>,
     /// The main window is wanted: not when a mail link started my-mail.
     main_window: bool,
     ask_mail_links: bool,
@@ -94,6 +116,26 @@ fn taught_by(id: CommandId) -> Option<TaughtKey> {
         CommandId::Search => Some(TaughtKey::Search),
         CommandId::CommandPalette => Some(TaughtKey::Palette),
         _ => None,
+    }
+}
+
+/// What the bar about the keyring says, and its button; nothing while it is open.
+const fn keyring(state: KeyringState) -> (&'static str, &'static str) {
+    match state {
+        // The card says it.
+        KeyringState::Open | KeyringState::NewVersion => ("", ""),
+        KeyringState::Locked => (
+            "Your system's keyring is locked, so my-mail can't sign in. What is on this computer can be read; changes are kept.",
+            "Unlock…",
+        ),
+        KeyringState::StillLocked => (
+            "Still locked. Unlock the keyring when it suits you; until then no new mail comes.",
+            "Unlock…",
+        ),
+        KeyringState::Missing => (
+            "No keyring is running on this computer, so my-mail can't sign in. Start GNOME Keyring, KWallet or KeePassXC.",
+            "Try again",
+        ),
     }
 }
 
@@ -137,8 +179,12 @@ impl NoticesView {
     }
 
     /// What is asked at the start.
-    pub(crate) fn start() -> [Effect; 2] {
-        [app(AppCommand::Ready), replies(RepliesCommand::Query)]
+    pub(crate) fn start() -> [Effect; 3] {
+        [
+            app(AppCommand::Ready),
+            replies(RepliesCommand::Query),
+            Effect::Send(Command::Keys(KeysTask::next(), KeysCommand::AskReminder)),
+        ]
     }
 
     /// What an event changes; `None` when it is not about this.
@@ -151,8 +197,44 @@ impl NoticesView {
                     .retain(|of| self.data.accounts().iter().any(|own| own.id == of.account));
                 Some(Vec::new())
             }
+            Event::Keyring(state) => {
+                // Told again to whoever asks: the card doesn't come back with that.
+                if self.keyring != *state {
+                    self.keyring = *state;
+                    self.card_answered = false;
+                }
+                Some(Vec::new())
+            }
             Event::Replies(event) => self.of_replies(event),
             Event::App(event) => self.of_app(event),
+            Event::Keys(KeysEvent::Reminder(reminder)) => {
+                self.key = *reminder;
+                Some(Vec::new())
+            }
+            Event::Reading(ReadingEvent::FromFile {
+                message,
+                path,
+                name,
+                activation,
+            }) => Some(vec![Effect::File(
+                OpenFile {
+                    message: *message,
+                    path: path.clone(),
+                    name: name.as_str().to_owned(),
+                },
+                activation.clone().unwrap_or_default(),
+            )]),
+            // The dialog for old mail says what is wrong with it.
+            Event::Reading(ReadingEvent::NoMessage { path, activation }) => {
+                self.main_window = true;
+                Some(vec![
+                    Effect::Raise(activation.clone().unwrap_or_default()),
+                    Effect::Send(Command::Import(ImportCommand::Take {
+                        paths: vec![path.clone()],
+                        into: None,
+                    })),
+                ])
+            }
             Event::Writing(WritingEvent::Outbox(messages)) => {
                 let looking = std::mem::take(&mut self.look_for_unsent);
                 let first = messages.first().filter(|_| looking)?;
@@ -214,6 +296,12 @@ impl NoticesView {
                 self.waiting = None;
                 let activation = activation.clone().unwrap_or_default();
                 vec![Effect::Write(link.clone(), activation)]
+            }
+            AppEvent::OpenFile { path, activation } => {
+                vec![Effect::Send(Command::Reading(ReadingCommand::TakeFile {
+                    path: path.clone(),
+                    activation: activation.clone(),
+                }))]
             }
             AppEvent::Task { task, activation } => match task {
                 Task::NewMail => {
@@ -286,6 +374,35 @@ impl NoticesView {
         effects
     }
 
+    /// Something is said or asked there next.
+    pub(crate) fn show_main_window(&mut self) -> Vec<Effect> {
+        self.main_window = true;
+        vec![Effect::Raise(String::new())]
+    }
+
+    /// The button of the bar about the keyring: the system's own window, or another look for one.
+    pub(crate) fn act_on_keyring(&mut self) -> Vec<Effect> {
+        if self.keyring == KeyringState::Open || self.card_answered {
+            return Vec::new();
+        }
+        self.card_answered = self.warns();
+        vec![Effect::Send(Command::UnlockKeyring)]
+    }
+
+    /// The card before macOS asks for the password is wanted.
+    fn warns(&self) -> bool {
+        self.keyring == KeyringState::NewVersion && !self.card_answered
+    }
+
+    /// "Not now" on that card.
+    pub(crate) fn leave_keyring(&mut self) -> Vec<Effect> {
+        if !self.warns() {
+            return Vec::new();
+        }
+        self.card_answered = true;
+        vec![Effect::Send(Command::LeaveKeyring)]
+    }
+
     /// The button of the bar.
     pub(crate) fn act(&self) -> Vec<Effect> {
         match self.on[..] {
@@ -301,6 +418,22 @@ impl NoticesView {
             return Vec::new();
         }
         vec![Effect::ShowReplies]
+    }
+
+    /// The button of the bar about a key.
+    pub(crate) fn act_on_key(&self) -> Vec<Effect> {
+        self.key.map(Effect::ShowKey).into_iter().collect()
+    }
+
+    /// "In a month".
+    pub(crate) fn key_later(&mut self) -> Vec<Effect> {
+        let Some(KeyReminder::NoBackup { key, .. }) = self.key else {
+            return Vec::new();
+        };
+        vec![Effect::Send(Command::Keys(
+            KeysTask::next(),
+            KeysCommand::RemindLater { key },
+        ))]
     }
 
     pub(crate) fn answer_links(&mut self) -> Vec<Effect> {
@@ -326,7 +459,18 @@ impl NoticesView {
     pub(crate) fn face(&self, calendar: &Calendar) -> Face {
         let name = |of: &ReminderOf| -> &str { self.name(of.account) };
         let (replies_text, replies_action) = reminder(calendar, &self.on, name);
+        let (keyring_text, keyring_action) = keyring(self.keyring);
+        let key = self
+            .key
+            .map(|key| reminder_words(key, &self.data, calendar));
+        let (key_text, key_action, key_can_wait) = key.unwrap_or_default();
         Face {
+            keyring_text,
+            keyring_action,
+            warns_of_question: self.warns(),
+            key_text,
+            key_action,
+            key_can_wait,
             main_window: self.main_window,
             replies_text,
             replies_action,
@@ -363,6 +507,56 @@ mod tests {
         (view, work_id, own_id)
     }
 
+    #[test]
+    fn a_file_gets_a_window_or_the_dialog() {
+        let (mut view, ..) = view();
+        let path = std::path::PathBuf::from("/files/offer.eml");
+        let activation = Some("token".to_owned());
+        let open = AppEvent::OpenFile {
+            path: path.clone(),
+            activation: activation.clone(),
+        };
+        assert_eq!(
+            told(&mut view, open),
+            [Effect::Send(Command::Reading(ReadingCommand::TakeFile {
+                path: path.clone(),
+                activation: activation.clone(),
+            }))]
+        );
+        let message = MessageId::from_raw(7).unwrap();
+        let read = Event::Reading(ReadingEvent::FromFile {
+            message,
+            path: path.clone(),
+            name: my_mail_core::SafeFileName::new("offer.eml"),
+            activation: activation.clone(),
+        });
+        let file = OpenFile {
+            message,
+            path: path.clone(),
+            name: "offer.eml".to_owned(),
+        };
+        assert_eq!(
+            view.apply(&read),
+            Some(vec![Effect::File(file, "token".to_owned())])
+        );
+        let none = Event::Reading(ReadingEvent::NoMessage {
+            path: path.clone(),
+            activation,
+        });
+        assert_eq!(
+            view.apply(&none),
+            Some(vec![
+                Effect::Raise("token".to_owned()),
+                Effect::Send(Command::Import(ImportCommand::Take {
+                    paths: vec![path],
+                    into: None,
+                })),
+            ])
+        );
+        assert!(view.face(&calendar(NOW)).main_window);
+        assert_eq!(view.show_main_window(), [Effect::Raise(String::new())]);
+    }
+
     fn told(view: &mut NoticesView, event: AppEvent) -> Vec<Effect> {
         view.apply(&Event::App(event)).expect("an event of this")
     }
@@ -389,6 +583,73 @@ mod tests {
             }),
             ..Started::default()
         })
+    }
+
+    #[test]
+    fn a_keyring_that_is_not_open_has_a_bar_until_it_is() {
+        let (mut view, ..) = view();
+        assert_eq!(view.act_on_keyring(), [] as [Effect; 0]);
+        assert_eq!(view.face(&calendar(NOW)).keyring_text, "");
+        for (state, words, action) in [
+            (
+                KeyringState::Locked,
+                "Your system's keyring is locked, so my-mail can't sign in. What is on this computer can be read; changes are kept.",
+                "Unlock…",
+            ),
+            (
+                KeyringState::StillLocked,
+                "Still locked. Unlock the keyring when it suits you; until then no new mail comes.",
+                "Unlock…",
+            ),
+            (
+                KeyringState::Missing,
+                "No keyring is running on this computer, so my-mail can't sign in. Start GNOME Keyring, KWallet or KeePassXC.",
+                "Try again",
+            ),
+        ] {
+            assert_eq!(view.apply(&Event::Keyring(state)), Some(Vec::new()));
+            let face = view.face(&calendar(NOW));
+            assert_eq!((face.keyring_text, face.keyring_action), (words, action));
+            // Every press is a new try.
+            for _ in 0..2 {
+                assert_eq!(
+                    view.act_on_keyring(),
+                    [Effect::Send(Command::UnlockKeyring)]
+                );
+            }
+        }
+        view.apply(&Event::Keyring(KeyringState::Open));
+        let face = view.face(&calendar(NOW));
+        assert_eq!((face.keyring_text, face.keyring_action), ("", ""));
+    }
+
+    #[test]
+    fn the_card_comes_before_the_system_asks_and_once() {
+        let new_version = Event::Keyring(KeyringState::NewVersion);
+        for goes_on in [true, false] {
+            let (mut view, ..) = view();
+            assert_eq!(view.leave_keyring(), [] as [Effect; 0]);
+            view.apply(&new_version);
+            let face = view.face(&calendar(NOW));
+            assert!(face.warns_of_question);
+            assert_eq!(face.keyring_text, "", "the card says it");
+            let (effects, command) = if goes_on {
+                (view.act_on_keyring(), Command::UnlockKeyring)
+            } else {
+                (view.leave_keyring(), Command::LeaveKeyring)
+            };
+            assert_eq!(effects, [Effect::Send(command)]);
+            // It is told again to whoever asks for the accounts meanwhile.
+            view.apply(&new_version);
+            assert!(!view.face(&calendar(NOW)).warns_of_question);
+            assert_eq!(view.act_on_keyring(), [] as [Effect; 0]);
+            assert_eq!(view.leave_keyring(), [] as [Effect; 0]);
+            // The bar goes on from there.
+            view.apply(&Event::Keyring(KeyringState::Locked));
+            let face = view.face(&calendar(NOW));
+            assert!(!face.warns_of_question && face.keyring_action == "Unlock…");
+            assert_eq!(view.act_on_keyring().len(), 1);
+        }
     }
 
     #[test]
@@ -649,6 +910,7 @@ mod tests {
             subject: String::new(),
             queued_at: at(-1),
             state: my_mail_core::writing::OutboxState::Waiting,
+            is_about_meeting: false,
         };
         view.apply(&Event::Writing(WritingEvent::Outbox(
             (1..=count).map(waiting).collect(),

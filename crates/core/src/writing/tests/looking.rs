@@ -13,7 +13,6 @@ use super::post_office::imap::Trick;
 use super::post_office::{Keeps, field};
 use super::support::Refusal;
 use super::wire::{Fate, Spot};
-use super::world::World as _;
 
 /// Long enough for whatever has to happen before it is over, also on a busy machine.
 const SOON: Duration = Duration::from_secs(3);
@@ -343,31 +342,6 @@ async fn ending_does_not_wait_for_a_look() {
     hand.copy_comes();
     hand.bench.start();
     hand.found(draft).await;
-    hand.bench.stop().await;
-}
-
-/// my-mail knows no way to send at Gmail yet, and says so instead of keeping a mail in the outbox for ever.
-#[tokio::test]
-async fn at_gmail_send_says_that_it_cannot() {
-    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
-    let account = hand.bench.account();
-    let mut tokens = hand.office.mailbox(1);
-    tokens.is_at_gmail = true;
-    let mailboxes = vec![(account, tokens)];
-    hand.bench.mailboxes.send_replace(mailboxes);
-    let compose = hand.bench.written(WORDS).await;
-    let anyway = false;
-    hand.bench.send(WritingCommand::Send { compose, anyway });
-    let blocker = hand
-        .bench
-        .find(|event| match event {
-            WritingEvent::Blocked { blocker, .. } => Some(blocker.clone()),
-            _ => None,
-        })
-        .await;
-    assert_eq!(blocker, SendBlocker::NoWay);
-    let kept = hand.bench.store.drafts().await.unwrap();
-    assert!(kept.iter().all(|row| row.outbox.is_none()));
     hand.bench.stop().await;
 }
 

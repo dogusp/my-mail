@@ -2,11 +2,13 @@
 
 use std::fmt;
 
-use my_mail_model::{InternetId, Mailbox, MeetingMessage, Timestamp};
+use my_mail_mime::MessageView;
+use my_mail_model::{InternetId, Mailbox, MeetingMessage, MessageProtection, Timestamp};
 use my_mail_search::{Calendar, Places, Query};
 use my_mail_store::{AttachmentRecord, BodyKind};
 
 use crate::error::ProviderError;
+use crate::imap::reading::{File, Shown};
 use crate::sender_check::SenderCheck;
 use crate::sync::Placed;
 use crate::{gmail, imap};
@@ -37,6 +39,79 @@ pub struct Body {
     /// Whether the text is all there. A server can end too early, however often it is asked: then what came is here. It must not
     /// be kept, and the user has to be told.
     pub is_whole: bool,
+    /// Whether something in it is signed or encrypted, as far as the text's way here shows it. Then only the whole message as it
+    /// came ([`Client::download`](crate::Client::download)) says what.
+    pub is_protected: bool,
+}
+
+/// What a reader is shown of a message, or of what came out of one that was signed or encrypted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Readable {
+    /// What the text is written in.
+    pub kind: BodyKind,
+    /// The text, whole.
+    pub content: String,
+    /// The files. The id of each is the number of its part in the message that was read.
+    pub files: Vec<AttachmentRecord>,
+    /// The numbers of the encrypted parts, as they stand in the text. They are among the files too.
+    pub encrypted: Vec<String>,
+}
+
+impl fmt::Debug for Readable {
+    /// Sizes only.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Readable")
+            .field("kind", &self.kind)
+            .field("bytes", &self.content.len())
+            .field("files", &self.files.len())
+            .field("encrypted", &self.encrypted.len())
+            .finish()
+    }
+}
+
+impl Readable {
+    /// Reads what is shown of `message`, by the same rules as every text of a mail server. It takes time in proportion to its size.
+    #[must_use]
+    pub fn of(message: MessageView<'_>) -> Self {
+        let mut shown = Shown::default();
+        shown.add(message, None);
+        let encrypted = std::mem::take(&mut shown.encrypted);
+        let files = std::mem::take(&mut shown.files);
+        let (kind, content) = shown.body();
+        Self {
+            kind,
+            content,
+            files: files.into_iter().filter_map(File::record).collect(),
+            encrypted,
+        }
+    }
+}
+
+/// What the kind of a whole message says about its protection, in the list. `None` when it says nothing: a part of it can be
+/// encrypted all the same.
+pub(crate) fn protection_of(
+    media: &str,
+    subtype: &str,
+    smime_type: Option<&str>,
+) -> Option<MessageProtection> {
+    let is = |one: &str, other: &str| one.eq_ignore_ascii_case(other);
+    if is(media, "multipart") {
+        return match () {
+            () if is(subtype, "signed") => Some(MessageProtection::Signed),
+            () if is(subtype, "encrypted") => Some(MessageProtection::Encrypted),
+            () => None,
+        };
+    }
+    let is_smime =
+        is(media, "application") && (is(subtype, "pkcs7-mime") || is(subtype, "x-pkcs7-mime"));
+    is_smime.then(|| {
+        if smime_type.is_some_and(|kind| is(kind, "signed-data")) {
+            MessageProtection::Signed
+        } else {
+            MessageProtection::Encrypted
+        }
+    })
 }
 
 /// The most that is read of all calendar texts of a message together, in bytes as they are sent. What is larger is a file.

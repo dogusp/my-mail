@@ -36,7 +36,7 @@ use my_mail_graph::{
 };
 use my_mail_model::{
     CategoryColour, CategoryName, Classification, FailureReason, FlagStatus, FolderRole,
-    RemoteFolder, ServerId, Whereabouts,
+    RemoteFolder, ServerId, Whereabouts, address_key,
 };
 use my_mail_store::{
     Answer, CategoryResult, CategoryTask, CategoryWork, DeletionResult, DeletionWork, FolderResult,
@@ -818,10 +818,14 @@ async fn rule_of<T: AccessTokens>(
     graph: &GraphClient<T>,
     work: &SenderWork,
 ) -> Result<Option<graph::SenderInference>, GraphError> {
-    let wanted = work.sender.address.as_str();
+    let wanted = work.sender.address.key();
     Ok(graph
         .sender_inferences()
         .await?
         .into_iter()
-        .find(|rule| rule.sender.address.eq_ignore_ascii_case(wanted)))
+        .find(|rule| address_key(&rule.sender.address) == wanted))
 }
+
+#[cfg(test)]
+#[path = "changes_tests.rs"]
+mod tests;

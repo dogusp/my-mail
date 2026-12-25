@@ -4,9 +4,10 @@
 use my_mail_model::{
     CutPart, CutPlan, CutSince, CutStart, EventField, EventOutcome, EventSeen, EventWish,
     EventWork, LinkLoss, NewItemKey, OccurrenceKey, RepeatEnd, RepeatOn, RepeatRule, Telling,
-    Weekday,
+    Weekday, WholeLosses, WholeStart,
 };
-use my_mail_provider::calendar::{Attempt, Refusal};
+use my_mail_provider::ErrorKind;
+use my_mail_provider::calendar::{Attempt, CalendarError, Refusal};
 
 use crate::world::{BEN, Fake, Mishap, World, at, day, done, hour, key};
 use crate::{ben, titled, weekly, with_series};
@@ -158,6 +159,59 @@ async fn what_is_lost_is_said_before_and_nothing_else_is_lost() {
             panic!("{}", world.name);
         };
         assert_eq!(plan.losses.answers, [], "{}", world.name);
+    }
+}
+
+#[tokio::test]
+async fn what_a_change_of_the_whole_series_takes_is_said_before() {
+    for mut world in World::all().await {
+        furnish(&mut world).await;
+        let writes = world.writes();
+        let later = EventWish {
+            time: Some(hour(3, 15, 10)),
+            ..EventWish::default()
+        };
+        let start = world.plan_whole("Stand-up", &later).await.unwrap();
+        let WholeStart::Ready(losses) = start else {
+            panic!("{}: {start:?}", world.name);
+        };
+        if world.is_microsoft() {
+            let changed: Vec<_> = losses.changed.iter().map(|lost| lost.key).collect();
+            assert_eq!(changed, [key(3, 29, 9), key(4, 12, 9)]);
+            assert_eq!(losses.changed[0].parts, [CutPart::Title]);
+            assert_eq!(losses.called_off, [key(3, 22, 9), key(4, 19, 9)]);
+        } else {
+            assert!(losses.is_empty(), "{}: {losses:?}", world.name);
+        }
+        // Another title sets nothing back.
+        let start = world.plan_whole("Stand-up", &titled("Coffee")).await;
+        let nothing = WholeStart::Ready(WholeLosses::default());
+        assert_eq!(start.unwrap(), nothing, "{}", world.name);
+        assert_eq!(world.writes(), writes, "{}", world.name);
+        if !world.is_microsoft() {
+            continue;
+        }
+        // Somebody else gives the series another title, and then deletes it.
+        let known = world.shelf.clone();
+        let seen = world.seen("Stand-up", None);
+        done(
+            world
+                .change(seen, titled("Sit-down"), Telling::People)
+                .await
+                .unwrap(),
+        );
+        let now = std::mem::replace(&mut world.shelf, known.clone());
+        let start = world.plan_whole("Stand-up", &later).await.unwrap();
+        assert!(
+            matches!(start, WholeStart::ChangedElsewhere(_)),
+            "{start:?}"
+        );
+        world.shelf = now;
+        let seen = world.seen("Sit-down", None);
+        done(world.delete(seen, Telling::People).await.unwrap());
+        world.shelf = known;
+        let start = world.plan_whole("Stand-up", &later).await.unwrap();
+        assert_eq!(start, WholeStart::Gone);
     }
 }
 
@@ -594,6 +648,187 @@ async fn a_change_in_the_middle_of_a_cut_takes_it_back() {
     assert_eq!(world.count(), 1);
 }
 
+/// The mails of a kind about what is called so.
+fn mails(world: &World, kind: &str, subject: &str) -> usize {
+    let Fake::Microsoft(fake) = &world.fake else {
+        unreachable!()
+    };
+    let mut mailbox = fake.mailbox();
+    let mails = mailbox.calendar().mails.iter();
+    mails
+        .filter(|mail| mail.kind == kind && mail.subject == subject)
+        .count()
+}
+
+/// The mails about the new series: invitations and cancellations.
+fn heard(world: &World) -> (usize, usize) {
+    let of = |kind| mails(world, kind, "Short stand-up");
+    (of("invitation"), of("cancellation"))
+}
+
+fn never_does(world: &World, part: &str) {
+    let Fake::Microsoft(fake) = &world.fake else {
+        unreachable!()
+    };
+    let trouble = crate::graph::Trouble::Refused(403, "ErrorAccessDenied");
+    fake.mailbox().write_fails(part, 99, trouble);
+}
+
+fn heal(world: &World) {
+    let Fake::Microsoft(fake) = &world.fake else {
+        unreachable!()
+    };
+    fake.mailbox().heal();
+}
+
+/// Ben is invited to the new series by the time the old one can't be ended: one of the two has to go, or he has all later meetings twice.
+#[tokio::test]
+async fn an_old_series_that_cannot_end_is_the_only_one_left() {
+    let mut world = World::microsoft().await;
+    furnish(&mut world).await;
+    let before = world.agenda_anew().await;
+    let agreed = plan(&world, Some(&wish())).await;
+    let series = world.shelf.event("Stand-up").event.id.clone();
+    never_does(&world, &format!("/events/{}", series.as_str()));
+    let work = work(&world, wish());
+    let call = world.call(work, Telling::People);
+    let sent = world.send(&call, Some(&agreed.kept), Attempt::First).await;
+    let error = sent.unwrap_err();
+    // Trying again would invite him once more, and call it off once more.
+    assert!(matches!(error, CalendarError::TakenBack(_)), "{error}");
+    assert_eq!(error.kind(), ErrorKind::AccessDenied);
+    assert_eq!((world.count(), heard(&world)), (1, (1, 1)));
+    assert_eq!(world.agenda_anew().await, before);
+}
+
+/// And the new one can't be deleted either: both are there, which nobody may call refused. Each try finds the one there is.
+#[tokio::test]
+async fn two_series_that_both_have_to_stay_are_told_as_a_doubt() {
+    let mut world = World::microsoft().await;
+    furnish(&mut world).await;
+    let agreed = plan(&world, Some(&wish())).await;
+    let series = world.shelf.event("Stand-up").event.id.clone();
+    never_does(&world, &format!("/events/{}", series.as_str()));
+    // With people in it, it is deleted by calling it off.
+    never_does(&world, "/cancel");
+    let work = work(&world, wish());
+    let call = world.call(work, Telling::People);
+    for attempt in [Attempt::First, Attempt::Again, Attempt::Again] {
+        let sent = world.send(&call, Some(&agreed.kept), attempt).await;
+        let error = sent.unwrap_err();
+        assert!(
+            matches!(error, CalendarError::NotSeen),
+            "{attempt:?}: {error}"
+        );
+        assert_eq!((world.count(), heard(&world)), (2, (1, 0)), "{attempt:?}");
+    }
+    heal(&world);
+    let again = world.send(&call, Some(&agreed.kept), Attempt::Again).await;
+    assert!(matches!(again, Ok(EventOutcome::Cut { .. })), "{again:?}");
+    assert_eq!(world.agenda_anew().await, expected(&world));
+    assert_eq!((world.count(), heard(&world)), (2, (1, 0)));
+}
+
+/// Any single request is refused, the looks at the called-off days among them; with `stays` the new series can't be deleted from then on.
+/// As long as the old series goes on, a plain refusal is told only when it is the only one. Returns how often the new one was taken back after
+/// Ben was invited, and how often it stayed.
+async fn whatever_is_refused(stays: bool) -> (usize, usize) {
+    let (mut taken_back, mut stayed) = (0, 0);
+    for request in 0.. {
+        let mut world = World::gated(0).await;
+        furnish(&mut world).await;
+        let agreed = plan(&world, Some(&wish())).await;
+        let updates = mails(&world, "update", "Stand-up");
+        let work = work(&world, wish());
+        let call = world.call(work, Telling::People);
+        let before = world.requests();
+        world.fail_after(request, Mishap::Denied);
+        let sent = world.send_among(&call, &agreed.kept, async |world: &World, step| {
+            if stays && step == request + 1 {
+                never_does(world, "DELETE");
+                never_does(world, "/cancel");
+            }
+        });
+        let sent = sent.await;
+        let asked = world.requests() - before;
+        world.recover();
+        heal(&world);
+        let what = format!("{stays}, request {request} of {asked}");
+        let has_ended = mails(&world, "update", "Stand-up") > updates;
+        match sent {
+            Ok(EventOutcome::Cut { .. }) => assert_eq!(world.count(), 2, "{what}"),
+            Ok(EventOutcome::WouldComeBack(_)) => assert_eq!(world.count(), 1, "{what}"),
+            Ok(other) => panic!("{what}: {other:?}"),
+            Err(CalendarError::TakenBack(_)) => {
+                assert_eq!((world.count(), heard(&world)), (1, (1, 1)), "{what}");
+                taken_back += 1;
+            }
+            Err(error) => {
+                if matches!(error, CalendarError::NotSeen) {
+                    assert_eq!(world.count(), 2, "{what}");
+                    stayed += 1;
+                } else {
+                    assert!(has_ended || world.count() == 1, "{what}: {error}");
+                }
+                let again = world.send(&call, Some(&agreed.kept), Attempt::Again).await;
+                assert!(
+                    matches!(again, Ok(EventOutcome::Cut { .. })),
+                    "{what}: {again:?}"
+                );
+                assert_eq!(world.agenda_anew().await, expected(&world), "{what}");
+                assert_eq!((world.count(), heard(&world)), (2, (1, 0)), "{what}");
+            }
+        }
+        if asked <= request {
+            break;
+        }
+    }
+    (taken_back, stayed)
+}
+
+#[tokio::test]
+async fn whatever_is_refused_in_a_cut_leaves_one_series_or_a_doubt() {
+    let (taken_back, stayed) = whatever_is_refused(false).await;
+    // The second look at the called-off days, and the end of the old series with the look before it.
+    assert!(taken_back >= 3, "{taken_back}");
+    // The old one couldn't be looked at.
+    assert!(stayed >= 1, "{stayed}");
+}
+
+#[tokio::test]
+async fn whatever_is_refused_in_a_cut_that_cannot_be_taken_back_is_a_doubt() {
+    let (taken_back, stayed) = whatever_is_refused(true).await;
+    assert_eq!(taken_back, 0);
+    // The first look at the called-off days too.
+    assert!(stayed >= 5, "{stayed}");
+}
+
+/// Ben has his invitation to the new series, and nobody heard of that: the cut goes on from there, and what was called off stays so.
+#[tokio::test]
+async fn a_cut_whose_guests_were_invited_unheard_brings_no_day_back() {
+    for request in 0..100 {
+        let mut world = World::gated(0).await;
+        furnish(&mut world).await;
+        let agreed = plan(&world, Some(&wish())).await;
+        let work = work(&world, wish());
+        let call = world.call(work, Telling::People);
+        world.cut_after(request, Mishap::LostAnswer);
+        let first = world.send(&call, Some(&agreed.kept), Attempt::First).await;
+        world.recover();
+        if heard(&world).0 == 0 {
+            continue;
+        }
+        assert!(first.is_err(), "its answer was lost");
+        let again = world.send(&call, Some(&agreed.kept), Attempt::Again).await;
+        assert!(matches!(again, Ok(EventOutcome::Cut { .. })), "{again:?}");
+        assert_eq!(world.agenda_anew().await, expected(&world));
+        // The old series has mails of its own: a day before the cut may have to be called off once more.
+        assert_eq!((world.count(), heard(&world)), (2, (1, 0)));
+        return;
+    }
+    panic!("nobody was ever invited");
+}
+
 /// Meetings before the cut that Exchange gives back, and will not have called off again, are named.
 #[tokio::test]
 async fn an_earlier_day_that_comes_back_for_good_is_named() {
@@ -736,5 +971,149 @@ async fn a_new_series_somebody_works_with_stays() {
             let is_there = now.iter().any(|line| line.ends_with(title));
             assert!(is_there, "{name}: {now:?}");
         }
+    }
+}
+
+/// An hour later, all of it.
+fn an_hour_later() -> EventWish {
+    EventWish {
+        time: Some(hour(3, 15, 10)),
+        ..EventWish::default()
+    }
+}
+
+/// The user was shown nothing, or something else than what would go by the time the change is made: nothing is written, and it is named.
+#[tokio::test]
+async fn a_whole_series_loses_only_what_the_user_was_shown() {
+    for is_own_change in [true, false] {
+        let mut world = World::microsoft().await;
+        let says = EventWish {
+            repeats: Some(Some(weekly())),
+            ..titled("Stand-up")
+        };
+        let made = world.create(hour(3, 15, 9), says, Telling::Nobody).await;
+        done(made.unwrap());
+        world.read().await;
+        let mut agreed = WholeLosses::default();
+        let whole = |world: &World, agreed: &WholeLosses| EventWork::Change {
+            seen: world.seen("Stand-up", None),
+            wish: Box::new(an_hour_later()),
+            loses: Box::new(agreed.clone()),
+        };
+        for step in 0..2 {
+            let start = world.plan_whole("Stand-up", &an_hour_later()).await;
+            assert_eq!(start.unwrap(), WholeStart::Ready(agreed.clone()));
+            let known = world.shelf.clone();
+            if step == 0 {
+                let seen = world.seen("Stand-up", Some(key(3, 29, 9)));
+                let changed = world.change(seen, titled("Theirs"), Telling::Nobody).await;
+                done(changed.unwrap());
+            } else {
+                let seen = world.seen("Stand-up", Some(key(4, 5, 9)));
+                done(world.delete(seen, Telling::Nobody).await.unwrap());
+            }
+            if !is_own_change {
+                world.shelf = known;
+            }
+            let writes = world.writes();
+            let outcome = world.act(whole(&world, &agreed), Telling::Nobody).await;
+            let Ok(EventOutcome::WouldLose(news)) = outcome else {
+                panic!("own {is_own_change}, {step}: {outcome:?}")
+            };
+            assert_eq!(world.writes(), writes);
+            assert_eq!(news.len(), step + 1, "{news:?}");
+            let shown = world.agenda_anew().await;
+            assert!(shown.iter().any(|line| line.contains("Theirs")));
+            let start = world.plan_whole("Stand-up", &an_hour_later()).await;
+            let WholeStart::Ready(losses) = start.unwrap() else {
+                panic!("it is as the user sees it")
+            };
+            assert_eq!(losses.changed.len() + losses.called_off.len(), step + 1);
+            agreed = losses;
+        }
+        // Another title takes nothing, and asks nothing.
+        let seen = world.seen("Stand-up", None);
+        done(
+            world
+                .change(seen, titled("Stand-up 2"), Telling::Nobody)
+                .await
+                .unwrap(),
+        );
+        let seen = world.seen("Stand-up 2", None);
+        done(
+            world
+                .change(seen, titled("Stand-up"), Telling::Nobody)
+                .await
+                .unwrap(),
+        );
+        // As it was shown, it goes.
+        done(
+            world
+                .act(whole(&world, &agreed), Telling::Nobody)
+                .await
+                .unwrap(),
+        );
+        let shown = world.agenda_anew().await;
+        assert!(
+            !shown.iter().any(|line| line.contains("Theirs")),
+            "{shown:?}"
+        );
+        // What was agreed to and is there no more is no question.
+        done(
+            world
+                .act(
+                    EventWork::Change {
+                        seen: world.seen("Stand-up", None),
+                        wish: Box::new(EventWish {
+                            time: Some(hour(3, 15, 11)),
+                            ..EventWish::default()
+                        }),
+                        loses: Box::new(agreed),
+                    },
+                    Telling::Nobody,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+}
+
+/// The other servers keep what differs, also when it was changed after the user had been told that nothing goes.
+#[tokio::test]
+async fn elsewhere_a_whole_series_keeps_what_differs() {
+    for mut world in World::all().await {
+        if world.is_microsoft() {
+            continue;
+        }
+        let says = EventWish {
+            repeats: Some(Some(weekly())),
+            ..titled("Stand-up")
+        };
+        let made = world.create(hour(3, 15, 9), says, Telling::Nobody).await;
+        done(made.unwrap());
+        world.read().await;
+        let start = world.plan_whole("Stand-up", &an_hour_later()).await;
+        assert_eq!(start.unwrap(), WholeStart::Ready(WholeLosses::default()));
+        let known = world.shelf.clone();
+        let seen = world.seen("Stand-up", Some(key(3, 29, 9)));
+        done(
+            world
+                .change(seen, titled("Theirs"), Telling::Nobody)
+                .await
+                .unwrap(),
+        );
+        world.shelf = known;
+        for _ in 0..3 {
+            let seen = world.seen("Stand-up", None);
+            let outcome = world.change(seen, an_hour_later(), Telling::Nobody).await;
+            // A file that is another one is read again first.
+            if matches!(outcome.unwrap(), EventOutcome::Done(_)) {
+                break;
+            }
+        }
+        let shown = world.agenda_anew().await;
+        let is_there = |words: &str| shown.iter().any(|line| line.contains(words));
+        assert!(is_there("Theirs"), "{}: {shown:?}", world.name);
+        assert!(is_there("10:00 Stand-up"), "{}: {shown:?}", world.name);
     }
 }

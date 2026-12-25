@@ -1,38 +1,68 @@
 //! The hub: commands, what is told, and what is done without anybody asking.
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use my_mail_auth::Ask;
-use my_mail_model::AccountId;
+use my_mail_model::{AccountId, DraftId};
 use my_mail_store::StoreError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::bench::{DAY, ME, Made, Step, WORDS, World, file, today};
 use crate::Event;
-use crate::accounts::TypedPassword;
 use crate::accounts::tests::support::{Door, Op, failed};
+use crate::accounts::{Bus, ParentWindow, TypedPassword};
 use crate::event::EventSink;
 use crate::keys::hub::{Hub, reminder, without_keys};
 use crate::keys::view::{
-    AskPassphrase, FileTrouble, KeyReminder, KeyState, KeyTrouble, KeysCommand, KeysDone,
-    KeysEvent, KeysPage, KeysWork, OwnKeyId,
+    AskPassphrase, FileTrouble, KeyKind, KeyReminder, KeyState, KeyTrouble, KeysCommand, KeysDone,
+    KeysEvent, KeysPage, KeysTask, KeysWork, OwnKeyId, PeoplePage, PersonState,
 };
 use crate::keys::workshop::{Fault, LeftOut};
-use crate::keys::{Holder, Holders, Input};
+use crate::keys::{ForDrafts, Holder, Holders, Input};
 
 const SECOND_WORDS: &str = "nine large quiet trees";
 
-/// The accounts, which a test can change.
+/// The accounts, which a test can change, and the words that are kept of their encrypted messages.
 #[derive(Clone, Default)]
-struct People(Arc<Mutex<Vec<Holder>>>);
+struct People(Arc<Mutex<Vec<Holder>>>, Arc<Mutex<Words>>);
+
+#[derive(Default)]
+struct Words {
+    /// The keys whose words were forgotten.
+    forgotten: Vec<Vec<u8>>,
+    /// They can't be: the disk is full.
+    is_full: bool,
+}
 
 #[allow(clippy::unused_async_trait_impl)] // The real one asks the accounts.
 impl Holders for People {
     async fn all(&self) -> Vec<Holder> {
         self.0.lock().unwrap().clone()
     }
+
+    async fn forget_words_of(&self, key: Vec<u8>) -> Result<(), StoreError> {
+        let mut words = self.1.lock().unwrap();
+        if words.is_full {
+            return Err(StoreError::DiskFull {
+                path: "mail.db".into(),
+                source: Box::new(std::io::Error::other("synthetic")),
+            });
+        }
+        words.forgotten.push(key);
+        Ok(())
+    }
+}
+
+/// Whoever keeps the drafts.
+struct Drafts {
+    /// These would be lost with the key. `None`: nobody answers.
+    lost: Option<BTreeSet<DraftId>>,
+    /// What it heard: the key that is to go, or `None` for one that stays.
+    heard: Vec<Option<OwnKeyId>>,
 }
 
 /// A hub that runs, and what it told.
@@ -42,6 +72,9 @@ struct Running {
     task: JoinHandle<()>,
     me: AccountId,
     people: People,
+    drafts: Arc<Mutex<Drafts>>,
+    /// The number of what was asked for last: the answer has it too.
+    asked: Cell<KeysTask>,
 }
 
 fn typed(words: &str) -> TypedPassword {
@@ -50,6 +83,11 @@ fn typed(words: &str) -> TypedPassword {
 
 impl Running {
     fn start(world: &World) -> Self {
+        // No bus: nothing opens on the screen of whoever runs the tests.
+        Self::on(world, Bus::Address("unix:path=/nowhere".to_owned()))
+    }
+
+    fn on(world: &World, bus: Bus) -> Self {
         let (inputs, receiver) = mpsc::unbounded_channel();
         let (sink, events) = mpsc::unbounded_channel();
         let (me, people) = (AccountId::random(), People::default());
@@ -58,18 +96,49 @@ impl Running {
             name: "Alex".to_owned(),
             address: ME.to_owned(),
         });
-        let hub = Hub::new(world.keys.clone(), people.clone(), EventSink::new(sink));
+        let drafts = Arc::new(Mutex::new(Drafts {
+            lost: Some(BTreeSet::new()),
+            heard: Vec::new(),
+        }));
+        let (say, mut said) = mpsc::unbounded_channel();
+        let keeper = Arc::clone(&drafts);
+        tokio::spawn(async move {
+            while let Some(what) = said.recv().await {
+                let mut keeper = keeper.lock().unwrap();
+                match what {
+                    ForDrafts::Leave { key, reply } => {
+                        keeper.heard.push(Some(key));
+                        if let Some(lost) = keeper.lost.clone() {
+                            reply.send(lost).unwrap();
+                        }
+                    }
+                    ForDrafts::Stays => keeper.heard.push(None),
+                }
+            }
+        });
+        let hub = Hub::new(
+            world.keys.clone(),
+            people.clone(),
+            say,
+            bus,
+            EventSink::new(sink),
+        );
         Self {
             inputs,
             events,
             task: tokio::spawn(hub.run(receiver)),
             me,
             people,
+            drafts,
+            asked: Cell::new(KeysTask::next()),
         }
     }
 
     fn send(&self, command: KeysCommand) {
-        self.inputs.send(Input::Command(command)).unwrap();
+        self.asked.set(KeysTask::next());
+        self.inputs
+            .send(Input::Command(self.asked.get(), command))
+            .unwrap();
     }
 
     /// The next event about keys that is this.
@@ -91,18 +160,27 @@ impl Running {
     }
 
     async fn done(&mut self) -> KeysDone {
+        let asked = self.asked.get();
         let done = self.next(|event| match event {
-            KeysEvent::Done(done) => Some(done),
-            KeysEvent::NotDone { what, why } => panic!("{what:?}: {why:?}"),
+            KeysEvent::Done { task, done } => {
+                assert_eq!(task, asked, "{done:?}");
+                Some(done)
+            }
+            KeysEvent::NotDone { what, why, .. } => panic!("{what:?}: {why:?}"),
             _ => None,
         });
         done.await
     }
 
     async fn not_done(&mut self) -> (KeysWork, KeyTrouble) {
+        let asked = self.asked.get();
         let not = self.next(|event| match event {
-            KeysEvent::NotDone { what, why } => Some((what, why)),
-            KeysEvent::Done(done) => panic!("{done:?}"),
+            KeysEvent::NotDone { task, what, why } => {
+                // Nobody asked for the upkeep.
+                assert_eq!(task == asked, what != KeysWork::Upkeep, "{what:?}");
+                Some((what, why))
+            }
+            KeysEvent::Done { done, .. } => panic!("{done:?}"),
             _ => None,
         });
         not.await
@@ -131,7 +209,10 @@ impl Running {
             passphrase: None,
         });
         match self.done().await {
-            KeysDone::Made(key) => key,
+            KeysDone::Made { account, key } => {
+                assert_eq!(account, self.me);
+                key
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -186,11 +267,17 @@ async fn a_key_is_made_backed_up_and_removed() {
 
     hub.send(KeysCommand::Renew { key });
     assert_eq!(hub.done().await, KeysDone::Renewed(key));
-    hub.send(KeysCommand::Remove { key });
+    hub.send(KeysCommand::Remove {
+        key,
+        with_drafts: BTreeSet::new(),
+    });
     assert_eq!(hub.done().await, KeysDone::Removed(key));
     hub.page(|page| page.keys.is_empty()).await;
     // Whatever is pressed on a row that is gone meanwhile is answered.
-    hub.send(KeysCommand::Remove { key });
+    hub.send(KeysCommand::Remove {
+        key,
+        with_drafts: BTreeSet::new(),
+    });
     assert_eq!(
         hub.not_done().await,
         (KeysWork::Remove(key), KeyTrouble::Changed)
@@ -263,6 +350,31 @@ async fn files_are_read_and_what_is_wrong_with_them_is_told() {
     hub.stop().await;
 }
 
+/// Opening a pipe waits for its other end, which may never come.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pipe_is_not_waited_for() {
+    let world = World::new().await;
+    let mut hub = Running::start(&world);
+    let pipe = world.folder.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    // The other end is there, so that this fails and does not wait if the pipe is opened.
+    let _other_end = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
+    hub.send(KeysCommand::BringIn {
+        file: pipe,
+        password: typed(""),
+        passphrase: None,
+    });
+    let why = KeyTrouble::File(FileTrouble::Other);
+    assert_eq!(hub.not_done().await, (KeysWork::BringIn, why));
+    hub.stop().await;
+}
+
 #[tokio::test]
 async fn the_passphrase_is_asked_for_and_given() {
     let world = World::new().await;
@@ -321,7 +433,10 @@ async fn an_account_that_is_gone_gets_no_key() {
         account: hub.me,
         passphrase: None,
     });
-    assert_eq!(hub.not_done().await, (KeysWork::Make, KeyTrouble::Changed));
+    assert_eq!(
+        hub.not_done().await,
+        (KeysWork::Make(hub.me), KeyTrouble::Changed)
+    );
     // The key stays for old mail, and is nobody's.
     hub.send(KeysCommand::Open);
     let page = hub.page(|page| page.keys[0].accounts.is_empty()).await;
@@ -429,12 +544,65 @@ async fn a_key_that_ends_is_renewed_and_a_certificate_is_told_of() {
         key: certificate,
         account: Some(hub.me),
         until: soon,
+        kind: KeyKind::Smime,
+        can_be_renewed: false,
     };
     assert_eq!(reminder, Some(ends));
     assert_eq!(world.work.count(Step::Renew), 1);
-    // "In a week."
+    // A backup can be put off, an end can't.
     hub.send(KeysCommand::RemindLater { key: certificate });
-    assert_eq!(hub.reminder().await, None);
+    put_off(&world).await;
+    hub.send(KeysCommand::AskReminder);
+    assert_eq!(hub.reminder().await, Some(ends));
+    hub.stop().await;
+}
+
+/// Until it is stored that a key's reminder was put off.
+async fn put_off(world: &World) {
+    let stored = async {
+        while world
+            .all()
+            .await
+            .iter()
+            .all(|one| one.choices.remind_at.is_none())
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let patience = Duration::from_secs(10);
+    tokio::time::timeout(patience, stored)
+        .await
+        .expect("it is stored");
+}
+
+/// After a week, and then every month until there is a backup.
+#[tokio::test]
+async fn a_key_without_a_backup_is_told_of_after_a_week_and_then_every_month() {
+    let world = World::new().await;
+    let mut hub = Running::start(&world);
+    let key = hub.make().await;
+    let holders = [Holder {
+        account: hub.me,
+        name: "Alex".to_owned(),
+        address: ME.to_owned(),
+    }];
+    let missing = KeyReminder::NoBackup {
+        key,
+        account: Some(hub.me),
+    };
+    let told = async |days: u64| {
+        let listed = world.keys.list().await.unwrap();
+        let day = std::time::SystemTime::now() + Duration::from_secs(days * 24 * 60 * 60);
+        reminder(&listed, &holders, day)
+    };
+    assert_eq!(told(6).await, None);
+    assert_eq!(told(8).await, Some(missing));
+    // "In a month."
+    hub.send(KeysCommand::RemindLater { key });
+    put_off(&world).await;
+    assert_eq!(told(8).await, None);
+    assert_eq!(told(29).await, None);
+    assert_eq!(told(31).await, Some(missing));
     hub.stop().await;
 }
 
@@ -499,27 +667,17 @@ async fn the_end_of_a_withdrawn_key_reminds_nobody() {
     assert_eq!(told().await, None);
 }
 
-/// Without the file of the keys mail goes on, and whoever asks is told why.
-#[tokio::test]
-async fn without_a_file_of_keys_every_command_is_answered() {
-    let world = World::new().await;
-    let key = world.make().await;
-    let (inputs, receiver) = mpsc::unbounded_channel();
-    let (sink, mut events) = mpsc::unbounded_channel();
-    let path = world.folder.path().join("keys.db");
-    let task = tokio::spawn(without_keys(
-        StoreError::NotOwned { path },
-        receiver,
-        EventSink::new(sink),
-    ));
+/// What can be asked for, and what of it could not be done.
+fn commands(key: OwnKeyId) -> Vec<(KeysCommand, KeysWork)> {
     let to = std::path::PathBuf::from("x");
-    for (command, what) in [
+    let account = AccountId::random();
+    vec![
         (
             KeysCommand::Make {
-                account: AccountId::random(),
+                account,
                 passphrase: None,
             },
-            KeysWork::Make,
+            KeysWork::Make(account),
         ),
         (
             KeysCommand::BringIn {
@@ -553,7 +711,13 @@ async fn without_a_file_of_keys_every_command_is_answered() {
             KeysWork::AskWhen,
         ),
         (KeysCommand::Renew { key }, KeysWork::Renew(key)),
-        (KeysCommand::Remove { key }, KeysWork::Remove(key)),
+        (
+            KeysCommand::Remove {
+                key,
+                with_drafts: BTreeSet::new(),
+            },
+            KeysWork::Remove(key),
+        ),
         (
             KeysCommand::SendAlong {
                 key,
@@ -562,21 +726,505 @@ async fn without_a_file_of_keys_every_command_is_answered() {
             KeysWork::Choose(key),
         ),
         (KeysCommand::RemindLater { key }, KeysWork::Choose(key)),
-    ] {
-        inputs.send(Input::Command(KeysCommand::Close)).unwrap();
-        inputs.send(Input::Command(command)).unwrap();
-        let Some(Event::Keys(KeysEvent::NotDone { what: told, why })) = events.recv().await else {
+        (
+            KeysCommand::AddPeople { file: "x".into() },
+            KeysWork::AddPeople,
+        ),
+        (
+            KeysCommand::RemovePerson {
+                address: ME.to_owned(),
+            },
+            KeysWork::RemovePerson,
+        ),
+        (
+            KeysCommand::DeleteDamaged { files: Vec::new() },
+            KeysWork::DeleteDamaged,
+        ),
+        (
+            KeysCommand::ShowDamaged {
+                window: ParentWindow::none(),
+            },
+            KeysWork::ShowDamaged,
+        ),
+        (
+            KeysCommand::UndoRemoval {
+                removal: KeysTask::next(),
+            },
+            KeysWork::UndoRemoval,
+        ),
+    ]
+}
+
+/// Without the file of the keys mail goes on, and whoever asks is told why.
+#[tokio::test]
+async fn without_a_file_of_keys_every_command_is_answered() {
+    let world = World::new().await;
+    let key = world.make().await;
+    let (inputs, receiver) = mpsc::unbounded_channel();
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let path = world.folder.path().join("keys.db");
+    let task = tokio::spawn(without_keys(
+        StoreError::NotOwned { path },
+        receiver,
+        EventSink::new(sink),
+    ));
+    for (command, what) in commands(key) {
+        inputs
+            .send(Input::Command(KeysTask::next(), KeysCommand::Close))
+            .unwrap();
+        let asked = KeysTask::next();
+        inputs.send(Input::Command(asked, command)).unwrap();
+        let Some(Event::Keys(KeysEvent::NotDone {
+            task,
+            what: told,
+            why,
+        })) = events.recv().await
+        else {
             panic!("{what:?}");
         };
+        assert_eq!(task, asked, "{what:?}");
         assert_eq!((told, why), (what, KeyTrouble::Failed));
     }
-    inputs.send(Input::Command(KeysCommand::Open)).unwrap();
+    inputs
+        .send(Input::Command(KeysTask::next(), KeysCommand::Open))
+        .unwrap();
     let Some(Event::Keys(KeysEvent::Page(page))) = events.recv().await else {
         panic!("a page");
+    };
+    assert_eq!(page.problem, Some(KeyTrouble::Failed));
+    inputs
+        .send(Input::Command(KeysTask::next(), KeysCommand::OpenPeople))
+        .unwrap();
+    let Some(Event::Keys(KeysEvent::People(page))) = events.recv().await else {
+        panic!("a page of people");
     };
     assert_eq!(page.problem, Some(KeyTrouble::Failed));
     let (reply, stopped) = oneshot::channel();
     inputs.send(Input::Shutdown(reply)).unwrap();
     stopped.await.unwrap();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn looking_and_using_go_through_the_hub() {
+    use crate::keys::workshop::{Found, FoundKey, KeyPlace, PlaceTrouble};
+
+    const PAUL: &str = "paul@example.org";
+    let world = World::new().await;
+    let mut hub = Running::start(&world);
+    let made = Made::pgp(7);
+    world.work.will_find(Found {
+        offers: vec![FoundKey {
+            key: made.key(),
+            public: made.form(WORDS).public,
+            above: Vec::new(),
+            place: KeyPlace::Domain,
+            until: None,
+            over: None,
+        }],
+        ..Found::default()
+    });
+    hub.send(KeysCommand::Look {
+        address: PAUL.to_owned(),
+    });
+    let looked = hub.next(|event| match event {
+        KeysEvent::Looked { looked, .. } => Some(looked),
+        _ => None,
+    });
+    let looked = looked.await;
+    assert_eq!(looked.address, PAUL);
+    assert!(looked.offer.is_some());
+    hub.send(KeysCommand::UseFound {
+        address: PAUL.to_owned(),
+    });
+    let kept = hub.next(|event| match event {
+        KeysEvent::Done {
+            done: KeysDone::Kept { address },
+            ..
+        } => Some(address),
+        _ => None,
+    });
+    assert_eq!(kept.await, PAUL);
+
+    // It is used already, the file isn't there, and the search fails.
+    hub.send(KeysCommand::UseFound {
+        address: PAUL.to_owned(),
+    });
+    let not_done = async |hub: &mut Running| {
+        hub.next(|event| match event {
+            KeysEvent::NotDone { what, why, .. } => Some((what, why)),
+            _ => None,
+        })
+        .await
+    };
+    let again = not_done(&mut hub).await;
+    assert_eq!(again, (KeysWork::UseFound, KeyTrouble::Changed));
+    hub.send(KeysCommand::AddFromFile {
+        address: PAUL.to_owned(),
+        file: world.folder.path().join("nothing.asc"),
+    });
+    let missing = KeyTrouble::File(FileTrouble::NotFound);
+    assert_eq!(not_done(&mut hub).await, (KeysWork::AddFromFile, missing));
+    world.work.fail(Step::Find, Fault::Broken);
+    hub.send(KeysCommand::Look {
+        address: PAUL.to_owned(),
+    });
+    let failed = not_done(&mut hub).await;
+    assert_eq!(failed, (KeysWork::Look, KeyTrouble::Failed));
+
+    let key = world.make().await;
+    world.work.list_fails(PlaceTrouble::Busy);
+    let account = hub.me;
+    hub.send(KeysCommand::Publish { key, account });
+    let busy = KeyTrouble::List(PlaceTrouble::Busy);
+    assert_eq!(not_done(&mut hub).await, (KeysWork::Publish(key), busy));
+    let account = AccountId::random();
+    hub.send(KeysCommand::Publish { key, account });
+    let gone = not_done(&mut hub).await;
+    assert_eq!(gone, (KeysWork::Publish(key), KeyTrouble::Changed));
+}
+
+#[tokio::test]
+async fn the_reminder_is_told_again_to_who_asks() {
+    let world = World::new().await;
+    let mut hub = Running::start(&world);
+    for _ in 0..2 {
+        hub.send(KeysCommand::AskReminder);
+        let told = hub.next(|event| match event {
+            KeysEvent::Reminder(reminder) => Some(reminder),
+            _ => None,
+        });
+        assert_eq!(told.await, None);
+    }
+}
+
+/// The keys of others: the page is told while it is open, each answer has the number of what was asked, and no server is.
+#[tokio::test]
+async fn the_page_of_people_goes_through_the_hub() {
+    use crate::keys::view::KeyWord;
+    use crate::keys::workshop::{Found, FoundKey, KeyPlace, Whose};
+
+    const PAUL: &str = "paul@example.org";
+    let world = World::new().await;
+    let mut hub = Running::start(&world);
+    let people = async |hub: &mut Running, is_it: &dyn Fn(&PeoplePage) -> bool| {
+        hub.next(|event| match event {
+            KeysEvent::People(page) if is_it(&page) => Some(page),
+            _ => None,
+        })
+        .await
+    };
+    hub.send(KeysCommand::OpenPeople);
+    let nobody = people(&mut hub, &|_| true).await;
+    assert_eq!(nobody, PeoplePage::default());
+
+    let file = world.folder.path().join("paul.asc");
+    std::fs::write(&file, b"a key").unwrap();
+    let made = Made::pgp(7);
+    world.work.will_have(Whose {
+        people: vec![crate::keys::locksmith::key_address(PAUL).unwrap()],
+        ..Whose::default()
+    });
+    world.work.will_find(Found {
+        offers: vec![FoundKey {
+            key: made.key(),
+            public: made.form(WORDS).public,
+            above: Vec::new(),
+            place: KeyPlace::File,
+            until: None,
+            over: None,
+        }],
+        ..Found::default()
+    });
+    hub.send(KeysCommand::AddPeople { file });
+    let added = KeysDone::PeopleAdded {
+        kept: vec![PAUL.to_owned()],
+        not_kept: Vec::new(),
+    };
+    assert_eq!(hub.done().await, added);
+    let page = people(&mut hub, &|page| !page.people.is_empty()).await;
+    assert_eq!(page.people[0].address, PAUL);
+
+    hub.send(KeysCommand::SayOfKey {
+        address: PAUL.to_owned(),
+        key: made.key(),
+        word: KeyWord::Same,
+    });
+    let said = KeysDone::Said {
+        address: PAUL.to_owned(),
+        key: made.key(),
+        word: KeyWord::Same,
+    };
+    assert_eq!(hub.done().await, said);
+    let is_compared = |page: &PeoplePage| {
+        let state = page.people.first().map(|person| &person.state);
+        matches!(state, Some(PersonState::Compared(_)))
+    };
+    people(&mut hub, &is_compared).await;
+
+    hub.send(KeysCommand::RemovePerson {
+        address: PAUL.to_owned(),
+    });
+    let removal = hub.asked.get();
+    let removed = KeysDone::PersonRemoved {
+        address: PAUL.to_owned(),
+    };
+    assert_eq!(hub.done().await, removed);
+    people(&mut hub, &|page| page.people.is_empty()).await;
+    hub.send(KeysCommand::UndoRemoval { removal });
+    assert_eq!(hub.done().await, KeysDone::Restored);
+    people(&mut hub, &is_compared).await;
+    hub.send(KeysCommand::UndoRemoval { removal });
+    let twice = hub.not_done().await;
+    assert_eq!(twice.0, KeysWork::UndoRemoval);
+    assert_eq!(world.work.count(Step::Find), 0);
+
+    // Closed, nobody is told any more; the page of one's own keys says how many there are.
+    hub.send(KeysCommand::ClosePeople);
+    hub.send(KeysCommand::Open);
+    assert_eq!(hub.page(|_| true).await.people, 1);
+    hub.stop().await;
+}
+
+/// While my-mail is closed, something writes zeros over a part of the file with the keys, as after a file system was repaired.
+async fn damaged(world: &mut World) {
+    let damage = |folder: &std::path::Path| {
+        let file = folder.join("keys").join("keys.db");
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[4096..8192].fill(0);
+        std::fs::write(file, bytes).unwrap();
+    };
+    world.start_again_after(damage).await;
+}
+
+fn drafts(ids: &[i64]) -> BTreeSet<DraftId> {
+    let ids = ids.iter().copied();
+    ids.map(|id| DraftId::from_raw(id).unwrap()).collect()
+}
+
+fn needed_by(ids: &[i64]) -> KeyTrouble {
+    KeyTrouble::NeededByDrafts(drafts(ids))
+}
+
+/// What is encrypted for a key can be opened by nothing else: with drafts that need it, or when nobody knows of them, it stays.
+#[tokio::test]
+async fn a_key_that_drafts_need_is_not_removed() {
+    let world = World::new().await;
+    let key = world.keys.make("Alex", ME, None).await.unwrap();
+    let mut hub = Running::start(&world);
+    let cases: [(Option<&[i64]>, &[i64], KeyTrouble); 6] = [
+        (Some(&[1, 2]), &[], needed_by(&[1, 2])),
+        // There are more by now than the user agreed to, or as many and another one among them, or only that one.
+        (Some(&[1, 2, 3]), &[1, 2], needed_by(&[1, 2, 3])),
+        (Some(&[2, 3]), &[1, 2], needed_by(&[2, 3])),
+        (Some(&[3]), &[1, 2], needed_by(&[3])),
+        (None, &[], KeyTrouble::Failed),
+        (None, &[1, 2], KeyTrouble::Failed),
+    ];
+    for (lost, with_drafts, why) in cases {
+        hub.drafts.lock().unwrap().lost = lost.map(drafts);
+        hub.send(KeysCommand::Remove {
+            key,
+            with_drafts: drafts(with_drafts),
+        });
+        assert_eq!(hub.not_done().await, (KeysWork::Remove(key), why));
+        assert!(!world.keys.is_going(key), "it is used again");
+        assert_eq!(world.keys.store.own_keys().await.unwrap().len(), 1);
+    }
+    hub.drafts.lock().unwrap().lost = Some(BTreeSet::new());
+    hub.send(KeysCommand::Remove {
+        key,
+        with_drafts: BTreeSet::new(),
+    });
+    assert_eq!(hub.done().await, KeysDone::Removed(key));
+    assert!(world.keys.store.own_keys().await.unwrap().is_empty());
+    let heard = std::mem::take(&mut hub.drafts.lock().unwrap().heard);
+    let stayed = [Some(key), None].repeat(6);
+    assert_eq!(heard, [stayed, vec![Some(key)]].concat());
+}
+
+/// What a key opened isn't found by its words any more once the key is gone; when those can't be deleted, it is said, and the key stays.
+#[tokio::test]
+async fn the_words_of_what_a_key_opened_go_with_it() {
+    let world = World::new().await;
+    let key = world.keys.make("Alex", ME, None).await.unwrap();
+    let name = world.keys.store.own_key_ref(key).await.unwrap();
+    let name = name.name().as_bytes().to_vec();
+    let mut hub = Running::start(&world);
+    let remove = || KeysCommand::Remove {
+        key,
+        with_drafts: BTreeSet::new(),
+    };
+    hub.people.1.lock().unwrap().is_full = true;
+    hub.send(remove());
+    assert_eq!(
+        hub.not_done().await,
+        (KeysWork::Remove(key), KeyTrouble::DiskFull)
+    );
+    assert!(!world.keys.is_going(key), "it is used again");
+    assert_eq!(world.keys.store.own_keys().await.unwrap().len(), 1);
+
+    hub.people.1.lock().unwrap().is_full = false;
+    hub.send(remove());
+    assert_eq!(hub.done().await, KeysDone::Removed(key));
+    let forgotten = std::mem::take(&mut hub.people.1.lock().unwrap().forgotten);
+    assert!(!forgotten.is_empty());
+    assert!(forgotten.iter().all(|one| *one == name), "{forgotten:?}");
+}
+
+/// "Remove anyway": with those the user was asked about, or some of them.
+#[tokio::test]
+async fn a_key_goes_with_the_drafts_the_user_agreed_to_lose() {
+    for lost in [&[1, 2, 3][..], &[2]] {
+        let world = World::new().await;
+        let key = world.keys.make("Alex", ME, None).await.unwrap();
+        let mut hub = Running::start(&world);
+        hub.drafts.lock().unwrap().lost = Some(drafts(lost));
+        hub.send(KeysCommand::Remove {
+            key,
+            with_drafts: drafts(&[1, 2, 3]),
+        });
+        assert_eq!(hub.done().await, KeysDone::Removed(key), "{lost:?}");
+        assert!(world.keys.store.own_keys().await.unwrap().is_empty());
+        let heard = std::mem::take(&mut hub.drafts.lock().unwrap().heard);
+        assert_eq!(heard, [Some(key)], "nobody is told that it stays");
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_file_is_told_and_goes_only_when_the_user_says_so() {
+    let mut world = World::new().await;
+    let key = world.make().await;
+    damaged(&mut world).await;
+    let mut hub = Running::start(&world);
+    hub.send(KeysCommand::Open);
+    let page = hub.page(|_| true).await;
+    assert_eq!((page.damaged_files.len(), page.keys.len()), (1, 1));
+    let asked = page.damaged_files;
+
+    hub.send(KeysCommand::Remove {
+        key,
+        with_drafts: BTreeSet::new(),
+    });
+    let blocked = (KeysWork::Remove(key), KeyTrouble::InDamagedFile);
+    assert_eq!(hub.not_done().await, blocked);
+
+    // It was replaced since the user was asked, or another came: it stays, and the page has what is there now.
+    let kept = world.keys.store.damaged_files().await.unwrap().remove(0);
+    let changed = (KeysWork::DeleteDamaged, KeyTrouble::Changed);
+    let whole = std::fs::read(&kept).unwrap();
+    std::fs::write(&kept, "repaired").unwrap();
+    hub.send(KeysCommand::DeleteDamaged {
+        files: asked.clone(),
+    });
+    assert_eq!(hub.not_done().await, changed);
+    assert_eq!(std::fs::read(&kept).unwrap(), b"repaired");
+    let page = hub.page(|page| page.damaged_files != asked).await;
+    assert_eq!(page.damaged_files[0].size, 8);
+    std::fs::write(&kept, whole).unwrap();
+    let files = world.keys.store.look_at_damaged_files().await.unwrap();
+    let another = kept.with_file_name("keys.damaged-2.db");
+    std::fs::write(&another, "found just now").unwrap();
+    hub.send(KeysCommand::DeleteDamaged {
+        files: files.clone(),
+    });
+    assert_eq!(hub.not_done().await, changed);
+    assert!(kept.exists() && another.exists());
+    let page = hub.page(|page| page.damaged_files.len() == 2).await;
+
+    // One went.
+    std::fs::remove_file(another).unwrap();
+    hub.send(KeysCommand::DeleteDamaged {
+        files: page.damaged_files,
+    });
+    assert_eq!(hub.not_done().await, changed);
+    assert!(kept.exists());
+
+    hub.send(KeysCommand::DeleteDamaged { files });
+    assert_eq!(hub.done().await, KeysDone::DamagedDeleted);
+    let page = hub.page(|page| page.damaged_files.is_empty()).await;
+    assert_eq!(page.keys.len(), 1);
+    hub.send(KeysCommand::Remove {
+        key,
+        with_drafts: BTreeSet::new(),
+    });
+    assert_eq!(hub.done().await, KeysDone::Removed(key));
+    hub.stop().await;
+}
+
+/// Where a file can't be deleted, as on Windows while another program has it open: here a folder stands in its place.
+#[tokio::test]
+async fn a_damaged_file_that_stays_is_told_and_can_be_tried_again() {
+    let mut world = World::new().await;
+    world.make().await;
+    damaged(&mut world).await;
+    let kept = world.keys.store.damaged_files().await.unwrap().remove(0);
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::create_dir(&kept).unwrap();
+    let mut hub = Running::start(&world);
+    let files = world.keys.store.look_at_damaged_files().await.unwrap();
+    hub.send(KeysCommand::DeleteDamaged { files });
+    let failed = (KeysWork::DeleteDamaged, KeyTrouble::Failed);
+    assert_eq!(hub.not_done().await, failed);
+    std::fs::remove_dir(&kept).unwrap();
+    std::fs::write(&kept, "what is left").unwrap();
+    let files = world.keys.store.look_at_damaged_files().await.unwrap();
+    hub.send(KeysCommand::DeleteDamaged { files });
+    assert_eq!(hub.done().await, KeysDone::DamagedDeleted);
+    assert!(!kept.exists());
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_shown_is_told() {
+    let mut world = World::new().await;
+    world.make().await;
+    let show = || KeysCommand::ShowDamaged {
+        window: ParentWindow::none(),
+    };
+    let mut hub = Running::start(&world);
+    hub.send(show());
+    let gone = (KeysWork::ShowDamaged, KeyTrouble::Changed);
+    assert_eq!(hub.not_done().await, gone);
+    hub.stop().await;
+
+    damaged(&mut world).await;
+    let mut hub = Running::start(&world);
+    hub.send(show());
+    let no_desktop = (KeysWork::ShowDamaged, KeyTrouble::File(FileTrouble::Other));
+    assert_eq!(hub.not_done().await, no_desktop);
+    hub.stop().await;
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[tokio::test]
+async fn the_folder_of_a_damaged_file_is_shown() {
+    use crate::accounts::network::tests::PrivateBus;
+    use crate::accounts::portal::FakeFiles;
+
+    let mut world = World::new().await;
+    world.make().await;
+    damaged(&mut world).await;
+    let kept = world.keys.store.damaged_files().await.unwrap().remove(0);
+    let kept = String::from_utf8_lossy(&std::fs::read(kept).unwrap()).into_owned();
+    // Dismissing the desktop's question is no failure.
+    for code in [0, 1, 2] {
+        let bus = PrivateBus::start();
+        let (_serving, read) = FakeFiles::serve(&bus, code, false).await;
+        let mut hub = Running::on(&world, Bus::Address(bus.address.clone()));
+        hub.send(KeysCommand::ShowDamaged {
+            window: ParentWindow::none(),
+        });
+        if code == 2 {
+            let no = (KeysWork::ShowDamaged, KeyTrouble::File(FileTrouble::Other));
+            assert_eq!(hub.not_done().await, no);
+        } else {
+            assert_eq!(hub.done().await, KeysDone::DamagedShown);
+        }
+        let asked = ("folder", String::new(), kept.clone());
+        assert_eq!(*read.lock().unwrap(), [asked]);
+        hub.stop().await;
+        // It closes the keys.
+        world.start_again().await;
+    }
 }

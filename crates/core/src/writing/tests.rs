@@ -2,18 +2,29 @@
 //! what the user sees, and what is left on the server.
 
 mod answered;
+mod at_gmail;
+mod closed_for;
+mod closed_there;
 mod copying;
 mod desk;
+mod drafts_there;
 mod elsewhere;
+mod from_file;
+mod google;
 mod graph;
 mod handing;
 mod heard_again;
+mod hidden;
 mod interleavings;
+mod kept_secret;
 mod leaving;
+mod locks;
 mod looking;
 mod meanwhile;
+mod meetings;
 mod office;
 mod office_proof;
+mod own_drafts;
 #[path = "../../../provider/tests/post_office/mod.rs"]
 #[allow(
     clippy::duplicate_mod,
@@ -21,6 +32,8 @@ mod office_proof;
 )]
 mod post_office;
 mod proof;
+mod protected;
+mod queued_meetings;
 mod quitting;
 mod reviewed;
 mod right_before;

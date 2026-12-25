@@ -1,4 +1,5 @@
-//! Gmail over IMAP, as an app password reaches it: kept in sync at a server that has Gmail's folders, its ids and its labels.
+//! Gmail over IMAP, as an app password reaches it: kept in sync at a server that has Gmail's folders, its ids and its labels, by which it is
+//! followed.
 //! The card that asks for the app password is in [`super::google`].
 
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use my_mail_model::FolderRole;
+use my_mail_model::{FolderRole, SyncScope, Tags};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, duplex, split,
 };
@@ -15,57 +16,39 @@ use tokio::net::TcpListener;
 
 use super::adding::{World, typed};
 use super::google::{TYPED, how};
-use super::imap_server::{Fake, Folder, PASSWORD, USER, mail};
+use super::imap_server::{ALL_MAIL, Fake, PASSWORD, USER};
 use super::support::PATIENCE;
 use super::syncing::{Hub, at, until_inbox_has};
 use crate::accounts::{AddingCommand, AddingState};
 
-/// What Gmail announces, without what my-mail has no use for.
-const GMAIL: &str = "IMAP4rev1 UNSELECT IDLE NAMESPACE SASL-IR AUTH=PLAIN X-GM-EXT-1 UIDPLUS ENABLE MOVE CONDSTORE ESEARCH \
-                     LIST-EXTENDED LIST-STATUS LITERAL- SPECIAL-USE";
 const APP_PASSWORD: &str = "abcdefghijklmnop";
 
-/// Gmail's side of the server on this computer, which knows neither this address nor Gmail's own data: the sign-in is checked
-/// and handed on under its own name, and every message gets its ids and labels.
+/// Gmail's side of the server on this computer, which doesn't know this address: the sign-in is checked and handed on under its own name.
 #[derive(Clone)]
-struct Gmail {
-    fake: Fake,
+pub(super) struct Gmail {
+    pub(super) fake: Fake,
+    /// Who signs in, and with which password.
+    login: (&'static str, &'static str),
     /// How often its own data was asked for.
     asked: Arc<AtomicUsize>,
 }
 
 impl Gmail {
-    fn new() -> Self {
-        let fake = Fake::new(GMAIL);
-        let folders = [
-            ("INBOX", ""),
-            ("Family", ""),
-            ("[Gmail]", "\\Noselect"),
-            ("[Gmail]/All Mail", "\\All"),
-            ("[Gmail]/Drafts", "\\Drafts"),
-            ("[Gmail]/Sent Mail", "\\Sent"),
-            ("[Gmail]/Spam", "\\Junk"),
-            ("[Gmail]/Starred", "\\Flagged"),
-            ("[Gmail]/Trash", "\\Trash"),
-        ];
-        fake.state().folders = folders
-            .map(|(name, attributes)| (name.to_owned(), Folder::new(attributes)))
-            .into();
+    pub(super) fn new(login: (&'static str, &'static str)) -> Self {
         Self {
-            fake,
+            fake: Fake::labelled(),
+            login,
             asked: Arc::default(),
         }
     }
 
-    /// At Gmail everything in a folder lies in "All Mail" too.
+    /// A mail in the Inbox that has a label, too.
     fn deliver(&self, id: u32) {
-        for folder in ["INBOX", "[Gmail]/All Mail"] {
-            self.fake.folder(folder, |folder| folder.add(&mail(id)));
-        }
+        self.fake.deliver(ALL_MAIL, id, &["\\Inbox", "Travel"]);
     }
 
     /// Puts it behind TLS on a port of this computer.
-    async fn put_up(&self, world: &World) -> u16 {
+    pub(super) async fn put_up(&self, world: &World) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let acceptor = world.internet.root.server(&["localhost"]);
@@ -90,7 +73,7 @@ impl Gmail {
         let (from_server, to_server) = split(near);
         tokio::select! {
             () = each_line(from_client, to_server, |line| self.said_by_client(line)) => {}
-            () = each_line(from_server, to_client, with_gmails_data) => {}
+            () = each_line(from_server, to_client, |line| line) => {}
         }
         // The one who hung up is gone for the server too.
         served.await.unwrap();
@@ -105,7 +88,7 @@ impl Gmail {
             return line;
         };
         let given = STANDARD.decode(words).unwrap();
-        let is_right = given == format!("\0{TYPED}\0{APP_PASSWORD}").into_bytes();
+        let is_right = given == format!("\0{}\0{}", self.login.0, self.login.1).into_bytes();
         let password = if is_right { PASSWORD } else { "wrong" };
         let words = STANDARD.encode(format!("\0{USER}\0{password}"));
         format!("{before}AUTHENTICATE PLAIN {words}\r\n").into_bytes()
@@ -130,28 +113,10 @@ pub(super) async fn each_line(
     }
 }
 
-/// `* 1 FETCH (UID 7 …` with Gmail's three items after the number.
-fn with_gmails_data(line: Vec<u8>) -> Vec<u8> {
-    let text = String::from_utf8_lossy(&line);
-    let Some((before, rest)) = text.split_once(" FETCH (UID ") else {
-        return line;
-    };
-    let end = rest.find([' ', ')']).unwrap();
-    let (uid, after) = rest.split_at(end);
-    if !before.starts_with("* ") {
-        return line;
-    }
-    let id = 1_278_455_344_230_334_000 + uid.parse::<u64>().unwrap();
-    format!(
-        "{before} FETCH (UID {uid} X-GM-MSGID {id} X-GM-THRID {id} X-GM-LABELS (\\Inbox \"Family\"){after}"
-    )
-    .into_bytes()
-}
-
 #[tokio::test]
 async fn gmail_with_an_app_password_gets_its_mail() {
     let mut world = World::new().await;
-    let gmail = Gmail::new();
+    let gmail = Gmail::new((TYPED, APP_PASSWORD));
     for id in 1..=3 {
         gmail.deliver(id);
     }
@@ -174,7 +139,7 @@ async fn gmail_with_an_app_password_gets_its_mail() {
     until_inbox_has(&world, account.id, 3).await;
     assert!(gmail.asked.load(Ordering::Relaxed) > 0);
 
-    // Its folders have their roles, and what is put away goes to "All Mail".
+    // Its folders have their roles, and what is put away goes to "All Mail". The labels are no folders.
     let store = world.bench.records.store.clone();
     let folders = store.folders(account.id).await.unwrap();
     let named = |role| {
@@ -187,11 +152,31 @@ async fn gmail_with_an_app_password_gets_its_mail() {
         (FolderRole::Drafts, "Drafts"),
         (FolderRole::JunkEmail, "Spam"),
         (FolderRole::DeletedItems, "Trash"),
-        (FolderRole::Regular, "Family"),
     ] {
         assert_eq!(named(role).as_deref(), Some(name));
     }
+    assert_eq!((folders.len(), named(FolderRole::Regular)), (6, None));
+    let began = Instant::now();
+    let labels = loop {
+        let categories = store.categories(account.id).await.unwrap();
+        let found = categories
+            .iter()
+            .map(|one| (one.name.as_str().to_owned(), one.messages));
+        let labels: Vec<(String, u32)> = found.collect();
+        let can = store.capabilities(account.id).await.unwrap();
+        // Both are told and written after the mail.
+        if !labels.is_empty() && can.sync_scope == SyncScope::Mailbox {
+            break labels;
+        }
+        assert!(began.elapsed() < PATIENCE, "the labels did not come");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let expected = [("Travel", 3), ("Travel/Köln", 0), ("Work/Plans", 0)];
+    for (name, count) in expected {
+        assert!(labels.contains(&(name.to_owned(), count)), "{labels:?}");
+    }
     let can = store.capabilities(account.id).await.unwrap();
+    assert_eq!(can.tags, Tags::Labels);
     assert!(can.push && !can.automatic_replies && !can.calendar);
 
     // New mail comes by itself.

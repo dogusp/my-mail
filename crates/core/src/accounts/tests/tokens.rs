@@ -99,6 +99,7 @@ async fn a_refused_refresh_token_marks_the_account_once_until_it_signs_in_again(
     bench.platform.signs_in(&person);
     bench.platform.refreshes(Refresh::Rotate);
     bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: account.id,
         window: ParentWindow::none(),
     });

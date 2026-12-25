@@ -1,7 +1,7 @@
 //! What a change of contacts came to: its news, its end, and what follows from it for the later ones, in one transaction
 //! (`calendars/outcomes.rs` calls it).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use my_mail_model::{
     ContactCall, ContactField, ContactNews, ContactOutcome, ContactSaved, ContactWork, GroupKey,
@@ -9,9 +9,10 @@ use my_mail_model::{
 };
 use rusqlite::params;
 
-use super::news::{self, From};
+use super::news::{self, From, LAG};
 use super::rows::{self, GroupRow, PersonRow, PlaceRow};
 use super::shown::{self, Touched};
+use super::sought;
 use crate::StoreError;
 use crate::calendars::changes::{self as items, ItemCall, ItemState, Placed};
 use crate::calendars::handed;
@@ -65,7 +66,9 @@ pub(crate) fn done(
             is_made(db, change, call, saved, now, &mut touched)?;
             news::take(db, &place, &saved.news, From::OurCall, now, &mut touched)?;
             read_missing(db, &place, &saved.missing)?;
+            sought::seek(db, change, call, &saved.missing, now)?;
             finish(db, change, touched)?;
+            sought::ask(db, now)?;
             Ok(ItemEnd::Over)
         }
         ContactOutcome::ChangedElsewhere { news, fields } => {
@@ -76,6 +79,13 @@ pub(crate) fn done(
             Ok(ItemEnd::Question)
         }
         ContactOutcome::Gone => {
+            if follows(db, change, call)? {
+                return Ok(ItemEnd::GoesOn);
+            }
+            let since = match &call.work {
+                ContactWork::Delete { id } => gone_since(db, &place, id)?,
+                _ => None,
+            };
             let gone = match (&call.work, own_group(&call.work)) {
                 (
                     ContactWork::Change { id, .. }
@@ -86,9 +96,25 @@ pub(crate) fn done(
                 | (_, Some(id)) => vec![ContactNews::Removed(id.clone())],
                 _ => Vec::new(),
             };
-            // It can have another id only, and be there again under that one.
-            items::remember_shown(db, change)?;
-            news::take(db, &place, &gone, From::OurCall, now, &mut touched)?;
+            if since.is_none() {
+                // It can have another id only, and be there again under that one.
+                items::remember_shown(db, change)?;
+                news::take(db, &place, &gone, From::OurCall, now, &mut touched)?;
+            }
+            if matches!(call.work, ContactWork::Delete { .. }) {
+                let since = since.unwrap_or_else(|| now.unix_millis());
+                let is_certain = place.synced_at.is_some_and(|at| at >= since + LAG);
+                if !is_certain {
+                    // Or it has another id, and is wanted to be gone under that one too.
+                    shown::work_out(db, touched)?;
+                    put_off(
+                        db,
+                        change,
+                        (since + LAG).max(now.unix_millis() + LOOK_AGAIN),
+                    )?;
+                    return Ok(ItemEnd::GoesOn);
+                }
+            }
             if matches!(
                 call.work,
                 ContactWork::Delete { .. } | ContactWork::DeleteGroup { .. }
@@ -102,6 +128,56 @@ pub(crate) fn done(
             Ok(ItemEnd::Failed)
         }
     }
+}
+
+/// How long it is until it is asked once more whether a contact is gone, when no list said it yet.
+const LOOK_AGAIN: i64 = 5 * 60_000;
+
+/// Since when it is known that a contact isn't there under its id.
+fn gone_since(db: Db<'_>, place: &PlaceRow, id: &RemoteId) -> Result<Option<i64>, StoreError> {
+    db.first(
+        "SELECT at FROM contact_deletions WHERE place_id = ?1 AND remote_id = ?2",
+        params![place.id, id.as_str()],
+        |row| row.get(0),
+    )
+}
+
+/// Nothing of it was done: it waits for a list that says whether the contact is only called something else.
+fn put_off(db: Db<'_>, change: &ChangeRow, retry_at: i64) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE item_changes SET state = 'ready', problem = ?2, retry_at = ?3 WHERE id = ?1",
+        params![change.id, GONE, retry_at],
+    )?;
+    Ok(())
+}
+
+/// The contact got another id while the call was out with the one before, and that is what is gone: the change goes on with the new
+/// one.
+fn follows(db: Db<'_>, change: &ChangeRow, call: &ContactCall) -> Result<bool, StoreError> {
+    let (ContactWork::Change { id, .. }
+    | ContactWork::Delete { id }
+    | ContactWork::Favourite { id, .. }) = &call.work
+    else {
+        return Ok(false);
+    };
+    let row = change.contact.map(|contact| PersonRow::of(db, contact));
+    let Some(row) = row.transpose()?.flatten() else {
+        return Ok(false);
+    };
+    if row.remote == id.as_str() {
+        return Ok(false);
+    }
+    items::stop(db, change.id, ItemState::Failed, GONE)?;
+    let stopped = ChangeRow::of(db, change.id)?;
+    let stopped = stopped.ok_or_else(|| db.invalid("item_changes", "id"))?;
+    items::renumbered(db, &stopped)?;
+    let to = rows::remote(db, &row.remote)?;
+    let uid = (row.member != row.remote).then_some(row.member.as_str());
+    stopped.set_call(db, &ItemCall::Contact(call.renamed(id, &to, uid)))?;
+    let mut touched = Touched::default();
+    super::changes::touch(db, &stopped, &mut touched)?;
+    shown::work_out(db, touched)?;
+    Ok(true)
 }
 
 const fn own_group(work: &ContactWork) -> Option<&RemoteId> {
@@ -216,15 +292,16 @@ fn has_written(db: Db<'_>, change: &ChangeRow, contact: i64, later: i64) -> Resu
     }
 }
 
-/// Where an earlier change of the user's own waits, they saw what they wrote themselves, and not what the server has under it. Unless they saw that
-/// when they made the earlier one, it can be somebody else's: the field counts as not seen until the earlier one is done and is known to have
-/// written it.
+/// Where an earlier change of the user's own waits, they saw what they wrote themselves, and not what the server has under it. Of that they
+/// know what they saw when they made the earlier one: so this one is compared with that in these fields, until the earlier one is done and says
+/// what it has written. What they did not see then either counts as not seen.
 pub(crate) fn note_hidden(db: Db<'_>, change: &ChangeRow) -> Result<(), StoreError> {
     let Some(contact) = change.contact else {
         return Ok(());
     };
     let words = seen::of(db, change.id)?;
-    let (mut written, mut known) = (BTreeSet::new(), BTreeSet::new());
+    // Of several earlier ones that write the same field, the first saw the server's.
+    let (mut hidden, mut before) = (BTreeSet::new(), BTreeMap::new());
     for earlier in ChangeRow::of_contact(db, contact)? {
         let ItemCall::Contact(ContactCall {
             work: ContactWork::Change { wish, .. },
@@ -236,20 +313,42 @@ pub(crate) fn note_hidden(db: Db<'_>, change: &ChangeRow) -> Result<(), StoreErr
         if earlier.id >= change.id {
             continue;
         }
-        let before = seen::of(db, earlier.id)?;
-        let is_known = before.is_untouched_as(&words);
+        let its = seen::of(db, earlier.id)?;
         for field in names(db, &wish.fields())? {
-            if is_known && !before.hides(&field) {
-                known.insert(field.clone());
+            if hidden.contains(&field) || before.contains_key(&field) {
+                continue;
             }
-            written.insert(field);
+            match its.sight_of(&field) {
+                Some(sight) => {
+                    before.insert(field, sight.clone());
+                }
+                None => {
+                    hidden.insert(field);
+                }
+            }
         }
     }
-    let hidden: Vec<_> = written.difference(&known).cloned().collect();
-    if hidden.is_empty() {
-        return Ok(());
+    if !hidden.is_empty() {
+        let hidden: Vec<_> = hidden.into_iter().collect();
+        seen::not_seen(db, change.id, &hidden)?;
     }
-    seen::not_seen(db, change.id, &hidden)
+    for (field, sight) in before {
+        if words.kept.as_ref() != Some(&sight) {
+            seen::wrote(db, change.id, &sight, &[field])?;
+        }
+    }
+    Ok(())
+}
+
+/// The user decided about a change without being asked what others wrote, and what they saw when they made it is lost. Whatever it touches counts as
+/// not seen: where the server says something else, they are asked.
+pub(crate) fn all_hidden(db: Db<'_>, change: i64, work: &ContactWork) -> Result<(), StoreError> {
+    let fields = match work {
+        ContactWork::Change { wish, .. } => wish.fields(),
+        ContactWork::Delete { .. } => ContactField::ALL.to_vec(),
+        _ => return Ok(()),
+    };
+    seen::not_seen(db, change, &names(db, &fields)?)
 }
 
 fn names(db: Db<'_>, fields: &[ContactField]) -> Result<Vec<String>, StoreError> {

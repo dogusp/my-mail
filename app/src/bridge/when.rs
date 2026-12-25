@@ -4,7 +4,7 @@
 
 use cxx::UniquePtr;
 use cxx_qt_lib::{QDateTime, QTimeZone};
-use my_mail_core::{DateOrder, Day, Timestamp, Weekday};
+use my_mail_core::{DateOrder, Day, NotifyCommand, Timestamp, Weekday};
 
 use super::desktop::ffi;
 
@@ -151,6 +151,7 @@ impl Tile {
 pub(crate) struct Calendar {
     style: Style,
     zone: UniquePtr<QTimeZone>,
+    at: Timestamp,
     now: Local,
 }
 
@@ -161,13 +162,30 @@ impl Calendar {
     }
 
     fn new(style: Style, zone: UniquePtr<QTimeZone>, now: Timestamp) -> Self {
-        let now = Local::at(now, &zone);
-        Self { style, zone, now }
+        Self {
+            style,
+            at: now,
+            now: Local::at(now, &zone),
+            zone,
+        }
+    }
+
+    /// The present.
+    pub(crate) fn now(&self) -> Timestamp {
+        self.at
     }
 
     /// What days and words depend on: while this is the same, nothing has to be written again.
     pub(crate) fn day(&self) -> (i64, Style) {
         (self.now.day, self.style)
+    }
+
+    /// How the core writes times and days in a notification.
+    pub(crate) fn clock_command(&self) -> NotifyCommand {
+        NotifyCommand::Clock {
+            twelve_hours: self.style.twelve_hours,
+            month_first: self.style.month_first,
+        }
     }
 
     /// The first day of the week today is in.

@@ -22,7 +22,10 @@ FocusScope {
     readonly property bool revealed: secret && eye.checked
     property alias text: input.text
     readonly property alias input: input
-    readonly property bool invalid: problem.length > 0
+    // Something is wrong with it that is said elsewhere, and what screen readers hear of it.
+    property bool wrong: false
+    property string spokenProblem: problem
+    readonly property bool invalid: wrong || problem.length > 0
 
     signal accepted()
 
@@ -143,14 +146,14 @@ FocusScope {
 
             Accessible.role: Accessible.EditableText
             Accessible.name: field.name
-            Accessible.description: field.problem
+            Accessible.description: field.spokenProblem
             Accessible.passwordEdit: field.secret
         }
 
         Label {
             objectName: "fieldProblem"
             width: parent.width
-            visible: field.invalid
+            visible: field.problem.length > 0
             textStyle: Label.Sm
             tone: Label.Negative
             text: field.problem

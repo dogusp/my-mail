@@ -8,7 +8,13 @@ mod bench;
 mod bringing;
 mod choosing;
 mod hub;
+mod known;
+#[cfg(feature = "real-helper")]
+mod opening;
 mod own;
+mod people;
+#[cfg(feature = "real-helper")]
+mod protecting;
 #[cfg(feature = "real-helper")]
 mod real;
 mod smith;

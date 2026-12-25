@@ -73,6 +73,7 @@ fn a_wish_changes_what_it_names_and_nothing_else() {
         categories: Some(vec![CategoryName::new("Red").unwrap()]),
         reminder: None,
         online: Some(true),
+        files: None,
     };
     let after = answered.with(&wish, &[]);
     assert_eq!(after.title.as_str(), "Long review");
@@ -214,6 +215,7 @@ fn a_waiting_call_gets_the_new_name_wherever_it_has_the_old() {
             EventWork::Change {
                 seen: seen(event),
                 wish: Box::default(),
+                loses: Box::default(),
             },
             EventWork::Answer {
                 seen: seen(event),
@@ -269,6 +271,7 @@ fn a_waiting_call_gets_the_new_name_wherever_it_has_the_old() {
         to: id(to),
         key: key(),
         telling: Telling::Nobody,
+        called_off: None,
         at: at(1),
     };
     for (before, after) in [
@@ -300,6 +303,7 @@ fn only_what_touches_the_time_has_to_be_counted_again() {
     let change = |wish| EventWork::Change {
         seen: seen("e"),
         wish: Box::new(wish),
+        loses: Box::default(),
     };
     assert!(!change(EventWish::default()).moves());
     assert!(
@@ -427,6 +431,7 @@ fn a_move_that_waits_follows_the_event_to_where_it_is() {
         to: id(to),
         key: NewItemKey::from_stored("00000000000000000000000000000007", at(7)).unwrap(),
         telling: Telling::Nobody,
+        called_off: None,
         at: at(1),
     };
     // Wished in the account `one`: from "a" to "b", and to "b" of the account `two`.
@@ -442,6 +447,16 @@ fn a_move_that_waits_follows_the_event_to_where_it_is() {
         let after = call("a", wished, "b").starting_from(&id(from), one, now);
         assert_eq!(after, is, "{from}");
     }
+    // What was said of the calendar it leaves is of no use where it stays within the account.
+    let said = |account| MoveCall {
+        called_off: Some(Telling::People),
+        ..call("c", account, "b")
+    };
+    let wished = said(Some(two));
+    let away = wished.starting_from(&id("c"), one, one);
+    assert_eq!(away, Some(said(Some(two))));
+    let within = wished.starting_from(&id("c"), one, two);
+    assert_eq!(within, Some(call("c", None, "b")));
 }
 
 fn contact_call(work: ContactWork) -> ContactCall {
@@ -637,4 +652,29 @@ fn only_a_call_that_makes_something_has_a_key() {
     {
         assert_eq!(call.key(), None);
     }
+}
+
+#[test]
+fn an_event_shows_that_it_has_files_as_soon_as_one_is_on_its_way() {
+    let wish = |add, remove| EventWish {
+        files: Some(crate::FilesWish {
+            add,
+            remove,
+            ..crate::FilesWish::default()
+        }),
+        ..EventWish::default()
+    };
+    let file = crate::NewEventFile {
+        copy: "file-1".to_owned(),
+        name: "Plan.pdf".to_owned(),
+        size: 7,
+        sha256: [0; 32],
+    };
+    let bare = event(EventWish::default());
+    assert!(!bare.has_files);
+    let with = bare.with(&wish(vec![file], Vec::new()), &[]);
+    assert!(with.has_files);
+    // Whether that was the last one, nobody here knows.
+    assert!(with.with(&wish(Vec::new(), vec![id("f")]), &[]).has_files);
+    assert!(!bare.with(&wish(Vec::new(), vec![id("f")]), &[]).has_files);
 }

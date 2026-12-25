@@ -13,6 +13,9 @@ QtObject {
     property string overlap
     property string ageText
     property string spokenName
+    // Another number for each reminder that rings.
+    property int ring: 0
+    property int rung: 0
 
     property var calls: []
 
@@ -52,6 +55,9 @@ QtObject {
                                        overlap: "", ageText: "" }, examples[name])
         for (const key in values)
             next[key] = values[key]
+        if (state === "reminder")
+            rung += 1
+        ring = state === "reminder" ? rung : 0
         spokenName = [headline, title, detail, overlap, ageText].filter(part => part.length > 0).join(", ")
     }
 }

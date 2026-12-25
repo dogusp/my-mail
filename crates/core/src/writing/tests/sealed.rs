@@ -116,9 +116,11 @@ async fn attach(store: &Store, draft: DraftId, name: &str, id: Option<&str>, byt
         media_type: String::new(),
         size: bytes.len() as u64,
         content_id: id.map(str::to_owned),
+        sealed_for: None,
         copy: Some(copy.unwrap()),
         server_id: None,
         origin: None,
+        hidden: None,
     };
     store.add_draft_file(draft, file).await.unwrap().unwrap()
 }
@@ -427,9 +429,11 @@ async fn a_file_that_is_not_what_was_attached_does_not_go() {
         media_type: String::new(),
         size: 8,
         content_id: None,
+        sealed_for: None,
         copy: None,
         server_id: Some("a1".parse().unwrap()),
         origin: None,
+        hidden: None,
     };
     desk.store.add_draft_file(id, far).await.unwrap();
     send(&desk.store, id).await;
@@ -528,8 +532,12 @@ async fn an_answer_names_what_it_answers() {
     let thread = async |client: Option<my_mail_provider::Client<super::support::Tokens>>| {
         let message = bench.store.message_to_read(known).await.unwrap().unwrap();
         let opening = super::super::open::answer(
-            bench.store.clone(),
-            client,
+            super::super::open::Around {
+                store: bench.store.clone(),
+                client,
+                opens: None,
+                protects: None,
+            },
             message,
             AnswerKind::Reply,
             ann(account),

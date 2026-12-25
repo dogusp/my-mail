@@ -17,14 +17,25 @@ pub(super) enum Button {
     Archive,
     MarkAsRead,
     ShowOutbox,
+    Join,
+    /// Remind again in five minutes.
+    Snooze,
+    /// The event of a reminder.
+    OpenEvent,
+    /// The reminders that are only told the number of.
+    OpenReminders,
 }
 
 impl Button {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 8] = [
         Self::Open,
         Self::Archive,
         Self::MarkAsRead,
         Self::ShowOutbox,
+        Self::Join,
+        Self::Snooze,
+        Self::OpenEvent,
+        Self::OpenReminders,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -33,15 +44,21 @@ impl Button {
             Self::Archive => "archive",
             Self::MarkAsRead => "mark-as-read",
             Self::ShowOutbox => "show-outbox",
+            Self::Join => "join",
+            Self::Snooze => "snooze",
+            Self::OpenEvent => "open-event",
+            Self::OpenReminders => "open-reminders",
         }
     }
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Open => "Open",
+            Self::Open | Self::OpenEvent | Self::OpenReminders => "Open",
             Self::Archive => "Archive",
             Self::MarkAsRead => "Mark as read",
             Self::ShowOutbox => "Show",
+            Self::Join => "Join",
+            Self::Snooze => "Snooze 5 min",
         }
     }
 
@@ -53,7 +70,7 @@ impl Button {
 /// A notification to show.
 #[derive(Clone)]
 pub(super) struct Note {
-    /// Ours for it, never used twice.
+    /// Ours for it, never used twice but for a quiet one.
     pub(super) key: u64,
     pub(super) title: String,
     /// Plain text.
@@ -66,6 +83,8 @@ pub(super) struct Note {
         expect(dead_code, reason = "only the desktops' notifications have kinds")
     )]
     pub(super) category: &'static str,
+    /// It is no news: it takes the place of the one with the same key without a sound and without a banner.
+    pub(super) is_quiet: bool,
 }
 
 /// What came back from the desktop.

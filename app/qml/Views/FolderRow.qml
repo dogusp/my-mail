@@ -3,15 +3,15 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import MyMail
 
-// One row of the folder pane (DESIGN §3.1): a favourite, an account's heading, one of its folders,
-// or the three placeholder bars of an account whose folders are not here yet. The core decides
+// One row of the folder pane (DESIGN §3.1, §3.36): a favourite, an account's heading, one of its folders,
+// the heading over its labels, a label, or the three placeholder bars of an account whose folders are not here yet. The core decides
 // the order, what is open, which count shows and in which weight, and writes the sentence screen
 // readers hear.
 Item {
     id: row
 
     required property int index
-    // "favourite", "account", "folder" or "loading".
+    // "favourite", "account", "folder", "heading", "label" or "loading".
     required property string kind
     required property string name
     required property string provider
@@ -23,6 +23,8 @@ Item {
     required property bool needsSignIn
     required property bool current
     required property string spokenName
+    // Of a label's dot, as `CategoryDot` takes it.
+    required property string colour
     // "Enter password" for an account with one.
     property string signInWord: "Sign in again"
 
@@ -47,6 +49,8 @@ Item {
 
     readonly property bool account: kind === "account"
     readonly property bool loading: kind === "loading"
+    readonly property bool heading: kind === "heading"
+    readonly property bool label: kind === "label"
     readonly property real gapAbove: account ? Theme.accountGap : 0
     // In a contrast theme a folder has the whole fill, as every selected row there (§3.45).
     readonly property bool lit: Theme.contrast && current && windowActive
@@ -54,10 +58,12 @@ Item {
     // Where the chevron, or the name of a row without one, starts.
     readonly property real indent: kind === "folder"
         ? (expandable ? Theme.folderChevronIndent : Theme.folderIndent) + depth * Theme.folderIndentStep
+        // Nested labels stay readable: the names keep at least half the row.
+        : label ? Math.min(Theme.folderIndent + depth * Theme.folderIndentStep, width / 2)
         : Theme.space10
     readonly property alias body: rowBody
 
-    implicitHeight: gapAbove + (loading ? bars.implicitHeight : Theme.folderRowHeight)
+    implicitHeight: gapAbove + (loading ? bars.implicitHeight : heading ? headingText.implicitHeight : Theme.folderRowHeight)
                     + (rename ? Math.max(0, rename.implicitHeight - Theme.folderRowHeight) : 0)
 
     Item {
@@ -68,7 +74,7 @@ Item {
         anchors.right: parent.right
         y: row.gapAbove
         height: Theme.folderRowHeight
-        visible: !row.loading
+        visible: !row.loading && !row.heading
 
         SelectionFill {
             objectName: "folderSelection"
@@ -113,6 +119,17 @@ Item {
             color: row.lit ? Theme.accentOn : Theme.warning
         }
 
+        CategoryDot {
+            id: dot
+
+            objectName: "labelDot"
+            x: row.indent
+            anchors.verticalCenter: parent.verticalCenter
+            visible: row.label
+            colour: row.colour
+            onAccent: row.lit
+        }
+
         Text {
             id: nameText
 
@@ -125,6 +142,7 @@ Item {
             anchors.leftMargin: row.indent
                                 + (chevron.visible ? chevron.width + Theme.space10 : 0)
                                 + (warning.visible ? warning.width + Theme.space10 : 0)
+                                + (row.label ? dot.width + Theme.space10 : 0)
             anchors.right: trailing.left
             anchors.rightMargin: trailing.width > 0 ? Theme.space10 : 0
             anchors.verticalCenter: parent.verticalCenter
@@ -234,6 +252,25 @@ Item {
         }
     }
 
+    Label {
+        id: headingText
+
+        objectName: "folderHeading"
+        visible: row.heading
+        width: parent.width
+        leftPadding: Theme.space10
+        rightPadding: Theme.space10
+        topPadding: Theme.space4
+        bottomPadding: Theme.space4
+        textStyle: Label.Sm
+        weight: Theme.weightMedium
+        tone: Label.Muted
+        text: row.heading ? row.name : ""
+        elide: Text.ElideRight
+        // The row says it.
+        Accessible.ignored: true
+    }
+
     Column {
         id: bars
 
@@ -266,18 +303,18 @@ Item {
         }
     }
 
-    Accessible.role: Accessible.TreeItem
+    Accessible.role: heading ? Accessible.Heading : Accessible.TreeItem
     Accessible.name: spokenName
-    Accessible.selectable: kind === "favourite" || kind === "folder"
+    Accessible.selectable: kind === "favourite" || kind === "folder" || label
     Accessible.selected: current
     Accessible.expandable: expandable
     Accessible.expanded: expandable && expanded
-    Accessible.focusable: !loading
+    Accessible.focusable: !loading && !heading
     Accessible.focused: cursor && focusShown
     Accessible.onPressAction: {
         if (row.account)
             row.toggled()
-        else if (!row.loading)
+        else if (!row.loading && !row.heading)
             row.pressed()
     }
     Accessible.onToggleAction: if (expandable) toggled()

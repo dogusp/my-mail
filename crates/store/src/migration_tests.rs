@@ -80,7 +80,7 @@ fn more(version: usize) -> String {
                 FROM messages WHERE id BETWEEN 100 AND 149;
              INSERT INTO message_changes SELECT id, 4, 30, '21' FROM messages \
                 WHERE id BETWEEN 100 AND 149;
-             INSERT INTO message_categories SELECT id, 0, 'Trips', 'trips' FROM messages \
+             INSERT INTO message_categories (message_id, position, name, name_key) SELECT id, 0, 'Trips', 'trips' FROM messages \
                 WHERE id >= 100;
              INSERT INTO message_deletions (account_id, server_id, was_in, shown_in, step_id) \
                 VALUES ('{PERSONAL}', 'gone', 21, 21, 31);
@@ -196,12 +196,18 @@ fn assert_same(now: &Rows, before: &Rows, when: &str) {
 /// The rows of a database of version `from` as they are after every migration: what was there is as it was, except that a mailbox with one
 /// cursor for all of it is read anew, as the places of its messages were not noted before.
 fn rows_in_the_end(connection: &Connection, columns: &Columns, from: usize) -> Rows {
+    rows_on_the_way(connection, columns, from, MIGRATIONS.len())
+}
+
+/// The same after the migrations up to the version `to`: each is written on its own, so it can end between two of them.
+fn rows_on_the_way(connection: &Connection, columns: &Columns, from: usize, to: usize) -> Rows {
+    let runs = |migration: usize| from <= migration && migration < to;
     let mut all = rows(connection, columns);
     let places = MIGRATIONS
         .iter()
         .position(|sql| sql.contains("ADD COLUMN places"))
         .unwrap();
-    if from <= places && columns.contains_key("mailbox_sync") {
+    if runs(places) && columns.contains_key("mailbox_sync") {
         connection
             .execute_batch(
                 "SAVEPOINT looking; UPDATE sync_passes SET last = last + 1; \
@@ -217,6 +223,38 @@ fn rows_in_the_end(connection: &Connection, columns: &Columns, from: usize) -> R
         connection
             .execute_batch("ROLLBACK TO looking; RELEASE looking;")
             .unwrap();
+    }
+    let index = MIGRATIONS
+        .iter()
+        .position(|sql| *sql == crate::search::THREE_LETTERS)
+        .unwrap();
+    if runs(index) && all.contains_key("search_queue") {
+        // The index is as a new one, and every message waits to be indexed again, those that waited already with more news.
+        let mut new = Connection::open_in_memory().unwrap();
+        schema::migrate(&mut new, path(), MIGRATIONS).unwrap();
+        for (table, empty) in rows(&new, columns) {
+            if table.starts_with("search_index")
+                || table == "search_documents"
+                || table == "search_prints"
+            {
+                all.insert(table, empty);
+            }
+        }
+        let queue = "SELECT m.id || '|' || m.received_at || '|' || (coalesce(q.news, 0) + 1) \
+                     FROM messages AS m LEFT JOIN search_queue AS q ON q.message_id = m.id ORDER BY 1";
+        all.insert("search_queue".to_owned(), texts(connection, queue));
+    }
+    let labels = MIGRATIONS
+        .iter()
+        .position(|sql| *sql == crate::labels::SCHEMA)
+        .unwrap();
+    if runs(labels) && all.contains_key("categories") {
+        // Every category got a number, and SQLite notes the last one even when there was none.
+        let count = all["categories"].len();
+        if let Some(sequences) = all.get_mut("sqlite_sequence") {
+            sequences.push(format!("'labels'|{count}"));
+            sequences.sort();
+        }
     }
     all
 }
@@ -306,23 +344,31 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 20] = [
+const CHANGED_SINCE: [&str; 27] = [
     "account_dav_servers",
     "account_servers",
     "accounts",
     "action_steps",
+    "calendars",
     "categories",
+    "draft_copies",
     "draft_files",
     "drafts",
+    "event_drafts",
     "folder_changes",
     "folder_numberings",
     "folders",
     "item_changes",
     "message_arrivals",
+    "message_categories",
+    "message_categories_by_name",
     "message_deletions",
     "message_shadows",
     "messages",
+    // Another hidden subject from the server is no other body (migration 40).
+    "messages_body_changed",
     "outbox",
+    "search_index",
     "sender_rules",
     "snoozes",
     "step_changes",
@@ -625,12 +671,18 @@ fn cut_off_after_every_statement(before: usize) {
             statements += 1;
         }
         // Every statement of it was looked at.
-        assert!(statements > 2 || before == 23, "{before}: {statements}");
+        assert!(
+            statements > 2 || [23, 35].contains(&before),
+            "{before}: {statements}"
+        );
         // Its table and its number.
-        assert!(before != 23 || statements == 2, "{statements}");
+        assert!(
+            ![23, 35].contains(&before) || statements == 2,
+            "{statements}"
+        );
         assert!(before != BEFORE || statements == 9, "{statements}");
         // Calendars and contacts, which only add.
-        for (at, all) in [(CALENDARS, 55), (CONTACTS, 43)] {
+        for (at, all) in [(CALENDARS, 55), (CONTACTS, 44)] {
             assert!(before != at || statements == all, "{before}: {statements}");
         }
     }
@@ -707,7 +759,11 @@ fn a_death_or_a_full_disk_at_any_write_loses_nothing() {
     let (columns, expected) = {
         let (connection, _) = database::open(&source, &MIGRATIONS[..BEFORE]).unwrap();
         let columns = columns(&connection);
-        let expected = rows(&connection, &columns);
+        // By the version it is cut off at, from the one before.
+        let expected = (BEFORE..=MIGRATIONS.len())
+            .map(|to| rows_on_the_way(&connection, &columns, BEFORE, to))
+            .collect::<Vec<_>>();
+        assert_same(&expected[0], &rows(&connection, &columns), "at the start");
         (columns, expected)
     };
     let work = root.path().join("work");
@@ -769,13 +825,18 @@ fn a_death_or_a_full_disk_at_any_write_loses_nothing() {
             assert!(left >= BEFORE, "{when}");
             if left < MIGRATIONS.len() {
                 let (connection, _) = database::open(&work, &MIGRATIONS[..left]).unwrap();
-                assert_same(&rows(&connection, &columns), &expected, &when);
+                assert_same(
+                    &rows(&connection, &columns),
+                    &expected[left - BEFORE],
+                    &when,
+                );
                 assert_sound(&connection, &when);
             }
             // With room again, it is as if nothing had been.
             let (connection, _) = database::open(&work, MIGRATIONS).unwrap();
             assert_eq!(version(&connection), MIGRATIONS.len(), "{when}");
-            assert_same(&rows(&connection, &columns), &expected, &when);
+            let in_the_end = &expected[MIGRATIONS.len() - BEFORE];
+            assert_same(&rows(&connection, &columns), in_the_end, &when);
             assert_sound(&connection, &when);
         }
         eprintln!("dies: {dies}; cut before the commit {old}, after it {new}; whole {whole}");
@@ -820,4 +881,84 @@ fn migration_29_tries_nothing_again_that_may_have_been_moved() {
                 UNION ALL SELECT way FROM folder_changes WHERE way IS NOT NULL \
                 UNION ALL SELECT seen_way FROM step_changes WHERE seen_way IS NOT NULL";
     assert_eq!(texts(&connection, ways), [""; 0]);
+}
+
+/// Conversations come from headers that were not kept, so a mail server's folders are read anew; nobody else's are, and no message changes.
+#[test]
+fn conversations_have_the_folders_of_mail_servers_read_anew() {
+    const SERVER: &str = "00000000-0000-4000-8000-000000000111";
+    const LINKS: &str = "SELECT folder_id || ' ' || coalesce(cursor, 'none') || ' ' || pass_open \
+                         || ' ' || (pass = (SELECT last FROM sync_passes)) FROM message_sync ORDER BY 1";
+    let at = MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("CREATE TABLE thread_ids"))
+        .unwrap();
+    for has_server in [false, true] {
+        let mut connection = filled(at);
+        if has_server {
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO accounts (id, address, display_name, added_at, position, provider, access, identity) \
+                        VALUES ('{SERVER}', 'x@example.com', '', 0, 9, 'mail_server', 'imap', '1');
+                     INSERT INTO folders (id, account_id, server_id, name, role, unread_count, total_count, \
+                        is_hidden) VALUES (90, '{SERVER}', 'in', 'Inbox', 'inbox', 0, 0, 0);
+                     INSERT INTO message_sync VALUES (90, 'done', 'link', 0, 0, 5);"
+                ))
+                .unwrap();
+        }
+        let columns = columns(&connection);
+        let (mut before, links) = (rows(&connection, &columns), texts(&connection, LINKS));
+        schema::migrate(&mut connection, path(), &MIGRATIONS[..=at]).unwrap();
+        assert_sound(&connection, "conversations");
+        let mut now = rows(&connection, &columns);
+        let linked = texts(&connection, LINKS);
+        if has_server {
+            assert_eq!(
+                linked.iter().filter(|link| *link == "90 none 1 1").count(),
+                1
+            );
+            let others = |all: &[String]| -> Vec<String> {
+                let others = all.iter().filter(|link| !link.starts_with("90 "));
+                // Whether their pass was the last one is another matter.
+                others
+                    .map(|link| link[..link.len() - 2].to_owned())
+                    .collect()
+            };
+            assert_eq!(others(&linked), others(&links));
+            for table in ["message_sync", "sync_passes"] {
+                before.remove(table);
+                now.remove(table);
+            }
+        }
+        assert_same(&now, &before, "conversations");
+    }
+}
+
+/// Files that were attached before anybody looked for a Bcc in them name nobody, and others can be added beside them.
+#[test]
+fn a_database_of_version_50_with_files_of_drafts_opens() {
+    const FILES: &str =
+        "SELECT count(*) FROM draft_files WHERE hidden IS NULL AND hidden_count IS NULL";
+    let root = tempfile::tempdir().unwrap();
+    let source = directory(root.path(), 50);
+    let count = |connection: &Connection, sql: &str| {
+        connection
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = {
+        let (connection, _) = database::open(&source, &MIGRATIONS[..50]).unwrap();
+        count(&connection, "SELECT count(*) FROM draft_files")
+    };
+    assert!(before > 0, "or this proves nothing");
+    let (connection, _) = database::open(&source, MIGRATIONS).unwrap();
+    assert_eq!(version(&connection), MIGRATIONS.len());
+    assert_eq!(count(&connection, FILES), before);
+    connection
+        .execute_batch(
+            "INSERT INTO draft_files (draft_id, name, media_type, size) SELECT min(id), 'a.txt', 'text/plain', 1 FROM drafts;",
+        )
+        .unwrap();
+    assert_eq!(count(&connection, FILES), before + 1);
+    assert_sound(&connection, "50");
 }

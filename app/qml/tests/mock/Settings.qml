@@ -4,8 +4,8 @@ import QtQml
 // every section of the drawing so the navigation's keys can be tested; the core offers only
 // the sections that are built.
 QtObject {
-    property list<string> sections: ["Accounts", "Appearance", "Mail", "Writing", "Automatic replies", "Notifications",
-                                       "Keyboard", "About"]
+    property list<string> sections: ["Accounts", "Appearance", "Mail", "Rules", "Calendar", "Writing", "Encryption",
+                                       "Automatic replies", "Notifications", "Import and export", "Keyboard", "About"]
     property int section: 0
     property var calls: []
 

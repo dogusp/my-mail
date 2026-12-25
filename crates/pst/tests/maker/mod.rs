@@ -22,6 +22,7 @@ use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 // The unit tests have it a second time, as a part of the crate.
+pub mod outlook;
 #[allow(clippy::duplicate_mod)]
 #[path = "../../src/ndb/tables.rs"]
 mod tables;
@@ -65,6 +66,8 @@ pub enum Val {
     Str8(Vec<u8>),
     Bin(Vec<u8>),
     ManyBin(Vec<Vec<u8>>),
+    /// Several texts in UTF-16.
+    ManyStr(Vec<String>),
     /// A node inside, and its size.
     Object(u32, u32),
     /// So many bytes that are made while the file is written.
@@ -174,6 +177,8 @@ pub struct File {
     pub outside: Vec<Folder>,
     /// The streams of named properties: group, name, number.
     pub names: Vec<([u8; 16], String, u16)>,
+    /// Named properties whose name is a number: group, name, number.
+    pub numbers: Vec<([u8; 16], u32, u16)>,
     /// How many entries a page of a tree has at most, to make deep trees of few.
     pub page_entries: usize,
     /// The largest block of data, to make trees of blocks of little data.
@@ -197,6 +202,7 @@ impl File {
             folders: Vec::new(),
             outside: Vec::new(),
             names: Vec::new(),
+            numbers: Vec::new(),
             page_entries: usize::MAX,
             block_data: usize::MAX,
             is_packed: false,
@@ -247,7 +253,7 @@ impl File {
         writer.owner = 0x21;
         let (data, sub) = writer.props(&self.store, Vec::new());
         writer.nodes.push((0x21, data, sub, 0));
-        writer.names(&self.names);
+        writer.names(&self.names, &self.numbers);
         let mut top = Folder::new(TOP >> 5, "Top of Personal Folders");
         top.folders = self.folders;
         let mut root = Folder::new(ROOT >> 5, "");
@@ -676,6 +682,14 @@ impl<W: Write + Seek> Writer<W> {
             }
             Val::Str8(bytes) => (0x001e, bytes.clone(), true),
             Val::Bin(bytes) => (0x0102, bytes.clone(), true),
+            Val::ManyStr(all) => {
+                let all = all.iter().map(|text| {
+                    let bytes = text.encode_utf16().flat_map(u16::to_le_bytes);
+                    bytes.collect()
+                });
+                let (_, bytes, _) = Self::bytes_of(&Val::ManyBin(all.collect()));
+                (0x101f, bytes, true)
+            }
             Val::ManyBin(all) => {
                 let mut bytes = (all.len() as u32).to_le_bytes().to_vec();
                 let mut at = 4 + all.len() * 4;
@@ -925,22 +939,37 @@ impl<W: Write + Seek> Writer<W> {
         }
     }
 
-    fn names(&mut self, names: &[([u8; 16], String, u16)]) {
-        if names.is_empty() {
+    fn names(&mut self, names: &[([u8; 16], String, u16)], numbers: &[([u8; 16], u32, u16)]) {
+        if names.is_empty() && numbers.is_empty() {
             return;
         }
-        let mut groups = Vec::new();
+        let mut groups = Vec::<u8>::new();
         let (mut entries, mut strings) = (Vec::new(), Vec::new());
         for (index, (group, name, number)) in names.iter().enumerate() {
             groups.extend(group);
             entries.extend((strings.len() as u32).to_le_bytes());
-            entries.extend(((index as u16 + 3) << 1 | 1).to_le_bytes());
+            let own = if *group == outlook::PUBLIC {
+                2
+            } else {
+                index as u16 + 3
+            };
+            entries.extend((own << 1 | 1).to_le_bytes());
             entries.extend((number - 0x8000).to_le_bytes());
             let bytes = name.encode_utf16().flat_map(u16::to_le_bytes);
             let bytes = bytes.collect::<Vec<_>>();
             strings.extend((bytes.len() as u32).to_le_bytes());
             strings.extend(&bytes);
             strings.resize(strings.len().next_multiple_of(4), 0);
+        }
+        for (group, name, number) in numbers {
+            let known = groups.chunks(16).position(|own| own == group);
+            let index = known.unwrap_or_else(|| {
+                groups.extend(group);
+                groups.len() / 16 - 1
+            });
+            entries.extend(name.to_le_bytes());
+            entries.extend(((index as u16 + 3) << 1).to_le_bytes());
+            entries.extend((number - 0x8000).to_le_bytes());
         }
         self.owner = 0x61;
         let (data, sub) = self.props(

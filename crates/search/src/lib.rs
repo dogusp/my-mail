@@ -30,8 +30,9 @@ pub use dates::{Calendar, DateOrder, Unit, When};
 pub use error::SearchError;
 pub use highlight::{Field, Highlighter, Snippet};
 pub use index::{
-    Body, Document, Hit, Indexed, MAX_BODY_BYTES, Position, SCHEMA, count, index, indexed, missing,
-    remove, search, search_best, set_categories, tidy,
+    Body, Document, Hit, Indexed, MAX_BODY_BYTES, Position, SCHEMA, Span, THREE_LETTERS, Weighed,
+    best_of, count, index, indexed, missing, remove, search, search_best, set_categories, spans,
+    tidy, weigh,
 };
 /// The first day of the week, for [`Calendar`].
 pub use jiff::civil::Weekday;

@@ -21,6 +21,8 @@ T.Dialog {
     property int preferredHeight: 0
     // What gets the focus when it opens.
     property Item initialFocusItem: null
+    // Its hold, when it is a button that sends, deletes, answers or confirms: the second press of the pair that opened this does nothing.
+    property KeyHold initialHold: null
     // What had the focus when it opened, and gets it back on close.
     property alias returnFocusTo: focusKeeper.returnFocusTo
     // Whether the keyboard opened it (the focus it moves is then shown).
@@ -97,6 +99,7 @@ T.Dialog {
 
     function takeFocus() {
         focusTaken = true
+        initialHold?.rest()
         if (initialFocusItem)
             initialFocusItem.forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }

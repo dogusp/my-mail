@@ -157,6 +157,9 @@ PickerPopup {
                     required property string place
                     required property int depth
                     required property string spokenName
+                    // A label, with the colour of its dot.
+                    required property bool label
+                    required property string colour
 
                     width: ListView.view.width
 
@@ -178,7 +181,19 @@ PickerPopup {
                     PickerRow {
                         objectName: "folder-" + entry.index
                         width: parent.width
-                        iconName: "folder"
+                        iconName: entry.label ? "" : "folder"
+                        // As wide as the icon of a folder: the names stand under each other.
+                        leading: Item {
+                            width: Theme.icon
+                            height: Theme.icon
+
+                            CategoryDot {
+                                objectName: "labelDot"
+                                anchors.centerIn: parent
+                                visible: entry.label
+                                colour: entry.colour
+                            }
+                        }
                         text: entry.name
                         marks: entry.marks
                         note: entry.place

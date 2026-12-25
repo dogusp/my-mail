@@ -293,7 +293,7 @@ impl Calendar {
 }
 
 /// Finds every zone a component names.
-fn collect_zones<'a>(
+pub(crate) fn collect_zones<'a>(
     component: &Component,
     zones: &'a Zones,
     named: &mut HashMap<String, (Date, &'a Zones)>,
@@ -314,7 +314,7 @@ fn collect_zones<'a>(
         };
         let day = time.date();
         named
-            .entry(zone)
+            .entry(zones.name_of(&zone).to_owned())
             .and_modify(|(since, _)| *since = day.min(*since))
             .or_insert((day, zones));
     }

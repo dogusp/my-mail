@@ -2,6 +2,8 @@
 //! Rust, so it is tested without Qt; the `QObject` copies the view into properties and sends the
 //! commands this returns.
 
+use std::collections::VecDeque;
+
 use my_mail_core::{AccountAction, AccountId, AccountsProblem, Command};
 
 use my_mail_core::writing::DraftId;
@@ -42,6 +44,41 @@ pub(crate) enum Outcome {
     Expire,
 }
 
+/// What a toast says that waits for its turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Words {
+    Notice(Notice, Option<(&'static str, Offer)>),
+    /// How far something is.
+    Progress(Notice),
+    Writing(Told),
+}
+
+/// A toast that waits, or that nobody may miss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InTurn {
+    words: Words,
+    /// Nobody may miss it: when another toast takes its place it comes back.
+    comes_back: bool,
+    /// Sent once the user is done with it.
+    seen: Option<Command>,
+}
+
+impl InTurn {
+    fn only_now(words: Words) -> Self {
+        Self {
+            words,
+            comes_back: false,
+            seen: None,
+        }
+    }
+}
+
+/// Whether that is all there is to it: no error, and nothing that can be taken back.
+fn is_only_news(notice: &Notice) -> bool {
+    let undo = matches!(notice.offer, Some(("Undo", _)));
+    !(notice.error || notice.undoable || undo)
+}
+
 /// The toast showing, the account whose removal waits for it, and the account an Undo is
 /// bringing back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,8 +90,16 @@ pub(crate) struct Toasts {
     second: Option<Offer>,
     /// The message whose sending it follows.
     follows: Option<DraftId>,
+    /// The step of a change in the calendar it can take back.
+    step: Option<i64>,
     /// Its undo is its own button alone, and no step of the history.
     own_undo: bool,
+    /// It says how far something is, and changes where it stands.
+    is_progress: bool,
+    /// The toast showing, when it is one that nobody may miss.
+    this_turn: Option<InTurn>,
+    /// Those that wait for the toast showing.
+    turns: VecDeque<InTurn>,
     /// Undo was pressed and the core's list does not have the account back yet.
     restoring: Option<AccountId>,
 }
@@ -81,12 +126,18 @@ impl Toasts {
         self.restoring.take().is_some()
     }
 
-    /// An account was removed: the Undo toast. The toast it replaces goes without its action.
-    pub(crate) fn removed(&mut self, account: AccountId, address: &str) -> Option<Command> {
+    /// An account was removed: the Undo toast. `stopped` says which files are no longer brought
+    /// into it. The toast it replaces goes without its action.
+    pub(crate) fn removed(
+        &mut self,
+        account: AccountId,
+        address: &str,
+        stopped: &str,
+    ) -> Option<Command> {
         let replaced = self.replace();
         self.removal = Some(account);
         self.show(
-            format!("Removed {address} from my-mail. Its mail stays on the server."),
+            format!("Removed {address} from my-mail. Its mail stays on the server.{stopped}"),
             "Undo",
             false,
             true,
@@ -100,13 +151,66 @@ impl Toasts {
         if self.restoring == Some(problem.account.id) {
             self.restoring = None;
         }
+        let text = problem_message(problem, listed);
+        if problem.action == AccountAction::Remove {
+            // Several can fail at one start.
+            return self.tell_in_turn(Notice::error(text), None);
+        }
         let replaced = self.replace();
-        self.show(problem_message(problem, listed), "", true, false);
+        self.show(text, "", true, false);
         replaced
     }
 
-    /// Something the reading pane has to say. The toast it replaces goes without its action.
+    /// Something that nobody may miss, though several of it can come at once. It waits for a toast that stays until it is dismissed, for
+    /// one whose Undo would go with it, and for those before it. When another toast takes its place it comes back; `seen` is sent once the user is done with it
+    /// ([`Self::go_on`]).
+    pub(crate) fn tell_in_turn(
+        &mut self,
+        notice: Notice,
+        seen: Option<Command>,
+    ) -> Option<Command> {
+        let is_kept = self.this_turn.is_some()
+            || self.view.error
+            || self.view.undoable
+            || self.view.held && !self.is_progress && self.follows.is_none();
+        let waits = !self.turns.is_empty() || self.view.showing && is_kept;
+        self.turns.push_back(InTurn {
+            words: Words::Notice(notice, None),
+            comes_back: true,
+            seen,
+        });
+        if waits { None } else { self.next_turn() }
+    }
+
+    fn next_turn(&mut self) -> Option<Command> {
+        let next = self.turns.pop_front()?;
+        let replaced = match next.words.clone() {
+            Words::Notice(notice, second) => self.say_with(notice, second),
+            Words::Progress(notice) => self.say_progress(notice),
+            Words::Writing(told) => self.say_writing(told),
+        };
+        self.this_turn = Some(next).filter(|next| next.comes_back);
+        replaced
+    }
+
+    /// The toast may have gone: then the next one shows that waited for its turn. What is to be sent for the one that went.
+    pub(crate) fn go_on(&mut self) -> Option<Command> {
+        if self.view.showing {
+            return None;
+        }
+        let gone = self.this_turn.take();
+        // Nothing is showing, so nothing is replaced.
+        self.next_turn();
+        gone.and_then(|gone| gone.seen)
+    }
+
+    /// Something the reading pane has to say. The toast it replaces goes without its action; what is only news waits for a toast
+    /// whose Undo would go with it.
     pub(crate) fn tell(&mut self, notice: Notice) -> Option<Command> {
+        self.tell_with(notice, None)
+    }
+
+    fn say(&mut self, notice: Notice) -> Option<Command> {
         let replaced = self.replace();
         let (action, offer) = notice.offer.unzip();
         self.offer = offer;
@@ -127,7 +231,23 @@ impl Toasts {
         notice: Notice,
         second: Option<(&'static str, Offer)>,
     ) -> Option<Command> {
-        let replaced = self.tell(notice);
+        if self.offers_own_undo() && is_only_news(&notice) {
+            // The newest is enough, as if each had taken the place of the one before.
+            self.turns
+                .retain(|turn| turn.comes_back || !matches!(turn.words, Words::Notice(..)));
+            let words = Words::Notice(notice, second);
+            self.turns.push_back(InTurn::only_now(words));
+            return None;
+        }
+        self.say_with(notice, second)
+    }
+
+    fn say_with(
+        &mut self,
+        notice: Notice,
+        second: Option<(&'static str, Offer)>,
+    ) -> Option<Command> {
+        let replaced = self.say(notice);
         let (action, offer) = second.unzip();
         self.second = offer;
         action
@@ -136,21 +256,104 @@ impl Toasts {
         replaced
     }
 
+    /// How far something is. The words change where they are; once their toast has gone they do not come back,
+    /// until something else `begins`.
+    pub(crate) fn tell_progress(&mut self, notice: Notice, begins: bool) -> Option<Command> {
+        let mine = self.view.showing && self.is_progress;
+        let waited = self.take_progress();
+        if !mine && !begins && !waited {
+            return None;
+        }
+        if !mine && self.offers_own_undo() {
+            let words = Words::Progress(notice);
+            self.turns.push_back(InTurn::only_now(words));
+            return None;
+        }
+        self.say_progress(notice)
+    }
+
+    /// Takes what waits to say how far something is; false without any.
+    fn take_progress(&mut self) -> bool {
+        let before = self.turns.len();
+        self.turns
+            .retain(|turn| !matches!(turn.words, Words::Progress(_)));
+        self.turns.len() < before
+    }
+
+    fn say_progress(&mut self, notice: Notice) -> Option<Command> {
+        let mine = self.view.showing && self.is_progress;
+        let serial = self.view.serial;
+        let replaced = self.say(notice);
+        self.is_progress = true;
+        self.view.held = true;
+        if mine {
+            // Not news.
+            self.view.serial = serial;
+        }
+        replaced
+    }
+
+    /// It is done or was stopped, and nothing is said about it. True when its toast was showing.
+    pub(crate) fn progress_over(&mut self) -> bool {
+        self.take_progress();
+        let mine = self.view.showing && self.is_progress;
+        if mine {
+            self.view.showing = false;
+            self.replace();
+        }
+        mine
+    }
+
     /// Something about a mail that was written. The words about one being sent change where they are,
     /// and once their toast has gone they do not come back.
-    pub(crate) fn tell_writing(&mut self, told: Told) -> Option<Command> {
-        let mine = self.view.showing && told.follows.is_some() && self.follows == told.follows;
+    pub(crate) fn tell_writing(&mut self, mut told: Told) -> Option<Command> {
+        let about = told.follows.or(told.in_turn);
+        // What waited to be said about this message, or to be said again, is old now.
+        if let Some(draft) = about {
+            told.starts |= self.take_writing(draft);
+        }
+        let mine = self.view.showing && about.is_some() && self.follows == about;
         if !mine
             && !told.starts
             && (told.follows.is_some() && !told.ends || self.view.showing && told.ends)
         {
             return None;
         }
+        let comes_back = told.in_turn.is_some();
+        // An error that comes by itself takes no undo away either; one the user has just caused is said at once.
+        let waits = comes_back || !told.error && !told.undo;
+        let turn = InTurn {
+            comes_back,
+            ..InTurn::only_now(Words::Writing(told.clone()))
+        };
+        if !mine && self.offers_own_undo() && waits {
+            self.turns.push_back(turn);
+            return None;
+        }
+        let replaced = self.say_writing(told);
+        self.this_turn = Some(turn).filter(|turn| turn.comes_back);
+        replaced
+    }
+
+    /// Takes what waits to be said about a message, and what would come back about it; false without any.
+    fn take_writing(&mut self, draft: DraftId) -> bool {
+        let is_old = |turn: &InTurn| match &turn.words {
+            Words::Writing(told) => told.follows.or(told.in_turn) == Some(draft),
+            Words::Notice(..) | Words::Progress(_) => false,
+        };
+        let before = self.turns.len();
+        self.turns.retain(|turn| !is_old(turn));
+        let would_come_back = self.this_turn.take_if(|turn| is_old(turn)).is_some();
+        would_come_back || self.turns.len() < before
+    }
+
+    fn say_writing(&mut self, told: Told) -> Option<Command> {
+        let mine = self.view.showing && told.follows.is_some() && self.follows == told.follows;
         let serial = self.view.serial;
         // The next second of a countdown is not news.
         let same = mine && self.view.kind == told.kind && self.view.held == told.held;
         let (action, offer) = told.offer.unzip();
-        let replaced = self.tell(Notice {
+        let replaced = self.say(Notice {
             text: told.text,
             offer: action.zip(offer.map(|offer| match offer {
                 Offered::Write(command) => Offer::Send(Command::Writing(command)),
@@ -171,8 +374,34 @@ impl Toasts {
         replaced
     }
 
+    /// A change in the calendar that can be taken back until its time is over. `starts` for its first words; the seconds after them
+    /// are no news, and once the toast has gone they do not come back.
+    pub(crate) fn tell_step(&mut self, step: i64, notice: Notice, starts: bool) -> Option<Command> {
+        if starts {
+            let replaced = self.say(notice);
+            self.view.held = true;
+            self.step = Some(step);
+            return replaced;
+        }
+        if self.view.showing && self.step == Some(step) {
+            self.view.message = notice.text;
+        }
+        None
+    }
+
+    /// It can't be taken back any more, or was: its toast goes. True when it was showing.
+    pub(crate) fn step_over(&mut self, step: i64) -> bool {
+        let mine = self.view.showing && self.step == Some(step);
+        if mine {
+            self.view.showing = false;
+            self.replace();
+        }
+        mine
+    }
+
     /// The message is not being sent any more: its toast goes. True when it was showing.
     pub(crate) fn sending_over(&mut self, draft: DraftId) -> bool {
+        self.take_writing(draft);
         let mine = self.view.showing && self.follows == Some(draft);
         if mine {
             self.view.showing = false;
@@ -189,7 +418,9 @@ impl Toasts {
         }
         self.view.showing = false;
         self.follows = None;
+        self.step = None;
         self.own_undo = false;
+        self.is_progress = false;
         let (first, second) = (self.offer.take(), self.second.take());
         let offer = match outcome {
             Outcome::Act => first,
@@ -210,12 +441,17 @@ impl Toasts {
         }))
     }
 
-    /// A newer toast replaces the one showing: a removal waiting for it is finished.
+    /// A newer toast replaces the one showing: a removal waiting for it is finished, and one that nobody may miss comes back after it.
     fn replace(&mut self) -> Option<Command> {
+        if let Some(this) = self.this_turn.take() {
+            self.turns.push_front(this);
+        }
         self.offer = None;
         self.second = None;
         self.follows = None;
+        self.step = None;
         self.own_undo = false;
+        self.is_progress = false;
         self.removal
             .take()
             .map(|account| Command::FinishRemovingAccount { account })
@@ -281,6 +517,393 @@ mod tests {
     }
 
     #[test]
+    fn a_change_in_the_calendar_counts_down_in_one_toast() {
+        use my_mail_core::calendar::CalendarCommand;
+
+        let undo = || Offer::Send(Command::Calendar(CalendarCommand::Undo { step: 7 }));
+        let notice = |seconds: u8| Notice {
+            text: format!("Deleted, {seconds} s"),
+            offer: Some(("Undo", undo())),
+            error: false,
+            undoable: true,
+        };
+        let mut toasts = Toasts::default();
+        assert_eq!(toasts.tell_step(7, notice(10), true), None);
+        let first = toasts.view.clone();
+        assert!(first.showing && first.held && first.undoable);
+        assert!(toasts.offers_own_undo(), "Ctrl+Z takes it back");
+        toasts.tell_step(7, notice(9), false);
+        assert_eq!(toasts.view.message, "Deleted, 9 s");
+        assert_eq!(toasts.view.serial, first.serial, "no news");
+        assert_eq!(toasts.outcome(Outcome::Act), Some(undo()));
+        // The user is done with it: the next second doesn't bring it back.
+        toasts.tell_step(7, notice(8), false);
+        assert!(!toasts.view.showing);
+
+        toasts.tell_step(8, notice(10), true);
+        assert!(!toasts.step_over(7), "another one's");
+        assert!(toasts.step_over(8));
+        assert!(!toasts.view.showing);
+        assert_eq!(toasts.outcome(Outcome::Act), None);
+
+        // Something else is said meanwhile: that stays.
+        toasts.tell_step(9, notice(10), true);
+        toasts.tell(Notice::error("Something else".to_owned()));
+        toasts.tell_step(9, notice(9), false);
+        assert!(!toasts.step_over(9));
+        assert_eq!(toasts.view.message, "Something else");
+    }
+
+    #[test]
+    fn what_nobody_may_miss_is_said_one_after_the_other() {
+        let account = AccountId::random;
+        let (one, two, three) = (account(), account(), account());
+        // Any command will do.
+        let seen = |account| Some(Command::FinishRemovingAccount { account });
+        let notice = |text: &str| Notice {
+            error: false,
+            ..Notice::error(text.to_owned())
+        };
+        let mut toasts = Toasts::default();
+        assert_eq!(toasts.tell_in_turn(notice("One"), seen(one)), None);
+        assert_eq!(toasts.tell_in_turn(notice("Two"), seen(two)), None);
+        toasts.tell_in_turn(notice("Three"), seen(three));
+        assert_eq!(toasts.view.message, "One");
+        assert_eq!(toasts.go_on(), None, "it is showing");
+        let serial = toasts.view.serial;
+        assert_eq!(toasts.outcome(Outcome::Expire), None);
+        assert_eq!(toasts.go_on(), seen(one));
+        assert_eq!((&*toasts.view.message, toasts.view.showing), ("Two", true));
+        assert_ne!(toasts.view.serial, serial);
+
+        // Something else takes its place: nobody has seen it for sure, so it comes back.
+        toasts.tell(notice("Moved"));
+        assert_eq!(toasts.go_on(), None);
+        assert_eq!(toasts.view.message, "Moved");
+        toasts.outcome(Outcome::Dismiss);
+        assert_eq!(toasts.go_on(), None, "Two was not seen");
+        assert_eq!(toasts.view.message, "Two");
+        toasts.outcome(Outcome::Dismiss);
+        assert_eq!(toasts.go_on(), seen(two));
+        assert_eq!(toasts.view.message, "Three");
+        toasts.outcome(Outcome::Dismiss);
+        assert_eq!(toasts.go_on(), seen(three));
+        assert!(!toasts.view.showing);
+        assert_eq!(toasts.go_on(), None, "only once");
+        assert!(!toasts.view.showing);
+    }
+
+    #[test]
+    fn what_nobody_may_miss_waits_for_what_stays_until_it_is_dismissed() {
+        let failed = || Notice::error("Couldn't archive “Lunch”.".to_owned());
+        // It takes the place of what goes by itself.
+        let mut toasts = Toasts::default();
+        toasts.tell(Notice {
+            error: false,
+            ..Notice::error("Archived “Lunch”".to_owned())
+        });
+        toasts.tell_in_turn(failed(), None);
+        assert_eq!(toasts.view.message, failed().text);
+        // An error, and what is said only once, stay.
+        let mut toasts = Toasts::default();
+        toasts.tell(Notice::error("The disk is full.".to_owned()));
+        toasts.tell_in_turn(failed(), None);
+        assert_eq!(toasts.view.message, "The disk is full.");
+        toasts.outcome(Outcome::Dismiss);
+        toasts.go_on();
+        assert_eq!(toasts.view.message, failed().text);
+        let mut toasts = Toasts::default();
+        toasts.tell_writing(Told {
+            text: "“Lunch” wasn't sent".to_owned(),
+            spoken: String::new(),
+            kind: "warning",
+            offer: None,
+            error: false,
+            undo: false,
+            held: true,
+            follows: None,
+            in_turn: None,
+            starts: true,
+            ends: false,
+        });
+        toasts.tell_in_turn(failed(), None);
+        assert_eq!(toasts.view.message, "“Lunch” wasn't sent");
+    }
+
+    /// The toasts that can take something back and that nothing else can: each with what is showing while it stands.
+    fn with_an_undo() -> Vec<Toasts> {
+        let undoable = || Notice {
+            offer: Some(("Undo", Offer::Send(Command::QueryAccounts))),
+            error: false,
+            undoable: true,
+            ..Notice::error("Draft discarded".to_owned())
+        };
+        let mut all = [(); 4].map(|()| Toasts::default());
+        all[0].removed(AccountId::random(), "a@example.com", "");
+        all[1].tell(undoable());
+        all[2].tell_step(7, undoable(), true);
+        all[3].tell_writing(first(sending(1, "Sending in 10 s")));
+        all.into()
+    }
+
+    #[test]
+    fn what_nobody_may_miss_takes_no_undo_away() {
+        for mut toasts in with_an_undo() {
+            let before = toasts.view.clone();
+            assert_eq!(
+                toasts.tell_in_turn(Notice::error("One".to_owned()), None),
+                None
+            );
+            assert_eq!(toasts.go_on(), None);
+            assert_eq!(toasts.view, before);
+            assert!(toasts.offers_own_undo());
+            // Its undo still does what it says.
+            assert!(toasts.outcome(Outcome::Act).is_some());
+            toasts.go_on();
+            assert_eq!((&*toasts.view.message, toasts.view.error), ("One", true));
+        }
+        // Each way such a toast ends lets the next one through.
+        let [mut removal, _, mut step, mut sending] =
+            <[Toasts; 4]>::try_from(with_an_undo()).expect("four");
+        for toasts in [&mut removal, &mut step, &mut sending] {
+            toasts.tell_in_turn(Notice::error("One".to_owned()), None);
+        }
+        assert!(matches!(
+            removal.outcome(Outcome::Expire),
+            Some(Offer::Send(Command::FinishRemovingAccount { .. }))
+        ));
+        assert!(step.step_over(7));
+        assert!(sending.sending_over(draft_id(1)));
+        for toasts in [&mut removal, &mut step, &mut sending] {
+            toasts.go_on();
+            assert_eq!(toasts.view.message, "One");
+        }
+    }
+
+    #[test]
+    fn what_is_only_news_takes_no_undo_away() {
+        let news = |text: &str| Notice {
+            offer: Some(("Show", Offer::Copy("show".into()))),
+            error: false,
+            ..Notice::error(text.to_owned())
+        };
+        let second = || Some(("Always for this sender", Offer::Copy("always".into())));
+        for mut toasts in with_an_undo() {
+            let before = toasts.view.clone();
+            assert_eq!(toasts.tell(news("Saved")), None);
+            assert_eq!(toasts.tell_with(news("Saved again"), second()), None);
+            assert_eq!(toasts.go_on(), None);
+            assert_eq!(toasts.view, before);
+            toasts.outcome(Outcome::Dismiss);
+            assert_eq!(toasts.go_on(), None);
+            // The newest, and only that one.
+            assert_eq!(toasts.view.message, "Saved again");
+            assert_eq!(toasts.view.second_action_text, "Always for this sender");
+            // When something takes its place it doesn't come back.
+            toasts.tell(news("Copied"));
+            assert_eq!(toasts.view.message, "Copied");
+            toasts.outcome(Outcome::Dismiss);
+            toasts.go_on();
+            assert!(!toasts.view.showing);
+        }
+        // An error and a newer undo are shown at once: Ctrl+Z takes back what was done last.
+        for mut toasts in with_an_undo() {
+            toasts.tell(Notice::error("The disk is full.".to_owned()));
+            assert_eq!(toasts.view.message, "The disk is full.");
+        }
+        for mut toasts in with_an_undo() {
+            toasts.tell(Notice {
+                offer: Some(("Undo", Offer::Send(Command::QueryAccounts))),
+                ..news("Archived")
+            });
+            assert_eq!(toasts.view.message, "Archived");
+        }
+    }
+
+    #[test]
+    fn a_message_whose_words_wait_is_said_as_it_is_by_then() {
+        let quiet = |text: &str| Told {
+            undo: false,
+            offer: None,
+            ..sending(2, text)
+        };
+        let waiting = || {
+            let mut toasts = Toasts::default();
+            toasts.removed(AccountId::random(), "a@example.com", "");
+            assert_eq!(toasts.tell_writing(first(quiet("Sending…"))), None);
+            assert!(toasts.view.message.starts_with("Removed"));
+            toasts
+        };
+        let ends = |mut toasts: Toasts| {
+            toasts.outcome(Outcome::Dismiss);
+            toasts.go_on();
+            toasts.view
+        };
+        let view = ends(waiting());
+        assert_eq!((&*view.message, view.held), ("Sending…", true));
+        let mut toasts = waiting();
+        toasts.tell_writing(sent(2));
+        let view = ends(toasts);
+        assert_eq!((&*view.message, view.kind), ("Sent", "success"));
+        assert!(!view.held);
+        let mut toasts = waiting();
+        assert!(!toasts.sending_over(draft_id(2)), "it was not showing");
+        assert!(!ends(toasts).showing);
+        // An error the user has just caused waits for nothing.
+        let mut toasts = waiting();
+        toasts.tell_writing(Told {
+            error: true,
+            ends: true,
+            ..quiet("Couldn't send it")
+        });
+        assert_eq!(toasts.view.message, "Couldn't send it");
+        assert!(
+            !ends(toasts).showing,
+            "and nothing is left of the old words"
+        );
+    }
+
+    /// A message that could not be sent, which nobody asked about just now.
+    fn failed(draft: i64, text: &str) -> Told {
+        Told {
+            offer: Some(("Show", Offered::Outbox(draft_id(draft)))),
+            error: true,
+            in_turn: Some(draft_id(draft)),
+            ..Told::new(text.to_owned())
+        }
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_sent_takes_no_undo_away() {
+        for mut toasts in with_an_undo() {
+            let before = toasts.view.clone();
+            assert_eq!(toasts.tell_writing(failed(8, "Couldn't send “Plan”")), None);
+            assert_eq!(
+                toasts.tell_writing(failed(9, "Couldn't send “Lunch”")),
+                None
+            );
+            assert_eq!(toasts.go_on(), None);
+            assert_eq!(toasts.view, before);
+            // Its undo still does what it says.
+            assert!(toasts.outcome(Outcome::Act).is_some());
+            toasts.go_on();
+            assert_eq!(
+                (&*toasts.view.message, toasts.view.error),
+                ("Couldn't send “Plan”", true)
+            );
+            // Something else takes its place: it comes back, and the other one after it.
+            toasts.tell(Notice::error("The disk is full.".to_owned()));
+            assert_eq!(toasts.view.message, "The disk is full.");
+            toasts.outcome(Outcome::Dismiss);
+            toasts.go_on();
+            assert_eq!(toasts.view.message, "Couldn't send “Plan”");
+            let show = Some(Offer::Outbox(draft_id(8)));
+            assert_eq!(toasts.outcome(Outcome::Act), show);
+            toasts.go_on();
+            assert_eq!(toasts.view.message, "Couldn't send “Lunch”");
+            toasts.outcome(Outcome::Dismiss);
+            toasts.go_on();
+            assert!(!toasts.view.showing);
+        }
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_sent_is_said_at_once_where_no_undo_would_go() {
+        let mut toasts = Toasts::default();
+        toasts.tell_writing(sent(1));
+        toasts.tell_writing(failed(8, "Couldn't send “Plan”"));
+        assert_eq!(toasts.view.message, "Couldn't send “Plan”");
+        // The second takes its place, and the first is said again.
+        toasts.tell_writing(failed(9, "Couldn't send “Lunch”"));
+        assert_eq!(toasts.view.message, "Couldn't send “Lunch”");
+        toasts.outcome(Outcome::Dismiss);
+        toasts.go_on();
+        assert_eq!(toasts.view.message, "Couldn't send “Plan”");
+        // The undo of its own sending can do nothing any more.
+        let mut toasts = Toasts::default();
+        toasts.tell_writing(first(sending(8, "Sending in 1 s")));
+        toasts.tell_writing(failed(8, "Couldn't send “Plan”"));
+        assert_eq!(toasts.view.message, "Couldn't send “Plan”");
+        assert!(!toasts.offers_own_undo());
+    }
+
+    #[test]
+    fn an_error_the_user_has_just_caused_is_said_at_once() {
+        for mut toasts in with_an_undo() {
+            toasts.tell_writing(Told {
+                in_turn: None,
+                ..failed(8, "Couldn't open the draft.")
+            });
+            assert_eq!(toasts.view.message, "Couldn't open the draft.");
+            toasts.outcome(Outcome::Dismiss);
+            toasts.go_on();
+            assert!(!toasts.view.showing);
+        }
+    }
+
+    #[test]
+    fn a_newer_word_about_the_message_replaces_that_it_could_not_be_sent() {
+        let waiting = || {
+            let mut toasts = Toasts::default();
+            toasts.removed(AccountId::random(), "a@example.com", "");
+            toasts.tell_writing(failed(8, "Couldn't send “Plan”"));
+            assert!(toasts.offers_own_undo());
+            toasts
+        };
+        let then = |toasts: &mut Toasts| {
+            toasts.outcome(Outcome::Dismiss);
+            toasts.go_on();
+            toasts.view.message.clone()
+        };
+        // It failed once more, for another reason.
+        let mut toasts = waiting();
+        toasts.tell_writing(failed(8, "Couldn't send “Plan”: it is too large"));
+        assert_eq!(then(&mut toasts), "Couldn't send “Plan”: it is too large");
+        toasts.outcome(Outcome::Dismiss);
+        toasts.go_on();
+        assert!(!toasts.view.showing, "only the newer one");
+        // It went out after all.
+        let mut toasts = waiting();
+        toasts.tell_writing(sent(8));
+        assert_eq!(then(&mut toasts), "Sent");
+        toasts.outcome(Outcome::Dismiss);
+        toasts.go_on();
+        assert!(!toasts.view.showing);
+        // The user took it back or deleted it.
+        let mut toasts = waiting();
+        toasts.sending_over(draft_id(8));
+        assert!(toasts.offers_own_undo(), "the other toast stays");
+        toasts.outcome(Outcome::Dismiss);
+        toasts.go_on();
+        assert!(!toasts.view.showing);
+        // Another message's words change nothing.
+        let mut toasts = waiting();
+        toasts.tell_writing(sent(9));
+        assert_eq!(then(&mut toasts), "Couldn't send “Plan”");
+        // Neither does it come back once it was showing and is old.
+        toasts.tell_writing(first(sending(8, "Sending in 10 s")));
+        assert_eq!(toasts.view.message, "Sending in 10 s");
+        toasts.tell_writing(sent(8));
+        toasts.outcome(Outcome::Expire);
+        toasts.go_on();
+        assert!(!toasts.view.showing);
+    }
+
+    #[test]
+    fn two_removals_that_fail_at_one_start_are_both_said() {
+        let mut toasts = Toasts::default();
+        toasts.problem(&problem(AccountAction::Remove), false);
+        let mut other = problem(AccountAction::Remove);
+        other.account = summary("lena@example.org");
+        toasts.problem(&other, false);
+        assert!(toasts.view.message.contains("sam.lee@example.org"));
+        toasts.outcome(Outcome::Dismiss);
+        toasts.go_on();
+        assert!(toasts.view.message.contains("lena@example.org"));
+        assert!(toasts.view.error);
+    }
+
+    #[test]
     fn nothing_shows_at_first() {
         let toasts = Toasts::default();
         assert!(!toasts.view.showing);
@@ -289,10 +912,21 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_says_what_is_no_longer_brought_in() {
+        let mut toasts = Toasts::default();
+        let stopped = " Bringing in old-mail.pst has stopped.";
+        toasts.removed(AccountId::random(), "sam.lee@example.org", stopped);
+        assert_eq!(
+            toasts.view.message,
+            "Removed sam.lee@example.org from my-mail. Its mail stays on the server. Bringing in old-mail.pst has stopped."
+        );
+    }
+
+    #[test]
     fn a_removal_shows_undo_and_undo_brings_it_back() {
         let mut toasts = Toasts::default();
         let account = AccountId::random();
-        assert_eq!(toasts.removed(account, "sam.lee@example.org"), None);
+        assert_eq!(toasts.removed(account, "sam.lee@example.org", ""), None);
         assert_eq!(
             toasts.view,
             ToastView {
@@ -322,12 +956,65 @@ mod tests {
     }
 
     #[test]
+    fn how_far_something_is_changes_where_it_stands() {
+        let far = |percent: u8| Notice {
+            text: format!("Sorting 1,240 messages… {percent}%"),
+            offer: Some(("Stop", Offer::Copy("stop".into()))),
+            error: false,
+            undoable: false,
+        };
+        let mut toasts = Toasts::default();
+        assert_eq!(toasts.tell_progress(far(0), false), None);
+        assert!(!toasts.view.showing, "nothing has begun");
+        toasts.tell_progress(far(1), true);
+        let serial = toasts.view.serial;
+        assert!(toasts.view.showing && toasts.view.held);
+        toasts.tell_progress(far(38), false);
+        assert_eq!(toasts.view.message, "Sorting 1,240 messages… 38%");
+        assert_eq!(toasts.view.serial, serial, "no news");
+        assert_eq!(
+            toasts.outcome(Outcome::Act),
+            Some(Offer::Copy("stop".into()))
+        );
+        toasts.tell_progress(far(40), false);
+        assert!(!toasts.view.showing, "it does not come back");
+        assert!(!toasts.progress_over());
+        // What is said meanwhile stays.
+        toasts.tell_progress(far(1), true);
+        let account = AccountId::random();
+        toasts.removed(account, "a@example.com", "");
+        toasts.tell_progress(far(2), false);
+        assert!(!toasts.view.message.starts_with("Sorting"));
+        assert!(!toasts.progress_over());
+        // It waits for the account's Undo, and says then how far it is by then.
+        assert_eq!(toasts.tell_progress(far(1), true), None);
+        toasts.tell_progress(far(50), false);
+        assert!(toasts.view.message.starts_with("Removed"));
+        assert_eq!(
+            toasts.outcome(Outcome::Expire),
+            Some(Offer::Send(Command::FinishRemovingAccount { account }))
+        );
+        toasts.go_on();
+        assert_eq!(toasts.view.message, "Sorting 1,240 messages… 50%");
+        toasts.tell_progress(far(51), false);
+        assert_eq!(toasts.view.message, "Sorting 1,240 messages… 51%");
+        assert!(toasts.progress_over() && !toasts.view.showing);
+        // Over before its turn: nothing is said.
+        toasts.removed(account, "a@example.com", "");
+        toasts.tell_progress(far(1), true);
+        assert!(!toasts.progress_over());
+        toasts.outcome(Outcome::Dismiss);
+        toasts.go_on();
+        assert!(!toasts.view.showing);
+    }
+
+    #[test]
     fn an_undo_answered_with_the_list_again_ends_the_wait() {
         // The account was visible already, or the core knows nothing of it: the list comes again,
         // without it, and nothing shows.
         let mut toasts = Toasts::default();
         let account = AccountId::random();
-        toasts.removed(account, "a@example.com");
+        toasts.removed(account, "a@example.com", "");
         toasts.outcome(Outcome::Act);
         assert!(toasts.removal_pending());
         let serial = toasts.view.serial;
@@ -341,7 +1028,7 @@ mod tests {
     fn an_undo_too_late_shows_that_it_stays_removed() {
         let mut toasts = Toasts::default();
         let account = AccountId::random();
-        toasts.removed(account, "sam.lee@example.org");
+        toasts.removed(account, "sam.lee@example.org", "");
         toasts.outcome(Outcome::Act);
         let mut late = problem(AccountAction::Undo);
         late.account.id = account;
@@ -361,7 +1048,7 @@ mod tests {
     fn an_undo_that_fails_ends_the_wait() {
         let mut toasts = Toasts::default();
         let account = AccountId::random();
-        toasts.removed(account, "a@example.com");
+        toasts.removed(account, "a@example.com", "");
         toasts.outcome(Outcome::Act);
         assert!(toasts.removal_pending());
         let mut failed = problem(AccountAction::Undo);
@@ -383,7 +1070,7 @@ mod tests {
             undoable: false,
         };
         let mut toasts = Toasts::default();
-        toasts.removed(account, "a@example.com");
+        toasts.removed(account, "a@example.com", "");
         assert_eq!(
             toasts.tell(notice.clone()),
             Some(Command::FinishRemovingAccount { account })
@@ -553,7 +1240,7 @@ mod tests {
         assert!(!toasts.view.showing, "a second that came too late");
         // An account that was removed for a toast about writing is removed for good.
         let account = AccountId::random();
-        toasts.removed(account, "a@example.com");
+        toasts.removed(account, "a@example.com", "");
         assert_eq!(
             toasts.tell_writing(first(sending(1, "Sending in 10 s"))),
             Some(Command::FinishRemovingAccount { account })
@@ -563,6 +1250,9 @@ mod tests {
             ..Told::new("It may have been sent".to_owned())
         };
         toasts.tell_writing(show);
+        assert!(toasts.view.undoable, "it takes no undo away");
+        toasts.outcome(Outcome::Dismiss);
+        toasts.go_on();
         assert_eq!(
             toasts.outcome(Outcome::Act),
             Some(Offer::Outbox(draft_id(3)))
@@ -574,7 +1264,7 @@ mod tests {
         for outcome in [Outcome::Dismiss, Outcome::Expire] {
             let mut toasts = Toasts::default();
             let account = AccountId::random();
-            toasts.removed(account, "a@example.com");
+            toasts.removed(account, "a@example.com", "");
             assert_eq!(
                 toasts.outcome(outcome),
                 Some(Offer::Send(Command::FinishRemovingAccount { account }))
@@ -588,9 +1278,9 @@ mod tests {
         let mut toasts = Toasts::default();
         let first = AccountId::random();
         let second = AccountId::random();
-        toasts.removed(first, "a@example.com");
+        toasts.removed(first, "a@example.com", "");
         assert_eq!(
-            toasts.removed(second, "b@example.com"),
+            toasts.removed(second, "b@example.com", ""),
             Some(Command::FinishRemovingAccount { account: first })
         );
         assert_eq!(toasts.view.serial, 2);
@@ -645,7 +1335,7 @@ mod tests {
     fn the_serial_wraps_instead_of_overflowing() {
         let mut toasts = Toasts::default();
         toasts.view.serial = i32::MAX;
-        toasts.removed(AccountId::random(), "a@example.com");
+        toasts.removed(AccountId::random(), "a@example.com", "");
         assert_eq!(toasts.view.serial, i32::MIN);
     }
 }

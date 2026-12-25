@@ -83,6 +83,7 @@ pub fn remote_message(server_id: &str, received_at: i64) -> my_mail_model::Remot
         meeting: None,
         classification: Classification::Focused,
         size: None,
+        protection: None,
     }
 }
 

@@ -3,6 +3,8 @@
 #
 #   cargo +nightly fuzz run source -- -max_total_time=120 -max_len=4000
 #
+#   cargo +nightly fuzz run items -- -max_total_time=120 -max_len=4000
+#
 # (run from crates/import; see the `testing` skill). Outlook files are fuzzed in crates/pst and crates/pst-helper.
 
 [package]
@@ -17,6 +19,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+my-mail-ical = { path = "../../ical" }
 my-mail-import = { path = ".." }
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "time", "io-util"] }
@@ -28,6 +32,13 @@ members = ["."]
 [[bin]]
 name = "source"
 path = "fuzz_targets/source.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "items"
+path = "fuzz_targets/items.rs"
 test = false
 doc = false
 bench = false

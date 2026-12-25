@@ -15,16 +15,22 @@ use super::super::*;
 use super::local;
 use crate::agenda::{Known, Phase};
 
-fn here(now: &str) -> Here {
+pub(in crate::calendar) fn here(now: &str) -> Here {
     Here {
         now: local(now),
         wall: wall("Europe/Berlin"),
         week: WorkWeek::default(),
         work: WorkHours::default(),
+        has_week_numbers: true,
+        second: None,
     }
 }
 
-fn calendar(number: i64, account: AccountId, colour: Option<Rgb>) -> ShownCalendar {
+pub(in crate::calendar) fn calendar(
+    number: i64,
+    account: AccountId,
+    colour: Option<Rgb>,
+) -> ShownCalendar {
     ShownCalendar {
         id: CalendarId::from_raw(number).unwrap(),
         account,
@@ -35,6 +41,7 @@ fn calendar(number: i64, account: AccountId, colour: Option<Rgb>) -> ShownCalend
                 name: format!("Calendar {number}"),
                 colour,
                 is_main: number == 1,
+                is_own: true,
                 rights: CalendarRights {
                     see_details: true,
                     see_private: true,
@@ -55,10 +62,12 @@ fn calendar(number: i64, account: AccountId, colour: Option<Rgb>) -> ShownCalend
         is_opened: false,
         waits: false,
         is_going: false,
+        is_moving: false,
+        is_for_new: false,
     }
 }
 
-fn row(number: i64, time: OccurrenceTime) -> ViewRow {
+pub(super) fn row(number: i64, time: OccurrenceTime) -> ViewRow {
     ViewRow {
         event: EventId::from_raw(number).unwrap(),
         key: None,
@@ -74,6 +83,7 @@ fn row(number: i64, time: OccurrenceTime) -> ViewRow {
             repeats: false,
             has_people: false,
             is_online: false,
+            can_join: false,
             has_files: false,
             is_own: true,
             is_cancelled: false,
@@ -84,7 +94,7 @@ fn row(number: i64, time: OccurrenceTime) -> ViewRow {
     }
 }
 
-fn timed(from: &str, until: &str) -> OccurrenceTime {
+pub(super) fn timed(from: &str, until: &str) -> OccurrenceTime {
     OccurrenceTime::Timed(local(from), local(until))
 }
 
@@ -94,6 +104,7 @@ fn stored(rows: Vec<ViewRow>) -> Stored {
         not_here: Vec::new(),
         is_cut_off: false,
         first_day_only: Vec::new(),
+        untold: Vec::new(),
         from_agenda: Vec::new(),
     })
 }
@@ -197,7 +208,7 @@ fn the_days_when_the_clocks_change_have_their_own_length() {
 #[test]
 fn an_event_is_ahead_goes_on_and_is_over() {
     let mut online = row(1, timed("2026-12-22T10:00", "2026-12-22T11:00"));
-    online.signs.is_online = true;
+    (online.signs.is_online, online.signs.can_join) = (true, true);
     let mut cancelled = online.clone();
     cancelled.signs.is_cancelled = true;
     let asked = asked(View::Day, tuesday(), 1);
@@ -216,7 +227,7 @@ fn an_event_is_ahead_goes_on_and_is_over() {
         assert!(!shown.rows[0].joins, "{now}");
     }
     let mut whole = row(1, OccurrenceTime::AllDay(tuesday(), tuesday().plus(1)));
-    whole.signs.is_online = true;
+    (whole.signs.is_online, whole.signs.can_join) = (true, true);
     let shown = show(&asked, &stored(vec![whole]), &here("2026-12-22T00:00"));
     assert_eq!(
         (shown.rows[0].phase, shown.rows[0].joins),
@@ -276,6 +287,7 @@ fn a_month_counts_what_it_does_not_name() {
         not_here: Vec::new(),
         is_cut_off: false,
         first_day_only: Vec::new(),
+        untold: Vec::new(),
         from_agenda: Vec::new(),
     };
     let here = here("2026-12-22T09:00");
@@ -291,6 +303,74 @@ fn a_month_counts_what_it_does_not_name() {
     month.rows[1].calendar = CalendarId::from_raw(99).unwrap();
     let shown = show(&asked, &Stored::from(month), &here);
     assert_eq!((shown.rows.len(), shown.days[place].events), (2, 8));
+}
+
+/// What was written and not sent.
+fn draft(id: i64, account: AccountId, time: OccurrenceTime) -> WrittenEvent {
+    WrittenEvent {
+        id,
+        account,
+        calendar: None,
+        key: None,
+        is_change: false,
+        title: format!("Draft {id}"),
+        time,
+        place: "Room 2".to_owned(),
+        is_online: false,
+        repeats: true,
+        has_people: false,
+        is_private: false,
+        at: local("2026-12-22T08:00"),
+    }
+}
+
+#[test]
+fn what_was_written_and_not_sent_is_where_it_would_be() {
+    let here = here("2026-12-22T09:00");
+    let account = AccountId::random();
+    let mut stored = stored(vec![row(1, timed("2026-12-22T10:00", "2026-12-22T11:00"))]);
+    let hidden = WrittenEvent {
+        calendar: CalendarId::from_raw(1),
+        ..draft(1, account, timed("2026-12-22T10:30", "2026-12-22T11:00"))
+    };
+    let day_after = tuesday().plus(1);
+    stored.written = vec![
+        hidden,
+        draft(2, account, timed("2026-12-23T10:30", "2026-12-23T11:00")),
+        // It ends before it begins, and is there all the same.
+        draft(3, account, timed("2026-12-22T14:00", "2026-12-22T13:00")),
+        draft(4, account, OccurrenceTime::AllDay(tuesday(), tuesday())),
+        draft(5, account, OccurrenceTime::AllDay(day_after, day_after)),
+    ];
+    let shown = show(&asked(View::Day, tuesday(), 1), &stored, &here);
+    let titles: Vec<&str> = shown.rows.iter().map(|row| row.title.as_str()).collect();
+    assert_eq!(titles, ["Draft 4", "Event 1", "Draft 1", "Draft 3"]);
+    let first = &shown.rows[2];
+    assert_eq!(
+        (&first.key, first.meaning),
+        (&Key::Draft(1), Meaning::Draft)
+    );
+    assert_eq!(first.calendar, CalendarId::from_raw(1));
+    assert_eq!(first.place.room, "Room 2");
+    assert!(first.repeats && !first.has_people && !first.joins);
+    // It takes the user's time, as it will once it is sent.
+    assert_eq!(shown.rows[1].overlaps.map(|found| found.first), Some(2));
+    assert_eq!(shown.rows[3].calendar, None);
+    // A month counts it beside what the store counted.
+    let asked = asked(View::Month, tuesday(), 7);
+    let mut month = Stored::from(CalendarMonth {
+        rows: Vec::new(),
+        days: vec![MonthDay::default(); asked.stretch.days.len()],
+        not_here: Vec::new(),
+        is_cut_off: false,
+        first_day_only: Vec::new(),
+        untold: Vec::new(),
+        from_agenda: Vec::new(),
+    });
+    month.written.clone_from(&stored.written);
+    let shown = show(&asked, &month, &here);
+    let place = asked.stretch.days.iter().position(|day| *day == tuesday());
+    assert_eq!(shown.days[place.unwrap()].events, 3);
 }
 
 #[test]
@@ -398,6 +478,7 @@ fn what_is_chosen_goes_from_the_hours_to_the_month_and_back() {
             not_here: Vec::new(),
             is_cut_off: false,
             first_day_only: Vec::new(),
+            untold: Vec::new(),
             from_agenda: Vec::new(),
         }),
         &here,

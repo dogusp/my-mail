@@ -203,7 +203,10 @@ async fn a_change_without_words_ends_with_its_calendar() {
             let store = world.store.clone();
             let failed = store.item_change_failed(waiting, "no".to_owned());
             failed.await.unwrap();
-            let lose = store.step(|db| db.run("UPDATE event_texts SET kept = NULL", []));
+            let lose = store.step(|db| {
+                db.run("DELETE FROM change_kept", [])?;
+                db.run("UPDATE event_texts SET kept = NULL", [])
+            });
             lose.await.unwrap();
             let call = only(&world).await.call;
             if is_gone_first {
@@ -341,6 +344,7 @@ impl Life {
                 to: id(if to == 3 { "far" } else { "other" }),
                 key: self.world.key(),
                 telling: Telling::People,
+                called_off: None,
                 at: self.world.tick(),
             }),
         };

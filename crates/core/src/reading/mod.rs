@@ -7,28 +7,36 @@
 //! - **what is kept ahead** ([`ahead`]), for `crate::storage`;
 //! - **plain text** ([`plain`]): quotes and links;
 //! - **attachments** ([`files`]): saved, or opened from a private copy;
+//! - **a message that is a file** ([`from_file`]), in none of the accounts;
 //! - **a message's source** ([`source`]), as it is on the wire;
 //! - **invitations** ([`meeting`], [`answers`]): the card, the calendar, and an answer's way;
+//! - **what a mail about a meeting does to a calendar** ([`calendars`], [`to_calendar`]), at a mail server and at Gmail;
 //! - **who a message is from** ([`sender`]), and whose pictures may always load;
+//! - **what is signed or encrypted** is `crate::protection`'s: it opens a message, and [`load`] shows what came out like any other;
 //! - **a long conversation** ([`thread`]): what of it is in view;
 //! - **the values** the interface sends and receives ([`view`]).
 
 pub(crate) mod ahead;
 mod answers;
-mod files;
+mod calendars;
+pub(crate) mod files;
+mod from_file;
 mod hub;
 mod load;
+mod mailed;
 mod meeting;
 mod plain;
 mod problem;
 mod sender;
 mod source;
 mod thread;
+mod to_calendar;
 mod view;
 
 use std::fs::File;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use my_mail_model::MessageId;
@@ -36,26 +44,36 @@ use my_mail_store::Store;
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub use from_file::is_from_file;
 /// Somebody whose pictures always load.
 pub use my_mail_store::PictureSender as AllowedSender;
 pub use plain::MAX_LINKS;
 pub use source::MAX_SOURCE_BYTES;
 pub use view::{
-    AnswerProgress, AttachedFile, Attachments, Availability, BodyState, BusyTime, FileId, FileKind,
-    FileProblem, FileState, Folded, HtmlBody, Invitation, InvitationNote, InvitationState,
-    InvitationTime, MessageSource, PaneId, Problem, ProblemReason, Quote, ReadMessage,
-    ReadingCommand, ReadingEvent, ReadingTarget, RemotePictures, Shown, TextBody, TextLink,
+    AnswerByMail, AnswerProgress, AttachedFile, Attachments, Availability, BodyState, BusyTime,
+    CalendarOffer, CalendarProgress, CalendarTrouble, EventThere, FileId, FileKind, FileProblem,
+    FileState, Folded, GuestAnswer, HtmlBody, Invitation, InvitationCalendar, InvitationNote,
+    InvitationState, InvitationTime, MessageSource, PaneId, Problem, ProblemReason, Quote,
+    ReadMessage, ReadingCommand, ReadingEvent, ReadingTarget, RemotePictures, Shown, TextBody,
+    TextLink,
 };
 
-pub(crate) use load::Locks;
+pub(crate) use calendars::Calendars;
+pub(crate) use from_file::{FileMail, FromFiles};
+pub(crate) use load::{Locks, attached_file, protected_by};
+pub(crate) use mailed::given_at;
+pub(crate) use meeting::by_mail::times_of;
+pub(crate) use plain::read as plain_text_body;
 
 use crate::accounts::portal::{self, BrowserError};
 use crate::accounts::tokens::Mailboxes;
 use crate::accounts::{Bus, ParentWindow};
 use crate::driver::Work;
 use crate::event::EventSink;
-use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
+use crate::mail::{self, Mailbox};
+use crate::protection::Opens;
+use crate::writing::{self, OrderNews};
 use crate::{Event, Settings, StoreError};
 
 /// How many messages are fetched ahead.
@@ -144,6 +162,14 @@ pub(crate) enum Input {
     Command(ReadingCommand),
     /// Something about stored messages changed: a sync told so, or the user did it here.
     Changed,
+    /// Where to say that a list shows something else now: opening a message told its real subject.
+    Lists(mpsc::UnboundedSender<mail::Input>),
+    /// Who sends the answers that go by mail.
+    Writer(mpsc::UnboundedSender<writing::Input>),
+    /// How such an answer goes.
+    Order(OrderNews),
+    /// Something in a calendar changed: what is said of it on a card may be another thing now.
+    Calendars,
     /// Send what waits, stop everything, then answer. The store may be closed after that.
     Shutdown(oneshot::Sender<()>),
 }
@@ -169,6 +195,14 @@ pub(crate) struct Parts<M, D> {
     pub(crate) waited_for: watch::Sender<bool>,
     /// Shared with what keeps mail on this computer.
     pub(crate) locks: Locks,
+    /// Opens what is encrypted and says who signed.
+    pub(crate) protection: Option<Arc<dyn Opens>>,
+    /// Changes when something about a key was written.
+    pub(crate) key_news: Option<watch::Receiver<u64>>,
+    /// Shared with the writing hub.
+    pub(crate) from_files: FromFiles,
+    /// Where the invitations are judged against and written into.
+    pub(crate) calendars: Option<Calendars<M>>,
     pub(crate) events: EventSink,
 }
 
@@ -191,12 +225,20 @@ pub(crate) fn answer_without_mail(command: &ReadingCommand, events: &EventSink) 
         ReadingCommand::Open { pane, .. } | ReadingCommand::OpenWindow { pane, .. } => {
             ReadingEvent::Gone { pane: *pane }
         }
+        ReadingCommand::TakeFile { path, activation } => ReadingEvent::NoMessage {
+            path: path.clone(),
+            activation: activation.clone(),
+        },
         ReadingCommand::QueryAllowedSenders => ReadingEvent::AllowedSenders(Vec::new()),
         ReadingCommand::OpenAttachment { file, .. }
         | ReadingCommand::SaveAttachment { file, .. } => failed(file),
         ReadingCommand::SaveAllAttachments { message, .. } => save_all_failed(*message),
         ReadingCommand::SaveMessage { message, .. } => ReadingEvent::MessageSaved {
             message: *message,
+            result: Err(FileProblem::Fetch(Problem::not_found())),
+        },
+        ReadingCommand::DragOut { request, .. } => ReadingEvent::DragOut {
+            request: *request,
             result: Err(FileProblem::Fetch(Problem::not_found())),
         },
         ReadingCommand::QuerySource { request, .. } => ReadingEvent::Source {

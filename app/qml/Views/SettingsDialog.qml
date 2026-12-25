@@ -31,11 +31,16 @@ Dialog {
     property var senders: null
     property var writing: null
     property var replies: null
+    property var rules: null
+    property var keys: null
+    // `PeopleKeys`: the keys of others, inside Encryption.
+    property var people: null
     property var notifications: null
+    property var files: null
+    property var saving: null
     property var shortcuts: null
     property var about: null
     // `CalendarSettings`, and `CalendarZones` for the second time zone.
-    // Neither is connected yet: they wait for the core to keep these settings, and until then the section isn't listed.
     property var calendar: null
     property var calendarZones: null
     property var licences: null
@@ -94,6 +99,72 @@ Dialog {
             page.backRequested()
         } else if (!writingPage?.leaveEditor(reason)) {
             steps.back(reason)
+        }
+    }
+
+    // --- The keys of others, and one person's ----------------------------------------------------------
+
+    // Seen from the list to a person and back; the core tells about them only then.
+    readonly property bool peopleOpen: people !== null && (subPage === "people" || subPage === "person")
+    // The row that led to the person.
+    property int personRow: 0
+    // A row was pressed, which opens the page itself.
+    property bool personOpening: false
+
+    onPeopleOpenChanged: {
+        if (peopleOpen)
+            people.open()
+        else
+            people?.leave()
+    }
+
+    function openPerson(row: int, fromKeyboard: bool) {
+        personOpening = true
+        const isPerson = people.openRow(row)
+        personOpening = false
+        if (!isPerson)
+            return
+        personRow = row
+        openSubPage("person", fromKeyboard)
+    }
+
+    // The page of a person from outside Settings (a message): the core opens it as soon as the people are here.
+    property string pendingPerson
+
+    function showPerson(address: string) {
+        showSetting("Encryption", "people-keys")
+        pendingPerson = address
+        if (opened)
+            showPendingPerson()
+    }
+
+    function showPendingPerson() {
+        const address = pendingPerson
+        pendingPerson = ""
+        if (address.length === 0 || people === null)
+            return
+        openSubPage("people", keyboardFocus)
+        people.showPerson(address)
+    }
+
+    function leavePerson() {
+        const reason = leaveReason()
+        subPage = "people"
+        people.leavePerson();
+        (page as SettingsPeople)?.focusRow(personRow, reason)
+    }
+
+    Connections {
+        target: dialog.people
+
+        // The keys were removed, here or by another my-mail.
+        function onPersonChanged() {
+            if (dialog.people.person.length === 0 && dialog.subPage === "person") {
+                dialog.leavePerson()
+            } else if (dialog.people.person.length > 0 && dialog.subPage === "people" && !dialog.personOpening) {
+                dialog.personRow = 0
+                dialog.openSubPage("person", dialog.keyboardFocus)
+            }
         }
     }
 
@@ -194,6 +265,10 @@ Dialog {
     // "Show me how" for links to addresses, and the command palette.
     signal mailLinkHelpRequested()
     signal paletteRequested()
+    // "Find a key…": the panel that asks servers once its own button is pressed.
+    signal findKeyRequested(address: string, name: string, fromKeyboard: bool)
+    // The contacts, from the replies that go to them only.
+    signal contactsRequested()
 
     readonly property alias navigation: navControl
     readonly property alias signInDialog: signInPopup
@@ -206,12 +281,37 @@ Dialog {
     preferredHeight: Theme.settingsHeight
     initialFocusItem: steps.firstShown ? navControl : backButton
 
+    // The sign-in that runs was asked for by a row of Import and export.
+    property bool forImport: false
+
+    Connections {
+        target: dialog.files
+        enabled: dialog.visible
+
+        function onSignInRequested(accountId: string) {
+            dialog.forImport = true
+            dialog.signIn.signInAgain(accountId)
+            signInPopup.show(false, "Sign in again", dialog.keyboardFocus)
+        }
+
+        function onPermissionRequested(accountId: string, what: string) {
+            dialog.forImport = true
+            dialog.signIn.allowImport(accountId, what)
+            signInPopup.show(false, "Import and export", dialog.keyboardFocus)
+        }
+    }
+
     // The account to show once the sign-in dialog has given the focus back.
     property string pendingAccount
 
     // Shows the account in Accounts (ARCHITECTURE §9.2: `SignIn.finished`), after a sign-in started
     // here.
     function showAccount(accountId: string) {
+        // Signed in for an import that waits: the keyboard stays with it.
+        if (dialog.forImport) {
+            dialog.forImport = false
+            return
+        }
         const accountsIndex = dialog.settings.sections.indexOf("Accounts")
         if (accountsIndex >= 0)
             showSection(accountsIndex)
@@ -252,7 +352,10 @@ Dialog {
     function showPendingSetting() {
         const settingId = pendingSetting
         pendingSetting = ""
-        if (settingId.length > 0 && page)
+        const keysPage = page as SettingsEncryption
+        if (settingId.length > 0 && keysPage)
+            keysPage.show(settingId)
+        else if (settingId.length > 0 && page)
             page.reveal(settingId)
         else if (steps.canGoBack && backButton.activeFocus)
             enterSection(focusReason())
@@ -279,6 +382,7 @@ Dialog {
         Qt.callLater(dialog.showPendingAccount)
         Qt.callLater(dialog.showPendingSetting)
         Qt.callLater(dialog.showPendingPage)
+        Qt.callLater(dialog.showPendingPerson)
     }
     onClosed: {
         (page as SettingsAccount)?.leaving()
@@ -466,12 +570,18 @@ Dialog {
                             return appearancePage
                         if (dialog.section === "Mail" && dialog.preferences)
                             return dialog.subPage === "senders" && dialog.senders ? sendersPage : mailPage
+                        if (dialog.section === "Rules" && dialog.rules)
+                            return rulesPage
+                        if (dialog.section === "Encryption" && dialog.keys)
+                            return dialog.peopleOpen ? dialog.subPage === "person" ? personPage : peoplePage : encryptionPage
                         if (dialog.section === "Automatic replies" && dialog.replies)
                             return repliesPage
                         if (dialog.section === "Calendar" && dialog.calendar)
                             return calendarPage
                         if (dialog.section === "Notifications" && dialog.notifications)
                             return notificationsPage
+                        if (dialog.section === "Import and export" && dialog.files)
+                            return filesPage
                         if (dialog.section === "Keyboard" && dialog.shortcuts)
                             return keyboardPage
                         if (dialog.section === "About" && dialog.about)
@@ -518,6 +628,33 @@ Dialog {
         }
     }
     Component {
+        id: encryptionPage
+
+        SettingsEncryption {
+            keys: dialog.keys
+            onPeopleRequested: (fromKeyboard) => dialog.openSubPage("people", fromKeyboard)
+        }
+    }
+    Component {
+        id: peoplePage
+
+        SettingsPeople {
+            people: dialog.people
+            onBackRequested: dialog.leaveSubPage("people-keys")
+            onPersonRequested: (row, fromKeyboard) => dialog.openPerson(row, fromKeyboard)
+            onFindRequested: (address, name, fromKeyboard) => dialog.findKeyRequested(address, name, fromKeyboard)
+        }
+    }
+    Component {
+        id: personPage
+
+        SettingsPerson {
+            people: dialog.people
+            onBackRequested: dialog.leavePerson()
+            onFindRequested: (address, name, fromKeyboard) => dialog.findKeyRequested(address, name, fromKeyboard)
+        }
+    }
+    Component {
         id: calendarPage
 
         SettingsCalendar {
@@ -530,6 +667,14 @@ Dialog {
 
         SettingsNotifications {
             notifications: dialog.notifications
+        }
+    }
+    Component {
+        id: filesPage
+
+        SettingsFiles {
+            files: dialog.files
+            saving: dialog.saving
         }
     }
     Component {
@@ -546,6 +691,14 @@ Dialog {
 
         SettingsReplies {
             replies: dialog.replies
+            onContactsRequested: dialog.contactsRequested()
+        }
+    }
+    Component {
+        id: rulesPage
+
+        SettingsRules {
+            rules: dialog.rules
         }
     }
     Component {
@@ -587,6 +740,7 @@ Dialog {
         signIn: dialog.signIn
         adding: dialog.adding
         onClosed: {
+            dialog.forImport = false
             dialog.showPendingAccount()
         }
     }

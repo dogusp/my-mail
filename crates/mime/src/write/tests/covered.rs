@@ -1,5 +1,8 @@
 //! Messages that are signed or encrypted: what stands inside and outside.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+
 use super::*;
 use crate::write::sealed::tests::enveloped;
 use crate::write::sealed::{AUTH_ENVELOPED, ENVELOPED};
@@ -231,9 +234,38 @@ fn whoever_is_in_bcc_is_named_to_nobody_else() {
     assert!(matches!(refused, Err(WriteError::NotInBcc)));
 }
 
+/// What is noted with a draft is for its writer alone.
+#[test]
+fn the_note_of_a_draft_stands_inside_only() {
+    let note: Vec<u8> = (0..=255).cycle().take(3000).collect();
+    let (inside, outside) = both(
+        &full(),
+        &hidden(Readers::OwnDraft {
+            mark: Some([1; 16]),
+            note: Some(note.clone()),
+        }),
+    );
+    assert!(!outside.to_lowercase().contains("note"));
+    assert!(inside.lines().all(|line| line.len() <= 80));
+    let own = read(&inside);
+    let told = own.message().header("x-my-mail-note").unwrap();
+    let told: String = told.split_whitespace().collect();
+    assert_eq!(STANDARD.decode(told).unwrap(), note);
+    let outer = all(own.message(), "HP-Outer").join("\n");
+    assert!(outer.contains("X-My-Mail-Draft") && !outer.contains("Note"));
+
+    // Without one nothing is said of it.
+    let without = Readers::OwnDraft {
+        mark: None,
+        note: None,
+    };
+    let (inside, _) = both(&full(), &hidden(without));
+    assert!(!inside.contains("X-My-Mail"));
+}
+
 #[test]
 fn an_own_draft_keeps_bcc_and_its_mark() {
-    let draft = |mark| hidden(Readers::OwnDraft { mark });
+    let draft = |mark| hidden(Readers::OwnDraft { mark, note: None });
     let (inside, outside) = both(&full(), &draft(Some([0x1f; 16])));
     assert_eq!(read(&inside).message().bcc().mailboxes.len(), 2);
     assert!(outside.contains(&format!("\r\nX-My-Mail-Draft: {}\r\n", "1f".repeat(16))));
@@ -596,7 +628,7 @@ proptest! {
         let readers = match which {
             0 => Readers::ToAndCc,
             1 => Readers::OneOfBcc(message.bcc[0].clone()),
-            _ => Readers::OwnDraft { mark: Some([7; 16]) },
+            _ => Readers::OwnDraft { mark: Some([7; 16]), note: Some(vec![7; 90]) },
         };
         let outer_subject = if is_hidden { SubjectOutside::Hidden } else { SubjectOutside::Readable };
         let (inside, outside) = both(&message, &encrypted(outer_subject, readers));

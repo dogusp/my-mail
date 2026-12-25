@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::clients::{CalendarClients, Client, NoCalendars};
+use super::mails::Mailer;
 use super::places::{Places, Working};
 use crate::accounts::tokens::Mailboxes;
 use crate::mail::{At, Mailbox};
@@ -84,6 +85,7 @@ pub(super) struct Common<M> {
     pub(super) clients: CalendarClients<M>,
     pub(super) places: Places,
     pub(super) store: Store,
+    pub(super) mailer: Arc<Mailer>,
     pub(super) network: watch::Receiver<Connectivity>,
     pub(super) config: CalendarConfig,
     pub(super) clock: Clock,
@@ -95,6 +97,7 @@ impl<M: Clone> Clone for Common<M> {
             clients: self.clients.clone(),
             places: self.places.clone(),
             store: self.store.clone(),
+            mailer: Arc::clone(&self.mailer),
             network: self.network.clone(),
             config: self.config,
             clock: Arc::clone(&self.clock),
@@ -216,9 +219,43 @@ impl<M: Mailbox> Engines<M> {
         }
     }
 
+    /// The calendars themselves are others now, or shown and hidden: every engine looks into the store which ones it has to read.
+    pub(super) fn listed_anew(&self) {
+        self.tell(&Tell::Look(self.look));
+    }
+
     /// Everything is read again, also at accounts where there was something in the way.
     pub(super) fn refresh(&self) {
         self.tell(&Tell::Refresh);
+    }
+
+    /// The same for one account. Where nobody can look into the calendars it is tried again, and [`Heard`] says what came of it.
+    pub(super) fn refresh_account(&self, account: AccountId) {
+        if let Some(slot) = self.slots.get(&account) {
+            let _ = slot.tells.send(Tell::Refresh);
+        }
+    }
+
+    /// Whether the system says that there is no network.
+    pub(super) fn is_offline(&self) -> bool {
+        *self.common.network.borrow() == Connectivity::Offline
+    }
+
+    /// The calendars of every account that can be asked now.
+    pub(super) fn clients(&self) -> Vec<(AccountId, Client<M>)> {
+        let running = self.running.all();
+        let clients = running.iter();
+        clients
+            .map(|(id, (client, _))| (*id, client.clone()))
+            .collect()
+    }
+
+    /// Something was done with the changes of this account in the store.
+    pub(super) fn changed(&self, account: AccountId) {
+        if let Some(slot) = self.slots.get(&account) {
+            // One that has just ended looks at everything when it begins again.
+            let _ = slot.tells.send(Tell::Changed);
+        }
     }
 
     /// A mail about a meeting came into this account.
@@ -366,12 +403,12 @@ impl<M: Mailbox> Keeper<M> {
 
     async fn run(&mut self, client: Client<M>, mut working: Working) -> Next {
         self.failures = 0;
-        self.hear(Heard::Runs);
         let (notices, mut told) = mpsc::unbounded_channel();
         let engine = CalendarEngine::start(CalendarParts {
             account: self.account,
             calendars: client.clone(),
             others: Arc::<Running<M>>::clone(&self.running),
+            mails: Arc::<Mailer>::clone(&self.common.mailer),
             store: self.common.store.clone(),
             network: self.common.network.clone(),
             notices,
@@ -382,6 +419,8 @@ impl<M: Mailbox> Keeper<M> {
         });
         let entry = (client, self.own.clone());
         self.running.all().insert(self.account, entry);
+        // Whoever hears of it can ask at once.
+        self.hear(Heard::Runs);
         // What was told since the client was made is told the engine now.
         let (next, before) = loop {
             tokio::select! {

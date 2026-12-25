@@ -5,6 +5,7 @@
 mod common;
 
 use std::fmt::Write as _;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{berlin, series, window};
@@ -14,11 +15,44 @@ use my_mail_ical::{
 
 /// A test build is some ten times slower than a real one, and other work runs beside it.
 const SOON: Duration = Duration::from_secs(10);
+/// No computer is so slow: GitHub's Macs with Intel, the slowest it ran on, took 20 seconds for the longest (2026-12-25).
+const NEVER: Duration = Duration::from_mins(1);
 
-fn soon<T>(what: &str, work: impl FnOnce() -> T) -> T {
+/// Only one is measured at a time: the tests beside it would be measured too.
+static ALONE: Mutex<()> = Mutex::new(());
+
+fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let start = Instant::now();
     let result = work();
-    assert!(start.elapsed() < SOON, "{what}: {:?}", start.elapsed());
+    (result, start.elapsed())
+}
+
+/// For what may cost only so much, however large it is.
+fn soon<T>(what: &str, work: impl FnOnce() -> T) -> T {
+    let (result, took) = timed(work);
+    assert!(took < SOON, "{what}: {took:?}");
+    result
+}
+
+/// For what costs more the larger it is. Where it takes longer than [`SOON`], a quarter of the input says whether the computer is
+/// slow or the work: four times the input takes four times as long, and sixteen times when everything is compared with everything.
+fn soon_for_its_size<I, T>(
+    what: &str,
+    size: usize,
+    input: impl Fn(usize) -> I,
+    work: impl Fn(&I) -> T,
+) -> T {
+    let all = input(size);
+    let (result, took) = timed(|| work(&all));
+    if took >= SOON {
+        let quarter = input(size / 4);
+        let (_, part) = timed(|| work(&quarter));
+        assert!(
+            took < part * 8 && took < NEVER,
+            "{what}: {took:?}, and a quarter of it {part:?}"
+        );
+    }
     result
 }
 
@@ -34,16 +68,16 @@ fn too_much_is_refused() {
         soon("large", || Calendar::read(&large)),
         Err(ReadError::TooLarge)
     );
-    let mut many = String::from("BEGIN:VCALENDAR\n");
-    many.push_str(&"A:\n".repeat(3_000_001));
+    let refused = |text: &String| Calendar::read(text.as_bytes()).err();
+    let lines = |count| format!("BEGIN:VCALENDAR\n{}", "A:\n".repeat(count));
     assert_eq!(
-        soon("pieces", || Calendar::read(many.as_bytes())),
-        Err(ReadError::TooManyPieces)
+        soon_for_its_size("pieces", 3_000_001, lines, refused),
+        Some(ReadError::TooManyPieces)
     );
-    let parameters = format!("BEGIN:VCALENDAR\nX{}:1\n", ";A=1".repeat(3_000_001));
+    let parameters = |count| format!("BEGIN:VCALENDAR\nX{}:1\n", ";A=1".repeat(count));
     assert_eq!(
-        soon("parameters", || Calendar::read(parameters.as_bytes())),
-        Err(ReadError::TooManyPieces)
+        soon_for_its_size("parameters", 3_000_001, parameters, refused),
+        Some(ReadError::TooManyPieces)
     );
 }
 
@@ -52,32 +86,55 @@ fn long_lines_and_open_quotes() {
     let around = |line: String| {
         format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\n{line}\nEND:VEVENT\nEND:VCALENDAR")
     };
-    for line in [
-        format!(
-            "ATTENDEE;CN={}:mailto:a@example.com",
-            "\"".repeat(1_000_001)
-        ),
-        format!("ATTENDEE;CN=\"{}", "a:\"b;".repeat(300_000)),
-        format!("SUMMARY:{}", "\\".repeat(2_000_001)),
-        format!("SUMMARY:{}", "x\n ".repeat(1_000_000)),
-        format!("SUMMARY:{}", "\n".repeat(3_000_000)),
-        format!("CATEGORIES:{}", "a,".repeat(500_000)),
-        format!("DESCRIPTION:{}", "https://zoom.us/j/1 ".repeat(200_000)),
-        format!("DESCRIPTION:{}", "https:".repeat(500_000)),
-        format!("DESCRIPTION:{}", "<https://".repeat(500_000)),
-        format!(
-            "X-ALT-DESC;FMTTYPE=text/html:{}",
-            "<a href=\"https://zoom.us/j/1?a=".repeat(100_000)
-        ),
-        format!("RRULE:FREQ=DAILY;BYHOUR={}", "1,".repeat(1_000_000)),
-        format!("RDATE:{}", "20261201T000000Z,".repeat(200_000)),
-        format!("DURATION:P{}D", "9".repeat(1_000_000)),
-        "ATTENDEE:mailto:a@example.com\n".repeat(100_000),
-        "BEGIN:VALARM\nTRIGGER:-PT5M\nEND:VALARM\n".repeat(100_000),
-    ] {
-        let what: String = line.chars().take(40).collect();
-        soon(&what, || {
-            let mut calendar = Calendar::read(around(line).as_bytes()).unwrap();
+    let lines: [(usize, fn(usize) -> String); 15] = [
+        (1_000_001, |count| {
+            format!("ATTENDEE;CN={}:mailto:a@example.com", "\"".repeat(count))
+        }),
+        (300_000, |count| {
+            format!("ATTENDEE;CN=\"{}", "a:\"b;".repeat(count))
+        }),
+        (2_000_001, |count| format!("SUMMARY:{}", "\\".repeat(count))),
+        (1_000_000, |count| {
+            format!("SUMMARY:{}", "x\n ".repeat(count))
+        }),
+        (3_000_000, |count| format!("SUMMARY:{}", "\n".repeat(count))),
+        (500_000, |count| {
+            format!("CATEGORIES:{}", "a,".repeat(count))
+        }),
+        (200_000, |count| {
+            format!("DESCRIPTION:{}", "https://zoom.us/j/1 ".repeat(count))
+        }),
+        (500_000, |count| {
+            format!("DESCRIPTION:{}", "https:".repeat(count))
+        }),
+        (500_000, |count| {
+            format!("DESCRIPTION:{}", "<https://".repeat(count))
+        }),
+        (100_000, |count| {
+            let links = "<a href=\"https://zoom.us/j/1?a=".repeat(count);
+            format!("X-ALT-DESC;FMTTYPE=text/html:{links}")
+        }),
+        (1_000_000, |count| {
+            format!("RRULE:FREQ=DAILY;BYHOUR={}", "1,".repeat(count))
+        }),
+        (200_000, |count| {
+            format!("RDATE:{}", "20261201T000000Z,".repeat(count))
+        }),
+        (1_000_000, |count| {
+            format!("DURATION:P{}D", "9".repeat(count))
+        }),
+        (100_000, |count| {
+            "ATTENDEE:mailto:a@example.com\n".repeat(count)
+        }),
+        (100_000, |count| {
+            "BEGIN:VALARM\nTRIGGER:-PT5M\nEND:VALARM\n".repeat(count)
+        }),
+    ];
+    for (size, line) in lines {
+        let what: String = line(10).chars().take(40).collect();
+        let input = |count| around(line(count));
+        soon_for_its_size(&what, size, input, |text| {
+            let mut calendar = Calendar::read(text.as_bytes()).unwrap();
             let one = &mut calendar.series[0];
             let _ = one.expand(&window("2026-12-01", "2027-01-01"));
             let event = one.master_mut().unwrap();
@@ -185,12 +242,19 @@ fn zones_that_change_all_the_time() {
         let _ = calendar.series[0].expand(&window("2026-12-01", "2027-01-01"));
         calendar.to_text()
     });
-    let many: String = (0..50_000).fold(String::from("BEGIN:VCALENDAR\n"), |mut text, number| {
-        let _ = write!(text, "BEGIN:VTIMEZONE\nTZID:Z{number}\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT\nUID:{number}\nDTSTART;TZID=Z{number}:20261215T100000\nEND:VEVENT\n");
-        text
-    }) + "END:VCALENDAR";
-    soon("many zones", || {
-        let calendar = Calendar::read(many.as_bytes()).unwrap();
+    let many = |count: usize| {
+        let mut text = String::from("BEGIN:VCALENDAR\n");
+        for number in 0..count {
+            let _ = write!(
+                text,
+                "BEGIN:VTIMEZONE\nTZID:Z{number}\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\n\
+                 BEGIN:VEVENT\nUID:{number}\nDTSTART;TZID=Z{number}:20261215T100000\nEND:VEVENT\n"
+            );
+        }
+        text + "END:VCALENDAR"
+    };
+    soon_for_its_size("many zones", 50_000, many, |text| {
+        let calendar = Calendar::read(text.as_bytes()).unwrap();
         calendar.to_text()
     });
 }
@@ -289,9 +353,9 @@ fn nothing_at_the_ends_of_time_breaks() {
 
 #[test]
 fn a_message_about_thousands_of_occurrences() {
-    let message = |method: &str, summary: &str| {
+    let message = |method: &str, summary: &str, count: usize| {
         let mut text = format!("BEGIN:VCALENDAR\nMETHOD:{method}\n");
-        for number in 0..20_000 {
+        for number in 0..count {
             let _ = write!(
                 text,
                 "BEGIN:VEVENT\nUID:1\nSEQUENCE:2\nDTSTAMP:20261201T000000Z\nORGANIZER:mailto:mara@example.com\nATTENDEE:mailto:jonas@example.com\n\
@@ -305,8 +369,6 @@ fn a_message_about_thousands_of_occurrences() {
         text.push_str("END:VCALENDAR");
         Message::read(text.as_bytes()).unwrap().unwrap()
     };
-    let request = message("REQUEST", "a");
-    let held = request.calendar.series[0].clone();
     let (mara, jonas) = (
         Address::mailbox("mara@example.com"),
         [Address::mailbox("jonas@example.com")],
@@ -317,8 +379,12 @@ fn a_message_about_thousands_of_occurrences() {
         zone: &berlin(),
     };
     for method in ["REQUEST", "CANCEL", "REPLY", "ADD"] {
-        let message = message(method, "b");
-        let verdicts = soon(method, || {
+        // As many are in the calendar.
+        let input = |count| {
+            let held = message("REQUEST", "a", count).calendar.series.remove(0);
+            (held, message(method, "b", count))
+        };
+        let verdicts = soon_for_its_size(method, 20_000, input, |(held, message)| {
             message
                 .judge(parties, |_| Some(held.clone()))
                 .collect::<Vec<_>>()

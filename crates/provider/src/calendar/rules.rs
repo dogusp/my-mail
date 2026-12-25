@@ -47,7 +47,7 @@ fn civil(day: Weekday) -> jiff::civil::Weekday {
     found.map_or(jiff::civil::Weekday::Monday, |(_, civil, _)| *civil)
 }
 
-fn of_civil(day: jiff::civil::Weekday) -> Weekday {
+pub(super) fn of_civil(day: jiff::civil::Weekday) -> Weekday {
     let found = WEEKDAYS.iter().find(|(_, civil, _)| *civil == day);
     found.map_or(Weekday::Monday, |(model, ..)| *model)
 }
@@ -57,7 +57,7 @@ fn graph(day: Weekday) -> my_mail_graph::Weekday {
     found.map_or(my_mail_graph::Weekday::Monday, |(.., graph)| *graph)
 }
 
-fn of_graph(day: my_mail_graph::Weekday) -> Weekday {
+pub(super) fn of_graph(day: my_mail_graph::Weekday) -> Weekday {
     let found = WEEKDAYS.iter().find(|(.., graph)| *graph == day);
     found.map_or(Weekday::Monday, |(model, ..)| *model)
 }

@@ -798,3 +798,62 @@ async fn a_list_entry_that_always_fails_holds_up_nothing_else() {
         }
     }
 }
+
+/// A mailbox whose top is a folder of its own: what is made there or goes there.
+#[tokio::test]
+async fn the_top_is_the_folder_the_mailbox_has_for_it() {
+    let mut bench = Bench::ready().await;
+    // There is no Archive.
+    bench.fake.mailbox().remove_folder("f-archive");
+    bench.refresh().await;
+    bench.act(&[FIRST], MailAction::Archive).await;
+    let (plans, made) = bench
+        .store
+        .create_folder(bench.account, None, "Plans".to_owned(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let work = bench.folder("work").await;
+    let (inner, _) = bench
+        .store
+        .create_folder(bench.account, Some(work), "Inner".to_owned(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    bench.store.move_folder(inner, None).await.unwrap().unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    bench.refresh().await;
+    bench.assert_same().await;
+    let parent = |bench: &Bench, name: &str| {
+        let mailbox = bench.fake.mailbox();
+        let mut found = mailbox.folders.values().filter(|one| one.name == name);
+        let parent = found.next().map(|one| one.parent.clone());
+        assert!(found.next().is_none(), "two of {name}");
+        parent
+    };
+    for name in ["Archive", "Plans", "Inner"] {
+        assert_eq!(parent(&bench, name).as_deref(), Some("root"), "{name}");
+    }
+    let stored = bench.store.folder(plans).await.unwrap().unwrap();
+    assert!(!stored.server_id.is_provisional());
+    // Into a folder and back to the top, and the new one away.
+    let store = bench.store.clone();
+    store.move_folder(inner, Some(work)).await.unwrap().unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    assert_eq!(parent(&bench, "Inner").as_deref(), Some("work"));
+    store.undo(None).await.unwrap().unwrap();
+    store
+        .undo(made.done.map(|done| done.step))
+        .await
+        .unwrap()
+        .unwrap();
+    bench.engine().changed();
+    bench.sent().await;
+    assert_eq!(parent(&bench, "Inner").as_deref(), Some("root"));
+    assert_ne!(parent(&bench, "Plans").as_deref(), Some("root"));
+    assert_eq!(bench.failures().await, []);
+}

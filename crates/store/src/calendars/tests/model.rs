@@ -171,7 +171,11 @@ impl History {
         });
         let work = match what {
             // Of all of it, or of one.
-            1 | 3 => EventWork::Change { seen, wish: titled },
+            1 | 3 => EventWork::Change {
+                seen,
+                wish: titled,
+                loses: Box::default(),
+            },
             2 => {
                 let first = self.first(open, &series).await?;
                 EventWork::Change {
@@ -180,6 +184,7 @@ impl History {
                         time: Some(time(first + 1 + i64::from(how % 5))),
                         ..EventWish::default()
                     }),
+                    loses: Box::default(),
                 }
             }
             4 => EventWork::Delete {
@@ -216,6 +221,7 @@ impl History {
                     to: id(&self.world.server.calendars[to]),
                     key: self.world.key(),
                     telling: Telling::Nobody,
+                    called_off: None,
                     at: self.world.tick(),
                 }));
             }

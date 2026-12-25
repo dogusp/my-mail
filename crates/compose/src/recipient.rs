@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use my_mail_model::{DisplayName, EmailAddress, Mailbox, ParseAddressError, is_default_ignorable};
+use my_mail_model::{
+    DisplayName, EmailAddress, Mailbox, ParseAddressError, address_key, is_default_ignorable,
+};
 
 use crate::address_list;
 
@@ -63,7 +65,8 @@ impl Recipient {
 
     /// What tells two addresses apart: the address without regard to case, its domain in the form
     /// DNS uses (`bücher.example` and `xn--bcher-kva.example` are one). RFC 5321 lets a server tell
-    /// `Mara` from `mara`; none that people use does.
+    /// `Mara` from `mara`; none that people use does. The part before the `@` is compared as everywhere ([`address_key`]); the
+    /// domain is the one the message is sent to.
     #[must_use]
     pub fn key(&self) -> AddressKey {
         AddressKey::of(&self.address)
@@ -106,9 +109,9 @@ pub struct AddressKey(String);
 
 impl AddressKey {
     fn of(address: &EmailAddress) -> Self {
-        let local = address.local_part().to_lowercase();
-        let domain = ascii_domain(address).unwrap_or_else(|| address.domain().to_owned());
-        Self(format!("{local}@{domain}"))
+        let mut key = address_key(&format!("{}@", address.local_part()));
+        key.push_str(&ascii_domain(address).unwrap_or_else(|| address.domain().to_owned()));
+        Self(key)
     }
 }
 
@@ -488,6 +491,12 @@ mod tests {
         let key = recipient("", "Mara@Bücher.example").key();
         assert_eq!(key, recipient("x", "mara@xn--bcher-kva.example").key());
         assert_ne!(key, recipient("", "mara@bucher.example").key());
+        let key = recipient("", "J\u{d6}RG@example.com").key();
+        assert_eq!(key, recipient("", "jo\u{308}rg@example.com").key());
+        // A Kelvin sign is no "k": both get the message.
+        let mut to = list("kim@example.com");
+        assert!(to.push(recipient("", "\u{212a}im@example.com")));
+        assert_eq!(to.recipients().count(), 2);
     }
 
     #[test]

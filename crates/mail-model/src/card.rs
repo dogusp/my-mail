@@ -651,7 +651,7 @@ pub struct ContactSaved {
     pub news: Vec<ContactNews>,
     /// The server has it just as it was wished.
     pub is_as_wished: bool,
-    /// Of the people who were to join a group or to be changed with it, these are not there any more.
+    /// Of the people who were to join or leave a group, or to be changed with it, these are not there any more, or not under this id.
     pub missing: Vec<RemoteId>,
 }
 
@@ -667,7 +667,8 @@ pub enum ContactOutcome {
         /// The fields in question; none for a group, whose name it is.
         fields: Vec<ContactField>,
     },
-    /// Nothing was written: it is not there any more.
+    /// Nothing was written: it is not there any more. Of a deletion only where a contact can get another id at any time: it may be there
+    /// under that one, which the server's next lists say.
     Gone,
 }
 

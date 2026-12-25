@@ -289,6 +289,26 @@ pub fn on_own_clock(was: &EventTime, time: OccurrenceTime, wall: &Wall) -> Optio
     }
 }
 
+/// The time of a new event, written on the clock of the wall. A zone without a name is written in UTC: nobody else could read it.
+#[must_use]
+pub fn on_the_wall(time: OccurrenceTime, wall: &Wall) -> Option<EventTime> {
+    let clock = wall
+        .zone
+        .iana_name()
+        .map_or(Clock::Utc, |name| Clock::Zone(name.to_owned()));
+    match time {
+        OccurrenceTime::AllDay(first, until) => Some(EventTime::AllDay { first, until }),
+        OccurrenceTime::Timed(start, _) => {
+            let at = (LocalTime::in_utc(start)?, clock);
+            let was = EventTime::Timed {
+                start: at.clone(),
+                end: at,
+            };
+            on_own_clock(&was, time, wall)
+        }
+    }
+}
+
 /// The time of a whole series, said of its first occurrence, when one of its occurrences is dropped as `pull` says; it takes
 /// place at `time`. All of them go as far, on the clocks the series is kept on. So a night from 22:00 to 06:00 is one after a
 /// drag by a day, also when the clocks change in the night it is dropped on: that night is an hour shorter or longer, and not the
@@ -759,6 +779,37 @@ mod tests {
         assert_eq!(
             on_own_clock(&nowhere, timed(&berlin, tuesday, 0, 60), &berlin),
             None
+        );
+    }
+
+    #[test]
+    fn a_new_event_is_kept_on_the_clock_of_the_wall() {
+        let berlin = wall("Europe/Berlin");
+        let tuesday = day(2026, 12, 15);
+        assert_eq!(
+            on_the_wall(timed(&berlin, tuesday, 840, 900), &berlin),
+            Some(EventTime::Timed {
+                start: (local(tuesday, 14, 0), zoned("Europe/Berlin")),
+                end: (local(tuesday, 15, 0), zoned("Europe/Berlin")),
+            })
+        );
+        let days = OccurrenceTime::AllDay(tuesday, tuesday.plus(2));
+        assert_eq!(
+            on_the_wall(days, &berlin),
+            Some(EventTime::AllDay {
+                first: tuesday,
+                until: tuesday.plus(2)
+            })
+        );
+        // Nobody else knows a zone without a name.
+        let nameless = Wall::new(TimeZone::fixed(jiff::tz::offset(3)));
+        let there = on_the_wall(timed(&nameless, tuesday, 840, 900), &nameless);
+        assert_eq!(
+            there,
+            Some(EventTime::Timed {
+                start: (local(tuesday, 11, 0), Clock::Utc),
+                end: (local(tuesday, 12, 0), Clock::Utc),
+            })
         );
     }
 

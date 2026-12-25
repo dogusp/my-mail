@@ -20,8 +20,8 @@ pub(in crate::notify) struct OnScreen {
     pub(in crate::notify) body: String,
     /// Names and labels, in turn.
     pub(in crate::notify) actions: Vec<String>,
-    /// The hints that are text, sorted.
-    hints: Vec<String>,
+    /// The hints, sorted; at the portal the priority, when it is said.
+    pub(in crate::notify) hints: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -60,14 +60,20 @@ impl FakeServer {
         if screen.broken {
             return Err(zbus::fdo::Error::Failed("no".into()));
         }
-        assert_eq!((app_name, replaces_id), ("my-mail", 0));
+        assert_eq!(app_name, "my-mail");
         assert_eq!((app_icon, expire_timeout), (APP_ID, -1));
-        // As if other programs had shown some.
-        screen.count += 7;
-        let id = screen.count;
+        let id = if replaces_id == 0 {
+            // As if other programs had shown some.
+            screen.count += 7;
+            screen.count
+        } else {
+            let replaced = replaces_id.to_string();
+            assert!(screen.shown.iter().any(|one| one.id == replaced));
+            replaces_id
+        };
         let mut hints: Vec<String> = hints
             .into_iter()
-            .map(|(name, value)| format!("{name}={}", String::try_from(value).unwrap()))
+            .map(|(name, value)| format!("{name}={}", words(&value)))
             .collect();
         hints.sort();
         screen.shown.push(OnScreen {
@@ -102,6 +108,16 @@ impl FakeServer {
     ) -> zbus::Result<()>;
 }
 
+/// A hint as text.
+fn words(value: &Variant<'_>) -> String {
+    match value {
+        Variant::Str(text) => text.to_string(),
+        Variant::Bool(is_so) => is_so.to_string(),
+        Variant::U8(number) => number.to_string(),
+        other => panic!("another kind of hint: {other:?}"),
+    }
+}
+
 struct FakePortal(Arc<Mutex<Screen>>);
 
 #[zbus::interface(name = "org.freedesktop.portal.Notification")]
@@ -113,7 +129,7 @@ impl FakePortal {
                 .map(|value| String::try_from(value).unwrap())
                 .unwrap_or_default()
         };
-        let (title, body) = (text("title"), text("body"));
+        let (title, body, priority) = (text("title"), text("body"), text("priority"));
         let mut actions = vec![text("default-action"), String::new()];
         if let Some(buttons) = notification.remove("buttons") {
             let buttons = Vec::<HashMap<String, OwnedVariant>>::try_from(buttons).unwrap();
@@ -128,7 +144,10 @@ impl FakePortal {
             title,
             body,
             actions,
-            hints: Vec::new(),
+            hints: Some(priority)
+                .filter(|priority| !priority.is_empty())
+                .into_iter()
+                .collect(),
         });
     }
 
@@ -238,6 +257,7 @@ fn note(key: u64) -> Note {
         body: "<b>Budget</b>\nHere & now".to_owned(),
         buttons: &[Button::Archive, Button::MarkAsRead],
         category: "email.arrived",
+        is_quiet: false,
     }
 }
 
@@ -284,6 +304,51 @@ async fn the_server_gets_what_it_can_show() {
     let shown = desktop.shown().remove(0);
     assert_eq!(shown.body, "<b>Budget</b>\nHere & now");
     assert_eq!(shown.actions, [""; 0]);
+}
+
+/// What is no news takes the place of what is there, and is still the same to whoever clicks it.
+#[tokio::test]
+async fn a_quiet_one_takes_the_place_of_the_one_before() {
+    let quiet = |key| Note {
+        is_quiet: true,
+        ..note(key)
+    };
+    let desktop = FakeDesktop::with_server(&["actions"]).await;
+    let mut desk = Desk::with_ways(Some(desktop.bus()), 1, false);
+    assert!(desk.show(&note(1)).await);
+    assert!(desk.show(&quiet(1)).await);
+    let shown = desktop.shown();
+    assert_eq!(shown[0].id, shown[1].id);
+    assert_eq!(
+        shown[1].hints,
+        [
+            "category=email.arrived".to_owned(),
+            format!("desktop-entry={APP_ID}"),
+            "suppress-sound=true".to_owned(),
+            "urgency=0".to_owned()
+        ]
+    );
+    desktop.press(&shown[1].id, "default", None).await;
+    assert_eq!(
+        next(&mut desk).await,
+        Reaction::Pressed {
+            key: 1,
+            button: Button::Open,
+            token: None
+        }
+    );
+    assert_eq!(desktop.closed(), [""; 0]);
+
+    let desktop = FakeDesktop::with_portal().await;
+    let mut desk = Desk::with_ways(Some(desktop.bus()), 9, true);
+    assert!(desk.show(&note(1)).await);
+    assert!(desk.show(&quiet(1)).await);
+    let shown = desktop.shown();
+    assert!(shown.iter().all(|one| one.id == "mail-9-1"));
+    assert_eq!(
+        (shown[0].hints.len(), &shown[1].hints[..]),
+        (0, &["low".to_owned()][..])
+    );
 }
 
 #[tokio::test]

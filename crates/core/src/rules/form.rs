@@ -26,6 +26,8 @@ pub enum RuleMistake {
     Empty(RuleLine),
     /// A word or an address in this line is longer than 255 characters. It is not cut: what is shorter fits more messages.
     TooLong(RuleLine),
+    /// No message can have what is written in this line: a pattern, two addresses in one, no address where one is asked for.
+    CannotMatch(RuleLine),
     /// No folder was chosen in this line.
     NoFolder(RuleLine),
     /// It moves or deletes a message that an earlier line moves or deletes already.
@@ -39,6 +41,8 @@ pub enum RuleMistake {
 /// What the editor shows of a rule while it is written. `Debug` shows no words of it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RuleChecked {
+    /// Whose server runs rules for this account.
+    pub server: Option<RulesAt>,
     /// Where it will run; `None` while something is wrong with it.
     pub runs: Option<RuleHome>,
     /// Why it doesn't run at the server; empty when it does, and for an account whose server runs none.
@@ -71,6 +75,8 @@ pub(super) fn check(rule: &Rule<RuleFolder>, server: Option<RulesAt>) -> RuleChe
                 mistakes.push(RuleMistake::Empty(line(at)));
             } else if test.is_too_long() {
                 mistakes.push(RuleMistake::TooLong(line(at)));
+            } else if !test.can_match() {
+                mistakes.push(RuleMistake::CannotMatch(line(at)));
             }
         }
     };
@@ -130,6 +136,7 @@ pub(super) fn check(rule: &Rule<RuleFolder>, server: Option<RulesAt>) -> RuleChe
         mistakes.push(RuleMistake::RunsNowhere);
     }
     RuleChecked {
+        server,
         runs,
         obstacles,
         not_here,
@@ -185,6 +192,25 @@ pub(super) fn sentence(rule: &Rule<RuleFolder>) -> String {
         parts.push("then no other rule".to_owned());
     }
     parts.join(" · ")
+}
+
+/// Words of a subject that say nothing about what it is about.
+const EMPTY_WORDS: [&str; 40] = [
+    "about", "after", "again", "also", "been", "before", "could", "does", "dear", "every", "from",
+    "have", "hello", "here", "into", "just", "like", "more", "most", "need", "only", "other",
+    "over", "please", "some", "that", "their", "them", "then", "there", "these", "they", "this",
+    "what", "when", "will", "with", "would", "your", "yours",
+];
+
+/// The first word of a subject that is likely to stand in others like it, in small letters: no number, no date, no "Re", no "your".
+pub(super) fn telling_word(subject: &str) -> Option<String> {
+    let words = subject.split(|letter: char| !letter.is_alphanumeric());
+    let mut words = words.map(rule_text);
+    words.find(|word| {
+        word.chars().count() >= 4
+            && word.chars().all(char::is_alphabetic)
+            && !EMPTY_WORDS.contains(&word.as_str())
+    })
 }
 
 fn capital(text: &str) -> String {
@@ -439,6 +465,22 @@ mod tests {
             Some(RuleHome::Microsoft)
         );
         assert_eq!(runs(&theirs, None).0, None);
+    }
+
+    #[test]
+    fn a_subject_gives_a_word_that_others_like_it_have() {
+        let word = |subject| telling_word(subject);
+        assert_eq!(
+            word("Re: Your Booking BK-4471 is confirmed").as_deref(),
+            Some("booking")
+        );
+        assert_eq!(
+            word("Rezervasyonunuz onaylandı").as_deref(),
+            Some("rezervasyonunuz")
+        );
+        assert_eq!(word("AW: 2026-12-24"), None);
+        assert_eq!(word(""), None);
+        assert_eq!(word("From your…"), None);
     }
 
     #[test]

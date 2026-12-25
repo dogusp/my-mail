@@ -340,6 +340,15 @@ async fn free_times_are_known_or_not() {
         assert_eq!((busy.len(), busy[0].start), (1, at("2026-12-15T12:00:00Z")));
         assert_eq!(count(&google, "POST freeBusy"), 2);
         assert!(client.free_busy(&people, until, from).await.is_err());
+        // Google may write the address its own way.
+        let answer = json!({"calendars": {"jonas@xn--mnchen-3ya.example": {"busy": []}}});
+        google.fail("POST freeBusy", 1, Fault::Body(answer.to_string()));
+        let people = ["Jonas@m\u{fc}nchen.example", "jonas@munchen.example"];
+        let people = people.map(|one| one.parse::<EmailAddress>().unwrap());
+        assert_eq!(
+            client.free_busy(&people, from, until).await.unwrap(),
+            [FreeBusy::Known(vec![]), FreeBusy::NotKnown]
+        );
         assert_eq!(client.free_busy(&[], from, until).await.unwrap(), []);
     })
     .await;

@@ -13,8 +13,15 @@ T.Control {
     required property string address
     required property bool invalid
     required property string spokenName
+    // The sign of whether they can read an encrypted mail: "lock", "warning", or nothing.
+    required property string readable
     property real maximumWidth: Infinity
+    // A group stays one chip (§3.38): it has the people's sign, and a menu in place of being edited.
+    property bool group: false
+    // It can only be read.
+    property bool fixed: false
 
+    signal menuRequested(bool byKeyboard)
     signal editRequested()
     signal removeRequested()
 
@@ -27,32 +34,36 @@ T.Control {
     hoverEnabled: true
 
     contentItem: Item {
-        implicitWidth: warningIcon.width + (warningIcon.visible ? Theme.space4 : 0)
+        implicitWidth: signIcon.width + (signIcon.shown ? Theme.space4 : 0)
                        + Math.ceil(nameText.implicitWidth) + Theme.space6 - remove.reach + remove.width
 
         MouseArea {
             anchors.fill: parent
             onPressed: chip.forceActiveFocus(Qt.MouseFocusReason)
-            onDoubleClicked: chip.editRequested()
+            onClicked: if (chip.group && !chip.fixed) chip.menuRequested(false)
+            onDoubleClicked: if (!chip.group && !chip.fixed) chip.editRequested()
         }
 
         Icon {
-            id: warningIcon
+            id: signIcon
 
+            readonly property bool shown: chip.invalid || chip.group || chip.readable.length > 0
+
+            objectName: "chipSign"
             anchors.verticalCenter: parent.verticalCenter
-            visible: chip.invalid
-            width: visible ? Theme.iconSm : 0
-            glyph: "warning"
+            visible: shown
+            width: shown ? Theme.iconSm : 0
+            glyph: chip.invalid ? "warning" : chip.group ? "people" : chip.readable
             size: Theme.iconSm
-            color: Theme.negative
+            color: chip.invalid ? Theme.negative : !chip.group && chip.readable === "warning" ? Theme.warning : Theme.muted
         }
 
         AnyScriptLabel {
             id: nameText
 
             objectName: "chipName"
-            anchors.left: warningIcon.right
-            anchors.leftMargin: warningIcon.visible ? Theme.space4 : 0
+            anchors.left: signIcon.right
+            anchors.leftMargin: signIcon.shown ? Theme.space4 : 0
             anchors.right: remove.left
             anchors.rightMargin: Theme.space6 - remove.reach
             anchors.verticalCenter: parent.verticalCenter
@@ -67,6 +78,7 @@ T.Control {
             id: remove
 
             objectName: "chipRemove"
+            visible: !chip.fixed
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             focusPolicy: Qt.NoFocus
@@ -94,7 +106,13 @@ T.Control {
     }
 
     Keys.onPressed: (event) => {
-        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2)
+        if (fixed)
+            return
+        const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+        if (group && (enter || event.key === Qt.Key_F2 || event.key === Qt.Key_Menu
+                      || event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier))
+            menuRequested(true)
+        else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2)
             editRequested()
         else if (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace)
             removeRequested()
@@ -105,6 +123,6 @@ T.Control {
 
     Accessible.role: Accessible.ListItem
     Accessible.name: spokenName
-    Accessible.description: "Enter edits, Delete removes"
+    Accessible.description: fixed ? "" : group ? "Enter opens the menu, Delete removes" : "Enter edits, Delete removes"
     Accessible.focusable: true
 }

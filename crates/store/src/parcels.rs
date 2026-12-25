@@ -355,6 +355,24 @@ impl ParcelRow {
     }
 }
 
+/// What lies at a provider for a mail that is not to go any more ([`Store::laid_behind`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct LaidBehind {
+    /// The parcel's number.
+    pub id: i64,
+    /// The account at whose provider it lies.
+    pub account: AccountId,
+    /// See [`ParcelRow::remote`].
+    pub remote: String,
+}
+
+impl fmt::Debug for LaidBehind {
+    /// Without the note: it names the mail.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LaidBehind({})", self.id)
+    }
+}
+
 /// The copy in Sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentCopy {
@@ -583,6 +601,7 @@ pub(crate) fn end(db: Db<'_>, draft: DraftId, ending: Ending) -> Result<Vec<Stri
         return Err(StoreError::MayBeOut { draft });
     }
     let gone = files_of(db, draft)?;
+    set_aside(db, draft, 0, "")?;
     take_away(db, draft)?;
     db.run(
         "UPDATE parcels SET done_at = ?2, next_look_at = NULL WHERE draft_id = ?1",
@@ -603,6 +622,26 @@ fn take_away(db: Db<'_>, draft: DraftId) -> Result<(), StoreError> {
     db.run(
         &format!("DELETE FROM parcels WHERE draft_id = ?1 AND NOT {IN_DOUBT}"),
         [draft.raw()],
+    )?;
+    Ok(())
+}
+
+/// What was laid down at a provider for parcels of `draft` that are given up, those from the place `from` on or of another account than
+/// `account`, is still there: they stay without the mail, only for that ([`Store::laid_behind`]).
+fn set_aside(db: Db<'_>, draft: DraftId, from: i64, account: &str) -> Result<(), StoreError> {
+    let which = "draft_id = ?1 AND remote IS NOT NULL AND state <> 'sent' AND (position >= ?2 OR account_id <> ?3)";
+    db.run(
+        &format!(
+            "DELETE FROM parcel_ids WHERE internet_id IN \
+             (SELECT internet_id FROM parcels WHERE {which} AND NOT {IN_DOUBT})"
+        ),
+        params![draft.raw(), from, account],
+    )?;
+    db.run(
+        &format!(
+            "UPDATE parcels SET draft_id = NULL, done_at = ?4, next_look_at = NULL WHERE {which}"
+        ),
+        params![draft.raw(), from, account, Timestamp::now().unix_millis()],
     )?;
     Ok(())
 }
@@ -628,7 +667,7 @@ fn files_of(db: Db<'_>, draft: DraftId) -> Result<Vec<String>, StoreError> {
 /// The files that are still needed, at the start; and what is done with since a day goes.
 pub(crate) fn tidy(db: Db<'_>) -> Result<Vec<String>, StoreError> {
     db.run(
-        "DELETE FROM parcels WHERE done_at < ?1",
+        "DELETE FROM parcels WHERE done_at < ?1 AND (remote IS NULL OR state = 'sent')",
         [Timestamp::now().unix_millis() - KEPT_MILLIS],
     )?;
     db.all(
@@ -722,6 +761,8 @@ impl Store {
                     return Ok(None);
                 }
                 let gone = files_of(db, draft)?;
+                let new = i64::try_from(parcels.len()).unwrap_or(i64::MAX);
+                set_aside(db, draft, new, &agreed.account.to_string())?;
                 let laid_down = laid_down(db, draft)?;
                 take_away(db, draft)?;
                 let first = parcels.first().map(|one| one.internet_id.clone());
@@ -814,6 +855,69 @@ impl Store {
             })
         })
         .await
+    }
+
+    /// Writes down what is laid down at the provider for the parcel `id`, before it is and after. `false`, and nothing is to be asked for
+    /// there, when this is not a parcel that can go: its mail left the outbox, or its end was marked.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn set_parcel_remote(&self, id: i64, remote: String) -> Result<bool, StoreError> {
+        self.write(move |db| {
+            db.run(
+                "UPDATE parcels SET remote = ?2 \
+                 WHERE id = ?1 AND draft_id IS NOT NULL AND state = 'waiting' AND marked_at IS NULL",
+                params![id, remote],
+            )
+        })
+        .await
+        .map(|changed| changed > 0)
+    }
+
+    /// What lies at a provider for mails that did not go and are not to go any more: they were taken back, thrown away or sealed as
+    /// fewer. The oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Store::accounts`].
+    pub async fn laid_behind(&self) -> Result<Vec<LaidBehind>, StoreError> {
+        self.call(|connection, path| {
+            let db = Db::new(connection, path);
+            let rows: Vec<(i64, String, String)> = db.all(
+                "SELECT id, account_id, remote FROM parcels \
+                 WHERE done_at IS NOT NULL AND remote IS NOT NULL AND state <> 'sent' ORDER BY id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            rows.into_iter()
+                .map(|(id, account, remote)| {
+                    let account = account.parse();
+                    Ok(LaidBehind {
+                        id,
+                        account: account.map_err(|_| db.invalid(PARCELS, "account_id"))?,
+                        remote,
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// Nothing lies at the provider any more for the parcel `id`, or nothing of ours.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn forget_laid(&self, id: i64) -> Result<(), StoreError> {
+        self.write(move |db| {
+            db.run(
+                "UPDATE parcels SET remote = NULL WHERE id = ?1 AND done_at IS NOT NULL",
+                [id],
+            )
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Writes down what became of parcels of a mail, together with where the mail is in the outbox now. "Not sent" takes the mark away,

@@ -21,6 +21,14 @@ Rectangle {
     property string dismissText
     readonly property Item actionButton: boxed ? boxedAction : action
 
+    // The action gets the keyboard where the user didn't go there: a quick second press does nothing.
+    function takeKeys(reason: int) {
+        if (boxed)
+            boxedAction.takeKeys(reason)
+        else
+            action.takeKeys(reason)
+    }
+
     // Beside the buttons the words would be a narrow column: the buttons go under them.
     readonly property real wordsLeft: icon.x + icon.width + Theme.space10
     readonly property real wordsBeside: width - wordsLeft - Theme.space10 - buttons.width - Theme.space4

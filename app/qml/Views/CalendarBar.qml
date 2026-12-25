@@ -63,7 +63,7 @@ Item {
         x: Theme.space12
         anchors.verticalCenter: parent.verticalCenter
         text: "Today"
-        shortcut: "Ctrl+T"
+        shortcut: Session.placeKey("calendar", "today")
         onClicked: bar.calendar.goToday()
     }
     IconButton {
@@ -75,7 +75,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         iconName: "chevron-left"
         text: "Earlier"
-        shortcut: "Ctrl+Left"
+        shortcut: Session.placeKey("calendar", "earlier")
         enabled: bar.goes
         onClicked: bar.calendar.go(-1)
     }
@@ -88,7 +88,7 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         iconName: "chevron-right"
         text: "Later"
-        shortcut: "Ctrl+Right"
+        shortcut: Session.placeKey("calendar", "later")
         enabled: bar.goes
         onClicked: bar.calendar.go(1)
     }
@@ -217,7 +217,7 @@ Item {
 
                 objectName: "view-" + bar.views[index]
                 text: modelData
-                shortcut: "Ctrl+Alt+" + (index + 1)
+                shortcut: Session.placeKey("calendar", bar.views[index])
                 markable: true
                 marked: index === bar.viewIndex
                 onTriggered: bar.calendar.showView(bar.views[index])
@@ -234,21 +234,21 @@ Item {
         MenuItem {
             objectName: "more-date"
             text: "Go to a date…"
-            shortcut: "Ctrl+G"
+            shortcut: Session.placeKey("calendar", "go-to-date")
             onTriggered: bar.dateRequested(more, moreMenu.openedFromKeyboard)
         }
         MenuSeparator {}
         MenuItem {
             objectName: "more-taller"
             text: "Taller hours"
-            shortcut: "Ctrl++"
+            shortcut: Session.placeKey("calendar", "taller")
             enabled: bar.calendar.canGrow
             onTriggered: bar.calendar.tallerHours(1)
         }
         MenuItem {
             objectName: "more-lower"
             text: "Lower hours"
-            shortcut: "Ctrl+-"
+            shortcut: Session.placeKey("calendar", "lower")
             enabled: bar.calendar.canShrink
             onTriggered: bar.calendar.tallerHours(-1)
         }

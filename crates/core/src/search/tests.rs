@@ -111,6 +111,7 @@ pub(super) fn mail(id: &str, minute: i64, subject: &str) -> RemoteMessage {
         meeting: None,
         classification: Classification::Focused,
         size: None,
+        protection: None,
     }
 }
 
@@ -275,7 +276,7 @@ struct Bench {
     clients: Clients<Tokens>,
     mailboxes: watch::Sender<Mailboxes<Tokens>>,
     network: watch::Sender<Connectivity>,
-    _settings: watch::Sender<Settings>,
+    settings: watch::Sender<Settings>,
     inputs: mpsc::UnboundedSender<Input>,
     events: Events,
     hub: JoinHandle<()>,
@@ -342,7 +343,7 @@ impl Bench {
             clients,
             mailboxes,
             network,
-            _settings: settings,
+            settings,
             inputs: opened.inputs,
             events: Events::new(rx),
             hub: tokio::spawn(opened.run),
@@ -1352,7 +1353,14 @@ async fn the_shutdown_keeps_the_last_search_and_lets_the_store_close() {
         .unwrap()
         .unwrap();
     bench.hub.await.unwrap();
-    assert_eq!(bench.store.recent_searches().await.unwrap(), ["budget"]);
+    assert_eq!(
+        bench
+            .store
+            .recent_searches(my_mail_store::Searched::Mail)
+            .await
+            .unwrap(),
+        ["budget"]
+    );
     bench.store.close().await.unwrap();
 }
 
@@ -1410,4 +1418,105 @@ fn without_mail_everything_has_an_answer() {
         answer_without_mail(&command, &events);
         assert_eq!(rx.try_recv().ok().map(|event| event.kind()), answer);
     }
+}
+
+// ----- "Find encrypted mail by its text" -----
+
+impl Bench {
+    async fn inside(&mut self) -> InsideEncrypted {
+        loop {
+            if let SearchEvent::InsideEncrypted(state) = self.next().await {
+                return state;
+            }
+        }
+    }
+
+    fn sql(&self, sql: &str) {
+        let database = rusqlite::Connection::open(self.directory.path().join("mail.db")).unwrap();
+        database.busy_timeout(PATIENCE).unwrap();
+        database.execute_batch(sql).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn whether_encrypted_mail_is_found_by_its_text_is_told_and_switched() {
+    let (mut bench, _) = Bench::new(1).await;
+    bench.send(SearchCommand::QueryInsideEncrypted);
+    assert_eq!(bench.inside().await, InsideEncrypted::Off);
+    bench.send(SearchCommand::FindInsideEncrypted(true));
+    assert_eq!(bench.inside().await, InsideEncrypted::On);
+    bench.send(SearchCommand::QueryInsideEncrypted);
+    assert_eq!(bench.inside().await, InsideEncrypted::On);
+    bench.send(SearchCommand::FindInsideEncrypted(false));
+    assert_eq!(bench.inside().await, InsideEncrypted::Leaving);
+    assert_eq!(bench.inside().await, InsideEncrypted::Off);
+}
+
+#[tokio::test]
+async fn that_it_could_not_be_switched_is_told() {
+    let (mut bench, _) = Bench::new(1).await;
+    bench.sql(
+        "CREATE TRIGGER held BEFORE INSERT ON opened_text_rule BEGIN SELECT RAISE(ABORT, 'held'); END",
+    );
+    bench.send(SearchCommand::FindInsideEncrypted(true));
+    assert_eq!(bench.inside().await, InsideEncrypted::NotOn);
+    bench.sql("DROP TRIGGER held");
+    bench.send(SearchCommand::FindInsideEncrypted(true));
+    assert_eq!(bench.inside().await, InsideEncrypted::On);
+
+    bench.sql(
+        "CREATE TRIGGER held BEFORE UPDATE ON opened_text_rule BEGIN SELECT RAISE(ABORT, 'held'); END",
+    );
+    bench.send(SearchCommand::FindInsideEncrypted(false));
+    assert_eq!(bench.inside().await, InsideEncrypted::Leaving);
+    assert_eq!(bench.inside().await, InsideEncrypted::NotLeft);
+    bench.sql("DROP TRIGGER held");
+    bench.send(SearchCommand::FindInsideEncrypted(false));
+    assert_eq!(bench.inside().await, InsideEncrypted::Leaving);
+    assert_eq!(bench.inside().await, InsideEncrypted::Off);
+}
+
+/// The texts are gone, and the end of it couldn't be written down: whoever looks at the page later can try again.
+#[tokio::test]
+async fn whoever_asks_after_a_failure_can_try_again() {
+    let (mut bench, _) = Bench::new(1).await;
+    bench.send(SearchCommand::FindInsideEncrypted(true));
+    assert_eq!(bench.inside().await, InsideEncrypted::On);
+    bench.sql(
+        "CREATE TRIGGER held BEFORE DELETE ON opened_text_rule BEGIN SELECT RAISE(ABORT, 'held'); END",
+    );
+    bench.send(SearchCommand::FindInsideEncrypted(false));
+    assert_eq!(bench.inside().await, InsideEncrypted::Leaving);
+    assert_eq!(bench.inside().await, InsideEncrypted::NotLeft);
+    bench.send(SearchCommand::QueryInsideEncrypted);
+    assert_eq!(bench.inside().await, InsideEncrypted::NotLeft);
+    bench.sql("DROP TRIGGER held");
+    bench.send(SearchCommand::FindInsideEncrypted(false));
+    assert_eq!(bench.inside().await, InsideEncrypted::Leaving);
+    assert_eq!(bench.inside().await, InsideEncrypted::Off);
+}
+
+#[tokio::test]
+async fn what_was_not_deleted_before_my_mail_was_closed_is_at_the_next_start() {
+    let (mut bench, _) = Bench::new(1).await;
+    bench.hub.abort();
+    bench.sql("INSERT INTO opened_text_rule VALUES (1, 'leaving')");
+    let (tx, rx) = mpsc::unbounded_channel();
+    let opened = open(Parts {
+        store: bench.store.clone(),
+        clients: bench.clients.clone(),
+        mailboxes: bench.mailboxes.subscribe(),
+        network: bench.network.subscribe(),
+        settings: bench.settings.subscribe(),
+        pace: Pace {
+            refresh: Duration::from_millis(10),
+            patience: PATIENCE,
+            indexer: QUICK,
+        },
+        events: EventSink::new(tx),
+    });
+    (bench.inputs, bench.events) = (opened.inputs, Events::new(rx));
+    bench.hub = tokio::spawn(opened.run);
+    assert_eq!(bench.inside().await, InsideEncrypted::Leaving);
+    assert_eq!(bench.inside().await, InsideEncrypted::Off);
 }

@@ -15,8 +15,12 @@ Item {
     // More about which one it is, after the name in the lighter ink ("Work · alex@example.com").
     property string nameNote
     property string note
+    // A sign before the words (DESIGN §3.41); empty for none.
+    property string iconName
     // Something the user should know, over the note, with the `warning` triangle.
     property string warning
+    // What went wrong with it, under the note, in `negative`.
+    property string problem
     // The last of its group closes it with a line.
     property bool last: false
     property bool marked: false
@@ -29,8 +33,9 @@ Item {
     // Never wider than the row: a control that wraps does so then.
     onControlItemChanged: if (controlItem) controlItem.width = Qt.binding(() => controlSlot.width)
     readonly property real leastWords: Theme.scaled(Theme.settingWordsLeast)
+    readonly property real lead: iconName.length > 0 ? Theme.icon + Theme.space14 : 0
     readonly property bool stacked: controlSlot.width > 0
-        && width - controlSlot.width - Theme.space20 < Math.min(leastWords, words.widest)
+        && width - lead - controlSlot.width - Theme.space20 < Math.min(leastWords, words.widest)
 
     implicitWidth: Theme.settingWordsLeast
     implicitHeight: (stacked ? words.height + Theme.space8 + controlSlot.height
@@ -91,14 +96,22 @@ Item {
         width: parent.width
         height: parent.height - y - Theme.space10 - (row.last ? Theme.borderWidth : 0)
 
+        Icon {
+            objectName: "settingIcon"
+            visible: row.iconName.length > 0
+            y: words.y + (row.stacked ? 0 : Math.round((words.height - height) / 2))
+            glyph: row.iconName
+            color: Theme.muted
+        }
+
         Column {
             id: words
 
             readonly property real widest: Math.max(title.implicitWidth, noteText.implicitWidth)
 
+            x: row.lead
             y: row.stacked ? 0 : Math.round((parent.height - height) / 2)
-            width: row.stacked || controlSlot.width === 0 ? parent.width
-                                                          : parent.width - controlSlot.width - Theme.space20
+            width: parent.width - x - (row.stacked || controlSlot.width === 0 ? 0 : controlSlot.width + Theme.space20)
 
             Item {
                 width: parent.width
@@ -153,14 +166,23 @@ Item {
                 wrapMode: Text.Wrap
                 text: row.note
             }
+
+            Sign {
+                objectName: "settingProblem"
+                width: parent.width
+                glyph: "error"
+                inkColor: Theme.negative
+                tone: Label.Negative
+                text: row.problem
+            }
         }
 
         Item {
             id: controlSlot
 
-            x: row.stacked ? 0 : parent.width - width
+            x: row.stacked ? row.lead : parent.width - width
             y: row.stacked ? words.height + Theme.space8 : Math.round((parent.height - height) / 2)
-            width: Math.min(row.width, row.controlItem?.implicitWidth ?? 0)
+            width: Math.min(row.width - row.lead, row.controlItem?.implicitWidth ?? 0)
             height: row.controlItem?.height ?? 0
         }
     }

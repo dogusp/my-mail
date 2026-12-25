@@ -16,7 +16,7 @@ use std::path::Path;
 use rusqlite::{Connection, TransactionBehavior};
 use tracing::info;
 
-use crate::StoreError;
+use crate::{StoreError, address};
 
 /// my-mail's mark in the database header: "myML" in ASCII.
 pub const APPLICATION_ID: i32 = 0x6d79_4d4c;
@@ -704,10 +704,49 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         service    TEXT NOT NULL CHECK (service IN ('calendars', 'contacts')),
         PRIMARY KEY (account_id, service)
     ) STRICT, WITHOUT ROWID;",
+    // 33: conversations where the server does not say them (`threads.rs`).
+    crate::threads::SCHEMA,
+    // 34: the index has the first three letters of words too, and every message is indexed again.
+    crate::search::THREE_LETTERS,
+    // 35: the numbers of labels, whether the folder pane shows them, and their messages in order (`labels.rs`).
+    crate::labels::SCHEMA,
+    // 36: what was written in a form of the calendar outlives a new start as long as it can be taken back (`calendars/keeps.rs`).
+    crate::calendars::SENT_DRAFTS,
+    // 37: what comes in from files and goes out as files (`imports/`, `exports.rs`).
+    crate::imports::SCHEMA,
+    // 38: whom a change of a group didn't find (`contacts/sought.rs`).
+    crate::contacts::SOUGHT,
+    // Where a draft at Gmail stands, the files each version of a draft was made with, and whether one was gone (`draft_copies.rs`).
+    crate::draft_copies::MORE,
+    // 40: mail that is signed or encrypted: as it came, what of it is protected, and what opening it told (`protected.rs`).
+    crate::protected::SCHEMA,
+    // 41: drafts that are encrypted for their writer, and how each is to go out (`sealed_drafts.rs`).
+    crate::sealed_drafts::SCHEMA,
+    // 42: the calendar new events go to (`calendars/managing.rs`).
+    crate::calendars::FOR_NEW,
+    // 43: when the user works, by their mailboxes, and the last searches among the events (`calendars/working.rs`).
+    crate::calendars::WORKING,
+    // 44: which of our keys opens an encrypted draft and its files (`sealed_drafts.rs`).
+    crate::sealed_drafts::SEALED_FOR,
+    // 45: what a mail server's adapter noted of a deletion for good that takes several steps (`actions/begun.rs`).
+    crate::actions::begun::OF_DELETIONS,
+    // 46: what the user answered to invitations by mail (`meeting_orders.rs`).
+    crate::meeting_orders::SCHEMA,
+    // 47: a draft that was to be sent when my-mail ended, of which nobody knew whether it goes encrypted (`sealed_drafts.rs`).
+    crate::sealed_drafts::HELD_BACK,
+    // 48: which of an event's reminders the user is done with (`calendars/keeps.rs`).
+    crate::calendars::EACH_REMINDER,
+    // 49: the files that go with events (`calendars/files.rs`).
+    crate::calendars::FILES,
+    // 50: what came by mail and is on its way into a calendar, with the answer that follows (`meeting_orders/takes.rs`).
+    crate::meeting_orders::takes::SCHEMA,
+    // 51: the texts of encrypted messages that were opened, when the user wants to find them by their words (`opened_texts.rs`); and whom an
+    // attached message names in Bcc (`writing.rs`).
+    crate::opened_texts::SCHEMA,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 32;
+pub const SCHEMA_VERSION: u32 = 51;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -774,6 +813,7 @@ pub(crate) fn migrate(
 ) -> Result<u32, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let latest = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
+    address::register(connection).map_err(sqlite)?;
     loop {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -956,7 +996,7 @@ pub(crate) mod tests {
     }
 
     /// Every table, in the order of the alphabet.
-    const TABLES: [&str; 111] = [
+    const TABLES: [&str; 142] = [
         "account_addresses",
         "account_capabilities",
         "account_dav_declined",
@@ -976,6 +1016,7 @@ pub(crate) mod tests {
         "categories",
         "change_kept",
         "change_own",
+        "chosen_keys",
         "collapsed_accounts",
         "collapsed_folders",
         "confirmed_folders",
@@ -1001,6 +1042,7 @@ pub(crate) mod tests {
         "drafts_to_list",
         "entries_to_remove",
         "event_drafts",
+        "event_files",
         "event_index",
         "event_index_config",
         "event_index_data",
@@ -1009,20 +1051,40 @@ pub(crate) mod tests {
         "event_left_out",
         "event_texts",
         "events",
+        "export_files",
+        "export_items",
+        "export_losses",
+        "export_shelves",
+        "exports",
         "favourite_folders",
         "folder_changes",
         "folder_list_sync",
         "folder_numberings",
         "folders",
         "group_members",
+        "group_members_sought",
         "handed_out",
+        "import_calls",
+        "import_folders",
+        "import_hours",
+        "import_items",
+        "import_losses",
+        "import_made",
+        "import_shelves",
+        "import_targets",
+        "import_there",
+        "import_things",
+        "imports",
         "item_change_links",
         "item_changes",
         "item_notices",
+        "labels",
         "loose_contents",
         "mailbox_missing",
         "mailbox_sync",
         "meeting_answers",
+        "meeting_replies",
+        "meeting_takes",
         "meetings_by_mail",
         "message_arrivals",
         "message_attachments",
@@ -1030,16 +1092,23 @@ pub(crate) mod tests {
         "message_categories",
         "message_changes",
         "message_deletions",
+        "message_refs",
         "message_shadows",
+        "message_sources",
         "message_sync",
         "messages",
         "missing_messages",
+        "notice_mails",
         "occurrences",
+        "opened_messages",
+        "opened_text_rule",
+        "opened_texts",
         "outbox",
         "parcel_ids",
         "parcels",
         "picture_senders",
         "read_marks",
+        "recent_event_searches",
         "recent_folders",
         "recent_searches",
         "recipients",
@@ -1068,6 +1137,8 @@ pub(crate) mod tests {
         "sqlite_sequence",
         "step_changes",
         "sync_passes",
+        "thread_ids",
+        "work_times",
     ];
 
     #[test]
@@ -1138,7 +1209,7 @@ pub(crate) mod tests {
              INSERT INTO collapsed_accounts SELECT id FROM accounts;
              INSERT INTO collapsed_folders VALUES (5);",
             "INSERT INTO missing_messages VALUES (5, 'x', 1, 0);",
-            "INSERT INTO message_categories VALUES (9, 0, 'Trips', 'trips');
+            "INSERT INTO message_categories (message_id, position, name, name_key) VALUES (9, 0, 'Trips', 'trips');
              INSERT INTO action_steps (id, kind) VALUES (3, 'read');
              INSERT INTO step_changes (step_id, message_id, field, account_id, server_id, was, \
                 became) SELECT 3, 9, 0, id, 'm', '0', '1' FROM accounts;
@@ -1244,7 +1315,8 @@ pub(crate) mod tests {
                 zeroblob(32), 0, 0 FROM accounts;
              INSERT INTO parcel_ids SELECT 'two@example.com', id, 'one@example.com', 5 FROM accounts;
              INSERT INTO account_sending SELECT id, NULL, 1, 0, 5, 0, NULL FROM accounts;
-             INSERT INTO draft_copies SELECT 1, 4, id, 'd', 'three@example.com', 9, 1, 1, 'there', 5 FROM accounts;
+             INSERT INTO draft_copies (id, draft_id, account_id, server_id, internet_id, size, revision, is_readable, state, asked_at) \
+             SELECT 1, 4, id, 'd', 'three@example.com', 9, 1, 1, 'there', 5 FROM accounts;
              UPDATE drafts SET purpose = 'meeting', meeting = '{}';",
             "INSERT INTO rules (id, account_id, at_server, place, name, rule, is_on) SELECT 1, id, 0, 0, 'Travel', '{}', 1 FROM accounts;
             INSERT INTO rule_accounts (account_id, is_warned) SELECT id, 1 FROM accounts;
@@ -1275,7 +1347,7 @@ pub(crate) mod tests {
                 SELECT id, zeroblob(32), '[]', 0, 5 FROM accounts;
              INSERT INTO event_drafts (account_id, is_change, fields, all_day, starts, ends, changed_at) \
                 SELECT id, 0, '{}', 0, 1, 2, 3 FROM accounts;
-             INSERT INTO reminder_marks SELECT id, '', 0, 1, 5 FROM events;
+             INSERT INTO reminder_marks (event_id, key, all_day, starts, snoozed_until) SELECT id, '', 0, 1, 5 FROM events;
              INSERT INTO item_notices (account_id, what, at) SELECT id, 'mail', 5 FROM accounts;
              INSERT INTO event_index (rowid, title) SELECT id, 'lunch' FROM events;",
             "INSERT INTO contact_places (account_id, remote_id, record, position) SELECT id, 'main', '{}', 0 FROM accounts;
@@ -1300,6 +1372,62 @@ pub(crate) mod tests {
             "UPDATE account_servers SET folders_guessed = 1;
              UPDATE account_dav_servers SET own_sign_in = 1;
              INSERT INTO account_dav_declined SELECT id, 'contacts' FROM accounts;",
+            "INSERT INTO thread_ids SELECT id, 'm@example.com', 'my-mail:9' FROM accounts;
+             INSERT INTO message_refs SELECT id, '<a@example.com>' FROM messages;
+             UPDATE messages SET conversation_id = 'my-mail:9';",
+            "INSERT INTO search_documents SELECT 25, 9, 3, 0 WHERE NOT EXISTS (SELECT 1 FROM search_documents);
+             INSERT INTO search_index (rowid, subject) SELECT docid, 'subject ' FROM search_documents WHERE docid = 25;
+             INSERT OR IGNORE INTO search_prints VALUES (9, zeroblob(32));",
+            // Its category went while it was hidden, and may come back.
+            "INSERT INTO labels (account_id, name_key, shown) \
+                VALUES ('00000000-0000-4000-8000-000000000001', 'hidden', 0);",
+            "UPDATE event_drafts SET sent_step = 1;",
+            "INSERT INTO imports (id, account_id, kind, name, record, state, reason, retry_at, target_folder, new_name, chosen, \
+                bytes, created_at, started_at) SELECT 2, id, 'mail', 'old.mbox', '{}', 'waiting', 'offline', 9, 'top', 'Old', 1, 5, \
+                7, 8 FROM accounts;
+             INSERT INTO import_folders VALUES (2, 1, NULL, 'Inbox', 'sent', 1, 1, 5, '[]', 'there', 'f', 'p', 1, 1, 0);
+             INSERT INTO import_items VALUES (2, 1, 1, 0, 0, 5, 5, 'asked', 1, 0, 2, 0, 9, 'm@example.com', zeroblob(32), 5, 5, 1, 1, '[\"Work\"]', 0, NULL, 0, 0);
+             INSERT INTO import_there VALUES (2, 1, 'n@example.com', 5);
+             INSERT INTO import_losses VALUES (2, 1, 1, 1, 5, 'no_file', 'a.pdf', 1, 5, 1, NULL, NULL, NULL);
+             INSERT INTO import_shelves VALUES (2, 1, 'calendar', 'Club', 1);
+             INSERT INTO import_targets (import_id, kind, name, state, remote_id, chosen) VALUES (2, 'calendar', 'Old', 'there', 'c', 1);
+             INSERT INTO import_things VALUES (2, 1, 1, 0, 'asked', 0, 1);
+             INSERT INTO import_made VALUES (2, 1, 0, 5, 'e', '{}', NULL, 'there', '1');
+             INSERT INTO import_calls VALUES (99, 2, 'calendar', 'make', 1, 0, 1);
+             INSERT INTO import_hours SELECT id, 5, 5 FROM accounts;
+             INSERT INTO exports (id, account_id, kind, place, state, created_at) SELECT 3, id, 'mbox', '/tmp', 'queued', 7 \
+                FROM accounts;
+             INSERT INTO export_files VALUES (3, 1, 5, 'Inbox.mbox', 0, 0);
+             INSERT INTO export_items VALUES (3, 1, 1, 5, 5, 5, 'waiting', NULL, NULL);
+             INSERT INTO export_shelves VALUES (3, 1, 7, 'Work', 'ready', NULL, 90, 4, 0, 1);
+             INSERT INTO export_losses VALUES (3, 1, 1, 'Race', 'file', 'map.pdf', NULL);",
+            "INSERT INTO group_members_sought (group_id, remote_id, joins, at) SELECT id, 'mia', 1, 5 FROM contact_groups;",
+            "UPDATE draft_copies SET remote = 'at', files = '1';
+             UPDATE drafts SET was_gone = 1;",
+            "INSERT INTO message_sources SELECT message_id, content FROM message_bodies;
+             INSERT INTO opened_messages VALUES (9, x'01', 'Inside', 'inside');
+             INSERT INTO chosen_keys VALUES (9, '', x'01');
+             UPDATE messages SET protection = 2;",
+            "UPDATE drafts SET body = '', sealed = x'01', protection = 'encrypted', erase = 1;
+             UPDATE draft_files SET sealed_size = 9;",
+            "UPDATE calendars SET for_new = 1 WHERE id = (SELECT min(id) FROM calendars);",
+            "INSERT INTO work_times SELECT id, 31, 480, 1020, 'Europe/Berlin' FROM accounts;
+             INSERT INTO recent_event_searches VALUES ('planning', 1);",
+            "UPDATE drafts SET sealed_for = zeroblob(16) WHERE sealed IS NOT NULL;
+             UPDATE draft_files SET sealed_for = zeroblob(16) WHERE sealed_size IS NOT NULL;",
+            "UPDATE message_deletions SET begun = 'a note';",
+            "INSERT INTO meeting_replies (account_id, uid, occurrence, about, answer, stamped_at, draft_id) \
+                SELECT id, zeroblob(32), '', '', 0, 5, NULL FROM accounts;
+             INSERT INTO notice_mails (notice_id, draft_id, press) SELECT n.id, d.id, d.id FROM item_notices AS n, drafts AS d;",
+            "UPDATE drafts SET held_back = 1;",
+            "UPDATE reminder_marks SET minutes = 15;",
+            "INSERT INTO event_files (stored, draft_id, change_id) \
+                SELECT 'file-1', (SELECT min(id) FROM event_drafts), (SELECT min(id) FROM item_changes);",
+            "INSERT INTO meeting_takes (change_id, account_id, uid, occurrence, about) \
+                SELECT id, account_id, zeroblob(32), '', '' FROM item_changes;",
+            "INSERT INTO opened_text_rule VALUES (1, 'kept');
+             INSERT INTO opened_texts SELECT message_id, x'01', 'The words inside' FROM message_bodies;
+             UPDATE draft_files SET hidden = 'asks', hidden_count = 2;",
     ];
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.
@@ -1395,8 +1523,10 @@ pub(crate) mod tests {
     fn every_version_is_brought_up_to_date_with_its_data() {
         // What does not hang off an account: the counters, what the keyring still has to lose, the steps of Undo, which can span
         // accounts, the user's signatures and last searches, and the files, which the store sweeps when the rows that use them are gone.
-        const SHARED: [&str; 9] = [
+        const SHARED: [&str; 11] = [
             "entries_to_remove",
+            "event_files",
+            "recent_event_searches",
             "recent_searches",
             "space_freed",
             "signatures",
@@ -1429,11 +1559,23 @@ pub(crate) mod tests {
             migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap();
             let after = rows(&connection);
             // How long mail is kept is a setting since 8, for every account.
-            for table in before.iter().filter(|(table, _)| table != "offline_months") {
-                assert!(
-                    after.contains(table),
-                    "from {version}: {table:?} in {after:?}"
-                );
+            // The index is empty since 33: every message waits to be indexed again.
+            let emptied = |table: &str| {
+                table.starts_with("search_")
+                    && table != "search_queue"
+                    && table != "search_categories"
+            };
+            let there = |(table, _): &&(String, i64)| table != "offline_months" && !emptied(table);
+            for table in before.iter().filter(there) {
+                let there = if table.0 == "sqlite_sequence" {
+                    // One more counts the labels.
+                    after
+                        .iter()
+                        .any(|(name, count)| *name == table.0 && *count >= table.1)
+                } else {
+                    after.contains(table)
+                };
+                assert!(there, "from {version}: {table:?} in {after:?}");
             }
             // What came later takes its rows, and the message is the one it was.
             for data in &ROWS[version..] {
@@ -1478,7 +1620,7 @@ pub(crate) mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 95);
+        assert_eq!(tables.len(), 121);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

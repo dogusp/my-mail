@@ -2,13 +2,17 @@
 //! server. Plain Rust, tested without Qt.
 
 use my_mail_core::{
-    AccountFolders, AccountId, AccountKind, AccountPage, AccountSummary, Beside, BesideKind,
-    Capabilities, FolderRole, PageServers, Provider, SentCopy,
+    AccountCategories, AccountFolders, AccountId, AccountKind, AccountPage, AccountSummary, Beside,
+    BesideKind, Capabilities, Category, FolderRole, LabelId, Leaving, PageServers, Provider,
+    SentCopy, Tags,
 };
 
+use my_mail_core::contacts::{Access, Pane, PaneAccount};
+
 use super::accounts_view::{kind_line, name_of};
-use super::adding_card::domain_of;
+use super::adding_card::{Question, about_leaving, domain_of};
 use super::beside_view;
+use super::label_rows::{LabelRow, label_rows, none_text};
 
 /// What a row's button does; the object gives the name back.
 pub(crate) const NAME: &str = "name";
@@ -16,6 +20,11 @@ pub(crate) const SENT_COPY: &str = "sent-copy";
 pub(crate) const SERVERS: &str = "servers";
 pub(crate) const FOLDERS: &str = "folders";
 pub(crate) const SIGN_IN: &str = "sign-in";
+/// Its card is the page's own: which labels the folder list shows.
+pub(crate) const LABELS: &str = "labels";
+pub(crate) const OWN_CLIENT: &str = "own-client";
+/// The same after the page's question.
+pub(crate) const OWN_CLIENT_ANYWAY: &str = "own-client-anyway";
 
 /// One line of "What works with this account".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +73,14 @@ const GUESSED: PageNotice = PageNotice {
     button: "Look at them…",
 };
 
+/// An account at Gmail that has an app password.
+const OWN_GOOGLE_CLIENT: PageNotice = PageNotice {
+    title: "Your own Google client adds the calendar, contacts and automatic replies.",
+    text: "Your mail here stays as it is.",
+    action: OWN_CLIENT,
+    button: "Set it up…",
+};
+
 /// A row, as in the rest of the settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Row {
@@ -89,8 +106,23 @@ pub(crate) struct Face {
     pub(crate) works: Vec<Works>,
     pub(crate) rows: Vec<Row>,
     pub(crate) notice: PageNotice,
+    /// What the button of the notice asks first; empty for nothing.
+    pub(crate) question: Question,
     pub(crate) problem: &'static str,
     pub(crate) details: String,
+    /// The labels that "Choose…" lists.
+    pub(crate) labels: Vec<LabelRow>,
+    pub(crate) labels_empty: String,
+    /// It has contacts, and whether they are shown.
+    pub(crate) contacts_offered: bool,
+    pub(crate) contacts_shown: bool,
+}
+
+/// "14 labels, 12 shown".
+fn labels_line(labels: &[Category]) -> String {
+    let word = if labels.len() == 1 { "label" } else { "labels" };
+    let shown = labels.iter().filter(|label| label.shown).count();
+    format!("{} {word}, {shown} shown", labels.len())
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -98,7 +130,11 @@ pub(crate) struct AccountPageView {
     account: Option<AccountSummary>,
     page: Option<Result<AccountPage, String>>,
     folders: Option<AccountFolders>,
+    contacts: Option<Pane>,
     beside: Option<Beside>,
+    /// Its labels; `None` where there are categories in their place, or before they were told.
+    labels: Option<Vec<Category>>,
+    label_query: String,
 }
 
 fn works(can: &Capabilities) -> Vec<Works> {
@@ -156,13 +192,61 @@ fn folders_line(folders: Option<&AccountFolders>, is_guessed: bool) -> String {
 }
 
 impl AccountPageView {
+    /// How the accounts' contacts stand.
+    pub(crate) fn contacts_told(&mut self, pane: &Pane) {
+        self.contacts = Some(pane.clone());
+    }
+
+    /// This account's contacts, when my-mail may read them.
+    fn contacts(&self) -> Option<&PaneAccount> {
+        let account = self.account.as_ref()?.id;
+        let mut accounts = self.contacts.iter().flat_map(|pane| &pane.accounts);
+        accounts.find(|known| known.account == account && known.access == Access::Here)
+    }
+
     pub(crate) fn open(&mut self, account: &AccountSummary, folders: Option<&AccountFolders>) {
         *self = Self {
             account: Some(account.clone()),
-            page: None,
             folders: folders.cloned(),
-            beside: None,
+            contacts: self.contacts.take(),
+            ..Self::default()
         };
+    }
+
+    pub(crate) fn categories_told(&mut self, told: &AccountCategories) {
+        if self.account.as_ref().map(|account| account.id) == Some(told.account) {
+            self.labels = (told.tags == Tags::Labels).then(|| told.categories.clone());
+        }
+    }
+
+    /// Shows the labels that fit what is typed.
+    pub(crate) fn find_labels(&mut self, text: &str) {
+        text.clone_into(&mut self.label_query);
+    }
+
+    fn label_rows(&self) -> Vec<LabelRow> {
+        let labels = self.labels.as_deref().unwrap_or_default();
+        label_rows(labels, &self.label_query)
+    }
+
+    /// Shows the label of a row in the folder list, or hides it there.
+    pub(crate) fn toggle_label(&self, row: usize) -> Option<(AccountId, LabelId, bool)> {
+        let account = self.account.as_ref()?.id;
+        let rows = self.label_rows();
+        let row = rows.get(row)?;
+        Some((account, row.id?, !row.shown))
+    }
+
+    /// Shows all the labels that are listed in the folder list, or hides them there: those that change, `None` when there are none.
+    pub(crate) fn show_labels(&self, shown: bool) -> Option<(AccountId, Vec<(LabelId, bool)>)> {
+        let account = self.account.as_ref()?.id;
+        let changed: Vec<_> = self
+            .label_rows()
+            .iter()
+            .filter(|row| row.shown != shown)
+            .filter_map(|row| Some((row.id?, shown)))
+            .collect();
+        (!changed.is_empty()).then_some((account, changed))
     }
 
     pub(crate) fn account(&self) -> Option<&AccountSummary> {
@@ -218,6 +302,14 @@ impl AccountPageView {
         self.beside.as_ref()
     }
 
+    /// The servers that the page's question names.
+    pub(crate) fn leaving(&self) -> Leaving {
+        match &self.page {
+            Some(Ok(page)) => page.leaving.clone(),
+            _ => Leaving::default(),
+        }
+    }
+
     fn rows(&self, account: &AccountSummary, page: &AccountPage) -> Vec<Row> {
         let sign_in = |line: &str| Row {
             action: SIGN_IN,
@@ -235,10 +327,12 @@ impl AccountPageView {
             value: account.display_name.clone(),
             ..Row::default()
         }];
-        if matches!(
+        // The kind is Google's by either way in; only an account with a password has a server.
+        let is_google = matches!(
             account.kind,
             AccountKind::Gmail | AccountKind::GoogleWorkspace
-        ) {
+        );
+        if is_google && account.server.is_none() {
             rows.push(sign_in("With your own Google client"));
         } else if is_gmail {
             rows.push(sign_in("With an app password"));
@@ -272,6 +366,15 @@ impl AccountPageView {
                 ..Row::default()
             });
         }
+        if let Some(labels) = self.labels.as_ref().filter(|labels| !labels.is_empty()) {
+            rows.push(Row {
+                action: LABELS,
+                title: "Labels in the folder list",
+                line: labels_line(labels),
+                button: "Choose…",
+                ..Row::default()
+            });
+        }
         if let Some(beside) = self.beside.as_ref().filter(|_| self.has_beside()) {
             let domain = domain_of(&account.address);
             rows.extend(
@@ -286,10 +389,15 @@ impl AccountPageView {
         let Some(account) = &self.account else {
             return Face::default();
         };
+        let contacts = self.contacts();
         let mut face = Face {
             shown: true,
+            contacts_offered: contacts.is_some(),
+            contacts_shown: contacts.is_some_and(|known| known.is_shown),
             title: name_of(account).to_owned(),
             line: format!("{} · {}", account.address, kind_line(account)),
+            labels: self.label_rows(),
+            labels_empty: none_text(&self.label_rows(), &self.label_query),
             ..Face::default()
         };
         match &self.page {
@@ -298,6 +406,9 @@ impl AccountPageView {
                 face.rows = self.rows(account, page);
                 if page.folders_guessed {
                     face.notice = GUESSED;
+                } else if page.can_have_own_client {
+                    face.notice = OWN_GOOGLE_CLIENT;
+                    face.question = about_leaving(&page.leaving);
                 }
                 if let Some(details) = &page.not_saved {
                     face.problem = "my-mail couldn't write to its data on this computer; the disk may be full.";
@@ -316,10 +427,10 @@ impl AccountPageView {
 
 #[cfg(test)]
 mod tests {
-    use my_mail_core::{BesideState, Event, MailEvent, SentCopies};
+    use my_mail_core::{BesideState, Event, MailEvent, SentCopies, ServerName};
 
     use super::*;
-    use crate::bridge::mail_data::tests::{account, folder, tree};
+    use crate::bridge::mail_data::tests::{account, folder, label, labels_of, tree};
 
     fn mailbox(server: &str) -> AccountSummary {
         AccountSummary {
@@ -342,6 +453,8 @@ mod tests {
             servers,
             sent_copies: SentCopies::default(),
             folders_guessed: false,
+            can_have_own_client: false,
+            leaving: Leaving::default(),
             not_saved: None,
         }
     }
@@ -521,6 +634,50 @@ mod tests {
     }
 
     #[test]
+    fn one_question_stands_on_the_page_at_a_time() {
+        let gmail = mailbox("imap.gmail.com");
+        let at_google = Some(servers("imap.gmail.com", "smtp.gmail.com"));
+        let can = |can_have_own_client, folders_guessed| AccountPage {
+            can_have_own_client,
+            folders_guessed,
+            ..page(Capabilities::GMAIL, at_google.clone())
+        };
+        let notice = |page| shown(&gmail, &Ok(page)).notice;
+        assert_eq!(notice(can(false, false)), PageNotice::default());
+        let offer = notice(can(true, false));
+        assert_eq!((offer.action, offer.button), (OWN_CLIENT, "Set it up…"));
+        assert_eq!(
+            shown(&gmail, &Ok(can(true, false))).question,
+            Question::default()
+        );
+        assert_eq!(notice(can(true, true)).action, FOLDERS);
+    }
+
+    #[test]
+    fn servers_that_would_leave_are_asked_about_first() {
+        let gmail = mailbox("imap.gmail.com");
+        let leaving = Leaving {
+            calendars: Some(ServerName {
+                before: "dav.".to_owned(),
+                domain: "example.org".to_owned(),
+            }),
+            contacts: None,
+            stars: 0,
+        };
+        let told = AccountPage {
+            can_have_own_client: true,
+            leaving: leaving.clone(),
+            ..page(Capabilities::GMAIL, None)
+        };
+        let mut view = AccountPageView::default();
+        view.open(&gmail, None);
+        assert!(view.leaving().is_nothing());
+        view.page_told(gmail.id, &Ok(told));
+        assert_eq!(view.face().question, about_leaving(&leaving));
+        assert_eq!(view.leaving(), leaving);
+    }
+
+    #[test]
     fn it_follows_the_account() {
         let club = mailbox("mail.example.org");
         let mut view = AccountPageView::default();
@@ -543,5 +700,120 @@ mod tests {
         // Removed: the page closes.
         assert!(!view.accounts_told(&[]));
         assert!(!view.face().shown);
+    }
+
+    #[test]
+    fn labels_are_shown_and_hidden_one_by_one() {
+        let gmail = account(AccountKind::Gmail, "alex@example.net");
+        let mut view = AccountPageView::default();
+        view.open(&gmail, None);
+        view.page_told(gmail.id, &Ok(page(Capabilities::GMAIL, None)));
+        let line = |view: &AccountPageView| {
+            let face = view.face();
+            let row = face.rows.iter().find(|row| row.action == LABELS);
+            row.map(|row| (row.line.clone(), row.button))
+        };
+        let tell = |view: &mut AccountPageView, account, event: Event| {
+            let Event::Mail(MailEvent::Did(my_mail_core::ActionEvent::Categories(mut told))) =
+                event
+            else {
+                panic!("labels");
+            };
+            told.account = account;
+            view.categories_told(&told);
+            told
+        };
+        assert_eq!(line(&view), None, "before they are known");
+        let labels = vec![
+            label(1, "Travel", true),
+            label(2, "Travel/Norway", false),
+            label(3, "Receipts", true),
+        ];
+        let mut told = tell(&mut view, gmail.id, labels_of(gmail.id, labels));
+        assert_eq!(
+            line(&view),
+            Some(("3 labels, 2 shown".to_owned(), "Choose…"))
+        );
+        let names = |view: &AccountPageView| -> Vec<(String, bool)> {
+            let rows = view.face().labels.into_iter();
+            rows.map(|row| (row.name, row.shown)).collect()
+        };
+        let row = |name: &str, shown| (name.to_owned(), shown);
+        assert_eq!(
+            names(&view),
+            [
+                row("Receipts", true),
+                row("Travel", true),
+                row("Norway", false)
+            ]
+        );
+        let id = |raw| LabelId::from_raw(raw).expect("an id");
+        assert_eq!(view.toggle_label(2), Some((gmail.id, id(2), true)));
+        assert_eq!(view.toggle_label(0), Some((gmail.id, id(3), false)));
+        assert_eq!(view.toggle_label(9), None);
+        // All of those listed at once: only what is not so already is told to the core.
+        assert_eq!(
+            view.show_labels(true),
+            Some((gmail.id, vec![(id(2), true)]))
+        );
+        assert_eq!(
+            view.show_labels(false),
+            Some((gmail.id, vec![(id(3), false), (id(1), false)]))
+        );
+        view.find_labels("nor");
+        assert_eq!(view.show_labels(false), None, "it is hidden already");
+        assert_eq!(
+            view.show_labels(true),
+            Some((gmail.id, vec![(id(2), true)]))
+        );
+        assert_eq!(names(&view), [row("Travel/Norway", false)]);
+        assert_eq!(view.toggle_label(0), Some((gmail.id, id(2), true)));
+        view.find_labels("xyz");
+        assert_eq!(view.face().labels_empty, "No label matches “xyz”.");
+        assert_eq!(view.show_labels(true), None);
+        view.find_labels("");
+
+        // Those of another account are not this one's, and one is a label.
+        let other = account(AccountKind::Gmail, "sam@example.net");
+        tell(
+            &mut view,
+            other.id,
+            labels_of(other.id, vec![label(9, "Home", true)]),
+        );
+        assert_eq!(names(&view).len(), 3);
+        tell(
+            &mut view,
+            gmail.id,
+            labels_of(gmail.id, vec![label(9, "Home", true)]),
+        );
+        assert_eq!(
+            line(&view),
+            Some(("1 label, 1 shown".to_owned(), "Choose…"))
+        );
+        // None, or categories: nothing to choose from.
+        tell(&mut view, gmail.id, labels_of(gmail.id, Vec::new()));
+        assert_eq!(line(&view), None);
+        told.tags = Tags::Categories;
+        view.categories_told(&told);
+        assert_eq!(line(&view), None);
+    }
+
+    /// The kind is Gmail by either way in; only the one with a password has a server.
+    #[test]
+    fn gmail_with_an_app_password_does_not_say_it_has_a_client() {
+        let line = |server: Option<&str>| {
+            let gmail = AccountSummary {
+                server: server.map(str::to_owned),
+                ..account(AccountKind::Gmail, "alex@example.net")
+            };
+            let face = shown(&gmail, &Ok(page(Capabilities::GMAIL, None)));
+            let row = face.rows.iter().find(|row| row.action == SIGN_IN);
+            row.map(|row| row.line.clone())
+        };
+        assert_eq!(line(None).as_deref(), Some("With your own Google client"));
+        assert_eq!(
+            line(Some("imap.gmail.com")).as_deref(),
+            Some("With an app password")
+        );
     }
 }

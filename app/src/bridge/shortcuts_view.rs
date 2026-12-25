@@ -2,7 +2,7 @@
 //! has, and what a search finds among them. Plain Rust, tested without Qt.
 
 use my_mail_core::commands::{
-    COMMANDS, Group, find_shortcuts, message_window_shortcuts, shortcuts,
+    COMMANDS, Group, KeyPlace, find_shortcuts, message_window_shortcuts, shortcuts, with_first,
 };
 use my_mail_core::utf16_marks;
 
@@ -75,20 +75,24 @@ pub(crate) fn marks(name: &str, wanted: &str) -> String {
     found(name, wanted).map_or_else(String::new, |range| utf16_marks(name, &[range]))
 }
 
-/// The sheet for what was typed, in the main window or in that of a single message.
-pub(crate) fn sheet(text: &str, in_window: bool) -> Sheet {
+/// The sheet for what was typed, in the main window with the keys of the `place` that is shown first, or in that of a single message.
+pub(crate) fn sheet(text: &str, in_window: bool, place: Option<KeyPlace>) -> Sheet {
     let wanted = text.trim();
     let mut groups = if in_window {
         message_window_shortcuts()
     } else {
-        shortcuts()
+        with_first(shortcuts(), place)
     };
     if !wanted.is_empty() {
         groups = find_shortcuts(groups, wanted);
     }
     let nothing = Acting::default();
     // Keys of what is not built yet would do nothing.
-    let works = |keys: &str| {
+    let works = |group: Group, keys: &str| {
+        // In a place the key is not the command's.
+        if group.place().is_some() {
+            return true;
+        }
         let mut owners = COMMANDS
             .iter()
             .filter(|command| command.own_keys().first() == Some(&keys));
@@ -98,11 +102,11 @@ pub(crate) fn sheet(text: &str, in_window: bool) -> Sheet {
     for (group, lines) in groups {
         let lines: Vec<Line> = lines
             .into_iter()
-            .filter(|line| works(line.keys))
+            .filter(|line| works(group, line.keys))
             .map(|line| {
                 let marks = marks(line.name, wanted);
                 let by_name = !marks.is_empty() || found(line.keys, wanted).is_some();
-                let note = if wanted.is_empty() || by_name {
+                let note = if wanted.is_empty() || by_name || group.place().is_some() {
                     String::new()
                 } else {
                     other_word(line.keys, wanted)
@@ -121,6 +125,7 @@ pub(crate) fn sheet(text: &str, in_window: bool) -> Sheet {
                 column: match group {
                     // The window's three groups have a column each.
                     Group::Writing if in_window => 1,
+                    group if place.is_some() && group.place() == place => 0,
                     group => i32::try_from(group.column()).unwrap_or(0),
                 },
                 lines,
@@ -167,7 +172,7 @@ mod tests {
 
     #[test]
     fn everything_that_works_is_listed_in_groups() {
-        let all = sheet("", false);
+        let all = sheet("", false, None);
         assert_eq!(all.sections[0].title, "Messages");
         assert_eq!((all.empty_text.as_str(), all.count_text.as_str()), ("", ""));
         let names = names(&all);
@@ -177,18 +182,37 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_of_the_place_that_is_shown_come_first() {
+        let first = |place| {
+            let all = sheet("", false, place);
+            let titles: Vec<_> = all.sections.iter().map(|section| section.title).collect();
+            for title in ["Messages", "Calendar", "Contacts", "Rules"] {
+                assert!(titles.contains(&title), "{title}");
+            }
+            (all.sections[0].title, all.sections[0].column)
+        };
+        assert_eq!(first(None), ("Messages", 0));
+        assert_eq!(first(Some(KeyPlace::Calendar)), ("Calendar", 0));
+        assert_eq!(first(Some(KeyPlace::Contacts)), ("Contacts", 0));
+        // What a search finds keeps that order.
+        let new = sheet("ctrl+n", false, Some(KeyPlace::Contacts));
+        assert_eq!(names(&new), ["New contact", "New mail", "New event"]);
+        assert!(sheet("", true, Some(KeyPlace::Calendar)).sections[0].title == "Messages");
+    }
+
+    #[test]
     fn a_search_marks_what_it_found() {
-        let found = sheet("archi", false);
+        let found = sheet("archi", false, None);
         assert_eq!(names(&found), ["Archive"]);
         assert_eq!(found.sections[0].lines[0].marks, "0+5");
         assert_eq!(found.count_text, "1 shortcut");
-        let other = sheet("trash", false);
+        let other = sheet("trash", false, None);
         assert_eq!(names(&other)[0], "Delete");
         assert_eq!(other.sections[0].lines[0].note, "also: trash");
-        let keys = sheet(command(CommandId::Archive).shown_keys(), false);
+        let keys = sheet(command(CommandId::Archive).shown_keys(), false, None);
         assert_eq!(names(&keys), ["Archive"]);
         assert_eq!(keys.sections[0].lines[0].note, "");
-        let none = sheet("xyz", false);
+        let none = sheet("xyz", false, None);
         assert_eq!(none.sections, [] as [Section; 0]);
         assert_eq!(none.empty_text, "No shortcut matches “xyz”.");
         assert_eq!(none.count_text, "");
@@ -196,7 +220,7 @@ mod tests {
 
     #[test]
     fn the_window_of_a_message_lists_its_own_keys() {
-        let all = sheet("", true);
+        let all = sheet("", true, None);
         let columns: Vec<_> = all
             .sections
             .iter()
@@ -207,7 +231,7 @@ mod tests {
         assert!(names.contains(&"Archive") && names.contains(&"Close this window"));
         assert!(!names.contains(&"Search") && !names.contains(&"Settings"));
         assert_eq!(
-            sheet("inbox", true).empty_text,
+            sheet("inbox", true, None).empty_text,
             "No shortcut matches “inbox”."
         );
     }

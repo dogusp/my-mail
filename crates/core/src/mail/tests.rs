@@ -27,7 +27,7 @@ use crate::{Event, Events};
 
 /// The sync crate's fake Microsoft Graph.
 #[path = "../../../sync/tests/common/fake.rs"]
-mod fake;
+pub(crate) mod fake;
 
 mod acting;
 mod beside;
@@ -279,6 +279,29 @@ impl Bench {
         if let Ok(Some(event)) = next {
             panic!("expected silence, got {event:?}");
         }
+    }
+
+    /// my-mail ends, and starts again over the same data.
+    async fn starts_again(&mut self) {
+        let (reply, done) = oneshot::channel();
+        self.inputs.send(Input::Shutdown(reply)).unwrap();
+        tokio::time::timeout(PATIENCE, done).await.unwrap().unwrap();
+        (&mut self.hub).await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let opened = super::open(
+            MailConfig::default()
+                .with_graph(self.fake.config())
+                .with_sync(on_demand()),
+            self.clients.clone(),
+            super::News::default(),
+            self.store.clone(),
+            self.mailboxes.subscribe(),
+            self.network.subscribe(),
+            EventSink::new(tx),
+        );
+        (self.inputs, self.events) = (opened.inputs, Events::new(rx));
+        self.hub = tokio::spawn(opened.run);
+        self.heard.clear();
     }
 
     async fn stop(self) {
@@ -1002,7 +1025,7 @@ async fn a_conversation_opens_in_the_list_and_is_named_when_it_changes() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].conversation.as_ref().unwrap().count, 3);
     let talk = ConversationKey {
-        folder: rows[0].message.folder,
+        place: rows[0].message.folder.into(),
         conversation: rows[0].message.conversation.clone().unwrap(),
     };
     let all = bench
@@ -1254,7 +1277,7 @@ async fn a_pane_that_cannot_be_kept_stops_nothing() {
         collapsed: true,
     });
     let talk = ConversationKey {
-        folder: inbox,
+        place: inbox.into(),
         conversation: "talk".parse().unwrap(),
     };
     let answer = bench
@@ -1421,6 +1444,31 @@ async fn what_the_user_just_wrote_shows_in_its_folder() {
     let account = bench.account(1);
     bench.mailboxes.send_modify(|boxes| boxes.truncate(1));
     bench.inputs.send(Input::Wrote { account, roles }).unwrap();
+    bench.stop().await;
+}
+
+/// The regular looks are an hour apart here too.
+#[tokio::test]
+async fn old_mail_shows_in_its_folder_as_it_comes_in() {
+    let mut bench = Bench::new(1, |_| {}).await;
+    let account = bench.account(0);
+    bench.synced(account).await;
+    let drafts = bench.folder(account, "f-drafts").await;
+    let list = bench.open_list(folder_view(drafts));
+    assert_eq!(bench.ids(list).await, [] as [String; 0]);
+    let mut asked = 0;
+    while asked != bench.fake.mailbox().requests.len() {
+        asked = bench.fake.mailbox().requests.len();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    bench.fake.mailbox().add_message("old", "f-drafts", 7);
+    let folders = vec!["f-drafts".parse().unwrap()];
+    bench
+        .inputs
+        .send(Input::Imported { account, folders })
+        .unwrap();
+    assert_eq!(update_of(&bench.named().await.change), (1, 0, 0));
+    assert_eq!(bench.ids(list).await, ["old"]);
     bench.stop().await;
 }
 

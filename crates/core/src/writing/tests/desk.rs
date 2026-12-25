@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use my_mail_compose::UndoWindow;
+use my_mail_compose::{FailureReason, UndoWindow};
 use my_mail_model::{DraftId, MessageId};
 use my_mail_sync::Connectivity;
 
@@ -219,7 +219,7 @@ fn files_of(mail: &Mail) -> BTreeSet<String> {
 }
 
 /// What another device wrote into a message: words, people and files.
-fn theirs_in(mail: &Mail) -> BTreeSet<String> {
+pub(super) fn theirs_in(mail: &Mail) -> BTreeSet<String> {
     let mut all = letters_of(&mail.html, "theirs");
     all.extend(letters_of(&mail.to.join(" "), "theirs"));
     let files = files_of(mail);
@@ -513,8 +513,10 @@ impl<W: World> Desk<W> {
                     self.may_double || self.was_touched(draft),
                     "nobody but us changed it"
                 );
+                // Where nobody can say what became of the other one, it may still be a draft.
+                let may_be_draft = still_draft || !W::SAVES_PAST_STORE;
                 for letter in &mut self.letters {
-                    letter.are_two |= still_draft && letter.draft == Some(draft);
+                    letter.are_two |= may_be_draft && letter.draft == Some(draft);
                 }
                 for open in [&mut self.window, &mut self.aside].into_iter().flatten() {
                     let letter = &mut self.letters[open.letter];
@@ -561,6 +563,19 @@ impl<W: World> Desk<W> {
                         open.is_closing = false;
                         open.pressed = None;
                     }
+                }
+            }
+            WritingEvent::Notice(Notice::Failed {
+                draft,
+                reason: FailureReason::GoneFromServer,
+                ..
+            }) => {
+                assert!(
+                    self.may_double || self.was_touched(draft),
+                    "nobody but us took it away"
+                );
+                for letter in &mut self.letters {
+                    letter.are_two |= letter.draft == Some(draft);
                 }
             }
             WritingEvent::Notice(Notice::Failed { draft, .. }) if self.is_full => {
@@ -946,12 +961,15 @@ impl<W: World> Desk<W> {
                             | OutboxState::Unsure
                             | OutboxState::NotSentAgain { .. }
                             | OutboxState::DeletedElsewhere
+                            | OutboxState::GoneFromServer
                     )
                 {
                     let letter = &mut self.letters[letter];
                     if matches!(
                         state,
-                        OutboxState::Unsure | OutboxState::NotSentAgain { .. }
+                        OutboxState::Unsure
+                            | OutboxState::NotSentAgain { .. }
+                            | OutboxState::GoneFromServer
                     ) {
                         // It says that the recipients may have it twice.
                         letter.is_doubled = true;
@@ -1046,7 +1064,7 @@ impl<W: World> Desk<W> {
                     let open = desk.window.as_ref();
                     open.is_some_and(|open| !desk.letters[open.letter].words.is_empty())
                 };
-                while W::SAVES_DRAFTS && has_words(self) && self.world.drafts().is_empty() {
+                while has_words(self) && self.world.drafts().is_empty() {
                     assert!(tokio::time::Instant::now() < end, "it is not saved");
                     self.hear(Duration::from_millis(5)).await;
                 }
@@ -1089,6 +1107,13 @@ impl<W: World> Desk<W> {
                 }
             }
             Step::Room => self.allow_all(),
+            Step::UntilOpened => {
+                if self.window.is_none() && self.coming.is_empty() {
+                    self.open_new().await;
+                }
+                self.until("a mail is open", |desk| desk.window.is_some())
+                    .await;
+            }
             Step::UntilKept => {
                 let is_kept = |desk: &Self| {
                     let letter = desk.last().map(|letter| &desk.letters[letter]);
@@ -1190,7 +1215,7 @@ impl<W: World> Desk<W> {
 
     /// Only for the first mail: nothing else can be read meanwhile either.
     async fn past_store(&mut self, act: Act, is_discarded: bool) {
-        if !W::SAVES_DRAFTS || !self.letters.is_empty() || !self.coming.is_empty() {
+        if !W::SAVES_PAST_STORE || !self.letters.is_empty() || !self.coming.is_empty() {
             return;
         }
         self.open_new().await;
@@ -1464,7 +1489,6 @@ impl<W: World> Desk<W> {
                     !(is_over || is_later && is_put_off(&item.state))
                 });
                 let is_saved = row.outbox.is_some()
-                    || !W::SAVES_DRAFTS
                     || (row.saved_revision == row.revision
                         && row.files.iter().all(|file| {
                             !file.dropped
@@ -1476,7 +1500,11 @@ impl<W: World> Desk<W> {
                 !row.dropped && !waits && is_saved
             };
             let is_closed = self.window.is_none() && self.aside.is_none();
-            if is_closed && self.coming.is_empty() && rows.iter().all(is_at_rest) {
+            if is_closed
+                && self.coming.is_empty()
+                && rows.iter().all(is_at_rest)
+                && self.world.is_tidy(&rows)
+            {
                 // What was written down a moment ago is said after that.
                 self.hear(Duration::from_millis(30)).await;
                 return;
@@ -1676,12 +1704,25 @@ impl<W: World> Desk<W> {
                 self.may_double || after.filter(|(is_ours, _)| *is_ours).count() <= of_others,
                 "{letter:?} went though it was deleted"
             );
-            let went = record.went.iter().filter(|(is_ours, mail)| {
-                *is_ours && letters_of(&mail.html, "mine").contains(name)
-            });
+            let went_from_here = || {
+                let went = record.went.iter();
+                went.filter(|(is_ours, mail)| {
+                    *is_ours && letters_of(&mail.html, "mine").contains(name)
+                })
+                .count()
+            };
             assert!(
-                went.count() <= letter.sendings.len() + of_others,
+                went_from_here() <= letter.sendings.len() + of_others,
                 "{letter:?} went twice"
+            );
+            // An attempt nobody heard of, whose draft is somebody else's or gone, may still arrive: after it one goes only when the user
+            // says so.
+            let orphaned = record.orphaned.iter();
+            let orphaned = orphaned.filter(|mail| letters_of(&mail.html, "mine").contains(name));
+            let went = went_from_here() + orphaned.count();
+            assert!(
+                went_from_here() == 0 || went <= letter.sendings.len() + of_others,
+                "{letter:?} went though nobody was asked again"
             );
             // Nor is it there twice, in Drafts or sent from here, unless the user was told of two.
             let copies = mails.iter().filter(|mail| {
@@ -1831,7 +1872,7 @@ impl Desk<Office<false>> {
         self.bench.stop().await;
         self.bench
             .store
-            .tidy_drafts(my_mail_model::Timestamp::from_unix_millis(0))
+            .tidy_drafts(my_mail_model::Timestamp::from_unix_millis(0), Vec::new())
             .await
             .unwrap();
         let rows = self.bench.store.drafts().await.unwrap();

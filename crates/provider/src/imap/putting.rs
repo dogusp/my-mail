@@ -3,9 +3,13 @@
 //!
 //! - **The date and the flags are part of the command**, so there is no moment in which the message is new and unread.
 //! - **Only what the folder says it keeps is asked for**: a keyword it does not take would have the whole message refused.
-//! - **A message is found by its name, and known by its bytes.** Name, date and size are a stranger's word: nothing is called ours, and
-//!   nothing is removed, that was not read whole and is the same. What a server changed while it kept it is unsure, and stays.
+//! - **A message is found by its name, and known by its bytes.** Name, date and size are a stranger's word: nothing is said to be there
+//!   that was not read whole and is the same. What a server changed while it kept it is unsure.
+//! - **Removed is only what `APPENDUID` named**, by that number, in the numbering it belongs to, and only when the bytes are the same.
+//!   After the folder was numbered anew nothing is removed: whoever is found then can be the user's.
 //! - **What can't be asked is looked for**: no search can carry a name with letters beyond ASCII, so the whole folder is gone through.
+//! - **What the user did something with since is theirs** and stays: a flag, an answer, a category it was not given.
+//! - **At Gmail a number is no proof**: one message has another number in every label. Whether it is new is told in [`super::at_gmail`].
 //! - **At Gmail nothing is deleted, it goes into the bin.** To delete a message there takes one label off, and it stays in All Mail.
 
 use std::collections::{HashMap, HashSet};
@@ -24,7 +28,8 @@ use my_mail_store::{
 use tokio::io::AsyncSeekExt as _;
 
 use super::act::named;
-use super::folders::{delimiter, is_in};
+use super::at_gmail::is_elsewhere;
+use super::folders::{delimiter, is_in, is_inbox_the_top, name_at_top};
 use super::ids::{MessageAt, message_id};
 use super::keep::newest_in;
 use super::{ImapMailbox, NAME, Place, map, validity_of};
@@ -64,6 +69,16 @@ fn flags(message: &OldMessage<'_>, open: &OpenFolder) -> Vec<Flag> {
         .filter(|keyword| keeps.any_keyword || keeps.flags.has(keyword));
     flags.extend(keywords.map(Flag::Keyword));
     flags
+}
+
+/// Whether the message has a mark of the user's that it was not given.
+fn is_marked_since(record: &MessageRecord, given: &OldMessage<'_>) -> bool {
+    let flags = &record.flags;
+    let categories = map::categories(&flags.keywords);
+    flags.flagged && !given.flagged
+        || flags.answered && !given.answered
+        || flags.has(&Keyword::forwarded())
+        || !missing(&categories, given.labels).is_empty()
 }
 
 /// What a refusal is about: this message, or everything.
@@ -163,7 +178,7 @@ fn losses(record: &MessageRecord, message: &OldMessage<'_>) -> Vec<PutLoss> {
 }
 
 /// All these messages; and those the server has and does not describe.
-async fn records(
+pub(super) async fn records(
     connection: &mut Connection,
     folder: FolderRef<'_>,
     uids: &UidSet,
@@ -249,6 +264,7 @@ impl ImapMailbox {
             separator,
             senders,
             search_lags: false,
+            names_messages: connection.can(Feature::UidPlus),
             can_delete: !is_gmail && connection.can(Feature::UidPlus),
             keeps_labels,
             date_from_header: false,
@@ -271,7 +287,7 @@ impl ImapMailbox {
             },
             unsure: false,
         };
-        match self.change_folder(&work).await? {
+        match self.change_any_folder(&work).await? {
             FolderSent::At(FolderResult::Made(folder), at) => {
                 let path = at.into_iter().next().map(|(_, path)| path);
                 if let Some(path) = &path {
@@ -316,15 +332,20 @@ impl ImapMailbox {
         let wanted = if above.is_none() && name.as_str().eq_ignore_ascii_case("inbox") {
             MailboxName::new("INBOX").map_err(ImapError::from)?
         } else {
-            match connection.new_folder_name(above, name.as_str()).await {
+            let new = match above {
+                Some(_) => connection.new_folder_name(above, name.as_str()).await,
+                None => name_at_top(&mut connection, &folders, name.as_str()).await,
+            };
+            match new {
                 Ok(wanted) => wanted,
                 Err(ImapError::InvalidInput(_)) => return Ok(None),
                 Err(error) => return Err(error.into()),
             }
         };
         let is_gmail = connection.can(Feature::Gmail);
+        let below_inbox = is_inbox_the_top(&mut connection, &folders).await?;
         Ok(self
-            .described_one(folders, is_gmail, &wanted)?
+            .described_one(folders, (is_gmail, below_inbox), &wanted)?
             .map(|(folder, path)| {
                 self.paths.learn(&folder.server_id, &path);
                 PutFolder {
@@ -348,6 +369,12 @@ impl ImapMailbox {
             .await
             .map_err(ImapError::Source)?;
         let mut connection = self.connection_for(&place.name).await?;
+        let is_gmail = connection.can(Feature::Gmail);
+        let before = if is_gmail {
+            self.gmail_before(&mut connection).await?
+        } else {
+            None
+        };
         let open = connection.open(&place.name).await?;
         if open.read_only {
             return Err(ImapError::ReadOnly.into());
@@ -360,10 +387,15 @@ impl ImapMailbox {
             date: Some(message.date),
         };
         match connection.append(&place.name, new).await {
-            Ok(at) => {
-                Ok(PutEnd::Put(at.map(|at| {
-                    message_id(&folder.server_id, at.validity, at.uid)
-                })))
+            Ok(None) => Ok(PutEnd::Put(None)),
+            Ok(Some(at)) => {
+                let is_new = match before {
+                    _ if !is_gmail => true,
+                    Some(before) => before.is_new(&mut connection, &place.name, at).await,
+                    None => false,
+                };
+                let id = message_id(&folder.server_id, at.validity, at.uid);
+                Ok(PutEnd::Put(is_new.then_some(id)))
             }
             Err(error) => refusal(error),
         }
@@ -400,7 +432,7 @@ impl ImapMailbox {
             .into_iter()
             .filter(|one| !known.contains(&one.uid))
             .collect();
-        self.ours_among(folder, validity, &seen, unreadable, message)
+        self.same_among(folder, validity, &seen, unreadable, message)
             .await
     }
 
@@ -435,8 +467,8 @@ impl ImapMailbox {
         Ok((seen, is_unreadable))
     }
 
-    /// Which of these messages is ours. Only its bytes say it.
-    async fn ours_among(
+    /// Which of these are this message. Only their bytes say it.
+    async fn same_among(
         &self,
         folder: &PutFolder,
         validity: UidValidity,
@@ -616,39 +648,26 @@ impl ImapMailbox {
             (validity, is_gmail, connection.can(Feature::UidPlus))
         };
         let there = self.numbered(&place, validity, folder, messages).await?;
-        let mut all = None;
         let mut now: Vec<Result<ServerId, Removed>> = Vec::with_capacity(messages.len());
         for (id, message) in messages {
             let at = MessageAt::read(id).filter(|at| at.folder == folder.server_id);
             now.push(match at {
                 Some(at) if at.validity == validity => match there.get(&at.uid) {
-                    Some(true) => match self.content(id, message).await? {
+                    Some(Some(_)) => match self.content(id, message).await? {
                         Content::Same => Ok(id.clone()),
                         // Somebody else's, or changed by the server: nobody can say.
                         Content::Other => Err(Removed::Left),
                         Content::Gone => Err(Removed::Failed),
                     },
-                    Some(false) => Err(Removed::Failed),
+                    Some(None) => Err(Removed::Failed),
                     None => Err(Removed::Gone),
                 },
-                // The numbers mean nothing any more. The folder is gone through once for all of them.
-                Some(_) => {
-                    let (seen, unreadable) = match &mut all {
-                        Some(all) => all,
-                        all => all.insert(self.all_in(&place, validity).await?),
-                    };
-                    let found = self
-                        .ours_among(folder, validity, seen, *unreadable, *message)
-                        .await?;
-                    match found {
-                        Found::There(mut ids) if ids.len() == 1 => ids.pop().ok_or(Removed::Left),
-                        Found::Nothing => Err(Removed::Gone),
-                        _ => Err(Removed::Left),
-                    }
-                }
-                None => Err(Removed::Left),
+                // Given in another numbering, the number means nothing any more, and what looks the same can be the user's.
+                Some(_) | None => Err(Removed::Left),
             });
         }
+        self.leave_the_users(&place, validity, folder, messages, is_gmail, &mut now)
+            .await?;
         let ids = now.iter().filter_map(|id| id.as_ref().ok()).cloned();
         let bin = match bin {
             None if is_gmail => self.bin().await?,
@@ -668,14 +687,64 @@ impl ImapMailbox {
             .collect())
     }
 
-    /// Which of the messages with numbers of today are there; `false` for one the server doesn't describe.
+    /// Takes those out of `now` that the user did something with. Looked at again right before they go: reading them all takes its time.
+    async fn leave_the_users(
+        &self,
+        place: &Place,
+        validity: UidValidity,
+        folder: &PutFolder,
+        messages: &[(ServerId, OldMessage<'_>)],
+        is_gmail: bool,
+        now: &mut [Result<ServerId, Removed>],
+    ) -> Result<(), ProviderError> {
+        if now.iter().all(Result::is_err) {
+            return Ok(());
+        }
+        let answered = if is_gmail {
+            Some(self.gmail_answered(messages).await?)
+        } else {
+            None
+        };
+        let there = self.numbered(place, validity, folder, messages).await?;
+        for ((id, given), now) in messages.iter().zip(now) {
+            if now.is_err() {
+                continue;
+            }
+            let uid = MessageAt::read(id).map(|at| at.uid);
+            let record = match uid.and_then(|uid| there.get(&uid)) {
+                Some(Some(record)) => record,
+                Some(None) => {
+                    *now = Err(Removed::Failed);
+                    continue;
+                }
+                None => {
+                    *now = Err(Removed::Gone);
+                    continue;
+                }
+            };
+            let is_elsewhere = match &answered {
+                None => Some(false),
+                Some(answered) => is_elsewhere(record, &place.name, given, answered.as_ref()),
+            };
+            match is_elsewhere {
+                _ if is_marked_since(record, given) => *now = Err(Removed::Changed),
+                Some(true) => *now = Err(Removed::Changed),
+                // Gmail didn't say: it can be the user's.
+                None => *now = Err(Removed::Left),
+                Some(false) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Which of the messages with numbers of today are there, and how; `None` for one the server doesn't describe.
     async fn numbered(
         &self,
         place: &Place,
         validity: UidValidity,
         folder: &PutFolder,
         messages: &[(ServerId, OldMessage<'_>)],
-    ) -> Result<HashMap<Uid, bool>, ProviderError> {
+    ) -> Result<HashMap<Uid, Option<MessageRecord>>, ProviderError> {
         let at = FolderRef {
             name: &place.name,
             validity,
@@ -691,22 +760,24 @@ impl ImapMailbox {
             let uids: UidSet = part.iter().copied().collect();
             let mut connection = self.connection_for(&place.name).await?;
             let (records, unreadable) = records(&mut connection, at, &uids).await?;
-            there.extend(unreadable.iter().map(|uid| (uid, false)));
-            there.extend(records.into_keys().map(|uid| (uid, true)));
+            there.extend(unreadable.iter().map(|uid| (uid, None)));
+            there.extend(records.into_iter().map(|(uid, one)| (uid, Some(one))));
         }
         Ok(there)
     }
 
     /// The account's bin, where the server says which it is.
     async fn bin(&self) -> Result<Option<ServerId>, ProviderError> {
-        let folders = self.connection().await?.folders().await?;
+        let mut connection = self.connection().await?;
+        let folders = connection.folders().await?;
         let bin = folders
             .iter()
             .find(|folder| folder.role == Some(Role::Trash) && folder.selectable);
         let Some(name) = bin.map(|bin| bin.name.clone()) else {
             return Ok(None);
         };
-        let found = self.described_one(folders, true, &name)?;
+        let below_inbox = is_inbox_the_top(&mut connection, &folders).await?;
+        let found = self.described_one(folders, (true, below_inbox), &name)?;
         Ok(found.map(|(folder, path)| {
             self.paths.learn(&folder.server_id, &path);
             folder.server_id
@@ -724,6 +795,7 @@ impl ImapMailbox {
                 folder: folder.server_id.clone(),
                 bin: None,
             }],
+            facts: None,
         });
         let deleted = self.delete_forever(work.collect()).await;
         if let Some(error) = &deleted.stopped {
@@ -731,7 +803,7 @@ impl ImapMailbox {
         }
         let said = |result| match result {
             DeletionResult::Gone => Removed::Gone,
-            DeletionResult::MovedElsewhere(_) => Removed::Left,
+            DeletionResult::MovedElsewhere(_) => Removed::Moved,
             DeletionResult::Refused(..) | DeletionResult::Failing(_) => Removed::Failed,
         };
         let results = deleted.results.into_iter();
@@ -751,9 +823,11 @@ impl ImapMailbox {
             sends: vec![Send::Move {
                 folder: to,
                 server_id: bin.clone(),
+                places: None,
             }],
         });
-        let sent = self.act(work.collect()).await?;
+        // By the folders they were put into, which are no places of a mailbox whose labels are followed.
+        let sent = self.act_in_folders(work.collect()).await?;
         let mut done: HashMap<ServerId, Removed> = sent
             .report
             .into_iter()

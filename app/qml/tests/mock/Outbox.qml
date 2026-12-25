@@ -15,10 +15,16 @@ ListModel {
     property string recipients
     property string problemTitle
     property string problemText
+    // A mail about a meeting is no draft.
+    property bool canEdit: true
     property bool hasPrimary: false
     property real progress: -1
     property list<string> actions: []
     property list<string> actionTexts: []
+    property bool asksPassphrase: false
+    property bool unlocking: false
+    property string passphrasePiece
+    property string passphraseProblem
     property string bodyText
 
     property bool shown: false
@@ -73,6 +79,9 @@ ListModel {
         actionTexts = Object.values(offered)
     }
 
+    function unlock(passphrase: string, kept: bool) {
+        record("unlock " + passphrase.length + " " + kept)
+    }
     function act(action: string) {
         record("act " + action)
     }

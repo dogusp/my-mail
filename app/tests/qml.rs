@@ -92,11 +92,27 @@ fn test_import_tree() -> PathBuf {
 
 /// The core's objects besides `Session` that Main.qml takes as `MyMail` singletons; the tests
 /// register their stand-ins (`qml/tests/mock/singletons/`) under the same names.
-const STAND_IN_SINGLETONS: [&str; 44] = [
+const STAND_IN_SINGLETONS: [&str; 72] = [
+    "SharedCalendar",
+    "KeyPage",
+    "KeySearch",
+    "PeopleKeys",
+    "Contacts",
+    "ContactsPane",
+    "ContactDetails",
+    "ContactForm",
+    "ContactGroups",
+    "GroupPeople",
+    "ContactTwins",
+    "PersonCard",
     "BesideCard",
+    "MailFiles",
+    "MailSaving",
     "AddAccount",
     "AccountPage",
     "FolderRoles",
+    "Rules",
+    "RuleEditor",
     "MessageSource",
     "Preferences",
     "PictureSenders",
@@ -133,9 +149,21 @@ const STAND_IN_SINGLETONS: [&str; 44] = [
     "Agenda",
     "AgendaDetails",
     "CalendarView",
+    "CalendarSearch",
     "CalendarDay",
     "CalendarDate",
+    "CalendarQuestion",
+    "EventForms",
+    "EventWindows",
+    "QuickEvent",
+    "CalendarTarget",
     "NextMeeting",
+    "SmallMonth",
+    "Calendars",
+    "CalendarSettings",
+    "CalendarZones",
+    "MeetingReminder",
+    "Reminders",
     "Notifications",
 ];
 
@@ -186,13 +214,25 @@ fn build_test_import_tree() -> io::Result<PathBuf> {
     qmldir.push_str("MailBody 1.0 qml/tests/mock/MailBody.qml\n");
     // The system's part of a window, which each has its own of.
     qmldir.push_str("WindowChrome 1.0 qml/tests/mock/WindowChrome.qml\n");
-    // The objects of a mail that is written, which `Main` makes for each.
+    // The objects of a mail that is written, and of an event, which `Main` makes for each.
     for name in [
+        "MailFilesList",
         "Draft",
         "Recipients",
         "Suggestions",
         "DraftFiles",
         "DraftNotes",
+        "DraftProtection",
+        "EventDetails",
+        "EventDraft",
+        "EventDraftFiles",
+        "EventRepeat",
+        "EventDay",
+        "EventZones",
+        "EventGuests",
+        "EventWords",
+        "EventSuggestions",
+        "FreeTimes",
     ] {
         writeln!(qmldir, "{name} 1.0 qml/tests/mock/{name}.qml")
             .expect("writing to a String cannot fail");
@@ -469,6 +509,15 @@ fn qml_type(cpp: &str) -> &'static str {
     }
 }
 
+/// A stand-in that is made of the agenda's has its members too.
+fn with_agenda(mut source: String) -> String {
+    if source.lines().any(|line| line == "Agenda {") {
+        let agenda = fs::read_to_string(app_dir().join("qml/tests/mock/Agenda.qml"));
+        source.push_str(&agenda.expect("the stand-in Agenda exists"));
+    }
+    source
+}
+
 /// The members a stand-in QML file declares at its top level: properties, signals and
 /// functions, with their types. The stand-in's own helpers for tests (`helpers`) are left out.
 fn stand_in_members(source: &str, helpers: &[&str]) -> BTreeSet<Member> {
@@ -594,7 +643,7 @@ const MAIN_WINDOW: [MainWindowObject; 5] = [
 ];
 
 /// What the stand-in `Reading` adds for the tests.
-const READING_HELPERS: [&str; 12] = [
+const READING_HELPERS: [&str; 18] = [
     "aloudText",
     "aloudPlace",
     "answersMore",
@@ -607,6 +656,12 @@ const READING_HELPERS: [&str; 12] = [
     "invited",
     "file",
     "fill",
+    "guarded",
+    "mark",
+    "line",
+    "act",
+    "said",
+    "closed",
 ];
 
 /// Every stand-in in `qml/tests/mock/` has exactly the real object's properties (with their
@@ -639,7 +694,19 @@ fn the_stand_ins_match_the_real_objects() {
             ],
             &[],
         ),
-        ("AccountPage", &["calls", "record", "row", "guess"], &[]),
+        (
+            "AccountPage",
+            &[
+                "calls",
+                "record",
+                "row",
+                "guess",
+                "gmail",
+                "allLabels",
+                "labelQuery",
+            ],
+            &[],
+        ),
         (
             "BesideCard",
             &["calls", "record", "show", "blank", "sentence"],
@@ -668,7 +735,19 @@ fn the_stand_ins_match_the_real_objects() {
             &[],
         ),
         ("BodyText", &["calls", "titles"], &[]),
-        ("Session", &["reset", "focusReports", "room"], &[]),
+        (
+            "Session",
+            &[
+                "reset",
+                "focusReports",
+                "room",
+                "placeTable",
+                "keyNumbers",
+                "heldNumbers",
+                "keysAt",
+            ],
+            &[],
+        ),
         (
             "SignIn",
             &[
@@ -728,7 +807,18 @@ fn the_stand_ins_match_the_real_objects() {
         .chain(daily)
         .chain(WRITING.map(|(name, helpers, ..)| (name, helpers, &[] as &[Member])))
         .chain(ACTING.map(|(name, helpers)| (name, helpers, &[] as &[Member])))
+        .chain(CONTACTS.map(|(name, helpers)| (name, helpers, &[] as &[Member])))
         .chain(SETTINGS.map(|(name, helpers, ..)| (name, helpers, &[] as &[Member])))
+        .chain(
+            // The others of the calendar do more than the real ones.
+            CALENDAR
+                .iter()
+                .filter(|(name, ..)| matches!(*name, "CalendarSearch" | "SharedCalendar"))
+                .map(|&(name, helpers, ..)| (name, helpers, &[] as &[Member])),
+        )
+        .chain(EVENT_FORM.map(|(name, helpers, ..)| (name, helpers, &[] as &[Member])))
+        .chain(KEYS.map(|(name, helpers, ..)| (name, helpers, &[] as &[Member])))
+        .chain(FILES.map(|(name, helpers, ..)| (name, helpers, &[] as &[Member])))
     {
         let real = qmltypes_members(&qmltypes, name);
         assert!(!real.is_empty(), "no members found for {name}");
@@ -742,7 +832,7 @@ fn the_stand_ins_match_the_real_objects() {
         if COUNTED.contains(&name) && !real.iter().any(|member| member.name == "count") {
             problems.push(format!("{name}: the real one has no `count`"));
         }
-        let mut stand_in = stand_in_members(&source, helpers);
+        let mut stand_in = stand_in_members(&with_agenda(source.clone()), helpers);
         stand_in.extend(inherited.iter().cloned());
         if source.lines().any(|line| line == "ListModel {") {
             // It has these itself; a real object that lacks them says nothing about the stand-in.
@@ -766,6 +856,57 @@ fn the_stand_ins_match_the_real_objects() {
     assert!(problems.is_empty(), "{}", problems.join("\n\n"));
 }
 
+/// The objects of §9.15, and what their stand-ins have for the tests.
+const CONTACTS: [(&str, &[&str]); 8] = [
+    (
+        "Contacts",
+        &[
+            "calls",
+            "record",
+            "row",
+            "letter",
+            "person",
+            "fill",
+            "page",
+            "stops",
+            "countMarked",
+        ],
+    ),
+    ("ContactsPane", &["calls", "record", "place", "fill"]),
+    (
+        "ContactDetails",
+        &[
+            "calls",
+            "record",
+            "field",
+            "tool",
+            "empty",
+            "showPerson",
+            "showGroup",
+            "showReadOnly",
+        ],
+    ),
+    (
+        "ContactForm",
+        &[
+            "calls",
+            "lastId",
+            "record",
+            "kinds",
+            "entry",
+            "mailKinds",
+            "phoneKinds",
+            "fillNew",
+            "fillEdit",
+            "listOf",
+        ],
+    ),
+    ("ContactGroups", &["calls", "record", "fill"]),
+    ("GroupPeople", &["calls", "record", "fill"]),
+    ("ContactTwins", &["calls", "record"]),
+    ("PersonCard", &["calls", "record", "part"]),
+];
+
 /// The objects of §9.6, and what their stand-ins have for the tests.
 const ACTING: [(&str, &[&str]); 8] = [
     ("MessageSource", &["calls"]),
@@ -787,13 +928,23 @@ const ACTING: [(&str, &[&str]); 8] = [
     (
         "FolderPicker",
         &[
-            "calls", "purpose", "query", "tree", "recent", "record", "row", "fill", "mark", "many",
+            "calls", "purpose", "query", "tree", "labels", "recent", "record", "row", "fill",
+            "mark", "many",
         ],
     ),
     (
         "CategoryPicker",
         &[
-            "calls", "query", "all", "selected", "record", "fill", "mark", "several",
+            "calls",
+            "query",
+            "all",
+            "selected",
+            "hiddenLabels",
+            "record",
+            "fill",
+            "mark",
+            "several",
+            "gmail",
         ],
     ),
     (
@@ -839,6 +990,7 @@ const ACTING: [(&str, &[&str]); 8] = [
             "pick",
             "sum",
             "start",
+            "startAt",
         ],
     ),
 ];
@@ -1098,7 +1250,7 @@ fn the_writing_contract_is_kept() {
 }
 
 /// The parts of §9.10, as in [`WRITING`].
-const DAILY: [(&str, &[&str], &str, &str); 6] = [
+const DAILY: [(&str, &[&str], &str, &str); 8] = [
     (
         "Agenda",
         &["calls", "record", "item", "fill", "fillNothing", "page"],
@@ -1113,10 +1265,12 @@ const DAILY: [(&str, &[&str], &str, &str); 6] = [
     ),
     (
         "NextMeeting",
-        &["calls", "record", "examples", "show"],
+        &["calls", "record", "examples", "show", "rung"],
         "",
         "",
     ),
+    ("MeetingReminder", &["calls", "next"], "", ""),
+    ("Reminders", &["calls", "record", "fill"], "", ""),
     ("Notifications", &["calls", "record"], "", ""),
     (
         "Search",
@@ -1145,6 +1299,9 @@ const DAILY: [(&str, &[&str], &str, &str); 6] = [
             "first",
             "last",
             "today",
+            "until",
+            "amongEvents",
+            "begin",
             "month",
             "monthNames",
             "dayNames",
@@ -1162,8 +1319,27 @@ const DAILY: [(&str, &[&str], &str, &str); 6] = [
 ];
 
 /// The parts of §9.14, as in [`WRITING`]. The stand-ins do what the core will answer for as well: the views are tested with it, and the
-/// application's have no way to it (`CalendarScreen.editable`).
-const CALENDAR: [(&str, &[&str], &str, &str); 3] = [
+/// application's have no way to it.
+const CALENDAR: [(&str, &[&str], &str, &str); 14] = [
+    (
+        "CalendarSearch",
+        &[
+            "calls",
+            "record",
+            "names",
+            "choices",
+            "find",
+            "findNothing",
+            // The agenda's, which the stand-in is made of.
+            "dateText",
+            "item",
+            "fill",
+            "fillNothing",
+            "page",
+        ],
+        "",
+        "",
+    ),
     (
         "CalendarView",
         &[
@@ -1195,34 +1371,6 @@ const CALENDAR: [(&str, &[&str], &str, &str); 3] = [
             "fillLoading",
             "fillCrowd",
             "fillClocksForward",
-            // Still to come from the core.
-            "weekNumbers",
-            "setWeekNumbers",
-            "dragging",
-            "dragDayText",
-            "dragTimeText",
-            "editRow",
-            "editText",
-            "editProblem",
-            "menu",
-            "lookRequested",
-            "targetRequested",
-            "quickRequested",
-            "openWindow",
-            "typeTitle",
-            "rename",
-            "acceptTitle",
-            "cancelTitle",
-            "deleteChosen",
-            "moveToCalendar",
-            "openMenu",
-            "runMenu",
-            "grab",
-            "dragTo",
-            "drop",
-            "putBack",
-            "dropOnCalendar",
-            "nudge",
         ],
         "",
         "",
@@ -1234,6 +1382,93 @@ const CALENDAR: [(&str, &[&str], &str, &str); 3] = [
         "",
     ),
     ("CalendarDate", &["calls", "record"], "", ""),
+    ("SmallMonth", &["calls", "record"], "", ""),
+    (
+        "Calendars",
+        &[
+            "calls", "record", "menuRow", "account", "calendar", "fill", "ask",
+        ],
+        "Views/CalendarRow.qml",
+        "",
+    ),
+    (
+        "SharedCalendar",
+        &[
+            "calls", "record", "people", "line", "show", "form", "waiting", "busy", "refused",
+        ],
+        "",
+        "",
+    ),
+    (
+        "CalendarQuestion",
+        &[
+            "calls",
+            "record",
+            "answer",
+            "clean",
+            "show",
+            "line",
+            "which",
+            "moved",
+            "cancel",
+            "again",
+            "losses",
+            "cancelAgain",
+            "who",
+            "since",
+            "goesWith",
+        ],
+        "",
+        "",
+    ),
+    (
+        "EventDetails",
+        &[
+            // The tests' own.
+            "calls",
+            "record",
+            "clean",
+            "show",
+            "person",
+            "standUp",
+            "invitation",
+            "invitationInFull",
+            "own",
+            "busy",
+            "cancelled",
+            "review",
+            "proposed",
+            "untold",
+            "letGo",
+            "gone",
+            "mailAll",
+            "moreIcon",
+            "windowIcon",
+            "file",
+        ],
+        "",
+        "",
+    ),
+    (
+        "EventWindows",
+        &["calls"],
+        "Views/EventDetailWindows.qml",
+        "delegate: EventWindow {",
+    ),
+    ("QuickEvent", &["calls", "record"], "", ""),
+    (
+        "CalendarTarget",
+        &["calls", "record"],
+        "Views/CalendarPicker.qml",
+        "delegate: Column {",
+    ),
+    ("CalendarSettings", &["calls", "record"], "", ""),
+    (
+        "CalendarZones",
+        &["calls", "record", "cities", "fill"],
+        "Views/RepliesZonePicker.qml",
+        "delegate: Column {",
+    ),
 ];
 
 #[test]
@@ -1262,7 +1497,118 @@ fn the_calendar_s_contract_is_kept() {
         .collect();
     assert_eq!(view, drawn, "the pieces: §9.14 (left), the views (right)");
     assert_eq!(view, bridge_roles("src/bridge/calendar.rs"));
+    // What was found stands in the agenda's rows, which read with a default what only a search has.
+    let source = read("qml/Views/AgendaRow.qml");
+    let mut drawn = required_properties(&source);
+    assert!(drawn.remove("index") && drawn.remove("model"));
+    drawn.extend(
+        source
+            .split(" model.")
+            .skip(1)
+            .filter_map(|rest| rest.split_once(" ?? "))
+            .map(|(name, _)| name.to_owned()),
+    );
+    let (_, found) = contract_of(section, "CalendarSearch");
+    assert_eq!(
+        found, drawn,
+        "what was found: §9.14 (left), the view (right)"
+    );
+    assert_eq!(found, bridge_roles("src/bridge/calendar_search.rs"));
+    // Whose calendar it could be stands in the rows of the suggestions, which read with a default what only some lists say.
+    let source = read("qml/Controls/Completion.qml");
+    let (_, person) = contract_of(section, "SharedCalendar");
+    for role in &person {
+        assert!(
+            source.contains(&format!("required property string {role}\n"))
+                || source.contains(&format!(" model.{role} ?? ")),
+            "Completion reads `{role}`"
+        );
+    }
+    assert_eq!(person, bridge_roles("src/bridge/shared_calendar.rs"));
     check_contract("9.14", &CALENDAR);
+}
+
+/// The parts of §9.14 in which an event is written, as in [`WRITING`].
+const EVENT_FORM: [(&str, &[&str], &str, &str); 10] = [
+    (
+        "EventForms",
+        &[],
+        "Views/EventFormWindows.qml",
+        "delegate: EventFormWindow {",
+    ),
+    (
+        "EventDraft",
+        &["calls", "record", "problem", "meeting", "warn"],
+        "",
+        "",
+    ),
+    (
+        "EventDraftFiles",
+        &["calls", "record", "file", "fill"],
+        "Controls/AttachmentCard.qml",
+        "Item {",
+    ),
+    ("EventRepeat", &["calls", "record", "every", "unit"], "", ""),
+    (
+        "EventDay",
+        &[
+            "calls",
+            "record",
+            "chosen",
+            "today",
+            "month",
+            "monthNames",
+            "dayNames",
+            "iso",
+            "parse",
+            "plus",
+            "spokenDay",
+            "build",
+            "pick",
+        ],
+        "",
+        "",
+    ),
+    (
+        "EventZones",
+        &["calls", "record", "cities", "fill"],
+        "Views/RepliesZonePicker.qml",
+        "delegate: Column {",
+    ),
+    (
+        "EventGuests",
+        &["calls", "record", "put", "fill"],
+        "Controls/RecipientChip.qml",
+        "T.Control {",
+    ),
+    ("EventWords", &["calls", "record"], "", ""),
+    (
+        "EventSuggestions",
+        &["calls", "record", "into", "people", "marks"],
+        "Controls/Completion.qml",
+        "id: person\n",
+    ),
+    (
+        "FreeTimes",
+        &[
+            "calls",
+            "record",
+            "anchor",
+            "before",
+            "clock",
+            "say",
+            "person",
+            "own",
+            "everybody",
+        ],
+        "",
+        "",
+    ),
+];
+
+#[test]
+fn the_contract_of_a_written_event_is_kept() {
+    check_contract("9.14", &EVENT_FORM);
 }
 
 #[test]
@@ -1271,7 +1617,21 @@ fn the_daily_contract_is_kept() {
 }
 
 /// The parts of §9.13, as in [`WRITING`].
-const SETTINGS: [(&str, &[&str], &str, &str); 12] = [
+const SETTINGS: [(&str, &[&str], &str, &str); 15] = [
+    (
+        "Rules",
+        &["calls", "record", "rule", "fill", "showNone"],
+        "Views/RulesRow.qml",
+        "Item {",
+    ),
+    (
+        "RuleEditor",
+        &[
+            "calls", "looks", "deeds", "record", "line", "deed", "put", "show",
+        ],
+        "",
+        "",
+    ),
     ("Preferences", &["calls", "record", "seen"], "", ""),
     (
         "PictureSenders",
@@ -1328,6 +1688,7 @@ const SETTINGS: [(&str, &[&str], &str, &str); 12] = [
     ),
     ("Notices", &["calls", "record"], "", ""),
     ("DraftNotes", &["calls"], "", ""),
+    ("DraftProtection", &["calls", "record", "say"], "", ""),
     (
         "OpenMessages",
         &["calls", "record"],
@@ -1336,9 +1697,90 @@ const SETTINGS: [(&str, &[&str], &str, &str); 12] = [
     ),
 ];
 
+/// The parts of §9.16, as in [`WRITING`].
+const FILES: [(&str, &[&str], &str, &str); 3] = [
+    (
+        "MailFiles",
+        &[
+            "calls",
+            "lists",
+            "meanings",
+            "note",
+            "faces",
+            "button",
+            "record",
+            "put",
+            "folderRows",
+            "labelRows",
+            "show",
+        ],
+        "",
+        "",
+    ),
+    ("MailFilesList", &["source", "kept", "fill"], "", ""),
+    (
+        "MailSaving",
+        &["calls", "record", "rows", "show", "noRoom"],
+        "",
+        "",
+    ),
+];
+
+#[test]
+fn the_contract_of_import_and_export_is_kept() {
+    check_contract("9.16", &FILES);
+    // One model has the rows of all lists: each view takes its part of them, and all of them are taken.
+    let views = ["FilesRow", "FilesFolders", "FilesLabels", "FilesLosses"];
+    let taken: BTreeSet<String> = views
+        .iter()
+        .flat_map(|view| {
+            let source = fs::read_to_string(app_dir().join(format!("qml/Views/{view}.qml")))
+                .expect("the view exists");
+            let rows: Vec<String> = source
+                .lines()
+                .map(str::trim)
+                .filter_map(|line| line.strip_prefix("required property "))
+                .filter_map(|rest| rest.split_whitespace().nth(1))
+                .map(str::to_owned)
+                .collect();
+            rows
+        })
+        .filter(|name| name != "index" && name != "files")
+        .collect();
+    assert_eq!(taken, bridge_roles("src/bridge/mail_files.rs"));
+}
+
 /// The models of a draft whose `count` the views read. Every `ListModel` has one, a real model only what
 /// it was given.
-const COUNTED: [&str; 2] = ["Recipients", "DraftFiles"];
+const COUNTED: [&str; 5] = [
+    "Recipients",
+    "EventGuests",
+    "EventDraftFiles",
+    "DraftFiles",
+    "MailFilesList",
+];
+
+/// The objects of §9.18.
+const KEYS: [(&str, &[&str], &str, &str); 3] = [
+    (
+        "KeyPage",
+        &["calls", "record", "groups", "line", "show"],
+        "",
+        "",
+    ),
+    ("KeySearch", &["calls", "record"], "", ""),
+    (
+        "PeopleKeys",
+        &["calls", "record", "fill", "showStep"],
+        "Views/SettingsPeople.qml",
+        "delegate: Item {",
+    ),
+];
+
+#[test]
+fn the_contract_of_keys_is_kept() {
+    check_contract("9.18", &KEYS);
+}
 
 #[test]
 fn the_m7_contract_is_kept() {
@@ -1357,15 +1799,17 @@ fn check_contract(number: &str, parts: &[(&str, &[&str], &str, &str)]) {
     let read = |path: String| fs::read_to_string(app_dir().join(path)).expect("the file exists");
     for (name, helpers, view, part) in parts {
         let (members, roles) = contract_of(section, name);
-        let mut stand_in: BTreeSet<(String, usize)> =
-            stand_in_members(&read(format!("qml/tests/mock/{name}.qml")), helpers)
-                .into_iter()
-                .map(|member| match member.kind {
-                    "Property" => (member.name, 0),
-                    _ => (member.name, 1 + member.parameters.len()),
-                })
-                .collect();
-        if *name == "Suggestions" {
+        let mut stand_in: BTreeSet<(String, usize)> = stand_in_members(
+            &with_agenda(read(format!("qml/tests/mock/{name}.qml"))),
+            helpers,
+        )
+        .into_iter()
+        .map(|member| match member.kind {
+            "Property" => (member.name, 0),
+            _ => (member.name, 1 + member.parameters.len()),
+        })
+        .collect();
+        if matches!(*name, "Suggestions" | "EventSuggestions" | "SharedCalendar") {
             // The stand-in is a ListModel, which has it already.
             stand_in.insert(("clear".to_owned(), 1));
         }
@@ -1379,8 +1823,12 @@ fn check_contract(number: &str, parts: &[(&str, &[&str], &str, &str)]) {
             "{name}: §{number} (left), the stand-in (right)"
         );
         if view.is_empty() {
-            // The pieces of the calendar are drawn by two views, which its own test puts together.
-            let is_checked = matches!(*name, "CalendarView" | "CalendarDay");
+            // The pieces of the calendar are drawn by two views, what was found by the agenda's, and the people under the field by a list
+            // that others fill too: tests of their own look at them.
+            let is_checked = matches!(
+                *name,
+                "CalendarView" | "CalendarDay" | "CalendarSearch" | "SharedCalendar"
+            );
             assert!(roles.is_empty() || is_checked, "{name} has no rows");
             continue;
         }
@@ -1492,6 +1940,10 @@ const ACCENT_FILLED: &[(&str, &str)] = &[
     (
         "qml/Views/SettingsDialog.qml",
         "the bar of the section one is in",
+    ),
+    (
+        "qml/Views/SettingsRules.qml",
+        "the line where a dragged rule lands",
     ),
     (
         "qml/Views/SettingsLicences.qml",
@@ -2260,7 +2712,7 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
 /// understand; this catches a table it never reached. A table that grows changes its count here.
 const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
     ("2.1", 72),
-    ("2.4", 26),
+    ("2.4", 28),
     ("2.5", 17),
     ("2.6", 10),
     ("2.7", 113),
@@ -2269,8 +2721,9 @@ const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
     ("2.12", 130),
     ("2.13", 83),
     ("2.14", 14),
-    ("2.15", 54),
-    ("2.16", 74),
+    ("2.15", 55),
+    ("2.15a", 8),
+    ("2.16", 90),
 ];
 
 #[test]

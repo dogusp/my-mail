@@ -217,7 +217,7 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 24] = [
+const ROLES: [&str; 26] = [
     "loaded",
     "kind",
     "heading",
@@ -242,6 +242,8 @@ const ROLES: [&str; 24] = [
     "selected",
     "spokenName",
     "hereText",
+    "locked",
+    "sealed",
 ];
 const FIRST_ROLE: i32 = 256;
 
@@ -739,6 +741,8 @@ impl qobject::Search {
             21 => QVariant::from(&(index.row() == self.current_row)),
             22 => text(&shown.spoken_name),
             23 => text(if shown.here { HERE } else { "" }),
+            24 => QVariant::from(&shown.locked),
+            25 => QVariant::from(&shown.sealed),
             _ => QVariant::default(),
         }
     }

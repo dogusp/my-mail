@@ -1,10 +1,11 @@
 //! What a certificate says its key is for (RFC 8550, section 4.4).
 
 use crate::Refused;
-use crate::der::{BITS, OCTETS, OID, Reader, SEQUENCE};
+use crate::der::{BITS, BOOLEAN, OCTETS, OID, Reader, SEQUENCE};
 use crate::owner::extensions;
 
 const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const EXTENDED_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
 const ANY: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
 const MAIL: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04];
@@ -12,6 +13,7 @@ const MAIL: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04];
 const SIGNS: u8 = 0x80 | 0x40;
 const WRAPS_KEYS: u8 = 0x20;
 const AGREES_ON_KEYS: u8 = 0x08;
+const SIGNS_CERTIFICATES: u8 = 0x04;
 
 /// What the key of a certificate may be used for. Where a certificate says nothing, everything is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +21,8 @@ pub struct Purposes {
     /// The first byte of its key usage.
     bits: u8,
     mail: bool,
+    /// Whether it says that it is one of those that make certificates.
+    makes_others: bool,
 }
 
 impl Purposes {
@@ -46,6 +50,13 @@ impl Purposes {
         self.bits & AGREES_ON_KEYS != 0
     }
 
+    /// Whether its owner may make certificates for others (RFC 5280, sections 4.2.1.3 and 4.2.1.9). **Here saying nothing means no:**
+    /// a person's own certificate says nothing, and so do the very old ones that nobody should trust any more.
+    #[must_use]
+    pub fn vouches_for_others(self) -> bool {
+        self.makes_others && self.bits & SIGNS_CERTIFICATES != 0
+    }
+
     /// Reads them from a certificate (DER).
     ///
     /// # Errors
@@ -54,6 +65,7 @@ impl Purposes {
         let mut found = Self {
             bits: 0xff,
             mail: true,
+            makes_others: false,
         };
         for (name, value) in extensions(certificate)? {
             let mut value = Reader::new(value);
@@ -70,6 +82,15 @@ impl Purposes {
                         mail |= one.is(OID) && [ANY, MAIL].contains(&one.body);
                     }
                     found.mail &= mail;
+                }
+                CONSTRAINTS => {
+                    let mut parts = value.expect(SEQUENCE)?.inside();
+                    let says = parts.maybe(BOOLEAN)?;
+                    found.makes_others = match says.map(|says| says.body) {
+                        None | Some([0]) => false,
+                        Some([_]) => true,
+                        Some(_) => return Err(Refused::Damaged),
+                    };
                 }
                 _ => continue,
             }

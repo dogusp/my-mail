@@ -80,7 +80,17 @@ impl Desk {
         let pixels = read.join().unwrap();
         let line = usize::try_from(width).unwrap() * 4;
         let lines = pixels.chunks_exact(usize::try_from(stride).unwrap());
-        let pixels = lines.flat_map(|pixels| &pixels[..line]).copied().collect();
+        let mut pixels: Vec<u8> = lines.flat_map(|pixels| &pixels[..line]).copied().collect();
+        // The numbers of Qt's `QImage::Format`: 32 bits with blue first in memory, or with red first.
+        match of("format") {
+            4..=6 => {}
+            16..=18 => {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+            }
+            other => panic!("KWin sends its picture in the format {other}"),
+        }
         (width, height, pixels)
     }
 }

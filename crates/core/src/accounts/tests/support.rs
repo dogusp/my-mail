@@ -16,9 +16,12 @@ use my_mail_auth::{
 };
 use my_mail_model::{
     Account, AccountId, Capabilities, DavServers, DisplayName, Identity, IdentityKey, MailServers,
-    NewAccount, Permissions, SentCopy,
+    NewAccount, Permissions, SentCopy, ServerId,
 };
-use my_mail_store::{DavDeclined, NotOnServer, SentCopies, Store, StoreError};
+use my_mail_store::{
+    DavDeclined, NotOnServer, OwnClient, OwnClientNeeds, OwnClientResult, SentCopies, Store,
+    StoreError,
+};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -550,6 +553,8 @@ pub(crate) struct FakeVault {
     /// What the user does with the next windows that ask to unlock it: opens it, or closes the window.
     answers: Mutex<VecDeque<bool>>,
     windows: AtomicUsize,
+    /// It is locked only as the system asks first about a new version.
+    is_new_version: AtomicBool,
     /// It says "saved" and keeps nothing.
     forgets: AtomicBool,
 }
@@ -584,6 +589,12 @@ impl FakeVault {
     /// The keyring is locked, opened or gone, as if somebody else did it.
     pub(crate) fn set_door(&self, door: Door) {
         *self.door.lock().unwrap() = door;
+    }
+
+    /// my-mail was updated, and the system would ask about that.
+    pub(crate) fn was_updated(&self) {
+        self.is_new_version.store(true, Ordering::SeqCst);
+        self.set_door(Door::Locked);
     }
 
     /// The user opens the keyring in the next window (`true`), or closes that window.
@@ -809,12 +820,18 @@ impl Vault for FakeVault {
         }
     }
 
+    fn asks_about_new_version(&self) -> impl Future<Output = bool> + Send {
+        let is_locked = *self.door.lock().unwrap() == Door::Locked;
+        std::future::ready(is_locked && self.is_new_version.load(Ordering::SeqCst))
+    }
+
     async fn unlock(&self) -> Result<(), CredentialStoreError> {
         self.check().await.or_else(|error| match error {
             CredentialStoreError::Locked => {
                 self.windows.fetch_add(1, Ordering::SeqCst);
                 let answer = self.answers.lock().unwrap().pop_front();
                 if answer == Some(true) {
+                    self.is_new_version.store(false, Ordering::SeqCst);
                     self.set_door(Door::Open);
                     Ok(())
                 } else {
@@ -841,10 +858,13 @@ pub(super) enum Call {
     Remove,
     MailServers,
     ChangeServers,
+    OwnClientNeeds,
+    UseOwnClient,
     NoteEntry,
     EntriesToRemove,
     EntryRemoved,
     DavServers,
+    StarsHere,
     SetDavServers,
     SetGranted,
     NotOnServer,
@@ -874,6 +894,11 @@ impl FaultyRecords {
             gate: Arc::default(),
             anyway: Arc::default(),
         }
+    }
+
+    /// The database itself, for what reads it beside the manager.
+    pub(super) const fn store(&self) -> &Store {
+        &self.store
     }
 
     /// The next change of servers waits until the returned sender is used (or dropped).
@@ -968,6 +993,32 @@ impl Records for FaultyRecords {
         Records::change_servers(&self.store, id, mail, dav, anyway).await
     }
 
+    async fn folder_addresses(
+        &self,
+        id: AccountId,
+    ) -> Result<HashMap<ServerId, String>, StoreError> {
+        self.store.folder_addresses(id).await
+    }
+
+    async fn own_client_needs(&self, id: AccountId) -> Result<OwnClientNeeds, StoreError> {
+        self.check(Call::OwnClientNeeds)?;
+        self.store.own_client_needs(id).await
+    }
+
+    async fn use_own_client(
+        &self,
+        id: AccountId,
+        with: OwnClient,
+    ) -> Result<OwnClientResult, StoreError> {
+        self.anyway.lock().unwrap().push(false);
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
+        self.check(Call::UseOwnClient)?;
+        Records::use_own_client(&self.store, id, with).await
+    }
+
     async fn note_entry(&self, entry: Identity) -> Result<(), StoreError> {
         self.check(Call::NoteEntry)?;
         self.store.note_entry_to_remove(entry).await
@@ -986,6 +1037,11 @@ impl Records for FaultyRecords {
     async fn dav_servers(&self, id: AccountId) -> Result<DavServers, StoreError> {
         self.check(Call::DavServers)?;
         self.store.dav_servers(id).await
+    }
+
+    async fn stars_here(&self, id: AccountId) -> Result<u32, StoreError> {
+        self.check(Call::StarsHere)?;
+        self.store.stars_here(id).await
     }
 
     async fn set_dav_servers(&self, id: AccountId, servers: DavServers) -> Result<(), StoreError> {
@@ -1237,7 +1293,7 @@ impl Bench {
     /// The next event, which must be a sign-in state.
     pub(super) async fn state(&mut self) -> SignInState {
         match self.next().await {
-            Event::SignIn(state) => state,
+            Event::SignIn { state, .. } => state,
             other => panic!("expected a sign-in state, got {other:?}"),
         }
     }
@@ -1285,6 +1341,7 @@ impl Bench {
         let before = self.status.get().accounts;
         self.platform.signs_in(person);
         self.send(Command::StartSignIn {
+            attempt: crate::SignInAttempt::default(),
             target: crate::SignInTarget::Ours,
             window: ParentWindow::none(),
         });

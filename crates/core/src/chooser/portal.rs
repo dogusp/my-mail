@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
-use super::{Chosen, FileChoice, title};
+use super::{Chosen, FileChoice, OLD_MAIL, endings, title};
 use crate::accounts::portal::{Asking, BrowserError};
 use crate::accounts::{Bus, ParentWindow};
 
@@ -39,11 +39,15 @@ pub(crate) async fn choose(bus: &Bus, choice: &FileChoice, window: &ParentWindow
         Ok(results) => {
             let mut paths = paths_of(&results);
             let chosen = match choice {
-                FileChoice::Open { .. } if !paths.is_empty() => Some(Chosen::Files(paths)),
-                FileChoice::Open { .. } => None,
-                FileChoice::SaveAs(_) | FileChoice::SaveIn | FileChoice::GoogleClient => {
-                    paths.drain(..).next().map(Chosen::Path)
+                FileChoice::Open { .. } | FileChoice::OldMail => {
+                    (!paths.is_empty()).then_some(Chosen::Files(paths))
                 }
+                FileChoice::SaveAs(_)
+                | FileChoice::SaveIn
+                | FileChoice::Key { .. }
+                | FileChoice::GoogleClient
+                | FileChoice::OldMailFolder
+                | FileChoice::MailFolder => paths.drain(..).next().map(Chosen::Path),
             };
             chosen.unwrap_or_else(|| {
                 tracing::warn!("the file chooser named no file on this computer");
@@ -67,8 +71,12 @@ async fn ask(
     let portal = FileChooserProxy::new(&asking.connection).await?;
     let accept = match choice {
         FileChoice::Open { .. } => "Attach",
-        FileChoice::GoogleClient => "Choose",
+        FileChoice::Key { .. } => "Open",
         FileChoice::SaveAs(_) | FileChoice::SaveIn => "Save",
+        FileChoice::GoogleClient
+        | FileChoice::OldMail
+        | FileChoice::OldMailFolder
+        | FileChoice::MailFolder => "Choose",
     };
     let mut options = HashMap::from([asking.token(), ("accept_label", Variant::from(accept))]);
     let handle = match choice {
@@ -78,8 +86,21 @@ async fn ask(
                 .save_file(window.as_str(), title(choice), options)
                 .await?
         }
-        FileChoice::SaveIn => {
+        FileChoice::SaveIn | FileChoice::OldMailFolder | FileChoice::MailFolder => {
             options.insert("directory", Variant::from(true));
+            portal
+                .open_file(window.as_str(), title(choice), options)
+                .await?
+        }
+        FileChoice::Key { own } => {
+            // Patterns, as not every system knows the kinds of these files. Capitals too: the pattern is taken by the letter.
+            let both = |ending: &str| {
+                let patterns = [ending.to_owned(), ending.to_uppercase()];
+                patterns.map(|ending| (0, format!("*.{ending}")))
+            };
+            let types: Vec<(u32, String)> = endings(*own).into_iter().flat_map(both).collect();
+            let filters = vec![("Keys and certificates".to_owned(), types)];
+            options.insert("filters", Variant::from(filters));
             portal
                 .open_file(window.as_str(), title(choice), options)
                 .await?
@@ -104,8 +125,30 @@ async fn ask(
                 .open_file(window.as_str(), title(choice), options)
                 .await?
         }
+        FileChoice::OldMail => {
+            options.insert("multiple", Variant::from(true));
+            let names: Vec<(u32, String)> =
+                OLD_MAIL.iter().map(|ending| (0, ends_in(ending))).collect();
+            let filters = vec![
+                ("Mail files".to_owned(), names),
+                ("All files".to_owned(), vec![(0, "*".to_owned())]),
+            ];
+            options.insert("filters", Variant::from(filters));
+            portal
+                .open_file(window.as_str(), title(choice), options)
+                .await?
+        }
     };
     asking.answer(handle).await
+}
+
+/// A pattern for the names that end in `ending`, large or small letters: a portal tells them apart.
+fn ends_in(ending: &str) -> String {
+    let letters = ending.chars().map(|letter| {
+        let (small, large) = (letter.to_ascii_lowercase(), letter.to_ascii_uppercase());
+        format!("[{small}{large}]")
+    });
+    format!("*.{}", letters.collect::<String>())
 }
 
 /// The kinds of picture a text can show.
@@ -275,9 +318,35 @@ mod tests {
                 Chosen::Cancelled,
             ),
             (
+                FileChoice::Key { own: true },
+                (0, vec!["file:///home/someone/alex%20key.asc"]),
+                path("/home/someone/alex key.asc"),
+            ),
+            (
+                FileChoice::Key { own: false },
+                (1, Vec::new()),
+                Chosen::Cancelled,
+            ),
+            (
                 FileChoice::GoogleClient,
                 (0, vec!["file:///home/someone/client.json"]),
                 path("/home/someone/client.json"),
+            ),
+            (
+                FileChoice::OldMail,
+                (0, vec!["file:///home/someone/old.pst", "file:///tmp/Inbox"]),
+                Chosen::Files(vec!["/home/someone/old.pst".into(), "/tmp/Inbox".into()]),
+            ),
+            (FileChoice::OldMail, (0, Vec::new()), Chosen::Failed),
+            (
+                FileChoice::OldMailFolder,
+                (0, vec!["file:///tmp/Mail"]),
+                path("/tmp/Mail"),
+            ),
+            (
+                FileChoice::MailFolder,
+                (0, vec!["file:///home/someone/Documents"]),
+                path("/home/someone/Documents"),
             ),
             // Nothing that can be written to.
             (plan(), (0, Vec::new()), Chosen::Failed),
@@ -291,11 +360,21 @@ mod tests {
             let window = "x11:1a".to_owned();
             let expected = match choice {
                 FileChoice::SaveAs(name) => ("save", window, Some(name.as_str().to_owned()), false),
-                FileChoice::SaveIn => ("open", window, None, true),
-                FileChoice::Open { .. } | FileChoice::GoogleClient => ("open", window, None, false),
+                FileChoice::SaveIn | FileChoice::OldMailFolder | FileChoice::MailFolder => {
+                    ("open", window, None, true)
+                }
+                FileChoice::Open { .. }
+                | FileChoice::Key { .. }
+                | FileChoice::GoogleClient
+                | FileChoice::OldMail => ("open", window, None, false),
             };
             assert_eq!(*asked.lock().unwrap(), [expected]);
         }
+    }
+
+    #[test]
+    fn endings_are_found_in_large_and_small_letters() {
+        assert_eq!(ends_in("pst"), "*.[pP][sS][tT]");
     }
 
     #[tokio::test]

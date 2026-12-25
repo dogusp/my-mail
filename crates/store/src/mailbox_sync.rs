@@ -19,6 +19,7 @@ use my_mail_model::{
 };
 use rusqlite::{Connection, params};
 
+use crate::actions::labels::Labels;
 use crate::actions::{self, deletions, overlay, pace};
 use crate::db::Db;
 use crate::messages::{self, At, AtServer, Written};
@@ -170,7 +171,7 @@ impl Page<'_> {
     fn write(
         &mut self,
         message: &RemoteMessage,
-        internet_id: Option<&InternetId>,
+        internet_id: Option<InternetId>,
         folder: Option<Folder>,
         places: Option<Places>,
     ) -> Result<(), StoreError> {
@@ -183,7 +184,10 @@ impl Page<'_> {
             folder: &folder,
             places,
         };
-        match messages::write_whole(db, &self.key, at, message, internet_id, pass)? {
+        let names = internet_id.into();
+        let (written, joined) = messages::write_whole(db, &self.key, at, message, &names, pass)?;
+        self.touched.extend(joined);
+        match written {
             Written::Added(id) => {
                 self.applied.added.push(id);
                 self.touch(id.raw())?;
@@ -232,6 +236,29 @@ impl Page<'_> {
         )
     }
 
+    /// The lists have message `server_id` in `places`. From before places were noted only the folder is known that shows it: when those would be
+    /// shown there too, they are the message's, and the server need not be asked for a whole mailbox.
+    fn place(&self, server_id: &ServerId, places: Places) -> Result<(), StoreError> {
+        let Some(id) = self.find(server_id)? else {
+            return Ok(());
+        };
+        let Some(mut state) =
+            overlay::at_server(self.db, id)?.filter(|state| state.labels.is_none())
+        else {
+            return Ok(());
+        };
+        let labels = Labels::of(self.db, &self.key, Some(places))?;
+        if state.folder.is_none() || labels.and_then(|labels| labels.folder()) != state.folder {
+            return Ok(());
+        }
+        state.labels = labels;
+        let Some(before) = overlay::shown(self.db, id)? else {
+            return Ok(());
+        };
+        let then = overlay::heard(self.db, id, &state)?;
+        overlay::show(self.db, id, &before, &then)
+    }
+
     /// What a page says of the marks of message `server_id`: `change` makes what it has now of what it had, or `None` when that cannot be
     /// said, and then the server is asked.
     fn mark_as(
@@ -276,7 +303,7 @@ impl Page<'_> {
                     // Only all of it makes up for what could not be had.
                     self.forget_missing(&message.server_id)?;
                 }
-                self.write(&message, internet_id.as_ref(), folder, place.places())?;
+                self.write(&message, internet_id, folder, place.places())?;
             }
             MailboxChange::Update {
                 server_id,
@@ -295,6 +322,7 @@ impl Page<'_> {
                 })?;
             }
             MailboxChange::Listed { server_id, marks } => {
+                self.place(&server_id, marks.places)?;
                 let mut may_have_lost = false;
                 self.mark_as(&server_id, |had| {
                     may_have_lost = !marks.has_all(had);
@@ -317,7 +345,7 @@ impl Page<'_> {
             }
             MailboxChange::Remove(server_id) => {
                 self.forget_missing(&server_id)?;
-                deletions::end(self.db, &self.key, server_id.as_str(), None)?;
+                deletions::left(self.db, &self.key, server_id.as_str())?;
                 if let Some(id) = self.find(&server_id)? {
                     self.touch(id)?;
                     self.applied.removed.extend(messages::delete(self.db, id)?);

@@ -342,8 +342,15 @@ pub(crate) struct RemoteCalendarForm {
     #[serde(with = "colour")]
     colour: Option<Rgb>,
     is_main: bool,
+    /// Older records don't say it: until the list is read again, none of their reminders is lost.
+    #[serde(default = "yes")]
+    is_own: bool,
     #[serde(with = "RightsForm")]
     rights: CalendarRights,
+}
+
+const fn yes() -> bool {
+    true
 }
 
 /// A colour, as its three numbers.
@@ -402,9 +409,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        Changeable, Description, EventDraft, EventKind, EventSeen, EventWish, EventWork, Invited,
-        Invitee, MeetingService, Online, Reminder, ReminderAt, Reminders, RepeatEnd, RepeatOn,
-        RepeatRule, Repeats, Reply, Telling, TellingChoice, WhichWeek,
+        ActsFor, CameByMail, Changeable, CutPart, Description, EventDraft, EventKind, EventSeen,
+        EventWish, EventWork, FilesWish, Invited, Invitee, LostChange, MeetingService,
+        NewEventFile, Online, Reminder, ReminderAt, Reminders, RepeatEnd, RepeatOn, RepeatRule,
+        Repeats, Reply, SeenFile, TakenBy, Telling, TellingChoice, WhichWeek, WholeLosses,
     };
 
     fn at(millis: i64) -> Timestamp {
@@ -504,6 +512,23 @@ mod tests {
             categories: Some(Vec::new()),
             reminder: Some(None),
             online: Some(false),
+            files: Some(FilesWish {
+                add: vec![NewEventFile {
+                    copy: "file-1-2-3".to_owned(),
+                    name: "Plan.pdf".to_owned(),
+                    size: 7,
+                    sha256: [9; 32],
+                }],
+                remove: vec!["FAKE-2".parse().unwrap()],
+                seen_at: Some(OccurrenceKey::at(at(1_000)).unwrap()),
+                known: vec![SeenFile {
+                    id: "FAKE-2".parse().unwrap(),
+                    name: "Old.pdf".to_owned(),
+                    size: Some(9),
+                    place: 1,
+                    of: 2,
+                }],
+            }),
         }
     }
 
@@ -523,10 +548,12 @@ mod tests {
             EventWork::Change {
                 seen: seen.clone(),
                 wish: Box::new(wish()),
+                loses: Box::default(),
             },
             EventWork::Change {
                 seen: seen.clone(),
                 wish: Box::default(),
+                loses: Box::default(),
             },
             EventWork::Answer {
                 seen: seen.clone(),
@@ -545,7 +572,43 @@ mod tests {
                 wish: Box::new(wish()),
                 key: NewItemKey::random(at(8)),
             },
-            EventWork::End { seen },
+            EventWork::End { seen: seen.clone() },
+            EventWork::Take {
+                seen: Some(seen),
+                key: NewItemKey::random(at(9)),
+                came: Box::new(CameByMail {
+                    text: "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nEND:VCALENDAR\r\n".to_owned(),
+                    delegates: vec![ActsFor {
+                        who: "sam@example.org".parse().unwrap(),
+                        them: "priya@example.org".parse().unwrap(),
+                    }],
+                }),
+                from: "sam@example.org".parse().unwrap(),
+                is_checked: true,
+                by: TakenBy::Itself,
+                answer: None,
+                shown: None,
+            },
+            EventWork::Take {
+                seen: None,
+                key: NewItemKey::random(at(10)),
+                came: Box::new(CameByMail {
+                    text: "BEGIN:VCALENDAR\r\n".to_owned(),
+                    delegates: Vec::new(),
+                }),
+                from: "priya@example.org".parse().unwrap(),
+                is_checked: false,
+                by: TakenBy::User,
+                answer: Some(Reply {
+                    answer: Answer::Tentative,
+                    note: String::new(),
+                    proposes: None,
+                }),
+                shown: Some(Box::new(EventDraft {
+                    time: time(),
+                    says: wish(),
+                })),
+            },
         ];
         let tellings = [
             Telling::People,
@@ -555,6 +618,8 @@ mod tests {
             Telling::People,
             Telling::People,
             Telling::Nobody,
+            Telling::ByServerOnly,
+            Telling::People,
         ];
         works
             .into_iter()
@@ -568,6 +633,51 @@ mod tests {
             .collect()
     }
 
+    /// What waited before a change could say what it takes is read as one that takes nothing, and is asked about when it does.
+    #[test]
+    fn what_a_change_takes_is_stored_only_when_it_takes_something() {
+        let call = |loses| EventCall {
+            calendar: "c-main".parse().unwrap(),
+            work: EventWork::Change {
+                seen: EventSeen {
+                    id: "FAKE-1".parse().unwrap(),
+                    occurrence: None,
+                },
+                wish: Box::new(wish()),
+                loses: Box::new(loses),
+            },
+            telling: Telling::People,
+            at: at(11),
+        };
+        let nothing = call(WholeLosses::default());
+        let text = nothing.to_stored().unwrap();
+        assert!(!text.contains("loses"), "{text}");
+        assert_eq!(EventCall::from_stored(&text), Ok(nothing));
+        let something = call(WholeLosses {
+            changed: vec![LostChange {
+                key: OccurrenceKey::at(at(1_000)).unwrap(),
+                parts: vec![CutPart::Title, CutPart::Time],
+                invited: vec![who()],
+                answers: 1,
+                other: vec!["sensitivity".to_owned()],
+            }],
+            called_off: vec![OccurrenceKey::at(at(2_000)).unwrap()],
+        });
+        let text = something.to_stored().unwrap();
+        assert_eq!(EventCall::from_stored(&text), Ok(something));
+    }
+
+    #[test]
+    fn a_wish_of_before_there_were_files_wishes_nothing_about_them() {
+        let plain = EventWish {
+            files: None,
+            ..wish()
+        };
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("files"), "{text}");
+        assert_eq!(serde_json::from_str::<EventWish>(&text).unwrap(), plain);
+    }
+
     #[test]
     fn everything_comes_back_as_it_was() {
         for call in calls() {
@@ -575,7 +685,14 @@ mod tests {
             assert_eq!(EventCall::from_stored(&text), Ok(call.clone()));
             assert_eq!(
                 call.work.seen().is_none(),
-                matches!(call.work, EventWork::Create { .. })
+                matches!(
+                    call.work,
+                    EventWork::Create { .. } | EventWork::Take { seen: None, .. }
+                )
+            );
+            assert_eq!(
+                call.work.is_by_itself(),
+                matches!(call.work, EventWork::Take { answer: None, .. })
             );
         }
         let mut other = record();
@@ -593,6 +710,7 @@ mod tests {
                 name: "Work".to_owned(),
                 colour: Some(Rgb([1, 2, 255])),
                 is_main: true,
+                is_own: false,
                 rights: CalendarRights {
                     see_details: true,
                     change: true,
@@ -607,7 +725,17 @@ mod tests {
             makes_links: Some(MeetingService::Teams),
         };
         let text = calendar.to_stored().unwrap();
-        assert_eq!(CalendarRecord::from_stored(&text), Ok(calendar));
+        assert_eq!(CalendarRecord::from_stored(&text), Ok(calendar.clone()));
+        // One of before it was noted whose it is.
+        let older = text.replace("\"is_own\":false,", "");
+        assert_ne!(older, text);
+        let older = CalendarRecord::from_stored(&older).unwrap();
+        assert!(older.calendar.is_own);
+        let as_now = RemoteCalendar {
+            is_own: false,
+            ..older.calendar
+        };
+        assert_eq!(as_now, calendar.calendar);
     }
 
     #[test]

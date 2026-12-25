@@ -112,7 +112,7 @@ impl BringsTexts for ItemOutcome {
             Self::Event(EventOutcome::Done(saved) | EventOutcome::Cut { saved, .. }) => {
                 of_news(&mut saved.news).collect()
             }
-            Self::Event(EventOutcome::ChangedElsewhere(news))
+            Self::Event(EventOutcome::ChangedElsewhere(news) | EventOutcome::WouldLose(news))
             | Self::Move(MoveOutcome::ChangedElsewhere(news)) => of_news(news).collect(),
             Self::Move(MoveOutcome::GoesOn(kept)) => vec![kept],
             Self::Move(MoveOutcome::Done(moved)) => {
@@ -364,9 +364,17 @@ fn forget_file(db: Db<'_>, hash: Hash) -> Result<(), StoreError> {
         "UPDATE contact_texts SET kept_file = NULL, print = zeroblob(32) WHERE kept_file = ?1",
         [hash.0],
     )?;
+    // Taking it out again goes by what is known of it then.
+    db.run(
+        "UPDATE import_made SET kept_file = NULL WHERE kept_file = ?1",
+        [hash.0],
+    )?;
     for (change, shown) in lost {
         forget_words(db, change.id, shown)?;
-        if change.has_begun && matches!(change.state, ItemState::Ready | ItemState::Asked) {
+        // What an import brought is not taken out by what is there now: somebody can have changed it since.
+        if crate::imports::things::is_removal(db, change.id)?
+            || change.has_begun && matches!(change.state, ItemState::Ready | ItemState::Asked)
+        {
             lose(db, &change)?;
         } else {
             // One that stopped has had its answer. What is tried or decided after it goes by what is read now.

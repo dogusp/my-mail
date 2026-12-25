@@ -4,7 +4,7 @@
 //! on from there. A request that reads is dropped when the engine stops or the network changes; one that writes is not: it is given a
 //! few seconds, and what is not known by then is asked again after the next start.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,8 @@ use super::counting::count;
 use super::ending::{
     Ending, Fault, LOSES_SOMETHING, Pace, WHOLE_SERIES, ending, fault, has_to_be_read, problem,
 };
+use super::files;
+use super::mails::GuestMails;
 use super::plan::{CalendarStatus, Changed, Done, Job, Listed, Plan, Turn};
 use super::{CalendarConfig, CalendarNotice};
 use crate::agenda::Now;
@@ -78,6 +80,8 @@ pub struct CalendarParts<M, G> {
     pub calendars: Calendars<M, G>,
     /// The others.
     pub others: Arc<dyn OtherAccounts<M, G>>,
+    /// Who writes to guests the server doesn't tell.
+    pub mails: Arc<dyn GuestMails>,
     /// Where everything is kept.
     pub store: Store,
     /// Whether the computer is online.
@@ -199,6 +203,7 @@ async fn run<M, G>(
         account,
         calendars,
         others,
+        mails,
         store,
         mut network,
         notices,
@@ -224,6 +229,7 @@ async fn run<M, G>(
         account,
         calendars,
         others,
+        mails,
         store,
         notices: notices.clone(),
         config,
@@ -234,6 +240,7 @@ async fn run<M, G>(
         windows: HashMap::new(),
         rounds: HashMap::new(),
         missed: HashMap::new(),
+        closed: BTreeSet::new(),
         tries: HashMap::new(),
         at_rest: AtRest::default(),
         passed_over: HashMap::new(),
@@ -468,6 +475,19 @@ impl Round {
     }
 }
 
+/// Whether this, said of a colleague's calendar, is about that calendar: whose it is lets nobody look into it any more, or the
+/// permission for it was taken back. The account's own calendars are read as before.
+fn is_closed(error: &CalendarError) -> bool {
+    !error.is_without_token()
+        && matches!(
+            error.underlying_kind(),
+            ErrorKind::AccessDenied
+                | ErrorKind::PermissionMissing
+                | ErrorKind::BlockedByAdmin
+                | ErrorKind::MailboxUnavailable
+        )
+}
+
 /// When something that failed is tried again.
 #[derive(Debug, Clone, Copy)]
 struct Tried {
@@ -490,11 +510,12 @@ fn next_to_read<K: Copy + Eq + Hash>(
 }
 
 /// The engine's side towards the server and the store: does the jobs.
-struct Worker<M, G> {
-    account: AccountId,
-    calendars: Calendars<M, G>,
-    others: Arc<dyn OtherAccounts<M, G>>,
-    store: Store,
+pub(super) struct Worker<M, G> {
+    pub(super) account: AccountId,
+    pub(super) calendars: Calendars<M, G>,
+    pub(super) others: Arc<dyn OtherAccounts<M, G>>,
+    pub(super) mails: Arc<dyn GuestMails>,
+    pub(super) store: Store,
     notices: CalendarNotices,
     config: CalendarConfig,
     zone: String,
@@ -507,6 +528,8 @@ struct Worker<M, G> {
     rounds: HashMap<WindowId, Round>,
     /// How often in a row the server did not have a calendar.
     missed: HashMap<CalendarId, u32>,
+    /// Those of colleagues that can't be read any more, as they were told last.
+    closed: BTreeSet<CalendarId>,
     /// How often in a row a change did not reach the server.
     tries: HashMap<ItemChangeId, u32>,
     at_rest: AtRest,
@@ -537,6 +560,24 @@ impl<M, G> Worker<M, G> {
             self.calendars = calendars;
             self.zone = zone;
         }
+    }
+
+    /// Whether a colleague's calendar can be read, told when that is news.
+    fn is_open(&mut self, calendar: CalendarId, is_open: bool) {
+        let is_news = if is_open {
+            self.closed.remove(&calendar)
+        } else {
+            self.closed.insert(calendar)
+        };
+        if is_news {
+            self.tell_closed();
+        }
+    }
+
+    fn tell_closed(&self) {
+        self.tell(CalendarNotice::Closed(
+            self.closed.iter().copied().collect(),
+        ));
     }
 
     fn forget_waits(&mut self) {
@@ -677,6 +718,7 @@ where
                     is_main: window.is_main,
                     is_hidden: calendar.is_hidden,
                     is_seen: seen == Some(window.id),
+                    is_apart: calendar.is_opened,
                     is_whole: window.synced_at.is_none() || window.cursor.is_none(),
                     synced_at: window.synced_at,
                 });
@@ -685,6 +727,11 @@ where
         }
         self.rounds.retain(|id, _| windows.contains_key(id));
         self.windows = windows;
+        let (known, before) = (&self.known, self.closed.len());
+        self.closed.retain(|id| known.contains_key(id));
+        if self.closed.len() != before {
+            self.tell_closed();
+        }
         self.stored();
         Ok(listed)
     }
@@ -745,10 +792,10 @@ where
         let Some(window) = self.windows.get(&id) else {
             return Ok(Done::NoWindow);
         };
-        let Some((remote, _)) = self.known.get(&window.calendar) else {
+        let Some((remote, is_opened)) = self.known.get(&window.calendar) else {
             return Ok(Done::NoWindow);
         };
-        let calendar = window.calendar;
+        let (calendar, is_opened) = (window.calendar, *is_opened);
         let cursor = window.cursor.clone().map(Cursor::from_stored);
         let span = Span {
             from: window.from,
@@ -765,11 +812,20 @@ where
                 if error.kind() == ErrorKind::NotFound {
                     *self.missed.entry(calendar).or_default() += 1;
                 }
+                if is_opened && is_closed(&error) {
+                    tracing::debug!(%error, "a colleague's calendar cannot be read any more");
+                    self.is_open(calendar, false);
+                    return Err(Trouble::Fault(Fault::One {
+                        kind: ProblemKind::AccessDenied,
+                        details: error.to_string(),
+                    }));
+                }
                 return Err(error.into());
             }
             Ok(round) => round,
         };
         self.missed.remove(&calendar);
+        self.is_open(calendar, true);
         if round.has_more && !self.rounds.entry(id).or_default().goes_on(&round.cursor) {
             self.storing();
             self.store.read_calendar_anew(id).await?;
@@ -989,12 +1045,17 @@ where
         let attempt = attempt(&asked);
         let answer = self.call(&asked, into, attempt).await;
         let mut ending = match &answer {
-            Ok(outcome) => ending(
-                &asked.call,
-                asked.kept.as_ref(),
-                attempt,
-                Ok(outcome.clone()),
-            ),
+            Ok(outcome) => {
+                let (call, kept) = (asked.call.clone(), asked.kept.clone());
+                let made = outcome.clone();
+                // Whether a large series looks as it was wished takes a moment to read.
+                let work = move || ending(&call, kept.as_ref(), attempt, Ok(made));
+                let read = tokio::task::spawn_blocking(work).await;
+                read.unwrap_or_else(|_| {
+                    let kept = asked.kept.as_ref();
+                    ending(&asked.call, kept, attempt, Ok(outcome.clone()))
+                })
+            }
             Err(error) => ending(&asked.call, asked.kept.as_ref(), attempt, Err(error)),
         };
         let mut changed = Changed {
@@ -1045,7 +1106,9 @@ where
         let kept = asked.kept.as_ref();
         match &asked.call {
             ItemCall::Event(call) => {
-                let outcome = self.calendars.write(call, kept, attempt).await;
+                let copies = files::copies(&self.store, call).await;
+                let written = self.calendars.write_with(call, kept, attempt, &copies);
+                let outcome = written.await;
                 outcome.map(ItemOutcome::Event)
             }
             ItemCall::Move(call) => {
@@ -1102,23 +1165,24 @@ where
         let now = (self.clock)();
         match ending {
             Ending::Answered(outcome, after) => {
-                let outcome = (**outcome).clone();
-                let done = self.store.item_change_done(id, outcome, after.clone(), now);
-                done.await.map(Some)
+                let end = self.answered(id, outcome, after.as_deref(), now).await?;
+                Ok(Some(end))
             }
             Ending::Failed(problem) => {
                 self.store.item_change_failed(id, problem.clone()).await?;
                 Ok(Some(ItemEnd::Failed))
             }
+            // Only a refusal of the first try is one, and that was made here.
             Ending::Question(problem) => {
                 self.store
-                    .item_change_question(id, (*problem).to_owned())
+                    .item_change_not_sent(id, (*problem).to_owned())
                     .await?;
                 Ok(Some(ItemEnd::Question))
             }
             Ending::Again {
                 problem,
                 is_about_it,
+                is_doubted,
                 pace,
                 at_least,
             } => {
@@ -1131,12 +1195,21 @@ where
                 let wait = wait.max(*at_least).min(LONGEST_WAIT);
                 let wait = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
                 let retry_at = Timestamp::from_unix_millis(now.unix_millis().saturating_add(wait));
-                let state = self
-                    .store
-                    .item_change_again(id, retry_at, Some(problem.clone()), *is_about_it)
-                    .await?;
+                let (store, why) = (&self.store, Some(problem.clone()));
+                let state = if *is_doubted {
+                    let again = store.item_change_doubted(id, retry_at, why, *is_about_it);
+                    again.await?
+                } else {
+                    let again = store.item_change_again(id, retry_at, why, *is_about_it);
+                    again.await?
+                };
                 self.tries.insert(id, tries);
-                Ok((state == Some(ItemState::Failed)).then_some(ItemEnd::Failed))
+                Ok(match state {
+                    Some(ItemState::Failed) => Some(ItemEnd::Failed),
+                    // An earlier try may have been the one that people heard of.
+                    Some(ItemState::Question) => Some(ItemEnd::Question),
+                    _ => None,
+                })
             }
         }
     }

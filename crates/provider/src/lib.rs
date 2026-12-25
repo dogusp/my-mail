@@ -13,11 +13,13 @@ pub mod calendar;
 mod changes;
 mod client;
 pub mod contacts;
+mod copies;
 mod error;
 pub mod gmail;
 pub mod gmail_post;
 mod graph;
 pub mod imap;
+mod loose;
 mod paths;
 pub mod post;
 pub mod putting;
@@ -30,10 +32,11 @@ mod sync;
 pub use changes::{CategorySent, Deleted, FolderSent, MessagesSent, Told};
 pub use client::Client;
 pub use error::{ErrorKind, ProviderError};
+pub use loose::{loose_file, read_loose};
 pub use paths::FolderPaths;
 pub use reading::{
-    Body, CalendarText, DownloadError, DownloadProgress, Found, MailInvitation, Names, Search,
-    SearchOn,
+    Body, CalendarText, DownloadError, DownloadProgress, Found, MailInvitation, Names, Readable,
+    Search, SearchOn,
 };
 pub use replies::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
 pub use rules::{RuleObstacle, RuleOutcome, RulesAt, ServerRules, rule_obstacles};

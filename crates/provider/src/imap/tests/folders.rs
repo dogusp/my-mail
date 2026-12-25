@@ -197,3 +197,50 @@ async fn a_level_without_messages_and_a_view_of_other_folders_are_not_read() {
     assert!(page.news.is_empty() && page.cursor.is_done());
     assert_eq!(fake.count("SELECT Tree"), 0);
 }
+
+/// A server that keeps the user's folders in the inbox and other people's beside it: the user's are at the top, and a role goes to one of theirs.
+#[tokio::test(start_paused = true)]
+async fn other_peoples_folders_beside_the_inbox_move_no_folder_of_the_user() {
+    let fake = Fake::new(EVERYTHING);
+    {
+        let mut state = fake.state();
+        state.namespace = r#"(("INBOX/" "/")) NIL (("" "/"))"#.to_owned();
+        state.folders.retain(|name, _| name == "INBOX");
+        for name in ["Archive", "INBOX/Archive", "INBOX/Work", "INBOX/Work/Deep"] {
+            state.folders.insert(name.to_owned(), Box_::new(""));
+        }
+    }
+    let (mailbox, mut holder, _) = ready(&fake).await;
+    let archive = holder
+        .folders
+        .iter()
+        .find(|folder| folder.role == FolderRole::Archive)
+        .unwrap();
+    let path = &holder.paths[&archive.server_id];
+    assert!(path.contains("INBOX/Archive"), "{path}");
+    let work = holder.named("Work");
+    assert_eq!(work.parent, None);
+    assert_eq!(holder.named("Deep").parent, Some(work.server_id.clone()));
+    // What is made at the top is there in the answer, in the list, and for an import that looks for it.
+    let name = my_mail_model::FolderName::new("New");
+    let task = my_mail_store::FolderTask::Create {
+        parent: None,
+        name: name.clone(),
+    };
+    let made = my_mail_store::FolderWork {
+        folder: FolderId::from_raw(1).unwrap(),
+        task,
+        unsure: false,
+    };
+    let sent = mailbox.change_folder(&made).await.unwrap();
+    let crate::changes::FolderSent::At(my_mail_store::FolderResult::Made(made), _) = sent else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(made.parent, None);
+    holder.folders(&mailbox).await.unwrap();
+    assert_eq!(holder.named("New").parent, None);
+    assert!(fake.state().folders.contains_key("INBOX/New"));
+    let found = mailbox.find_put_folder(None, &name).await.unwrap().unwrap();
+    let path = found.path.unwrap();
+    assert!(path.contains("INBOX/New"), "{path}");
+}

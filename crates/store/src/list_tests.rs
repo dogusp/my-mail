@@ -7,15 +7,17 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use my_mail_model::{
-    AccountId, ClaimedAddress, Classification, ConversationSummary, Day, DisplayName, EmailAddress,
-    FlagDates, FlagStatus, FolderId, FolderRole, Grouping, Importance, ListFilter, ListScope,
-    ListView, Mailbox, MessageId, RemoteMessage, SortBy, Subject,
+    AccountId, CategoryColour, CategoryName, ClaimedAddress, Classification, ConversationSummary,
+    Day, DisplayName, EmailAddress, FlagDates, FlagStatus, FolderId, FolderRole, Grouping,
+    Importance, ListFilter, ListScope, ListView, Mailbox, MessageId, RemoteMessage, SortBy,
+    Subject,
 };
 use proptest::prelude::*;
 use rusqlite::Connection;
 
 use super::*;
 use crate::accounts;
+use crate::actions::{RemoteCategory, organise, transaction};
 use crate::testing::{self, add_account, add_folders, database, path, remote_folder};
 
 /// The folders of the made-up mailboxes: (account index, server id, role).
@@ -43,6 +45,9 @@ const PEOPLE: &[(&str, &str)] = &[
     ("User Two", "user2@example.com"),
 ];
 
+/// The labels of each account that is shown, and of the one that is not.
+const LABELS: [&str; 2] = ["Green", "Travel/Norway"];
+
 const SUBJECTS: &[&str] = &["Plans", "Re: Plans", "budget", "FW: Budget", "", "Zebra"];
 
 #[derive(Debug, Clone)]
@@ -61,6 +66,8 @@ struct Spec {
     has_attachments: bool,
     other: bool,
     size: Option<u64>,
+    /// Which of [`LABELS`] it has, one bit each.
+    labels: u8,
 }
 
 fn spec() -> impl Strategy<Value = Spec> {
@@ -80,12 +87,12 @@ fn spec() -> impl Strategy<Value = Spec> {
         any::<bool>(),
         any::<bool>(),
         proptest::option::weighted(0.8, 0_u64..4),
-        proptest::option::weighted(0.6, 0_i32..4),
+        (proptest::option::weighted(0.6, 0_i32..4), 0_u8..4),
     );
     (who, what).prop_map(
         |(
             (folder, received_at, conversation, from, to, cc),
-            (subject, read, flag, importance, has_attachments, other, size, due),
+            (subject, read, flag, importance, has_attachments, other, size, (due, labels)),
         )| Spec {
             folder,
             received_at,
@@ -101,6 +108,7 @@ fn spec() -> impl Strategy<Value = Spec> {
             has_attachments,
             other,
             size,
+            labels,
         },
     )
 }
@@ -140,6 +148,10 @@ fn remote(number: usize, spec: &Spec) -> RemoteMessage {
         Classification::Focused
     };
     message.size = spec.size;
+    message.categories = (0..2)
+        .filter(|bit| spec.labels & (1 << bit) != 0)
+        .map(|bit| CategoryName::new(LABELS[bit]).unwrap())
+        .collect();
     message
 }
 
@@ -160,6 +172,41 @@ struct World {
     /// The account that does not sort its mail into Focused and Other.
     unsorted: Option<usize>,
     held: Vec<Held>,
+    /// The labels: whose, which of [`LABELS`], and the number.
+    labels: Vec<(usize, &'static str, LabelId)>,
+}
+
+/// The server's list of categories for each account: the first two have both labels, the third the first of them.
+fn add_labels(
+    connection: &mut Connection,
+    accounts: &[AccountId],
+) -> Vec<(usize, &'static str, LabelId)> {
+    let mut all = Vec::new();
+    for (owner, account) in accounts.iter().enumerate() {
+        let names = if owner == 2 {
+            &LABELS[..1]
+        } else {
+            &LABELS[..]
+        };
+        let list: Vec<RemoteCategory> = names
+            .iter()
+            .map(|name| RemoteCategory {
+                server_id: name.parse().unwrap(),
+                name: CategoryName::new(name).unwrap(),
+                colour: CategoryColour::NONE,
+            })
+            .collect();
+        let known = transaction(connection, path(), |db| {
+            organise::heard_categories(db, &account.to_string(), &list)?;
+            organise::categories(db, &account.to_string())
+        })
+        .unwrap();
+        for (name, known) in names.iter().zip(known) {
+            assert_eq!(known.name.as_str(), *name);
+            all.push((owner, *name, known.id));
+        }
+    }
+    all
 }
 
 fn world(specs: &[Spec]) -> World {
@@ -192,6 +239,7 @@ fn world(specs: &[Spec]) -> World {
         );
         folders.extend(ids);
     }
+    let labels = add_labels(&mut connection, &accounts);
     let mut held = Vec::new();
     for (number, spec) in specs.iter().enumerate() {
         let message = remote(number, spec);
@@ -210,6 +258,7 @@ fn world(specs: &[Spec]) -> World {
         addresses,
         unsorted,
         held,
+        labels,
     }
 }
 
@@ -223,26 +272,39 @@ fn role_of(folder: usize) -> FolderRole {
 
 fn in_scope(world: &World, held: &Held, scope: ListScope) -> bool {
     let visible = account_of(held.folder) != 2;
+    let kept = !matches!(
+        role_of(held.folder),
+        FolderRole::DeletedItems | FolderRole::JunkEmail
+    );
     match scope {
         ListScope::Folder(folder) => world.folders[held.folder] == folder,
         ListScope::AllInboxes => visible && role_of(held.folder) == FolderRole::Inbox,
         ListScope::Drafts => visible && role_of(held.folder) == FolderRole::Drafts,
-        ListScope::Flagged => {
+        ListScope::Flagged => visible && kept && held.message.flag == FlagStatus::Flagged,
+        ListScope::Label(label) => {
+            let (owner, name, _) = world.labels.iter().find(|(.., id)| *id == label).unwrap();
+            let has = |one: &CategoryName| one.as_str() == *name;
             visible
-                && held.message.flag == FlagStatus::Flagged
-                && !matches!(
-                    role_of(held.folder),
-                    FolderRole::DeletedItems | FolderRole::JunkEmail
-                )
+                && kept
+                && account_of(held.folder) == *owner
+                && held.message.categories.iter().any(has)
         }
+    }
+}
+
+/// Whether two messages of one conversation are behind one row of `view`.
+fn together(view: &ListView, left: &Held, right: &Held) -> bool {
+    match view.scope {
+        ListScope::Label(_) => account_of(left.folder) == account_of(right.folder),
+        _ => left.folder == right.folder,
     }
 }
 
 fn selected(world: &World, held: &Held, view: &ListView) -> bool {
     let message = &held.message;
-    // The Flagged favourite has no tabs, so nothing is looked up for it.
-    let unsorted =
-        view.scope != ListScope::Flagged && world.unsorted == Some(account_of(held.folder));
+    // The Flagged favourite and a label have no tabs, so nothing is looked up for them.
+    let unsorted = !matches!(view.scope, ListScope::Flagged | ListScope::Label(_))
+        && world.unsorted == Some(account_of(held.folder));
     let classification = if unsorted {
         Classification::Focused
     } else {
@@ -302,7 +364,7 @@ fn expected<'w>(world: &'w World, view: &ListView) -> Vec<&'w Held> {
             .copied()
             .filter(|held| {
                 !chosen.iter().any(|other| {
-                    other.folder == held.folder
+                    together(view, other, held)
                         && other.message.conversation.is_some()
                         && other.message.conversation == held.message.conversation
                         && (other.message.received_at, other.id)
@@ -341,7 +403,8 @@ fn expected_conversation(world: &World, view: &ListView, head: &Held) -> Convers
                 .held
                 .iter()
                 .filter(|held| {
-                    held.folder == head.folder
+                    together(view, held, head)
+                        && in_scope(world, held, view.scope)
                         && held.message.conversation.as_ref() == Some(conversation)
                         && selected(world, held, view)
                 })
@@ -379,7 +442,7 @@ fn expected_conversation(world: &World, view: &ListView, head: &Held) -> Convers
 
 fn view_strategy() -> impl Strategy<Value = (usize, u8, u8, Option<bool>, u8, bool, bool)> {
     (
-        0..FOLDERS.len() + 3,
+        0..FOLDERS.len() + 7,
         0_u8..5,
         0_u8..4,
         proptest::option::of(any::<bool>()),
@@ -395,7 +458,9 @@ fn make_view(world: &World, choice: (usize, u8, u8, Option<bool>, u8, bool, bool
         None => ListScope::Folder(world.folders[scope]),
         Some(0) => ListScope::AllInboxes,
         Some(1) => ListScope::Flagged,
-        Some(_) => ListScope::Drafts,
+        Some(2) => ListScope::Drafts,
+        // Those of the account that is not shown have no list.
+        Some(label) => ListScope::Label(world.labels[label - 3].2),
     };
     ListView {
         scope,
@@ -526,10 +591,16 @@ proptest! {
         let mut world = world(&specs);
         for choice in choices {
             let view = make_view(&world, choice);
-            for folder in 0..FOLDERS.len() {
+            let places: Vec<ConversationPlace> = world
+                .folders
+                .iter()
+                .map(|folder| (*folder).into())
+                .chain(world.labels.iter().map(|(.., label)| ConversationPlace::Label(*label)))
+                .collect();
+            for place in places {
                 for number in 0..5_u8 {
                     let key = ConversationKey {
-                        folder: world.folders[folder],
+                        place,
                         conversation: format!("c{number}").parse().unwrap(),
                     };
                     let mut want: Vec<&Held> = world
@@ -537,7 +608,7 @@ proptest! {
                         .iter()
                         .filter(|held| {
                             view.groups_conversations()
-                                && held.folder == folder
+                                && view.scope.place(world.folders[held.folder]) == place
                                 && held.message.conversation.as_ref() == Some(&key.conversation)
                                 && in_scope(&world, held, view.scope)
                                 && selected(&world, held, &view)
@@ -551,7 +622,7 @@ proptest! {
                         .iter()
                         .map(|held| {
                             let own = held.message.from.as_ref().is_some_and(|from| {
-                                world.addresses[account_of(folder)].contains(&from.address.key())
+                                world.addresses[account_of(held.folder)].contains(&from.address.key())
                             });
                             (held.id, own)
                         })
@@ -579,7 +650,7 @@ proptest! {
                 let Some(conversation) = row.message.conversation.clone() else {
                     continue;
                 };
-                let key = ConversationKey { folder: row.message.folder, conversation };
+                let key = ConversationKey { place: view.scope.place(row.message.folder), conversation };
                 let start = WindowStart::Offset(0);
                 let opened = conversation_window(
                     &mut world.connection, path(), &view, &key, &start, MAX_WINDOW,
@@ -612,12 +683,12 @@ proptest! {
             .filter(|held| ids.contains(&held.id))
             .filter_map(|held| {
                 Some(ConversationKey {
-                    folder: world.folders[held.folder],
+                    place: world.folders[held.folder].into(),
                     conversation: held.message.conversation.clone()?,
                 })
             })
             .collect();
-        let found = conversations_of(&world.connection, path(), &ids).unwrap();
+        let found = conversations_of(&world.connection, path(), ListScope::AllInboxes, &ids).unwrap();
         prop_assert_eq!(found, want.into_iter().collect::<Vec<_>>());
     }
 }
@@ -627,7 +698,7 @@ fn a_conversation_window_is_checked_like_a_list_window() {
     let mut world = world(&[]);
     let view = ListView::new(ListScope::Folder(world.folders[0]));
     let key = ConversationKey {
-        folder: world.folders[0],
+        place: world.folders[0].into(),
         conversation: "c1".parse().unwrap(),
     };
     let mut open = |view: &ListView, start: &WindowStart, limit| {
@@ -650,4 +721,68 @@ fn a_conversation_window_is_checked_like_a_list_window() {
         matches!(error, StoreError::FolderNotFound { .. }),
         "{error:?}"
     );
+}
+
+/// Under a label a conversation is told by messages that lost it, too: its row may still be there.
+#[test]
+fn a_labels_conversations_are_named_whatever_a_message_has() {
+    let mut specs = Vec::new();
+    for (folder, labels) in [(0, 1), (1, 0), (4, 1)] {
+        specs.push(Spec {
+            folder,
+            received_at: 1,
+            conversation: Some(1),
+            from: None,
+            to: Vec::new(),
+            cc: Vec::new(),
+            subject: 0,
+            read: false,
+            flag: 0,
+            due: None,
+            importance: 1,
+            has_attachments: false,
+            other: false,
+            size: None,
+            labels,
+        });
+    }
+    let world = world(&specs);
+    let label = world.labels[0].2;
+    let ids: Vec<MessageId> = world.held[..2].iter().map(|held| held.id).collect();
+    let found = conversations_of(&world.connection, path(), ListScope::Label(label), &ids).unwrap();
+    let key = ConversationKey {
+        place: ConversationPlace::Label(label),
+        conversation: "c1".parse().unwrap(),
+    };
+    assert_eq!(found, [key]);
+}
+
+#[test]
+fn a_label_that_is_gone_or_not_shown_has_no_list() {
+    let mut world = world(&[]);
+    let hidden = world
+        .labels
+        .iter()
+        .find(|(owner, ..)| *owner == 2)
+        .unwrap()
+        .2;
+    for label in [LabelId::from_raw(999).unwrap(), hidden] {
+        let view = ListView::new(ListScope::Label(label));
+        for error in [
+            window(
+                &mut world.connection,
+                path(),
+                &view,
+                &WindowStart::Offset(0),
+                1,
+            )
+            .unwrap_err(),
+            count(&world.connection, path(), &view).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, StoreError::LabelNotFound { id } if id == label),
+                "{error:?}"
+            );
+        }
+    }
 }

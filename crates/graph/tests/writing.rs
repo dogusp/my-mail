@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use common::{FakeTokens, client, client_with, config, fixture, json, preferences, query};
 use my_mail_graph::{
     AnswerKind, AttachmentId, AttachmentUpload, BodyContent, Draft, DraftKey, ErrorKind,
-    GraphClient, GraphConfig, GraphEndpoint, GraphError, Importance, Mailbox, MessageField,
-    MessageId, NewAttachment, SendState, TokenProblem,
+    GraphClient, GraphConfig, GraphEndpoint, GraphError, Importance, LARGEST_WHOLE, Mailbox,
+    MessageField, MessageId, NewAttachment, SendState, TokenProblem,
 };
 use serde_json::{Value, json as value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1440,4 +1441,100 @@ async fn a_small_file_that_was_turned_away_is_looked_at_again_first() {
         .await
         .unwrap_err();
     assert!(matches!(error, GraphError::Throttled { .. }), "{error:?}");
+}
+
+// ----- Messages that are given whole -----
+
+const WHOLE: &[u8] =
+    b"Message-ID: <one@example.com>\r\nContent-Type: multipart/encrypted\r\n\r\nclosed\xff\r\n";
+
+/// What is signed or encrypted reaches Microsoft byte for byte.
+#[tokio::test]
+async fn a_whole_message_travels_as_it_is() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/me/messages"))
+        .and(header("content-type", "text/plain"))
+        .respond_with(json(201, fixture("draft-created.json", &server)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let made = client(&server).create_whole(WHOLE).await.unwrap();
+    assert_eq!(made, draft_id());
+    let request = server.received_requests().await.unwrap().remove(0);
+    assert_eq!(preferences(&request), ["IdType=\"ImmutableId\""]);
+    let sent = base64::engine::general_purpose::STANDARD.decode(&request.body);
+    assert_eq!(sent.unwrap(), WHOLE);
+}
+
+/// Another one might be made, so it is asked for by its `Message-ID` first.
+#[tokio::test]
+async fn a_whole_message_is_never_made_a_second_time() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(504))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = client(&server).create_whole(WHOLE).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::OutcomeUnknown, "{error:?}");
+}
+
+#[tokio::test]
+async fn a_whole_message_that_is_too_large_is_not_tried() {
+    let server = MockServer::start().await;
+    let graph = client(&server);
+    let error = graph
+        .create_whole(&vec![b'a'; LARGEST_WHOLE + 1])
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TooLarge);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_whole_message_is_found_by_its_message_id() {
+    let found = |id: &str| format!(r#"{{"value":[{{"id":"{id}"}}]}}"#);
+    for (answer, expected) in [
+        (found("AAkALgAAFAKE-draft="), Some(draft_id())),
+        (r#"{"value":[]}"#.to_owned(), None),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/messages"))
+            // A quote in it ends no text of the question.
+            .and(query_param(
+                "$filter",
+                "internetMessageId eq '<o''ne@example.com>'",
+            ))
+            .and(query_param("$select", "id"))
+            .respond_with(json(200, answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let looked = client(&server).find_whole("o'ne@example.com").await;
+        assert_eq!(looked.unwrap(), expected);
+        let request = server.received_requests().await.unwrap().remove(0);
+        assert_eq!(preferences(&request), ["IdType=\"ImmutableId\""]);
+    }
+}
+
+/// What must not stay readable at the server goes for good, not to Deleted Items.
+#[tokio::test]
+async fn a_draft_is_erased_for_good() {
+    for status in [204, 404] {
+        let server = MockServer::start().await;
+        let answer = if status == 404 {
+            json(404, fixture("error-item-not-found.json", &server))
+        } else {
+            ResponseTemplate::new(status)
+        };
+        Mock::given(method("POST"))
+            .and(path(format!("{DRAFT}/permanentDelete")))
+            .respond_with(answer)
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server).erase_draft(&draft_id()).await.unwrap();
+    }
 }

@@ -10,6 +10,8 @@ Item {
     id: host
 
     required property var question
+    // Whose questions are asked here: a form's, by its number, or the calendar's own. Each is shown in its own window.
+    property string owner
     // Where the menu opens: the event, or the button that was pressed.
     property Item anchorItem: null
     property bool byKeyboard: true
@@ -18,8 +20,12 @@ Item {
     readonly property bool engaged: which.engaged || asked.keeper.engaged
     readonly property alias dialog: asked
 
+    // Read when it is needed: a binding could still have the one before while `serial` goes up.
+    function kindHere(): string {
+        return question.owner === owner ? question.kind : ""
+    }
     function show() {
-        const kind = question.kind
+        const kind = kindHere()
         if (kind === "which") {
             asked.close()
             which.answered = false
@@ -28,11 +34,13 @@ Item {
             which.answered = true
             which.close()
             asked.answered = false
-            asked.message = ""
-            if (asked.visible)
+            asked.message = question.message
+            asked.begin()
+            // The one before may still be fading away, and is opened again then: what comes from the core comes at once.
+            const wasThere = asked.visible
+            asked.openFromKeyboard()
+            if (wasThere)
                 asked.takeFocus()
-            else
-                asked.openFromKeyboard()
         } else {
             which.answered = asked.answered = true
             which.close()
@@ -40,7 +48,7 @@ Item {
         }
     }
 
-    Component.onCompleted: if (question.kind.length > 0) Qt.callLater(show)
+    Component.onCompleted: if (kindHere().length > 0) Qt.callLater(show)
     Connections {
         target: host.question
 

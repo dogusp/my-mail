@@ -1,4 +1,4 @@
-//! Notifications (milestone D1): new mail, and mail that could not be sent, on the user's desktop
+//! Notifications (milestone D1): new mail, mail that could not be sent, and reminders, on the user's desktop
 //! (`docs/ARCHITECTURE.md` §9.9, `docs/DESIGN.md` §3.6).
 //!
 //! - **the hub** ([`hub`]), one task that hears of new mail, gathers what one check brought, shows it
@@ -29,7 +29,7 @@ pub use view::{Activation, NotifyCommand, NotifyEvent};
 use crate::accounts::Bus;
 use crate::driver::Work;
 use crate::event::EventSink;
-use crate::{Settings, agenda, calendar};
+use crate::{Settings, agenda, calendar, contacts};
 
 /// What the hub is told.
 #[derive(Debug)]
@@ -92,6 +92,10 @@ pub(crate) struct Parts {
     pub(crate) agenda: Option<mpsc::UnboundedSender<agenda::Input>>,
     /// The calendar, which hears the same.
     pub(crate) calendar: Option<mpsc::UnboundedSender<calendar::Input>>,
+    /// The contacts, which look again when the window comes to the front.
+    pub(crate) contacts: Option<mpsc::UnboundedSender<contacts::Input>>,
+    /// What the calendar tells of the reminders.
+    pub(crate) reminders: Option<mpsc::UnboundedReceiver<calendar::Note>>,
     /// When my-mail started.
     pub(crate) since: Timestamp,
     pub(crate) pace: Pace,

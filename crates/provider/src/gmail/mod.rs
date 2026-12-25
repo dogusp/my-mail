@@ -7,6 +7,7 @@
 //! - `meanwhile`: what happens while a mailbox is read for the first time;
 //! - `cursor`: where a round stands, as text;
 //! - `map`: messages as my-mail's types;
+//! - `snoozed`: the label of snoozed messages, the one label my-mail makes for itself;
 //! - `act`: the user's changes of messages and labels, and what became of them;
 //! - `reading` and `skeleton`: a message's text and files;
 //! - `putting`: old mail from an import;
@@ -37,21 +38,25 @@ mod replies;
 mod rules;
 mod search;
 mod skeleton;
+mod snoozed;
 mod tokens;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use my_mail_gmail::{ErrorKind, GmailClient, GmailError, MessageId};
+use my_mail_gmail::{ErrorKind, GmailClient, GmailError, LabelId, MessageId};
 use my_mail_model::{Capabilities, EmailAddress, ServerId};
 
 use crate::error::ProviderError;
 use crate::sync::{NewsError, Placed};
 
-pub(crate) use act::{change_folder, change_sender};
+pub(crate) use act::change_sender;
 pub use labels::ListedLabels;
 pub(crate) use labels::folder_changes;
+pub use snoozed::AsOwnClient;
+pub(crate) use snoozed::names as snoozed_names;
 pub use tokens::AnyTokens;
 
 use labels::Labels;
@@ -82,6 +87,10 @@ const WAIT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Known {
     labels: Option<Arc<Labels>>,
+    /// Our label for snoozed messages, as the store has noted it.
+    snoozed: Option<LabelId>,
+    /// The labels there were before one for snoozed messages was asked for, when no answer to that came.
+    before_snoozed: Option<BTreeSet<LabelId>>,
     /// The round under way.
     reading: Option<Reading>,
     /// Its lists, while they are read.
@@ -139,8 +148,10 @@ impl GmailMailbox {
 
     /// The labels as they are now.
     async fn labels_now(&self) -> Result<Arc<Labels>, ProviderError> {
-        let labels = Arc::new(Labels::new(self.client.labels().await?));
-        self.known().labels = Some(Arc::clone(&labels));
+        let found = self.client.labels().await?;
+        let mut known = self.known();
+        let labels = Arc::new(Labels::new(found, known.snoozed.as_ref()));
+        known.labels = Some(Arc::clone(&labels));
         Ok(labels)
     }
 

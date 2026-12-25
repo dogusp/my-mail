@@ -36,7 +36,7 @@ impl CalDav {
             .create_collection(&homes, &new.key.id(), &look)
             .await?;
         self.remember(&made);
-        saved(calendar(&made, None), Some(new.name), new.colour)
+        saved(calendar(&made, None, &homes), Some(new.name), new.colour)
     }
 
     pub(in crate::calendar) async fn change_calendar(
@@ -55,7 +55,8 @@ impl CalDav {
             .await?;
         self.remember(&changed);
         let main = self.main(&self.list(&[at.href]).await?).await?;
-        saved(calendar(&changed, main.as_ref()), name, colour)
+        let homes = self.homes().await?;
+        saved(calendar(&changed, main.as_ref(), &homes), name, colour)
     }
 
     pub(in crate::calendar) async fn delete_calendar(

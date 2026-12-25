@@ -392,10 +392,12 @@ impl Address {
         if own.clone().count() != parts.clone().count() || !own.zip(parts).all(is_same) {
             return None;
         }
-        let domain = read;
+        // Lowered here, `JÖRG` would stay another than `jörg`.
+        let key = my_mail_model::address_key(address);
+        let (local, _) = key.rsplit_once('@')?;
         Some(Self {
-            local: local.to_ascii_lowercase(),
-            domain,
+            local: local.to_owned(),
+            domain: read,
         })
     }
 }
@@ -443,9 +445,14 @@ mod tests {
         let read = |text| Address::read(text).unwrap();
         assert_eq!(read("Mara@Example.org"), read("mara@example.ORG"));
         assert_eq!(read("a@bücher.example"), read("a@xn--bcher-kva.example"));
+        assert_eq!(
+            read("J\u{d6}RG@example.org"),
+            read("jo\u{308}rg@example.org")
+        );
         assert_ne!(read("mara@example.org"), read("mara@example.com"));
         // Letters that only look the same are others.
         assert_ne!(read("mara@example.org"), read("m\u{430}ra@example.org"));
+        assert_ne!(read("kim@example.org"), read("\u{212a}im@example.org"));
         for bad in [
             "",
             "mara",

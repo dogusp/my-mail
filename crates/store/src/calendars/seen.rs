@@ -40,14 +40,15 @@ fn text(db: Db<'_>, fields: &[String]) -> Result<String, StoreError> {
 }
 
 impl Words {
-    /// Whether the same text goes with both, and nothing has come to this one since it was made.
-    pub(crate) fn is_untouched_as(&self, other: &Self) -> bool {
-        self.kept.is_some() && self.kept == other.kept && self.own.is_empty()
-    }
-
-    /// Whether the user did not see what this field says.
-    pub(crate) fn hides(&self, field: &str) -> bool {
-        self.unseen.iter().any(|one| one == field)
+    /// The text that says what the user saw in this field; `None` where they did not see what is there.
+    pub(crate) fn sight_of(&self, field: &str) -> Option<&Kept> {
+        if self.unseen.iter().any(|one| one == field) {
+            return None;
+        }
+        let mut own = self.own.iter().rev();
+        own.find(|one| one.fields.iter().any(|one| one == field))
+            .map(|one| &one.answer)
+            .or(self.kept.as_ref())
     }
 }
 

@@ -16,14 +16,15 @@
 
 use my_mail_model::{
     AccountId, CategoryColour, CategoryName, Classification, FailureReason, FolderId, FolderName,
-    FolderRole, MAX_FOLDER_NAME_CHARS, Mailbox, RemoteFolder, ServerId, Timestamp,
+    FolderRole, LabelId, MAX_FOLDER_NAME_CHARS, MailAccess, Mailbox, RemoteFolder, ServerId,
+    Timestamp, address_key,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use super::pace::{self, Turn};
 use super::value::{Field, Value};
-use super::{Touched, folder_order, relabel, steps};
+use super::{Touched, folder_order, labels, relabel, steps};
 use crate::StoreError;
 use crate::db::Db;
 use crate::folders::role_to_column;
@@ -57,6 +58,9 @@ pub enum FolderProblem {
     /// The folder, or the one it should be in, is gone.
     #[error("the folder is gone")]
     Gone,
+    /// The account's folders have not been read yet, so nobody knows where its top is.
+    #[error("the account's folders have not been read yet")]
+    NotReadYet,
 }
 
 /// What a step did besides messages, and what was before.
@@ -143,7 +147,8 @@ pub(crate) fn with_role(
     )
 }
 
-/// The top of a mailbox: what the folders there have as the one they lie in. Microsoft has a folder for it, others have none.
+/// The top of a mailbox: what the folders there have as the one they lie in. Microsoft has a folder for it (`Some`), others have none (`None`).
+/// Neither is a folder that is gone ([`FolderProblem::Gone`]), nor an account whose folders nobody has read ([`FolderProblem::NotReadYet`]).
 #[derive(Debug)]
 struct Top(Option<String>);
 
@@ -326,7 +331,7 @@ pub(crate) fn create(
         },
         None => match top(db, &account)? {
             Some(Top(top)) => top,
-            None => return Ok(Err(FolderProblem::Gone)),
+            None => return Ok(Err(FolderProblem::NotReadYet)),
         },
     };
     if named(db, &account, parent.as_deref(), name.as_str(), None)?.is_some() {
@@ -391,6 +396,27 @@ pub(crate) fn snoozed_folder(db: Db<'_>, account: &str) -> Result<Option<i64>, S
         [account],
         |row| row.get(0),
     )
+}
+
+/// The folder for snoozed messages of `account`, where it is ours and no folder of the user's that has its name: my-mail made it, or messages sleep
+/// in it. `None` before the server has it.
+pub(crate) fn own_snoozed_folder(
+    db: Db<'_>,
+    account: &str,
+) -> Result<Option<ServerId>, StoreError> {
+    let id: Option<String> = db.first(
+        "SELECT f.server_id FROM snoozed_folders AS s JOIN folders AS f ON f.id = s.folder_id \
+         WHERE s.account_id = ?1 AND (f.made_here = 1 OR EXISTS (SELECT 1 FROM snoozes AS z \
+           JOIN messages AS m ON m.account_id = z.account_id AND m.server_id = z.server_id \
+           WHERE z.account_id = ?1 AND m.folder_id = f.id))",
+        [account],
+        |row| row.get(0),
+    )?;
+    let id: Option<ServerId> = id
+        .map(|id| id.parse())
+        .transpose()
+        .map_err(|_| db.invalid("folders", "server_id"))?;
+    Ok(id.filter(|id| !id.is_provisional()))
 }
 
 /// Where the snoozed messages of `account` wait, also when it was made by another device and nothing was snoozed here yet.
@@ -494,7 +520,7 @@ pub(crate) fn change(
         }
         Rearranged::Into(None) => {
             let Some(Top(top)) = top(db, &known.account)? else {
-                return Ok(Err(FolderProblem::Gone));
+                return Ok(Err(FolderProblem::NotReadYet));
             };
             to.parent = top;
         }
@@ -768,6 +794,7 @@ pub(crate) fn before_removal(
             )?;
             touched.message(db, message)?;
         }
+        labels::keep_messages(db, folder, now, touched)?;
         // What the server had in it and the user took out: where it is now has to be asked.
         db.run(
             "UPDATE message_shadows SET folder_id = NULL, places = NULL, unsure = 1, looks = 0 WHERE folder_id = ?1",
@@ -1169,6 +1196,19 @@ fn refuse_messages_into(
     Ok(())
 }
 
+/// Folder `id` is a label from now on, and is about to be deleted here. What waits for the folder itself is said to be not done; one that is only being
+/// made stays, and the server says no to it.
+pub(crate) fn became_a_label(db: Db<'_>, id: i64) -> Result<(), StoreError> {
+    let is_made = db.exists(
+        "SELECT 1 FROM folder_changes WHERE folder_id = ?1 AND created = 1",
+        [id],
+    )?;
+    if is_made {
+        return Ok(());
+    }
+    refuse_folder(db, id, FailureReason::FolderGone, None)
+}
+
 /// Folder `id` goes back to what the server has, and the step says why. One the server does not
 /// have goes away, when nothing is in it.
 fn refuse_folder(
@@ -1216,12 +1256,18 @@ fn refuse_folder(
 /// A category of an account's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedCategory {
+    /// Its number, by which its list is opened ([`ListScope::Label`](my_mail_model::ListScope::Label)). It stays when it gets another name.
+    pub id: LabelId,
     /// Its name.
     pub name: CategoryName,
     /// Its colour.
     pub colour: CategoryColour,
     /// How many messages here have it.
     pub messages: u32,
+    /// How many of its list are unread: what is in the bin or is junk is not among them.
+    pub unread: u32,
+    /// Whether the folder pane shows it, where it shows labels.
+    pub shown: bool,
 }
 
 /// A category as the server has it.
@@ -1244,21 +1290,26 @@ fn colour(db: Db<'_>, column: Option<u8>) -> Result<CategoryColour, StoreError> 
 pub(crate) fn categories(db: Db<'_>, account: &str) -> Result<Vec<ListedCategory>, StoreError> {
     let rows = db.all(
         "SELECT c.name, c.colour, (SELECT count(*) FROM message_categories AS x \
-         JOIN messages AS m ON m.id = x.message_id \
-         WHERE x.name_key = c.name_key AND m.account_id = c.account_id) \
-         FROM categories AS c WHERE c.account_id = ?1 AND c.wanted = 1 ORDER BY c.name_key",
+         WHERE x.account_id = c.account_id AND x.name_key = c.name_key), l.id, l.shown, c.name_key \
+         FROM categories AS c JOIN labels AS l ON l.account_id = c.account_id AND l.name_key = c.name_key \
+         WHERE c.account_id = ?1 AND c.wanted = 1 ORDER BY c.name_key",
         [account],
         |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<u8>>(1)?,
+                (row.get::<_, String>(0)?, row.get::<_, Option<u8>>(1)?),
                 row.get(2)?,
+                (row.get::<_, i64>(3)?, row.get(4)?),
+                row.get::<_, String>(5)?,
             ))
         },
     )?;
+    let unread = crate::labels::unread(db, account)?;
     rows.into_iter()
-        .map(|(name, number, messages)| {
+        .map(|((name, number), messages, (id, shown), key)| {
             Ok(ListedCategory {
+                id: LabelId::from_raw(id).ok_or_else(|| db.invalid("labels", "id"))?,
+                unread: unread.get(&key).copied().unwrap_or_default(),
+                shown,
                 name: CategoryName::new(&name).ok_or_else(|| db.invalid("categories", "name"))?,
                 colour: colour(db, number)?,
                 messages,
@@ -1331,6 +1382,8 @@ fn settle_category(db: Db<'_>, account: &str, key: &str) -> Result<(), StoreErro
 }
 
 /// The account's whole list as the server has it now. Answers whether what is shown changed.
+///
+/// A mail server has labels and says nothing of their colours: there the colours are my-mail's own, and a list changes none of them.
 pub(crate) fn heard_categories(
     db: Db<'_>,
     account: &str,
@@ -1339,6 +1392,10 @@ pub(crate) fn heard_categories(
     pace::heard_categories(db, account)?;
     let before = categories(db, account)?;
     let messages = relabel::heard(db, account, list)?;
+    let has_colours = !db.exists(
+        "SELECT 1 FROM accounts WHERE id = ?1 AND access = ?2",
+        [account, MailAccess::Imap.as_str()],
+    )?;
     let mut keys = Vec::with_capacity(list.len());
     for remote in list {
         let key = remote.name.key();
@@ -1346,14 +1403,15 @@ pub(crate) fn heard_categories(
             "INSERT INTO categories (account_id, name_key, name, wanted, colour, server_id, \
              server_colour) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?4) ON CONFLICT DO UPDATE SET \
              name = excluded.name, server_id = excluded.server_id, \
-             server_colour = excluded.server_colour, \
-             colour = CASE WHEN step_id IS NULL THEN excluded.colour ELSE colour END",
+             server_colour = CASE WHEN ?6 THEN excluded.server_colour WHEN step_id IS NULL THEN colour ELSE server_colour END, \
+             colour = CASE WHEN ?6 AND step_id IS NULL THEN excluded.colour ELSE colour END",
             params![
                 account,
                 key,
                 remote.name.as_str(),
                 remote.colour.number(),
-                remote.server_id.as_str()
+                remote.server_id.as_str(),
+                has_colours
             ],
         )?;
         keys.push(key);
@@ -1389,6 +1447,7 @@ pub(crate) fn heard_categories(
         )?;
         settle_category(db, account, &key)?;
     }
+    crate::labels::tidy(db, account)?;
     Ok(!messages.is_empty() || categories(db, account)? != before)
 }
 
@@ -1577,12 +1636,17 @@ pub(crate) fn set_sender(
     to: Option<i64>,
     step: i64,
 ) -> Result<Option<Other>, StoreError> {
-    let key = address.to_ascii_lowercase();
-    let row: Option<(Option<i64>, bool, Option<i64>)> = db.first(
-        "SELECT wanted, known, original FROM sender_rules WHERE account_id = ?1 AND address_key = ?2",
+    let key = address_key(address);
+    let row: Option<(String, Option<i64>, bool, Option<i64>)> = db.first(
+        "SELECT address_key, wanted, known, original FROM sender_rules WHERE account_id = ?1 AND address_key(address_key) = ?2",
         [account, &key],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
+    // An older row has the address as it was written.
+    let (key, row) = match row {
+        Some((kept, wanted, known, original)) => (kept, Some((wanted, known, original))),
+        None => (key, None),
+    };
     let was = row.and_then(|(wanted, ..)| wanted);
     let known = row.is_some_and(|(_, known, _)| known);
     let to = to.or_else(|| row.and_then(|(.., original)| original));
@@ -1671,7 +1735,7 @@ pub(crate) fn sender_done(
         SenderResult::Had(had) => {
             db.run(
                 "UPDATE sender_rules SET known = 1, original = ?3 \
-                 WHERE account_id = ?1 AND address_key = ?2",
+                 WHERE account_id = ?1 AND address_key(address_key) = ?2",
                 params![account, key, column(had)],
             )?;
             return Ok(());
@@ -1680,7 +1744,7 @@ pub(crate) fn sender_done(
             // Unless the user changed it again meanwhile.
             db.run(
                 "UPDATE sender_rules SET step_id = NULL, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL \
-                 WHERE account_id = ?1 AND address_key = ?2 AND wanted IS ?3",
+                 WHERE account_id = ?1 AND address_key(address_key) = ?2 AND wanted IS ?3",
                 params![account, key, column(work.wanted)],
             )?;
             return Ok(());
@@ -1688,14 +1752,14 @@ pub(crate) fn sender_done(
         SenderResult::Failing => {
             let tries: Option<i64> = db.first(
                 "UPDATE sender_rules SET tries = tries + 1 \
-                 WHERE account_id = ?1 AND address_key = ?2 RETURNING tries",
+                 WHERE account_id = ?1 AND address_key(address_key) = ?2 RETURNING tries",
                 [account, &key],
                 |row| row.get(0),
             )?;
             if let Some(retry_at) = super::queue::retry_at(tries.unwrap_or(1), now) {
                 db.run(
                     "UPDATE sender_rules SET retry_at = ?3, turn = NULL, held_until = NULL \
-                     WHERE account_id = ?1 AND address_key = ?2",
+                     WHERE account_id = ?1 AND address_key(address_key) = ?2",
                     params![account, key, retry_at.unix_millis()],
                 )?;
                 return Ok(());
@@ -1705,7 +1769,7 @@ pub(crate) fn sender_done(
         SenderResult::Refused(reason, details) => (reason, details),
     };
     let step: Option<Option<i64>> = db.first(
-        "DELETE FROM sender_rules WHERE account_id = ?1 AND address_key = ?2 RETURNING step_id",
+        "DELETE FROM sender_rules WHERE account_id = ?1 AND address_key(address_key) = ?2 RETURNING step_id",
         [account, &key],
         |row| row.get(0),
     )?;
@@ -1854,7 +1918,7 @@ pub(crate) fn senders_of(
         "SELECT m.account_id, m.from_address, max(m.from_name) FROM step_changes AS c \
          JOIN messages AS m ON m.id = c.message_id \
          WHERE c.step_id = ?1 AND c.field = ?2 AND m.from_address <> '' \
-         GROUP BY m.account_id, lower(m.from_address) ORDER BY 1, 2 LIMIT ?3",
+         GROUP BY m.account_id, address_key(m.from_address) ORDER BY 1, 2 LIMIT ?3",
         params![
             step,
             Field::Focus.column(),

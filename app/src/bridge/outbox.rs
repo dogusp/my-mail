@@ -5,12 +5,14 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QStringList, QVariant};
-use my_mail_core::writing::{DraftId, WritingCommand, WritingEvent};
-use my_mail_core::{Command, Event, Timestamp};
+use my_mail_core::writing::{DraftId, TypedPassphrase, WritingCommand, WritingEvent};
+use my_mail_core::{Command, Event, Timestamp, TypedPassword};
 
 use super::compose::run;
 use super::hub;
+use super::keys::qobject::KeyPage;
 use super::outbox_view::{Effect, Face, OutboxView, Row};
+use super::reading::key_help;
 use super::row_steps::{FIRST_ROLE, qt_index, replay, role_names, steps};
 use super::sign_in::send;
 use super::values::{show_face, text};
@@ -63,9 +65,14 @@ pub mod qobject {
         #[qproperty(QString, problem_title, READ, NOTIFY)]
         #[qproperty(QString, problem_text, READ, NOTIFY)]
         #[qproperty(f64, progress, READ, NOTIFY)]
+        #[qproperty(bool, can_edit, READ, NOTIFY)]
         #[qproperty(bool, has_primary, READ, NOTIFY)]
         #[qproperty(QStringList, actions, READ, NOTIFY)]
         #[qproperty(QStringList, action_texts, READ, NOTIFY)]
+        #[qproperty(bool, asks_passphrase, READ, NOTIFY)]
+        #[qproperty(bool, unlocking, READ, NOTIFY)]
+        #[qproperty(QString, passphrase_piece, READ, NOTIFY)]
+        #[qproperty(QString, passphrase_problem, READ, NOTIFY)]
         #[qproperty(bool, shown, READ, NOTIFY)]
         type Outbox = super::OutboxRust;
 
@@ -84,6 +91,10 @@ pub mod qobject {
         /// Does something about the chosen message.
         #[qinvokable]
         fn act(self: Pin<&mut Outbox>, action: &QString);
+
+        /// The passphrase of our key, for the chosen message; `kept` until my-mail closes.
+        #[qinvokable]
+        fn unlock(self: Pin<&mut Outbox>, passphrase: &QString, kept: bool);
 
         /// Words for screen readers.
         #[qsignal]
@@ -171,9 +182,14 @@ pub struct OutboxRust {
     problem_title: QString,
     problem_text: QString,
     progress: f64,
+    can_edit: bool,
     has_primary: bool,
     actions: QStringList,
     action_texts: QStringList,
+    asks_passphrase: bool,
+    unlocking: bool,
+    passphrase_piece: QString,
+    passphrase_problem: QString,
     shown: bool,
     rows: Vec<Row>,
     face: Face,
@@ -185,6 +201,7 @@ impl Default for OutboxRust {
         Self {
             current_row: -1,
             progress: -1.0,
+            can_edit: false,
             has_primary: false,
             count_text: QString::default(),
             kind: QString::default(),
@@ -198,6 +215,10 @@ impl Default for OutboxRust {
             problem_text: QString::default(),
             actions: QStringList::default(),
             action_texts: QStringList::default(),
+            asks_passphrase: false,
+            unlocking: false,
+            passphrase_piece: QString::default(),
+            passphrase_problem: QString::default(),
             shown: false,
             rows: Vec::new(),
             face: Face::default(),
@@ -218,7 +239,11 @@ impl cxx_qt::Initialize for qobject::Outbox {
             if !matches!(
                 event,
                 Event::Accounts(_)
-                    | Event::Writing(WritingEvent::Outbox(_) | WritingEvent::OutboxText { .. })
+                    | Event::Writing(
+                        WritingEvent::Outbox(_)
+                            | WritingEvent::OutboxText { .. }
+                            | WritingEvent::UnlockedToSend { .. }
+                    )
             ) {
                 return Delivery::Delivered;
             }
@@ -249,6 +274,8 @@ impl qobject::Outbox {
                 Effect::Edit(draft) => run(|desk| desk.take_back(draft)),
                 Effect::Deleted(draft) => run(|desk| desk.delete_unsent(draft)),
                 Effect::SignIn(account) => hub::sign_in_again(account),
+                Effect::BringIn => hub::keys(KeyPage::bring_in),
+                Effect::KeySettings => key_help("settings", String::new(), String::new()),
                 Effect::Counts(all, needing) => hub::outbox_counts(all, needing),
                 Effect::Announce(words) => self.as_mut().announcement(QString::from(&words)),
             }
@@ -311,9 +338,14 @@ impl qobject::Outbox {
             problem_title => problem_title_changed,
             problem_text => problem_text_changed,
             progress => progress_changed,
+            can_edit => can_edit_changed,
             has_primary => has_primary_changed,
             action_texts => action_texts_changed,
             actions => actions_changed,
+            asks_passphrase => asks_passphrase_changed,
+            unlocking => unlocking_changed,
+            passphrase_piece => passphrase_piece_changed,
+            passphrase_problem => passphrase_problem_changed,
             current_row => current_row_changed,
         });
     }
@@ -332,6 +364,13 @@ impl qobject::Outbox {
     fn act(self: Pin<&mut Self>, action: &QString) {
         let action = action.to_string();
         self.with(|view| view.act(&action));
+    }
+
+    fn unlock(self: Pin<&mut Self>, passphrase: &QString, kept: bool) {
+        let words = TypedPassword::new(passphrase.to_string());
+        if !words.is_empty() {
+            self.with(|view| view.unlock(TypedPassphrase::new(words, kept)));
+        }
     }
 
     fn data(&self, index: &QModelIndex, role: i32) -> QVariant {

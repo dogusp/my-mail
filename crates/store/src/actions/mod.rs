@@ -110,6 +110,8 @@ pub struct ChosenFacts {
     pub account: Option<AccountId>,
     /// The subject, of one message.
     pub subject: Option<Subject>,
+    /// Whether that stands only inside of what is encrypted, as [`MessageSummary::hides_subject`](my_mail_model::MessageSummary::hides_subject).
+    pub hides_subject: bool,
     /// The flag's days, of one message.
     pub flag_dates: Option<FlagDates>,
     /// When it comes back, of one message.
@@ -139,6 +141,15 @@ impl Touched {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.removed.is_empty() && self.accounts.is_empty()
+    }
+
+    /// The account, when only one was touched.
+    fn only_account(&self) -> Option<AccountId> {
+        let mut accounts = self.accounts.iter();
+        accounts
+            .next()
+            .copied()
+            .filter(|_| accounts.next().is_none())
     }
 
     pub(crate) fn account(&mut self, account: &str) {
@@ -175,6 +186,9 @@ pub struct StepDone {
     pub messages: u32,
     /// The message's subject, when it was one.
     pub subject: Option<Subject>,
+    /// The account it was done in; `None` when there were several. What is a category at one is a label at another
+    /// ([`Capabilities::tags`](my_mail_model::Capabilities)).
+    pub account: Option<AccountId>,
     /// Whether it can be undone.
     pub undo: bool,
 }
@@ -200,6 +214,8 @@ pub struct Undone {
     pub messages: u32,
     /// The folder they are back in, when they were moved back and it is one.
     pub back_in: Option<FolderName>,
+    /// The account it was undone in; `None` when there were several.
+    pub account: Option<AccountId>,
     /// The folder the step had made stays; why is told like any other failure
     /// ([`Store::take_failures`](crate::Store::take_failures)).
     pub folder_stays: bool,
@@ -354,6 +370,23 @@ fn ids(db: Db<'_>, chosen: &Chosen) -> Result<Vec<i64>, StoreError> {
     db.all("SELECT id FROM chosen ORDER BY id", [], |row| row.get(0))
 }
 
+/// The messages of `chosen`, when there are no more than `most` and the server has every one of them.
+pub(crate) fn name(
+    db: Db<'_>,
+    chosen: &Chosen,
+    most: usize,
+) -> Result<Option<Vec<MessageId>>, StoreError> {
+    let only_here = choose(db, chosen)?;
+    let count = db.count("SELECT count(*) FROM chosen", [])?;
+    if !only_here.is_empty() || usize::try_from(count).is_ok_and(|count| count > most) {
+        return Ok(None);
+    }
+    let ids: Vec<i64> = db.all("SELECT id FROM chosen ORDER BY id", [], |row| row.get(0))?;
+    Ok(Some(
+        ids.into_iter().filter_map(MessageId::from_raw).collect(),
+    ))
+}
+
 pub(crate) fn describe(db: Db<'_>, chosen: &Chosen) -> Result<ChosenFacts, StoreError> {
     let drafts_here = choose(db, chosen)?;
     let counts = db.first(
@@ -419,6 +452,7 @@ pub(crate) fn describe(db: Db<'_>, chosen: &Chosen) -> Result<ChosenFacts, Store
         && let Some(id) = first.and_then(MessageId::from_raw)
         && let Some(message) = crate::messages::summary(db.connection, db.path, id)?
     {
+        facts.hides_subject = message.hides_subject;
         facts.subject = Some(message.subject);
         facts.flag_dates = message.flag_dates;
         facts.snoozed_until = message.snoozed_until;
@@ -472,6 +506,12 @@ impl<'a> Doing<'a> {
             self.touched.message(self.db, id)?;
         }
         Ok(())
+    }
+
+    /// One message that is moved, flagged and read is one message.
+    fn count_once(&mut self) {
+        let changed = self.touched.messages.len() + self.touched.removed.len();
+        self.changed = u32::try_from(changed).unwrap_or(u32::MAX);
     }
 
     /// Message `id` cannot be changed so.
@@ -543,6 +583,7 @@ impl<'a> Doing<'a> {
                     )?,
                     None => None,
                 },
+                account: self.touched.only_account(),
                 undo: undoable,
             })
         } else {
@@ -609,6 +650,7 @@ pub(crate) fn act(
     if ids.is_empty() {
         return Ok(Acted::default());
     }
+    let mut without_labels = Vec::new();
     let kind = match action {
         MailAction::Read(read) => ActionKind::Read(*read),
         MailAction::Flag(change) => ActionKind::Flag(*change),
@@ -621,6 +663,10 @@ pub(crate) fn act(
                 .map(|known| FolderName::new(&known.placed.name))
                 .unwrap_or_default(),
         },
+        MailAction::MoveToLabel(name) => {
+            (ids, without_labels) = by_labels(db, ids)?;
+            move_to_label(db, &ids, name)?
+        }
         MailAction::Archive => ActionKind::Archive,
         MailAction::Delete => {
             let trash = trash(db)?;
@@ -650,7 +696,91 @@ pub(crate) fn act(
     };
     let mut doing = Doing::begin(db, kind)?;
     do_to(&mut doing, &ids, action, now)?;
+    if matches!(action, MailAction::MoveToLabel(_)) {
+        doing.count_once();
+    }
+    for id in without_labels {
+        let nowhere = Value::Place {
+            folder: None,
+            places: None,
+        };
+        doing.refuse(id, &nowhere, FailureReason::OtherAccount)?;
+    }
     doing.finish(true)
+}
+
+/// The messages of `ids` whose account has labels, and the others.
+fn by_labels(db: Db<'_>, ids: Vec<i64>) -> Result<(Vec<i64>, Vec<i64>), StoreError> {
+    let mut accounts: HashMap<String, bool> = HashMap::new();
+    let (mut with, mut without) = (Vec::with_capacity(ids.len()), Vec::new());
+    for id in ids {
+        let Some(identity) = overlay::identity(db, id)? else {
+            continue;
+        };
+        let has_labels = match accounts.get(&identity.account) {
+            Some(known) => *known,
+            None => {
+                let has = relabel::has_labels(db, &identity.account)?;
+                accounts.insert(identity.account, has);
+                has
+            }
+        };
+        if has_labels {
+            with.push(id);
+        } else {
+            without.push(id);
+        }
+    }
+    Ok((with, without))
+}
+
+/// What giving `ids` a label in place of where they are is: the places they come out of are told, and only those.
+fn move_to_label(db: Db<'_>, ids: &[i64], name: &CategoryName) -> Result<ActionKind, StoreError> {
+    let (mut inbox, mut folders) = (false, BTreeSet::new());
+    let mut snoozed = Destinations::default();
+    for &id in ids {
+        let Some((folder, role, called)) = db.first(
+            "SELECT f.id, f.role, f.name FROM messages AS m JOIN folders AS f ON f.id = m.folder_id \
+             WHERE m.id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?
+        else {
+            continue;
+        };
+        let leaves = match role.as_str() {
+            "inbox" => {
+                inbox = true;
+                false
+            }
+            "junk_email" | "deleted_items" => true,
+            _ => {
+                let place = snoozed.of(db, id, |account| organise::snoozed_place(db, account))?;
+                place == Some(folder)
+            }
+        };
+        if leaves {
+            folders.insert(called);
+        }
+    }
+    // Of nothing that has labels: all of it is refused, and is no change of categories.
+    if inbox || !folders.is_empty() || ids.is_empty() {
+        return Ok(ActionKind::Label {
+            name: name.clone(),
+            inbox,
+            folders: folders.iter().map(|name| FolderName::new(name)).collect(),
+        });
+    }
+    Ok(ActionKind::Categories {
+        added: vec![name.clone()],
+        removed: Vec::new(),
+    })
 }
 
 /// Does all of `actions` to `messages` as one step. With `rule` it is of a rule that ran by itself: it is not in the user's history, and what
@@ -693,9 +823,7 @@ pub(crate) fn rule_step(
     for action in actions {
         do_to(&mut doing, &ids, action, now)?;
     }
-    // One message that is moved, flagged and read is one message.
-    let changed = doing.touched.messages.len() + doing.touched.removed.len();
-    doing.changed = u32::try_from(changed).unwrap_or(u32::MAX);
+    doing.count_once();
     if let Some(rule) = rule {
         crate::rules::made_step(db, doing.step, rule)?;
     }
@@ -766,6 +894,14 @@ fn do_to(
         }
         MailAction::Focus(to) => set(doing, ids, &Value::focus(*to)),
         MailAction::MoveTo(folder) => move_into(doing, ids, folder.raw(), now),
+        MailAction::MoveToLabel(name) => {
+            let label = MailAction::Categories {
+                add: vec![name.clone()],
+                remove: Vec::new(),
+            };
+            do_to(doing, ids, &label, now)?;
+            do_to(doing, ids, &MailAction::Archive, now)
+        }
         MailAction::Archive | MailAction::Delete | MailAction::Junk => {
             let (step, mut places) = (doing.step, Destinations::default());
             let mut moves = Moves::new();
@@ -822,7 +958,10 @@ fn snooze_all(doing: &mut Doing<'_>, ids: &[i64], until: Timestamp) -> Result<()
         }
     }
     for (folder, ids) in moves {
-        let place = Value::Place { folder };
+        let place = Value::Place {
+            folder,
+            places: None,
+        };
         let mut done = bulk::change(db, &ids, &place, step)?;
         for id in done.rest {
             if overlay::change(db, id, &place, step)? {
@@ -870,11 +1009,24 @@ type Moves = BTreeMap<Option<i64>, Vec<i64>>;
 fn move_all(doing: &mut Doing<'_>, moves: Moves) -> Result<(), StoreError> {
     for (folder, ids) in moves {
         if folder.is_some() {
-            doing.set_all(&ids, &Value::Place { folder })?;
+            doing.set_all(
+                &ids,
+                &Value::Place {
+                    folder,
+                    places: None,
+                },
+            )?;
             continue;
         }
         for id in ids {
-            doing.refuse(id, &Value::Place { folder }, FailureReason::FolderGone)?;
+            doing.refuse(
+                id,
+                &Value::Place {
+                    folder,
+                    places: None,
+                },
+                FailureReason::FolderGone,
+            )?;
         }
     }
     Ok(())
@@ -1018,6 +1170,7 @@ fn mark_read(
             kind: newest.kind,
             messages: 0,
             subject: None,
+            account: acted.touched.only_account(),
             undo: true,
         });
     }
@@ -1193,6 +1346,7 @@ pub(crate) fn delete_forever(db: Db<'_>, deletion: &Deletion) -> Result<Acted, S
         kind,
         messages,
         subject: subject.as_deref().map(Subject::new),
+        account: acted.touched.only_account(),
         undo: false,
     });
     Ok(acted)
@@ -1281,6 +1435,23 @@ pub(crate) fn create_category(
         return Ok(Err(CategoryProblem::NameTaken));
     }
     let mut doing = Doing::begin(db, ActionKind::CreateCategory(name.clone()))?;
+    // "Travel/Norway" is a label in the label "Travel", which has to be there to be shown.
+    if relabel::has_labels(db, &key)? {
+        let taken: BTreeSet<String> = there.iter().map(|one| one.name.key()).collect();
+        for (end, _) in name.as_str().match_indices('/') {
+            let above = CategoryName::new(&name.as_str()[..end])
+                .filter(|above| above.as_str().len() == end && !above.as_str().ends_with('/'));
+            let Some(above) = above.filter(|above| !taken.contains(&above.key())) else {
+                continue;
+            };
+            let to = Coloured {
+                name: above.as_str().to_owned(),
+                colour: None,
+            };
+            let other = organise::set_category(db, &key, &above.key(), Some(to), doing.step)?;
+            doing.others.extend(other);
+        }
+    }
     let to = Coloured {
         name: name.as_str().to_owned(),
         colour: colour.number(),
@@ -1387,7 +1558,7 @@ pub(crate) fn undo(db: Db<'_>, step: Option<StepId>) -> Result<Option<Undone>, S
     for ((was, became), ids) in together {
         let was = Value::read(db, "step_changes", "was", &was)?;
         let became = Value::read(db, "step_changes", "became", &became)?;
-        if let Value::Place { folder } = was
+        if let Value::Place { folder, .. } = was
             && !overlay::is_folder(db, folder)?
         {
             for id in bulk::having(db, &ids, &became)? {
@@ -1447,6 +1618,7 @@ pub(crate) fn undo(db: Db<'_>, step: Option<StepId>) -> Result<Option<Undone>, S
             [only] => Some(FolderName::new(only)),
             _ => None,
         },
+        account: acted.touched.only_account(),
         folder_stays,
         touched: acted.touched,
     }))
@@ -1491,7 +1663,9 @@ fn by_value(all: Vec<steps::Done>) -> (ByValue, Vec<steps::Done>) {
                 Value::Read(_)
                 | Value::Flag(_)
                 | Value::Focus(_)
-                | Value::Place { folder: Some(_) },
+                | Value::Place {
+                    folder: Some(_), ..
+                },
             ) => together
                 .entry((done.was.write(), done.became.write()))
                 .or_default()
@@ -1575,9 +1749,10 @@ pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acte
                 doing.refuse(id, &done.became, FailureReason::FolderGone)?;
                 false
             }
-            Value::Place { folder: None } => false,
+            Value::Place { folder: None, .. } => false,
             value @ Value::Place {
                 folder: Some(folder),
+                ..
             } => match snooze::moved_to(db, id, *folder, step.raw(), now)? {
                 snooze::MovedTo::Over => false,
                 snooze::MovedTo::Sleep(time) => {

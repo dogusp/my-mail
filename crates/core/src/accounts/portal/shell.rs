@@ -39,6 +39,33 @@ pub(crate) async fn open_file(
     ask(bus, move || opener::open_file(&path)).await
 }
 
+/// Shows the folder the file at `path` is in.
+pub(crate) async fn open_folder_of(
+    bus: &Bus,
+    path: &Path,
+    _file: &File,
+    _window: &ParentWindow,
+) -> Result<(), BrowserError> {
+    let path = path.to_owned();
+    ask(bus, move || opener::open_folder_of(&path)).await
+}
+
+/// Shows the folder at `path` in the user's file manager. Nothing else is opened: what is there may have been exchanged for a program.
+pub(crate) async fn open_folder(
+    bus: &Bus,
+    path: &Path,
+    _window: &ParentWindow,
+) -> Result<(), BrowserError> {
+    let path = path.to_owned();
+    ask(bus, move || {
+        if !path.is_dir() {
+            return Err(OpenError::Refused);
+        }
+        opener::open_file(&path)
+    })
+    .await
+}
+
 /// A bus of another address is a test's, which has no shell: nothing may open on the screen of whoever runs it.
 async fn ask(
     bus: &Bus,

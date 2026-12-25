@@ -12,7 +12,7 @@ use my_mail_net::ServerText;
 
 use crate::capability::Capabilities;
 use crate::lexer::{Cursor, Malformed, Piece};
-use crate::mutf7::MailboxName;
+use crate::mutf7::{self, MailboxName};
 use crate::structure::{self, Structure, UnreadableStructure};
 use crate::uids::{Uid, UidList, UidSet, UidValidity};
 
@@ -344,6 +344,23 @@ pub struct GmailData {
     pub thread_id: Option<u64>,
     /// The labels, as Gmail writes them (modified UTF-7).
     pub labels: Option<Vec<Vec<u8>>>,
+}
+
+impl GmailData {
+    /// Whether the message is in the inbox or has a label of the user's that is none of `known`, which are whole names; `None` when the
+    /// server didn't say its labels. Gmail's own labels begin with `\` and are no doing of the user's, but for the inbox.
+    #[must_use]
+    pub fn is_elsewhere(&self, known: &[&str]) -> Option<bool> {
+        let is_known = |name: &str| known.iter().any(|one| one.eq_ignore_ascii_case(name));
+        let is_new = |label: &Vec<u8>| {
+            if label.starts_with(b"\\") {
+                return label.eq_ignore_ascii_case(b"\\Inbox") && !is_known("INBOX");
+            }
+            let written = std::str::from_utf8(label).is_ok_and(is_known);
+            !written && !mutf7::decode(label).is_some_and(|name| is_known(&name))
+        };
+        Some(self.labels.as_ref()?.iter().any(is_new))
+    }
 }
 
 impl fmt::Debug for GmailData {

@@ -115,7 +115,7 @@ jobs:
           done
           df -h
 
-      # Every crate but those of the two jobs below. A new one has to be added here: CI's first job looks for that.
+      # Every crate but those of the three jobs below. A new one has to be added here: CI's first job looks for that.
       - name: Text, messages and files
         if: ${{ !cancelled() }}
         timeout-minutes: 60
@@ -151,13 +151,6 @@ jobs:
         run: |
           "$PYTHON" .github/ports/ports.py crates 6-system my-mail-system
 
-      - name: Store and core
-        if: ${{ !cancelled() }}
-        timeout-minutes: 60
-        run: >-
-          "$PYTHON" .github/ports/ports.py crates 5-core
-          my-mail-store my-mail-core
-
       - &summary
         name: Summary
         if: ${{ !cancelled() }}
@@ -175,6 +168,59 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ports-${{ github.job }}-${{ matrix.system }}
+          path: target/ports
+          retention-days: 3
+
+  # The two crates whose tests take longest, side by side: on Windows the core took 17 minutes, and the store was cut off after 38
+  # (2026-12-25), most of them in the histories of calendars and contacts. No test is left out; `ports.py groups` looks at that.
+  core:
+    name: ${{ matrix.part }} (${{ matrix.system }})
+    needs: plan
+    if: needs.plan.outputs.crates != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(needs.plan.outputs.crates) }}
+        part: [Core, Store, Calendars and contacts]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 180
+    steps:
+      - *checkout
+      - *prepare
+
+      - name: The core
+        if: matrix.part == 'Core'
+        timeout-minutes: 90
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 5-core my-mail-core
+
+      - name: The store, without its calendars and contacts
+        if: matrix.part == 'Store'
+        timeout-minutes: 150
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 5-store --without calendars::,contacts:: my-mail-store
+
+      - name: The store's calendars and contacts
+        if: matrix.part == 'Calendars and contacts'
+        timeout-minutes: 150
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 5-store-days --only calendars::,contacts:: my-mail-store
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          TITLE: ${{ matrix.part }}, ${{ matrix.system }}
+        run: |
+          df -h
+          "$PYTHON" .github/ports/ports.py summary "$TITLE" | tee target/ports/summary.md
+          # GitHub shows at most 1 MiB.
+          head -c 1000000 target/ports/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ports-${{ github.job }}-${{ strategy.job-index }}-${{ matrix.system }}
           path: target/ports
           retention-days: 3
 

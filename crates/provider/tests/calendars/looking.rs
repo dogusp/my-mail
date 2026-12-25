@@ -36,7 +36,14 @@ async fn move_elsewhere(world: &mut World, to: EventTime) {
         time: Some(to),
         ..EventWish::default()
     });
-    let other = world.call(EventWork::Change { seen, wish }, Telling::Nobody);
+    let other = world.call(
+        EventWork::Change {
+            seen,
+            wish,
+            loses: Box::default(),
+        },
+        Telling::Nobody,
+    );
     done(
         world
             .send(&other, Some(&kept), Attempt::First)
@@ -70,6 +77,7 @@ async fn one_of_a_series_changed_elsewhere_is_asked_about() {
             let work = |title| EventWork::Change {
                 seen: seen.clone(),
                 wish: Box::new(titled(title)),
+                loses: Box::default(),
             };
             let other = world.call(work("Board meeting"), Telling::Nobody);
             done(

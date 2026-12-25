@@ -212,7 +212,9 @@ stays off: the authorisation code flow with PKCE does not need it (only device c
   the core ignores `OpenSignInPage` in it), never `WaitingForBrowser`'s look;
   `Toasts.act()` on a removal toast is `UndoRemoveAccount`, and
   `dismiss()`, `expire()` or a newer toast is `FinishRemovingAccount`; `tryAgain()` resends the
-  last `StartSignIn` or `SignInAgain`, which the bridge keeps. Values that carry an address, a name
+  last `StartSignIn` or `SignInAgain`, which the bridge keeps. Every sign-in has a number (`SignInAttempt`) that the bridge
+  gives it; its cancelling and every `SignIn` event carry it, and what is late for another number does nothing: the core answers
+  the closing of a card that is over while the next sign-in has begun. Values that carry an address, a name
   or Microsoft's text print nothing of them in `Debug`; the core logs events by kind only.
 - *Adding never leaves half an account.* The row is written hidden (`removal_pending`), then the
   refresh token is saved (the one keyring write that may ask to unlock), then the row is confirmed.
@@ -403,6 +405,13 @@ mailboxes (ROADMAP, "Things the owner has to do by hand").
 - **Focused and Other** come from each message's `inferenceClassification`; moving a message between
   them updates it on the server, so Outlook learns from it too.
 - **Conversations** group by `conversationId`; the list shows one row per conversation by default.
+- **The top of a mailbox** is what its Inbox lies in: a folder at Microsoft, nothing elsewhere. That is not the same as a folder that is gone (`FolderProblem::Gone`), nor as an
+  account whose folders nobody has read yet (`FolderProblem::NotReadYet`). At mail servers that keep the user's folders inside the inbox (`INBOX.`, by `NAMESPACE`, or because
+  nothing is anywhere else) those are shown at the top, and what is made at the top is made there, so the list gives it back in the place the store knows it by.
+- **Conversations where the server has none** (IMAP; `crates/store/src/threads.rs`): made here from `Message-ID`, `References` and `In-Reply-To`. `thread_ids` has every id a
+  message names, also of mail that never came. Whoever sends mail chooses these ids, and what is done to a conversation is done to all of it, so two conversations become one
+  only when everybody in both has the same subject (without `Re:`), and a message that others named before it came is let in only where everybody has its subject or names it.
+  Apart is harmless, together is not. What a server says of conversations always holds.
 - **Snooze.** Graph has no snooze. my-mail moves a snoozed message to a folder of its own
   ("Snoozed", made with the first one) on the server, so it leaves the Inbox on every device. The time is
   kept here, in `snoozes`, by the message's Graph id (decided 2026-12-22; first planned as an extended
@@ -505,6 +514,12 @@ actions, undo, pages, failures and restarts that must end with both sides equal.
   stopped, `OutcomeUnknown`, `Skipped`), the message is asked for before anything about it is sent again;
   then what is still missing is sent. So a crash between any two steps repeats nothing. Every change sets
   a state (nothing here copies or sends), so asking and sending the rest is safe also after `Skipped`.
+- *Only in doubt.* A message the user isn't changing can be in doubt too: a full pass did not name it, or a list lacks a mark it has. That can be a whole mailbox, and nobody
+  waits for it. So it is `Work::Check`, not `Work::Ask`: after everything the user did, twenty messages every ten seconds with the rest of the sync in between, and at Gmail
+  outside the part of the quota kept for the user. It is written down with the message, so a restart goes on with it. The update that brought places leaves none: the
+  lists of the full pass say them, and only a message they have in another folder is checked.
+- *Back where it was.* A folder does not say every place a message was in (a draft in the inbox is shown in Drafts). Where moving it back into that folder would lose one,
+  the step keeps them all, and Undo sets exactly those (`Places::of_return`).
 - *Where it is.* When a page says that a changed message left its folder, it may have been moved by our own
   request, by the user's telephone, or deleted: it is asked for, and its row stays meanwhile. A message the
   server moved for us is remembered (`message_arrivals`) until a page of the new folder names it; if a
@@ -769,8 +784,7 @@ rules are `crates/compose` (§8.1), the requests `crates/graph`; this puts them 
 promises that hold whatever fails and whenever my-mail ends:
 
 The hub never asks which provider an account is at, only which **way** a mail leaves it (`courier.rs`, `Way`): the server has the
-draft and sends it (`server_draft.rs`, Microsoft), or the message is made here and handed over whole (mail servers; the handing over is not built yet, so
-nothing goes out from such an account). The way says when a file is where it has to be: with the server, or on this computer. What follows is about the first.
+draft and sends it (`server_draft.rs`, Microsoft), or the message is made here and handed over whole (mail servers and Gmail). The way says when a file is where it has to be: with the server, or on this computer. What follows is about the first.
 
 - **What was written is never lost.** The text is on this computer before anything else is done with it: a
   mail is written down 2 s after the last change, at the latest every 10 s while the user goes on
@@ -792,9 +806,30 @@ nothing goes out from such an account). The way says when a file is where it has
   leave to try again (§8.1 allows that when it is proven; Graph proves it never). A state in the database that cannot be read
   counts as "may have been sent".
 
+*Drafts at a mail server and at Gmail* (2026-12-25; `writing/versions.rs`, `writing/parcels/saving.rs`). Neither has what Graph has: a draft that is changed in parts. Each
+version is the whole message with all its files. At a mail server it is another message, with a `Message-ID` of its own; at Gmail the draft has a number that stays, and its message changes.
+
+- **Every version is noted before it goes** (`draft_copies`: asked, there, leaving). One without an answer is looked for before another goes up beside it, so a crash or a lost answer leaves neither two drafts nor none.
+- The version before is removed only when the new one was seen there. One that another device changed is not ours any more, even if it kept our `Message-ID` (its size says so): it stays, both are kept, and the user is told, also when all that is known is that ours is gone.
+- **When**: when the window closes or my-mail ends, and while writing at most once a minute; with more than 5 MB of files only then, as each version uploads all of them. The words are on this computer all the time, and the window says where they are.
+- A file that only a version there has (a draft another program wrote) is fetched before that version is replaced. A message without a `Message-ID` or size, or one too long to show whole, is opened as a copy.
+- Before a mail goes, it is looked once more how its draft there stands. Is it gone, another device may have sent it: the user is asked ("This draft is no longer on the server"). Was it changed, both are kept: ours goes, theirs stays in Drafts, and a toast says so, as at Microsoft.
+  If the server can't be asked, the mail goes after a few tries: that is what the user wants.
+- **That a version was gone without us is written down of the draft** (`drafts.was_gone`), in the step in which that version is forgotten or a new one takes its place. So it survives a crash and a normal end. It is said while my-mail runs, and
+  forgotten only once it was said where the mail is open, or the user answered in the outbox ("Send anyway", "Open as a draft"): a mail on its way out is asked about before that. What else the server may have of the draft stays noted, and goes with it.
+- After a mail server numbered its folder anew, a draft it does not show is not taken for one that is gone: it is looked for again for a while (`OldDraft::Unseen`).
+- To another account a draft moves as at Microsoft: the new row has the words, and the old one stays behind until every version of it is gone there.
+- Bcc is in the draft, or it would be lost. `versions::make` is the only place that makes what goes up, and it can say "not readable there", as of a mail that goes out signed or encrypted: then nothing readable is asked of the server.
+- **An encrypted draft is a version too, encrypted for its writer alone** (`writing/own_draft.rs`), at every provider. To and Cc, the date and the `Message-ID` can be read outside; the subject,
+  the text, the files and Bcc are inside. It is known by a mark (`X-My-Mail-Draft`) that stands outside and inside and belongs to its `Message-ID`; an encrypted draft without it is another program's and is
+  not opened. What the message can't say (that it quotes an encrypted one, how many files it has) goes along inside, without anything of this computer. Opened on another
+  computer it is written down there encrypted as well. One of which a file is missing isn't opened, as the next version would take its place.
+- **At Microsoft** an encrypted draft is a whole message laid into Drafts, while every other draft there is changed in parts. Exchange may write its frame in other words, so what is encrypted in it says whether it is still ours;
+  visible text, other recipients or another number of files mean that another device changed it, and both stay. Graph takes a whole message of about 3 MB (`LARGEST_WHOLE`): a larger one stays on this computer, and the window says so.
+  A draft that is only signed stays on this computer at every provider.
+
 *Sending through a mail server.* The hub has the message made (a **parcel**) as soon as the mail is in the outbox and its window is gone, with or without a connection, and
-then hands it to the outgoing server. This way is for accounts at mail servers; Gmail's comes on top of it. Not built yet: drafts kept at a
-mail server (its window says until then that they are only here). From an account whose way is not built (Gmail's API) Send says so (`SendBlocker::NoWay`), and nothing gets into the outbox.
+then hands it to the outgoing server. This way is for accounts at mail servers and at Gmail; what is different at Gmail stands after it.
 
 - A parcel says what it was made of, and is the mail's only while that is what is agreed to. After any other agreement it is made anew; Undo and "Take back" delete it with its bytes.
 - The time to undo does not end before the parcel is there. What the disk refuses is tried again; what only the user can mend (a file that is cut short, a recipient that is none) is said at once.
@@ -825,6 +860,20 @@ mail server (its window says until then that they are only here). From an accoun
 - *Quitting*: what is in its time to undo is sent, as at Microsoft. After three quarters of the time quitting has (`quit_patience`) no mail begins, and one that is not marked is ended; the last quarter is for the answers.
   A report that arrived while the tasks were ended is still read and written down.
 
+*Sending through Gmail.* Everything about parcels holds, but Gmail has no end of a message that can be held back. What goes at most once there is a **draft**, so the parcel is laid into one and that draft is sent
+(`writing/laying.rs`, `crates/provider/src/gmail_post`).
+
+- **What is asked for is written down first** (`parcels.remote`): that a draft is made, under which `Message-ID` and since when; then which draft it is; and with the mark, that it is asked to be sent. After a lost
+  answer or a crash the same draft is found again, and no second one is made. When it is not found, what was sent since is looked through first: the user may have sent it from the phone. When the disk refuses one of these notes, the step after it is not taken.
+- **While the draft is there the mail was not sent.** Such a proof mail servers don't have: after an attempt without an answer the same draft is looked at, and the mail goes again by itself, at most as often as others that
+  fail (`TriedTooOften` after that). What was sent is known by the message itself, then by its `Message-ID`, then by its words and people.
+- A draft that is **gone**, and nothing that was sent is ours, is a question for the user: it may have been sent and deleted. Only "Send again" lays down another one. What was sent since the draft was made counts, not only since it was asked to be sent.
+- A draft that another device **changed** is somebody else's text: it stays, the mail goes in a new one, and `OtherKept` says so. After an attempt without an answer it is a question instead: that request can still come through and send what is there. A draft sent from another device as it was is the mail.
+- Gmail reads from the header who gets the mail, so it gets the bytes with Bcc, and takes Bcc out for the others. It keeps the copy in Sent itself: nothing is looked for or uploaded there.
+- **What does not go any more leaves no draft there** (`parcels/giving_back.rs`). Taken back, thrown away, sealed in fewer parts or sent from another account, the note stays in the database without the mail
+  (`Store::laid_behind`) until its draft is deleted, over restarts and without a connection too. One that was only asked for may come late and is looked for during ten minutes. One that another device changed stays, and `CopyKept` says so.
+  When the account is removed in that time, the draft stays in Drafts at Gmail: nobody is signed in any more to delete it.
+
 - `seal.rs` makes the message, whole, from exactly what the user agreed to: once without a word of Bcc, and, when there is Bcc, once more with it for Sent.
   Each sealing has a `Message-ID` nobody can guess; the Date is the moment of Send. The bytes are flushed, read again from the disk, checked as a server will
   check them, and known by their SHA-256. An attached file goes only while its copy has the bytes it was attached with (`draft_files.sha256`, taken while it is
@@ -834,6 +883,96 @@ mail server (its window says until then that they are only here). From an accoun
   `Handed::outcome` is what the end means for the outbox. A server that ends the conversation before it has the message is tried again after 5 s, 15 s, 1 min, 5 min, 15 min and
   then every hour, and that is no try (`Wait::Reached`); neither is what this side stopped (`Outcome::NotMade`).
 - An answer names what it answers itself (`record::Thread`): from the original's header, or, when only its text is kept, by its own `Message-ID`.
+
+*Mails about meetings* (2026-12-25; `writing/meeting.rs`, `crates/store/src/meeting_orders.rs`). my-mail writes them by itself, from `crates/meeting-mail`: an answer to an
+invitation that came by mail.
+- **An order is a draft nobody sees** (`drafts.purpose = 'meeting'`): the whole mail in `drafts.meeting`, in the outbox from its first moment, in one transaction with
+  the answer it gives (`meeting_replies`). It is never in Drafts, here or at a server, never opens in a window, and always goes as a parcel, with everything that
+  holds for parcels: not twice, not again without asking when its fate is unknown. What is agreed to covers all of it, the calendar text too (`MeetingMail::digest`): one
+  that reads otherwise later is not sent (`NotAsAgreed`).
+- **Its time stamp is the time of the press** (`DTSTAMP`), written down once and always later than that of the answer before, as the organiser's program takes the
+  later one. So a second answer takes the place of a first that has not left, in one transaction; beside one that may have left it goes, and the order in which
+  they arrive makes no difference.
+- **It is in the Outbox only when the user has to do something**; until then its toast has Undo (`TakeMeetingBack`), and the card says how it goes. Sent and thrown away look the
+  same to the outbox (`OrderState::Over`), and the store says which it was: the answer stays when its mail was sent or let go as sent, and goes when it was taken back or thrown away.
+
+- **They can't be encrypted, so nobody marked "Always encrypt" gets one without a yes** (2026-12-25; `protection/marked.rs`). `marked_among` asks the keys
+  (`Protects::marked`) before an order is queued; when they can't be asked, everybody counts as marked (`Marked::is_certain` is `false`). An order for somebody
+  marked is not queued and comes back as `NotQueued::Marked` with the people. It goes when it is given again with a `Marked` that names all of them
+  (`Marked::has_all`), which only a press of the user makes: somebody else who is marked by then is asked about anew. Nothing of the question is stored, so
+  Undo, a crash or a closed window send nothing. The mark is asked for when the order is queued, not again when it leaves.
+
+*The mails to guests* (2026-12-25; `calendar/mails.rs`, `crates/sync/src/calendars/mails.rs`). At a server that tells nobody, the engine has the mails written once the outcome
+of a change is known, and **the outcome and the mails are stored in one transaction** (`Store::item_change_told`): before it nothing is queued, after it each guest has a mail in the
+outbox, whatever is cut off. What is in them follows from the event before (kept with the change) and after (the outcome's news):
+
+- **Who hears.** `Told::ByMail`: everybody the change is about. `Told::ByServer` with some it couldn't reach: only those. `Told::Nobody`: nobody. `Told::Unknown`: nobody by
+  itself, because they could hear of it twice; the notice stays in `item_notices` until the user decides.
+- **When.** The time for Undo was spent before the server was asked, so these mails go at once. `DTSTAMP` is the moment of the click.
+- **"Send it by mail"** compares the event as it was with what the calendars have now, takes all open questions about the same event together, and hands the mails to the
+  writing hub (`MeetingTask::Tell`), where they have the time for Undo. They are one press: they are taken back together or not at all, and then the question is there again.
+  `notice_mails` keeps the press after the question is over: once one of its mails is out, the others can't be taken back. One that was thrown away doesn't come back by Undo
+  when another press, or "Leave it", settled its question meanwhile (`StoreError::Overtaken`).
+- **What can't be written** (the calendar text can't be read) leaves its notice, and the user hears that my-mail told nobody. The change itself is saved all the same.
+- **Who has no mail address** is counted while the mails are written (`Written::no_address`) and stored with the outcome in its notice, as the others' mails go: rooms
+  are not counted, nor are people the server named by their addresses. On "Send it by mail" nothing of it is said, as the server may have told them.
+- **Whoever is marked "Always encrypt"** gets no mail by itself. The others get theirs, and a notice of its own (`Afterwards::held`, by account, as a
+  move has two) is stored in the same transaction, beside the one for whatever else is left. `After::held` names them, several changes of an event in one.
+  `CalendarCommand::TellReadably` has the mails written after all, `Seen` leaves it. "Send it by mail" for somebody marked is answered with `TellingAsks`.
+- The writing hub begins after the calendar's. What is queued before it hears is kept by `Mailer`, and is in the outbox anyway.
+
+*Signed and encrypted.* A mail that is to be protected goes out as a parcel at every provider, Microsoft too (`writing/protecting.rs`, `Protection` in `crates/store`).
+
+- **Nothing readable is made in the place of what can't be protected.** Without a key of ours, a key of everybody it goes to, the helper program or
+  a passphrase there is no parcel, and so nothing to send: the mail waits in the Outbox and says why (`FailureReason`). What was found out while it
+  was written counts for nothing there; whose keys there are, and whether the user has to be asked about one, is asked anew. The only ways to a readable
+  mail are the user's own switch and "Send without encryption".
+- It is sealed **once**, for what is really sent. The copy in Sent is the encrypted message itself, which our own key opens too.
+- **Whoever is in Bcc gets a part of his own**: the keys that open a message stand in it for everybody to see. The part that failed goes first when it is
+  sent again, and one of which a part went out can't be taken back or sealed anew.
+- **A draft of it is never readable outside of memory** (`closing.rs`, `sealed_drafts.rs`): text and files are encrypted for its writer before they are
+  written down, the table refuses a row where that isn't so, and only a version encrypted the same way goes to the server (above). What was saved readable at the server
+  before Encrypt was switched on is deleted there for good, over restarts and offline too; until then the bar says so. When it can't be encrypted, the last
+  version that could be stays and the window says that the newest isn't saved.
+- **It is noted which key of ours opens a draft and each of its files** (`sealed_for`), because that key may be replaced or removed, and the draft may
+  go to another account (`closed_for.rs`). What another key opens than the account's is closed anew beside the hub, one draft at a time, and stays the
+  same draft: its version, and with it what the user agreed to send, does not change. **A key is removed only after the drafts have left it**
+  (`ForDrafts`): from the moment it is to go nothing is closed for it, and the drafts and unsealed messages nothing else would open are named, with those
+  that were thrown away and that Undo still brings back. With any that the user didn't agree to lose (`KeysCommand::Remove::with_drafts`, by their
+  numbers, none at first), the key stays and the user is asked again. While one is still being encrypted, or when nobody answers, nothing is named that could
+  be agreed to, and the key stays.
+- **The passphrase is tried on the key that is asked for.** An account may have a key and a certificate; the bar, the Outbox and what is opened all
+  carry the same `OwnKeyId` (`NotProtected::Locked`). A new key of somebody else is agreed to by its name, so one that came while the bar was
+  shown is asked about again.
+- **An answer takes its text from what was opened** (`Opens`, `writing/open.rs`), never from the screen. One to an encrypted message is encrypted by itself.
+  Nothing of the message is quoted while it is closed, when it isn't certain whose it is (`Rules::is_never_quoted`), or when the account has no key; also not
+  what stood around it. Of one that is encrypted in part, the text around that is quoted and no frame. One that is signed alone is quoted as any other.
+  What was in a protected message is on no server, so its files come from there too. Whom the answer goes to, and its thread, stand outside.
+- `guard.rs` finds out while it is written what could be done, and what the bar says. Send waits for the answer that belongs to what stands there now.
+- **An error never means readable.** When the keys can't be asked, whoever may be marked "Always encrypt" counts as marked (`Unsure`, `WithoutKeys`), so
+  Encrypt goes on by itself, and off again once it is known better. A mail whose way isn't known, or whose newest text isn't kept in that way yet, is
+  not put into the outbox; when my-mail quits in that moment it stays a draft. That Send was pressed when its way wasn't known is written down of it
+  (`drafts.held_back`, migration 47, `held_back.rs`), and the user is told once at the next start.
+- **Nothing is told before somebody hears it** (`listening.rs`): the core reads what was left at the last end before there is a window. Every notice waits for
+  `WritingCommand::Listen`, which `Compose` sends once it is attached, and what is said only once counts as told only then. The other hubs do the same in
+  the way that fits them:
+  - *Changes to mail that failed* come after `ActionCommand::Listen`, from `Actions`, and stay "not told" in the store until `ActionCommand::Seen`, which is sent
+    when the user is done with the toast (`Store::failures`, `Store::failure_was_told`).
+  - *Changes to events* that wait or stopped, what is left after them and what was written and not sent are told again on `CalendarCommand::TellAfter`. Every object that
+    needs them asks when it is made.
+  - *How old this version is* is told, and noted, after `AppCommand::TellAge`, from `MailStatus`.
+  - *What is said once and stored nowhere* (`dispatch.rs`, `Once`: a removal that couldn't be finished, a contact's change that stopped, a rule that is gone or may not be
+    changed) waits in the dispatcher for the object that tells it (`Dispatcher::attach_for`).
+- **Several of these never cover each other**: `Toasts` says them one after the other (`tell_in_turn`), and each is done with only when its own toast was.
+- **What a draft leaves behind is deleted for good** (`drafts.erase`, migration 41): at another account, before it was signed or encrypted, or saved past the
+  store. The draft here has all of it and may be encrypted later, so nothing of it goes into Deleted Items, and a copy that lies there already is
+  deleted from there. Files that are only in such a copy are fetched before it goes.
+- **Only a draft that is to go out readable is saved at a server** (`versions::may_be_readable`, and `ask_draft_copy` in the store). The wish stands in the
+  draft's own row, so it holds before Send, in the outbox and after Undo; while the first of it is still being encrypted the open window says so.
+- **A subject that stands only inside stays inside** (`MessageSummary::hides_subject`, `HiddenSubject`). An answer says it only in a mail that hides it too:
+  OpenPGP does, S/MIME doesn't. Everywhere else it is "Encrypted message", in the window, in the draft at the server and in what is made at last, also
+  when the switch or the keys change. What the user types where others can read it is his own.
+- A draft that another program encrypted isn't opened, and one that it signed is opened as a copy, so that the original stays.
 
 `tests/sealed.rs` holds both against a store and an outgoing server that does something wrong at each step; `tests/sealing.rs` holds what the hub does with the first,
 and `tests/handing.rs` what it does with the second. `tests/looking.rs` has the looks and `tests/copying.rs` the copy in Sent. `tests/upgraded.rs`
@@ -939,7 +1078,8 @@ provider: it works with `Calendars` (`crates/provider`) and the store, and never
   `Afterwards`, for whoever writes to the people.
 - **A move to another account** needs that account's client. While it is signed out, or its server is busy, only the move waits.
 - **A calendar that is gone** leaves with the list. A colleague's is on no list: it goes when its own server says twice in a row that it is not there. A
-  refusal (403) is not that: what was read stays, and the problem is shown.
+  refusal (403) is not that: what was read stays, it is tried again later and later, and `CalendarNotice::Closed` names the calendars it is so with (2026-12-25).
+  It is never the account's trouble, and how old such a calendar is says nothing about the rest.
 - **Counting** a series (Google and `CalDAV`) needs no server. It runs beside the requests, on threads of its own, and so also without a network. When the computer
   comes to another time zone, or the zones' rules change, everything is counted again.
 
@@ -957,9 +1097,20 @@ of calendars and windows (2026-12-24).
   change or delete it later.
 - **What an own change hides is asked about too.** A change that waits lies over what the server says. Where somebody else wrote something under it, a later
   change was made without knowing of that: before it goes out for the first time, or is planned, the user is asked, and what they agreed to is not asked again.
+  Of a contact's field with an own change over it, the user knows what they saw when they made that one: a later change is compared with that
+  (`note_hidden`), so nobody is asked about a note that only they had touched.
+- **A long reading doesn't undo what the user just did.** A reading from the start can go on after a call of ours was answered, and still say what was
+  before it. What the call brought stays, and the contact is read by itself, so that nothing somebody else wrote meanwhile is missed (`contacts/news.rs`).
+- **A contact that is gone may only have another id.** Some servers give one by themselves, and their lists say so later. Whoever is to be deleted
+  and isn't there is deleted here at once, but the deletion stays until a list that was read an hour later still doesn't name them (`LAG`,
+  `contacts/outcomes.rs`): if they come back under another id, they are deleted under that one. Who was to join a group and wasn't found is looked for in the
+  same way (`contacts/sought.rs`).
 - **An answer counts only for the sign-in it was asked with.** One that comes after a new sign-in says nothing about the new one.
 - **Whatever comes to rest is told, once.** Most changes stop with the answer to their own request; some stop in the store with what became of another
   one. When nothing is left to ask, each engine looks at what waits, and tells what stopped since (`sync/src/at_rest.rs`).
+- **What was hidden stays hidden until the user was asked about it** (2026-12-25). An own change that waits lies over what somebody else wrote. However that change ends, done, refused,
+  let go or taken back, the later ones made on top of it still ask first: this is noted with them before the change that hid it goes (`saw::remember`). Only the answer to "somebody
+  else changed this" counts as having seen it. After any other answer ("who tells the others?") the change stays compared with what the user saw when they made it.
 
 ### The calendar's hub
 
@@ -973,6 +1124,85 @@ of calendars and windows (2026-12-24).
 - **It has the clock**: at each full minute the present, what is over and what can be joined are worked out anew, and after sleep or in another time zone everything.
 - **What is chosen stays chosen** by its key while the rows change, and goes on to the days beside with the keys (`chosen.rs`, `keys.rs`).
 - **Without a calendar of its own yet** an account shows what the agenda has kept of it, once; the agenda still reads by itself until the hub takes over.
+- **What the user does is an `Act`, and one thing answers it** (`acting.rs`, 2026-12-25): it is stored (`Done`), something has to be asked first (`Asks`, and nothing was
+  done), it can't be done (`CannotBeDone`), or it is so already (`NothingToDo`). The hub keeps no open question: the interface sends the same act again with what the user
+  agreed to (`Agreed`), and the hub works it out anew. So a question that is left open for an hour, or a window that is closed, holds up nothing.
+- **What was agreed to holds for the event as it was then.** The event is looked at when the question is asked (`Store::event_sight`), and the change is stored only when
+  nobody else has written to it since (`Store::add_seen_change`, in one transaction). Otherwise the question comes again, with the event as it is now.
+- **Nobody gets mail without the user's word.** Who is told, how many, and what an earlier change that was let go may have sent already (`Store::told_before`) are said before.
+  What people hear of waits as long as Undo send, everything else 10 seconds. The first answer to an invitation is the user's word already, and asks nothing.
+- **"Always do this" is kept for the one account the question named** (`Question::WhoTells`): the one whose server leaves it open, which in a move can be either. Where nobody was
+  asked, nothing is kept.
+- **A move between two accounts can write two mails, and each follows its own account.** The invitation goes by what always holds for the account it goes to
+  (`MoveCall::telling`), the cancellation by what holds for the one it leaves (`MoveCall::called_off`). One question is asked at most, about an account whose server leaves it
+  open and that has no answer; where a server certainly tells nobody my-mail writes itself, and nobody is asked. An answer that the others are told is for the accounts whose
+  servers leave it open. **"Nobody" is for the whole move**: no mail goes from either account, but where "Always do this" says otherwise. The same holds when the question comes
+  only later (`MoveCall::told_by`). Where a server can't keep quiet, the user is asked whether people may hear of it.
+  That yes is for such a server: an account of which "nobody" always holds stays silent everywhere else (`Telling::ByServerOnly`), and my-mail writes nothing from it, also
+  not to people the server says it did not reach. This holds for a move as for every other change.
+- **A whole series loses at Microsoft only what the user was shown.** What they agreed to goes along in the call (`EventWork::Change::loses`), and the server is looked at once more right before the
+  change. Is it something else by then, nothing is written, and the question comes with what it is now (`EventOutcome::WouldLose`). Exchange has no condition for all meetings of a series
+  together, so what somebody writes in the instant between that look and the change is still lost. Google and CalDAV servers keep what differs.
+- **A message to the guests is offered only where it goes out.** To end a series no server takes one, so "this one and all later ones" is asked without the field; from the first meeting on it is the
+  whole series, and the message goes along. One that is given all the same brings the question again.
+- **What stopped is told once, and what waits always** (`waiting.rs`): also with the calendar closed, and after a new start. A change that guests may have heard of is not let go
+  before the user knows that. A change that only this computer refused was never sent: its record of being handed out goes (`handed::not_sent`), and for nothing else.
+- **Why a change failed is one of a few reasons** (`WhyNot`), taken from the first word of the problem in the store. That word is the refusal's own name where there is one, else
+  the kind of the error.
+- **A form is held in the core** (`form.rs` without any reading or writing, `hub/forms.rs`, 2026-12-25): the interface sets one field after the other and shows what comes back.
+  It is on the disk a second after the last change, on closing, before it is sent and when my-mail ends. **Sending stores the change and forgets the draft in one transaction**
+  (`Store::send_event_draft`), and Undo takes the change back and brings the draft in one (`Store::undo_sent_draft`), also after a new start: until the change is handed out the draft waits beside it (`sent_step`): whatever breaks off in between, it is there once, and nobody
+  is invited twice.
+- **Only what differs is sent.** The form keeps the event as the user was shown it beside what they made of it. What somebody else changes meanwhile is told, and until the user has said whether
+  it is taken over nothing can be sent. What the user does with the event in the grid is followed without a question. An event that is gone is never made anew unasked.
+- **Words that no list says are read when somebody looks at the event** (Microsoft's lists leave them out). Until then, and without a network, they are locked and everything else can be changed.
+  They are never sent as empty.
+- **The files of an event** (`files.rs`, `hub/files.rs`, 2026-12-25). `Attach`, `Detach` and `TryFileAgain` of a form copy what the user chose under `drafts/` (`calendars/files.rs` in the store crate), at once
+  and beside the hub, so the file may change or go afterwards. A copy belongs to its draft and to the change it is sent with, for a while to both, as Undo makes a draft of it again; what neither needs is
+  swept. A form that is closed while a file is copied says so when it is opened again. Nothing is sent while one is copied or missing (`FormProblem::FilesComing`, `File`).
+  - *Only events at Microsoft take files*, in one's own calendars, up to 150 MB each. Elsewhere `FormOffers::files` is false, and a calendar that is chosen afterwards names them among what it can't keep.
+  - *At Microsoft files come before the guests* (`graph/files.rs` in the provider crate): a new event is made without them, gets its files, and only then its people, so that the invitation is of the whole event.
+    Every step can be asked about again after an answer that was lost. When a file or the invitation is refused for good, the new event is deleted again before the error is told; a server that is away or
+    busy never ends it. The same holds for the second series of "this one and all later ones".
+    A new event is read before it is deleted (`give_up_new`). When it has people, whom an earlier try may have invited unheard, or somebody else changed it since that try, nothing is deleted and
+    nobody gets a cancellation: it is saved, with `Told::Unknown` when it was to have guests. When it can't be read, the outcome is one nobody knows (`CalendarError::NotSeen`), and it is looked at again.
+    A second series that has its people from an earlier try is ready: nothing is attached or asked again, and the old one is ended. When one of them can't be read, that is so only if nothing else
+    differs and just as many are there as were wished; its files are looked for, and the outcome says `Told::Unknown`. Otherwise both series stay, as ending the old one could take a meeting from
+    somebody who was never invited to the new one.
+    As long as the old series goes on, whatever is refused for good takes the new one back (`give_up` in `graph/cut.rs`). Its guests have an invitation and a cancellation by then, so the change ends at
+    once (`CalendarError::TakenBack`) and is not tried again by itself. When the new one stays, as deleting it is refused or somebody changed it, the outcome is `CalendarError::NotSeen` and never a plain
+    refusal. Once the old series has ended nothing is taken back.
+  - *A change adds first and takes off last*: the new files, then the rest of the change, then the files that go. What is refused leaves the event with its old files, and what was attached for it goes
+    again. Guests get what was taken off with one more update.
+  - *Files taken out for a whole series* were seen at one meeting, where Exchange can give them other ids. `FilesWish::seen_at` names that meeting and `FilesWish::known` how each file stood among those like
+    it; the provider finds it among the series' own by name, size and place. One it can't find with certainty stays, and the outcome is not `is_as_wished`, which the user is told.
+  - *The files an event has* are asked for only by whoever shows them (`CalendarCommand::Files` with `FileAct::List`), never for the quick look, and again when the event changed. They are opened
+    and saved by the same code as attachments of mail (`reading/files.rs`), with its checks: no program is opened, and the name is made safe. In iCalendar they stand in the event itself; a link opens in the browser, and its card names the host (`link_host`), as the file's name is a stranger's. Mail does the same (`AttachedFile::link_host`).
+- **The calendars themselves are managed by one command** (`pane.rs` without any reading or writing, `hub/pane.rs`, 2026-12-25): `CalendarCommand::List`, answered once with
+  `ListAnswer`. Hiding, the colour and where new events go (`calendars.for_new`, migration 42) are this computer's and ask no server; another name, a new one and a deletion are changes like
+  those of events, without Undo. What may be done with a calendar comes with it (`Offers`), so no rule of it stands in the interface.
+- **A calendar is deleted only by somebody who was told what goes with it.** The deletion carries what the user was shown (`Goes`), and is asked about again when more would go by then. What waits in
+  it is given up in the same transaction (`Store::delete_calendar`), as the question says, and none of it is sent first; what the server was asked for already has its end before that.
+- **A colleague's calendar is closed here and nowhere else.** The way back is the hub's memory until my-mail ends: it is opened anew, with the look it had.
+- **A colleague's calendar is opened by one command** (`shared.rs`, `hub/shared.rs`, 2026-12-25): `CalendarCommand::Shared`, at work and school accounts of Microsoft only.
+  - *The permission is asked for only when it is used.* The hub looks into what the account granted before it sends anything and answers `NeedsPermission`; the browser is the interface's, and
+    the same command comes again after the sign-in. One that is in the list is shown without the permission and without a network.
+  - *A "no" counts only for the sign-in the account has now*, as without the permission everything looks as if it were not shared: after a new sign-in the server is asked once more, and before
+    "not shared" is said the permission is looked up again.
+  - *Nothing is opened that the user didn't agree to*: where only busy times are shared it says so first. A question that was given up, or that a newer one took the place of, stores nothing. After a minute
+    without an answer it ends.
+  - *There is one calendar of a person*, whatever the capitals of the address. When they share more or less than before, the new one takes the old one's place, colour and all, and Undo brings that back. One
+    with something unsaved in it is not replaced.
+  - A shared calendar that was accepted in Outlook is in the account's own list, and Microsoft doesn't say there that it is somebody's main one. Opening it by the address as well shows it twice.
+- **The small month is worked out beside its view** (`small_month_view.rs`, 2026-12-25) from the core's `Stretch`, `week_number` and `plus_months`, with the days of `Shown` and the week of `Preferences`.
+  It has a place for the keys and is turned without a view being asked for, which the core has no part in; the core had a second one that nobody heard, and it is gone.
+- **How the user's week is comes from three places** (`preferences.rs`, `hub/preferences.rs`, 2026-12-25): what they set, else what their mailbox says (Microsoft's working hours, Google's when its
+  settings may be read; the first account in their order that says any), else the desktop's first day and Monday to Friday. What a mailbox said is kept (`work_times`, migration 43), so a start
+  without a network looks the same. Nobody is asked for a permission because of it. Google's hours of each day become one span, from the first to the last.
+- **A new event gets its reminder and its link here**, not in the interface: the reminder of the settings when it has a time and its calendar has none for all its events, and a link with its first
+  guest where the calendar makes links. What the user touched stays as they left it.
+- **The search among the events** (`search.rs`, `hub/search.rs`) goes on while it is open, whether a view is or not: it is asked of the store again whenever an event changed, and each second while events
+  wait for the index. A series is one row in what is to come and one in what is over (`Store::search_events`). Its last searches are apart from those of the mail (`recent_event_searches`).
 
 ## 6. Storage
 
@@ -1029,7 +1259,8 @@ of calendars and windows (2026-12-24).
   is prepared once.
 - **Settings** (2026-12-22, `crates/core/src/settings`) are one JSON file a person can read,
   `$XDG_CONFIG_HOME/my-mail/settings.json`: `folder_pane_width` and `list_pane_width` (left out: the
-  design's), `folder_pane_shown`, `reading_pane_shown`, `density` (`comfortable`, `compact`), `previews`, `conversations`.
+  design's), `folder_pane_shown`, `reading_pane_shown`, `density` (`comfortable`, `compact`), `previews`, `conversations`,
+  and more like them; those of the calendar are an object of their own under `calendar`, in words too (`"work_from": "08:00"`).
   It is read before the first frame, forgivingly: a value that is missing or makes no sense is the
   default, and an unknown one is kept when the file is written, so an older my-mail does not lose a
   newer one's. A change is written half a second later (dragging a pane writes once) and at the
@@ -1119,9 +1350,70 @@ of calendars and windows (2026-12-24).
   name, or is gone, that is so on every message and in what waits (at Outlook a category on a message is only a name). Of categories, what was
   put on and taken off is sent; only a server that takes the whole list is asked for the message first. The places from before the migration are not known,
   so such a mailbox is read once more, and what is here stays meanwhile.
+- **A label's own list** (migration 35, `labels.rs`). `ListScope::Label` shows the messages with one category of an account, from all of its folders but the bin and junk mail,
+  with paging, sorting, filters and conversations as in a folder. `labels` gives a category a number that stays when it gets another name, or is deleted and that is undone, so
+  an open list stays open; triggers keep it, and whatever writes `categories` needs to know nothing of it. `labels.shown` is the setting "Labels in the folder list": it is
+  this computer's, and a new label is shown. A category on a message has the account and the date of the message, so a label's newest are read along an index
+  (`message_categories_by_label`) however many there are. Making `Travel/Norway` makes `Travel` too, where that is missing and categories are labels.
+- **Gmail's labels with an app password** (`provider/src/imap/labelled.rs`, `relabel.rs`; `imap/src/gmail.rs`; Gmail's IMAP extension `X-GM-EXT-1`). Such an account is followed
+  as one mailbox (`SyncScope::Mailbox`, `Tags::Labels`), as with the API, and not folder by folder:
+  - **Every message is in exactly one of All Mail, Spam and the bin**, and is read only there; its id is its number in that folder. The other folders show it once more and are never
+    opened for reading. One cursor holds the positions of the three (`gl1.…`).
+  - **Its labels (`X-GM-LABELS`) say where it is**: the Inbox, Sent, Drafts and our "Snoozed" are places, the user's own are categories. A message whose labels Gmail didn't say is
+    asked for again, never taken for one without any. The list of folders has only the six places and "Snoozed"; labels made or deleted here are folders made or deleted there.
+    IMAP doesn't tell their colours: those are the user's, on this computer, and a new list doesn't take them away.
+  - **A move is a change of labels.** Only into Spam and the bin, and out of them, is a message moved (`MOVE`), and gets another id. A label is put on before another is taken off.
+    Nothing is ever expunged in All Mail, where what that does is a setting of the user's. Deleting for good goes through the bin. That is
+    written down before the first step (`message_deletions.begun`, with `X-GM-MSGID`, which is the same in every folder), so whatever ends it in between, my-mail's own end too,
+    it goes on in the bin. A page that says that the message left its folder doesn't end such a deletion, and it is reported as done only when the message is in none of the three.
+  - **Google promises no change number for a label**, so beside `CONDSTORE` the labels of the newest 500 messages are compared once an hour, and after a start.
+  - **It needs `MOVE`, `UIDPLUS` and the six folders.** The user can hide each of them from IMAP. Then nobody could say where a message is, and the account is followed folder by
+    folder, as at any mail server. Every round of the folder list decides anew (`ImapMailbox::follow`), and the engine reads its scope from the mailbox after each piece of work.
+  - **An account from before** turns over at its first round: the folders of labels go from the list, the mailbox is read once, and what waits under an id of such a folder
+    is asked for and gets its id of now. The adapter says which folder became which label (`FolderChange::BecameLabel`), and in the same transaction a change that waited on a copy in
+    such a folder is said in the new words, for the message in All Mail; it is unsure until the server was asked where that is. Rules of this computer name the label from then on. A
+    deletion for good under such a folder's id isn't carried out: the user is told that the message was elsewhere, as nobody saw what else it is in.
+  - **"Snoozed" is ours only when my-mail made it or mail sleeps in it** (`snoozed_folders`, `folders.made_here`); a label of the user's with that name is a label like any other. Names
+    that begin with a backslash are Gmail's own and never a label of the user's.
+  - **An import still makes folders** there, which are labels at Gmail; the labels of old mail beyond that one are named as a loss, as before.
+- **From an app password to one's own Google client** (`own_client.rs`; "Set it up…", DESIGN §3.36). The mailbox stays the same, and everything has another name: at IMAP a mail is a row for each
+  folder it is in, or, where its labels are followed there (below), one row under IMAP's id; at Gmail's API it is one row with places and labels. `Store::own_client_needs` says which folders and messages have to be named; the old way in is asked for them
+  (`X-GM-MSGID` and `X-GM-THRID`, which the API writes in hexadecimal), and `Store::use_own_client` changes everything in one transaction, or nothing.
+
+  | | |
+  | --- | --- |
+  | Rows of one mail | become one, with all places and labels, or stay the one they are; the one the lists show it by keeps its number, and a text or files that only another had go over to it |
+  | Folders of the user's | become labels: a move into one that waits becomes "put the label on, take the Inbox off", in the steps too, so Undo goes on working |
+  | A change that was under way | stays unsure: the new server is asked about the message before anything of it is sent |
+  | Snoozes, deletions for good, drafts, answers | go on under the new ids |
+  | Categories that were IMAP keywords | are put on as labels, as Gmail doesn't show keywords |
+  | Rules that run here | name the folders of now; a move into a folder that is a label gives the label and moves to All Mail. A mail has its turn once: who had it is marked under the new id, who waits goes on waiting |
+  | Lost | the place of a label's folder among the favourites, and that its row was collapsed |
+  | `NotYet` | A mail that may have left, a folder, category or draft that is being made, a message that was being changed and isn't where it was, and "Mark all as read" of a label's folder not yet read to its end are for the old way in to finish. Nothing changes, and it is tried again. |
+
+  The account manager does it (`accounts/manager/own_client.rs`), in this order:
+  1. The five steps and the sign-in at Google. It has to be the same mailbox, or nothing is changed.
+  2. While the account goes on working, IMAP is asked for the names (`ImapMailbox::at_gmail`) and the API for its labels. Which label is the Snoozed one is known by the folder's name.
+  3. The account's work ends, and only what came in since is asked for.
+  4. The new sign-in goes into the keyring, after a note in the database that it has to go again; then the transaction. It takes that note away and leaves one for the app password. So
+     whoever is stopped anywhere has one way in that works, and the next start removes the other.
+
+  With `NotYet` the account works on for 5 seconds and it is tried again, up to 6 times; then the user is told and can try again. "Cancel" counts until the transaction. An account that
+  has servers of its own for calendars or contacts loses them with that, so the user is asked before the steps, by the names of the servers (`Leaving`). What is there is compared with that
+  answer once more under the lock of the writes, right before the change: with a server that came since, nothing is changed and the user is asked again, with the sign-in kept. A change that
+  hasn't reached those servers is a `NotYet` of the store, so none is lost, and the card names the server it hasn't reached; stars that only this computer kept go with the contacts,
+  and the question says how many (`Leaving::stars`).
+
+  Afterwards the lists are read from their start; they name what is here already, so no message is loaded again. The way back, to an app password, is not built.
 - **Chosen folders** (`actions/chosen_folders.rs`, for saving mail to files). Whoever chooses the inbox means all that is in it, also what the lists show
   elsewhere, but nothing that is in the bin or in junk mail. Each message is there once, and the counts follow the same rule (`Store::count_in_folders`).
 - **The top of a mailbox** is what the Inbox lies in: a folder at Microsoft, nothing at the others (`NewParent::Top`).
+- **Snoozed mail at Gmail** (`provider/src/gmail/snoozed.rs`). Gmail's API has no label for its own snoozes, so the first snooze makes one of ours, called "Snoozed". Snoozing puts it on and takes
+  INBOX off in one request, waking does the reverse. **It is ours by its id alone, which the store keeps with the folder** (`Client::learn_folders`): a label of that name without
+  that note is the user's, stays a category and is left alone, and ours is then called "Snoozed (my-mail)", "Snoozed (my-mail 2)" and so on; in my-mail its folder is always "Snoozed". Another
+  computer's my-mail, or a new installation, therefore makes its own. When the answer to its making is lost, the new label of that name is ours; only when my-mail is killed
+  at that moment does an empty label stay behind. When somebody deletes the label at Gmail, nothing would bring its messages back any more: they are woken at once and put into the Inbox, there too
+  (`labels::keep_messages`); those in the bin stay there. Only this label's end does that, never that of another folder or one that Gmail refused to make.
 - **What the text says of a meeting** (`Store::mark_meeting`) stays with the message: Gmail's list does not know it, so a page that says nothing of it takes nothing away.
 - **Counts.** A folder's counts are counted here (from `messages`) once its messages are synced
   (a round has ended and no full pass is open); before, the server's counts from the folder list
@@ -1177,6 +1469,14 @@ of calendars and windows (2026-12-24).
     make "Everything" untrue. Older mail that was read stays a week after it was used. `crates/store/src/space.rs` counts the room
     each account takes, frees it, and says what is to be fetched ahead (§9.11);
   - the files of a message (its attachments) are kept the same way once they were fetched ahead (migration 8).
+- **The text of encrypted mail** (`crates/store/src/opened_texts.rs`; migration 51; DESIGN §3.41) is kept only while the user wants encrypted mail to be
+  found by its text, for each message that is opened from then on, with the name of the key that opened it. The index and the lines that a search shows
+  have these words from there alone: while it is off there is nothing to index. A text goes with its message's body, with its key and with its
+  account. Switching it off deletes the texts and their entries in one step, then works the index through until no deleted word is left in its pages
+  (FTS5 only marks them), and empties the database's log; until that is done the rule says `leaving`, and the next start goes on. When another program
+  reads from the log all the while, that is an error and it stays `leaving`. While texts are kept, SQLite writes zeros over what it deletes
+  (`secure_delete`), and the indexer empties the log each time it has tidied the index, so that the words of a removed key or account leave it too.
+  A text that comes while its key is being removed is looked at once more after it was written (`Opens::has_key`), and goes.
 - **Mail being written** (`crates/store/src/writing.rs`, `draft_files.rs`; migration 9): `drafts`, `draft_files`, `outbox`,
   `signatures` and `signature_choices`. This is the first copy of the user's own words and not a cache, so every
   one of these writes is flushed to the disk (`synchronous=FULL`) before it counts. The core
@@ -1205,6 +1505,15 @@ of calendars and windows (2026-12-24).
 - **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text
   and attachment names; for mail not cached locally the server's `$search` (KQL) fills in. One
   search box, both sources. FTS5 keeps one store and one transaction per change (§6.1).
+- **One way to compare addresses** (`address_key` in `crates/mail-model`), for the store, notifications, the agenda, meetings, who a
+  message is from and which account is here already: small letters, and the domain as it is sent (`münchen.example` is
+  `xn--mnchen-3ya.example`). A letter that only looks like another (the Kelvin sign, the theta of formulas, wide or circled letters) and a
+  character nobody sees make another address. A key is its own key, as what is kept by it is looked for by it. The servers' own forms go
+  through it too: Microsoft's rules for Focused and Other, guests, free times, contacts, Google's and Outlook files' people. It is never shown or sent: what is shown is what was written. In queries it is the SQL function `address_key()`, never in
+  the schema. **Rows of before 2026-12-25 need no migration:** their `address_key` has only its ASCII letters made small, which is the same for every
+  ASCII address; for the others, small tables are compared through the function, and where an index is used the address is looked for in
+  each way it can have been written (`address_spellings`: each letter beyond ASCII small or capital, for up to five of them; all or none
+  for more). `picture_senders` keeps the address as written, as its list shows it.
 - A per-account "keep mail offline for N months" setting bounds disk use.
 
 ### 6.1 Search
@@ -1250,10 +1559,11 @@ its flags changes nothing here, because those are conditions on `messages`.
 | Folded: case, accents, `ß`/`ss`, `ı`/`I`/`İ`/`i`, Arabic vowel marks and letter forms, Hebrew points, full-width forms | People type without them. `Müller` is found by `muller`, not by `mueller`: the second spelling would also find words it is not in. |
 | Chinese, Japanese, Thai, Lao, Khmer and Burmese give one token a character, searched as a phrase | Any part of a sentence is found without a dictionary. |
 | A row's number begins with the second the message was received in, and three more bits | FTS5 reads rows in the order of their numbers: the newest matches come first without sorting, and a search stops when the window is full. Rows numbered 1, 2, 3 would take 15 % less space but put the last synced first; 20 bits would take 26 % more. |
-| `prefix='1 2'` | Without it the first letters typed are the slowest searches. `'2 3'` is a third larger and leaves one letter slow; without it, three letters cost up to the times below, less for real words. |
+| `prefix='1 2 3'` (migration 34, 2026-12-24; `'1 2'` before) | Without it the first letters typed are the slowest searches. Three letters begin nearly as many words as two do, and had to be gathered from all of them. |
 | Not `trigram` | It would find the middle of a word, for several times the size, and nothing under three characters. Attachment names, where people remember the middle, are indexed with their parts set apart too (`Invoice2026_finalVersion.pdf`: `2026`, `version`). |
 | Positions are kept (`detail=full`) | Phrases need them, and every search in Chinese or Japanese is a phrase. Without them the index would be half as large. |
 | Newest first; `search_best` ranks by `bm25` with the subject and the sender weighing most | Mail is looked for by when. Ranking has to read every match. |
+| "Best match first" is weighed side by side from many matches on (`spans`, `weigh`, `best_of`) | Reading every match can't be saved, but it can be divided: each connection weighs a span of the index, and the best of all are the same ones in the same order (a property test compares them with SQLite's own `ORDER BY … LIMIT`). |
 | Snippets and matches are positions, computed from the text shown | The index holds no text, and the interface draws its own emphasis. |
 | Bodies as `my_mail_sanitize::plain_text` gives them, at most 1 MiB | The text people read: no styles, scripts or addresses of links. |
 
@@ -1301,7 +1611,7 @@ FTS5 is fast enough, so Tantivy is not needed.
 
 | Decision | Why |
 | --- | --- |
-| Triggers note a message in `search_queue`, in the transaction of the change; `Store::index_waiting` indexes the queue in pieces | A sync does not wait for the index, a crash forgets nothing, and mail from before the index gets in the same way (the migration queues all of it). |
+| Triggers note a message in `search_queue`, in the transaction of the change; `Store::index_waiting` indexes the queue in pieces, and before each piece of mail the events that changed (`events.to_index`) | A sync does not wait for the index, a crash forgets nothing, and mail from before the index gets in the same way (the migration queues all of it). |
 | What leaves (a deletion, a removed account) is out of the index in the same transaction; moves and flags are conditions on `messages` | A search never finds what is gone, and most changes cost the index nothing. |
 | While a text is not here the preview is indexed in its place | It is what the list shows of the message: not finding a word that stands there looks broken. |
 | `news` counts what happened to a queued message, and a piece takes out only what it read | What changes while it is being indexed is indexed again. |
@@ -1310,6 +1620,7 @@ FTS5 is fast enough, so Tantivy is not needed.
 | A text that is no longer kept leaves the index | "Keep 3 months" says what is on this computer, the index included. |
 | Searches run on a second connection, only for reading, with a thread of its own (`reader.rs`) | The slowest take hundreds of milliseconds; in WAL mode the lists and the sync do not wait for them. A search whose future is dropped is interrupted. |
 | What the calendar shows is read on a third, with its own thread (`Store::views`) | A view waits neither for a slow search nor for a page of a calendar that is written or an account that is removed. |
+| Work that can be divided gets more connections and threads for as long as it takes (`Beside`), all reading one state of the database | How much a word counts depends on all documents, so parts that saw different ones could not be compared. If somebody writes in the moment they begin, they begin again; if that keeps happening, one connection does it alone. |
 | Filters (`is:unread`, `is:flagged`, `in:`, `has:attachment`) are sets of ids read from an index of `messages` (`d.message_id IN (SELECT id …)`), not a look at the row of each match | See "The ten seconds" below. `account:`, `larger:` and `smaller:` still look each match up: no small index has them. |
 | `Store::written` changes after every write | The index and open results follow the mail without every writer telling them. |
 | At most 10 000 results (`MAX_FOUND`) | Nobody reads further, and "more than 10,000" says as much. |
@@ -1329,8 +1640,24 @@ all ids (up to 10 000) and the first 20 rows with their snippets.
 | best match, a very common word and another | 448, 73 (ids only) |
 
 The target, first results within 50 ms on a quiet machine, holds here for all but three letters of common words and a
-word with `is:unread`. `prefix='1 2 3'` would make three letters as fast as two, for an index about 40 % larger; it is not taken before a quiet
-run says that it is needed.
+word with `is:unread`. Both are mended since 2026-12-24 (migration 34).
+
+**The index of migration 34.** The prefix index of an FTS5 table that keeps no text can't be changed or built anew. So the migration empties the index and queues
+every message again; what waited already goes on waiting. Opening the database takes no longer for it: the index fills while my-mail runs, the newest mail first, and
+meanwhile a search finds what is in it so far, as after the first sync.
+
+Measured on 2026-12-24 with 200 000 made-up messages, medians in milliseconds, both at a load of about 50 on 24 threads, so far from quiet:
+
+| Typed | before | since 33 |
+| --- | --- | --- |
+| one letter, two letters | 4 to 5 | 4 to 5 |
+| three letters | 48, 79, 299 | 4, 5, 5 |
+| four letters | 20 to 24 | 12 to 30 |
+| best match, a very common word; a less common one | 478; 62 | 218; 39 |
+| a piece of the index | 42 | 53 |
+
+The aim, the first results of 200 000 messages within 100 ms, is met for everything but the best match of a very common word. Its weighing
+runs on several threads side by side; what that gives on a quiet machine is not measured yet.
 
 **The ten seconds** (found and mended the same day). The run above looked up every match in `messages` by its key. A row there is about a
 kilobyte and the matches are scattered, so a common word with a rare condition, which never fills the 10 000, reads the whole table.
@@ -1376,6 +1703,130 @@ asking the right mailbox and folder (`AskThere`); read, flagged and category are
 that come back (`admits`), and dates too, which are asked for a day wider because the documentation does not say in
 which zone a mailbox's day begins (`FilterResults`); addresses and words with punctuation match whole
 words only (`WholeWords`). A search returns at most 1000 messages, by the time they were sent.
+
+### 6.2 Bringing mail in
+
+Old mail comes in from files (`crates/import` reads them) into a mail account. The decisions are in `crates/core/src/import`, without a file, a
+server or a clock: `step.rs` (what a message does after each answer), `wait.rs` (when an import waits, for what, how long), `choice.rs` (what comes
+in, and the folders' names at the server). How far it is, is in the store (`crates/store/src/imports`; `exports.rs` for mail that is saved as files).
+
+- **Never sent twice, never lost untold.** A message is `asked` on the disk before a byte of it goes out. An answer that never comes, a crash or a
+  power cut leaves it so, and it is looked for at the server: at once after a restart, then after 10 seconds, 1 minute and 5 minutes, and once more at the
+  end. **It is not sent again when it isn't seen**: a server can still be taking it in long after my-mail was paused or closed, and then it would be in
+  twice. What the server never shows ends as not certain; only what went with its folder goes again. A message that was written down and had not left
+  yet when my-mail was cut off is among those: nobody can tell the two apart. After twenty in a row the import waits (`Refusing`). A server
+  can take one message in twice by itself: more than one of a message whose answer never came is told. **None of them is taken out**: no server says which one my-mail put there, and the user can have marked, moved or answered either.
+  A refusal, or a full mailbox, leaves no doubt (`doubt` and `holds` beside `tries`). Every message ends as in, there before, failed with its reason,
+  or **not certain**: the server has one with its number and other bytes (`Unsure`), it didn't answer and
+  doesn't show it (`NotShown`), or nobody could look (`NotLooked`). That one is never sent again, never taken out, and
+  counted apart. **One with the same bytes for the same folder is not sent either** once the first ended that way (`AskedImport::Unsure`), as it could
+  then be there twice: it has the outcome of the first, for the same reason, and both are in when the first is found.
+- **"Missing" is said after a last look.** Right before the result is written, whatever may have arrived all the same is looked for again. When a
+  stopped import can't have that look, it says "not certain" and not "it isn't there".
+- **"Stop here" always comes to an end.** A server that is busy or away is waited for, as the number that is told would be wrong without it. What only the
+  user could give is not (a sign-in, a permission, an organisation that forbids it): nobody asks whoever stopped an import. It ends then, and every
+  message whose answer never came is told as not certain (`NotLooked`). An event or contact a server was asked for is told so as well, and its change stays with the account
+  as any that waits (`leave_import_things`): the user may have changed what it makes by now.
+- **Two imports into one folder** don't take each other's messages for their own: ids another import holds are left out of every search, and a message
+  another one brought in meanwhile is asked for at the server and then not sent.
+- **Taking an import out again** takes only what the server's own answer to this import named (`APPENDUID`, or the id Gmail's API gives), by that id, and
+  by IMAP only while the folder is numbered as it was then (`UIDVALIDITY`) and the bytes are the same. What was found by looking is there, and is
+  never ours: the user can have the very same message. It stays, and is counted beforehand (`named`, `unnamed`); what the
+  user moved is counted apart from it. **Gmail's answer alone names nothing**: Google does not say what it does with a message that is there already, and
+  were there one for both, the id would be the user's own. So an id counts only when Gmail also says that the message is new: by the API, the history
+  after the moment before has it under `messagesAdded`; by IMAP, its `X-GM-MSGID` is in All Mail under a number not given out before, and the bin and
+  spam are as they were. What can't be asked (a folder hidden from IMAP, a history that is silent) is no. **What the user did something with since is
+  theirs** and stays (`changed`): a flag, an answer, a forward, a category it was not given, the inbox. An answer is `\Answered`; Gmail has no such mark,
+  so there it is a mail in Sent of the same conversation since the day before the import. This is looked at again right before a message goes. A server without `UIDPLUS` names
+  nothing, so nothing can be taken out there; the page knows it before the import begins (`can_take_out`). A folder that was only found stays too.
+- **The store lets a message begin**, not its caller: only while the import runs, its account stays, its folder is ready, and none with the same bytes is
+  on its way there. "There before" needs the number and the date to agree: a number alone is a stranger's word.
+- **A refusal is about the message or about everything.** What is about the account holds the import and costs the message nothing. Twenty refusals in a
+  row are taken for the server's fault: those messages wait again, and so does the import.
+- **Removing the account suspends it** and changes nothing it keeps, so Undo has nothing to put back, also when my-mail ended in between. When the
+  removal is final, the import is dropped at once and its rows are deleted in short steps.
+- **The dialog** (`hub.rs`) looks through the files in a task of its own (`look.rs`) and puts what it finds into the store in portions, as an import
+  that is `new`: it ends with the dialog, or at the next start. "Bring in" writes the choice, the record of the files and what the source lacks in one
+  transaction; from then on the import lasts. The core gives the interface numbers, kinds and names (`view.rs`), never sentences, but for the kinds of
+  what is missing (`losses.rs`): the saved list needs their words, so they are written there once.
+- **What an account takes** is asked through `Takers`, what opens files through `look::Files`.
+- **The password of a file** is in memory alone. After a restart the import waits until it is given again.
+- **One import runs at a time**, the oldest first, in one task (`run.rs`); one that waits for the user holds nobody up. The task can be cut off
+  between any two steps at the server: what it was about to do is in the store first, so the next run finds the folder it had made and looks for the
+  message whose answer it never got. A test ends my-mail at each of these steps, before the server acted and after it.
+- **What comes in is looked at again** (`check.rs`): each message once, by its id or by its number and bytes, and each folder is counted. What
+  is gone, changed or can't be found for certain goes into the list of what is missing; nothing is sent twice for it. "Not found" is never "there",
+  also when the user removed the folder: then all that was in it is told as missing.
+- **The same files**: before an import goes on in another run, the size, the time of the last change, the first and the last megabyte and 16 places between them have
+  to be as they were. A copy the user chose again may have another time.
+- The provider's side is behind `Way` (`way.rs`), over `Putting` of `crates/provider`. **Microsoft** takes old mail at its mail server alone, which needs
+  a permission of its own (`Permission::OldMail`). "Bring in" asks for it in the browser: the import sends the account manager
+  `Input::AllowImport` and hears how the sign-in ended; for the contacts of a Microsoft account (`Permission::Contacts`) it is the same. When the user goes back, the question ends too. A permission that is taken back while an import
+  runs makes that import wait for it, and it goes on by itself once it is given again; the mail and the other permissions stay as they are.
+- Messages are read into files of their own before they are sent (`prepare.rs`): in `imports` beside the database, twice as many as are sent at once and 512 MB, for the user alone.
+- **An event or a contact is taken out by what was kept of it when it came in** (`import_made`): the deletion carries that, and right before it the provider
+  holds the server's version against it. Where that is lost it stays and is counted (`unnamed`), never compared with what is stored now, which can be the
+  user's own change. The same for one whose answer was lost and that had to be asked for again (`import_calls.is_again`): the server's second answer says
+  what is there now, not what was written.
+- What came in can be taken out again for 30 days; the results of the last 100 imports stay.
+
+**Events and contacts** (`things.rs` in the core, `imports/things.rs` in the store) come with the mail or alone, into a calendar and a group of contacts made
+for them.
+
+- **Each is a waiting change like the user's own**, sent by the engine of calendars or contacts, eight at a time. The change and how far the thing is are
+  written in one transaction, and so is what became of it, so a cut anywhere brings nothing twice: the engines already ask again without doubling. Such
+  changes are marked (`WaitingItem::is_import`): they stand in no list of waiting changes, and one that stops asks the user nothing, it is told
+  in the result.
+- **Nobody is invited.** Every call says `Telling::Nobody`. Where a server would write to the guests all the same (`can_be_quiet`), meetings come in without them and
+  their names stand in the description; the page says so before it begins.
+- **A series comes in by steps**: itself, then each time that was called off or is different, where the server wants those one by one. The time of the
+  import, not of the run, goes into what is read, so every run makes the same steps of a file.
+- **What an account takes** is behind `Homes` (`homes.rs`). An account without calendars, or without contacts, gets the rest, and what it has no place for is told as
+  not brought in. Events, contacts and mail don't hold each other up: what has to wait is tried again at the end, and then the import waits. Without mail no
+  permission for old mail is asked for.
+- **Nothing hangs.** When nothing at all happens for a minute, the account is asked whether it is there and its calendars are read again; after four of those the import waits with
+  a reason. After eight in a row that the server did not make, the calendar is looked for: when it is gone, somebody deleted it, and the rest does not come
+  in; otherwise the import waits for the user.
+- **Taking them out** deletes each only in the version the server gave when it came in: what somebody changed since stays and is counted. The calendar goes when the server
+  says that nothing is in it, the group when nobody is; both stay otherwise.
+
+### 6.3 Files of other programs
+
+#### Outlook files
+
+`crates/pst` reads Outlook's data files (`.pst`) after Microsoft's open descriptions. It runs in the helper `my-mail-pst` (`crates/pst-helper`), a program
+without rights that is handed the one open file and can only read it, compute and answer; my-mail checks every answer. Nothing is ever written into the file.
+
+- A message comes out as it travelled where Outlook kept that, otherwise it is made again; what is lost is named.
+- **An appointment comes out as iCalendar, a contact or a list of contacts as vCard** (`Pst::write_item`), so they go on as any other calendar or address
+  file, read by `crates/ical` as a stranger's. Tasks, notes and journals are only counted: my-mail has no place for them.
+- **Time zones.** A series goes by the clock of the zone it was made in, so that ten o'clock stays ten o'clock when summer begins. The zone gets its IANA name when it is one
+  that is known by its name, unless the file gives other rules for it; then those rules are written with it. The helper cannot
+  read the system's zones, so it only writes names and rules, and never converts by them. A single appointment is in UTC, with its zone beside it.
+- **A series** is one packed value with its rule, the days left out and those that are different; a different day has its text and files in a hidden message
+  inside. What iCalendar cannot say (repetitions by the Hijri calendar or the moon) comes in as its first time alone, and that is told.
+- **Names stay the same**: a meeting keeps the one everybody in it has; whatever has none gets one made of its place in the file, so reading
+  the file again gives the same.
+
+#### Calendars and contacts in files
+
+`crates/import/src/items` reads `.ics` and `.vcf`, alone or in a folder such as an unpacked Google Takeout: `find` gives a shelf for each calendar and each file of
+contacts, a shelf gives its items one by one. A file is gone through once in pieces and only the places of its items are kept, so its size does not matter.
+
+- **One gate for every event**, also those out of a `.pst` (`Item::event`). A meeting is the user's own only when its organiser has one of the user's
+  addresses; whoever can't be proven to be the user is somebody else, so that no guest ever hears of a change made here. No reminder is left that sends mail
+  or was due before now, and the server is told that it has nobody to tell.
+- A contact that is in several files comes in once, from the smaller one: Google writes a file for each group and one with everybody.
+- What doesn't come out whole is named with the item (`ItemLoss`, whose sentences are in `items/words.rs`), what is left out with the shelf (tasks, journals, anything else).
+
+**Saving them** (`items/save.rs`, `crates/ical/src/gather.rs`): one `.ics` for each calendar, one `.vcf` for contacts.
+
+- Events and contacts are written as they are handed over, so what an `.ics` or `.vcf` of a server says and my-mail has no place for is not lost.
+  Microsoft's and Google's events are no iCalendar and are made into it first (`Calendars::read_whole`).
+- Every zone is described once, before the events. Two events can mean different zones by one name: the second zone gets another name, and
+  so does one that isn't described, as nobody knows which it is.
+- A file ends in `.part` until it is on the disk, was read again and counted. Its name is taken with an empty file that the finished one replaces, so none of
+  the user's files is ever written over, on any system and disk. One that is cut off is begun again.
 
 ## 7. Showing mail safely
 
@@ -1868,7 +2319,9 @@ focus (the item's `objectName` and type, never its text) and `Session` logs it a
 the log, and the end-to-end tests (`app/tests/accounts.rs`, `mail.rs`) wait on it instead of on timers.
 
 **`Session.system`** (constant: `linux`, `windows` or `macos`) is what QML asks where a system draws or does something in another way (§9.17), and
-`Session.shownKeys(keys)` writes keys as that system does: `Ctrl+Shift+M`, or `⇧⌘M`. `Session.contrastTheme` with `contrastWindow`, `contrastWindowText`,
+`Session.shownKeys(keys)` writes keys as that system does: `Ctrl+Shift+M`, or `⇧⌘M`. `Session.placeAction(place, key, modifiers)` says what a pressed key does
+in the `calendar`, among the `contacts` or on the `rules` (empty for none of their keys), and `Session.placeKey(place, action)` which key is shown for it: both
+read the core's `PLACE_KEYS`, a Mac's own keys with them, so no view names a key of its place itself. `Session.contrastTheme` with `contrastWindow`, `contrastWindowText`,
 `contrastHighlight`, `contrastHighlightText`, `contrastHotlight` and `contrastGrayText` is a contrast theme of Windows; `Theme` then draws with these alone.
 
 **`WindowChrome`** (`QObject`, one in each `OwnWindow`): the system's part of a window that draws its own title bar.
@@ -1903,6 +2356,7 @@ for every later one.
 | `finished(accountId)` | signal | The sign-in shown is over, decided by the core's states: signed in (the account), "Go to it" (the account already here), or back to `first-start` from any other state (empty). The sign-in dialog closes on it; with an account, the window (`Main.qml`, its only handler) makes it the current row of Settings → Accounts when that is open, and after Add an account in the folder pane opens its Inbox (`Folders.showAccount`). |
 | `start()` | invokable | Sign in with my-mail's registration: Add a Microsoft account (first start), Settings → Add an account, Add another account, Add it again (12). Shows `waiting` without links before it returns, so a view that opens the sign-in dialog right after never shows first start's words in it. Names no account (an earlier sign-in's account is cleared). |
 | `signInAgain(accountId)` | invokable | "Sign in again" for that account (a row of Settings → Accounts): `SignInAgain`, `waiting` at once, and the account is remembered with the start, so states 11 and 12 name it, also after "Try again". An id not in the core's last list starts nothing. |
+| `allowImport(accountId, what)` | invokable | Asks in the browser for a permission an import waits for, `old-mail`, `calendars` or `contacts` (`PermissionCommand::Allow`, §9.16): `waiting` at once. When it was given before, no browser opens and `finished` follows. |
 | `startWith(clientId, tenant)` | invokable | Sign in with the organisation's own registration. Both values are checked again in Rust; unchecked values start nothing. |
 | `clientIdProblem(text) → QString` | invokable | "" when `text` (trimmed) is a GUID, else "This doesn't look like an ID: it has the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (the core's `check_registration`). |
 | `tenantProblem(text) → QString` | invokable | "" for a GUID or a domain name, else the same sentence. |
@@ -2009,12 +2463,18 @@ that was on the card.
 
 - `notice` (`{title, text, action, button}`; an empty title: none): what the user has to look at, "Which folder is which?" while the
   folders are only guessed.
+- `question` (`{title, text, act}`; an empty text: none): what the notice's "Set it up…" asks first. The yes is `press("own-client-anyway")`, which agrees to
+  the servers named there and to no others.
 - `rows` (`{action, title, line, warning, control, button, value, checked}`). `control` is `button` (without a word of it the row only
   tells), `text` (the name, `value`) or `check` (`value` beside the box); `warning` shows `line` as one.
+- `labels` (`{name, depth, label, colour, shown, marks, spokenName}`) and `labelsEmpty`: what "Choose…" of "Labels in the folder list" lists, there only
+  for an account with labels. `findLabels(text)` filters, `toggleLabel(row)` shows one in the folder pane or hides it, `showLabels(shown)` all that
+  are listed; each holds at once.
+- `contactsOffered` and `contactsShown`: the switch "Contacts", there as soon as my-mail may read them (`setContactsShown(shown)`).
 - `open(accountId)`, `press(action)`, `rename(name)`, `check(action, checked)`, `close()`; `wanted(accountId)`: the page is asked for from
   outside Settings, by the toast about a calendar and contacts.
 
-It closes itself when the account goes. "my-mail found out that this server keeps none" is said only once the store knows it.
+It closes itself when the account goes. Opening it ends "Not now" of the question for the contacts' permission. "my-mail found out that this server keeps none" is said only once the store knows it.
 
 **`BesideCard`** (QObject; DESIGN §3.35): the cards about the calendar and the contacts beside a mail server, opened by their rows on the
 page. `shown`, `state`, `sign`, `title`, `text`, `words`, `note`, `busyText`, `details`, `lines`, `buttons`, `links`, `fieldLabel`,
@@ -2080,10 +2540,13 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `read_marks` | `changes` | "Mark all as read" waits for mail that is still to come in; nobody else knows that wish. |
 | `meeting_answers` | `changes` | An answer, its comment and the time it proposes, until the server has confirmed it; also when it was sent and nobody knows whether it arrived. |
 | `meetings_by_mail` | no | What came by mail about a meeting: its text while no calendar has it, who may send for its organiser, and the user's answer. The mails and the sent answer say it too. |
+| `meeting_takes` | no | What a mail about a meeting writes into a calendar, or the answer to one that Google takes, beside its row in `item_changes`: which meeting and version, and with an answer the mail about it, prepared, which goes into the outbox in the transaction that stores what the server said. The change it belongs to is counted. |
+| `meeting_replies` | no | What the user answered to an invitation by mail, with the time stamp of the mail; never the meeting's name, only its hash. The mail in Sent says it too, and one on its way is counted with the outbox. |
 | `item_changes` with `change_kept`, `change_own`, `item_change_links` | `changes` | What the user did in calendars and address books, one for each step. A move to another account counts at both. |
 | `handed_out` | no | What was ever asked of a server about a meeting or a contact and has no certain end, so that nobody is invited twice. The change it was for is counted above, or was let go. |
-| `event_drafts` | `event_drafts` | An event that is being written is on this computer alone. |
+| `event_drafts`, `event_files` | `event_drafts` | An event that is being written is on this computer alone. The files attached to it are copies that belong to it, or to the change it is sent with, which is counted above. |
 | `item_notices` | no | What is still to be said or done after a change, as mail to guests: seconds, except offline. |
+| `notice_mails` | no | Which mails in the outbox answer which of these questions. While one of them waits the question is not asked; taken back, it is asked again; sent, it is over. |
 | `rules` | `changes`, those a server is to have and has not as they are here | A new rule, or a change to one, that was not sent yet. Rules that run on this computer, and those that are off at Google, are gone with the account they are for: they would sort nothing without it. |
 | `automatic_replies` | `changes`, when there is `unsaved` | What the user wrote and has not saved, or what could not be saved. `known` is the server's; `turned_off` only serves the Undo of "Turn off", which the user did on purpose. |
 | `drafts`, `draft_files`, `draft_answers` | `changes`, one for each draft that differs from the server's | See *Drafts* above. The files under `drafts/` are copies that belong to them. |
@@ -2095,18 +2558,22 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `snoozes` | `snoozed` | Only my-mail knows when a message comes back. Counted when the server has it in the Snoozed folder, and not when it waits to be deleted for good; before that the snooze is a step, and when that is lost the message is where it was. |
 | `snoozed_folders` | no | Which folder is the Snoozed one; found again by its name. |
 | `accounts`, `account_addresses` | no | From the sign-in. The name, colour, place and "Focused/Other" (`sorts_focused`) of an account are how it is shown; who tells people of a meeting (`telling`, "Always do this") is asked again. The keyring's token is replaced by signing in. |
-| `folders`, `messages`, `recipients`, `message_categories`, `message_shadows`, `message_arrivals`, `missing_messages` | no | The server's mail, or what it said last. |
+| `folders`, `messages`, `recipients`, `message_categories`, `message_shadows`, `message_arrivals`, `message_refs`, `thread_ids`, `missing_messages` | no | The server's mail, or what it said last; conversations are made anew from the headers. |
 | `folder_list_sync`, `folder_numberings`, `message_sync`, `mailbox_sync`, `mailbox_missing`, `sync_passes` | no | How far the reading is. |
 | `rule_accounts` | no | When the rules were read, and whether the user saw Microsoft's warning. It is asked again. |
 | `rule_mail`, `rule_marks`, `rule_steps` | no | Which new messages wait for the rules on this computer, which had their turn, and which steps the rules did. |
 | `sending_pace` | no | Whose turn it is to be sent, and how much at once. |
-| `contents`, `loose_contents`, `message_bodies`, `message_attachments`, `space_freed` | no | Text and files kept for offline (with `bodies/`): the server has them. |
+| `contents`, `loose_contents`, `message_bodies`, `message_attachments`, `message_sources`, `space_freed` | no | Text and files kept for offline (with `bodies/`): the server has them. |
+| `opened_messages`, `chosen_keys` | no | What opening encrypted mail told: the subject inside, and which key opens it. Opening it again tells it again. |
+| `imports`, `import_folders`, `import_items`, `import_there`, `import_losses`, `import_hours`, `import_shelves`, `import_things`, `import_targets`, `import_calls`, `import_made`, `exports`, `export_files`, `export_items`, `export_shelves`, `export_losses` | no | How far mail, calendars and contacts from and to files are. No work is lost: the files are not touched, what is in goes with the account. The question names a running one by its file. While the removal can be undone they keep their state and nothing begins. |
 | `agendas`, `agenda_events`, `agenda_series` | no | The server's calendar. |
 | `calendars`, `calendar_windows`, `events`, `event_texts`, `event_left_out`, `occurrences`, `event_index` | no | The server's calendars, and what is worked out from them. The colour, the shape and "hidden" of a calendar on this computer are how it is shown. |
-| `contact_places`, `contacts`, `contact_texts`, `contact_addresses`, `contact_groups`, `contact_group_says`, `group_members`, `contact_deletions`, `contact_index` | no | The server's address books, and what is worked out from them. Stars that a server doesn't know are how contacts are shown here; before another contacts server is taken the user is told how many there are (`Losses.stars`). |
+| `contact_places`, `contacts`, `contact_texts`, `contact_addresses`, `contact_groups`, `contact_group_says`, `group_members`, `group_members_sought`, `contact_deletions`, `contact_index` | no | The server's address books, and what is worked out from them. Stars that a server doesn't know are how contacts are shown here; before another contacts server is taken the user is told how many there are (`Losses.stars`). |
 | `contacts_apart` | no | Which contacts the user said are different people: how they are shown. |
 | `contact_accounts` | no | Whether an account's contacts are shown, and whether the user wants to be asked for them later: how my-mail shows them. |
-| `reminder_marks` | no | Which reminders were put off or are done, each for the time it was shown for: an event that is moved is reminded of anew. |
+| `reminder_marks` | no | Which reminders were put off or are done, each for the time it was shown for: an event that is moved is reminded of anew. `minutes` says up to which of an event's reminders. |
+| `opened_texts` | no | The text of encrypted messages that were opened, for searching, while the user wants that. Opening them again keeps it again. |
+| `opened_text_rule` | no | Whether it is kept: "Find encrypted mail by its text", which is off at first. A choice about this computer, and no account's. |
 | `search_documents`, `search_index`, `search_categories`, `search_prints`, `search_queue` | no | Made from the mail. |
 | `step_changes` | no | What Undo and "Try again" go by. What was done is on the server; what was not is counted above. |
 | `account_servers` | no | Which mail servers the account has. They are found or typed again when it is added again. |
@@ -2114,10 +2581,11 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `account_dav_declined` | no | That the user wants no calendar or no contacts beside the mail ("Don't use it"). Asked again. |
 | `account_capabilities`, `account_permissions` | no | What the servers announced or the user permitted; asked again. |
 | `confirmed_folders` | no | Which folder is which, where the server doesn't say. my-mail asks again. |
-| `favourite_folders`, `collapsed_accounts`, `collapsed_folders`, `recent_folders` | no | How the folder pane looks. |
+| `favourite_folders`, `collapsed_accounts`, `collapsed_folders`, `recent_folders`, `labels` | no | How the folder pane looks. |
 | `picture_senders` | no | Whose pictures are always shown. Without it they are blocked again, which is the safe side, and one click allows them. |
 | `signature_choices` | no | Which signature an account starts with. The signatures stay. |
-| `signatures`, `recent_searches` | no | They belong to no account and stay. |
+| `work_times` | no | When the user works, as Microsoft or Google says it. Asked again. |
+| `signatures`, `recent_searches`, `recent_event_searches` | no | They belong to no account and stay. |
 | `entries_to_remove` | no | Which entries of the keyring no account uses any more. What hangs on an account goes with it unless somebody still needs it, and this is still needed: the keyring deletes by it, also after the account is gone, and without it a password nobody uses would stay there for ever. A row goes when the keyring has deleted its entry. |
 
 `settings.json`, `state.json` and the personal dictionary belong to no account and stay too.
@@ -2142,6 +2610,8 @@ stops the app with an error before anything starts: a test never falls back to M
 `MY_MAIL_TEST_PICTURE_SERVER` (`name@127.0.0.1:port@certificate file`) does the same for remote pictures: the
 fetcher then knows that one name, trusts that one certificate and may connect to that one loopback address; every other
 rule for pictures stays, and any other private address is refused as always.
+`MY_MAIL_TEST_GOOGLE` (the addresses of tokens, mail, calendar and contacts) and `MY_MAIL_TEST_DAV` (`name server of:stands,… certificate file`) send what is
+meant for Google and for `CardDAV` and `CalDAV` servers to made-up ones on this computer; an address that is not a loopback one is refused, and the app does not start.
 `MY_MAIL_TEST_SYSTEM` (`windows` or `macos`) has a test build draw its windows and write its keys as there (§9.17); it does nothing else.
 
 **Logging.** `MY_MAIL_DEBUG=1` turns on debug lines for my-mail's own code only (every `my_mail*`
@@ -2164,16 +2634,17 @@ is a `MailCommand`, and its events change the models later; no invokable waits. 
 row that does not exist do nothing.
 
 **`Folders`** (`QAbstractListModel`): the folder pane's rows in order: the favourites, then each account
-with its folders, without what is collapsed. It is built from `MailEvent::Folders`, `Favourites` and
-`Sync` and the accounts list. Changes are replayed as inserts, removals and changes, never as a reset,
+with its folders, without what is collapsed, and under them, at an account with labels, those that are to be shown.
+It is built from `MailEvent::Folders`, `Favourites`, `Sync`, the categories and the accounts list. Changes are replayed as inserts, removals and changes, never as a reset,
 so the keys and the scroll position stay.
 
 | Role | Type | Meaning |
 | --- | --- | --- |
-| `kind` | `QString` | `favourite`, `account`, `folder`, or `loading` (the three bars of an account whose folders are not here yet; the keys pass over it). |
-| `name` | `QString` | The folder's name as the server gives it, or the account's. |
+| `kind` | `QString` | `favourite`, `account`, `folder`, `heading` (over an account's labels; the keys pass over it), `label`, or `loading` (the three bars of an account whose folders are not here yet; the keys pass over it). |
+| `name` | `QString` | The folder's name as the server gives it, or the account's. Of a nested label only what is behind the one it is in. |
+| `colour` | `QString` | The colour of a label's dot; empty without one. |
 | `provider` | `QString` | An account's "Microsoft 365" or "Outlook.com". |
-| `depth` | `int` | A folder's level: 0 at the top. |
+| `depth` | `int` | A folder's or a label's level: 0 at the top. |
 | `count` | `QString` | The count as shown, empty for none; on a collapsed account its `collapsed_unread`. |
 | `countUnread` | `bool` | An unread count (accent, 600) rather than a total. |
 | `expandable`, `expanded` | `bool` | It has rows under it; they are shown. What is collapsed is kept between runs. |
@@ -2224,6 +2695,8 @@ first row of its section, so each window is read with one row before it.
 | `dueText` | `QString` | "Due Fri", "Overdue": only in Flagged. |
 | `overdue` | `bool` | Its date is gone by. |
 | `hereText` | `QString` | "On this computer" for a draft that the server does not have yet (§9.4), else empty. |
+| `locked` | `bool` | Something of it is signed or encrypted (DESIGN §3.39). |
+| `sealed` | `bool` | It is encrypted, its subject too, and was not opened yet: `subject` and `preview` are our own words. |
 | `moreText` | `QString` | "Show 29 more" under the last message shown of a long conversation (DESIGN §3.25), else empty. |
 
 | Member | Kind | Meaning |
@@ -2276,16 +2749,20 @@ changed, or when its count is another. Scrolled far away it is folded, and opens
 folders yet), and an Inbox again when the open folder is gone. Focused and Other appear once an Inbox is
 read completely; until then its list is whole.
 
-**`MailStatus`** (QObject): the status bar, from every account's `MailEvent::Sync`.
+**`MailStatus`** (QObject): the status bar, from every account's `MailEvent::Sync`, and while the calendar is shown also from
+the core's `Status`, `Changes`, `Calendars` and `Shown` (`calendar_standing.rs`, 2026-12-25; DESIGN §3.30). `News::of` takes from an event only what the bar needs, on the
+dispatcher's side; `None` is an event the bar isn't handed. The most pressing state of mail and calendars is shown, of two alike the calendar's.
+While my-mail reads what would come along with an event that is moved, `text` says so while the calendar is shown (`mail_status::show_checking`, from `CalendarQuestion`).
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
-| `state` | `QString` property | `synced`, `syncing`, `offline`, `slow`, `needs-sign-in`, `problem` (mail could not be read or saved) or `first-load`: the dot's colour. Several accounts share the bar: offline first, then what needs the user, then what is slow, then what goes on. |
+| `state` | `QString` property | `synced`, `syncing`, `offline`, `keyring` (locked, or none), `slow`, `needs-sign-in`, `problem` (mail could not be read or saved) or `first-load`: the dot's colour. Several accounts share the bar: offline first, then the keyring, which counts for all of them, then what needs the user, then what is slow, then what goes on. |
 | `text` | `QString` property | What it says; empty before the core has answered (no dot then). |
-| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. With one pane at a time "Inbox · 7 unread", and "1 of 214" while a message is open. While the calendar is shown, in any view: "Today · 5 meetings, next in 12 min". |
-| `waitingText` | `QString` property | "3 changes waiting", while they cannot be sent; `text` says "Syncing 3 changes…" when they are. |
+| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. With one pane at a time "Inbox · 7 unread", and "1 of 214" while a message is open. While the calendar is shown, in any view: "Today · 5 meetings, next in 12 min", or "Nothing this week" when that is what the view has. Among the contacts: "All contacts · 214". |
+| `waitingText` | `QString` property | "3 changes waiting", while they cannot be sent; `text` says "Syncing 3 changes…" when they are. In the calendar also "1 change waiting · 1 change not saved": those of its changes that can't be sent now, and those a server didn't take. |
 | `outboxText` | `QString` property | "2 messages waiting to send · 2 need you", empty for none: a link to the outbox (§9.7). |
 | `ageText` | `QString` property | "my-mail is 3 months old", once a month from three months after the release on (DESIGN §3.47); else empty. A click opens Settings → About. |
+| `importText` | `QString` property | "Bringing in mail · 38%", while mail comes in from files (§9.16); else empty. A click opens Settings → Import and export. |
 | `ageSeen()` | invokable | It was clicked: it goes until next month. |
 | `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown, else empty; empty too while one of them is open in their place. |
 | `signInAccount` | `QString` property | The account the "Sign in" link signs in; empty for no link. |
@@ -2306,7 +2783,7 @@ disabled.
 | `available` | `QStringList` property | The commands that exist. |
 | `keysOf(commandId)` | invokable, `QString` | Its first key, for tooltips and screen readers; empty for none. |
 | `run(commandId)` | invokable | Does it, from a key, a button or later the palette. |
-| `requested(commandId)` | signal | The effect is the window's: `toggle-folders`, `next-pane`, `previous-pane`, `main-menu`, `open-settings`, `automatic-replies`, `about`, `add-account`, `show-mail`, `show-calendar`, `search`, and what opens a panel of `ActionsHost`: `move`, `go-to-folder`, `categories`, `manage-categories`, `flag-date`, `snooze`, `snooze-date`, `command-palette`, `shortcuts`. |
+| `requested(commandId)` | signal | The effect is the window's: `toggle-folders`, `next-pane`, `previous-pane`, `main-menu`, `open-settings`, `automatic-replies`, `about`, `add-account`, `show-mail`, `show-calendar`, `show-contacts`, `new-event`, `new-contact`, `search`, and what opens a panel of `ActionsHost`: `move`, `go-to-folder`, `categories`, `manage-categories`, `flag-date`, `snooze`, `snooze-date`, `command-palette`, `shortcuts`. |
 
 **`MainView`** (QObject): how the window is laid out, kept between runs with the settings.
 
@@ -2419,16 +2896,19 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `nameMismatch` | `bool` | The name contains an address that is not the sender's: the warning shows. |
 | `people` | list model | The rows of Details, below. |
 | `invitation` | list model | None, or one row: the invitation. |
+| `invitationsText` | `QString` | "3 invitations came in this mail. They are below, as files." when there are several (`SeveralInvitations`), which have no card; empty otherwise. |
 | `picturesBlocked` | `bool` | The message has remote pictures that were not loaded: the bar shows. |
 | `picturesMissing` | `QString` | Pictures left out for lack of room; empty while any are blocked. `askable`: they come when asked for, `full`: the message has too many itself, `files`: and those are among its files. |
 | `picturesFrom` | `QString` | Who "Always for …" names; empty when it is not offered, because the sender may not be who the message says (§9.8). |
 | `attachments` | list model | The files, without the pictures shown inside the body. |
-| `bodyState` | `QString` | `loading`, `text`, `html`, `offline` (not downloaded yet, no connection), `error` or `gone` (moved or deleted elsewhere). |
+| `bodyState` | `QString` | `loading`, `text`, `html`, `offline` (not downloaded yet, no connection), `error`, `gone` (moved or deleted elsewhere) or `closed` (it stays encrypted; `protection` says why). |
 | `bodyText` | `QString` | The plain text, for `text`. |
 | `quotes`, `links` | list models | The quoted parts and the links of `bodyText`. |
 | `page` | `QString` | The handle of the sanitised page, for `html`: only the page's view can turn it into content (§7.2). |
 | `paper` | `bool` | The page has colours of its own and stands on white paper; otherwise it takes the theme's. |
 | `errorReason`, `errorDetails` | `QString` | The sentence, and the technical text behind "Details" (empty: no Details). Neither has an address, a subject or a token in it. |
+| `picturesNever` | `bool` | It came encrypted and has remote pictures, which never load: the bar says so, without a button. |
+| `protection` | `QVariantMap` | What of it is signed or encrypted, below. |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
@@ -2440,6 +2920,7 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `subject` | `QString` property | |
 | `unread`, `flagged` | `bool` properties | Of what is selected: which of Mark as read or unread, and Flag or Clear flag, the buttons offer. |
 | `onlyOnServer` | `bool` property | A search result that is still fetched, or could not be: the page is shown, and the buttons are off. |
+| `fileName`, `fileText` | `QString` properties | In the window of a message that is a file: its name, and "This message is a file: … It is in none of your accounts."; else empty. |
 | `zoom` | `real` property | The body's size, 1.0 for none. |
 | `allowedSenders` | `QStringList` property | The names of the senders shown here whose pictures always load: "Block pictures from …" in the More menu. |
 | `readAloud` | `bool` property | A screen reader runs: the pane has the text it reads (§7.2). |
@@ -2451,6 +2932,7 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `tryAgain(row)` | invokable | Asks for the body again. |
 | `showPictures(row)`, `alwaysShowPictures(row)` | invokables | For this message; for its sender from now on. |
 | `blockPictures(index)` | invokable | Takes `allowedSenders[index]` off the list. |
+| `accountOf(row)` | invokable, string | The account of a message, for the small card of somebody in it (§9.15). |
 | `copyAddress(row, person)` | invokable | Puts the address of a `people` row on the clipboard. |
 | `copyErrorDetails(row)` | invokable | Puts `errorDetails` on the clipboard. |
 | `openAttachment(row, attachment)` | invokable | Downloads when needed and opens it through the portal. A program is refused, whatever the view asks. |
@@ -2458,13 +2940,33 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `tryAttachmentAgain(row, attachment)` | invokable | Does again what failed, opening or saving. |
 | `answerInvitation(row, answer)` | invokable | `accepted`, `tentative` or `declined`. |
 | `proposeTime(row)` | invokable | Gives the meeting to `MeetingProposal` (§9.6), then asks the window for `propose-time`. |
+| `settleAnswer(goes)` | invokable | What the user says to `answerAsked`: the answer goes readable, or nothing is sent. |
 | `removeFromCalendar(row)` | invokable | For a cancelled meeting. |
+| `actOnProtection(row, part, action)` | invokable | A button of `protection`, of the message (`part` empty) or of one of its frames. An action the message doesn't offer does no harm: the core asks for a passphrase or a key only where it is wanted. |
+| `unlockKey(row, part, passphrase, kept)` | invokable | The passphrase of the key a notice asks for, `kept` until my-mail closes. The Rust side wipes its copy. Then the message opens by itself. |
+| `tryKey(row, part, choice)` | invokable | Tries the key at this place of the notice's `choices`, that one only. |
 | `openLink(row, url)` | invokable | The core checks the link and opens it, or asks first when its words name another address. |
 | `pointAtLink(url)` | invokable | The link under the pointer or the keyboard, for the status bar; empty when there is none any more. |
 | `aloudChanged(at, removed, text)` | signal | `removed` characters of that text at `at` are now `text`. |
 | `aloudAnew()` | signal | It is another text: a new object takes `beginAloud()`. |
 | `revealRequested(row)` | signal | Bring the message on screen; -1: something else is shown, start at its top. |
 | `announcement(text)` | signal | Words for screen readers. |
+| `answerAsked(words)` | signal | An answer given in this object would go readable to somebody marked "Always encrypt" (DESIGN §3.40). `ReadingPane` asks, in its window; one question at a time. |
+| `keyHelpRequested(what, address, name)` | signal | The main window's part of a button: `settings` (Encryption), `find` (a key for this person, §9.18), `person` (this one in "People's keys"), or `bring-in` and `key` (a step of `KeyPage` or `PeopleKeys` is about to open there). Only the reading pane's object says it, also for windows of their own. |
+
+**`protection`** (a role of `Reading`; DESIGN §3.39). One value, as nothing in it is long; written in `protection_text.rs`. **Every list is
+always there** and the views count it and look its rows up by place, so that a field keeps the keyboard and what was typed in it while the
+words around it change.
+
+| Key | Meaning |
+| --- | --- |
+| `marks` | At most two: `icon`, `tone` (empty, `warning` or `negative`), `text`, `spoken`. |
+| `title`, `lines`, `foot`, `links` | The panel of the marks. A line has `icon`, `tone`, `text` and `actions`, none or one; `links` is none or one action, "Priya's certificate". |
+| `otherSender` | "Inside, this message names another sender: …", or empty. |
+| `notices` | None or one: `icon`, `tone`, `title`, `text`, `actions`; `asks` for a passphrase, with `busy`, `problem` and `piece` (the purpose of its `SecretField`, §9.18); `choices` of keys (`name`, `note`, `groups` of the fingerprint), of which `chosen` is tried next. |
+| `frames` | The protected parts of a message that isn't protected as a whole: `part` (its number, for the invokables), `heading`, `text` with `quotes` and `links` as for `bodyText`, `actions`, `notices`. Their files stand among `attachments`. |
+
+An action is `{ action, text, tip }`. The view does `explain` itself: it opens the panel.
 
 **`people`** (a role of `Reading`): From, To, Cc, the date. A message to very many people has the first 100 and
 a last row "… more" without an address.
@@ -2481,7 +2983,7 @@ a last row "… more" without an address.
 | --- | --- | --- |
 | `name` | `QString` | The file's name, one line. |
 | `note` | `QString` | Under it: the size, "Downloading… 4.1 of 12 MB", "Couldn't download.", "3 KB · my-mail doesn't open programs". |
-| `status` | `QString` | `ready`, `downloading`, `failed`, `program` (it can be saved, never opened) or `link` (a file in the cloud: it opens in the browser, there is nothing to save). When the files could not be listed, one `failed` row says so. |
+| `status` | `QString` | `ready`, `downloading`, `failed`, `program` (it can be saved, never opened) or `link` (a file in the cloud: it opens in the browser, there is nothing to save, and `note` names the host it leads to). When the files could not be listed, one `failed` row says so. |
 | `progress` | `real` | 0 to 1 while `downloading`. |
 
 **`invitation`** (a role of `Reading`):
@@ -2497,6 +2999,9 @@ a last row "… more" without an address.
 | `canPropose` | `bool` | Another time can be proposed: "Propose a new time" is offered. |
 | `cancelled` | `bool` | |
 | `canRemove` | `bool` | The cancelled meeting is still in the calendar: "Remove from calendar" is offered. |
+| `differences` | `QString` | What the calendar has where a mail says something else, a line each: "instead of Thursday 17 December, 14:00–15:00", "Room 2 instead of Room 4". |
+| `doubt`, `doubtText` | `QString` | `warning` when something speaks against the sender, `info` when nobody can tell who it is or when there is something to know about the answer; empty for neither. And its words, from the core's `Invitation::notes`. |
+| `canSendAgain` | `bool` | The mail with the answer was not sent, as `answerText` says: "Send again" is offered (`sendAnswerAgain(row)`). |
 
 **`quotes`** (a role of `Reading`), in UTF-16 positions of `bodyText`, whole lines, in order:
 
@@ -2589,6 +3094,7 @@ touched, so mail the user has not seen is never archived or deleted by a selecti
 | Command | Meaning |
 | --- | --- |
 | `DescribeSelection{request, selection}` | Answered with `Selection`. Ask when the selection changes, and again after `ListChanged` while several are selected. |
+| `NameMessages{request, selection}` | Answered with `MessagesNamed { request, messages }`, to drag them out of my-mail (`ReadingCommand::DragOut`): none when they are more than 100, when one is only on this computer, or when the list is not open. |
 | `Act{selection, action}` | Does a `MailAction` (below): at once here, then on the server. Answered with `Done`, `Ask` or `Failed`, or nothing when it changes nothing. |
 | `Undo{step}` | Takes back the step, or with `None` the newest one (`Ctrl+Z`). Answered with `Undone`; nothing happens when the step is not in the history any more. |
 | `TryAgain{failure}` | Does again what a `Failed` could not. |
@@ -2656,18 +3162,26 @@ other words that find it ("trash" for Delete).
   nothing dead is listed. `main_menu` is the window's own menu (DESIGN §3.1): there an entry that can't be used now
   stays, and rests (`available`).
 - `shortcuts()` is the shortcut list (DESIGN §3.14), `message_window_shortcuts()` that of the window of a single message, and
-  `find_shortcuts(groups, text)` searches either. `in_message_window(id)` says which commands that window has; `Palette::in_message_window()`
+  `find_shortcuts(groups, text)` searches either. `PLACE_KEYS` has the keys of the calendar, the contacts and the rules, which are no commands, and
+  `with_first(groups, place)` puts those of the place that is shown first. `in_message_window(id)` says which commands that window has; `Palette::in_message_window()`
   is the palette there.
 
 **The palette** (`palette`) is plain Rust without a task or I/O, called on Qt's thread while the user types.
 `Places::new(accounts, trees, settings)` takes the accounts' names, the trees of `Folders` and the settings that can be
 gone to. `Palette::new(situation, places, recents, offered)`; `search(query, limit)` answers `Vec<Hit>`, best first: `target`
-(`Command`, `GoToFolder`, `MoveToFolder`, `EmptyFolder`, `GoToAccount`, `Setting`, or `SearchMail` when nothing matches),
+(`Command`, `GoToFolder`, `MoveToFolder`, `GoToLabel`, `MoveToLabel`, `EmptyFolder`, `GoToAccount`, `Setting`, or `SearchMail` when nothing matches),
 `heading` ("Recent", "For this message"), `name`, `marks` (byte ranges of the name; Qt counts UTF-16), `also` (the
 other word that matched), `place`, `keys`, `icon`, `unavailable`. Every word typed has to be found; the start of the name
 counts more than the start of a word, that more than another word, then the middle of a word (from three
 letters) and the place; what was used lately wins among equals. `Recents::used(target)` remembers. The folder picker is
-`Places::pick(account, without, query, limit)`: "Recent" and the tree, or the matches.
+`Places::pick(account, without, query, limit)`: "Recent" and the tree, or the matches; the labels after them are `pick_labels`.
+
+**Labels** (DESIGN §3.36). Whether an account has categories or labels is `AccountCategories::tags`, told with them from the start and again when it
+changes; nothing goes by the kind of the account. `label_tree::nest` makes the tree from the names: "Travel/Norway" lies in "Travel" when that is there, and
+otherwise keeps its whole name one level up. `MailAction::MoveToLabel` puts the label on and takes the Inbox, Snoozed, Spam and the bin off as one step, called
+`ActionKind::Label` when something left one of them, with their names for the toast, and `Categories` when nothing did. A message of an account without
+labels is refused (`OtherAccount`). `ActionDone`, `ActionUndone` and `ActionFailed` say the account, so a toast
+finds the word. In a label's own list only the bin, spam and taking off that label take a message out, so only then the next one is selected.
 
 **The folder pane's menus.** `pane_menu(&PaneRow, offered)` has the lines of every row: All inboxes, Flagged and Drafts, a
 favourite, a folder, an account, and the space under them. A `PaneLine` that is not `available` is shown and rests;
@@ -2695,22 +3209,26 @@ it is what commands act on until the search is over.
 | `severalText`, `severalNote`, `severalActions` | `QString`s and an array | The reading pane for several: `command`, `text`, `keys`, `icon` of each button. |
 | `asking`, `questionTitle`, `questionText`, `questionAction` | `bool` and `QString` properties | The question before something final. |
 | `editRow`, `editText`, `editProblem` | `int` and `QString` properties | The row of `Folders` whose name is typed (-1: none), what stands there first, why the last one was refused. |
-| `notes`, `removeCategory(name)` | an object, invokable | Over the message that is read: `junk`, `flag` ("Flagged · due Friday 18 December"), `snooze` ("Back in Inbox tomorrow at 08:00") and `categories` (`name`, `colour`). |
+| `notes`, `removeCategory(name)` | an object, invokable | Over the message that is read: `junk`, `flag` ("Flagged · due Friday 18 December"), `snooze` ("Back in Inbox tomorrow at 08:00"), `categories` (`name`, `colour`) and `labels`: they are called labels. |
 | `dragText` | `QString` property | The label of a drag no folder takes. |
 | `messageEntries()`, `mainEntries()`, `moreEntries()`, `folderEntries(row)`, `quickActions(row)` | invokables, arrays | Lines: `group`, `command`, `text`, `keys`, `icon`, `destructive`, `available`, `on`. Row -1 is the space under the folders. |
 | `runOnRow(command, row)`, `runOnFolder(command, row)` | invokables | To this row, whatever is selected. |
 | `setSelecting(on)`, `toggleRow(row)`, `extendTo(row)`, `selectAll()`, `clearSelection()` | invokables | |
 | `answer(yes)` | invokable | |
 | `acceptEdit(name)`, `cancelEdit()` | invokables | |
-| `beginDrag()`, `endDrag()`, `canDrop(row)`, `dropText(row)`, `dropMarks(row)`, `dropOn(row)` | invokables | Rows of `Folders`. |
+| `dragFiles` | `QStringList` property | The addresses of the files of what is dragged (`drag_out.rs`), empty until every one of them is there. |
+| `endDrag(went)` | invokable | `out`: another program took the files, which then stay for a day; `outside`: they were let go outside before they were there, and a failure is said; empty: anything else. |
+| `beginDrag()`, `canDrop(row)`, `dropText(row)`, `dropMarks(row)`, `dropOn(row)` | invokables | Rows of `Folders`. |
 | `accountRequested(command, accountId)` | signal | `automatic-replies`, `sign-in-again` or `account-settings`: the window does it. |
 | `takenBack()` | signal | An action was undone or refused: a list that had become empty takes the keyboard again with its rows. |
 
-**`FolderPicker`** (`QAbstractListModel`; roles `heading`, `name`, `marks`, `place`, `depth`, `spokenName`): "Move to…" (`open("move")`) and
-"Go to folder…" (`open("go-to")`); `page` is the list, the new folder or where it goes. `choose(row)`, `create(name)` and `finished()`.
+**`FolderPicker`** (`QAbstractListModel`; roles `heading`, `name`, `marks`, `place`, `depth`, `spokenName`, `label`, `colour`): "Move to…" (`open("move")`),
+"Go to folder…" (`open("go-to")`), both with an account's labels after its folders ("Move to…" only when what is selected is of one account), and "Choose a folder" for a rule (`open("choose")`: the folders of the rule's account, and what is chosen goes to
+`RuleEditor`, no message moves); `page` is the list, the new folder or where it goes. `choose(row)`, `create(name)` and `finished()`.
 
-**`CategoryPicker`** (`QAbstractListModel`; roles `name`, `colour`, `box`, `countText`, `marks`, `messagesText`, `spokenName`): the categories of the selection
-(`open()`, `toggle(row)`) and of the mailbox (`manage()`, `recolour(row, colour)`, `deleteCategory(row)`).
+**`CategoryPicker`** (`QAbstractListModel`; roles `name`, `colour`, `box`, `countText`, `marks`, `messagesText`, `spokenName`, `note`): the categories of the selection
+(`open()`, `toggle(row)`) and of the mailbox (`manage()`, `recolour(row, colour)`, `deleteCategory(row)`). `labels` says that they are called labels. A new label can go
+into another one: `newPlace` is where it goes, `places` (rows as `AccountPage.labels`) and `placesEmpty` are the choice, `findPlace(text)` and `choosePlace(row)` make it.
 
 **`TimeChoices`** (`QObject`): `open("flag")` or `open("snooze")`; the short choices, then the month and the time (`page`).
 
@@ -2718,12 +3236,22 @@ it is what commands act on until the search is over.
 or `declined`, `setAnswer(answer)`), `note` (`setNote(note)`), and `availability` with `availabilityText` as on the invitation, for the chosen time. The calendar is
 asked once for each month (`ReadingCommand::QueryCalendar`, from now on; `Availability::among` finds what overlaps), not for each day the keyboard passes. A
 `Reading` opens it with the meeting; `confirm()` gives what was chosen back to the `Reading` in front, which sends it as an answer with 10 s of Undo, then `finished()`.
+In the calendar (2026-12-25) `EventDetails` opens it, or `CalendarQuestion` after a drop that the core answered with `CalendarEvent::CanPropose`. `requested()` then says
+that it is ready, and the panel of its `owner` opens: `calendar`, or the event's window by its name (`event-2`); empty for a message. `row` is the piece of the calendar it
+stands at, -1 for the chosen one. What else is then comes from `CalendarCommand::QueryBusy`, answered with `Busy`; what was chosen goes as `Act::Answer` through
+`CalendarQuestion`, with its questions, its toast and its Undo.
 
 **`MessageSource`** (`QObject`): "View source" and "Save as file…" of the message that is read. `state` (`loading`, `shown`, `failed`, or empty
 while no source is open), `text` (plain text, never markup), `note` (when it is only the beginning), `problem`, `tryAgain()`, `close()`. The source is asked for
 with `ReadingCommand::QuerySource`, which reads at most 256 KiB and ends the download there; what could not be seen in it (control characters,
 characters without width, those that turn the order of text around, bytes that are no UTF-8) is U+FFFD. It is neither stored nor logged, and closing drops it. A file goes
 through the portal's file chooser and `SaveMessage { message, to }`, whole or not at all, like an attachment (§9.8). `MessageSaved` and `Source` answer.
+
+**Messages dragged out of the window** (2026-12-25, DESIGN §3.43) are files for any other program. From the start of a drag the core fetches them into the
+private folder for copies (`ReadingCommand::DragOut`, answered with `DragOut`, ended with `EndDragOut { taken }`), four at a time, all or none, under the names saved
+mail has (§9.16). Once all are there the drag becomes the system's own (`Drag.startDrag` of Qt Quick, copying only), inside of the window too, as another window may lie
+over ours; until then it stays my-mail's and nothing leaves. So nobody gets a part of them without being told. Over our own folders (`FilesDrop`) they stay
+messages, and move. The other way, for the keyboard, is "Save as file…".
 
 **`CommandPalette`** (`QAbstractListModel`; roles `heading`, `icon`, `name`, `marks`, `detail`, `keys`, `available`, `spokenName`): `search(text)`, `moveMark(step)`, `run(row)`,
 `back()`. `settingRequested(setting)`: the settings are to be shown there.
@@ -2825,6 +3353,7 @@ opening a draft are commands (§9.3).
 | `name`, `address` | `QString` | |
 | `invalid` | `bool` | It is no address. |
 | `spokenName` | `QString` | |
+| `readable` | `QString` | The sign of whether this person can read the mail, when it is to be encrypted: `lock`, `warning`, or nothing while that isn't known. |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
@@ -2881,7 +3410,9 @@ opening a draft are commands (§9.3).
 | `openRow(row)` | invokable | Selects it and, without the reading pane, opens it in the list's place (§9.3, `MainView.messageOpened`). |
 | `kind`, `subject`, `sender`, `address`, `initials`, `recipients`, `bodyText` | `QString` properties | `recipients`: "to Sam Lee · Today 09:51". `bodyText` is the plain text it is sent with. |
 | `problemTitle`, `problemText`, `progress` | `QString`, `QString`, `real` properties | The card; `progress` is -1 for none. |
-| `actions`, `actionTexts` | `QStringList` properties | What can be done about it (`look`, `again`, `sent`, `edit`, `sign-in`, `without-file`), the best first, and the buttons' words. |
+| `actions`, `actionTexts` | `QStringList` properties | What can be done about it (`look`, `again`, `sent`, `edit`, `sign-in`, `without-file`, `unlock`, `bring-in`, `settings`), the best first, and the buttons' words. |
+| `asksPassphrase`, `unlocking`, `passphrasePiece`, `passphraseProblem`, `unlock(passphrase, kept)` | `bool` and `QString` properties, invokable | The message waits for our key: its passphrase is asked for in the card, as in §9.13. |
+| `canEdit` | `bool` property | "Edit" is offered; not for a mail about a meeting, which nobody wrote. |
 | `hasPrimary` | `bool` property | The first of them is advised and stands out; not where looking in Sent may prove nothing (DESIGN §3.35), or where there is only a wait to cut short. |
 | `act(action)` | invokable | One of these, `edit` (it is a draft again and opens) or `delete` (with Undo). |
 | `announcement(text)` | signal | For screen readers. |
@@ -2993,7 +3524,8 @@ with each `Open`, since the views of the showing before may still be there for a
 | `picturesBlocked`, `showPictures`, `alwaysShowPictures`, `allowedSenders`, `blockPictures` | `ShowPictures`, `AlwaysShowPictures`, `BlockPictures { account, sender }` | `HtmlBody::pictures`; `ReadMessage::pictures_allowed`, `can_always_show_pictures` (without it, "Always for …" is not offered) |
 | `attachments` | | `Attachments { files, problem }`, without the pictures shown inside the text |
 | `openAttachment`, `saveAttachment`, `saveAllAttachments`, `tryAttachmentAgain` | `OpenAttachment`, `SaveAttachment { to }`, `SaveAllAttachments { folder }`, `CancelAttachment`; trying again is the same command again | `File { file, state }`: `Downloading`, `Opened`, `Saved`, `Cancelled`, `Failed(FileProblem)`; also after the message was left. `SaveAllFailed` |
-| `invitation`, `answerInvitation`, `removeFromCalendar` | `AnswerInvitation { answer, propose, comment }`, `UndoAnswer`, `RemoveFromCalendar`, `QueryCalendar` | `Invitation`, `AnswerSent`, `RemoveFromCalendarFailed`, `Calendar` |
+| `invitation`, `answerInvitation`, `settleAnswer`, `sendAnswerAgain`, `removeFromCalendar`, `takeIntoCalendar`, `tryCalendarAgain`, `showInCalendar` | `AnswerInvitation { answer, propose, comment }`, `AnswerReadably`, `UndoAnswer`, `RemoveFromCalendar`, `QueryCalendar`, `TakeIntoCalendar`, `TryCalendarAgain`; by mail Undo and "Send again" are the mail's (`WritingCommand::TakeMeetingBack`, `SendAgain`) | `Invitation`, `AnswerSent`, `AnswerAsks`, `RemoveFromCalendarFailed`, `Calendar` |
+| `protection`, `picturesNever`, `actOnProtection`, `unlockKey`, `tryKey` | `TryKey { part, key }`, `OpenPart`, `LookUp`; the passphrase goes with `KeysCommand::Unlock` (§9.18) | `Protection { protection }`, before the body it is about and again when a key changed; `Body::Closed`; `RemotePictures::Never` |
 | `openLink` | `OpenLink { url, confirmed }` | `LinkQuestion { claims }`, `LinkFailed` |
 | | `FetchAhead { messages }`: the rows after the open one, at each `Open` | |
 | marking as read | | `Seen { message }`: the bridge sends the action (§9.6). It comes when the setting `mark_read` says so, and never with "Only when I mark it" |
@@ -3027,6 +3559,13 @@ selected" come from §9.4.
   for at; otherwise the server's follows it. A body whose attachments could not be listed is shown and not
   kept, or it would pass for a message without any. After a failure for want of a connection it is read again
   when the portal says there is one, and every 15 s while nobody says; after a new sign-in too.
+- **Signed and encrypted messages** (`crates/core/src/protection/`, DESIGN §3.39) are read from the message as it came, which is kept on
+  the disk as it came. What was in an encrypted one, its text, pictures, files and subject, is only in memory, for as long as it is shown; the
+  one exception is the subject, which the list and the search have from then on as they have every other (`opened_messages`; decided
+  on 2026-12-24). Its words are kept for the search too while the user wants that, which is off at first (`opened_texts`, §9.2).
+  `MessageSummary::hides_subject` says so of a message, and then its subject goes nowhere where others can read it (`subject_outside`): "Encrypted message" stands in the name of a file it is saved, dragged or exported to and in the mail that asks for it
+  again, and a rule made from it takes no word of it. None of it gets into the log. A file out of one is written only when the user saves or opens it. Nothing remote is loaded from one, "Always for …" or
+  not. A signature is named with the part it covers, and a part that is protected by itself stands in a frame of its own.
 - **Fetching ahead** is at most 5 messages, one at a time, and only while nothing the user waits for is on its
   way. All of an account's requests go through one client, shared with the sync, so Microsoft's limit of
   4 at a time holds.
@@ -3052,8 +3591,9 @@ selected" come from §9.4.
   timeout, a crash in between), the calendar is asked and it is **never just sent again**: the organiser would get
   two mails. When the calendar does not tell either, `AnswerProgress::Unknown` says so and the user can answer again.
 - **Another time** goes with `tentativelyAccept` or `decline` as `proposedNewTime`, in UTC, always with `sendResponse: true`; Microsoft
-  answers 400 without it, or when the event's `allowNewTimeProposals` is false. `can_propose` is for a single
-  meeting with times, in an account of work or school (Outlook has no proposals for the others). Before it is sent the event is read
+  answers 400 without it, or when the event's `allowNewTimeProposals` is false. One rule says where it is offered, for the message and for the
+  calendar: `CalendarEvent::takes_proposals` of `my_mail_graph` (a single meeting with times, of somebody else who wants an answer and allows it)
+  that is not over yet, and `CalendarAbilities::propose_time` (an account of work or school: Outlook has no proposals for the others). Before it is sent the event is read
   again: when the organiser takes none any more (`NoProposals`) or the time went by (`ProposalPassed`) nothing is sent, also not the answer
   alone. The server does not say what was proposed, so it is kept with the invitation for as long as the answer is the
   same. Somebody's own proposal is `InvitationState::Proposal`, from the `proposedNewTime` of their answer.
@@ -3067,8 +3607,8 @@ selected" come from §9.4.
   depends on the calendar of the moment, so it is judged each time the mail is shown, by `crates/ical`. A text that could not be had is not
   kept as "none": the mail is asked for again.
   - What the card says besides is in `Invitation::notes` (DESIGN §3.1). When the sender did not pass the check, or speaks for somebody else's
-    meeting, the card offers nothing and does not repeat the claim: it is `Open` and not `Cancelled`. As long as nobody looked into a calendar
-    (`Held::NotAsked`, until the calendars' store is there), it says nothing about one.
+    meeting, the card offers nothing and does not repeat the claim: it is `Open` and not `Cancelled`. Where the account has no calendar
+    (`Held::NotAsked`), it says nothing about one.
   - **The numbers of a version prove nothing.** Whoever has seen an invitation can send its `UID`, `SEQUENCE` and `DTSTAMP` once more over another
     time. So a mail is the version the calendar has only when it reads the same (`Message::unlike`: moment, repetition and clock, place, title,
     whether it takes place; another organiser is another meeting). Anything else is shown as a change: the calendar's time in `instead_of`, its
@@ -3078,7 +3618,56 @@ selected" come from §9.4.
     says so, and then the words about the calendar are left out).
   - Several different invitations in one mail have no card: `SeveralInvitations` says how many, and all of them are among the files.
   - **An answer is made of a press and of nothing else** (`reply.rs`), only for a card that offers one, and goes to the organiser the invitation
-    names. It is not sent yet: it needs the outbox's place for mails about meetings. Until then these cards have no buttons.
+    names. `reading/mailed.rs` makes the mail and hands it to the writing hub, which alone writes the outbox ("Mails about meetings" in §5) and tells how
+    it goes (`Input::Order`); my-mail ends only once a press is in the outbox. **What was answered is what the store says** (`meeting_replies`), for this
+    meeting, this occurrence and this time (`MeetingKey`): every mail about it shows the same, a new time is asked about again, and an answer that
+    was taken back was never given. `Invitation::by_mail` says whom it goes to, as whom, and which mail of the outbox it is (`draft`).
+  - Where nobody sends (a message that is a file, or no writing hub) such a card has no buttons.
+- **Invitations by mail and the user's calendar** (`reading/calendars.rs`, `reading/to_calendar.rs`, `calendar/by_mail.rs`; decided on
+  2026-12-25). Wherever a mail is judged, the calendars of its account are looked at first, those the user may change: one meeting of this
+  number is *the* meeting; none in calendars that were read whole is "not there"; none otherwise is asked of the server
+  (`CalendarClient::find`); two, or no answer, is "nobody can say yet", without buttons, and it is judged again when a calendar changed.
+  - **What goes into the calendar is the mail itself**, as `EventWork::Take { came, from, is_checked, answer, .. }`. The provider judges it **once
+    more against the file it is about to replace**, and writes with `If-Match`: what the card saw may be old by then. If the verdict is
+    another one, or the user would have seen another time, nothing is written, nobody gets a mail and the card asks again
+    (`CalendarTrouble::OtherTime`; `Gone` for a meeting that was deleted meanwhile).
+  - **By itself** a mail changes only a meeting that is there, and only when its sender is `Checked` and the verdict is trusted; with today's empty
+    list of servers that is never. A new invitation is put nowhere before it is answered, and a cancelled meeting leaves only by the button. It
+    happens when the text of the mail comes to this computer, opened or fetched ahead, once for each version.
+  - **An answer and its mail are one step.** The mail is made at the press and kept in `meeting_takes`. It reaches the outbox in the transaction that
+    stores the server's word: when the calendar has the answer and its server tells nobody, and also when the calendar refused it for good
+    (`CalendarTrouble::NotTaken`, "Try again" writes the calendar alone). When the server told the organiser, or nobody knows whether it did
+    (`Told::Unknown`), the prepared mail is dropped: one answer too few can be given again, two can't be taken back. Undo works until the
+    calendar's change is handed out, and then nothing of either is left.
+  - **Nobody is told twice.** With the mail in the outbox the refused change becomes a silent one (`Telling::Nobody`, no note), in the same
+    transaction. A server that put the meeting there itself can't be silent, so there is no "Try again" (`NotTakenForGood`,
+    `WaitingItem::is_mailed_instead`). Where the server tells the organiser (`server_tells`), a try that ended without an answer, or was cut off by
+    the end of my-mail, is remembered (`is_doubted`): a refusal after it queues no mail, and the change is a question (`FATE_UNKNOWN`).
+  - **An answer by mail alone is the last word.** The transaction that queues it takes out the answers to the same meeting and occurrence that
+    stopped on their way into the calendar, or that no server was asked for.
+  - A later answer doesn't take an earlier one out of the outbox. Its `DTSTAMP` is later, by which the organiser's side goes.
+  - Declining a meeting that isn't in the calendar is a mail and nothing else.
+  - **A guest's answer** (`InvitationState::Guest`) has a card where it isn't written down by itself; its button writes it beside their name, in
+    silence. From another address, or with a failed check, it has none.
+  - **At Google** (`calendar/by_mail.rs`, `Served`; `meeting/by_mail/google.rs`) the calendar has its own copy of such mails, judges them itself and
+    puts the meetings there, often before my-mail reads it. So my-mail writes nothing of the mail there, and compares it with what Google has
+    (`google_meeting`) only for what the card says.
+    - *Not there* is believed only after Google was asked, also when all was read. Then the answer is a mail alone, and the meeting is not put there.
+    - When the mail says more than this computer has, Google is asked whether it has the same version. If not, the card says "still looking" and the
+      calendars are read out of turn, once for each mail. If it has, Google didn't take the change: the card shows the difference, without
+      "Update my calendar", and the answer is a mail alone.
+    - Otherwise the answer goes through Google (`EventWork::Answer`), which tells the organiser. Google knows no other time: with one, the
+      calendar gets the answer in silence and the mail says both. If Google refuses the answer for good, the mail goes instead.
+    - Where the user isn't on Google's guest list by name, or the mail is about several days, the answer is a mail alone.
+    - A cancelled meeting Google still has can be taken out by the button, in silence. A guest's plain answer has no card, as Google writes it down.
+  - An answer whose mail may or may not have gone out is asked about like any other mail of a meeting; "Send it by mail" writes it anew.
+  - What the user pressed and the calendar asks about (`CHANGED_ELSEWHERE`) is also among what waits in the calendar (§9.14).
+  - What else is at that time comes from the shown calendars on this computer, without the meeting itself. Nothing is said when one of them
+    wasn't read for that day.
+  - An answer to somebody marked "Always encrypt" is not given yet: `AnswerAsks` has all of it and names them, the card is as before, and
+    `AnswerReadably` gives it with the user's yes. That holds for an answer that goes into the calendar too, as its mail is stored with it: nothing is
+    written into the calendar either before the yes. It is asked also where the server will probably tell the organiser itself, because the mail goes
+    instead when the server refuses.
 - **Who sent an invitation.** An invitation changes the calendar by itself only when its sender is proven: by a good signature with the key of the
   address in `From`, or by the account's own mail server, if that is on the list of servers that remove forged `Authentication-Results` (empty
   until a live run puts one there). **The second proves a domain and not a person.** DMARC says that `example.org` sent the mail, not that Ada did:
@@ -3096,20 +3685,22 @@ Behind `Agenda`, `AgendaDetails`, `NextMeeting` and `Notifications` (§9.10): `C
 
 | Command | Meaning |
 | --- | --- |
-| `Query` | Everything again: `Agenda`, `Card`, and `Details` when some are open. |
+| `Query` | Everything again: `Agenda`, and `Details` when some are open. |
 | `Show{shown}` | The agenda came on the screen or left it. While it is there `Now` comes every minute. |
 | `Refresh` | "Try again", "Sync now": every calendar is read now. It is also what asks for a locked keyring again. |
 | `OpenDetails{event}`, `CloseDetails` | Answered with `Details`, again whenever they change, or `DetailsGone`. |
 | `Join{event, window}`, `OpenInBrowser{event, window}` | Opens the link through the portal; `LinkFailed` gives it back to be copied, `DetailsGone` when there is no such event. |
 | `Notify`: `WindowActive{active}` | Whether my-mail's window is the active one. |
 | `Notify`: `Unsent{count}` | How many messages wait in the Outbox because they could not be sent. |
+| `Notify`: `Clock{twelve_hours, month_first}` | How the desktop writes times and days, for "10:00–10:15" in a reminder. |
 
 | Event | Meaning |
 | --- | --- |
 | `Agenda` | `known` (`Loading`, `Current`, `AsOf{read_at, offline}`, `Unavailable{offline}`, `NoCalendar`), today and the days that have something, how many of today's rows have begun (the line at the present time is under them), today's count and the next meeting. `troubles` says which account is not in it, and why. |
-| `Card` | `Hidden`, `Meeting`, `AllDay`, `NothingElseToday` or `NothingToday{tomorrow}`, and how old it is. |
 | `Details`, `DetailsGone`, `Now`, `LinkFailed` | As above. A person's `answer` is `None` when the calendar does not tell it, which is not "No answer yet". |
 | `Notify`: `OpenMessage`, `OpenInbox`, `ShowOutbox` | A click, with the XDG activation token that brings the window to the front. |
+| `Notify`: `OpenEvent{key, day, activation}` | A click on a reminder: show the event on its day. |
+| `Notify`: `OpenReminders{activation}` | A click on "5 more reminders": the window comes to the front, and the list by itself (`MoreReminders`). |
 | `Notify`: `Act{action, account, message}` | "Archive" or "Mark as read", to be done as if in the list (§9.6), without the window. |
 
 The settings are `Settings::next_meeting`, `notifications` and `notification_content` (§9.10's `level`: `Everything` is
@@ -3134,7 +3725,33 @@ The settings are `Settings::next_meeting`, `notifications` and `notification_con
 - **Left out:** cancelled (its mail says so) and declined ones. What is shown as free or "working elsewhere" is in the list,
   overlaps with nothing and is never on the card. Private ones are shown in full with a mark: it is the user's own screen.
   A meeting that two accounts have is there once, in the one that organises or accepted it.
-- **The card.** A meeting stays until it ends, so that "Join" does not go away while somebody is late; of several, the
+- **The card and the reminders** are of every account's calendars, whether the calendar is on the screen or not (`calendar/ahead.rs`,
+  `calendar/hub/ahead.rs`); of an account whose calendars were not read yet, of what the agenda had kept. They come as
+  `CalendarEvent::Card`, `Reminder`, `Missed`, `MoreReminders` and `LinkFailed`, and are answered with `CalendarCommand::TellAhead`, `Join`, `Remind`, `GotIt`,
+  `OpenMore` and `GotMore`.
+- **When it reminds.** At each of the event's own times before its start, or at it. Before whole days they count by the clock on the wall:
+  "one day before, at nine" is at nine also when the clocks change in between. Reminders after the start, relative to the end, at a fixed
+  moment or by mail are kept and not shown here. There is no limit to how long before: what begins within 29 days is read, and of what
+  begins later (as far as the calendar was read, a year ahead) whatever reminds within them.
+- **Whose calendars remind.** The user's own, also when hidden; a colleague's or a subscribed one never, whatever the rights are
+  (`RemoteCalendar::is_own`). Graph says it by `isSharedWithMe` and `canEdit`, Google by the owner's role, and `CalDAV` by the resource types
+  `subscribed` and `shared` and by `DAV:owner`; where none of them is said, by the right to give the calendar another name. The calendar the server names for
+  invitations (`schedule-default-calendar-URL`) is the user's own whatever else is said of it: some servers know one person under two principals.
+- **Nothing is lost and nothing comes twice.** What rang is held until the user is done with it or the event is over, or a later reminder of
+  the same event takes its place. Only what the user did is written to the store ("Done", a snooze, "Join", "Got it", another device's
+  word), by the occurrence, its time and which of its reminders: so an event that is moved rings anew, and what rang and was left alone
+  when my-mail ended is in the list after the start, with what came due meanwhile. An event that comes to this computer after it began does not
+  ring. The same meeting in two accounts is one: it rings whenever either copy reminds, and what is done with it is marked for both.
+- **On the desktop** at most three reminders are told of within a minute, those of what begins soonest. All others that still ring have one notification together, which
+  says how many they are (`Note::More`): it is shown anew when there are more of them, and goes with the last one. When there are fewer (`Note::Fewer`) the number in it changes
+  without a sound and without a banner, and nothing comes back that the user put away. Until it is opened they are on the card, one after the
+  other. `CalendarCommand::OpenMore` puts them into a list, which comes as `CalendarEvent::MoreReminders`; `GotMore` is its "Got it". It is a list of its own, so that
+  nobody is done with reminders they were not shown.
+- **On every device.** Only Microsoft's server keeps reminders. It is told of "Done" and a snooze, again with every round until it took it,
+  and asked only while a reminder is open here. An occurrence goes by an id of its own there, which is asked for (`Calendars::occurrence_id`).
+  An event it doesn't name counts as dealt with only in the main calendar, or when it named it before: it may say nothing of the others. Its
+  word is about the one reminder it has, never about one of another account's copy.
+- **What the card says.** A meeting stays until it ends, so that "Join" does not go away while somebody is late; of several, the
   one that began last. The one it overlaps with is named. Minutes are counted under an hour, begun ones as whole, also across midnight.
 - **Join** is offered only for `https` addresses of Teams, Zoom, Google Meet, Webex and GoTo Meeting, without user name
   or port (`agenda/join.rs`), looked for in Exchange's own field, the place, and the first words. An invitation comes from
@@ -3145,6 +3762,8 @@ The settings are `Settings::next_meeting`, `notifications` and `notification_con
 
 **The notifications' rules** (decided on 2026-12-22):
 
+- **A reminder** is a notification of its own with "Join", "Snooze 5 min" and "Open", taken away when it is dealt with anywhere. Where
+  notifications don't say everything, it says neither title nor place and has no buttons (`Settings::reminders` turns all of them off).
 - **What is told of:** new, unread, Focused mail in an Inbox, from somebody else, received since my-mail started (5 minutes for the
   clocks), that did not come with a first load or a pass started over (`MessageChanges::in_full_pass`), was not moved
   there, and is not coming into the list somebody looks at in the active window.
@@ -3225,12 +3844,30 @@ wrote: untrusted, plain text, as in §9.5. Invokables given a row that does not 
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
-| `state` | `QString` property | `hidden` (no calendar, turned off, or nothing known), `meeting`, or `line` (only `headline`). |
+| `state` | `QString` property | `hidden` (no calendar, turned off, or nothing known), `meeting`, `line` (only `headline`), or `reminder`: a reminder rings, and stands there also where the card is turned off. |
 | `headline`, `title`, `detail` | `QString` properties | "Next · in 12 min", "Weekly stand-up", "10:00–10:15 · Online". |
 | `overlap`, `ageText` | `QString` properties | "Supplier call overlaps"; "As of 08:30, you're offline". |
 | `joinable`, `join()` | `bool` property, invokable | As in `Agenda`. |
 | `spokenName` | `QString` property | |
+| `ring` | `int` property | The number of the reminder, 0 without one. Another number is said aloud, the same one with another countdown is not. Every left pane has a card; the one that is seen says it. |
 | `open()`, `openToday()` | invokables | Show the agenda (§9.3's `show-calendar`) at the meeting, chosen, and at the present time. |
+
+**`MeetingReminder`** (`QObject`): what can be done with the reminder on the card (2026-12-25; DESIGN §3.28).
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `snoozes` | `QVariant` property | The menu of "Snooze": `{ id, text, note }`, only what is still of use ("When it starts" is gone once it began). |
+| `snooze(id)`, `done()` | invokables | `CalendarCommand::Remind`. The card goes back to the meeting when the core says so. |
+
+**`Reminders`** (`QObject`): those that came while my-mail was closed, or those that are left when many came at once, one list at the lower left (2026-12-25).
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `title` | `QString` property | "3 reminders came while my-mail was closed", "5 more reminders". |
+| `kind` | `QString` property | `missed` or `more`: the second comes first, and the other one is there again after it. It is read out when it changes. |
+| `rows` | `QVariant` property | `{ shape, colour, title, time, joinable }`. Without rows there is no list. What is over goes by itself. |
+| `join(row)` | invokable | The reminder is done with then. |
+| `showDay()`, `gotIt()` | invokables | The day of the first one, today while it goes on; both put the list away (`CalendarCommand::GotIt`, or `GotMore`). |
 
 **`Notifications`** (`QObject`): Settings → Notifications.
 
@@ -3238,7 +3875,8 @@ wrote: untrusted, plain text, as in §9.5. Invokables given a row that does not 
 | --- | --- | --- |
 | `showNotifications`, `setShowNotifications(show)` | `bool` property, invokable | `Settings::notifications`. |
 | `level`, `setLevel(level)` | `QString` property, invokable | `full`, `sender` or `hidden`; kept while there are no notifications. |
-| `showNextMeeting`, `setShowNextMeeting(show)` | `bool` property, invokable | `Settings::next_meeting`; without it `NextMeeting.state` is `hidden`. |
+| `showNextMeeting`, `setShowNextMeeting(show)` | `bool` property, invokable | `Settings::next_meeting`; without it `NextMeeting.state` is `hidden`, but for a reminder. |
+| `showReminders`, `setShowReminders(show)` | `bool` property, invokable | `Settings::reminders`. |
 | `showIconNumber`, `setShowIconNumber(show)` | `bool` property, invokable | `Settings::icon_number`; the row is not there on Linux, which has no number. |
 | `unread` | `int` property | The unread mail of all inboxes, which the number is. |
 
@@ -3255,7 +3893,7 @@ rows change as ranges: those of the last search stay until the next one's are th
 | `address`, `addressMarks`, `action` | `QString` | Of a person; `action` is "Mail from Mara". |
 | `when` | `QString` | "9 Dec · Projects". |
 | `subject`, `subjectMarks`, `preview`, `previewMarks` | `QString` | `preview` is the part of the text that matched (`Highlighter::snippet`). |
-| `unread`, `draft`, `importance`, `invitation`, `attachments`, `flagged`, `conversationCount`, `hereText` | `bool`, `int`, `QString` | As in `Messages`. |
+| `unread`, `draft`, `importance`, `invitation`, `attachments`, `flagged`, `conversationCount`, `hereText`, `locked`, `sealed` | `bool`, `int`, `QString` | As in `Messages`. |
 | `selected` | `bool` | |
 | `spokenName` | `QString` | |
 
@@ -3282,16 +3920,21 @@ rows change as ranges: those of the last search stay until the next one's are th
 | `announcement(text)` | signal | "5 results for budget". |
 
 **`SearchDates`** (`QObject`): "Between two dates…". It has `TimeChoices`' month (§9.6), where only today and
-the days before it can be chosen.
+the days before it can be chosen; for the search among the events (§9.14) a year back and ahead.
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `monthTitle`, `weekdays`, `days`, `date`, `dateSpoken`, `canGoBack`, `canGoForward`, `stepMonth(step)`, `chooseDate(date)`, `moveDate(days)`, `moveInWeek(toEnd)`, `moveMonth(step)` | as in `TimeChoices` | |
-| `open()` | invokable | Starts with the dates that are set, or with today. |
+| `open()`, `openForEvents()` | invokables | Starts with the dates that are set, or with today. The second is for `CalendarSearch`, whose `date` filter it sets then. |
 | `end`, `setEnd(end)` | `QString` property, invokable | `first` or `last`: the day that is being chosen. Choosing the first goes on to the last; two in the wrong order are exchanged. |
 | `firstText`, `lastText` | `QString` properties | "From", "From 3 Dec". |
 | `takeDay()` | invokable | Enter in the month: chooses `date`, and with the last day confirms. |
 | `ready`, `confirm()`, `finished()` | `bool` property, invokable, signal | Both are chosen; sets the `date` filter, then `finished`. |
+
+**"Find encrypted mail by its text"** (DESIGN §3.41) is a rule of the store (`opened_text_rule`, §9.2), not a setting of `settings.toml`:
+it is switched together with what it keeps. `SearchCommand::FindInsideEncrypted` switches it and `QueryInsideEncrypted` asks for it; the answer is
+`SearchEvent::InsideEncrypted`: `Off`, `On`, `Leaving` while the words are being deleted, `NotLeft` when that failed and it is still on, `NotOn` when
+it couldn't be switched on. The search hub does the deleting beside its searches, and goes on with it at the next start. `KeyPage.inside` shows it.
 
 **Behind `Search`**: `Command::Search(SearchCommand)` and `Event::Search(SearchEvent)`, from
 `crates/core/src/search/` (`view.rs`). A hub, a task beside the mail hub, holds one search. The text is the only truth:
@@ -3447,7 +4090,8 @@ another account, or after `Discard` (`revision` is another number then).
 | `Open { account }`, `Close`, `Reload { account }` | The page shows this account: its rules are read from the server, and `Page` comes now and whenever something changes. `Reload` is the page's "Try again". |
 | `Check { account, request, rule }` | At every change in the editor. Answered with `Checked`. |
 | `Find { account, request, rule }` | "Show them". Only texts that are on this computer are read. Answered with `Found`. |
-| `Save { account, id, rule, also_inbox }` | A new rule (`id: None`) or another wording; `id` comes with the `version` of the row the editor was opened with. `also_inbox` runs it on the Inbox after that. |
+| `Like { request, message }` | "Always do this with such mail…". Answered with `Like`. |
+| `Save { account, id, rule, also_inbox }` | A new rule (`id: None`) or another wording; `id` comes with the `version` of the row the editor was opened with. `also_inbox` runs it on the Inbox after that. A rule that is the same to the last letter is answered with `Saved`, and nothing is written. Otherwise the store tidies up only what the rule did not say before (`Rule::cleaned_beside`). |
 | `UndoMade { id, step }` | Undo of the toast "Rule made. 18 messages moved to Travel": the rule goes, and what it did (`step`, from `Ran`) is taken back. |
 | `Switch { id, is_on }`, `Move { id, to }` | `to` is counted from 0 among the rules that run where this one runs. |
 | `Delete { id }`, `UndoDelete { id }` | The server hears of a deletion after 10 s. |
@@ -3458,8 +4102,9 @@ another account, or after `Discard` (`revision` is another number then).
 | Event | Meaning |
 | --- | --- |
 | `Page(RulesPage)` | `account`; `server`: `Microsoft`, `Google` or `None` (all rules run here); `state`: `Reading`, `Ready`, `Unavailable(Problem)` (those known before are shown); `is_offline`; `is_forbidden`; `rules: Vec<RuleRow>`, those at the server first, as they run first. |
-| `Checked { request, checked }` | `runs` (`Microsoft`, `Google`, `Here`; `None` while something is wrong), `obstacles` (why not at the server, each with its lines), `not_here` (lines this computer can do nothing with), `mistakes`, `sentence`. |
-| `Found { request, messages, unread }` | The messages it fits, the newest first; `unread`: how many nobody can tell without their text. |
+| `Like { request, like }` | What a rule for such mail could look for: its account, who it is from, and a word of its subject that says what it is about. `None`: the message is gone. |
+| `Checked { request, checked }` | `server` (whose server runs rules for the account), `runs` (`Microsoft`, `Google`, `Here`; `None` while something is wrong), `obstacles` (why not at the server, each with its lines), `not_here` (lines this computer can do nothing with), `mistakes`, `sentence`. |
+| `Found { request, messages, first, unread }` | The messages it fits, the newest first; `first`: who the first four are from, and their subjects; `unread`: how many nobody can tell without their text. |
 | `ChangedElsewhere { account, id }` | The answer to `Save` when the rule got another version since the editor was opened: nothing was kept, and the page shows what it says now, with that `problem`. |
 | `Warn { account }`, `Forbidden { account }`, `NotSaved { account, mistakes }`, `Gone`, `Failed(Problem)` | Nothing was done: the user has to be told first what changing rules can do; the organisation does not allow it; something has to be put right; the rule is not there any more or cannot be changed here; the database failed. |
 | `Saved { account, id, is_new }`, `Deleted { id, name }` | For the toasts. |
@@ -3480,6 +4125,8 @@ that cannot be changed here), `problem` (`Refused`, `FolderGone`, `ChangedElsewh
   condition Google can take, so the rule runs here. What a server made of a rule is compared with what was asked, and a condition it left out is said (`TakenDifferently`).
 - **A folder in the bin is gone.** A deleted folder lies in Deleted Items, at any depth, and what is put into it goes with it. A rule here does nothing then (`FolderGone`), and mail that fits it stays in the
   Inbox: it is not left to the rules after it. A rule at Microsoft goes on putting mail there, which only a change of the rule ends, so it says something else (`FolderInBin`). When the folder is back, the rule works again.
+- **A filter that gives a label and skips the Inbox** is read as that label (a category here, by its name) and a move to All Mail, the way such a rule is made here. The filter knows the label by its
+  id, so it says the same when the label gets another name; the rule here then takes the new one from the next list. Only a label that is gone is kept as a place by its id.
 - **At Google "off" is a filter that is not there**, kept here. A locked filter can't be switched off: it could not be made again.
 - **Rules here act once for each message.** The page of the sync that brings a message into the Inbox notes it (`rule_mail`) in the same transaction, when a rule here is on and the message was received since the rule was
   made or switched on, by the server's times. What the rules do, the end of the waiting and a mark (`rule_marks`) are one transaction as well. The mark is the server's id at Microsoft and Google, and at
@@ -3487,6 +4134,9 @@ that cannot be changed here), `problem` (`Refused`, `FolderGone`, `ChangedElsewh
 - **From top to bottom.** The first rule that moves or deletes a message settles where it goes; later ones still flag, mark or categorise it, until one says "Then no other rule".
   When nobody can tell whether a rule fits, nothing is done from there on: that rule might have kept the message from those after it. A text is read only when it decides. While the server can't be asked, the
   message waits; when it fails to give the text three times, or the text is longer than is looked at and what was read decides nothing, the message stays where it is and the rule says so.
+- **An address has one form** (`address_key`, §6): small letters, and the domain as it is sent (`xn--…`). The people of a rule, the user's own addresses, the
+  message's and those a server gives go through it, so "to me" holds for a domain with letters of its own in either form. Words ("has @münchen.example")
+  are also looked for in the address as it is read.
 - **What sorts is what the rules say now.** The rules are compared with those that looked at the messages in the transaction that does something in their name: when one was changed, switched, moved, made or deleted
   meanwhile, or its folder went, nothing is done and the messages are looked at again. "Run now" stops then.
 - **Nothing is done to a message on old knowledge** (`RuleLook`, `RuleRun`). Loading a text takes seconds, and meanwhile the user can give a category the rule excepts, or the server another importance. In that same
@@ -3509,8 +4159,9 @@ that cannot be changed here), `problem` (`Refused`, `FolderGone`, `ChangedElsewh
 
 | Event | Meaning |
 | --- | --- |
-| `Started(Started)` | `only_writing`: my-mail was started by a mail link and only that window opens (the main one when there is no account yet). `stopped: Option<Stopped>`: the last run ended unexpectedly: `at` (without a signal, when it was last known to run), `signal` ("SIGSEGV"; none for a power cut, a kill or a session that ended without a word), and the `drafts` and `messages` that were open. `teach_keys`. |
+| `Started(Started)` | `only_writing`: my-mail was started by a mail link, or for a message that is a file, and only that window opens (the main one when there is no account yet). `stopped: Option<Stopped>`: the last run ended unexpectedly: `at` (without a signal, when it was last known to run), `signal` ("SIGSEGV"; none for a power cut, a kill or a session that ended without a word), and the `drafts` and `messages` that were open. `teach_keys`. |
 | `Write { link: MailLink, activation }` | Open the writing window: `to`, `cc`, `bcc` (`Recipient`), `subject`, `body` (plain text), `wanted_file`. `activation` is the XDG token to raise it with. It comes only when there is an account; until then `LinkWaits { to }`. |
+| `OpenFile { path, activation }` | my-mail was started for a file. `Notices` asks for it with `ReadingCommand::TakeFile`; see below. |
 | `BadLink { activation }` | The link could not be read. The main window comes to the front; nothing else. |
 | `Raise { activation }` | my-mail was started a second time. |
 | `AskAboutMailLinks`, `KeysLearned` | The bar appears; the lesson goes. |
@@ -3558,6 +4209,13 @@ unfolds up to 100 of one, the newest. `total`, `unread`, `people` (up to three, 
 - **Mail links** (RFC 6068) come from any web page. Taken: `to`, `cc`, `bcc`, `subject`, `body`. Refused and said: `attach` and `attachment`. Everything else is
   ignored without a word, as the RFC asks for unsafe headers. At most 64 KiB and 100 recipients; control characters are removed, addresses that are none are left out.
   The link chooses no account and sends nothing. The parser has property tests and a fuzz target.
+- **A message that is a file** (2026-12-25, `reading/from_file.rs`) comes as an argument or as a `file:` address and is handed over like a mail link (`file_link`). It is
+  read once, with the limits and the protection of any mail, and lives in memory until its window closes: it is never stored, and has a number above every number of the store
+  (`is_from_file`). `FromFile { message, path, name, activation }` opens its window. Nothing is asked of any server for it, nothing is told to its sender, its pictures from
+  the internet are never allowed for good, and an invitation in it can't be answered. It can be answered and forwarded, from the account it was written
+  to or else the first; `CommandId::Move` is "Copy to a folder…" there (`ImportCommand::Take`). Signed or encrypted, it opens as any other (§9.8): the
+  key of its signature is kept as that of any mail, so that it can be compared, and nothing else; it arrived when it was opened, whatever it says; there is no "Move to Junk". A file that is no message is `NoMessage`, and the dialog of §9.16 says so.
+  After a crash its window does not come back.
 - **One my-mail.** The running one owns `io.github.dogusp.my-mail` on the session bus and serves `org.freedesktop.Application`
   (Desktop Entry Specification, D-Bus activation). A second start hands over its link and its activation token and ends with success, before the database is opened.
   `DBusActivatable` is not set: a start by the desktop then has its link as an argument (`Exec=my-mail %u`) before the first window, which is how `only_writing` is known. Without a bus
@@ -3598,6 +4256,8 @@ is answered by `Opened(Content)` with the texts for the three editors, then `Sta
 | `SetSubject`, `SetAccount`, `SetSignature`, `RemoveQuote` | A new signature comes back as `SignatureReplaced`; it follows the account until the user chose one. A forward starts with the one for "Replies and forwards", as drawn (M5Sending). |
 | `AddRecipients { field, text }`, `RemoveRecipient`, `ReplyToSenderOnly` | `split_recipients` tells what of the typed or pasted text is ended (by a separator, or by the bracket after an address) and what is still being typed. An entry as text is what `takeBack` gives. |
 | `Suggest` | Answered by `Suggestions`, with the bytes that matched. |
+| `SetProtection`, `SendReadable`, `AlwaysEncrypt`, `DontOffer`, `UseNewKeys`, `KeepQuote`, `TryProtectionAgain` | How it goes out, and the answers to what the bar and the notice above the quote say. `State.protection` has all of it (`WritingProtection`); `Send` that stops there is answered by `Blocked(Protection)`. |
+| `UnlockForWriting { words }`, `UnlockToSend { draft, words }` | Opens our key, with its passphrase or the system's keyring: `Unlocked`, `UnlockedToSend`. What waits in the outbox for it goes on by itself. |
 | `AttachFiles`, `AttachPicture`, `PictureAsFile`, `RemoveFile`, `TryFileAgain` | Pictures for the text come back as `Picture { place: true }`. |
 | `Send { anyway }` | `Closed(Sending)`, or `Blocked` with what has to be put right, or `Asked` (a file or a subject may be missing). While files are still being copied it waits for them, and what is typed meanwhile goes along. |
 | `DropOtherVersion { draft }` | After `ChangedElsewhere` with `still_draft`: this computer's draft stays and the other device's is deleted; `Notice::OtherNotDeleted` when that failed, and `ChangedElsewhere` once more, with the new time, when it was changed again since. `Start::OtherVersion` opens the other one as a mail of its own instead. |
@@ -3639,7 +4299,9 @@ Four states have a sentence of their own, all among those that need the user. Tw
 They look like the other rows of "Needs you" and have a sentence of their own: "Already sent from another device" and "Deleted on another device, not
 sent". A file with `FileFault::CutOff` was still being copied when my-mail was closed or the draft was thrown away: "This wasn't copied completely. Attach it again."
 What is unsent in an account, for the question before it is removed, is the rows of `Outbox` with that `account`; drafts and changes that wait for the server are not counted
-there. `Notice` is what toasts say: `Sending { left }` each second, `WaitsForFiles`, `WaitsForConnection`, `Sent`, `Failed`, `Unsure`, `TooLate`
+there. A mail about a meeting has `MeetingSending`, `MeetingWaits`, `MeetingFailed`, `MeetingUnsure` and, whatever became of it,
+`MeetingOver`; it is among the messages of the outbox only when it needs the user (`is_about_meeting`), and `TakeMeetingBack` is its Undo.
+`Notice` is what toasts say: `Sending { left }` each second, `WaitsForFiles`, `WaitsForConnection`, `Sent`, `Failed`, `Unsure`, `TooLate`
 `ChangedElsewhere` (with when, and whether the other device still has a draft), `SentChanged` and `OtherKept` (a draft that was thrown away here, or left behind by moving the mail
 to another account, had been changed or, `was_sent`, sent on another device: that version is still in Drafts or in Sent Items) and `CopyKept { subject, was_sent }` (the same of a
 copy that was saved with Microsoft alone because this computer had no room; it has no `DraftId`). A mail that went to another account while its old copy was sent from another device
@@ -3895,9 +4557,12 @@ chosen.
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
+| `keyringText`, `keyringAction`, `actOnKeyring()` | `QString` properties, invokable | The keyring is locked, still locked, or there is none (DESIGN §3.48), with "Unlock…" or "Try again", which send `UnlockKeyring`. The core sees it before the window is there, so `QueryAccounts` is answered with it too while it is not open. Empty: no bar. |
+| `warnsOfQuestion`, `leaveKeyring()` | `bool` property, invokable | The card before macOS asks for the password after an update (`KeychainDialog`, DESIGN §3.46). "Continue" is `actOnKeyring()`, everything else "Not now". The credential store of the system says that it would ask (`asks_about_new_version`): its keychain is open and our entry can't be read without a question, as macOS knows a program without a paid signature by the hash of its code. The core then tells `KeyringState::NewVersion` in place of `Locked`; nothing brings the question up before "Continue". Never on Linux and Windows. |
 | `repliesText`, `repliesAction`, `actOnReplies()` | `QString` properties, invokable | "Automatic replies on until Thu 08:00" and "Turn off"; with several accounts "Automatic replies are on in Work and Personal." and "Show". Empty: no bar. |
 | `showReplies()`, `repliesPageRequested()` | invokable, signal | The words, and "Show": the core chooses the account and the window opens Settings there. |
 | `mainWindow` | `bool` property | The main window is wanted: not while only a mail link's writing window is, which started my-mail. |
+| `keyText`, `keyAction`, `keyCanWait`, `actOnKey()`, `keyLater()` | `QString` and `bool` properties, invokables | The bar about a key without a backup, or one that ends: its words, its button, and whether "In a month" is offered. |
 | `askMailLinks`, `answerMailLinks()` | `bool` property, invokable | The question; "Show me how" and × both answer it for good. |
 | `linkCommand`, `copyLinkCommand()`, `tryMailLink()` | `QString` property, invokables | |
 | `waitingText` | `QString` property | "Your message to … opens when an account is added.", empty when no link waits. |
@@ -3911,6 +4576,22 @@ chosen.
 | `recoveredText`, `dismissRecovered()` | `QString` property, invokable | After a crash. It also goes when typing goes on. |
 | `otherVersionText`, `showOtherVersion()`, `keepThisVersion()` | `QString` property, invokables | Changed on another device too. It stays until one is chosen. |
 | `linkText`, `dismissLink()` | `QString` property, invokable | The link wanted to attach a file. |
+
+**`DraftProtection`** (`QObject`, one for each draft): whether it is encrypted, and what is said about that (`ComposeEncrypt`, `ComposeProtection`;
+DESIGN §3.40). What it says is the core's (`WritingProtection`): a view never decides that something may go out.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `draftId` | `QString` property | The draft, set by the window as in §9.7. |
+| `can` | `bool` property | The account has a key. Without one there is no Encrypt. |
+| `mode`, `setMode(mode)` | `QString` property, invokable | `none`, `signed` or `encrypted`: what the user chose last, at once. |
+| `always`, `canAlways`, `setAlways(on)` | `bool` properties, invokable | "Always encrypt to these people"; it can be chosen when all of them can read it. |
+| `bar` | `var` property | The bar under the tools: `icon`, `tone`, `text` (empty for none), `actions` (`{action, text}`, two at most), `dismiss`, and for our own key `asks`, `busy`, `piece`, `problem`. |
+| `quote` | `var` property | The notice above the quote of an encrypted message, or in place of one that was left out; the same parts and `title`. |
+| `act(action)` | invokable | One of those buttons. |
+| `unlock(passphrase, kept)` | invokable | Our key's passphrase. `piece` is another one once it was used, so the field empties. |
+| `barWanted()` | signal | Send stopped there: the bar gets the keyboard. |
+| `helpWanted(what, address, name)` | signal | Something outside the bar: `files`, `settings`, or `find` and `compare` for this person's key. |
 
 **`OpenMessages`** (`QAbstractListModel`): the messages with a window of their own (`OpenWindow`, `CloseWindow`).
 
@@ -3927,6 +4608,60 @@ chosen.
 | `raiseRequested(windowId)` | signal | The message has a window already. |
 | `windowWidth`, `windowHeight`, `keepSize(width, height)` | `int` properties, invokable | The size of the last one that was changed, kept over a restart; 0 before there is one. |
 
+**`Rules`** (`QAbstractListModel`): Settings → Rules, one account at a time (`RulesCommand`, `RulesEvent`, §9.11). Every change to a rule goes
+through it, the editor's too: the first one at Microsoft is answered with `Warn`, is kept, and is sent again after "Change rules".
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `title`, `line` | `QString` | Its name over what it does. Without a name the sentence stands in its place, and `line` is empty. |
+| `problem` | `QString` | What is wrong with it, under it. |
+| `spokenText` | `QString` | "Travel, rule 1 of 5, from Green Line Travel, move to Travel, on". |
+| `isOn`, `canSwitch` | `bool` | Its switch. |
+| `isLocked` | `bool` | Made elsewhere, with parts my-mail can't show: a lock in place of the grip, "On" in place of the switch. |
+| `canMove`, `canMoveUp`, `canMoveDown` | `bool` | It has an order. Rules at the server stay before those that run here, and at Google there is none. |
+| `canEdit`, `canRun`, `canDelete` | `bool` | The entries of its menu. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `accountTitles`, `account`, `selectAccount(index)` | `QStringList`, `int` properties, invokable | The accounts by name, and which one is shown. |
+| `state`, `pageTitle`, `pageNote` | `QString` properties | `reading`, `failed`, `none` or `rules`, and the words in place of the list. |
+| `server` | `QString` property | `microsoft`, `google`, or empty when all rules run here. |
+| `canAdd`, `newRule()` | `bool` property, invokable | "New rule…". |
+| `noticeKind`, `notice` | `QString` properties | The bar over the list: `offline`, `forbidden`, `refused` (Try again, Edit), `failed` (Try again), or empty. |
+| `foot`, `offNote` | `QString` properties | Under the list: where and when they run; that rules of Google's which are off are only here. |
+| `open()`, `close()` | invokables | The page is seen, or not any more: the core reads only for a page that is. |
+| `edit(row)`, `setOn(row, on)`, `moveRule(from, to)`, `runNow(row)`, `remove(row)` | invokables | A rule that is moved is at its new place at once and goes back when the core doesn't take it. |
+| `tryAgain()`, `editRefused()` | invokables | The bar's buttons. |
+| `warningAsked()`, `answer(change)` | signal, invokable | "Rules in Outlook may be lost", and what was pressed. |
+| `announcement(text)` | signal | "Travel is now second of 5". |
+
+**`RuleEditor`** (`QObject`): the editor of a rule and its short form (`RulesHost`). After each change the core says where the rule would run, what
+is wrong with it (`Check`) and which messages it would catch (`Find`, one question at a time). `tests`, `exceptions` and `actions` are arrays of
+lines: `what` of `whats`, `how` of `hows` (empty: no such field), `field` (`none`, `text`, `choice`, `folder`), `text`, `placeholder`, `choice` of `choices`,
+`mistake` under it and `wrong`. The views name a line by its group (`test`, `exception`, `action`) and place.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `page`, `title` | `QString` properties | `like`, `editor`, or empty while neither is open. |
+| `name`, `writeName(name)`, `sentence` | `QString` property, invokable, `QString` property | What it is called; without a name it is called what it does. |
+| `oneIsEnough`, `chooseOneIsEnough(isEnough)` | `bool` property, invokable | "one of these" in place of "all of these". |
+| `tests`, `exceptions`, `actions` | array properties | The lines. |
+| `addLine(group)`, `removeLine(group, line)` | invokables | A line more, or less. |
+| `chooseWhat(group, line, what)`, `chooseHow(group, line, how)`, `writeText(group, line, text)`, `choose(group, line, choice)` | invokables | The fields of a line. What is typed is never guessed: a size is a whole number, plain or with the thousands apart as the system writes them, in KB or with MB behind it; an address has to be one; quotes have to be closed. Anything else marks the field and is not saved, nor is what no message can have (`RuleTest::can_match`, `RuleMistake::CannotMatch`: "*@example.com", two addresses in one, "at most 0 KB"): a condition would do nothing, an exception would protect nothing. People may have "," or ";" between them, and "Green Line <green@example.com>" gives the address. From "is" to "has" and back, what can be said that way too goes along; otherwise the field is empty. Somebody Microsoft names by an address of Exchange's own ("/o=…/cn=…") is shown by name and goes back as they came; no rule on this computer can be about them. |
+| `chooseFolder(line)` | invokable | The folder of this action is chosen next, with `FolderPicker.open("choose")`. |
+| `everyMessage`, `actionMistake` | `QString` properties | Said where there is no condition; nothing is chosen to be done. |
+| `stops`, `canStop`, `chooseStops(stops)` | `bool` properties, invokable | "Then no other rule"; not at Google. |
+| `notice`, `noticeAction`, `settle()` | `QString` properties, invokable | Why it doesn't run at the server, or nowhere; the button takes that line away. |
+| `runsText`, `runsAtServer` | `QString`, `bool` properties | Where it will run. |
+| `alsoText`, `also`, `chooseAlso(also)` | `QString`, `bool` properties, invokable | For the messages in the Inbox too. |
+| `canShowFound`, `foundShown`, `showFound(shown)`, `foundTitle`, `found`, `foundMore` | properties, invokable | "Show them": `from` and `subject` of the first four. |
+| `fromText`, `fromOn`, `wordText`, `wordOn`, `folderText`, `tick(what, on)` | properties, invokable | The short form: `from` and `word`. |
+| `more()` | invokable | The same rule in the whole editor. |
+| `canSave`, `save()`, `close()` | `bool` property, invokables | `close()` with changes is told with "Changes discarded" and Undo. |
+| `opened()`, `finished()` | signals | It opens, or `page` is another one; it is saved, or its account is gone. |
+| `refused()` | signal | Something is wrong: the first such line gets the keyboard. |
+| `announcement(text)` | signal | Where it runs is another place now. |
+
 **In the objects of other sections.** `Actions.folderEntries(row)` (§9.6) also answers for accounts, favourites, All inboxes and the
 empty space under the folders (-1), and an entry may have `available: false`: it is shown and cannot be used now. For a long conversation
 (`Shown::folded`, §9.11) `Reading` has the sentence of `ConversationLine`, a row for `ConversationMore` and the sentence of
@@ -3942,9 +4677,28 @@ what others wrote: plain text, as in §9.5. Rows are known by their event and da
 An answer with a smaller request number than the last one is old and dropped; the same number comes again whenever something changed. The hub ticks, not
 the interface.
 
-`CalendarScreen` takes the objects of what the core doesn't answer yet as `null` (events' details, making and changing them, search, the second time zone);
-their lines, keys and panels are not there then. Its stand-ins in `app/qml/tests/mock/` have more than the tables below for that reason, and
-`tests/qml.rs` names what. The agenda view shows `Agenda` and `AgendaDetails` (§9.10) until the hub answers for an event's details.
+`CalendarScreen` can stand without some of its objects (`null`), and their lines, keys and panels are not there then. Its stand-ins in `app/qml/tests/mock/` have more than the tables below for that reason, and
+`tests/qml.rs` names what. The agenda view shows `Agenda` and `AgendaDetails` (§9.10), whose rows are known by keys of their own.
+
+**A change** is one act (`calendar::Act`) with what the user agreed to so far. The core does it, asks something first or says why not, and the bridge
+(`calendar_change.rs`) keeps that conversation: one at a time, the others wait for their turn, and an answer to an older request is none. What was agreed
+to holds for the change that was asked about and is never sent by itself. **Undo** counts down in the toast (`Toasts`, §9.4) by the core's time, and is the core's to
+grant. A dropped event stands where it was dropped until the core answered, also while a question is open, and goes back when nothing came of it. Where a
+drag would lead is worked out by the functions that carry it out (`calendar::pulled`, `nudged`), so that it lands where it was shown.
+
+**Nobody is said to be told who isn't** (2026-12-25). Where the calendar's server certainly tells nobody, nothing is asked: my-mail writes to the guests itself
+("The mails to guests" in §5). Asked is only where the server doesn't say who does it (`telling.rs`). Where nobody can say whether the server told them, `CalendarEvent::After`
+says so with `Told::Unknown`: a toast leads to the event, which keeps the sign `warning` (`Row::is_untold`) and a notice with two ways on (`event_details_view.rs`).
+"Send it by mail" is `CalendarCommand::TellByMail`, answered with `NotMailed` when nothing could be queued; "Leave it" is `Seen`, which leaves what is still to be said of a cut series, or `LeaveUntold` where
+nobody knows what the change was and nothing could be sent.
+Whoever a mail was held back from (`After::held`, "The mails to guests" in §5) is named in a toast and a notice, whose "Send anyway" is `TellReadably` with
+these people. `TellingAsks` is a question of `CalendarQuestion` like the others, asked in the window "Send it by mail" was pressed in, or over the main
+window, whatever is shown there.
+
+**Keys.** Mail's commands have some of the calendar's keys (`Ctrl+N`, `Delete`, `F2`, `Ctrl+Shift+V`, `Ctrl+O`, `Ctrl+.`, zoom), and a window hears its shortcuts before
+the item with the keyboard does. `CalendarScreen` therefore claims them (`Keys.onShortcutOverride`) while the keyboard is in the calendar. Which key is whose is
+the core's to say (`commands::PLACE_KEYS`, asked with `Session.placeAction`); `crates/core/tests/shortcuts.rs` fails when the calendar, the contacts or the rules
+do something that the list of shortcuts doesn't have, or the other way.
 
 **`CalendarView`** (`QAbstractListModel`): what is drawn; an event of three days in two weeks of a month is two rows.
 
@@ -3963,24 +4717,34 @@ their lines, keys and panels are not there then. Its stand-ins in `app/qml/tests
 | `over`, `current` | `bool` | It is over; it is the chosen event. |
 | `signs` | `QString` | Names of icons from left to right, separated by spaces. |
 | `moreText`, `spokenName` | `QString` | "+2"; the sentence of DESIGN §3.30. |
-| `held`, `movable` | `QString` | While it is dragged, and what a drag does. Empty until the core moves events. |
+| `held`, `movable` | `QString` | `lifted` at its old place and `new` at the one it is dragged to; `move` where a drag moves it. |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
 | `state`, `pageTitle`, `pageNote`, `pageAction`, `pageActed()` | `QString` properties, invokable | `loading`, `ready`, or a page: `offline` (nothing is here yet), `none` (no account has a calendar). |
 | `view`, `titleText`, `weekText` | `QString` properties | `day`, `work-week`, `week`, `month`, `agenda`; "14–18 December 2026", "Week 51". |
 | `days` | list of objects | `key`, `number`, `label`, `weekday`, `today`, `work`, `outside`, `spoken`, and `clockFrom`, `clockUntil`, `clockText` for the hour that is missing or comes twice. |
-| `weeks`, `hours`, `secondHours`, `zoneHere`, `zoneThere` | `QStringList` and `QString` properties | The names at the sides; the second hours are empty for none. |
+| `weeks`, `hours`, `secondHours`, `zoneHere`, `zoneThere` | `QStringList` and `QString` properties | The names at the sides; the weeks are empty where their numbers are not shown, the second hours for none. |
+| `weekNumbers`, `setWeekNumbers(on)` | `bool` property, invokable | "Week numbers" in the menu, which is the setting. |
 | `workFrom`, `workUntil`, `hourHeight`, `canGrow`, `canShrink`, `lanes` | properties | Minutes; the height before the text size; the rows over the hours. |
 | `nowDay`, `nowMinute`, `nowText` | properties | The present; -1 when it is on none of the days. |
-| `emptyText`, `widestTime`, `marks`, `bars` | properties | "Nothing this week."; the width of the hours' column; the narrow month; `{ id, icon, text, actions }` under the view bar. |
+| `emptyText`, `widestTime`, `marks`, `bars` | properties | "Nothing this week. Click a time to add something, or press Enter there."; the width of the hours' column; the narrow month; `{ id, icon, text, actions }` under the view bar: an account to sign in again, and series that aren't shown in full (`SeriesInPart::missing`) while a day they are missing on is on screen. |
 | `currentRow`, `cursorDay`, `cursorFrom`, `cursorUntil`, `cursorSpoken` | properties | The chosen piece, or the chosen free time or day; -1 for the other one. |
 | `setShown(shown)`, `setRoom(days, columns, lines, narrow)` | invokables | The calendar stands in the place of mail: the core tells the time (`AgendaCommand::Show`), no key acts on the mail behind it, notifications count that mail as unseen, and the status bar speaks of today. What has room. |
 | `showView(view)`, `go(step)`, `goBy(what, step)`, `goToday()`, `tallerHours(step)` | invokables | `what` is `week` or `month`. |
 | `move(direction, screen)`, `stretch(step)`, `openChosen()` | invokables | The keys; `screen` is how many minutes of the day are on it. |
 | `open(row)`, `pressDay(day)`, `chooseDay(day)`, `openDay(day)` | invokables | The pointer on a piece, and on a day of a month. |
 | `pressTime(day, minute)`, `pullTime(day, minute)`, `releaseTime()`, `letGoTime()` | invokables | The pointer on free time; the core makes half hours of it. |
-| `barActed(bar, action)` | invokable | "Sign in". |
+| `barActed(bar, action)` | invokable | "Sign in", "Show event", which opens its window, and "Show which" (`opens: true`): `menu` has the titles when it returns, and `runMenu("series-1")` opens the second. A series that was changed while it was cut (`split-<id>`) has two buttons: `what` opens the dialog of `CalendarQuestion`, `dismiss` sends `CalendarCommand::SeenCut`. |
+| `newEvent()`, `typeTitle(text)` | invokables | `Ctrl+N`, and a letter or digit in the grid, which begins an event; false for anything else. |
+| `newMeeting()` | invokable | `Ctrl+Shift+Q`: the form, beginning with the people, at the chosen time or the next full hour. |
+| `rename()`, `acceptTitle(text)`, `cancelTitle()`, `editRow`, `editText`, `editProblem` | invokables, properties | The title of the chosen event in its place; `editRow` is -1 while none is typed. "Give the event a title." |
+| `deleteChosen()`, `moveToCalendar()`, `openWindow(row)` | invokables | `Delete`, `Ctrl+Shift+V`, `Ctrl+O` and a double click. An event has one window (`EventWindows`); what was written and not sent opens its form instead, and time that is only known as taken (`CalendarRights::see_details`) the quick look. |
+| `openMenu(row)`, `runMenu(id)`, `menu` | invokables, property | The lines `{ id, text, icon, keys, enabled, note, group, destructive, checked }` of a piece's menu; -1 for free time. |
+| `grab(row, day, minute, atEnd)`, `dragTo(day, minute, fine)`, `drop()`, `putBack()`, `dropOnCalendar(id)` | invokables | The pointer moves an event, or its lower edge; `fine` for steps of five minutes. |
+| `nudge(what)` | invokable | `earlier`, `later`, `day-before`, `day-after`, `shorter`, `longer`: the first one takes the chosen event, `drop()` puts it down. |
+| `dragging`, `dragDayText`, `dragTimeText` | properties | Where it is meanwhile. |
+| `lookRequested(row)`, `quickRequested(row)`, `targetRequested()` | signals | The quick look, the panel for a new event and "Move to a calendar…" open, each at its piece. |
 | `pieceAt(row)`, `topAt(row)`, `bottomAt(row)` | invokables | Read a row. |
 | `keyMoved()`, `revealRequested(minute, atThird)`, `dayListRequested(row)`, `accountWanted()`, `announcement(text)` | signals | What the keys came to is brought on screen; the hours scroll; the list of a day opens at a piece (-1: in the middle); "Add a calendar account". |
 
@@ -3996,6 +4760,31 @@ their lines, keys and panels are not there then. Its stand-ins in `app/qml/tests
 | `move(step)`, `open(row)`, `openDay()`, `close()` | invokables | `move` stops at the ends; `openDay` shows the day alone. |
 | `finished()` | signal | The list closes. |
 
+**`CalendarSearch`** (`QAbstractListModel`): what a search among the events found (2026-12-25), in the agenda's list (`CalendarResults`, `AgendaList`).
+It is a search as the box and the filters know one (§9.10, `Search`), and a list as `Agenda` is.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `kind` | `QString` | `part` ("Coming up", "Earlier"), `day` ("Today", "Friday 18 December"; in another year with the year), `all-day` or `event`. |
+| `title`, `start`, `end`, `place`, `online`, `past`, `current`, `groupEnd`, `spokenName` | | As in `Agenda` (§9.10). An event that lasts several days stands under its first. |
+| `overlap`, `joinable` | `QString`, `bool` | Always empty and false: only the agenda says them. |
+| `shape`, `colour` | `QString` | How its calendar looks. |
+| `marks`, `placeMarks` | `QString` | What matched in the title and the place, as `start+length` pairs in UTF-16 units. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `text`, `setText(text)`, `active`, `close()` | properties, invokables | As in `Search`: the view stays until the first answer is there, and the results until the next one is. Only the last question is answered. Going anywhere in the calendar, or leaving it, closes the search. |
+| `title`, `countText`, `footText` | `QString` properties | "Results for “planning”", "4" or "200+"; how far was searched, or that there are more. |
+| `state`, `pageTitle`, `pageNote`, `pageAction`, `tryAgain()` | properties, invokable | `rows` or `empty` with "No results for “plannign”"; that page has no button. |
+| `filterIds`, `filterTexts`, `filtersSet`, `openFilter(id)`, `choiceTexts`, `choiceNotes`, `chooseFilter(id, index)`, `clearFilter(id)` | `QStringList` properties, invokables | `calendar` (those that are on, with their accounts) and `date` ("Today", "Next 7 days", "Next 30 days", "This year"). A calendar that is hidden meanwhile is no filter any more. |
+| `recents`, `useRecent(index)`, `removeRecent(index)`, `clearRecents()` | `QStringList` property, invokables | The calendar's own; the core keeps them. |
+| `widestTime`, `currentRow`, `selectRow(row)`, `nextRow(row, step)`, `setShown(shown)` | properties, invokables | As in `Agenda`. The chosen event is looked at in `EventDetails`, until another search or none. |
+| `isMore(row)`, `showMore(row)`, `join(row)` | invokables | Nothing is folded here, and one joins from the event beside the list. |
+| `revealRequested(row)` | signal | Another search: from the top. |
+| `announcement(text)` | signal | "4 results for “planning”". The status bar says the same, with "Esc goes back to the week". |
+
+**Behind it**: `CalendarCommand::Search`, `EndSearch` and `Recents`, `CalendarEvent::Found` and `Recents` (`my_mail_core::calendar`).
+
 **`CalendarDate`** (`QObject`): going to a date.
 
 | Member | Kind | Meaning |
@@ -4003,6 +4792,498 @@ their lines, keys and panels are not there then. Its stand-ins in `app/qml/tests
 | `understood`, `problem`, `canGo` | properties | "Monday 4 January 2027", or "No date matches “xyz”". |
 | `openWith()`, `setText(text)`, `go()` | invokables | |
 | `finished()` | signal | |
+
+**`SmallMonth`** (`QObject`): the month in the left pane (`CalendarPane`), which has the folders' place while the calendar is shown (2026-12-25).
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `title`, `weekdays`, `weeks` | properties | "December 2026"; the first letters, in the order of the views' week; the weeks' numbers, empty where they are not shown. |
+| `cells` | `QVariant` property | Five or six weeks: `{ number, today, outside, shown, spoken }`; `shown` is on screen in the view, `spoken` "Tuesday 15 December, today, week 51". |
+| `cursor` | `int` property | The cell the keys are on. |
+| `goMonth(step)`, `moveCursor(cells)`, `choose(cell)` | invokables | Look through the months without moving the view; show a day in the view that is open. |
+| `announcement(text)` | signal | The day the keys are on now. |
+
+It goes along with the view: an answer to a new request, or other days, brings their month. The same days once more, because an event changed, leave the
+month where the user turned it to.
+
+**`Calendars`** (`QAbstractListModel`): the calendars under it, by account (2026-12-25). They stand in the order their server gives; an account without
+one has no row.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `kind` | `QString` | `account` or `calendar`. |
+| `name`, `spokenName` | `QString` | "Team events"; "Team events, Work, shown". |
+| `provider`, `needsSignIn`, `expandable`, `expanded` | | Of an account: "Microsoft 365"; its calendars are there or folded away. |
+| `shape`, `colour`, `shown`, `readOnly` | | Of a calendar: its look, its check box, its lock. |
+| `waits`, `failed` | `bool` | Making, naming or deleting it hasn't reached the server; the server didn't take it, and its menu has "Try again" and "Discard". |
+| `closed` | `QString` | "No access to this calendar any more", of a colleague's; empty while it can be read. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `setShown(row, shown)`, `setExpanded(row, open)`, `signInAgain(row)` | invokables | |
+| `openMenu(row)`, `menu`, `runMenu(id, byKeyboard)` | invokables, property | The lines `{ command, text, keys, icon, group, destructive, available, reason, special, marked }`; what is off has its `reason`, and `special` is where the colours stand. `shared` opens `SharedCalendar`, `write` and `ask` a mail to the colleague. |
+| `rowWanted(row)` | signal | The calendar of this row is to be seen, with the keyboard on its row; its account is unfolded. |
+| `swatches`, `swatch`, `setColour(colour)` | properties, invokable | The eight colours `{ colour, name }`, the one in use, and another one for the calendar of the menu. |
+| `rename(row)`, `acceptName(text)`, `cancelName()`, `editRow`, `editText`, `editProblem` | invokables, properties | A name typed in its row; `editRow` is -1 while none is. It stays open until the core took the name. "New calendar…" makes a row of its own for it. |
+| `deleteRow(row)`, `answer(yes)` | invokables | `Delete`: asks, takes a colleague's out of the list, or says why not. |
+| `questionTitle`, `questionText`, `questionDetails`, `questionRemark`, `questionAsked()` | properties, signal | The question before a calendar is deleted. It comes once more when more would be lost than was said. |
+| `takes(row)`, `idOf(row)`, `dropText(row)`, `dropMarks(row)` | invokables | An event is dragged over it: "Move to Team events", for `CalendarView.dropOnCalendar`. |
+
+**`SharedCalendar`** (`QAbstractListModel`): "Open a shared calendar…" (DESIGN §3.27; 2026-12-25). It opens and closes `SharedCalendarDialog`; its rows are
+the people under the field, with the directory's line at their end.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `kind` | `QString` | `person`; `ask-directory`, which asks the company's directory when it is chosen; `searching` and `nobody`, which are only read. |
+| `name`, `address`, `initials`, `nameMarks`, `addressMarks` | `QString` | As in `Suggestions` (§9.7); of a line of the directory its words are the `name`. |
+| `trailing` | `QString` | "Try again", at the directory's line. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state`, `byKeyboard` | properties | `form`, `waiting` (the permission, in the browser), `busy`, `refused`, or empty: no dialog. How it was opened. |
+| `accounts`, `account`, `setAccount(index)` | properties, invokable | "Work · alex@example.com": those that can open one. |
+| `address`, `setAddress(text)`, `problem`, `canOpen`, `open()` | properties, invokables | What is typed, for which people are looked for on this computer; what is wrong with it or with what came of it; "Open". |
+| `clear()`, `accept(row)` | invokables | Puts the people away; takes one, or asks the directory. |
+| `permissionText`, `waitingText` | properties | The notice until the account has the permission; "Waiting for Microsoft…". |
+| `title`, `words`, `personName`, `personInitials`, `personAddress`, `actions`, `act(id)` | properties, invokable | The later steps; their buttons are `{ id, text, kind }`. The `title` is empty in the form, and all of it stays while the dialog closes. |
+| `close()` | invokable | Nothing goes on behind it: the browser and the server are no longer waited for. |
+| `announcement(text)` | signal | A screen reader hears what the directory found, or what is wrong. |
+| `cardWanted()` | signal | `SignIn` goes on with the sign-in, on its card (an administrator has to agree, the browser can't be opened…). |
+
+The sign-in for a permission is `SharedCalendar`'s own: `SignIn` shows only the one it has the number of (`Shared::attempt`), until it takes this one over
+(`SignIn::take_over`). Offline ends it, so that no browser opens by itself later.
+
+**`CalendarSettings`** (`QObject`): Settings → Calendar (DESIGN §3.31; 2026-12-25). What the user chose is shown at once from the settings; what counts where
+they chose nothing (the desktop's week, the mailbox's hours) the core tells while the page is open or the calendar is on screen
+(`calendar::Preferences`). The small month, "Go to a date" and an event's repeating go by the same week.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `open()`, `close()` | invokables | The page is shown, or no longer. |
+| `weekStarts`, `weekStart`, `setWeekStart(index)` | properties, invokable | "As on your desktop: Monday", then the days; one that was set elsewhere is there too. |
+| `days`, `toggleDay(index)` | property, invokable | `{ letter, name, on }`, in the order of the week. The last day that is worked on can't be taken off. |
+| `fromText`, `untilText`, `setFrom(text)`, `setUntil(text)`, `hoursProblem`, `mailboxText` | properties, invokables | The working hours. What can't be read is still being typed; an end before the start is not kept, and is the `hoursProblem`. `mailboxText` says whose they are: "From your mailbox, me@example.com". |
+| `weekNumbers`, `setWeekNumbers(on)`, `zoneText` | properties, invokable | "None", or the city of the second time zone. |
+| `calendars`, `calendar`, `setCalendar(index)` | properties, invokable | "Work · Calendar": those that take events. The left pane says what goes wrong. |
+| `reminders`, `reminder`, `setReminder(index)` | properties, invokable | "15 minutes before", for new events with a time. |
+| `online`, `setOnline(on)` | property, invokable | |
+
+**`CalendarZones`** (`QAbstractListModel`): the time zones for the second column of hours, for Settings and the calendar's menu.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `heading`, `separated`, `city`, `marks`, `note` | | As in `RepliesZones` (§9.13). |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `open()`, `search(text)`, `emptyText`, `markedRow`, `markedText`, `moveMark(step)`, `choose(row)`, `finished()` | as in `RepliesZones` | "None" stands over one's own zones. Choosing keeps it. |
+
+**`EventWindows`** (`QAbstractListModel`): the events that are open in windows of their own.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `windowId` | `QString` | |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `close(windowId)` | invokable | The window closes; a question that is open in it is taken as "Go back". |
+| `raiseRequested(windowId)` | signal | The event has this window already: it comes to the front. |
+
+The core tells about as many events at a time as are looked at, each under a number (`CalendarCommand::LookAt`): the quick look has the first one, every
+window one of its own, which is never used again (`event_windows_view.rs`). The window's name in QML, `event-2`, is also the owner of its questions and of
+the list of calendars it asked for.
+
+**`EventDetails`** (`QObject`): an event that is looked at. It is no singleton: `Main` makes one for the quick look, which
+also fills the page beside the results of a search, and one for every window.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `windowId` | `QString` property, set by QML | The window it belongs to; empty for the quick look. |
+| `state`, `title`, `struck`, `shape`, `colour`, `spokenName` | properties | `none`, `event`, `gone`; called off; its calendar's look; all of it for screen readers. |
+| `categories`, `facts`, `preview` | properties | `{ name, colour }`; `{ icon, text, tone }`; the start of what is written, plain. |
+| `description`, `peopleText`, `people`, `remindText`, `rows` | properties | In a window and beside the results of a search, empty in the quick look: all that is written, plain; "You invited 5 people · 2 accepted"; `{ name, initials, answer, answerText, optional, words, spokenName, address }`, the organiser first; `act("remind")` opens a mail to those who haven't answered; "Calendar", "Shows as", "Reminder", "Category": `{ label, value, shape, colour, dot }`, only what is known. |
+| `files`, `openFile(index)`, `saveFile(index)`, `retryFile(index)` | property, invokables | In a window and beside the results of a search: `{ name, note, status, progress }`, with the words and the `status` of a message's files (§9.5) and `elsewhere` for one that is only named. `retryFile` opens or saves once more, whichever failed. |
+| `notice`, `proposal` | properties | What stopped, and what can be done: `{ icon, title, text, actions }`. `proposal` is empty until the core knows of other times. |
+| `actions`, `foot`, `act(id)` | properties, invokable | `{ id, text, icon, kind, keys }`; only what the core allows (`calendar::Allowed`) and what is connected. `propose` hands the event to `MeetingProposal` (§9.6). |
+| `openMenu(id)`, `runMenu(id)`, `menu`, `moveToCalendar()` | invokables, property | "More", as above; `Ctrl+Shift+V`. |
+| `close()` | invokable | Nobody looks any more. |
+| `finished()`, `replaced()`, `targetRequested()`, `announcement(text)` | signals | `finished`: the quick look closes with every act; a window only when the user took its event away. |
+
+A link opens only where the core knows its service and it is `https` (`calendar::Details::join_link`).
+
+**`CalendarQuestion`** (`QObject`): what is asked before a change (DESIGN §3.29).
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `serial`, `kind`, `row`, `dragged` | properties | Goes up with every question; `which` (a menu at the event), `dialog`, or empty; the piece it stands at; it was dropped. |
+| `owner` | property | The number of the form that is sent, or the name of the event's window it was asked for in; empty for the calendar's own. Every `CalendarAsk` shows only the questions of its own window. |
+| `size`, `notice`, `title`, `words` | properties | `small`, `middle`, `large`; "This series was changed meanwhile…" over the question; sentences. |
+| `choices`, `choose(id)` | property, invokable | "Only this one": `{ id, text, below, keys, group }`. |
+| `lines` | property | What would be lost, or what happened: `{ icon, warning, title, words, days, people, code, moreText, opens, act, above }`. `opens`: its days lead somewhere; `act`: the text of its own button, empty for none; `above`: what is said over it and all lines after it. |
+| `openDay(line, day)`, `actLine(line)` | invokables | A day of a line: its meeting, or the calendar at that day when it isn't found any more. The button of a line, "Cancel them there…". Both close the dialog; the bar stays, as there may be more to look at. |
+| `cards`, `card`, `setCard(id)`, `remark`, `remember`, `remembered`, `setRemembered(on)` | properties, invokables | "Who should tell the others?" Nothing is chosen at first. |
+| `messageLabel`, `message`, `actText`, `actTone`, `canAct`, `actNote`, `act(message)` | properties, invokable | The main button, with the words that go with a cancellation; `message` is what was written before the same was asked again. |
+| `otherText`, `other()`, `backText`, `back()`, `focused` | properties, invokables | "Change only this one"; "Go back"; where the keyboard begins. A question that comes again, because something came to it meanwhile, shows what it is now and begins at the way back. |
+
+It is handed what `ChangeLogic::wants` names and nothing else, and `ChangeLogic::apply` begins with the same question. When it is made it asks the hub for what is left after
+changes once more (`CalendarCommand::TellAfter`, with the changes that wait): that is said when it changes, which may have been before. Decisions about changes that stopped are kept by the number of the
+change, until the change is gone, so that `MayHaveHeard` asks about the one it means. One that others need (`WaitingChange::needed_by`) is not let go before the user agreed
+that they go too. `CalendarCommand::LetGo::with` carries those the user was told of; when more would go by the time it gets there, the store does nothing in that same step
+(`Store::let_item_change_go_with`) and `CalendarEvent::MoreGoes` brings the question again, with the change as it is.
+
+**Whether an event is as it was wished** is asked twice. `EventSaved::is_as_wished` says that every line of a file that was sent is there: what undoes or repeats
+a change goes by it. The user is told of what they can see: `Afterwards::of` asks `looks_as_wished` (`provider/src/calendar/dav/visible.rs`) when the first says no. It
+makes the wish once more from the kept file and compares both series as they are read: title, time, repetition and the days left out, place, the words, people with what they are to it,
+reminders, how it shows them, privacy, categories, the link and the files, of the whole and of each meeting with something of its own. A dropped `X-ALT-DESC` or `TRANSP:OPAQUE`,
+or a parameter more at an `ATTENDEE`, is no news to anybody. At Microsoft and Google, whose events are no files, the first answer stands.
+
+**After a series was cut** (`calendar_since.rs`, plain Rust). `CalendarEvent::After` has two things in one entry: `since`, what somebody else or the server did in the same
+moment, and whether the others were told. They are read apart: `CalendarCommand::SeenCut` ends the first and `Seen` the second, and the entry goes when neither is left
+(`Afterwards::without_cut`, `without_telling`). `After::cut` names the series and finds each meeting `since` speaks of where it is now (`Store::meeting_on`: by the
+moment it was planned for, else as the only one planned for that day, else by what takes place then), as its name in the old series means nothing in the new one.
+`CutMeeting::is_certain` is false for the last, for one that would stand for two that are named, and for every day of a new series that began on another day: such a
+meeting is shown, and "Cancel them there…" isn't offered. `CalendarView` has the bars, `CalendarQuestion` the dialog and the toast.
+
+**`QuickEvent`** (`QObject`): the small panel for a new event.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `title`, `setTitle(text)`, `readText`, `whenText` | properties, invokable | The day and the time are read from what is typed (`calendar::read_title`), and it is said what was read. |
+| `calendars`, `chooseCalendar(index)`, `calendarText`, `shape`, `colour` | properties, invokable | Those events can be added to: `{ text, shape, colour, chosen }`. |
+| `canSave`, `save()`, `close()`, `finished()` | property, invokables, signal | It closes once the core stored the event, and stays with what was typed when it couldn't. |
+| `hasForm`, `moreOptions()` | property, invokable | The form goes on with what stands here, and the panel closes. |
+
+**Writing an event.** The core keeps each form under a number (`calendar::Form`, `CalendarCommand::Form`): what is typed goes there value by value,
+and it answers with the whole form, what is wrong with it and what the calendar can keep. The bridge has one desk for all of them (`event_desk.rs`,
+plain Rust): what was typed counts until the core has taken it over (`echo.rs`), a time that can't be read stays in its field, and an entry that is no
+address stays in its row; neither is sent. `EventForms` has a row for every window. `Main` makes the other objects for each (`EventFormParts`),
+and they find their form by `formId`. Sending goes the way of every other change (`calendar_change.rs`), so its questions, its toast and its
+Undo are the same; the form is held meanwhile, and goes on when nothing came of it. Closing keeps what was written: "Not sent yet. Kept as a
+draft." opens it again, and so does the event itself, which stands in the grid and the agenda as a draft (`Key::Draft`) until it is sent or thrown away.
+**Its files** (`event_desk_files.rs`, `event_files_view.rs`) are the cards of the writing window. Send and Close wait for one that is still being copied, and the form can be written in
+meanwhile; then `filesAttached` asks the window to go on, which gives what was typed since then first. A file that can't be attached stops the sending and gets the keyboard; closing goes on, as what failed is kept
+with the draft and said again.
+
+**When everybody can** (`calendar/free.rs` and `calendar/hub/free.rs`; in the bridge `event_desk_free.rs`). While a form with people is open, the hub asks
+the account's server for the week the event is in, and for another one when it is looked at; what it said is asked for again after five minutes, and after
+one where it didn't answer. Nothing is asked for an event nobody is invited to, and an account whose server or permission doesn't allow it says that it
+can't show it. **What isn't known is never called free**: whoever the server says nothing of is "not known" in the words, in the column and for whoever
+listens, and speaks for no time and against none. The event that is changed doesn't stand in its own way. Suggested are at most three times, inside the working hours
+of work days, not in the past, never while the user has something else; first those with the fewest people who can't, then the earliest. A press beside the form counts at
+once; on the page of a narrow window with `use()`.
+
+**Rooms and places** (`Store::used_places`): where the events of the account's own calendars were, the latest first. No server is asked, and there is no list of a
+company's rooms. One that was booked before is invited with the choice, and leaves again when another place is written.
+
+**`EventForms`** (`QAbstractListModel`): the events that are written, each in a window.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `formId` | `QString` | |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `raiseRequested(formId)` | signal | It is open already: its window comes to the front. |
+
+**`EventDraft`** (`QObject`): one of them.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId` | `QString` property, set by QML | |
+| `windowTitle`, `title`, `setTitle(text)` | properties, invokable | "New event", the title itself, "Edit “Design review”". |
+| `sends`, `actText`, `keptText`, `send()` | properties, invokable | Somebody hears of it; "Save", "Send", "Send changes to 5 people", who are taken out counted too; "Kept on this computer until you send it", "Sending…" or "Saving…" while it leaves, "Couldn't save" or, while it waits, "Will send when photos.zip is attached". |
+| `waits`, `filesAttached(sends)` | `bool` property, signal | Send or Close was pressed while files were being copied. They are attached: it is to be sent, or else closed. |
+| `canSend`, `canDiscard` | `bool` properties | Send is off while it is being sent and while the event can't be read in full; its keys then only have the notice said. What was written can be thrown away until it is being sent, also when the event can't be changed any more. |
+| `held`, `ownPart`, `peopleFixed`, `peopleNote` | `bool` properties, `QString` property | It is being sent, or can't be changed any more; only one's own part of somebody else's meeting can be changed; more people are in it than could be read, so nobody is added or taken out, and that in words. |
+| `isPrivate`, `canBePrivate`, `setPrivate(on)` | properties, invokable | |
+| `startsAt` | `QString` property | Where the keyboard begins: `title` or `people`. |
+| `calendars`, `chooseCalendar(index)`, `calendarText`, `calendarNote`, `shape`, `colour` | properties, invokable | As in `QuickEvent`; `calendarNote` says why it can't be another one. |
+| `optionalShown`, `showOptional()` | property, invokable | The row of the optional people. |
+| `dateText`, `untilDateText`, `allDay`, `setAllDay(on)` | properties, invokable | "Wed 16 December"; the last day, where it is another one or whole days. |
+| `fromText`, `untilText`, `setFrom(text)`, `setUntil(text)`, `times`, `untilTimes`, `untilNotes`, `lengthText` | properties, invokables | The times as they were typed, the half hours, and what each end would mean ("1 h 30 min"). Another start keeps the length. |
+| `repeatText`, `repeats`, `chooseRepeat(id)` | properties, invokable | `{ id, text, group, chosen }`; `else` opens the panel (`EventRepeat`). Empty where only the server knows how it repeats: "Stays as it is". |
+| `zoneText` | `QString` property | "Berlin time (UTC+1)". |
+| `place`, `setPlace(text)`, `places`, `choosePlace(index)`, `placeNote`, `placeGood` | properties, invokables | `places` are those used before that fit what is typed; a room that is chosen is invited. "Free then" or "Taken until 14:30", for a room of which that is known. |
+| `onlineText`, `online`, `setOnline(on)` | properties, invokable | "Teams meeting"; empty where the calendar has none. |
+| `showsAsText`, `showsAs`, `chooseShowsAs(index)`, `reminderText`, `reminders`, `chooseReminder(index)` | properties, invokables | `{ text, chosen }`. |
+| `categoryText`, `categoryColour`, `categories`, `chooseCategory(index)` | properties, invokable | The first line is "None"; every other one is put on or taken off. |
+| `warnings` | property | Under When: `{ icon, text, tone }`. |
+| `problemField`, `problemText`, `problemRaised()` | properties, signal | What stops the sending: `when`, `until`, `calendar`, `people` or `files` gets the keyboard. |
+| `notice`, `act(id)` | property, invokable | Over the rows: `{ icon, text, actions }`; it was changed elsewhere, it is gone, or it was written before. |
+| `announcement(text)` | signal | |
+| `attaches`, `attachFiles()` | `bool` property, invokable | The calendar takes files, and the event is one's own; the system's file chooser opens. |
+| `discard()`, `close()` | invokables | Thrown away, with Undo; kept. |
+
+**`EventRepeat`** (`QObject`): "Something else…" of the repeat menu.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId` | `QString` property, set by QML | |
+| `everyText`, `everies`, `setEvery(index)`, `unitText`, `units`, `setUnit(index)` | properties, invokables | "2", "weeks". |
+| `daysShown`, `days`, `toggleDay(index)` | properties, invokable | `{ letter, name, on }`, from the day the user's week begins with. |
+| `ends`, `untils`, `setEnds(id)`, `untilText`, `times`, `mostTimes`, `setTimes(count)` | properties, invokables | `never`, `on` or `after`. |
+| `summary`, `problem` | `QString` properties | "Every second Wednesday, 8 times, until 31 March 2027"; "Choose a day." |
+| `confirm()`, `clear()`, `finished()` | invokables, signal | Only `confirm` gives it to the form. |
+
+**`EventDay`** (`QObject`): the month under a date of the form.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId`, `end` | `QString` properties, set by QML | `start`, `end`, or `until` for the last day of a series. |
+| `monthTitle`, `weekdays`, `days`, `date`, `dateSpoken`, `canGoBack`, `canGoForward`, `stepMonth(step)`, `chooseDate(date)`, `moveDate(days)`, `moveInWeek(toEnd)`, `moveMonth(step)` | as in `TimeChoices` | |
+| `open()`, `takeDay()`, `finished()` | invokables, signal | |
+
+**`EventZones`** (`QAbstractListModel`): the time zones that match.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `heading`, `separated`, `city`, `marks`, `note` | | As in `RepliesZones` (§9.13). |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId` | `QString` property, set by QML | |
+| `open()`, `search(text)`, `emptyText`, `markedRow`, `markedText`, `moveMark(step)`, `choose(row)`, `finished()` | as in `RepliesZones` | The hours stay what they are: 11:00 is 11:00 in the other zone. |
+
+**`EventGuests`** (`QAbstractListModel`): the people, or the optional ones.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name`, `address`, `invalid`, `spokenName` | | As in `Recipients` (§9.7). |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId`, `field` | `QString` properties, set by QML | `people` or `optional`; nobody is in both. |
+| `count`, `typed(text)`, `commit(text)`, `removeRow(row)`, `takeBack(row)` | as in `Recipients` | |
+
+**`EventDraftFiles`** (`QAbstractListModel`): its files.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name`, `note`, `shortNote`, `status`, `progress` | | As in `DraftFiles` (§9.7). One whose copying was cut off is `refused`: nobody knows any more where it was. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId` | `QString` property, set by QML | |
+| `count`, `problems`, `announcement(text)`, `removeRow(row)`, `tryAgain(row)` | as in `DraftFiles` | Those the event has already are among them; taken out, they go with the next Send. |
+
+**`EventWords`** (`QObject`): the description, for the editor of the writing window.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId` | `QString` property, set by QML | |
+| `bodyHtml`, `held`, `contentReplaced(part)`, `contentWanted()`, `mentionFound(words)`, `pictureReady(name, bytes, place)`, `edited(part)`, `pastedInPart(part)`, `setContent(body, signature, quote)`, `takeClipboard(primary)`, `attachPicture(name)`, `openLink(target)` | as in `Draft` (§9.7) | What nobody typed is never sent back as a change. |
+| `signatureHtml`, `quoteHtml`, `hasSignature`, `hasQuote`, `quoteShown`, `setQuoteShown(shown)`, `quoteIntro`, `quoteMissing` | as in `Draft` | An event has neither. |
+
+**`EventSuggestions`** (`QAbstractListModel`): whom to invite, best first, at most six; those who are invited already are left out.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name`, `address`, `initials`, `nameMarks`, `addressMarks` | `QString` | As in `Suggestions` (§9.7). |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId` | `QString` property, set by QML | |
+| `search(field, text)`, `clear()`, `accept(row)` | invokables | As in `Suggestions`; `field` is `people` or `optional`. |
+
+**`FreeTimes`** (`QObject`): "When everybody can".
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `formId` | `QString` property, set by QML | |
+| `suggestions`, `chooseSuggestion(index)` | property, invokable | `{ title, note, chosen }`: "Wed 16 December, 11:00–12:00", "All free · Sam Lee isn't known". |
+| `note` | `QString` property | "Personal can't show when others are free. This is your own day." |
+| `dayText`, `goDay(step)` | property, invokable | "Wednesday 16 December"; looks at another day without moving the event. |
+| `hours`, `widestTime`, `workFrom` | properties | The 24 names at the side, the widest of them, and the minute the view begins at. |
+| `columns` | list of objects | The user first, then everybody: `{ initials, name, known, blocks, spoken }`; `blocks` are `{ from, until, kind }` in minutes, `kind` is `busy`, `maybe` or `away`. |
+| `from`, `until`, `timeText`, `spoken`, `chosenText` | properties | The event on the day that is shown, -1 when it is on another; "11:00–12:00", "11:00 to 12:00: three free, one not known.", "Wed 16 December, 11:00–12:00". |
+| `shortText`, `shortGood`, `openText` | properties | One line in place of all this in a narrow window; "Find a time…", or "Your day…" while nobody is invited. |
+| `press(minute)`, `pull(minute)`, `release()` | invokables | The pointer. The time counts when the button is up. |
+| `nudge(step)`, `stretch(step)` | invokables | The keys: the event, or its end, by quarters of an hour. |
+| `begin()`, `use()`, `putBack()` | invokables | Between the first and one of the others nothing that is chosen changes the event. |
+
+**`CalendarTarget`** (`QAbstractListModel`): "Move to a calendar…".
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `heading`, `name`, `marks`, `shape`, `colour` | `QString` | The account over its first calendar; which letters were found, as in the folder picker. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `open()`, `search(text)`, `moveMark(step)`, `choose(row)` | invokables | |
+| `markedRow`, `markedText`, `emptyText` | properties | -1 for none; "Work · Team events"; "No calendar matches “xyz”". |
+| `owner` | property | The event's window it was asked for in; empty for the calendar. The list open in any other window closes. |
+| `finished()` | signal | |
+
+### 9.15 The interface of the contacts
+
+The core's part is `my_mail_core::contacts` (`Command::Contacts`, `Event::Contacts`). Eight objects show it, each a singleton with its logic in a
+plain `*_view.rs` beside it: the view takes the core's events and the user's calls, gives back what is shown (rows and a `Face`), and collects what
+follows as `Does` (`contacts_doing.rs`), which is carried out after the properties are written. A signal therefore always finds the new state. All words
+are in `contacts_text.rs`; the toasts are made by `contacts_told.rs`.
+
+| Object | What it is |
+| --- | --- |
+| `Contacts` (list) | The list in the middle, letters and the notice at its end among its rows (`piece`). The rows are read where they are seen: `wants(first, last)`, 100 around it. Only those are written out (`contacts_rows.rs`); of the others the model knows how many there are and what kind each is, so a list of 50,000 people costs no more than what the screen shows. |
+| `ContactsPane` (list) | The left pane: everybody, favourites, those one wrote to, and each account with its groups and its directory. |
+| `ContactDetails` | The page of a person, a group, somebody one wrote to, or somebody of a directory. Its signals open the form and the panels; each of those is filled before its signal. |
+| `ContactForm` | "New contact" and "Edit". What was typed stays on top of what the core says anew (`contacts::merged`); where both changed the same, `notice` asks. |
+| `ContactGroups` (list) | "Groups…": a box for each group, set at once and put right when the core says otherwise. `Enter` before the core has answered waits for the answer, here and in "Add people…", and never takes a row the user didn't ask for. |
+| `GroupPeople` (list) | "Add people…" of a group. |
+| `ContactTwins` | "Find duplicates…". With none there is a toast in place of the dialog. |
+| `PersonCard` | The small card of any address. `ready()` comes once, as soon as it is known who that is. |
+
+A form that could be filled in once never goes back to `loading` (`contacts/open_form.rs`): where the contact has to be read anew, it stays as it is, and
+what is new comes in under what was typed once that is done.
+
+What is chosen and ticked is kept by who it is, never by the row: the list changes under it. A search in a directory is asked only by `askDirectory`,
+on `Enter`: typing tells nobody. `Undo` of a toast is `ContactsCommand::Undo` with the number of what was done. That of "Changes discarded" carries the closed form itself
+(`ClosedForm`): whose it was and all that was typed, whatever was opened since. The core opens a new form for it, whose lines are counted anew, and
+`contacts::merged_again` puts what was typed on top. A form that has to make room for another, by an Undo or by "Edit" in a message's own window, goes
+into such a toast too, so nothing that was typed is lost.
+
+**In the window.** Contacts are the third place of `MainScreen` (`Ctrl+3`, `show-contacts`). `ContactsPlaces` stands where the folders do, and
+`ContactsScreen` holds the list and the page. `Room` knows that contacts are shown (`set_contacts_shown`), so a command says whether it can be
+done there, and **its keys go by that too** (`commands_view::key_ready`): `Ctrl+N`, `Ctrl+R`, `F2`, `Delete` and `Backspace` belong to the contacts
+while they are shown, while the palette goes on offering what the mail can do. The search field in the header asks `Contacts.search`, and shows the
+mail's search again on the way back. The status bar says "All contacts · 214" and counts the changes that wait, those of mail and of contacts together. Each window has its own small card and the core's
+`PersonCard` speaks to the one that asked. "Edit" and "New contact" from a message's own window bring the main window to the front, where the form is.
+
+### 9.16 The interface of import and export
+
+Decided 2026-12-25, from the approved boards (DESIGN §3.43). The core's part is `ImportCommand` and `ImportEvent` (`crates/core/src/import/view.rs`); the bridge
+writes every sentence (`import_text.rs`) and decides what is shown (`import_view.rs`). The views for saving are there (`SaveFilesDialog`, and the second box of
+`SettingsFiles`); their object is `MailSaving` below.
+
+- **The steps belong to the window, not to the page.** Files dropped on a folder begin without Settings, and the core tells the open step again after
+  `Query`. `FilesDialog` stands while `step` is not empty.
+- **`Query` is sent at the start and never closed**: the status bar, a screen reader and the question before an account is removed need the rows
+  without the page.
+- **A few messages dropped on a folder ask nothing.** Up to 100 go through the steps by themselves, as long as nothing is left out, the account takes them
+  at once and they could be taken out again; else the dialog opens at the step where there is something to say.
+- **Signing in and permissions keep their place.** For an import that waits, the card of §9.2 opens over the page (`signInRequested`,
+  `permissionRequested`), and Settings stays where it is; in the steps, the card is part of the dialog (`asking`).
+- **What the user has to allow is asked for before anything begins** (2026-12-25). Microsoft asks for old mail and for contacts on their own, each when
+  it is used: after **Bring in** the browser opens for what is missing of what was chosen (`TakesThings::AsksFirst` for contacts), and such an account is
+  proposed like any other. Taken back while it waits, "Allow…" in the row asks for the first one that is missing.
+- **Mail, events and contacts are counted apart and shown together.** The folders' list has the calendars and address books below the folders
+  (`WantShelf`); a row says "1,310 messages, 1,204 events", and its bar is of all three. While mail comes in, only the messages are counted in words, as
+  they take longest. Without mail there is no folder to choose, and nobody asks whether the account takes old mail.
+- **"Of that name" needs a name.** "Events into a new calendar of that name" is said only when the line above has the name; for events alone, or mail
+  into a folder that is there already, the calendar is named.
+- **In, not in and not certain are three numbers** (2026-12-25). "Are in" counts what came in and what was there before; "didn't come in" only what is
+  known to be missing; the rest is "not sure whether … arrived". With what still waits they are all of the file, in every sentence (a property test). The
+  bar and "18,320 of 48,210 messages" say how far it is, so they count every outcome.
+- **A drop on a folder answers "Where to?" for its own files only.** They are known by what they are called together, every command that begins or opens
+  something else takes the answer back, and nothing starts by itself into another folder than the one it was dropped on.
+- **A group is promised only when the account has groups.** "Contacts into a new group of that name" waits for its answer (`without_groups`); one without them
+  gets "Contacts into your address book".
+- **An account that couldn't be asked is asked again when it is chosen**, also when it is chosen already.
+- **The numbers of a result come from the list of what is missing.** Until all of it is read, "20 didn't come in." stands for all of them. It is read 100 at a
+  time, as its end comes in sight.
+- A file's, a folder's and a label's name are a stranger's text: on one line, without what turns text around, at most 80 characters, drawn as plain text.
+
+**`MailFiles`** (QObject): the page and the steps.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `step` | `QString` property | `looking`, `password`, `labels`, `what`, `where`, `asking`, `not-allowed`, `result` or `refused`; empty while nothing is asked. It changes last. |
+| `title`, `text`, `sign`, `message`, `details` | `QString` properties | The step's heading, its words, its sign (a glyph), what stands under the list or is sent to the IT team, and the technical words behind "Details". |
+| `busy`, `progress` | `QString`, `double` properties | What is waited for, and how far it is: 0 to 1, below 0 when nobody knows. In `not-allowed`, `busy` is what has come in so far. |
+| `problem` | `QString` property | Under the password, or under the account. |
+| `isStarting` | `bool` property | It is just beginning: nothing can be changed. |
+| `notes` | list property | `{sign, title, text, act, actText}`: what there is to know, each with at most one thing to press. |
+| `lines` | list property | `{sign, text, more}`: how it ended. |
+| `steps` | list property | `{text, words, more, opens}`: the way at Outlook.com, as `StepRow` takes it. |
+| `buttons` | list property | `{id, text, primary, link, enabled}`, in order; `link` is drawn as words without an outline. |
+| `canGoBack` | `bool` property | "Back" stands over the title; it is `act("back")`. |
+| `places` | list property | `{sign, text}`: where the mail, the events and the contacts go. Empty when only mail comes in. |
+| `accounts`, `account`, `folders`, `folder` | `QStringList`, `int` properties | Where to. The first folder is the new one; without mail there are none. |
+| `question` | `QString` property | "Remove what came in?" is asked, with these words. |
+| `act(id)` | invokable | A button of the page or of the step: `files`, `folder`, or the id of one of `buttons` or `notes`. |
+| `actOn(key, id)` | invokable | A button of a row of "Now and before". |
+| `close()` | invokable | The step was closed: what was only looked through is given up. |
+| `unlock(password)` | invokable | The password of the file. It is wiped after use. |
+| `want(row)`, `mean(row, choice)` | invokables | A folder, a calendar or an address book was checked; a label means something else. |
+| `selectAccount(index)`, `selectFolder(index)` | invokables | |
+| `answer(remove)` | invokable | The answer to `question`. |
+| `moreLosses()` | invokable | The end of what is missing is in sight. |
+| `canDrop(urls, row)`, `dropText(urls, row)`, `dropOn(urls, row)` | invokables | Files over a row of the folder pane: `.eml` and `.mbox`, not onto Drafts; "Bring 3 messages into Travel", empty when nobody knows how many. |
+| `refresh()` | invokable | The page opened: dates are said anew. |
+| `announcement(text)` | signal | Each quarter, for a screen reader. |
+| `signInRequested(accountId)`, `permissionRequested(accountId, what)` | signals | A row's "Sign in" and "Allow…". `what` is `old-mail`, `calendars` or `contacts`, as `SignIn.allowImport` takes it. |
+| `folderOpened()` | signal | "Open the folder": what stands over the main window closes. |
+
+**`MailFilesList`** (`QAbstractListModel`, made by the views): one of its lists. Each view takes the roles it needs of `key`, `name`, `note`, `sign` (a glyph;
+`warning` where the user should look), `boxed` (it needs a decision), `spoken`, `progress` (below 0 for none),
+`indent`, `value` (0 off, 1 some, 2 on; the meaning of a label), `current` (that meaning in words), `heading`, `buttons` (as above) and `choices`.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `show` | `QString` property | `rows` (Now and before), `folders`, `labels`, `losses`, or `saved` (the folders to save, with the calendars and contacts below them, for `MailSaving`). |
+| `count` | `int` property | |
+| `find(text, from)` | invokable, `int` | The first row after `from` that begins with `text`, around the end; -1 for none. |
+
+**`MailSaving`** (QObject, 2026-12-25): the dialog in which mail, calendars and contacts are saved as files. It shares its view (`saving_view.rs`, its words for
+calendars and contacts in `saving_text.rs`) with `MailFiles`: what was saved
+stands among `rows` (its keys begin with `saved-`), and what could not be saved is the step `result` of `MailFiles`, with the list `losses`.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `step` | `QString` property | `what` or `as`; empty while there is no dialog. It changes last. |
+| `accounts`, `account` | `QStringList`, `int` properties | Whose mail. |
+| `firstText`, `firstIsDay`, `lastText`, `lastIsDay` | `QString`, `bool` properties | "The beginning" or a day, "Today" or a day. |
+| `day` | `RepliesDay` property | The month a day is chosen in (§9.13), opened with `first` or `last`: up to today. |
+| `kind` | `int` property | 0 for a file of each folder (`.mbox`), 1 for one of each message (`.eml`); -1 when no mail is chosen, and there is nothing to choose. |
+| `place` | `QString` property | Where, as people say it: "Documents / Mail 2026". |
+| `message` | `QString` property | How much it is, and what files calendars and contacts become, under the folders; a line each. |
+| `notes`, `buttons` | list properties | As those of `MailFiles`. |
+| `act(id)` | invokable | `save` (on the page: opens the dialog; in it: begins), `continue`, `back`, `choose`, `close`. |
+| `want(row)` | invokable | The check of a row of the list `saved`: all folders, one with what is in it, a calendar, or the contacts. |
+| `selectAccount(index)`, `selectKind(index)`, `clearDay(end)` | invokables | What was chosen; `first` is again from the beginning, `last` up to today. |
+
+Of calendars and contacts nothing is left out in silence: a row whose files lack anything has `warning` and "Show", though the export is `Done`
+and every message was saved. The list `losses` has the messages first, and what the files of calendars and contacts lack below the last of them, under
+a heading for each. The bar is that of the messages, and of the calendars and contacts only where there are none. A screen reader hears of the end when
+the last of them is there, not after the last message.
+
+How the core saves (`crates/core/src/export`):
+
+- **Every export has a new folder of its own**, `<the place>/<the account>`, with a number behind it when that is taken. Nothing that was there is
+  ever opened for writing or replaced, so nobody has to be asked.
+- **A file has its name only when it is whole.** A mailbox file is written as `Inbox.mbox.part`; it is safe on the disk and noted in the store after 200
+  messages, 64 MiB or 10 seconds, and cut back to that place after a crash. A message is fetched beside its place and gets its name in one step that
+  fails when the name exists, also on a disk where a file can't have two names (`replace::rename_new`).
+- **Names** come from strangers: no separators, controls, marks of direction, reserved names of Windows or ends in dots; two folders that differ only
+  in capitals get numbers. The rules are those of all three systems on each of them, as a disk may be carried to another.
+- **Waiting costs nothing**: no connection, a busy server, a disk that was taken out or is full. The hub looks again by itself; messages count as lost
+  only when the server gives them to nobody, five times too slowly, or not any more. Each is named with folder, day and subject.
+- **Refused messages hold nobody up.** After twenty in a row a few others are asked for: some that were given already, and the last that wait. When
+  the server gives one of them, the twenty are named and passed over. When it gives none it is the server, and all of them wait (`Refusing`). "Go on"
+  tries them again; what is refused then is named too.
+- **One writer.** While the files of a stopped export get their names (`Finishing`) nobody else writes into its folder. "Go on" in that moment is
+  carried out afterwards, in new files.
+- **Bcc**: a message that is saved for oneself has all of it. One that is attached to a mail, dropped there or chosen, is asked about when it names
+  people in Bcc (`writing/hub/hidden.rs`, `writing/attached.rs`; DESIGN §3.2), and the mail doesn't go before that (`SendBlocker::Hidden`).
+  `draft_files.hidden` says what the user answered and `hidden_count` how many they are; who they are is read from the copy, which is encrypted when
+  its draft is. Those two columns are the only place of the question, and no server keeps it. So the file is in no version of the draft at a server
+  before the answer (`DraftFile::asks`, `FileProgress::Held`, `versions::files_in`), readable or encrypted, or another computer would send it unasked;
+  and a draft with an open question is neither tidied away nor replaced by the server's (`versions::has_more_here`). Taking them out makes a new copy and puts it in the place of the old one in one step (`Store::put_without_hidden`). What lies in
+  my-mail's own folder for opened and dragged messages (`reading::files::Copies`) loses its Bcc without a question, and so do the files of events.
+- **Before it begins**, the room is compared with what is needed (with 256 MiB to spare), and the list of the messages has to be complete.
+- A mailbox file ends before 4 GB on a disk that takes no larger ones and goes on as "Inbox 2.mbox".
+- Drafts that exist only on this computer are not saved.
+- **Calendars and contacts** (`shelves.rs`) come after the mail: each calendar is one `.ics` file, all address books of the account are one `.vcf` file.
+  They are offered and saved only when the dialog was opened with `ExportCommand::OpenAll`: with `Open`, for mail alone, nobody saves what no screen showed.
+  - They are read from the account's servers (`things.rs`, `Calendars::read_whole`, `Contacts::read_whole`), as the store has some years of a calendar only.
+  - A file is written as `.my-mail-shelf-1.part`, read again and counted, and noted as whole in `export_shelves` before it gets its name. One that is cut
+    off is removed and begun again: it never looks like a whole one, and one that has its name already is recognised after a crash.
+  - What a file can't hold is counted and named in `export_losses` (at most 10,000 names for one file; the number is always whole), and so are events that could not be read,
+    changes that the server does not have yet, and which address book a contact was in. A calendar that is gone, refused or not at its server yet has no
+    file and says why.
+  - A meeting that was called off is left out of the file (`EXDATE`), also where my-mail can't read the series' rule. Where that can't be written it is
+    counted (`CalledOff`), as it stands in the file as if it took place. What a contact at Google has beside the card, such as `sipAddresses`, is asked for
+    to be named. Under which name a contact is filed (`fileAses`) Google gives to nobody: that is named once for the whole file.
+  - The user's own calendars are chosen at first; a colleague's, and one that was subscribed to, are not.
 
 ### 9.17 What is asked of the operating system
 
@@ -4012,10 +5293,10 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
 
 | What | Interface | Linux | Windows | macOS |
 | --- | --- | --- | --- | --- |
-| Folders | `my_mail_system::folders` | XDG | `%LOCALAPPDATA%\my-mail`: a database must not roam | `~/Library` |
+| Folders | `my_mail_system::folders` (also the user's Documents) | XDG | `%LOCALAPPDATA%\my-mail`: a database must not roam | `~/Library` |
 | Private folders and files | `my_mail_system::private` | modes 0700 and 0600 | rights for the user and the system, handed down, nothing taken from above | modes |
 | What is made in the folders | `my_mail_system::ours` | by one list of names, from which the paths are made | the same, and removing everything goes by it (`app/src/uninstall.rs`) | the same |
-| Replacing a file | `my_mail_system::replace` | one step | the same; for a second again while a virus scanner has the file open | one step |
+| Replacing a file, or naming one only when the name is free | `my_mail_system::replace` | one step (`renameat2`; where a disk doesn't know it, it is looked first) | `MoveFileExW`; for a second again while a virus scanner has the file open | as Linux (`renameatx_np`) |
 | A file from the internet | `private::mark_from_the_internet` | no such note | `Zone.Identifier` | `com.apple.quarantine` |
 | Links and files | `core/src/accounts/portal/` | the `OpenURI` portal | `ShellExecuteExW` | `NSWorkspace` |
 | File dialogs | `core/src/chooser/` | the `FileChooser` portal | the system's, by `rfd` | the same |
@@ -4057,7 +5338,7 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
 - **Only `https`, `http` and `mailto` are opened as links**, on every system: to `ShellExecuteExW` anything else may be a program.
 - **Programs among attachments** are known by one list for all systems (`core/src/reading/files.rs`), as a file is carried from one to another.
 - **One my-mail on macOS.** The system starts a bundle once and gives the running one its links as events, for which the bundle's `Info.plist` has to name
-  `mailto` (`CFBundleURLTypes`). A second one still starts from a terminal or from a copy of the bundle, and two would write to one database. So the
+  `mailto` (`CFBundleURLTypes`) and mail messages (`CFBundleDocumentTypes`). A second one still starts from a terminal or from a copy of the bundle, and two would write to one database. So the
   running one holds a lock (`running.lock`) in the folder for its state, which is the user's alone, and the kernel lets it go however my-mail ends; who
   doesn't get it says at the socket beside it what it was started with. The lock decides and never the socket, which a crash leaves behind. macOS gives a link only once the
   event loop runs. So a start that is about to hand over runs one without a window first, for at most a second, and hands its link over with it; and a start by a link shows the main window as well as the writing window; Linux and Windows show the writing window alone.
@@ -4083,6 +5364,98 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
   their own key. A command of the main window that is chosen while another one is in front waits until the main one has come to the front, five seconds at most.
 - **The tasks in Windows' taskbar** start `my-mail --new-mail` and `my-mail --search`. The option goes the way of a link: to the my-mail that runs, or into the start.
 - **What is not real yet, and in no package before it is**, is listed in the plan of the ports.
+
+### 9.18 The interface of keys (Settings → Encryption, and looking for a key)
+
+Written on 2026-12-24 from board Sec3Keys (DESIGN §3.40, §3.41); `PeopleKeys` on 2026-12-25. The stand-ins in `app/qml/tests/mock/` have exactly this and
+`tests/qml.rs` (`the_contract_of_keys_is_kept`) compares them; `tst_Keys` defines the behaviour. The commands and events behind it are
+the core's `keys` (`crates/core/src/keys/view.rs`). Passphrases go into the core and never come back; no property holds one.
+Names, addresses, issuers and file names are untrusted, plain text: a name out of a key or certificate is a `DisplayName` from the
+moment it is read, one line without anything that turns text around.
+
+**An answer belongs to one dialog** (2026-12-25). Every command has a number (`KeysTask`), which comes back with its answer, and only the
+dialog that waits for that number is changed by it. What comes for a dialog that was closed is told in a toast where the user has to know it.
+Closing the dialog while a key is made doesn't call it off, as half a key can't be: "Set up…" for the same account shows the same
+wait again and makes no second one, and when the key is there its backup is offered (on the page as the next step, elsewhere in a toast).
+
+**What was typed goes with its piece of work.** The open step, what the core or the file chooser does for it and what was typed are one
+value (`keys_piece.rs`), and there is one way out of it, `Piece::turn`: "Later", Esc, another dialog, Settings or the window closed, the
+account removed. It drops everything at once, and the answer of a file chooser that is still open then counts for nobody. In the window
+every field for a passphrase is a `SecretField`, which is empty when `piece` changes and has no other rule. Rust wipes its copies;
+Qt's own text in a field is freed but can't be wiped for certain.
+
+**`KeyPage`** (`QObject`; not `Keys`, which is a type of Qt that a name of ours would hide): the page, and the one step that is open over it.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `rows`, `act(row)` | `var` property, invokable | A row for each account, then keys that fit none: `{ name, address, icon, text, warning, action }`. The button sets a key up, manages it, or brings it in again. |
+| `people` | `QString` property | How many people's keys are here: "6 people". |
+| `askWhen`, `setAskWhen(index)` | `int` property, invokable | Never, After 15 minutes, When my-mail starts, Every time. |
+| `inside`, `findInside(on)` | `var` property, invokable | "Find encrypted mail by its text": `{ on, ready, text, problem }`. Between a change and its end it isn't `ready`, and nothing more is asked. |
+| `canWork`, `failure`, `failureDetails`, `copyDetails()` | `bool` and `QString` properties, invokable | Whether encryption works on this computer, and why not. |
+| `open()`, `leave()` | invokables | The page is seen, or no longer. `open` also tries again. |
+| `step` | `QString` property | What is open: `limits`, `start`, `passphrase`, `file`, `backup`, `ready`, `manage`, `remove`, `blocked`, `damaged`, `unlock`, or nothing. |
+| `piece` | `int` property | Another number each time what was typed has done its duty: with another step, file or key, and when the core begins to work with it. Every field for a passphrase is a `SecretField` and empties itself then. |
+| `title`, `message`, `notice` | `QString` properties | Its words. |
+| `busy`, `busyText` | `bool` and `QString` properties | The core works on it; the words only for what can take a moment. |
+| `problem`, `passphraseProblem` | `QString` properties | Why it wasn't done; the second stands at the field. |
+| `fileName`, `fileNote`, `needsPassword` | `QString` and `bool` properties | The chosen file, or where the backup is; whether the file asks for a password. |
+| `lines`, `press(line)` | `var` property, invokable | One's own key line by line, and what a file left out: `{ lineId, name, text, action, groups, spoken }`. |
+| `firstKey` | `bool` property | The backup belongs to the first steps. |
+| `sendAlong`, `setGoesAlong(on)`, `canPublish` | `bool` properties, invokable | The public key goes along with messages; whether it can be given to others at all. |
+| `goOn()`, `begin(makes)` | invokables | From the limits to the start; then a new key, or a file. |
+| `lookAtPassphrase(passphrase)`, `passphraseChanges(passphrase)`, `takePassphrase(passphrase, again)` | invokables | The field was left; it is typed on; the button. The last gives `false` when it isn't good enough. |
+| `later()`, `chooseFile()`, `openFile(password)`, `finish(publishes)` | invokables | No backup now; the file chooser; the file with its password; the last step, which alone sends a key to the public list. |
+| `askToRemove()`, `saveFirst()`, `remove()` | invokables | Removing asks first. While a damaged file with keys is kept, the step is `blocked` instead. |
+| `damagedFiles` | `int` property | How many damaged files with keys are kept: the page has a notice about them. |
+| `showDamaged()`, `askToDeleteDamaged()`, `deleteDamaged()` | invokables | Shows their folder; opens the step `damaged`; its answer. What is deleted are the files the question was about (`DamagedFile`: name, size, time and SHA-256). When one was replaced, came or went meanwhile, nothing is, and it is asked anew with another `piece`. |
+| `unlock(passphrase, untilClosed)` | invokable | What waited for it goes on by itself. |
+| `close()` | invokable | Closes the step and drops what was typed. What the core works on goes on. |
+
+**`KeySearch`** (`QObject`): "Find a key for Paul Novak". Nothing is asked anywhere before `look()`.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `open(address, name)`, `close()` | invokables | For this person. |
+| `title`, `message`, `places` | `QString` properties | Whose, what asking tells, and whom. |
+| `look()`, `lookText`, `busy` | invokable, `QString` and `bool` properties | "Look", or "Look again" when nothing was found. |
+| `result`, `resultNote`, `found`, `useFound()` | `QString` and `bool` properties, invokable | What came of it. A key that was found is only offered. |
+| `chooseFile()`, `fileProblem` | invokable, `QString` property | A file they gave the user. |
+| `finished()` | signal | The key is here: the panel closes. |
+
+**`PeopleKeys`** (`QAbstractListModel`): "People's keys", the page inside Settings → Encryption, one person on it, and what is asked over it.
+People come first, then the companies the user trusts, which open nothing. The page is told first without who vouches for whom, then with
+it. **Nothing here asks a server.** The step over it also opens for a message (§9.5, "Compare the key…", "Show the key"): then the page is open
+in the core only as long as the step is. A key that isn't on the page, since it belongs to somebody else than the sender, is shown as the
+message has it, and can't be compared.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `name`, `initials`, `address` | `QString` | Without a name the address stands in its place; `address` is empty then, and for a company. |
+| `said`, `sign` | `QString` | What is known of the key, and its icon: `check`, `key`, `warning` or `close`. Both are empty while it isn't known yet. |
+| `company` | `bool` | It is a company, with Remove in its row. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `open()`, `leave()` | invokables | The list or a person is seen, or no longer. `open` also tries again. |
+| `state`, `emptyText` | `QString` properties | `loading`, `rows`, `none`, `not-found` or `failed`; the words for `not-found`. |
+| `canSearch`, `search(text)` | `bool` property, invokable | Shows those whose name or address has this in it. |
+| `failure` | `QString` property | Why the page isn't complete: encryption doesn't work here, or the data can't be read. |
+| `chooseFile()`, `adding`, `fileProblem` | invokable, `bool` and `QString` properties | Keys of others from a file, how many people it may be; why some of them, or all, couldn't be used. |
+| `openRow(row)`, `leavePerson()` | invokables | Opens the person in this row, `false` for a company; back to the list. |
+| `showPerson(address)` | invokable | The person with this address, as soon as the open page has the people: "Show both keys" at a message. |
+| `removeRow(row)` | invokable | The company in this row isn't trusted any more. Undo in the toast. |
+| `person`, `personInitials`, `personAddress`, `personNote` | `QString` properties | Who is shown; `person` is empty when nobody is, also after the keys were removed. |
+| `personKeys`, `press(line)` | `var` property, invokable | The keys, the one that is used first: `{ name, text, icon, action }`. The button opens the step that compares it, or shows it. |
+| `personHint` | `QString` property | What a new key means until it is compared. |
+| `compare(address)` | invokable | "Compare the key…" where a mail is written: the same step over whatever is shown, without the page. |
+| `always`, `alwaysText`, `setAlways(on)` | `bool` and `QString` properties, invokable | "Always encrypt to Mateo". |
+| `save()`, `removePerson()` | invokables | The key that is used as a file; every key of this person goes, with Undo in the toast. |
+| `wanted` | `QString` property | Whom "Find a key…" is for: this person, or the address that was typed and that nobody here has. It opens `KeySearch`. |
+| `step`, `title`, `message`, `notice` | `QString` properties | What is over the page: `compare`, `show`, `trust`, or nothing. |
+| `groups`, `spoken`, `groupsNote` | `var`, `QStringList` and `QString` properties | The fingerprint line by line, for reading out, and a word about other programs for the long ones. |
+| `busy`, `busyText`, `problem` | `bool` and `QString` properties | The step's own: each step has a number, and an answer to another one is told in a toast or dropped, never shown here. |
+| `say(theyMatch)`, `trust()`, `closeStep()` | invokables | The answers. `closeStep` is "Later" and "Don't trust it": it decides nothing. With several companies in a file the next one is asked about. A question about a company waits while another step is open. |
 
 ## 10. Packaging
 

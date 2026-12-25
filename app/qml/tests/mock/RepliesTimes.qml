@@ -37,7 +37,7 @@ ListModel {
         record("type " + text)
         const found = /^(\d{1,2}):?(\d{2})?$/.exec(text)
         const good = found !== null && Number(found[1]) < 24
-        problem = good ? "" : "Write a time like 8:00"
+        problem = good ? "" : "Type a time like 08:00."
         if (good)
             value = found[1].padStart(2, "0") + ":" + (found[2] ?? "00")
     }

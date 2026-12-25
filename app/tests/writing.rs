@@ -17,8 +17,14 @@ mod files;
 mod here;
 #[path = "writing/outbox.rs"]
 mod outbox;
+#[path = "writing/pane.rs"]
+mod pane;
 #[path = "writing/pointer.rs"]
 mod pointer;
+#[path = "writing/recipients.rs"]
+mod recipients;
+#[path = "writing/recovered.rs"]
+mod recovered;
 #[path = "writing/signatures.rs"]
 mod signatures;
 #[path = "writing/waiting.rs"]
@@ -100,6 +106,17 @@ fn write(app: &mut App, subject: &str, text: &str) {
     app.press(&[keysym::TAB]);
     app.focus("bodyArea");
     app.type_text(text);
+}
+
+/// Ctrl+, and the section Writing, with the keyboard on the sections.
+fn open_writing_settings(app: &mut App) {
+    app.press(&[keysym::CONTROL, key(b',')]);
+    app.focus("settingsNavigation");
+    app.press(&[keysym::HOME]);
+    for _ in 0..5 {
+        app.press(&[keysym::DOWN]);
+    }
+    app.expect("settings section shown section=\"Writing\"");
 }
 
 /// Tab until the keyboard is on `item`.
@@ -249,6 +266,30 @@ fn a_send_is_undone_and_nothing_goes_out() {
     });
     assert_eq!(sends(&desk), 0);
     assert_eq!(server(&desk, "f-sent"), []);
+    end(app);
+}
+
+/// Settings → Writing → Undo send, Off: the mail goes at once, and nothing offers to take it back.
+#[test]
+fn without_an_undo_time_a_mail_goes_at_once() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    open_writing_settings(&mut app);
+    tab_to(&mut app, "undoTimes");
+    app.press(&[keysym::HOME]);
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    write(&mut app, "plan", "hello");
+    let before = app.seen.len();
+    app.press(&[keysym::CONTROL, keysym::RETURN]);
+    app.expect_each(&["writing windows shown windows=0", "kind=\"success\""]);
+    go_back(&mut app);
+    let mut since = app.seen[before..].iter();
+    assert!(!since.any(|line| line.contains("undoable=true")));
+    holds(&desk, "f-sent", "plan", "hello");
+    assert_eq!(server(&desk, "f-drafts"), []);
+    assert_eq!(sends(&desk), 1);
     end(app);
 }
 

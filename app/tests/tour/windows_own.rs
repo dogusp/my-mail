@@ -28,10 +28,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_LWIN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, HTCLIENT, HTMAXBUTTON, IsZoomed, SMTO_ABORTIFHUNG,
-    SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST, SPIF_SENDCHANGE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
-    SetCursorPos, SetWindowPos, SystemParametersInfoW, WM_NCHITTEST,
+    GetClientRect, GetForegroundWindow, GetWindowRect, HTCLIENT, HTMAXBUTTON, IsZoomed,
+    SMTO_ABORTIFHUNG, SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST, SPIF_SENDCHANGE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetCursorPos, SetWindowPos,
+    SystemParametersInfoW, WM_NCHITTEST,
 };
 use windows::core::PWSTR;
 
@@ -214,6 +215,21 @@ fn fills_the_screen(stage: &Stage, window: HWND, how: &str, found: &mut Findings
 }
 
 fn title_bar(stage: &Stage, window: HWND, found: &mut Findings) {
+    // On a small screen the window opens as large as the room there is, and could not be told from a maximised one.
+    let wanted = (scaled(window, 800), scaled(window, 600));
+    resize(window, wanted.0, wanted.1);
+    let is_so = comes_true(|| size(window) == wanted);
+    let now = size(window);
+    found.check(
+        is_so,
+        format!("asked to be {wanted:?} large, the window is {now:?}"),
+    );
+    // The buttons follow the window's edge, and Windows is told of their new place. What is not right is said below.
+    comes_true(|| {
+        place(stage, "Maximise").is_some_and(|place| {
+            place.right <= whole(window).right && hit(window, middle(place)) == Some(HTMAXBUTTON)
+        })
+    });
     for (name, wanted) in [("Maximise", HTMAXBUTTON), ("Minimise", HTCLIENT)] {
         let answer = place(stage, name).and_then(|place| hit(window, middle(place)));
         found.check(
@@ -294,9 +310,25 @@ fn title_bar(stage: &Stage, window: HWND, found: &mut Findings) {
         format!("Win+Left: it draws {now:?}, the left half is {half:?}"),
     );
     stage.picture("6-snapped");
-    // Windows offers what could stand in the other half.
+    refuse_the_offer();
+}
+
+/// Beside a window that takes a part of the screen, Windows offers others for the rest, and has the keyboard for it.
+fn refuse_the_offer() {
     key(VK_ESCAPE, false);
     key(VK_ESCAPE, true);
+}
+
+/// The window's size, with what is around it.
+fn size(window: HWND) -> (i32, i32) {
+    let now = whole(window);
+    (now.right - now.left, now.bottom - now.top)
+}
+
+/// A length in the pixels of the window's screen.
+fn scaled(window: HWND, length: i32) -> i32 {
+    // SAFETY: a plain call.
+    length * i32::try_from(unsafe { GetDpiForWindow(window) }).unwrap() / 96
 }
 
 /// Asks the window to be this large.
@@ -309,20 +341,19 @@ fn resize(window: HWND, width: i32, height: i32) {
 /// It can be made as small as `Theme.windowMinWidth` and `windowMinHeight` say, and no smaller. It needs less than half of a screen
 /// that is 1024 wide.
 fn smallest(window: HWND, before: RECT, found: &mut Findings) {
-    let size = || {
-        let now = whole(window);
-        (now.right - now.left, now.bottom - now.top)
-    };
-    // SAFETY: a plain call.
-    let dpi = i32::try_from(unsafe { GetDpiForWindow(window) }).unwrap();
-    let wanted = (500 * dpi / 96, 560 * dpi / 96);
+    // A maximised window has no smallest size to ask for.
+    if is_large(window) {
+        found.check(false, "still maximised: its smallest size is not known");
+        return;
+    }
+    let wanted = (scaled(window, 500), scaled(window, 560));
     resize(window, 100, 100);
-    let is_so = comes_true(|| size() == wanted);
+    let is_so = comes_true(|| size(window) == wanted);
     found.check(
         is_so,
         format!(
             "the smallest window is {:?}, it should be {wanted:?}",
-            size()
+            size(window)
         ),
     );
     resize(
@@ -432,6 +463,10 @@ fn another_scaling(stage: &Stage, window: HWND, found: &mut Findings) {
         with_windows(VK_UP);
         // From the half of the screen it goes to the upper quarter first.
         if !comes_true(|| is_large(window)) {
+            refuse_the_offer();
+            // SAFETY: a plain call.
+            let is_in_front = comes_true(|| unsafe { GetForegroundWindow() } == window);
+            found.check(is_in_front, format!("{how}: in front after Escape"));
             with_windows(VK_UP);
         }
         fills_the_screen(stage, window, &how, found);

@@ -55,6 +55,7 @@ impl Desk {
             title: &note.title,
             body: &note.body,
             buttons: &buttons,
+            is_quiet: note.is_quiet,
         })
     }
 

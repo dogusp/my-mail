@@ -10,11 +10,18 @@ use std::fmt;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::address::{MAX_ADDRESS_LEN, MAX_LOCAL_PART_LEN};
 use crate::text::clean_line;
-use crate::{FolderId, FolderName, Importance, StoredError, is_default_ignorable, stored};
+use crate::{
+    ClaimedAddress, EmailAddress, FolderId, FolderName, Importance, StoredError,
+    is_default_ignorable, stored,
+};
 
 /// The longest name, word or phrase of a rule, in characters.
 pub const MAX_RULE_TEXT_CHARS: usize = 255;
+
+/// The largest size a rule can ask for, in kilobytes: the size of a message has 32 bits (IMAP's `RFC822.SIZE`).
+const MAX_RULE_KILOBYTES: u32 = u32::MAX / 1024;
 
 /// The form a stored rule has now.
 const FORM: u32 = 1;
@@ -27,6 +34,30 @@ pub struct RulePerson {
     pub name: String,
     /// Their address, which is what counts.
     pub address: String,
+}
+
+impl RulePerson {
+    /// What the address is compared by ([`address_key`](crate::address_key)): a rule about somebody is about nobody who only looks
+    /// like them.
+    #[must_use]
+    pub fn key(&self) -> String {
+        ClaimedAddress::new(&self.address).key()
+    }
+
+    /// Whether the address is one of Exchange's own ("/o=…/cn=…"), as Microsoft gives for some people of an organisation. Only its
+    /// server knows whose it is.
+    #[must_use]
+    pub fn has_exchange_address(&self) -> bool {
+        let start = self.address.get(..3);
+        start.is_some_and(|start| start.eq_ignore_ascii_case("/o="))
+    }
+
+    /// Whether mail can come from this address. A pattern ("*@example.com") is none: it would be compared letter by letter, and an
+    /// exception with it would protect nothing.
+    #[must_use]
+    pub fn has_address(&self) -> bool {
+        self.address.parse::<EmailAddress>().is_ok() && !self.address.contains(['*', '?'])
+    }
 }
 
 /// How the user is among those a message went to.
@@ -323,6 +354,70 @@ pub fn rule_text(text: &str) -> String {
     plain
 }
 
+/// An address as rules look for words in it: [`rule_text`], with its domain as it is sent ("xn--mnchen-3ya.example" for "münchen.example").
+#[must_use]
+pub fn rule_address(text: &str) -> String {
+    let plain = rule_text(text);
+    let sent = plain.rsplit_once('@').and_then(|(local, domain)| {
+        let host = url::Host::parse(domain).ok()?;
+        match host {
+            url::Host::Domain(sent) if !domain.is_ascii() => Some(format!("{local}@{sent}")),
+            _ => None,
+        }
+    });
+    sent.unwrap_or(plain)
+}
+
+/// The same with the domain as it is read ("münchen.example").
+#[must_use]
+pub fn rule_address_read(text: &str) -> String {
+    let plain = rule_text(text);
+    match plain.rsplit_once('@') {
+        Some((local, domain)) if domain.contains("xn--") => {
+            let read = url::quirks::domain_to_unicode(domain);
+            if read.is_empty() {
+                plain
+            } else {
+                rule_text(&format!("{local}@{read}"))
+            }
+        }
+        _ => plain,
+    }
+}
+
+/// Whether `word` can be in the name or in the address of somebody a message is from or to. The two are looked through one at a time,
+/// so nothing that goes over both is ever found ("Green Line <green@example.com>"), nor are two addresses, nor a pattern.
+fn is_in_somebody(word: &str) -> bool {
+    let word = rule_text(word);
+    // Exchange's own address stands in no message as my-mail gets it.
+    if word.contains(['<', '>', '*']) || word.starts_with("/o=") {
+        return false;
+    }
+    let is_alone = !word.contains(' ');
+    let mut parts = word.split(' ').filter_map(|part| part.split_once('@'));
+    parts.all(|(local, domain)| {
+        if !is_alone {
+            // "Sam @ Work" is a name; an address with something beside it is two things.
+            return local.is_empty() || domain.is_empty();
+        }
+        let is_local = |letter: char| {
+            !letter.is_ascii()
+                || letter.is_ascii_alphanumeric()
+                || ".!#$%&'+-/=^_`{|}~".contains(letter)
+        };
+        let is_domain = |letter: char| {
+            !letter.is_ascii() || letter.is_ascii_alphanumeric() || "-._".contains(letter)
+        };
+        local.chars().all(is_local)
+            && !local.ends_with('.')
+            && domain.chars().all(is_domain)
+            && !domain.starts_with(['.', '-'])
+            && !word.contains("..")
+            && local.len() <= MAX_LOCAL_PART_LEN
+            && word.len() <= MAX_ADDRESS_LEN
+    })
+}
+
 impl RuleTest {
     /// The words it looks for; none for a test that has no words of the user's.
     #[must_use]
@@ -369,7 +464,29 @@ impl RuleTest {
         }
     }
 
-    /// The same with its words and addresses cleaned for one line and cut, as they are kept.
+    /// Whether a message can meet it by each of its words, people or sizes. One that cannot is not saved: a condition would do nothing, and
+    /// an exception would protect nothing while the rule deletes. For what [`Self::is_empty`], the answer means nothing.
+    #[must_use]
+    pub fn can_match(&self) -> bool {
+        match self {
+            Self::From(people) | Self::SentTo(people) => people
+                .iter()
+                .all(|one| one.has_address() || one.has_exchange_address()),
+            Self::FromHas(words) | Self::SentToHas(words) => {
+                words.iter().all(|word| is_in_somebody(word))
+            }
+            Self::Size { least, most } => {
+                let is_size =
+                    |size: &Option<u32>| size.is_none_or(|size| size <= MAX_RULE_KILOBYTES);
+                is_size(least)
+                    && is_size(most)
+                    && *most != Some(0)
+                    && least.zip(*most).is_none_or(|(least, most)| least <= most)
+            }
+            _ => true,
+        }
+    }
+
     /// Whether one of its words or addresses is longer than [`MAX_RULE_TEXT_CHARS`]. It is never cut: a shorter word fits more messages.
     #[must_use]
     pub fn is_too_long(&self) -> bool {
@@ -377,12 +494,20 @@ impl RuleTest {
             || self.people().iter().any(|one| is_long(&one.address))
     }
 
-    /// Without what nobody sees. No word is made shorter by it than a reader takes it for.
-    fn cleaned(self) -> Self {
+    /// Without what nobody sees. No word is made shorter by it than a reader takes it for. What stands in `there` already, a line or one of
+    /// its words, stays as it is.
+    fn cleaned(self, there: &[&Self]) -> Self {
+        if there.contains(&&self) {
+            return self;
+        }
         let words = |words: Vec<String>| -> Vec<String> {
             let mut kept: Vec<String> = Vec::with_capacity(words.len());
             for word in words {
-                let word = clean_line(&word, usize::MAX);
+                let word = if there.iter().any(|test| test.words().contains(&word)) {
+                    word
+                } else {
+                    clean_line(&word, usize::MAX)
+                };
                 if !kept.contains(&word) {
                     kept.push(word);
                 }
@@ -390,9 +515,14 @@ impl RuleTest {
             kept
         };
         let people = |people: Vec<RulePerson>| {
-            let clean = |one: RulePerson| RulePerson {
-                name: clean_line(&one.name, MAX_RULE_TEXT_CHARS),
-                address: clean_line(&one.address, usize::MAX),
+            let clean = |one: RulePerson| {
+                if there.iter().any(|test| test.people().contains(&one)) {
+                    return one;
+                }
+                RulePerson {
+                    name: clean_line(&one.name, MAX_RULE_TEXT_CHARS),
+                    address: clean_line(&one.address, usize::MAX),
+                }
             };
             people.into_iter().map(clean).collect()
         };
@@ -418,8 +548,10 @@ impl RuleTest {
             words
         };
         let words = |words: &[String]| sorted(words.iter().map(|word| rule_text(word)).collect());
+        let parts =
+            |words: &[String]| sorted(words.iter().map(|word| rule_address(word)).collect());
         let people = |people: &[RulePerson]| {
-            let addresses = people.iter().map(|one| rule_text(&one.address)).collect();
+            let addresses = people.iter().map(RulePerson::key).collect();
             let alone = |address| RulePerson {
                 name: String::new(),
                 address,
@@ -429,8 +561,8 @@ impl RuleTest {
         match self {
             Self::From(list) => Self::From(people(list)),
             Self::SentTo(list) => Self::SentTo(people(list)),
-            Self::FromHas(list) => Self::FromHas(words(list)),
-            Self::SentToHas(list) => Self::SentToHas(words(list)),
+            Self::FromHas(list) => Self::FromHas(parts(list)),
+            Self::SentToHas(list) => Self::SentToHas(parts(list)),
             Self::SubjectHas(list) => Self::SubjectHas(words(list)),
             Self::TextHas(list) => Self::TextHas(words(list)),
             Self::SubjectOrTextHas(list) => Self::SubjectOrTextHas(words(list)),
@@ -456,6 +588,14 @@ impl<F> RuleAction<F> {
     #[must_use]
     pub fn is_too_long(&self) -> bool {
         matches!(self, Self::Categorise(names) if names.iter().any(|name| is_long(name)))
+    }
+
+    /// The categories it gives.
+    fn categories(&self) -> Option<&Vec<String>> {
+        match self {
+            Self::Categorise(names) => Some(names),
+            _ => None,
+        }
     }
 
     /// The folder it is about.
@@ -521,14 +661,39 @@ impl<F> Rule<F> {
 
     /// The same, cleaned as it is kept: every text on one line and cut to [`MAX_RULE_TEXT_CHARS`], nothing in a list twice.
     #[must_use]
-    pub fn cleaned(mut self) -> Self {
-        self.name = clean_line(&self.name, MAX_RULE_TEXT_CHARS);
-        self.tests = self.tests.into_iter().map(RuleTest::cleaned).collect();
-        self.exceptions = self.exceptions.into_iter().map(RuleTest::cleaned).collect();
+    pub fn cleaned(self) -> Self {
+        self.cleaned_beside(None)
+    }
+
+    /// As [`Self::cleaned`], for a rule that is in the place of `old`: what `old` says already is not touched. The user didn't write it now,
+    /// and a line that never fitted anything must not begin to.
+    #[must_use]
+    pub fn cleaned_beside(mut self, old: Option<&Self>) -> Self {
+        if old.is_none_or(|old| old.name != self.name) {
+            self.name = clean_line(&self.name, MAX_RULE_TEXT_CHARS);
+        }
+        let there: Vec<&RuleTest> = old
+            .iter()
+            .flat_map(|old| old.tests.iter().chain(&old.exceptions))
+            .collect();
+        let clean = |tests: Vec<RuleTest>| -> Vec<RuleTest> {
+            tests.into_iter().map(|test| test.cleaned(&there)).collect()
+        };
+        self.tests = clean(self.tests);
+        self.exceptions = clean(self.exceptions);
+        let given: Vec<&Vec<String>> = old
+            .iter()
+            .flat_map(|old| &old.actions)
+            .filter_map(RuleAction::categories)
+            .collect();
         for action in &mut self.actions {
-            if let RuleAction::Categorise(names) = action {
+            if let RuleAction::Categorise(names) = action
+                && !given.contains(&&*names)
+            {
                 for name in &mut *names {
-                    *name = clean_line(name, usize::MAX);
+                    if !given.iter().any(|there| there.contains(name)) {
+                        *name = clean_line(name, usize::MAX);
+                    }
                 }
                 names.retain(|name| !name.is_empty());
             }
@@ -604,6 +769,30 @@ impl Rule<RuleFolder> {
     /// Any [`StoredError`].
     pub fn from_stored(text: &str) -> Result<Self, StoredError> {
         stored::read(WHAT, FORM, text)
+    }
+
+    /// Whether both are the same to the last letter; only a folder may have another name meanwhile.
+    #[must_use]
+    pub fn is_unchanged_from(&self, other: &Self) -> bool {
+        let action =
+            |one: &RuleAction<RuleFolder>, other: &RuleAction<RuleFolder>| match (one, other) {
+                (RuleAction::MoveTo(one), RuleAction::MoveTo(other))
+                | (RuleAction::CopyTo(one), RuleAction::CopyTo(other)) => {
+                    (one.id, &one.server) == (other.id, &other.server)
+                }
+                _ => one == other,
+            };
+        self.name == other.name
+            && self.tests == other.tests
+            && self.one_is_enough == other.one_is_enough
+            && self.exceptions == other.exceptions
+            && self.stops == other.stops
+            && self.actions.len() == other.actions.len()
+            && self
+                .actions
+                .iter()
+                .zip(&other.actions)
+                .all(|(one, other)| action(one, other))
     }
 
     /// As [`Self::says_the_same_as`], of two rules that are kept here.
@@ -753,7 +942,7 @@ mod tests {
         };
         for (test, fits) in tests(&long).into_iter().zip(tests(&most)) {
             assert!(test.is_too_long() && !fits.is_too_long(), "{test:?}");
-            assert!(test.clone().cleaned() == test, "{test:?}");
+            assert!(test.clone().cleaned(&[]) == test, "{test:?}");
         }
         // What nobody sees does not count.
         assert!(!RuleTest::SubjectHas(vec![format!(" {most}\u{200b} ")]).is_too_long());
@@ -844,6 +1033,89 @@ mod tests {
             ])]
         );
         assert_eq!(rule.actions, [RuleAction::Categorise(words(&["c"]))]);
+    }
+
+    #[test]
+    fn what_stands_there_already_is_not_tidied_up() {
+        let odd = || words(&["x  y", "x  y", "\u{200b}", " Zoë\u{200b} "]);
+        let mut old = every();
+        old.name = " Travel  mail ".to_owned();
+        old.tests = vec![
+            RuleTest::SubjectHas(odd()),
+            RuleTest::From(vec![person(" Green\tLine", " news@example.com")]),
+        ];
+        old.exceptions = vec![RuleTest::FromHas(odd())];
+        old.actions = vec![RuleAction::Categorise(words(&["", " Trips "]))];
+        assert_eq!(old.clone().cleaned_beside(Some(&old)), old);
+        assert_ne!(old.clone().cleaned(), old);
+
+        // One line says something else: what is new in it is tidied up, and nothing but that.
+        let mut new = old.clone();
+        new.tests[0] = RuleTest::SubjectHas(words(&["x  y", "a  b"]));
+        new.tests[1] = RuleTest::From(vec![
+            person(" Green\tLine", " news@example.com"),
+            person(" Blue ", " blue@example.com "),
+        ]);
+        new.actions = vec![RuleAction::Categorise(words(&[" Trips ", " c "]))];
+        let kept = new.cleaned_beside(Some(&old));
+        let subject = RuleTest::SubjectHas(words(&["x  y", "a b"]));
+        let from = RuleTest::From(vec![
+            person(" Green\tLine", " news@example.com"),
+            person("Blue", "blue@example.com"),
+        ]);
+        assert_eq!(kept.tests, [subject, from]);
+        assert_eq!(kept.exceptions, old.exceptions);
+        assert_eq!(
+            kept.actions,
+            [RuleAction::Categorise(words(&[" Trips ", "c"]))]
+        );
+        assert_eq!(kept.name, old.name);
+    }
+
+    #[test]
+    fn a_change_is_known_to_the_last_letter() {
+        let one = every();
+        let mut other = every();
+        other.actions[0] = RuleAction::MoveTo(RuleFolder {
+            name: FolderName::new("Journeys"),
+            ..folder(3)
+        });
+        assert!(one.is_unchanged_from(&other));
+        let changes: [fn(&mut Rule<RuleFolder>); 8] = [
+            |rule| rule.name.push(' '),
+            |rule| rule.stops = false,
+            |rule| rule.one_is_enough = false,
+            |rule| rule.exceptions.clear(),
+            |rule| rule.tests[1] = RuleTest::FromHas(vec!["Line".to_owned()]),
+            |rule| rule.actions[0] = RuleAction::MoveTo(folder(4)),
+            |rule| rule.actions[5] = RuleAction::Categorise(vec!["trips".to_owned()]),
+            |rule| rule.actions.truncate(6),
+        ];
+        for (at, change) in changes.into_iter().enumerate() {
+            let mut other = every();
+            change(&mut other);
+            assert!(!one.is_unchanged_from(&other), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_domain_is_the_same_as_it_is_read_and_as_it_is_sent() {
+        for (read, sent) in [
+            ("Ann@MÜNCHEN.example", "ann@xn--mnchen-3ya.example"),
+            ("@bu\u{308}cher.example", "@XN--BCHER-KVA.example"),
+        ] {
+            assert_eq!(rule_address(read), rule_address(sent));
+            let has = |word: &str| RuleTest::FromHas(words(&[word]));
+            assert!(has(read).says_the_same_as(&has(sent)));
+            let is = |address: &str| RuleTest::SentTo(vec![person("", address)]);
+            assert!(is(read).says_the_same_as(&is(sent)));
+            // The Kelvin sign: somebody else.
+            assert!(!is("kim@example.com").says_the_same_as(&is("\u{212a}im@example.com")));
+        }
+        assert_ne!(
+            rule_address("a@münchen.example"),
+            rule_address("a@munchen.example")
+        );
     }
 
     proptest! {

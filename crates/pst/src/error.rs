@@ -36,7 +36,7 @@ pub enum PstError {
     Read(#[source] io::Error),
 }
 
-/// Why a message did not come out. After [`Damaged`](Self::Damaged), [`NotMail`](Self::NotMail),
+/// Why a message did not come out. After [`Damaged`](Self::Damaged), [`NotMail`](Self::NotMail), [`NoItem`](Self::NoItem),
 /// [`TooLarge`](Self::TooLarge) and [`Read`](Self::Read) the next one may well do; the output holds a part of
 /// a message by then, which has to be thrown away.
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +48,9 @@ pub enum MessageError {
     /// It is no mail.
     #[error("the item is not a message")]
     NotMail(ItemKind),
+    /// It is mail, or something [`Pst::write_item`](crate::Pst::write_item) does not write: a task, a note.
+    #[error("the item is neither an appointment nor a contact")]
+    NoItem(ItemKind),
     /// It is larger than [`Limits::message`](crate::Limits::message), or larger or more work than anything in a file
     /// of this size can be. Nothing is wrong with the others.
     #[error("the message is too large")]

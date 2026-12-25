@@ -7,27 +7,27 @@ the same program on every system and every Linux desktop, and it is free and ope
 > mail servers and has not run against real accounts, so do not use it for your daily mail. It is developed on Linux.
 > For Windows and macOS it is built and tried on GitHub's machines only. What is left is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-## What is built
+## What it does
 
-- **Accounts:** Microsoft 365 and Outlook.com, Google, Yahoo, iCloud, Fastmail, and other servers with IMAP and SMTP. Several at once.
-- **Mail:** folders, conversations, writing with formatting and attachments, search, flags, categories, snooze,
-  signatures, an Outbox, and mail that stays readable offline. With Microsoft also Focused and Other, and automatic replies.
-- **Meetings, with Microsoft:** the agenda of today and the next 7 days (read only), the next meeting beside your mail, and
-  invitations answered from the message. Those that come to other accounts are shown, but cannot be answered yet.
+All of this is written with its tests, but the newest parts have not been tried together yet, and none of it has run against real accounts.
+
+- **Accounts:** Microsoft 365 and Outlook.com, Gmail and Google Workspace, Yahoo, iCloud, Fastmail, and any other server with IMAP and SMTP.
+  Several at once. Not every account can do everything; the [user guide](docs/GUIDE.md#what-works-with-which-account) says which can do what.
+- **Mail:** folders, conversations, writing with formatting and attachments, search, flags, categories and labels, snooze, signatures, an
+  Outbox, automatic replies, and mail that stays readable offline.
+- **Calendar:** day, week, month and agenda, events and meetings with people, series, reminders, and invitations answered from the message
+  (Microsoft, Google, CalDAV).
+- **Contacts:** one list for all accounts, with groups and favourites (Microsoft, Google, CardDAV).
+- **Signed and encrypted mail:** OpenPGP and S/MIME.
+- **Rules**, at the server where it has them, otherwise on this computer.
+- **Import and export:** Outlook's `.pst`, `.mbox`, `.eml`, `.ics` and `.vcf`.
 - **Undo** for what you do to your mail, sending included; permanent deletion cannot be taken back. A
   command palette has every command, and everything can be done with the keyboard.
 - **Its own interface:** GNOME, KDE Plasma, Xfce or a bare Wayland compositor show the same window; Wayland first, X11 too.
 - **Safe with what strangers send:** HTML is sanitised, scripts never run, and remote pictures load only when you ask.
 
-## What is still missing
-
-- Sending from a Google account that is connected through Google's own sign-in. With an app password it can send.
-- With IMAP accounts: my-mail's own copy in Sent, and drafts that other devices see.
-- The full calendar, contacts, signed and encrypted mail (S/MIME and OpenPGP), rules, and importing and exporting mail. Parts of
-  them are written, but none can be used in the app yet.
-- A run against real accounts.
-
-All of this comes before the first release. The [user guide](docs/GUIDE.md) so far explains mail with Microsoft accounts on Linux.
+What is left before the first release: the tests of the whole, a run against real accounts of every kind, and the owner's own trial. The
+[user guide](docs/GUIDE.md) describes that release.
 
 ## Principles
 

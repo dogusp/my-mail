@@ -9,9 +9,7 @@ import MyMail
 // what is shown of them, and the pane's end as in mail. What there is and what may be done with it is the core's.
 //
 // The list is one Tab stop: Up, Down, Home and End move, Space shows or hides a calendar, Left and Right close and open an account, F2
-// renames, Delete deletes, Menu or Shift+F10 opens the menu (§4.4).
-//
-// Nothing in the app opens it yet: it waits for the core to show and hide a calendar and to say which days of the small month have events.
+// renames, Delete deletes after its question, Menu or Shift+F10 opens the menu (§4.4).
 FocusScope {
     id: pane
 
@@ -20,14 +18,25 @@ FocusScope {
     required property var calendars
     required property var commands
     required property var nextMeeting
+    // What can be done with a reminder on the card.
+    property var meetingReminder: null
     // The row an event is being dragged over, if that calendar can take it; -1 for none.
     property int dropRow: -1
+    // There is a calendar for a new event.
+    property bool canAdd: true
 
     signal newEventRequested()
     signal signInRequested()
     // A day was chosen in the small month.
-    signal dayChosen()
+    signal dayChosen(bool byKeyboard)
 
+    // Its first part that takes the keyboard.
+    function focusStart(reason: int) {
+        if (canAdd)
+            newEvent.forceActiveFocus(reason)
+        else
+            smallMonth.focusDays(reason)
+    }
     function focusCalendars(reason: int) {
         listControl.forceActiveFocus(reason)
     }
@@ -41,6 +50,15 @@ FocusScope {
     function rowItem(row: int): CalendarRow {
         rows.forceLayout()
         return rows.itemAtIndex(row) as CalendarRow
+    }
+
+    // This row is wanted: it comes into sight and has the keyboard.
+    function goToRow(row: int) {
+        rows.forceLayout()
+        rows.currentIndex = row
+        rows.positionViewAtIndex(row, ListView.Contain)
+        listControl.forceActiveFocus(Qt.TabFocusReason)
+        listControl.focusReason = Qt.TabFocusReason
     }
 
     // A calendar is shown or hidden, an account opened or closed.
@@ -81,6 +99,11 @@ FocusScope {
         if (row)
             row.naming = true
     }
+    // Its row was made anew, as other calendars came in.
+    function keepNaming() {
+        if (calendars.editRow >= 0 && rowItem(calendars.editRow) !== namedRow)
+            showNaming()
+    }
     function focusAfterNaming() {
         if (calendars.editProblem.length === 0 && pane.activeFocus)
             listControl.forceActiveFocus(Qt.TabFocusReason)
@@ -100,22 +123,54 @@ FocusScope {
         spacing: Theme.space8
 
         Button {
+            id: newEvent
+
             objectName: "newEvent"
+            enabled: pane.canAdd
             Layout.fillWidth: true
             Layout.leftMargin: Theme.space2
             Layout.rightMargin: Theme.space2
             variant: Button.Primary
             iconName: "plus"
             text: "New event"
-            shortcut: "Ctrl+N"
+            shortcut: Session.placeKey("calendar", "new-event")
             onClicked: pane.newEventRequested()
         }
 
-        CalendarSmallMonth {
-            objectName: "smallMonth"
+        // In a low window, or with large words, the month scrolls and leaves the list its rows.
+        Flickable {
+            id: monthView
+
+            objectName: "smallMonthView"
             Layout.fillWidth: true
-            month: pane.month
-            onChosen: pane.dayChosen()
+            Layout.fillHeight: true
+            Layout.preferredHeight: contentHeight
+            Layout.maximumHeight: contentHeight
+            Layout.minimumHeight: Math.min(contentHeight, 3 * Theme.smallMonthRow)
+            contentHeight: smallMonth.implicitHeight
+            clip: height < contentHeight
+            acceptedButtons: Qt.NoButton
+            boundsBehavior: Flickable.StopAtBounds
+            onHeightChanged: showFocused()
+
+            // What the keyboard is on stays in sight.
+            function showFocused() {
+                if (smallMonth.activeFocus)
+                    contentY = Math.max(0, Math.min(Math.max(contentY, smallMonth.focusBottom - height), smallMonth.focusTop))
+            }
+
+            CalendarSmallMonth {
+                id: smallMonth
+
+                objectName: "smallMonth"
+                width: monthView.width
+                month: pane.month
+                onChosen: (byKeyboard) => pane.dayChosen(byKeyboard)
+                onActiveFocusChanged: monthView.showFocused()
+                onFocusTopChanged: monthView.showFocused()
+            }
+
+            T.ScrollBar.vertical: ScrollBar {}
         }
 
         T.Control {
@@ -124,7 +179,8 @@ FocusScope {
             objectName: "calendarList"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            focusPolicy: Qt.StrongFocus
+            Layout.minimumHeight: 3 * Theme.smallMonthRow
+            focusPolicy: rows.count > 0 ? Qt.StrongFocus : Qt.NoFocus
             focus: true
             padding: 0
             clip: true
@@ -178,12 +234,14 @@ FocusScope {
             // Here these keys are the calendar's, not the chosen event's.
             Keys.onShortcutOverride: (event) => {
                 event.accepted = event.modifiers === Qt.NoModifier && (event.key === Qt.Key_F2 || event.key === Qt.Key_Delete)
+                                 || OwnKeys.deletes(event)
             }
             Keys.onPressed: (event) => {
                 const row = rows.currentIndex
                 const item = pane.rowItem(row)
                 const plain = event.modifiers === Qt.NoModifier || event.modifiers === Qt.KeypadModifier
-                if (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier || plain && event.key === Qt.Key_Menu)
+                if (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier || plain && event.key === Qt.Key_Menu
+                    || OwnKeys.opensMenu(event))
                     pane.openMenu(row, null, true)
                 else if (!plain || !item)
                     return
@@ -202,7 +260,7 @@ FocusScope {
                     pane.press(row)
                 else if (event.key === Qt.Key_F2)
                     pane.calendars.rename(row)
-                else if (event.key === Qt.Key_Delete)
+                else if (event.key === Qt.Key_Delete || OwnKeys.deletes(event))
                     pane.calendars.deleteRow(row)
                 else
                     return
@@ -218,6 +276,7 @@ FocusScope {
             Layout.fillWidth: true
             commands: pane.commands
             nextMeeting: pane.nextMeeting
+            meetingReminder: pane.meetingReminder
             calendar: true
         }
     }
@@ -230,7 +289,28 @@ FocusScope {
         swatches: pane.calendars.swatches
         swatch: pane.calendars.swatch
         onColourChosen: (colour) => pane.calendars.setColour(colour)
-        onChosen: (id) => pane.calendars.runMenu(id)
+        // The list has the keyboard again: with its ring, if the menu was opened with the keyboard.
+        onChosen: (id) => pane.calendars.runMenu(id, listControl.visualFocus)
+    }
+
+    ConfirmDialog {
+        id: question
+
+        objectName: "calendarDeleteQuestion"
+        property bool answered: false
+
+        title: pane.calendars.questionTitle
+        message: pane.calendars.questionText
+        details: pane.calendars.questionDetails
+        remark: pane.calendars.questionRemark
+        actionText: "Delete calendar"
+        onAboutToShow: answered = false
+        onConfirmed: {
+            answered = true
+            pane.calendars.answer(true)
+        }
+        // Cancel, Esc, or the window took it away: nothing is deleted. `confirmed` comes after it has begun to close.
+        onClosed: if (!answered) pane.calendars.answer(false)
     }
 
     Connections {
@@ -238,6 +318,12 @@ FocusScope {
 
         function onEditRowChanged() {
             pane.showNaming()
+        }
+        function onRowsInserted() {
+            Qt.callLater(pane.keepNaming)
+        }
+        function onQuestionAsked() {
+            question.open()
         }
     }
 

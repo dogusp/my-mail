@@ -10,7 +10,11 @@ Rectangle {
 
     required property var people
 
+    // A press on a name asks for the small card (DESIGN §3.38).
+    property bool opensPeople: false
+
     signal copyRequested(int person)
+    signal personRequested(string address, string name, Item place, Item asker, bool byKeyboard)
 
     implicitHeight: rows.implicitHeight + 2 * Theme.space10
     radius: Theme.radiusCard
@@ -64,6 +68,20 @@ Rectangle {
                     tone: Label.Soft
                     text: person.who
                     wrapMode: Text.Wrap
+                }
+
+                PersonPress {
+                    id: whoPress
+
+                    objectName: "detailsPerson"
+                    visible: details.opensPeople && person.address.length > 0
+                    anchors.fill: whoText
+                    who: person.who
+                    onCardRequested: (byKeyboard) => {
+                        const written = " <" + person.address + ">"
+                        const name = person.who.endsWith(written) ? person.who.slice(0, -written.length) : ""
+                        details.personRequested(person.address, name, whoText, whoPress, byKeyboard)
+                    }
                 }
 
                 TextButton {

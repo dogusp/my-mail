@@ -217,7 +217,9 @@ impl GmailMailbox {
                 .listing
                 .take()
                 .filter(|listing| listing.is_of(since))
-                .unwrap_or_else(|| Listing::begin(self.client.clone(), since));
+                .unwrap_or_else(|| {
+                    Listing::begin(self.client.clone(), since, known.snoozed.clone())
+                });
             let waiting = listing.waiting(wait);
             known.listing = Some(listing);
             waiting

@@ -12,7 +12,7 @@ use my_mail_core::{AppEvent, Command, Event};
 use super::hub;
 use super::row_steps::{qt_index, replay, role_names, steps};
 use super::sign_in::send;
-use super::writing_desk::{self as desk, Desk, Effect, Later};
+use super::writing_desk::{self as desk, Desk, Effect, Later, Signal};
 use crate::context;
 use crate::dispatch::Delivery;
 
@@ -167,6 +167,7 @@ pub(crate) fn run<R>(call: impl FnOnce(&mut Desk) -> R) -> R {
             Effect::Then(later, id) => {
                 hub::compose(move |_| go_on(later, id));
             }
+            Effect::Signal(id, Signal::Bar) => hub::draft_protections(move |one| one.stopped(id)),
             Effect::Signal(id, signal) => hub::drafts(move |draft| draft.hear(id, &signal)),
             Effect::Raise(id) => hub::compose(move |compose| compose.raise_requested(name(id))),
             Effect::Tell(told) => hub::tell_writing(told),
@@ -206,6 +207,8 @@ impl cxx_qt::Initialize for qobject::Compose {
         self.as_mut().refresh();
         send(Command::QueryAccounts);
         send(Command::Writing(WritingCommand::QuerySignatures));
+        // The core runs already, and keeps what the user has to hear until now. It is shown once the window is loaded.
+        send(Command::Writing(WritingCommand::Listen));
     }
 }
 

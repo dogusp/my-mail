@@ -1,7 +1,7 @@
 //! What the user does to messages and folders, end to end, on a desk of its own ([`desk`]) with a
 //! mailbox on the fake Microsoft Graph and the keyboard only: each action shows at once, reaches the
 //! server, and `Ctrl+Z` brings back exactly what was there; also for many messages, offline, and
-//! when the server refuses.
+//! when the server refuses. Only dragging needs the pointer.
 
 // The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
 #![cfg(target_os = "linux")]
@@ -24,6 +24,11 @@ const fn key(letter: u8) -> u32 {
 /// Six messages, the newest on top, and a folder of the user's own with one in it.
 fn start() -> Option<(Desk, App)> {
     let desk = Desk::new()?;
+    let app = begin(&desk);
+    Some((desk, app))
+}
+
+fn begin(desk: &Desk) -> App {
     {
         let mut mailbox = desk.graph.mailbox();
         mailbox.fill("f-inbox", u32::try_from(ALL).unwrap());
@@ -38,11 +43,11 @@ fn start() -> Option<(Desk, App)> {
             .push((category.0.into(), category.1.into(), category.2.into()));
     }
     let mut app = desk.app();
-    first_sign_in(&desk, &mut app);
+    first_sign_in(desk, &mut app);
     app.expect(&rows(ALL));
     app.press(&[keysym::HOME]);
     app.expect("message selected row=0");
-    Some((desk, app))
+    app
 }
 
 fn rows(count: usize) -> String {
@@ -336,6 +341,64 @@ fn a_folder_is_made_named_and_deleted() {
     desk.wait_until("it is back", |desk| {
         named(desk, "beta").is_some_and(|(_, parent)| parent == fake::ROOT)
     });
+    end(app);
+}
+
+/// The system's own drag, with its real files: into an answer, whose window takes files from anywhere, and then into a folder, where
+/// they are the messages again.
+#[test]
+fn dragged_messages_are_files_and_still_messages_over_the_folders() {
+    let Some(mut desk) = Desk::new() else {
+        return;
+    };
+    let Some(eyes) = desk::pointer::Eyes::open(&mut desk) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must have at-spi2-core for this test"
+        );
+        eprintln!("skipped: at-spi2-core is not installed");
+        return;
+    };
+    let mut app = begin(&desk);
+    let mail = b"Subject: Subject f-inbox-0005\r\n\r\nBody of f-inbox-0005\r\n";
+    let answer = wiremock::ResponseTemplate::new(200).set_body_raw(mail.to_vec(), "text/plain");
+    let value = format!("GET /messages/{NEWEST}/$value");
+    desk.graph.mailbox().serve(&value, answer);
+    app.press(&[keysym::CONTROL, key(b'r')]);
+    app.focus("bodyArea");
+    let row = eyes.row(&desk, "Subject f-inbox-0005");
+    let answer = eyes.place(&desk, "Message");
+    let folder = eyes.place_of(&desk, "the folder clients", |_, said| {
+        said.contains("clients")
+    });
+    let drag = |app: &mut App, to: (i32, i32)| {
+        let hold = |app: &App| {
+            let keys = app.keys.as_ref().unwrap();
+            keys.point(row);
+            keys.button(true);
+            for step in 1..=6 {
+                keys.point((row.0 + step * 6, row.1 + step * 2));
+            }
+        };
+        hold(app);
+        app.expect("dragged messages shown files=1");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let keys = app.keys.as_ref().unwrap();
+        for part in 1..=8 {
+            let way = |from: i32, to: i32| from + (to - from) * part / 8;
+            keys.point((way(row.0, to.0), way(row.1, to.1)));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        keys.button(false);
+        app.expect("dragged messages shown files=0");
+    };
+    drag(&mut app, answer);
+    app.expect("draft files shown");
+    desk.wait_until("the message is attached as a file", |desk| {
+        eyes.sees(desk, "Subject f-inbox-0005.eml")
+    });
+    drag(&mut app, folder);
+    server_folder(&desk, "clients");
     end(app);
 }
 

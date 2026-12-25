@@ -154,7 +154,7 @@ pub struct RepeatRule {
 }
 
 /// What is wrong with a rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Hash)]
 pub enum RepeatProblem {
     /// Every 0 days, or 0 times.
     #[error("a series that never takes place")]

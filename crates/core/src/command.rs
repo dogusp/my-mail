@@ -4,13 +4,17 @@ use tokio::sync::mpsc;
 
 use crate::CoreError;
 use crate::accounts::{
-    AccountChange, AddingCommand, BesideCommand, ParentWindow, PermissionCommand, SignInTarget,
+    AccountChange, AddingCommand, BesideCommand, ParentWindow, PermissionCommand, SignInAttempt,
+    SignInTarget,
 };
 use crate::agenda::AgendaCommand;
 use crate::app::AppCommand;
 use crate::calendar::CalendarCommand;
 use crate::chooser::FileChoice;
-use crate::keys::KeysCommand;
+use crate::contacts::ContactsCommand;
+use crate::export::ExportCommand;
+use crate::import::ImportCommand;
+use crate::keys::{KeysCommand, KeysTask};
 use crate::mail::MailCommand;
 use crate::notify::NotifyCommand;
 use crate::reading::ReadingCommand;
@@ -33,7 +37,8 @@ pub enum Command {
     /// [`Event::Status`](crate::Event::Status).
     QueryStatus,
 
-    /// Report the accounts; answered with [`Event::Accounts`](crate::Event::Accounts).
+    /// Report the accounts; answered with [`Event::Accounts`](crate::Event::Accounts), and with
+    /// [`Event::Keyring`](crate::Event::Keyring) while their sign-ins can't be read.
     QueryAccounts,
 
     /// Add an account: start a sign-in in the browser (`docs/DESIGN.md` §3.3). Replaces a
@@ -42,6 +47,8 @@ pub enum Command {
     /// registration that does not parse is answered at once with
     /// [`SignInFailure::InvalidRegistration`](crate::SignInFailure::InvalidRegistration).
     StartSignIn {
+        /// Its number, a new one.
+        attempt: SignInAttempt,
         /// Whose app registration signs in.
         target: SignInTarget,
         /// The window the browser is opened for.
@@ -52,6 +59,8 @@ pub enum Command {
     /// filled in. The person who signs in must be the same; another one ends in
     /// [`SignInFailure::WrongAccount`](crate::SignInFailure::WrongAccount) and changes nothing.
     SignInAgain {
+        /// Its number, a new one.
+        attempt: SignInAttempt,
         /// The account.
         account: AccountId,
         /// The window the browser is opened for.
@@ -67,8 +76,11 @@ pub enum Command {
 
     /// Stop the sign-in in progress ("Cancel"; also closing the sign-in screen). Answered with
     /// [`SignInState::Idle`](crate::SignInState::Idle). A sign-in whose answer is already being
-    /// saved still finishes: the account appears in the list.
-    CancelSignIn,
+    /// saved still finishes: the account appears in the list. Ignored when another one was started since.
+    CancelSignIn {
+        /// The one to stop.
+        attempt: SignInAttempt,
+    },
 
     /// Save the sign-in held while the keyring was locked ("Continue" in state 9). Ignored
     /// unless a sign-in is held.
@@ -149,6 +161,10 @@ pub enum Command {
     /// starts. Answered with [`Event::Keyring`](crate::Event::Keyring); ignored while the answer to an earlier one is to come.
     UnlockKeyring,
 
+    /// "Not now" on the card before macOS asks for the password (`docs/DESIGN.md` §3.46): the keyring counts as locked from here on.
+    /// Answered with [`Event::Keyring`](crate::Event::Keyring); ignored when nothing of the kind is to be asked.
+    LeaveKeyring,
+
     /// Report the settings; answered with [`Event::Settings`](crate::Event::Settings).
     QuerySettings,
 
@@ -187,6 +203,10 @@ pub enum Command {
     /// [`Event::Calendar`](crate::Event::Calendar).
     Calendar(CalendarCommand),
 
+    /// Something about the contacts. Answered with
+    /// [`Event::Contacts`](crate::Event::Contacts).
+    Contacts(ContactsCommand),
+
     /// About the application itself: how it starts, mail links, the first days; answered with
     /// [`Event::App`](crate::Event::App).
     App(AppCommand),
@@ -201,6 +221,12 @@ pub enum Command {
 
     /// About the rules for new mail; answered with [`Event::Rules`](crate::Event::Rules).
     Rules(RulesCommand),
+    /// Old mail that is brought in from files; answered with
+    /// [`Event::Import`](crate::Event::Import).
+    Import(ImportCommand),
+    /// Something about saving mail as files. Answered with
+    /// [`Event::Export`](crate::Event::Export).
+    Export(ExportCommand),
 
     /// What the notifications have to know of the interface. What the user does with one comes as
     /// [`Event::Notify`](crate::Event::Notify).
@@ -209,8 +235,9 @@ pub enum Command {
     /// Something about the search. Answered with [`Event::Search`](crate::Event::Search).
     Search(SearchCommand),
 
-    /// Something about keys for signed and encrypted mail; answered with [`Event::Keys`](crate::Event::Keys).
-    Keys(KeysCommand),
+    /// Something about keys for signed and encrypted mail; answered with [`Event::Keys`](crate::Event::Keys). The number comes
+    /// back with every answer to it.
+    Keys(KeysTask, KeysCommand),
 }
 
 /// What travels on the command channel: the interface's commands, and the core's own request to
@@ -317,6 +344,7 @@ mod tests {
     #[test]
     fn account_commands_name_no_one_in_debug() {
         let command = Command::StartSignIn {
+            attempt: SignInAttempt::next(),
             target: SignInTarget::Organisation {
                 client_id: "a client".into(),
                 tenant: "contoso.example".into(),

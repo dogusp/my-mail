@@ -54,6 +54,7 @@ use zbus::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Variant};
 
 #[path = "../../../crates/sync/tests/common/fake.rs"]
 pub(crate) mod fake;
+pub(crate) mod import;
 mod log;
 pub(crate) mod microsoft;
 mod picture;
@@ -95,6 +96,19 @@ pub(crate) fn guarded(program: impl AsRef<std::ffi::OsStr>) -> Command {
         .args(["ulimit -c 0; exec \"$0\" \"$@\""])
         .arg(program);
     command
+}
+
+/// The program that works with keys, beside the app. It is built on its own (`packaging/openssl/helper.sh system build`): without it
+/// there is no encryption to try, and in CI that is a failure.
+pub(crate) fn helper() -> Option<PathBuf> {
+    let helper = Path::new(BINARY).with_file_name("my-mail-seal");
+    if helper.exists() {
+        return Some(helper);
+    }
+    let missing = "my-mail-seal isn't beside my-mail (packaging/openssl/helper.sh system build)";
+    assert!(std::env::var_os("CI").is_none(), "{missing}");
+    eprintln!("skipped: {missing}");
+    None
 }
 
 /// Ends a program the way the session does, and by force when it does not listen.
@@ -319,8 +333,9 @@ impl FakeChooser {
     ) -> OwnedObjectPath {
         assert_window(&parent_window);
         assert_ne!(title, "");
-        // A folder to save in, or files to attach.
-        assert!(options.contains_key("directory") || options.contains_key("multiple"));
+        // A folder to save in, files to attach, or one file of the kinds it says.
+        let is_one = |wanted: &&str| options.contains_key(*wanted);
+        assert!(["directory", "multiple", "filters"].iter().any(is_one));
         self.choose(&options, &header, connection)
     }
 }
@@ -543,6 +558,8 @@ pub(crate) struct Desk {
     pub(crate) display: Option<Display>,
     /// The server for remote pictures ([`my_mail::TEST_PICTURES_VAR`]); without one none can be had.
     pub(crate) pictures: Option<String>,
+    /// What else the app is told of the desk's servers when it starts: a variable of its environment and its value.
+    pub(crate) servers: Vec<(&'static str, String)>,
     /// The app reports its controls on the desk's bus ([`pointer::Eyes`]).
     pub(crate) is_read_aloud: bool,
     _turn: std::sync::MutexGuard<'static, ()>,
@@ -670,6 +687,7 @@ impl Desk {
             portal,
             display: Some(display),
             pictures: None,
+            servers: Vec::new(),
             is_read_aloud: false,
             _turn: turn,
         };
@@ -999,6 +1017,7 @@ impl Desk {
         if let Some(server) = &self.pictures {
             command.env(my_mail::TEST_PICTURES_VAR, server);
         }
+        command.envs(self.servers.iter().map(|(name, value)| (name, value)));
         if self.is_read_aloud {
             command
                 .env("AT_SPI_BUS_ADDRESS", &self.address)
@@ -1026,13 +1045,14 @@ impl Desk {
             let socket = self.folder.join("run").join(&app.display);
             let keyboard = wayland::Keyboard::connect(&socket, self.folder.join("app.log"));
             // The compositor gives the window the keyboard in its own time. A link starts my-mail with a writing
-            // window alone.
+            // window alone, a file with that of its message.
             self.wait_until("the window has the keyboard", |desk| {
                 let log = std::fs::read_to_string(desk.folder.join("app.log")).unwrap_or_default();
                 let now = log.rsplit("window created").next();
                 now.is_some_and(|now| {
                     now.contains("main window active active=true")
                         || now.contains("writing windows shown windows=1")
+                        || now.contains("message windows windows=1")
                 })
             });
             Keys::Wayland(keyboard.into())
@@ -1073,6 +1093,14 @@ impl Keys {
         }
     }
 
+    /// Gives the first window the keyboard where it is not the main one, which asks for it itself. The compositor of
+    /// Wayland gives it to each new one.
+    pub(crate) fn take_keyboard(&self) {
+        if let Self::X11(keys) = self {
+            keys.activate();
+        }
+    }
+
     /// Types in the window before it again: that one was closed, or, on X11, stays behind.
     pub(crate) fn go_back(&mut self) {
         match self {
@@ -1105,6 +1133,23 @@ impl Keys {
         match self {
             Self::X11(keys) => keys.click(place, 1),
             Self::Wayland(keyboard) => keyboard.borrow_mut().click(place),
+        }
+    }
+
+    /// Moves the pointer to a place of the screen.
+    pub(crate) fn point(&self, place: (i32, i32)) {
+        match self {
+            Self::X11(keys) => keys.pointer(xproto::MOTION_NOTIFY_EVENT, 0, place),
+            Self::Wayland(keyboard) => keyboard.borrow_mut().point(place),
+        }
+    }
+
+    /// Presses the main button where the pointer is, or lets it go.
+    pub(crate) fn button(&self, is_down: bool) {
+        match (self, is_down) {
+            (Self::X11(keys), true) => keys.pointer(xproto::BUTTON_PRESS_EVENT, 1, (0, 0)),
+            (Self::X11(keys), false) => keys.pointer(xproto::BUTTON_RELEASE_EVENT, 1, (0, 0)),
+            (Self::Wayland(keyboard), _) => keyboard.borrow_mut().button(is_down),
         }
     }
 
@@ -1213,6 +1258,17 @@ impl XKeys {
             .set_input_focus(xproto::InputFocus::PARENT, self.window, x11rb::CURRENT_TIME)
             .unwrap();
         self.connection.get_input_focus().unwrap().reply().unwrap();
+    }
+
+    /// One event of the pointer; the place counts for a move alone.
+    pub(crate) fn pointer(&self, kind: u8, button: u8, (x, y): (i32, i32)) {
+        let place = |place: i32| i16::try_from(place).unwrap();
+        let (now, screen) = (x11rb::CURRENT_TIME, self.app.0);
+        (self.connection)
+            .xtest_fake_input(kind, button, now, screen, place(x), place(y), 0)
+            .unwrap();
+        self.connection.get_input_focus().unwrap().reply().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
     }
 
     /// Moves the pointer to this place of the screen and presses its first button `times` times.

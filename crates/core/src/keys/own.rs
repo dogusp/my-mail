@@ -7,7 +7,7 @@
 //! One change at a time: two could each be made from the same form.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::SystemTime;
 
 use my_mail_auth::Ask;
@@ -47,8 +47,26 @@ pub(crate) enum NotDone {
     Withdrawn,
     #[error(transparent)]
     NotWritten(#[from] NotWritten),
+    #[error("the public list did not take it")]
+    List(super::workshop::PlaceTrouble),
+    #[error("the file has no key for this person")]
+    NobodysKey,
+    #[error("the key for this person is over")]
+    Over(super::workshop::KeyOver),
+    /// The user compared it, and it isn't theirs.
+    #[error("the user found this key not to be theirs")]
+    NotTheirs,
+    #[error("the certificate can't vouch for others")]
+    NoAuthority,
     #[error(transparent)]
     Store(StoreError),
+}
+
+impl NotDone {
+    /// Whether the user gave another passphrase than the key's.
+    pub(crate) const fn is_wrong_passphrase(&self) -> bool {
+        matches!(self, Self::Fault(Fault::WrongPassphrase))
+    }
 }
 
 impl From<StoreError> for NotDone {
@@ -114,7 +132,7 @@ enum Left {
 }
 
 /// A key for the page.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Listed {
     pub(crate) own: OwnKey,
     /// `None` where nothing could be found out.
@@ -125,9 +143,23 @@ pub(crate) struct Listed {
 
 /// Our own keys. A cheap handle.
 pub(crate) struct Keys<V, W> {
-    pub(super) store: KeyStore,
-    pub(super) smith: Arc<Locksmith<V, W>>,
+    pub(crate) store: KeyStore,
+    pub(crate) smith: Arc<Locksmith<V, W>>,
     changing: Arc<Mutex<()>>,
+    /// Those that are about to be removed: nothing is encrypted for them any more.
+    going: Arc<StdMutex<BTreeSet<OwnKeyId>>>,
+}
+
+/// While this is there, nothing new is encrypted for the key.
+pub(crate) struct Going {
+    key: OwnKeyId,
+    all: Arc<StdMutex<BTreeSet<OwnKeyId>>>,
+}
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        (self.all.lock().unwrap_or_else(PoisonError::into_inner)).remove(&self.key);
+    }
 }
 
 impl<V, W> Clone for Keys<V, W> {
@@ -136,6 +168,7 @@ impl<V, W> Clone for Keys<V, W> {
             store: self.store.clone(),
             smith: Arc::clone(&self.smith),
             changing: Arc::clone(&self.changing),
+            going: Arc::clone(&self.going),
         }
     }
 }
@@ -160,7 +193,22 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
             store,
             smith,
             changing: Arc::default(),
+            going: Arc::default(),
         }
+    }
+
+    /// Has nothing encrypted for this key from now on, as long as what is given back is kept.
+    pub(crate) fn goes(&self, key: OwnKeyId) -> Going {
+        (self.going.lock().unwrap_or_else(PoisonError::into_inner)).insert(key);
+        Going {
+            key,
+            all: Arc::clone(&self.going),
+        }
+    }
+
+    /// Whether this key is about to be removed.
+    pub(crate) fn is_going(&self, key: OwnKeyId) -> bool {
+        (self.going.lock().unwrap_or_else(PoisonError::into_inner)).contains(&key)
     }
 
     /// The passphrase for a new form: the user's, or one of ours if he isn't to be asked.
@@ -272,7 +320,7 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
         Ok((own, stored, passphrase))
     }
 
-    async fn one(&self, key: OwnKeyId) -> Result<OwnKey, NotDone> {
+    pub(super) async fn one(&self, key: OwnKeyId) -> Result<OwnKey, NotDone> {
         let keys = self.store.own_keys().await?;
         keys.into_iter()
             .find(|own| own.id == key)
@@ -561,7 +609,8 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
         self.finish(changed, &new, kind).await.map(drop)
     }
 
-    /// Removes a key with everything it was. The user was asked.
+    /// Removes a key with everything it was. The user was asked, and **nothing here is encrypted for it alone any more**: whoever calls
+    /// this has asked for that ([`super::Leave`]).
     pub(crate) async fn remove(&self, key: OwnKeyId) -> Result<(), NotDone> {
         let _alone = self.changing.lock().await;
         self.store.remove_own_key(key).await?;

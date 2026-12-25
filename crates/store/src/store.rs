@@ -39,8 +39,8 @@ use crate::pane::{Collapsed, PaneRow};
 use crate::search::reader::Reader;
 use crate::sync::SyncState;
 use crate::{
-    StoreError, accounts, calendars, contacts, database, folders, list, messages, pane, paths,
-    schema,
+    StoreError, accounts, calendars, contacts, database, folders, imports, list, messages,
+    opened_texts, pane, paths, schema,
 };
 
 /// How many requests may wait for the store's thread before callers wait to send theirs.
@@ -316,6 +316,10 @@ impl Store {
             .await?
             == PURGE_CHUNK
         {}
+        // Nobody undoes it any more. A large import has as many rows as the mail.
+        self.step(move |db| imports::drop_of_account(db, id))
+            .await?;
+        self.clear_dropped().await?;
         while self.step(move |db| calendars::purge(db, id)).await? {}
         while self.step(move |db| contacts::purge(db, id)).await? {}
         let removed = self
@@ -575,17 +579,21 @@ impl Store {
         .await
     }
 
-    /// The conversations `messages` are in now, each once.
+    /// The conversations `messages` are in now, as a list of `scope` shows them, each once. Under a label also those of messages that don't
+    /// have it, as they may have had it a moment ago.
     ///
     /// # Errors
     ///
     /// As [`Store::message`].
     pub async fn conversations_of(
         &self,
+        scope: ListScope,
         messages: Vec<MessageId>,
     ) -> Result<Vec<ConversationKey>, StoreError> {
-        self.call(move |connection, path| list::conversations_of(connection, path, &messages))
-            .await
+        self.call(move |connection, path| {
+            list::conversations_of(connection, path, scope, &messages)
+        })
+        .await
     }
 
     /// The folders the user put among the favourites, in the order they were added.
@@ -668,6 +676,19 @@ impl Store {
     /// As [`Store::list_count`].
     pub async fn describe(&self, chosen: Chosen) -> Result<ChosenFacts, StoreError> {
         self.step(move |db| actions::describe(db, &chosen)).await
+    }
+
+    /// The messages of `chosen`, by id; `None` when there are more than `most`, or one of them is only on this computer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::list_count`].
+    pub async fn name_chosen(
+        &self,
+        chosen: Chosen,
+        most: usize,
+    ) -> Result<Option<Vec<MessageId>>, StoreError> {
+        self.step(move |db| actions::name(db, &chosen, most)).await
     }
 
     /// Does `action` to the messages of `chosen`: at once here, and kept for the server until it
@@ -879,8 +900,26 @@ impl Store {
         self.step(steps::new_run).await
     }
 
-    /// What failed for good since this was last asked, one failure for each step, once nothing of the
-    /// step is on its way.
+    /// What failed for good and the user was not told of ([`Store::failure_was_told`]), one failure for each step, the oldest first, once
+    /// nothing of the step is on its way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn failures(&self) -> Result<Vec<StepFailure>, StoreError> {
+        self.step(steps::untold).await
+    }
+
+    /// The user knows that `step` failed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::act`].
+    pub async fn failure_was_told(&self, step: StepId) -> Result<(), StoreError> {
+        self.step(move |db| steps::was_told(db, step)).await
+    }
+
+    /// [`Store::failures`], and each of them was told with that.
     ///
     /// # Errors
     ///
@@ -917,6 +956,20 @@ impl Store {
             ))
         })
         .await
+    }
+
+    /// The folder for snoozed messages of `account`, where it is ours: my-mail made it, or put messages into it that sleep. The user can have a folder
+    /// of that name, which is theirs. `None` before the server has it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::folders`].
+    pub async fn own_snoozed_folder(
+        &self,
+        account: AccountId,
+    ) -> Result<Option<ServerId>, StoreError> {
+        self.step(move |db| organise::own_snoozed_folder(db, &account.to_string()))
+            .await
     }
 
     /// Brings the snoozed messages back whose time has come at `now`.
@@ -1245,6 +1298,10 @@ fn run(
             }
         };
     let path = data.given_database();
+    if let Err(failure) = opened_texts::write_over_as_needed(&connection, &path) {
+        let _ = opened.send(Err(failure));
+        return;
+    }
     if opened.send(Ok(data)).is_err() {
         // Whoever opened the store stopped waiting; there is nobody to serve.
         return;
@@ -1382,6 +1439,7 @@ mod tests {
             store.wake(now),
             store.next_work(account, now),
             store.begin_moves(account, Vec::new()),
+            store.ask_import_items(imports::ImportId::new(1), Vec::new(), now),
         );
         let answer = crate::PendingAnswer {
             account,

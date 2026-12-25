@@ -70,6 +70,14 @@ pub(super) async fn read<M: Mailbox>(
     })
 }
 
+/// The source of a message whose bytes are here.
+pub(super) fn of(bytes: &[u8]) -> MessageSource {
+    MessageSource {
+        text: visible(&bytes[..bytes.len().min(MAX_SOURCE_BYTES)]),
+        whole: bytes.len() <= MAX_SOURCE_BYTES,
+    }
+}
+
 /// The bytes as text. What is not UTF-8, and every character that would not be seen or would turn
 /// the order of others around, is shown as U+FFFD.
 fn visible(bytes: &[u8]) -> String {

@@ -4,7 +4,7 @@
 use my_mail_core::commands::{COMMANDS, CommandId};
 use my_mail_core::palette::{self, Hit, Palette, Target};
 use my_mail_core::{
-    AccountId, ActionCommand, FolderId, MailAction, ThemePreference, TimeZone, Timestamp,
+    AccountId, ActionCommand, FolderId, LabelId, MailAction, ThemePreference, TimeZone, Timestamp,
     utf16_marks,
 };
 
@@ -21,6 +21,7 @@ const MOST: usize = 50;
 pub(crate) enum Does {
     Run(CommandId),
     Open(FolderId),
+    OpenLabel(LabelId),
     OpenAccount(AccountId),
     Act(MailAction),
     Core(ActionCommand),
@@ -122,7 +123,10 @@ impl CommandPaletteView {
         self.chip = palette.chip();
         let hits = palette.search(&self.query, MOST);
         let theme = self.theme;
-        self.lines = hits.into_iter().map(|hit| line(hit, theme)).collect();
+        self.lines = hits
+            .into_iter()
+            .map(|hit| line(hit, theme, acting))
+            .collect();
         self.mark_first();
     }
 
@@ -268,7 +272,7 @@ fn spoken(name: &str, detail: &str) -> String {
     }
 }
 
-fn line(hit: Hit, theme: ThemePreference) -> Line {
+fn line(hit: Hit, theme: ThemePreference, acting: &Acting) -> Line {
     let detail = match (&hit.unavailable, &hit.also) {
         (Some(why), _) => why.to_string(),
         (None, Some(word)) => format!("also: {word}"),
@@ -278,6 +282,11 @@ fn line(hit: Hit, theme: ThemePreference) -> Line {
         Target::Command(id) => Some(Does::Run(*id)),
         Target::GoToFolder(folder) => Some(Does::Open(*folder)),
         Target::MoveToFolder(folder) => Some(Does::Act(MailAction::MoveTo(*folder))),
+        Target::GoToLabel(label) => Some(Does::OpenLabel(*label)),
+        Target::MoveToLabel(label) => acting
+            .data
+            .label(*label)
+            .map(|(_, label)| Does::Act(MailAction::MoveToLabel(label.name.clone()))),
         Target::EmptyFolder(folder) => {
             Some(Does::Core(ActionCommand::EmptyFolder { folder: *folder }))
         }
@@ -303,7 +312,7 @@ fn line(hit: Hit, theme: ThemePreference) -> Line {
 
 #[cfg(test)]
 mod tests {
-    use super::super::acting::tests::{acting, choose};
+    use super::super::acting::tests::{acting, choose, label_id, with_labels};
     use super::super::mail_data::tests::folder_id;
     use super::super::when::tests::{NOW, calendar};
     use super::*;
@@ -445,5 +454,24 @@ mod tests {
         view.back(&acting);
         assert_eq!(view.face().step, "");
         assert!(view.lines().iter().any(|line| line.name == "Archive"));
+    }
+
+    #[test]
+    fn labels_are_places_too() {
+        let (mut acting, home) = with_labels();
+        choose(&mut acting, home.id, 21, 1);
+        let mut view = CommandPaletteView::default();
+        view.open(ThemePreference::System, &acting);
+        type_in(&mut view, "receipts", &acting);
+        assert_eq!(
+            run(&mut view, "Move to Receipts", &mut acting),
+            Some(Does::Act(MailAction::MoveToLabel(
+                my_mail_core::CategoryName::new("Receipts").expect("a name")
+            )))
+        );
+        assert_eq!(
+            run(&mut view, "Go to Receipts", &mut acting),
+            Some(Does::OpenLabel(label_id(32)))
+        );
     }
 }

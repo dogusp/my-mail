@@ -278,7 +278,7 @@ impl cxx_qt::Initialize for qobject::Replies {
     }
 }
 
-fn picker<T: cxx::memory::UniquePtrTarget>(picker: &UniquePtr<T>) -> QVariant {
+pub(crate) fn picker<T: cxx::memory::UniquePtrTarget>(picker: &UniquePtr<T>) -> QVariant {
     // SAFETY: the three are objects of the bridge, and go with this one.
     picker
         .as_ref()

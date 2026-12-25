@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use my_mail_model::{AccountId, MessageId, ServerId};
 use my_mail_provider::{Client, DownloadError, ErrorKind};
-use my_mail_sanitize::RemoteContent;
 use my_mail_store::{Store, StoreError, ToFetch};
 
+use super::calendars::Calendars;
 use super::files::most_bytes;
 use super::load::{End, Job, Locks, Reader};
 use super::view::{Problem, ProblemReason};
@@ -49,11 +49,14 @@ pub(crate) async fn fetch<M: Mailbox>(
     client: &Client<M>,
     mailbox: &M,
     account: AccountId,
-    locks: &Locks,
+    (locks, calendars): (&Locks, Option<&Calendars<M>>),
     what: &ToFetch,
 ) -> Ahead {
     let made = match what {
-        ToFetch::Body(id) => text(store, client, mailbox, account, locks, *id).await,
+        ToFetch::Body(id) => {
+            let shared = (locks, calendars);
+            text(store, client, mailbox, account, shared, *id).await
+        }
         ToFetch::Files(id, files) => all_files(store, client, locks, *id, files).await,
     };
     made.unwrap_or_else(|error| {
@@ -69,7 +72,7 @@ async fn text<M: Mailbox>(
     client: &Client<M>,
     mailbox: &M,
     account: AccountId,
-    locks: &Locks,
+    (locks, calendars): (&Locks, Option<&Calendars<M>>),
     id: MessageId,
 ) -> Result<Ahead, StoreError> {
     let Some(message) = store.message_to_read(id).await? else {
@@ -83,16 +86,15 @@ async fn text<M: Mailbox>(
         client: client.clone(),
         mailbox: mailbox.clone(),
         locks: locks.clone(),
+        protection: None,
+        lists: None,
         hub: None,
+        calendars: calendars.cloned(),
         number: 0,
         // Nobody is waiting for the page.
         pictures_patience: Duration::ZERO,
     };
-    let job = Job {
-        message,
-        known: None,
-        remote: RemoteContent::Block,
-    };
+    let job = Job::ahead(message);
     Ok(match reader.read(job).await {
         End::Gone => Ahead::Done,
         // Without its list of files, or with a full disk, it was read and not kept.

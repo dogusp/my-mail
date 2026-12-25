@@ -27,7 +27,7 @@ ListModel {
             return
         const key = get(row).key
         const kind = get(row).kind
-        if (kind !== "favourite" && kind !== "folder")
+        if (kind !== "favourite" && kind !== "folder" && kind !== "label")
             return
         openKey = key
         for (let at = 0; at < count; ++at)
@@ -61,7 +61,7 @@ ListModel {
 
     function favouriteAction(row: int): string {
         const entry = get(row)
-        if (!entry || entry.kind === "account" || entry.kind === "loading")
+        if (!entry || ["account", "loading", "heading", "label"].includes(entry.kind))
             return ""
         // The three every user has stay.
         if (["all", "flagged", "all-drafts"].includes(entry.target))
@@ -90,7 +90,7 @@ ListModel {
 
     function nextRow(row: int, step: int): int {
         for (let at = row + step; at >= 0 && at < count; at += step) {
-            if (get(at).kind !== "loading")
+            if (get(at).kind !== "loading" && get(at).kind !== "heading")
                 return at
         }
         return -1
@@ -113,7 +113,7 @@ ListModel {
                  provider: node.provider ?? "", depth: node.depth ?? 0, count: shownCount,
                  countUnread: shownCount.length > 0 && !(node.total ?? false),
                  expandable: kind !== "favourite" && (node.expandable ?? false), expanded: open,
-                 needsSignIn: node.needsSignIn ?? false, current: false,
+                 needsSignIn: node.needsSignIn ?? false, current: false, colour: node.colour ?? "",
                  spokenName: (node.name ?? "Getting the folders") + (shownCount ? ", " + shownCount
                              + (node.total ? "" : " unread") : "") }
     }
@@ -181,6 +181,16 @@ ListModel {
         else if (!waiting)
             rows.push({ key: "home-inbox", path: "personal", account: "a2", kind: "folder", name: "Inbox", count: "3" },
                       { key: "home-sent", path: "personal", account: "a2", kind: "folder", name: "Sent Items" })
+        // Gmail's labels are under its folders.
+        if (state === "labels") {
+            const label = (key, name, colour, more) => rows.push(Object.assign(
+                { key: key, path: "personal", account: "a2", kind: "label", name: name, colour: colour }, more ?? {}))
+            rows.find(node => node.key === "personal").expanded = true
+            rows.push({ key: "labels", path: "personal", account: "a2", kind: "heading", name: "Labels" })
+            label("family", "Family", "green", { count: "2" })
+            label("travel", "Travel", "blue")
+            label("norway", "Norway", "", { path: "personal/travel", depth: 1 })
+        }
         tree = rows
         favourites = waiting ? [] : ["all", "flagged", "all-drafts"]
         openKey = waiting ? "" : "inbox"

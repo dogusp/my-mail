@@ -21,7 +21,9 @@ use my_mail_model::{
 };
 use tokio::io::AsyncReadExt as _;
 
-use super::super::adding::{AddingState, ClientProblem, GoogleProblem, LeftOut, TypedPassword};
+use super::super::adding::{
+    AddingState, ClientProblem, GoogleProblem, Leaving, LeftOut, TypedPassword,
+};
 use super::super::failure::{error_details, with_time};
 use super::super::portal::BrowserError;
 use super::super::ports::{Browser, Records, Vault};
@@ -43,6 +45,12 @@ pub(super) struct Own {
     client: Option<GoogleClient>,
     /// The account that signs in again.
     account: Option<AccountId>,
+    /// That account has an app password, and is to get this client in its place ([`super::own_client`]).
+    replaces_password: bool,
+    /// The servers of the user's own that may leave that account.
+    pub(super) agreed: Leaving,
+    /// Those of the question that is shown.
+    pub(super) asked: Option<Leaving>,
     /// The page asks for every permission again, also for those that were left unticked.
     asks_again: bool,
     /// What the page asks for beside what every account is asked for.
@@ -61,8 +69,31 @@ struct Page {
 }
 
 impl Own {
+    /// The client for an account that has an app password, with the sign-in when there is one already.
+    pub(super) fn instead_of_password(
+        account: AccountId,
+        agreed: Leaving,
+        there: Option<(GoogleClient, Option<SignedIn>)>,
+    ) -> Self {
+        let (client, signed_in) = there.map_or((None, None), |(client, signed_in)| {
+            (Some(client), signed_in.map(Box::new))
+        });
+        Self {
+            client,
+            account: Some(account),
+            replaces_password: true,
+            agreed,
+            signed_in,
+            ..Self::default()
+        }
+    }
+
     pub(super) const fn account(&self) -> Option<AccountId> {
         self.account
+    }
+
+    pub(super) const fn is_signed_in(&self) -> bool {
+        self.signed_in.is_some()
     }
 }
 
@@ -226,7 +257,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         };
         let state = AddingState::ClientReady {
             client_id: client.id().to_owned(),
-            account: self.google_account(adding),
+            // One with an app password signs in at Google for the first time.
+            account: self
+                .google_account(adding)
+                .filter(|_| !adding.own.replaces_password),
         };
         adding.card = Card::ClientReady;
         self.adding_state(state);
@@ -282,6 +316,11 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
 
     /// "Continue" once the keyring is open.
     pub(super) fn keyring_open(&mut self, adding: &mut Adding) {
+        if adding.own.replaces_password {
+            // The client was given, and the user is signed in: what is missing is the app password.
+            self.at_google(adding);
+            return;
+        }
         let account = adding.own.account.and_then(|id| self.visible(id));
         match account.map(|account| account.identity.clone()) {
             Some(identity) => self.load_client(adding, identity),
@@ -480,6 +519,18 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             return;
         };
         let identity = Identity::Google(subject);
+        if let (Some(id), true) = (adding.own.account, adding.own.replaces_password) {
+            let own = OwnClient {
+                identity,
+                client,
+                signed_in,
+            };
+            self.google_done_for_password(&mut adding, id, own, mailbox);
+            if self.visible(id).is_some() {
+                self.flow = Flow::Adding(Box::new(adding));
+            }
+            return;
+        }
         let address = signed_in.account.address.clone().unwrap_or(mailbox);
         let own = OwnClient {
             identity,
@@ -520,15 +571,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
 
     /// The account that has this mailbox with an app password already: another address was typed than the one that signed in.
     fn with_app_password(&self, address: &EmailAddress) -> Option<crate::AccountSummary> {
-        self.accounts
-            .iter()
-            .filter(|account| !account.removal_pending)
-            .filter(|account| {
-                account
-                    .address
-                    .as_str()
-                    .eq_ignore_ascii_case(address.as_str())
-            })
+        self.visible_at(address)
             .map(|account| self.summary(account))
             .find(|account| account.provider() == Some(Provider::Google))
     }

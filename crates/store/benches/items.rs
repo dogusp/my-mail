@@ -24,8 +24,8 @@ use my_mail_model::{
     RepeatOn, RepeatRule, Repeats, StoredEvent, Telling, Timestamp, Told,
 };
 use my_mail_store::{
-    CalendarPage, Counted, ItemCall, ItemOutcome, ItemsAdded, MonthSpan, NewItemChange, Store,
-    ToCount, ViewSpan, WindowWish,
+    CalendarPage, Counted, EventSearch, ItemCall, ItemOutcome, ItemsAdded, MonthSpan,
+    NewItemChange, Store, ToCount, ViewSpan, WindowWish,
 };
 
 const EVENTS: i64 = 50_000;
@@ -167,6 +167,7 @@ fn calendar(number: i64) -> CalendarRecord {
             name: format!("Calendar {number}"),
             colour: None,
             is_main: number < 2,
+            is_own: true,
             rights: CalendarRights::default(),
         },
         keeps_colour: false,
@@ -372,7 +373,14 @@ async fn find_all(store: &Store) {
         for _ in 0..5 {
             timed(
                 &mut times,
-                store.find_events(words.to_owned(), moment(300 * DAY), 50),
+                store.search_events(EventSearch {
+                    text: words.to_owned(),
+                    calendar: None,
+                    span: span(0, 700),
+                    now: moment(300 * DAY),
+                    today: Day::from_epoch_days(300).unwrap(),
+                    most: 50,
+                }),
             )
             .await
             .unwrap();
@@ -406,6 +414,7 @@ async fn change(store: &Store, calendars: &[CalendarId]) {
                     title: Some("Another title".to_owned()),
                     ..EventWish::default()
                 }),
+                loses: Box::default(),
             },
             telling: Telling::Nobody,
             at: moment(5),
@@ -520,6 +529,7 @@ async fn large(store: &Store, calendar: CalendarId) {
                 work: EventWork::Change {
                     seen,
                     wish: Box::new(wish),
+                    loses: Box::default(),
                 },
                 telling: Telling::Nobody,
                 at: moment(5),

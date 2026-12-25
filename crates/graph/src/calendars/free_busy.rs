@@ -13,10 +13,10 @@
 //!
 //! What is known of others is what they or their organisation let be seen: often only that they are busy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use my_mail_model::EmailAddress;
+use my_mail_model::{EmailAddress, address_key};
 use serde_json::{Value, json};
 
 use super::draft::Invitee;
@@ -162,15 +162,11 @@ impl<T: AccessTokens> GraphClient<T> {
         if length >= MAX_DAYS * 86_400_000 {
             return Err(GraphError::InvalidInput("free times of more than 61 days"));
         }
-        let mut wanted: Vec<&EmailAddress> = Vec::new();
-        for person in people {
-            if !wanted
-                .iter()
-                .any(|known| same(known.as_str(), person.as_str()))
-            {
-                wanted.push(person);
-            }
-        }
+        let mut asked = HashSet::new();
+        let wanted: Vec<&EmailAddress> = people
+            .iter()
+            .filter(|person| asked.insert(address_key(person.as_str())))
+            .collect();
         let mut known: HashMap<String, FreeBusy> = HashMap::new();
         for people in wanted.chunks(MAX_SCHEDULES) {
             let addresses: Vec<&str> = people.iter().map(|person| person.as_str()).collect();
@@ -188,13 +184,13 @@ impl<T: AccessTokens> GraphClient<T> {
                 .answer(&call, |answer| parse_schedules(answer, span))
                 .await?;
             for answer in answers.into_iter().flatten() {
-                known.insert(answer.address.as_str().to_lowercase(), answer);
+                known.insert(address_key(answer.address.as_str()), answer);
             }
         }
         Ok(people
             .iter()
             .map(|person| {
-                let found = known.get(&person.as_str().to_lowercase());
+                let found = known.get(&address_key(person.as_str()));
                 FreeBusy {
                     address: person.clone(),
                     busy: found.and_then(|found| found.busy.clone()),
@@ -254,10 +250,6 @@ impl MeetingWish {
             "maxCandidates": self.most.clamp(1, MAX_SUGGESTIONS),
         }))
     }
-}
-
-fn same(one: &str, other: &str) -> bool {
-    one.eq_ignore_ascii_case(other)
 }
 
 fn timed(value: &Value) -> Option<TimeSpan> {

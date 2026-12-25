@@ -202,9 +202,11 @@ FocusScope {
                     picker.dates.moveMonth(-1)
                 else if (event.key === Qt.Key_PageDown)
                     picker.dates.moveMonth(1)
-                else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
-                    picker.confirmed()
-                else
+                else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                    // Held, it may be the one that opened this.
+                    if (!event.isAutoRepeat)
+                        picker.confirmed()
+                } else
                     return
                 event.accepted = true
                 grid.focusReason = Qt.TabFocusReason

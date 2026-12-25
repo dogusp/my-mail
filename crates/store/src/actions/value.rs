@@ -1,7 +1,7 @@
 //! The parts of a message a user can change, their values, and how those are written in the
 //! database.
 
-use my_mail_model::{CategoryName, Classification, Day, FlagDates, FlagStatus, Marks};
+use my_mail_model::{CategoryName, Classification, Day, FlagDates, FlagStatus, Marks, Places};
 use serde::{Deserialize, Serialize};
 
 use super::labels::Labels;
@@ -179,6 +179,9 @@ pub(crate) enum Value {
     Place {
         /// Our id of the folder; `None` when the server has it in one not known here.
         folder: Option<i64>,
+        /// The [places](Places::bits) it goes back into, where the folder that shows them doesn't say all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        places: Option<u8>,
     },
     Snooze {
         until: Option<i64>,
@@ -213,6 +216,7 @@ impl Value {
     pub(crate) fn place(folder: i64) -> Self {
         Self::Place {
             folder: Some(folder),
+            places: None,
         }
     }
 
@@ -252,10 +256,10 @@ impl State {
             Value::Flag(flag) => self.flag = *flag,
             Value::Focus(focus) => self.focus = *focus,
             Value::Categories(delta) => self.categories = delta.applied_to(&self.categories),
-            Value::Place { folder } => {
+            Value::Place { folder, places } => {
                 self.folder = *folder;
                 if let (Some(labels), Some(folder)) = (self.labels, folder)
-                    && let Some(moved) = labels.moved_into(*folder)
+                    && let Some(moved) = labels.placed(*folder, *places)
                 {
                     self.folder = moved.folder().or(Some(*folder));
                     self.labels = Some(moved);
@@ -272,10 +276,10 @@ impl State {
             Value::Flag(flag) => self.flag == *flag,
             Value::Focus(focus) => self.focus == *focus,
             Value::Categories(delta) => delta.against(&self.categories).is_empty(),
-            Value::Place { folder } => {
+            Value::Place { folder, places } => {
                 let moved = self
                     .labels
-                    .and_then(|labels| Some((labels, labels.moved_into((*folder)?)?)));
+                    .and_then(|labels| Some((labels, labels.placed((*folder)?, *places)?)));
                 match moved {
                     Some((labels, moved)) => self.folder.is_some() && labels == moved,
                     None => self.folder == *folder,
@@ -332,6 +336,20 @@ impl State {
         self.labels = other.labels;
     }
 
+    /// What brings it back to where it is now, after it was `moved`.
+    pub(crate) fn way_back(&self, moved: &Self) -> Value {
+        let places = match (self.labels, moved.labels) {
+            (Some(now), Some(then)) => Some(now.places)
+                .filter(|places| places.are_lost_by(then.places))
+                .map(Places::bits),
+            _ => None,
+        };
+        Value::Place {
+            folder: self.folder,
+            places,
+        }
+    }
+
     /// The value `field` has. For categories, nothing: they change by name.
     pub(crate) fn get(&self, field: Field) -> Value {
         match field {
@@ -340,6 +358,7 @@ impl State {
             Field::Focus => Value::Focus(self.focus),
             Field::Place => Value::Place {
                 folder: self.folder,
+                places: None,
             },
             Field::Categories => Value::Categories(Delta::default()),
             Field::Snooze => Value::Snooze {
@@ -403,7 +422,14 @@ mod tests {
                 add: names(&["a\"b", "ü"]),
                 remove: names(&["c"]),
             }),
-            Value::Place { folder: None },
+            Value::Place {
+                folder: None,
+                places: None,
+            },
+            Value::Place {
+                folder: Some(3),
+                places: Some(5),
+            },
             Value::Snooze {
                 until: Some(1),
                 stands: None,

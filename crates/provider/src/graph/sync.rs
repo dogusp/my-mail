@@ -174,7 +174,7 @@ fn last_word(changes: Vec<store::FolderChange>) -> Vec<store::FolderChange> {
         store::FolderChange::Upsert(folder) | store::FolderChange::UpsertAt(folder, _) => {
             folder.server_id.clone()
         }
-        store::FolderChange::Remove(id) => id.clone(),
+        store::FolderChange::Remove(id) | store::FolderChange::BecameLabel(id, _) => id.clone(),
     };
     let last: HashMap<ServerId, usize> = changes
         .iter()

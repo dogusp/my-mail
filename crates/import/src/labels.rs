@@ -415,6 +415,8 @@ pub fn split(value: &str) -> Vec<String> {
 pub(crate) struct Sense {
     /// The label that is its folder, by its place.
     pub(crate) folder: Option<usize>,
+    /// The others that are folders, by their places.
+    others: Vec<usize>,
     pub(crate) state: State,
     set: Set,
     /// What is not certain, by its place.
@@ -436,16 +438,21 @@ pub(crate) fn understand(labels: &[String], answers: &Labels) -> Sense {
             .map(|means| means.map(|(means, _)| means))
             .enumerate()
     };
+    let folders =
+        || known().filter(|(_, means)| !matches!(means, Some(Unread | Starred | Nothing)));
     let folder = known()
         .find(|(_, means)| matches!(means, Some(Deleted | Junk)))
-        .or_else(|| known().find(|(_, means)| !matches!(means, Some(Unread | Starred | Nothing))));
+        .or_else(|| folders().next())
+        .map(|(index, _)| index);
+    let others = folders().map(|(index, _)| index);
     let unsure = all.iter().enumerate().filter_map(|(index, own)| match own {
         None => (!is_sure).then_some((index, None)),
         Some((means, false)) => Some((index, Some(*means))),
         Some((_, true)) => None,
     });
     Sense {
-        folder: folder.map(|(index, _)| index),
+        folder,
+        others: others.filter(|index| Some(*index) != folder).collect(),
         state: State {
             is_read: !has(Unread),
             is_flagged: has(Starred),
@@ -458,6 +465,14 @@ pub(crate) fn understand(labels: &[String], answers: &Labels) -> Sense {
 }
 
 impl Sense {
+    /// The labels that are folders too, beside the one it is filed under.
+    pub(crate) fn others<'a>(&self, labels: &'a [String]) -> impl Iterator<Item = &'a String> {
+        let others = labels.iter().enumerate();
+        others
+            .filter(|(index, _)| self.others.contains(index))
+            .map(|(_, label)| label)
+    }
+
     /// What the folder of a label of this message is used for.
     pub(crate) fn role(&self, label: &str, answers: &Labels) -> Option<Role> {
         role_of(means(label, self.set, answers)?.0)

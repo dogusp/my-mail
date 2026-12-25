@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use my_mail_model::FolderName;
-use my_mail_pst::{Contents, Folder, FolderId, Loss, MessageId, Role};
+use my_mail_pst::{Contents, Folder, FolderId, ItemKind, Loss, MessageId, Role};
 
 use crate::error::Lie;
 use crate::protocol::{Answer, Entry, NotRead, NotWritten};
@@ -327,9 +327,53 @@ impl Task for Content {
     }
 }
 
+/// An appointment or a contact. What comes is what comes of a message, but for its end; and nothing in it is changed later.
+#[derive(Default)]
+pub struct Thing {
+    content: Content,
+    kind: Option<ItemKind>,
+}
+
+impl Task for Thing {
+    type Done = Result<(ItemKind, Whole), NotWritten>;
+
+    fn answer(&mut self, answer: Answer) -> Result<(), Lie> {
+        match answer {
+            Answer::ItemWritten {
+                kind: kind @ (ItemKind::Calendar | ItemKind::Contact),
+                size,
+            } => {
+                self.content.answer(Answer::Written {
+                    date: None,
+                    is_read: false,
+                    is_draft: false,
+                    has_made_number: false,
+                    size,
+                })?;
+                self.kind = Some(kind);
+                Ok(())
+            }
+            Answer::Losses(_) | Answer::NotWritten(_) => self.content.answer(answer),
+            _ => Err(Lie::OutOfPlace),
+        }
+    }
+
+    fn content(&mut self, bytes: usize) -> Result<(), Lie> {
+        self.content.content(bytes)
+    }
+
+    fn done(self) -> Result<Self::Done, Lie> {
+        Ok(match (self.content.done()?, self.kind) {
+            (Ok(whole), Some(kind)) => Ok((kind, whole)),
+            (Err(error), _) => Err(error),
+            (Ok(_), None) => return Err(Lie::NoAnswer),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use my_mail_pst::{FolderKind, ItemKind, LeftOut, LossKind};
+    use my_mail_pst::{FolderKind, LeftOut, LossKind};
     use proptest::prelude::*;
 
     use super::*;
@@ -585,6 +629,47 @@ mod tests {
         );
         assert!(matches!(content.done(), Ok(Err(NotWritten::TooLarge))));
         assert_eq!(message(10).done().err(), Some(Lie::NoAnswer));
+    }
+
+    #[test]
+    fn an_item_is_one_of_two_kinds_and_is_never_changed() {
+        let ended = |kind, size| Answer::ItemWritten { kind, size };
+        let thing = |bytes| {
+            let mut thing = Thing::default();
+            assert_eq!(thing.content(bytes), Ok(()));
+            thing
+        };
+        for kind in [ItemKind::Calendar, ItemKind::Contact] {
+            let mut item = thing(10);
+            assert_eq!(item.answer(losses(2, 5)), Ok(()));
+            assert_eq!(item.content(1), Err(Lie::OutOfPlace));
+            assert_eq!(item.answer(ended(kind, 9)), Err(Lie::Size));
+            assert_eq!(item.answer(ended(kind, 10)), Ok(()));
+            assert_eq!(item.answer(ended(kind, 10)), Err(Lie::OutOfPlace));
+            let done = item.done().ok().and_then(Result::ok);
+            let done = done.map(|(kind, whole)| (kind, whole.size, whole.losses.len()));
+            assert_eq!(done, Some((kind, 10, 2)));
+        }
+        for wrong in [
+            ended(ItemKind::Mail, 10),
+            ended(ItemKind::Other, 10),
+            written(10),
+            patch(0, 10, 1),
+            Answer::Ready,
+        ] {
+            assert_eq!(thing(10).answer(wrong), Err(Lie::OutOfPlace));
+        }
+        assert_eq!(
+            message(10).answer(ended(ItemKind::Contact, 10)),
+            Err(Lie::OutOfPlace)
+        );
+        let mut item = thing(10);
+        assert_eq!(
+            item.answer(Answer::NotWritten(NotWritten::TooLarge)),
+            Ok(())
+        );
+        assert!(matches!(item.done(), Ok(Err(NotWritten::TooLarge))));
+        assert_eq!(thing(10).done().err(), Some(Lie::NoAnswer));
     }
 
     #[test]

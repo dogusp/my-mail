@@ -318,7 +318,13 @@ async fn one_the_search_does_not_find_in_a_new_numbering_is_not_gone() {
     assert_eq!(said, StillThere::CannotTell);
     fake.trick("HEADER Message-ID", behind());
     let said = mailbox.remove_draft(&old).await.unwrap();
-    assert_eq!(said, OldDraft::NotOurs);
+    assert_eq!(said, OldDraft::Unseen);
+    let said = mailbox.remove_draft(&old).await.unwrap();
+    assert_eq!(
+        said,
+        OldDraft::Removed,
+        "it is found when the search is not behind any more"
+    );
 }
 // shadow: end
 

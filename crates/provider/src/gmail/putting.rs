@@ -7,10 +7,18 @@
 //! - **Gmail says only about how large a message is**, so one that is found by its name is always read whole.
 //! - **The search can be behind.** That nothing is found proves nothing.
 //! - **An id never means another message**, so one that was told is not doubted later.
+//! - **An id that was told can be an older message's.** Google does not say what `insert` does with a message that is there already, so
+//!   a message counts as new only when the history says that it was added after the moment before
+//!   (<https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.history/list>).
+//! - **Gmail puts `SENT` itself on what the user wrote**
+//!   (<https://developers.google.com/workspace/gmail/api/guides/labels>), so that is no doing of theirs.
+
+use std::collections::HashSet;
+use std::time::Duration;
 
 use my_mail_gmail::{
-    GmailError, Insertion, LabelEdit, LabelId, ListQuery, MAX_INSERT_BYTES, Marked, Message,
-    MessageFile, MessageId, PageToken, SystemLabel,
+    GmailError, HistoryEvent, HistoryId, Insertion, LabelEdit, LabelId, ListQuery,
+    MAX_INSERT_BYTES, Marked, Message, MessageFile, MessageId, PageToken, SystemLabel, ThreadId,
 };
 use my_mail_model::{FolderName, InternetId, Place, ServerId};
 
@@ -19,7 +27,7 @@ use super::{GmailMailbox, NAME, is_of_one_item, map, message_id};
 use crate::error::{ErrorKind, ProviderError};
 use crate::putting::{
     FolderMade, Found, Hashed, Known, KnownPage, Look, Nowhere, OldMessage, Permission, PutEnd,
-    PutFacts, PutFolder, PutLoss, PutRefusal, Removed, missing, same_second,
+    PutFacts, PutFolder, PutLoss, PutRefusal, Removed, answers_from, missing, same_second,
 };
 use crate::reading::DownloadError;
 
@@ -29,6 +37,11 @@ const AT_ONCE: usize = 100;
 const MOST_ALIKE: usize = 20;
 /// How much more than ours a message can have and still be read to the end.
 const ADDED: u64 = 64 * 1024;
+/// How often the history is asked for a message that was just put in, and how long is waited in between.
+const HISTORY_TRIES: u32 = 2;
+const HISTORY_WAIT: Duration = Duration::from_secs(1);
+/// The most pages of it: more means that so much else came at the same time that nobody waits for it.
+const HISTORY_PAGES: usize = 5;
 /// What stands between the levels of a label's name.
 const SEPARATOR: char = '/';
 
@@ -120,6 +133,32 @@ fn losses(message: &Message, labels: &Labels, wanted: &OldMessage<'_>) -> Vec<Pu
     losses
 }
 
+/// Whether the user did something with this message of an import since it came in. A label nobody knows is taken for theirs.
+fn is_the_users(
+    message: &Message,
+    labels: &Labels,
+    aim: &Aim,
+    given: &OldMessage<'_>,
+    answered: &HashSet<ThreadId>,
+) -> bool {
+    let names = given.labels.iter();
+    let own: Vec<LabelId> = names.flat_map(|name| labels.named(name)).collect();
+    let is_new = |label: &LabelId| {
+        *aim != Aim::Label(label.clone())
+            && match label.system() {
+                Some(SystemLabel::Inbox) => true,
+                Some(SystemLabel::Starred) => !given.flagged,
+                Some(_) => false,
+                None => !own.contains(label) && (labels.has(label) || !labels.knows(label)),
+            }
+    };
+    message.labels.iter().any(is_new)
+        || message
+            .thread_id
+            .as_ref()
+            .is_some_and(|thread| answered.contains(thread))
+}
+
 impl GmailMailbox {
     pub(crate) async fn may_put(&self) -> Result<Permission, ProviderError> {
         let Err(error) = self.client.profile().await else {
@@ -141,6 +180,7 @@ impl GmailMailbox {
             separator: Some(SEPARATOR),
             senders,
             search_lags: true,
+            names_messages: true,
             can_delete: false,
             keeps_labels: true,
             date_from_header: true,
@@ -273,12 +313,17 @@ impl GmailMailbox {
         }
         let mut how = Insertion::default();
         how.labels = self.labels_to_put(&aim, &message).await?;
+        let before = self.client.profile().await?.history_id;
         let done = self
             .client
             .insert_file(file, message.size, &how, &|_| {})
             .await;
         let error = match done {
-            Ok(put) => return Ok(PutEnd::Put(put.id.as_str().parse().ok())),
+            Ok(put) => {
+                let is_new = self.came_after(before, &put.id).await;
+                let id = put.id.as_str().parse().ok();
+                return Ok(PutEnd::Put(id.filter(|_| is_new)));
+            }
             Err(error) => error,
         };
         let why = match &error {
@@ -300,6 +345,58 @@ impl GmailMailbox {
             _ => return Err(error.into()),
         };
         Ok(PutEnd::Refused(why, Some(error.to_string())))
+    }
+
+    /// Whether the history says that this message was added to the mailbox after `before`. That the history is silent, or cannot be
+    /// asked, is no.
+    async fn came_after(&self, before: HistoryId, id: &MessageId) -> bool {
+        for tries in 0..HISTORY_TRIES {
+            if tries > 0 {
+                tokio::time::sleep(HISTORY_WAIT).await;
+            }
+            match self.was_added(before, id).await {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "whether a message is new is not known");
+                    return false;
+                }
+            }
+        }
+        tracing::debug!("a message that was put in is not said to be new");
+        false
+    }
+
+    async fn was_added(&self, before: HistoryId, id: &MessageId) -> Result<bool, GmailError> {
+        let mut next: Option<PageToken> = None;
+        for _ in 0..HISTORY_PAGES {
+            let page = self.client.history_page(before, next.as_ref()).await?;
+            let mut events = page.records.iter().flat_map(|record| &record.events);
+            if events
+                .any(|event| matches!(event, HistoryEvent::Added { id: added, .. } if added == id))
+            {
+                return Ok(true);
+            }
+            next = page.next;
+            if next.is_none() {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    /// The conversations the user sent something in since these messages came in.
+    async fn answered(
+        &self,
+        messages: &[(ServerId, OldMessage<'_>)],
+    ) -> Result<HashSet<ThreadId>, ProviderError> {
+        let sent = ListQuery::labelled(SystemLabel::Sent.id());
+        let sent = match answers_from(messages) {
+            Some(from) => sent.received_after(from),
+            None => sent,
+        };
+        let sent = self.client.all_messages(&sent).await?;
+        Ok(sent.into_iter().filter_map(|one| one.thread_id).collect())
     }
 
     pub(crate) async fn find_old(
@@ -481,9 +578,15 @@ impl GmailMailbox {
         for part in messages.chunks(AT_ONCE) {
             let ids: Vec<Option<MessageId>> = part.iter().map(|(id, _)| message_id(id)).collect();
             let asked: Vec<MessageId> = ids.iter().flatten().cloned().collect();
-            // Right before: the user may have put one somewhere else.
-            let found = match self.summaries(&asked).await {
-                Ok(found) => found,
+            // Right before: the user may have put one somewhere else, or done something with it.
+            let seen = async {
+                let answered = self.answered(part).await?;
+                let found = self.summaries(&asked).await?;
+                let labels = self.labels_of(found.iter().flatten().flatten()).await?;
+                Ok::<_, ProviderError>((found, labels, answered))
+            };
+            let (found, labels, answered) = match seen.await {
+                Ok(seen) => seen,
                 Err(error) if said.is_empty() => return Err(error),
                 Err(error) => {
                     tracing::debug!(%error, "not all of an import could be removed");
@@ -494,18 +597,24 @@ impl GmailMailbox {
             let mut found = found.into_iter();
             let first = said.len();
             let mut to_go = Vec::new();
-            for id in ids {
+            for (id, (_, given)) in ids.into_iter().zip(part) {
                 let Some(id) = id else {
                     said.push(Removed::Left);
                     continue;
                 };
                 said.push(match found.next() {
+                    Some(Ok(Some(message)))
+                        if aim.has(&message)
+                            && is_the_users(&message, &labels, &aim, given, &answered) =>
+                    {
+                        Removed::Changed
+                    }
                     Some(Ok(Some(message))) if aim.has(&message) => {
                         to_go.push((said.len(), id));
                         Removed::Failed
                     }
                     Some(Ok(Some(message))) if message.has(SystemLabel::Trash) => Removed::Gone,
-                    Some(Ok(Some(_))) => Removed::Left,
+                    Some(Ok(Some(_))) => Removed::Moved,
                     Some(Ok(None)) => Removed::Gone,
                     Some(Err(_)) | None => Removed::Failed,
                 });

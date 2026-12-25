@@ -482,3 +482,39 @@ async fn a_file_is_put_in_a_piece_at_a_time() {
     assert!(matches!(error, GmailError::Source(_)), "{error}");
     assert_eq!(gmail.messages().len(), before);
 }
+
+#[tokio::test]
+async fn a_draft_is_deleted_for_good_when_it_is_the_one_last_seen() {
+    let (gmail, client) = mailbox().await;
+    let draft = client
+        .create_draft(letter("1"), None, &quiet)
+        .await
+        .unwrap();
+    let there = client
+        .update_draft(&draft, letter("2"), &quiet)
+        .await
+        .unwrap();
+    // Somebody else wrote it anew: it is not the one that was to go.
+    let error = client.delete_draft(&draft).await.unwrap_err();
+    assert!(matches!(error, GmailError::DraftChanged));
+    assert_eq!(count(&gmail, "DELETE"), 0);
+    assert_eq!(gmail.drafts().len(), 1);
+    // The answer is lost. That it is gone when it is asked for again is no error.
+    gmail.fail("DELETE drafts", 1, Fault::LostAnswer);
+    let error = client.delete_draft(&there).await.unwrap_err();
+    assert!(matches!(error, GmailError::Network(_)), "{error}");
+    assert_eq!((gmail.drafts(), gmail.messages().len()), (vec![], 0));
+    let is_by_this = client.delete_draft(&there).await.unwrap();
+    assert!(!is_by_this, "somebody else may have sent it");
+    // Anything else is one.
+    let draft = client
+        .create_draft(letter("3"), None, &quiet)
+        .await
+        .unwrap();
+    gmail.fail("DELETE drafts", 1, Fault::status(403, "forbidden"));
+    let error = client.delete_draft(&draft).await.unwrap_err();
+    assert_ne!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(gmail.drafts().len(), 1);
+    assert!(client.delete_draft(&draft).await.unwrap());
+    assert_eq!(gmail.drafts().len(), 0);
+}

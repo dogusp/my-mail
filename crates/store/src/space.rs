@@ -50,6 +50,8 @@ impl Store {
                 "SELECT a.id, (SELECT coalesce(sum(c.size), 0) FROM contents c WHERE c.hash IN (
                      SELECT b.content FROM message_bodies b JOIN messages m ON m.id = b.message_id
                          WHERE m.account_id = a.id
+                     UNION SELECT s.content FROM message_sources s JOIN messages m ON m.id = s.message_id
+                         WHERE m.account_id = a.id
                      UNION SELECT p.content FROM message_attachments p
                          JOIN messages m ON m.id = p.message_id
                          WHERE m.account_id = a.id AND p.content IS NOT NULL))

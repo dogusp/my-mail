@@ -4,7 +4,7 @@ import MyMail
 
 // A text button (DESIGN §3.3 `tx`): 32 tall, no fill or outline, 14/500 text in `accent`. Under
 // the pointer it gets the `hover` overlay and its text turns `accentHover`. `tone` gives the
-// muted (Back) or soft (Details) look or stands on a chosen row (`accentOn`), `strong` the 600 weight of a toast's action, and
+// muted (Back) or soft (Details) look stands on a chosen row (`accentOn`) or removes something for good (`negative`), `strong` the 600 weight of a toast's action, and
 // `iconName` a leading glyph (a 14 px chevron for Back, 12 px for Details). A click acts without
 // taking the focus (DESIGN §4.3).
 T.Button {
@@ -14,7 +14,8 @@ T.Button {
         Accent,
         Muted,
         Soft,
-        AccentOn
+        AccentOn,
+        Negative
     }
 
     property int tone: TextButton.Accent
@@ -32,6 +33,7 @@ T.Button {
                                      : tone === TextButton.Muted ? Theme.muted
                                      : tone === TextButton.Soft ? Theme.textSoft
                                      : tone === TextButton.AccentOn ? Theme.accentOn
+                                     : tone === TextButton.Negative ? (hovered || down ? Theme.negativeHover : Theme.negative)
                                      : hovered || down ? Theme.accentHover
                                      : Theme.accent
 
@@ -94,8 +96,20 @@ T.Button {
         }
     }
 
-    Keys.onReturnPressed: (event) => { control.animateClick(); event.accepted = true }
-    Keys.onEnterPressed: (event) => { control.animateClick(); event.accepted = true }
+    // As in Button: while a key is held it presses once.
+    Keys.onReturnPressed: (event) => { if (!hold.repeats(event) && !control.down) control.animateClick(); event.accepted = true }
+    Keys.onEnterPressed: (event) => { if (!hold.repeats(event) && !control.down) control.animateClick(); event.accepted = true }
+    Keys.onSpacePressed: (event) => { event.accepted = hold.repeats(event) }
+    Keys.onReleased: (event) => { event.accepted = event.isAutoRepeat && event.key === Qt.Key_Space }
+
+    readonly property KeyHold hold: KeyHold {}
+
+    // Gives it the keyboard where the user didn't go there and it sends, deletes, answers or confirms: the second press of a quick pair
+    // does nothing (DESIGN §4.3).
+    function takeKeys(reason: int) {
+        hold.rest()
+        forceActiveFocus(reason)
+    }
 
     Accessible.role: Accessible.Button
     Accessible.name: text

@@ -13,23 +13,24 @@ mod graph;
 mod world;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use my_mail_model::{
-    AccountId, AppRegistration, CalendarCall, CalendarId, CalendarWork, DisplayName, EventCall,
-    EventDraft, EventId, EventSeen, EventTime, EventWish, EventWork, IdentityKey, Kept, MoveCall,
-    MoveStart, NewAccount, NewItemKey, OccurrenceKey, OccurrenceTime, RemoteId, RepeatEnd,
-    RepeatOn, RepeatRule, Telling, Timestamp, Weekday,
+    AccountId, AppRegistration, CalendarCall, CalendarId, CalendarWork, DisplayName, DraftId,
+    EventCall, EventDraft, EventId, EventSeen, EventTime, EventWish, EventWork, IdentityKey, Kept,
+    MoveCall, MoveStart, NewAccount, NewItemKey, OccurrenceKey, OccurrenceTime, RemoteId,
+    RepeatEnd, RepeatOn, RepeatRule, Telling, Timestamp, Told, Weekday,
 };
 use my_mail_provider::calendar::Span;
 use my_mail_store::{
-    CHANGED_ELSEWHERE, ItemCall, ItemEnd, ItemState, ItemsAdded, NewItemChange, OpenEvent, Store,
-    ViewRow, ViewSpan, WaitingItem, Waits,
+    CHANGED_ELSEWHERE, ItemCall, ItemEnd, ItemOutcome, ItemState, ItemsAdded, NewItemChange,
+    NewMeetingOrder, OpenEvent, Store, ViewRow, ViewSpan, WaitingItem, Waits,
 };
 use my_mail_sync::{
-    Activity, Backoff, CalendarConfig, CalendarEngine, CalendarNotice, CalendarParts, Connectivity,
-    LOSES_SOMETHING, OtherAccounts,
+    Activity, Afterwards, Backoff, CalendarConfig, CalendarEngine, CalendarNotice, CalendarParts,
+    Connectivity, GuestMails, HeldBack, LOSES_SOMETHING, OtherAccounts, Writing, Written,
 };
 use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
@@ -58,6 +59,59 @@ impl OtherAccounts<GraphTokens, GoogleTokens> for Others {
 
     fn changed(&self, account: AccountId) {
         self.changed.lock().unwrap().push(account);
+    }
+}
+
+/// Writes a mail for every change that needs one: what is in it is the core's.
+#[derive(Default)]
+struct Letters {
+    /// What it was asked to write about.
+    asked: Mutex<Vec<Afterwards>>,
+    queued: Mutex<Vec<DraftId>>,
+    /// It cannot write any.
+    is_broken: AtomicBool,
+    /// It writes for an account nobody has.
+    is_for_nobody: AtomicBool,
+    /// So many people have no mail address.
+    no_address: AtomicUsize,
+    /// These get no mail by itself.
+    held: Mutex<Option<HeldBack>>,
+}
+
+impl GuestMails for Letters {
+    fn write<'a>(
+        &'a self,
+        account: AccountId,
+        after: &'a Afterwards,
+        _: &'a ItemOutcome,
+    ) -> Writing<'a> {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push(after.clone());
+            let account = if self.is_for_nobody.load(Ordering::SeqCst) {
+                AccountId::random()
+            } else {
+                account
+            };
+            let mail = NewMeetingOrder {
+                account,
+                key: "a letter".to_owned(),
+                fields: "{}".to_owned(),
+                order: "a mail".to_owned(),
+                reply: None,
+                state: "queued:0".to_owned(),
+                queued_at: at("2027-03-01T08:00:00Z"),
+            };
+            let written = Written {
+                mails: vec![mail],
+                no_address: self.no_address.load(Ordering::SeqCst),
+                held: self.held.lock().unwrap().clone(),
+            };
+            (!self.is_broken.load(Ordering::SeqCst)).then_some(written)
+        })
+    }
+
+    fn queued(&self, mails: Vec<DraftId>) {
+        self.queued.lock().unwrap().extend(mails);
     }
 }
 
@@ -114,6 +168,7 @@ struct Bench {
     world: Arc<World>,
     account: AccountId,
     others: Arc<Others>,
+    letters: Arc<Letters>,
     network: watch::Sender<Connectivity>,
     config: CalendarConfig,
     look: Option<Span>,
@@ -161,6 +216,7 @@ impl Bench {
             world,
             account,
             others: Arc::default(),
+            letters: Arc::default(),
             network: watch::Sender::new(Connectivity::Unknown),
             config: config(),
             look: None,
@@ -179,6 +235,7 @@ impl Bench {
             account: self.account,
             calendars: self.world.client.clone(),
             others: Arc::<Others>::clone(&self.others),
+            mails: Arc::<Letters>::clone(&self.letters),
             store: self.home.store.clone(),
             network: self.network.subscribe(),
             notices: self.sender.clone(),
@@ -396,6 +453,7 @@ impl Bench {
                 occurrence: None,
             },
             wish: Box::new(wish),
+            loses: Box::default(),
         };
         self.does(self.call(work), open.kept, Duration::ZERO).await;
     }
@@ -748,6 +806,189 @@ async fn nothing_is_made_twice() {
     }
 }
 
+fn with_ben(title: &str) -> EventWish {
+    EventWish {
+        people: Some(vec![my_mail_model::Invitee {
+            address: world::BEN.parse().unwrap(),
+            name: "Ben".to_owned(),
+            kind: my_mail_model::AttendeeKind::Required,
+        }]),
+        ..titled(title)
+    }
+}
+
+impl Bench {
+    /// The user invites Ben to something new.
+    async fn invites(&self) {
+        let ItemCall::Event(call) = self.call(EventWork::Create {
+            key: new_key(),
+            draft: Box::new(EventDraft {
+                time: hour(3, 16, 13),
+                says: with_ben("Design review"),
+            }),
+        }) else {
+            unreachable!()
+        };
+        let telling = Telling::People;
+        let call = ItemCall::Event(EventCall { telling, ..call });
+        self.does(call, None, Duration::ZERO).await;
+    }
+
+    /// The mails to guests that are in the outbox.
+    async fn letters(&self) -> Vec<DraftId> {
+        let rows = self.store().drafts().await.unwrap();
+        let mails = rows.iter().filter(|row| row.meeting.is_some());
+        mails.map(|row| row.id).collect()
+    }
+
+    async fn left(&self) -> Vec<Afterwards> {
+        let notices = self.store().item_notices().await.unwrap();
+        let read = notices
+            .iter()
+            .map(|one| Afterwards::from_stored(&one.what).unwrap());
+        read.collect()
+    }
+}
+
+/// Where the server tells nobody, one mail goes into the outbox together with the change, and nothing is left to ask. Where it does,
+/// there is none.
+#[tokio::test]
+async fn guests_the_server_does_not_tell_get_a_mail() {
+    for world in World::all().await {
+        let is_plain = world.name == "a plain server";
+        let mut bench = Bench::ready(world).await;
+        bench.invites().await;
+        bench.ends(ItemEnd::Over).await;
+        let mails = bench.letters().await;
+        assert_eq!(mails.len(), usize::from(is_plain), "{}", bench.world.name);
+        assert_eq!(*bench.letters.queued.lock().unwrap(), mails);
+        assert_eq!(bench.left().await, []);
+        let asked = bench.letters.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), usize::from(is_plain));
+        if let Some(after) = asked.first() {
+            assert_eq!(after.told, Told::ByMail);
+            assert_eq!(after.me[0], format!("mailto:{}", bench.world.me));
+        }
+        // What only the user sees is no news.
+        bench.changes("Design review", titled("Review")).await;
+        bench.ends(ItemEnd::Over).await;
+        assert_eq!(bench.letters().await, mails, "it was to tell nobody");
+    }
+}
+
+/// The answer to any of the requests is lost, and my-mail is closed: after the next start Ben gets one mail, and no second one.
+#[tokio::test]
+async fn a_guest_gets_one_mail_whatever_is_cut_off() {
+    for after in 0..5 {
+        let mut bench = Bench::ready(World::dav(false).await).await;
+        bench.world.cut_after(after, Mishap::LostAnswer);
+        bench.invites().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        bench.stop().await;
+        bench.world.recover();
+        bench.start();
+        bench.is_all_sent().await;
+        assert_eq!(bench.letters().await.len(), 1, "after {after}");
+        assert_eq!(bench.world.count(), 1);
+        bench.stop().await;
+        bench.start();
+        bench.is_current().await;
+        assert_eq!(bench.letters().await.len(), 1);
+    }
+}
+
+/// Whom no mail can reach is still to be said, also after a start; the others get theirs, once.
+#[tokio::test]
+async fn guests_without_an_address_are_left_to_say() {
+    let mut bench = Bench::ready(World::dav(false).await).await;
+    bench.letters.no_address.store(2, Ordering::SeqCst);
+    bench.invites().await;
+    bench.ends(ItemEnd::Over).await;
+    assert_eq!(bench.letters().await.len(), 1);
+    bench.stop().await;
+    bench.start();
+    bench.is_current().await;
+    let left = bench.left().await;
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].no_address, &left[0].told), (2, &Told::Nobody));
+    assert_eq!(bench.letters().await.len(), 1);
+    bench.stop().await;
+}
+
+/// The others get theirs, and whoever the user always encrypts to is still to be said after a start: nothing goes to them.
+#[tokio::test]
+async fn whoever_a_mail_is_held_back_from_is_left_to_ask_about() {
+    let mut bench = Bench::ready(World::dav(false).await).await;
+    let held = HeldBack {
+        here: vec![my_mail_model::Mailbox {
+            name: my_mail_model::DisplayName::new("Mateo Silva"),
+            address: my_mail_model::ClaimedAddress::new("mateo@example.org"),
+        }],
+        there: Vec::new(),
+        is_certain: true,
+    };
+    *bench.letters.held.lock().unwrap() = Some(held.clone());
+    bench.letters.no_address.store(2, Ordering::SeqCst);
+    bench.invites().await;
+    bench.ends(ItemEnd::Over).await;
+    assert_eq!(bench.letters().await.len(), 1);
+    bench.stop().await;
+    bench.start();
+    bench.is_current().await;
+    // Each has its own end: whoever has no address is no question.
+    let left = bench.left().await;
+    assert_eq!(left.len(), 2);
+    assert_eq!((left[0].no_address, &left[0].held), (2, &None));
+    assert_eq!((left[1].no_address, &left[1].held), (0, &Some(held)));
+    assert_eq!(left[1].me[0], format!("mailto:{}", bench.world.me));
+    assert_eq!(bench.letters().await.len(), 1);
+    bench.stop().await;
+}
+
+/// The outcome cannot be stored for a while: neither can the mail, and then both are there once.
+#[tokio::test]
+async fn a_mail_waits_until_the_outcome_is_stored() {
+    let mut bench = Bench::ready(World::dav(false).await).await;
+    bench.home.sql(
+        "CREATE TRIGGER broken BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+    );
+    bench.invites().await;
+    let is_storage = |notice: &CalendarNotice| {
+        matches!(notice, CalendarNotice::Status(status) if matches!(status.activity,
+            Activity::Problem { kind: my_mail_sync::ProblemKind::Storage, .. }))
+    };
+    bench.hears("trouble with the store", is_storage).await;
+    assert_eq!(bench.waiting().await.len(), 1);
+    assert_eq!(bench.letters().await, []);
+    assert_eq!(*bench.letters.queued.lock().unwrap(), []);
+    let writes = bench.world.writes();
+    bench.home.sql("DROP TRIGGER broken;");
+    bench.ends(ItemEnd::Over).await;
+    let mails = bench.letters().await;
+    assert_eq!(mails.len(), 1);
+    assert_eq!(*bench.letters.queued.lock().unwrap(), mails);
+    assert_eq!(bench.world.writes(), writes, "it was made before");
+}
+
+/// The change is made though nobody can write the mail, and the user is to hear that nobody was told.
+#[tokio::test]
+async fn what_cannot_be_written_is_left_to_say() {
+    for is_for_nobody in [false, true] {
+        let mut bench = Bench::ready(World::dav(false).await).await;
+        let letters = &bench.letters;
+        letters.is_broken.store(!is_for_nobody, Ordering::SeqCst);
+        letters.is_for_nobody.store(is_for_nobody, Ordering::SeqCst);
+        bench.invites().await;
+        bench.ends(ItemEnd::Over).await;
+        assert_eq!(bench.letters().await, []);
+        assert_eq!(*bench.letters.queued.lock().unwrap(), []);
+        let left = bench.left().await;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].told, Told::ByMail);
+        assert_eq!(bench.world.count(), 1);
+    }
+}
+
 /// The answer to any of its requests is lost, and then my-mail is closed. After the start the change is asked for as one that may
 /// have been done.
 async fn cut_off(which: usize, after: usize, is_event: bool) {
@@ -972,6 +1213,7 @@ async fn what_stops_with_another_change_is_told_too() {
                 occurrence: None,
             },
             wish: Box::new(titled("Mine too")),
+            loses: Box::default(),
         };
         bench
             .does(bench.call(work), open.kept, Duration::ZERO)
@@ -1002,6 +1244,7 @@ async fn what_cannot_be_compared_is_read_and_asked_about() {
                 occurrence: None,
             },
             wish: Box::new(titled("Mine")),
+            loses: Box::default(),
         };
         let unreadable = Some(Kept::new("not what was kept".to_owned()));
         bench
@@ -1369,6 +1612,7 @@ async fn a_move_waits_as_long_as_the_other_server_asks() {
         to,
         key: new_key(),
         telling: Telling::Nobody,
+        called_off: None,
         at: at("2027-03-01T08:00:00Z"),
     });
     here.does(call, Some(plan.kept), Duration::ZERO).await;
@@ -1467,7 +1711,11 @@ impl Bench {
             occurrence: one,
         };
         let wish = Box::new(wish);
-        let work = EventWork::Change { seen, wish };
+        let work = EventWork::Change {
+            seen,
+            wish,
+            loses: Box::default(),
+        };
         self.does(self.call(work), kept, undo).await;
     }
 
@@ -1587,6 +1835,76 @@ async fn two_computers_change_one_series() {
 
 // ----- What was planned for an event that is another one now -----
 
+/// Ben was invited to the later part, and the old series can't be ended: he gets one cancellation, and no second invitation by another try.
+#[tokio::test]
+async fn a_cut_that_was_taken_back_is_not_tried_again() {
+    let mut bench = Bench::ready(World::microsoft().await).await;
+    let telling = |call: ItemCall| {
+        let ItemCall::Event(call) = call else {
+            unreachable!("it is about an event")
+        };
+        ItemCall::Event(EventCall {
+            telling: Telling::People,
+            ..call
+        })
+    };
+    let says = EventWish {
+        repeats: weekly("Stand-up").repeats,
+        ..with_ben("Stand-up")
+    };
+    let time = hour(3, 15, 9);
+    let work = EventWork::Create {
+        key: new_key(),
+        draft: Box::new(EventDraft { time, says }),
+    };
+    bench
+        .does(telling(bench.call(work)), None, Duration::ZERO)
+        .await;
+    bench.ends(ItemEnd::Over).await;
+    bench.is_current().await;
+    bench.is_counted().await;
+    let (_, open) = bench.open("Stand-up").await;
+    let kept = open.kept.unwrap();
+    let cut = key(3, 22, 9);
+    let wish = titled("Later");
+    let client = bench.world.client.clone();
+    let plan = client.plan_cut(&bench.world.calendar, &kept, cut, Some(&wish));
+    let my_mail_model::CutStart::Cut(plan) = plan.await.unwrap() else {
+        panic!("nothing to cut")
+    };
+    let old = format!("/events/{}", open.event.id.as_str());
+    let trouble = graph::Trouble::Refused(403, "ErrorAccessDenied");
+    let mut mailbox = bench.world.graph().mailbox();
+    mailbox.write_fails(&old, 99, trouble);
+    drop(mailbox);
+    let work = EventWork::Cut {
+        seen: EventSeen {
+            id: open.event.id,
+            occurrence: Some(cut),
+        },
+        wish: Box::new(wish),
+        key: new_key(),
+    };
+    bench
+        .does(telling(bench.call(work)), Some(plan.kept), Duration::ZERO)
+        .await;
+    bench.ends(ItemEnd::Failed).await;
+    let waiting = bench.waiting().await;
+    assert_eq!(waiting[0].state, ItemState::Failed);
+    let problem = waiting[0].problem.as_deref().unwrap();
+    assert_eq!(
+        my_mail_sync::WhyNot::of(problem),
+        my_mail_sync::WhyNot::NotAllowed
+    );
+    tokio::time::sleep(bench.config.changes_every * 3).await;
+    assert_eq!(bench.world.count(), 1);
+    let mut mailbox = bench.world.graph().mailbox();
+    let mails = mailbox.calendar().mails.iter();
+    let later = mails.filter(|mail| mail.subject == "Later");
+    let kinds: Vec<&str> = later.map(|mail| mail.kind.as_str()).collect();
+    assert_eq!(kinds, ["invitation", "cancellation"]);
+}
+
 /// Between the plan and its turn the user's own change of a later occurrence goes out, which a cut loses at Microsoft: that is
 /// asked about, and nothing is cut.
 async fn cuts_what_would_be_lost(undo: Duration) {
@@ -1682,6 +2000,7 @@ async fn moved_after(change: EventWish) -> (Bench, Bench) {
         to,
         key: new_key(),
         telling: Telling::Nobody,
+        called_off: None,
         at: at("2027-03-01T08:00:00Z"),
     });
     here.does(call, Some(plan.kept), Duration::ZERO).await;
@@ -1758,6 +2077,7 @@ async fn a_move_waits_for_the_other_account() {
         to,
         key: new_key(),
         telling: Telling::Nobody,
+        called_off: None,
         at: at("2027-03-01T08:00:00Z"),
     });
     // Another change does not wait for it, and both are there when it starts.
@@ -1830,6 +2150,7 @@ async fn a_move_leaves_a_busy_server_alone() {
         to,
         key: new_key(),
         telling: Telling::Nobody,
+        called_off: None,
         at: at("2027-03-01T08:00:00Z"),
     });
     here.does(call, Some(plan.kept), Duration::ZERO).await;
@@ -1964,16 +2285,24 @@ async fn a_colleagues_calendar_goes_only_when_it_is_really_gone() {
         let answer = wiremock::ResponseTemplate::new(status).set_body_json(body);
         bench.world.graph().mailbox().fail("/users/", times, answer);
     };
-    // They no longer let the user in, or a rule of the company's does not just now: that is told, and what was read stays.
+    // They no longer let the user in, or a rule of the company's does not just now: that is told of this calendar, and what was
+    // read stays.
     refuse(&bench, 403, "ErrorAccessDenied", 5);
+    bench.heard.clear();
     bench.engine().refresh();
-    let is_told = |notice: &CalendarNotice| {
-        matches!(notice, CalendarNotice::Status(status) if matches!(status.activity,
-            Activity::Problem { kind: my_mail_sync::ProblemKind::AccessDenied, .. }))
-    };
+    let theirs = bench.store().calendars().await.unwrap();
+    let theirs = theirs.iter().find(|one| one.is_opened).unwrap().id;
+    let is_told = |notice: &CalendarNotice| *notice == CalendarNotice::Closed(vec![theirs]);
     bench.hears("no access", is_told).await;
-    bench.is_current().await;
     bench.shows(&["03-16 13:00 Their day"]).await;
+    // It is tried again by itself, and told once.
+    let is_open = |notice: &CalendarNotice| *notice == CalendarNotice::Closed(Vec::new());
+    bench.hears("access again", is_open).await;
+    let told = bench.heard.iter().filter(|one| is_told(one)).count();
+    assert_eq!(told, 1);
+    // The account has no trouble because of it.
+    let is_trouble = |notice: &CalendarNotice| matches!(notice, CalendarNotice::Status(status) if matches!(status.activity, Activity::Problem { .. }));
+    assert!(!bench.heard.iter().any(is_trouble), "{:?}", bench.heard);
     // Once is not believed.
     refuse(&bench, 404, "ErrorItemNotFound", 1);
     let later = serde_json::json!({"subject": "Their evening", "start": time(17), "end": time(18)});
@@ -1988,6 +2317,36 @@ async fn a_colleagues_calendar_goes_only_when_it_is_really_gone() {
     bench.has_calendar(world::LENA, false).await;
     bench.shows(&[]).await;
     assert_eq!(bench.remotes().await.len(), 1);
+}
+
+/// One that is taken out of the list while it can't be read is not spoken of any more.
+#[tokio::test]
+async fn a_closed_calendar_that_leaves_the_list_is_told_no_more() {
+    let world = World::microsoft().await;
+    let who = world::LENA.parse().unwrap();
+    world
+        .graph()
+        .mailbox()
+        .calendar()
+        .add_colleague(world::LENA, false);
+    let my_mail_provider::calendar::Opened::Calendar(record) =
+        world.client.open(&who).await.unwrap()
+    else {
+        panic!("not shared")
+    };
+    let of = format!("c-of-{}", world::LENA);
+    let mut bench = Bench::ready(world).await;
+    let opened = bench.store().open_calendar(bench.account, *record).await;
+    let opened = opened.unwrap();
+    bench.world.graph().mailbox().calendar().closed.insert(of);
+    bench.engine().refresh();
+    let is_told = |notice: &CalendarNotice| *notice == CalendarNotice::Closed(vec![opened]);
+    bench.hears("no access", is_told).await;
+    assert!(bench.store().close_calendar(opened).await.unwrap());
+    bench.engine().look(None);
+    let is_none = |notice: &CalendarNotice| *notice == CalendarNotice::Closed(Vec::new());
+    bench.hears("nothing about it", is_none).await;
+    bench.stop().await;
 }
 
 impl World {
@@ -2245,4 +2604,179 @@ async fn a_large_calendar() {
     // Without a line to wait for it ends.
     drop(server.stdin.take());
     assert!(server.wait().unwrap().success());
+}
+
+/// The user was told that a whole series loses nothing, and then a meeting of it is changed: by them, or by somebody else.
+#[tokio::test]
+async fn a_whole_series_that_would_lose_something_now_is_asked_about() {
+    for is_own_change in [true, false] {
+        let mut bench = Bench::ready(World::microsoft().await).await;
+        bench
+            .creates(hour(3, 15, 9), weekly("Stand-up"), Duration::ZERO)
+            .await;
+        bench.ends(ItemEnd::Over).await;
+        bench.is_current().await;
+        bench.is_counted().await;
+        bench.stop().await;
+        let (_, open) = bench.open("Stand-up").await;
+        let one = Some(key(3, 29, 9));
+        if is_own_change {
+            bench.series_change(one, titled("Only this")).await;
+        }
+        let later = EventWish {
+            time: Some(hour(3, 15, 10)),
+            ..EventWish::default()
+        };
+        bench.series_change(None, later.clone()).await;
+        if !is_own_change {
+            let id = format!("{}_2027-03-29", open.event.id.as_str());
+            let words = serde_json::json!({"subject": "Only this"});
+            let fake = bench.world.graph();
+            fake.mailbox().calendar().change_elsewhere(&id, &words);
+        }
+        bench.catches_up();
+        bench.start();
+        if is_own_change {
+            bench.ends(ItemEnd::Over).await;
+        }
+        bench.ends(ItemEnd::Question).await;
+        let waiting = bench.waiting().await;
+        assert_eq!(waiting.len(), 1, "own {is_own_change}");
+        assert_eq!(waiting[0].problem.as_deref(), Some(LOSES_SOMETHING));
+        let writes = bench.world.writes();
+        tokio::time::sleep(bench.config.changes_every * 3).await;
+        assert_eq!(bench.world.writes(), writes, "nothing goes on by itself");
+
+        // The user is shown what goes, and agrees.
+        let kept = bench.store().item_kept(waiting[0].id).await.unwrap();
+        let kept = kept.unwrap();
+        let client = bench.world.client.clone();
+        let start = client.plan_whole(&bench.world.calendar, &kept, &later);
+        let my_mail_model::WholeStart::Ready(losses) = start.await.unwrap() else {
+            panic!("own {is_own_change}: another series")
+        };
+        assert_eq!(losses.changed.len(), 1);
+        let ItemCall::Event(mut call) = waiting[0].call.clone() else {
+            panic!("a change")
+        };
+        let EventWork::Change { loses, .. } = &mut call.work else {
+            panic!("a change")
+        };
+        **loses = losses;
+        let call = ItemCall::Event(call);
+        let changed = bench
+            .store()
+            .replace_item_change(waiting[0].id, call, Some(kept));
+        assert!(changed.await.unwrap());
+        bench.engine().changed();
+        bench.ends(ItemEnd::Over).await;
+        let whole = [
+            "03-15 10:00 Stand-up",
+            "03-22 10:00 Stand-up",
+            "03-29 10:00 Stand-up",
+        ];
+        bench.shows(&whole).await;
+        bench.stop().await;
+    }
+}
+
+/// A file the store has a copy of, for an event that is being written.
+async fn copied(bench: &Bench) -> my_mail_model::NewEventFile {
+    let store = bench.store().clone();
+    let copied = store
+        .copy_for_draft(&mut &b"plan"[..], 100, &|| true)
+        .unwrap();
+    let file = my_mail_model::NewEventFile {
+        copy: copied.stored().to_owned(),
+        name: "Plan.pdf".to_owned(),
+        size: copied.size(),
+        sha256: copied.sha256().unwrap(),
+    };
+    let row = my_mail_store::EventDraftRow {
+        id: None,
+        account: bench.account,
+        calendar: Some(bench.calendar().await),
+        event: None,
+        is_change: false,
+        fields: "{}".to_owned(),
+        time: OccurrenceTime::Timed(spring().from, spring().until),
+        files: vec![file.copy.clone()],
+        changed_at: spring().from,
+    };
+    store
+        .keep_event_draft_with(row, vec![copied])
+        .await
+        .unwrap();
+    file
+}
+
+fn with(file: &my_mail_model::NewEventFile) -> EventWish {
+    EventWish {
+        files: Some(my_mail_model::FilesWish {
+            add: vec![file.clone()],
+            ..my_mail_model::FilesWish::default()
+        }),
+        ..titled("Site visit")
+    }
+}
+
+/// Its file is refused, and taking the new event back too. That is tried a few times, and then nobody says that nothing was made.
+#[tokio::test]
+async fn an_event_that_could_not_be_taken_back_may_be_there() {
+    let mut bench = Bench::ready(World::microsoft().await).await;
+    let file = copied(&bench).await;
+    for (part, status, code) in [
+        ("/attachments", 400, "ErrorInvalidArgument"),
+        ("DELETE", 403, "ErrorAccessDenied"),
+    ] {
+        let trouble = graph::Trouble::Refused(status, code);
+        let mut mailbox = bench.world.graph().mailbox();
+        mailbox.write_fails(part, 99, trouble);
+    }
+    bench
+        .creates(hour(3, 16, 13), with(&file), Duration::ZERO)
+        .await;
+    bench.ends(ItemEnd::Failed).await;
+    let waiting = bench.waiting().await;
+    assert_eq!(waiting[0].state, ItemState::Failed);
+    let problem = waiting[0].problem.as_deref().unwrap();
+    assert_eq!(
+        my_mail_sync::WhyNot::of(problem),
+        my_mail_sync::WhyNot::NotSeen
+    );
+    assert_eq!(bench.world.count(), 1, "made once, and still there");
+    let tries = bench.world.graph().mailbox().wrote("DELETE");
+    assert_eq!(tries, usize::try_from(my_mail_store::MOST_TRIES).unwrap());
+}
+
+/// The store knows where a copy is, and the server has the file before the change is over.
+#[tokio::test]
+async fn a_file_goes_along_with_the_event() {
+    let mut bench = Bench::ready(World::microsoft().await).await;
+    let file = copied(&bench).await;
+    bench
+        .creates(hour(3, 16, 13), with(&file), Duration::ZERO)
+        .await;
+    bench.is_all_sent().await;
+    let files = || {
+        let mut mailbox = bench.world.graph().mailbox();
+        let book = mailbox.calendar();
+        let id = book.event_named("c-main", "Site visit");
+        id.map(|id| book.files_on(&id))
+    };
+    assert_eq!(files().unwrap(), ["Plan.pdf"]);
+
+    // One the store does not have ends the change before anything is sent.
+    let lost = my_mail_model::NewEventFile {
+        copy: "never made".to_owned(),
+        ..file
+    };
+    bench.changes("Site visit", with(&lost)).await;
+    bench.ends(ItemEnd::Failed).await;
+    let waiting = bench.waiting().await;
+    let problem = waiting[0].problem.as_deref().unwrap();
+    assert_eq!(
+        my_mail_sync::WhyNot::of(problem),
+        my_mail_sync::WhyNot::FileGone
+    );
 }

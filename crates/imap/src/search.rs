@@ -6,6 +6,7 @@ use crate::capability::Feature;
 use crate::command::Command;
 use crate::connection::{Connection, FolderRef, Incoming, keep_nothing};
 use crate::error::ImapError;
+use crate::gmail::GmailLabel;
 use crate::response::{Keyword, Untagged, write_day};
 use crate::scan::{MAX_SET, MOST_PAGES, PLACES_AT_ONCE, Until};
 use crate::uids::{Uid, UidSet};
@@ -50,6 +51,10 @@ pub enum Term {
     Uids(UidSet),
     /// Gmail's own search language (`has:attachment`), on Gmail only.
     Gmail(String),
+    /// Has this label, on Gmail only.
+    Label(GmailLabel),
+    /// The message Gmail calls so ([`GmailData::message_id`](crate::GmailData::message_id)), on Gmail only.
+    GmailMessage(u64),
 }
 
 /// `Debug` shows which kind of condition it is, never what is looked for.
@@ -71,6 +76,8 @@ impl std::fmt::Debug for Term {
             Self::Larger(_) => "Larger",
             Self::Uids(_) => "Uids",
             Self::Gmail(_) => "Gmail",
+            Self::Label(_) => "Label",
+            Self::GmailMessage(_) => "GmailMessage",
         })
     }
 }
@@ -96,6 +103,14 @@ pub struct Query {
 }
 
 impl Term {
+    /// Whether only Gmail knows it.
+    const fn is_gmails(&self) -> bool {
+        matches!(
+            self,
+            Self::Gmail(_) | Self::Label(_) | Self::GmailMessage(_)
+        )
+    }
+
     fn text(&self) -> Option<&str> {
         match self {
             Self::Anywhere(text)
@@ -129,6 +144,10 @@ impl Term {
             }
             Self::Keyword(keyword) => return Ok(command.word("KEYWORD").word(keyword.as_str())),
             Self::Larger(size) => return Ok(command.word("LARGER").word(size.to_string())),
+            Self::Label(label) => return label.search(command),
+            Self::GmailMessage(id) => {
+                return Ok(command.word("X-GM-MSGID").word(id.to_string()));
+            }
             Self::Uids(uids) if uids.is_empty() => {
                 return Err(ImapError::InvalidInput("a search in no messages"));
             }
@@ -182,7 +201,7 @@ impl Connection {
     /// # Errors
     ///
     /// [`ImapError::InvalidInput`] for a search that cannot be asked, [`ImapError::Unsupported`] for
-    /// Gmail's language elsewhere, [`ImapError::Refused`] when the server cannot search for such
+    /// what only Gmail knows elsewhere, [`ImapError::Refused`] when the server cannot search for such
     /// text (`BADCHARSET`), [`ImapError::Renumbered`], or the connection's own errors.
     pub async fn search(
         &mut self,
@@ -192,7 +211,7 @@ impl Connection {
         if query.terms().count() > MOST_TERMS {
             return Err(ImapError::InvalidInput("a search with too many conditions"));
         }
-        if !self.can(Feature::Gmail) && query.terms().any(|term| matches!(term, Term::Gmail(_))) {
+        if !self.can(Feature::Gmail) && query.terms().any(Term::is_gmails) {
             return Err(ImapError::Unsupported(Feature::Gmail));
         }
         let exists = self.at(folder).await?.exists;

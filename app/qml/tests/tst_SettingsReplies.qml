@@ -401,6 +401,30 @@ TestCase {
         Editor.held = ""
     }
 
+    // "My contacts" leads to them (DESIGN §3.22).
+    function test_the_contacts_are_one_press_away() {
+        const h = make("between")
+        h.replies.selectText(1)
+        const link = find(h, "showContacts")
+        verify(!link.visible, "it is about anyone")
+        h.replies.audience = 1
+        verify(link.visible)
+        // The word the place has everywhere.
+        compare(link.text, "Contacts")
+        const asked = createTemporaryObject(askedComponent, testCase, { target: h.dialog })
+        tabTo(find(h, "replyAudience"))
+        keyClick(Qt.Key_Tab)
+        verify(link.visualFocus)
+        keyClick(Qt.Key_Space)
+        compare(asked.count, 1)
+    }
+
+    Component {
+        id: askedComponent
+
+        SignalSpy { signalName: "contactsRequested" }
+    }
+
     function test_a_failed_save() {
         const h = make("refused")
         const notice = find(h, "repliesNotice")
@@ -455,10 +479,11 @@ TestCase {
         window.width = data.width
         const h = make("between")
         h.replies.selectText(1)
+        h.replies.audience = 1
         h.replies.canDiscard = true
         const page = h.dialog.page
         verify(waitForPolish(testCase.Window.window))
-        for (const name of ["fromDay", "fromTime", "untilTime", "zoneButton", "replyAudience", "copyOtherText", "replyEditor",
+        for (const name of ["fromDay", "fromTime", "untilTime", "zoneButton", "replyAudience", "showContacts", "copyOtherText", "replyEditor",
                             "replySave", "replyFoot"]) {
             const control = find(h, name)
             const left = control.mapToItem(page, 0, 0).x

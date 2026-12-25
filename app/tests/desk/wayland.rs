@@ -239,21 +239,30 @@ impl Keyboard {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    /// Presses the main button at a place of the output.
-    pub(crate) fn click(&mut self, (x, y): (i32, i32)) {
-        const LEFT: u32 = 0x110;
+    /// Moves the pointer to a place of the output.
+    pub(crate) fn point(&mut self, (x, y): (i32, i32)) {
         // wl_fixed has 8 bits after the point.
         let mut place = (x * 256).to_ne_bytes().to_vec();
         place.extend((y * 256).to_ne_bytes());
-        // org_kde_kwin_fake_input.pointer_motion_absolute, then button.
+        // org_kde_kwin_fake_input.pointer_motion_absolute.
         self.ask(INPUT, 9, &place);
         std::thread::sleep(Duration::from_millis(50));
-        for pressed in [1_u32, 0] {
-            let mut body = LEFT.to_ne_bytes().to_vec();
-            body.extend(pressed.to_ne_bytes());
-            self.ask(INPUT, 2, &body);
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    }
+
+    /// Presses the main button, or lets it go.
+    pub(crate) fn button(&mut self, is_down: bool) {
+        const LEFT: u32 = 0x110;
+        let mut body = LEFT.to_ne_bytes().to_vec();
+        body.extend(u32::from(is_down).to_ne_bytes());
+        self.ask(INPUT, 2, &body);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    /// Presses the main button at a place of the output.
+    pub(crate) fn click(&mut self, place: (i32, i32)) {
+        self.point(place);
+        self.button(true);
+        self.button(false);
     }
 }
 

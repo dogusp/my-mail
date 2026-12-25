@@ -74,6 +74,8 @@ struct State {
     /// Sync tokens from before are too old.
     oldest: u64,
     token: String,
+    /// The access tokens of the made-up Gmail's sign-in count, too.
+    knows_gmail: bool,
     scopes: Vec<String>,
     calendars: BTreeMap<String, Kept>,
     settings: Vec<Value>,
@@ -156,6 +158,7 @@ impl FakeGoogle {
             now: 100,
             oldest: 0,
             token: "made-up-access-1".to_owned(),
+            knows_gmail: false,
             scopes: ["calendar", "contacts", "directory.readonly"]
                 .map(str::to_owned)
                 .to_vec(),
@@ -203,9 +206,19 @@ impl FakeGoogle {
         ServiceConfig::contacts().at(self.at(PEOPLE))
     }
 
+    /// Where its calendar and its contacts are.
+    pub fn addresses(&self) -> [Url; 2] {
+        [self.at(CALENDAR), self.at(PEOPLE)]
+    }
+
     /// Access tokens without a sign-in.
     pub fn tokens(&self) -> FakeTokens {
         FakeTokens(Arc::clone(&self.state))
+    }
+
+    /// Lets in whoever signed in at the made-up Gmail, which has the sign-in of both.
+    pub fn know_gmail(&self) {
+        self.state().knows_gmail = true;
     }
 
     /// The user granted only these permissions (whole addresses).
@@ -500,7 +513,7 @@ fn percent_decoded(segment: &str) -> String {
 }
 
 async fn answer(
-    state: &Mutex<State>,
+    state: &Arc<Mutex<State>>,
     request: Request<hyper::body::Incoming>,
 ) -> Result<Response<Full<Bytes>>, io::Error> {
     let lost = || io::Error::other("the fake loses the connection");
@@ -522,6 +535,14 @@ async fn answer(
         Some(Fault::LostRequest) => return Err(lost()),
         Some(Fault::LostAnswer | Fault::LeftOut) => {
             let _ = lock(state).handle(&ask);
+            return Err(lost());
+        }
+        Some(Fault::Late(wait)) => {
+            let state = Arc::clone(state);
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let _ = lock(&state).handle(&ask);
+            });
             return Err(lost());
         }
         Some(Fault::Slow(wait)) => {
@@ -634,7 +655,11 @@ impl State {
     }
 
     fn handle(&mut self, ask: &Ask) -> Reply {
-        if ask.header("authorization") != format!("Bearer {}", self.token) {
+        let token = ask.header("authorization").strip_prefix("Bearer ");
+        let is_known = |token: &str| {
+            token == self.token || self.knows_gmail && token.starts_with("made-up-access-")
+        };
+        if !token.is_some_and(is_known) {
             return Reply::refused(401, "authError");
         }
         let path: Vec<&str> = ask.path.iter().map(String::as_str).collect();
@@ -707,7 +732,15 @@ impl State {
         event.clone()
     }
 
+    /// With a series go its meetings that have something of their own.
     fn cancel(&mut self, calendar: &str, id: &str) {
+        let all = self.calendars[calendar].events.iter();
+        let own = all
+            .filter(|(_, event)| event["recurringEventId"] == id && event["status"] != "cancelled");
+        let own: Vec<String> = own.map(|(own, _)| own.clone()).collect();
+        for own in own {
+            self.cancel(calendar, &own);
+        }
         self.write(calendar, id, |event| {
             let kept = ["id", "recurringEventId", "originalStartTime", "iCalUID"];
             event
@@ -1127,11 +1160,18 @@ impl State {
             return Reply::refused(403, "forbiddenForNonOrganizer");
         }
         conference(&mut change);
-        Reply::json(&self.write(calendar, id, |there| {
-            *there = event;
+        let mut now = self.write(calendar, id, |there| {
+            *there = event.clone();
             merge(there, &change);
             with_offsets(there);
-        }))
+        });
+        if is_answer {
+            // iCalendar's own number is the organiser's: whoever answers makes no other version of the meeting.
+            now["sequence"] = event["sequence"].clone();
+            let events = &mut self.calendars.get_mut(calendar).unwrap().events;
+            events.insert(id.to_owned(), now.clone());
+        }
+        Reply::json(&now)
     }
 
     // Contacts.

@@ -21,7 +21,7 @@ pub struct Button {
 /// A notification.
 #[derive(Debug, Clone, Copy)]
 pub struct Notification<'a> {
-    /// The caller's for it, never used twice in a run.
+    /// The caller's for it, never used twice in a run but for a quiet one.
     pub key: u64,
     /// The first line.
     pub title: &'a str,
@@ -29,6 +29,8 @@ pub struct Notification<'a> {
     pub body: &'a str,
     /// Its buttons, beside the click on the notification itself.
     pub buttons: &'a [Button],
+    /// It takes the place of the one with the same key, without a sound and without a banner.
+    pub is_quiet: bool,
 }
 
 /// What the user did.

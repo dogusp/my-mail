@@ -1,4 +1,4 @@
-//! Putting a file in the place of another.
+//! Putting a file in the place of another, or where no other is.
 //!
 //! On Windows a file that somebody has open can be neither moved nor replaced, and a virus scanner opens every file that
 //! was just written, for a moment. So it is tried again there, for about a second. The other systems never refuse for that.
@@ -6,6 +6,13 @@
 use std::io;
 use std::path::Path;
 use std::time::Duration;
+
+#[cfg(unix)]
+#[path = "replace/unix.rs"]
+mod new;
+#[cfg(windows)]
+#[path = "replace/windows.rs"]
+mod new;
 
 /// How long is waited between the tries: about a second in all.
 const PAUSES: [Duration; 7] = [
@@ -26,6 +33,20 @@ const PAUSES: [Duration; 7] = [
 /// When it cannot be done, on Windows also after waiting.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     while_held(to, || std::fs::rename(from, to))
+}
+
+/// Gives the file at `from` the name `to` in one step, unless something has that name. Whoever looks finds either nothing there or the
+/// whole file. It can wait as [`rename`] does.
+///
+/// A few disks cannot do both in one step, such as some that a program of the user's serves. There it is looked first, and what
+/// somebody puts there in that moment is replaced.
+///
+/// # Errors
+///
+/// [`AlreadyExists`](io::ErrorKind::AlreadyExists) when something has the name, also a folder or a link that leads nowhere; or why it
+/// cannot be done.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    while_held(to, || new::rename(from, to))
 }
 
 /// Does `replace`, which puts a file in the place of `to`, opens or removes it, and again while somebody has the file open.
@@ -123,6 +144,27 @@ mod tests {
         assert_eq!(fs::read(&old).unwrap(), b"new");
         assert!(!new.exists());
         assert!(rename(&new, &old).is_err(), "it is not there any more");
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_left_alone() {
+        let place = tempfile::tempdir().unwrap();
+        let at = |name: &str| place.path().join(name);
+        let (new, old, folder) = (at("new"), at("old"), at("folder"));
+        fs::write(&new, "new").unwrap();
+        fs::write(&old, "old").unwrap();
+        fs::create_dir(&folder).unwrap();
+        for taken in [&old, &folder] {
+            let refused = rename_new(&new, taken).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert_eq!(fs::read(&new).unwrap(), b"new");
+        rename_new(&new, &at("free")).unwrap();
+        assert_eq!(fs::read(at("free")).unwrap(), b"new");
+        assert!(!new.exists());
+        let gone = rename_new(&new, &at("other")).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
     }
 
     #[cfg(windows)]

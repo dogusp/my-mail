@@ -603,6 +603,7 @@ fn call(world: &mut World, what: What) -> ItemCall {
         What::Changed => EventWork::Change {
             seen: seen(None),
             wish: Box::new(titled()),
+            loses: Box::default(),
         },
         What::Answered => EventWork::Answer {
             seen: seen(None),
@@ -625,6 +626,7 @@ fn call(world: &mut World, what: What) -> ItemCall {
                 to: id("other"),
                 key: world.key(),
                 telling: Telling::People,
+                called_off: None,
                 at: world.tick(),
             });
         }

@@ -68,7 +68,8 @@ wiremock.workspace = true
 my-mail-system.workspace = true
 
 # The workspace's lints, but `unsafe` is refused and not forbidden: `src/keyring/system/windows_raw.rs` needs it, as Windows has
-# no other way to its Credential Manager. Nothing of it is in a build for another system.
+# no other way to its Credential Manager, and `src/keyring/system/macos_raw.rs` for one call. Nothing of either is in a build for another
+# system.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

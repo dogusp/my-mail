@@ -69,6 +69,8 @@ impl Center {
         toast.SetTag(&HSTRING::from(key.to_string()))?;
         toast.SetGroup(&HSTRING::from(GROUP))?;
         toast.SetExpiresOnReboot(true)?;
+        // One with the same tag takes the place of the earlier one.
+        toast.SetSuppressPopup(notification.is_quiet)?;
         let told = self.told.clone();
         toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
             move |_, about| {
@@ -122,7 +124,9 @@ fn document(notification: &Notification<'_>) -> Result<XmlDocument> {
     let toast = element(h!("toast"), &[(h!("launch"), "")])?;
     let visual = element(h!("visual"), &[])?;
     let binding = element(h!("binding"), &[(h!("template"), "ToastGeneric")])?;
-    for line in [notification.title, notification.body] {
+    let lines = [notification.title, notification.body];
+    // An empty line would leave a gap.
+    for line in lines.into_iter().filter(|line| !line.is_empty()) {
         let text = element(h!("text"), &[])?;
         text.AppendChild(&document.CreateTextNode(&HSTRING::from(plain(line)))?)?;
         binding.AppendChild(&text)?;
@@ -176,6 +180,7 @@ mod tests {
                 name: "archive",
                 label: "Archive",
             }],
+            is_quiet: false,
         };
         let made = document(&notification).and_then(|made| {
             let text = made.GetElementsByTagName(h!("text"))?;
@@ -187,6 +192,20 @@ mod tests {
         assert_eq!(said[0], notification.title);
         assert_eq!(said[1], "</text><action/>\nline");
         assert_eq!(actions, 1);
+    }
+
+    #[test]
+    fn a_title_alone_leaves_no_gap() {
+        let notification = Notification {
+            key: 1,
+            title: "5 more reminders",
+            body: "",
+            buttons: &[],
+            is_quiet: false,
+        };
+        let lines = document(&notification)
+            .and_then(|made| made.GetElementsByTagName(h!("text"))?.Length());
+        assert_eq!(lines.unwrap(), 1);
     }
 
     #[test]

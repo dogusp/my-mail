@@ -22,6 +22,11 @@ enum Stored {
         removed: Vec<String>,
     },
     Move(String),
+    Label {
+        name: String,
+        inbox: bool,
+        folders: Vec<String>,
+    },
     Archive,
     Delete,
     DeleteForever,
@@ -69,6 +74,15 @@ pub(crate) fn write(kind: &ActionKind) -> String {
             removed: names(removed),
         },
         ActionKind::Move { folder: name } => Stored::Move(folder(name)),
+        ActionKind::Label {
+            name,
+            inbox,
+            folders,
+        } => Stored::Label {
+            name: category(name),
+            inbox: *inbox,
+            folders: folders.iter().map(folder).collect(),
+        },
         ActionKind::Archive => Stored::Archive,
         ActionKind::Delete => Stored::Delete,
         ActionKind::DeleteForever => Stored::DeleteForever,
@@ -125,6 +139,15 @@ pub(crate) fn read(db: Db<'_>, text: &str) -> Result<ActionKind, StoreError> {
         },
         Stored::Move(name) => ActionKind::Move {
             folder: folder(name),
+        },
+        Stored::Label {
+            name,
+            inbox,
+            folders,
+        } => ActionKind::Label {
+            name: category(name)?,
+            inbox,
+            folders: folders.into_iter().map(folder).collect(),
         },
         Stored::Archive => ActionKind::Archive,
         Stored::Delete => ActionKind::Delete,
@@ -221,6 +244,16 @@ mod tests {
             },
             ActionKind::Move {
                 folder: folder.clone(),
+            },
+            ActionKind::Label {
+                name: name.clone(),
+                inbox: true,
+                folders: Vec::new(),
+            },
+            ActionKind::Label {
+                name: name.clone(),
+                inbox: false,
+                folders: vec![FolderName::new("Spam"), folder.clone()],
             },
             ActionKind::Archive,
             ActionKind::Delete,

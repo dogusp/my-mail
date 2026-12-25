@@ -123,7 +123,7 @@ else
 
   say "the desktop knows it"
   entry=/usr/share/applications/io.github.dogusp.my-mail.desktop
-  grep -q '^MimeType=x-scheme-handler/mailto;$' "$entry"
+  grep -q '^MimeType=x-scheme-handler/mailto;message/rfc822;$' "$entry"
   test -s /usr/share/metainfo/io.github.dogusp.my-mail.metainfo.xml
   test -s /usr/share/icons/hicolor/scalable/apps/io.github.dogusp.my-mail.svg
   test -x "$(command -v my-mail)"

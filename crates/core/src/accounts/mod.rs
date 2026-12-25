@@ -27,6 +27,8 @@ mod page;
 mod permission;
 pub(crate) mod portal;
 pub(crate) mod ports;
+#[cfg(feature = "test-endpoints")]
+mod test_servers;
 pub(crate) mod tokens;
 mod view;
 
@@ -39,10 +41,13 @@ use my_mail_store::{KeyStore, Store, StoreError};
 use my_mail_sync::{CalendarConfig, Connectivity};
 use tokio::sync::{mpsc, watch};
 
+#[cfg(feature = "test-endpoints")]
+pub use test_servers::{TestGoogle, TestServers};
+
 pub use adding::{
     AddingCommand, AddingState, CheckFailure, CheckStep, CheckSteps, ClientProblem, ConfirmServers,
-    FieldProblems, GoogleProblem, LeftOut, MailServerNames, PasswordCard, ServerFields, ServerName,
-    ServerTrouble, TypedPassword, TypedServers,
+    FieldProblems, GoogleProblem, Leaving, LeftOut, MailServerNames, PasswordCard, ServerFields,
+    ServerName, ServerTrouble, TypedPassword, TypedServers,
 };
 pub use beside::{Beside, BesideCommand, BesideKind, BesideProblem, BesideState};
 pub(crate) use failure::error_details;
@@ -50,7 +55,7 @@ pub use page::{AccountChange, AccountPage, PageServers};
 pub use permission::{AccountPermissions, Permission, PermissionCommand, PermissionState};
 pub use view::{
     AccountAction, AccountSummary, AccountsProblem, KeyringState, LocalProblem, ParentWindow,
-    RegistrationProblems, RemovalFacts, SignInFailure, SignInState, SignInTarget,
+    RegistrationProblems, RemovalFacts, SignInAttempt, SignInFailure, SignInState, SignInTarget,
     check_registration, initials,
 };
 
@@ -60,13 +65,19 @@ use self::tokens::{Shared, TokenService, Told};
 use crate::Settings;
 use crate::agenda;
 use crate::calendar;
+use crate::calendar::clients::CalendarClients;
+use crate::contacts;
+use crate::contacts::clients::ContactClients;
 use crate::driver::{Daily, Work};
 use crate::event::EventSink;
+use crate::export;
 use crate::facts::SystemFacts;
+use crate::import;
 use crate::keys;
 use crate::mail::clients::Clients;
 use crate::mail::{self, MailConfig};
 use crate::notify;
+use crate::protection;
 use crate::reading;
 use crate::replies;
 use crate::rules;
@@ -108,6 +119,9 @@ pub struct AccountsConfig {
     /// portal. `None` shows none, which is also the default, so that nothing but the application itself
     /// ([`AccountsConfig::system`]) ever writes on somebody's screen.
     pub notifications: Option<Bus>,
+    /// The servers a test puts in place of the real ones.
+    #[cfg(feature = "test-endpoints")]
+    pub test_servers: TestServers,
 }
 
 impl AccountsConfig {
@@ -179,6 +193,10 @@ pub enum AccountsError {
     /// The HTTP client for the identity platform could not be made (no TLS support).
     #[error("sign-in cannot work on this system")]
     Auth(#[source] AuthError),
+    /// The tests' own servers could not be used.
+    #[cfg(feature = "test-endpoints")]
+    #[error("the tests' servers cannot be used")]
+    TestServers(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// The open accounts, before the manager runs: what the command loop needs to start.
@@ -228,6 +246,8 @@ pub(crate) async fn open(
         manager::writes_lock(),
         told,
     ));
+    #[cfg(feature = "test-endpoints")]
+    config.test_servers.take_over(&shared).await?;
     let mut opened = assemble(
         store.clone(),
         Arc::clone(&shared),
@@ -243,15 +263,31 @@ pub(crate) async fn open(
     let mut hubs = Vec::new();
     if let Some(mail) = config.mail {
         let folder = store.path().parent().map(std::path::Path::to_path_buf);
-        // The keys have a file of their own. Mail goes on without them, and the page of the keys says why.
+        // The keys have a file of their own. Mail is read and written without them, and the page of the keys says why.
+        let (drafts, keys_say) = mpsc::unbounded_channel();
         let keys = keys::open(keys::Parts {
+            bus: portal.clone(),
             store: KeyStore::open(folder.unwrap_or_default()).await,
             vault: Arc::clone(&shared.vault),
             writes: Arc::clone(&shared.writes),
             holders: store.clone(),
+            drafts,
             events: events.clone(),
         });
+        let protection: Arc<dyn protection::Opens> = Arc::new(protection::Opening::new(
+            keys.keys.clone(),
+            keys::Helper::installed(),
+        ));
+        let protects: Arc<dyn protection::Protects> = match keys.keys.clone() {
+            Some(keys) => Arc::new(protection::Protecting::new(keys)),
+            // Then nobody knows to whom mail always goes encrypted.
+            None => Arc::new(protection::WithoutKeys),
+        };
         let around = Around {
+            protection,
+            protects: Some(protects),
+            key_news: keys.keys.as_ref().map(|keys| keys.store.written()),
+            keys_say: Some(keys_say),
             clients: Clients::new(mail.graph.clone(), store.clone()),
             store,
             shared,
@@ -284,6 +320,12 @@ pub(crate) async fn open(
 
 /// What every hub around the accounts' mail works with.
 struct Around {
+    protection: Arc<dyn protection::Opens>,
+    protects: Option<Arc<dyn protection::Protects>>,
+    /// Tells when something about a key was written.
+    key_news: Option<watch::Receiver<u64>>,
+    /// What the drafts are told of a key.
+    keys_say: Option<mpsc::UnboundedReceiver<keys::ForDrafts>>,
     store: Store,
     clients: Clients<TokenService<Keyring>>,
     shared: Arc<Shared<Keyring>>,
@@ -294,27 +336,63 @@ struct Around {
     events: EventSink,
 }
 
+/// Lets what reads messages tell the lists when opening one told its real subject.
+fn tell_the_lists(
+    reading: &mpsc::UnboundedSender<reading::Input>,
+    lists: mpsc::UnboundedSender<mail::Input>,
+) {
+    // Its hub was made a moment ago and listens as long as the core runs.
+    let _ = reading.send(reading::Input::Lists(lists));
+}
+
+/// Lets the calendar tell when it changed: an answer to an invitation is in the outbox once it has it, the cards say what is there, and
+/// the mails to guests whose calendar server tells nobody go the same way.
+fn tell_the_calendar(
+    calendar: &mpsc::UnboundedSender<calendar::Input>,
+    reading: &mpsc::UnboundedSender<reading::Input>,
+    writing: &mpsc::UnboundedSender<writing::Input>,
+) {
+    // As above.
+    let _ = calendar.send(calendar::Input::Mails {
+        reading: reading.clone(),
+        writing: writing.clone(),
+    });
+    let _ = calendar.send(calendar::Input::Writer(writing.clone()));
+    let hears = writing::MeetingTask::Calendar(calendar.clone());
+    let _ = writing.send(writing::Input::Meeting(hears));
+}
+
+/// What the invitations in mail are judged against.
+type Calendars = reading::Calendars<TokenService<Keyring>>;
+
 impl Around {
+    fn calendars(&self, hub: mpsc::UnboundedSender<calendar::Input>) -> Calendars {
+        let (store, clients) = (self.store.clone(), self.clients.clone());
+        let protects = self.protects.clone();
+        Calendars::new(store, clients, hub, self.settings.clone(), protects)
+    }
+
     /// Makes the hubs, notes in `opened` where their commands go, and returns them to be run.
     fn hubs(self, mail: MailConfig, notifications: Option<Bus>, opened: &mut Opened) -> Vec<Work> {
         let waited_for = watch::Sender::new(false);
         let locks = reading::Locks::default();
-        let storage = self.storage(waited_for.subscribe(), locks.clone());
+        let from_files = reading::FromFiles::default();
+        let calendar = self.calendar(mail.reading.cache_directory.clone());
+        let copies = reading::files::Copies::new(mail.reading.cache_directory.clone());
+        let calendars = self.calendars(calendar.inputs.clone());
+        let storage = self.storage(waited_for.subscribe(), locks.clone(), calendars.clone());
         let replies = self.replies();
-        let reading = self.reading(mail.reading.clone(), waited_for, locks);
+        let shared = (locks, from_files.clone(), calendars);
+        let reading = self.reading(mail.reading.clone(), waited_for, shared);
         let agenda = self.agenda();
-        let calendar = self.calendar();
+        let reminders = calendar.notes;
+        let contacts = self.contacts();
         let search = self.search();
-        let notify = notify::open(notify::Parts {
-            store: self.store.clone(),
-            settings: self.settings.clone(),
-            bus: notifications,
-            agenda: Some(agenda.inputs.clone()),
-            calendar: Some(calendar.inputs.clone()),
-            since: Timestamp::now(),
-            pace: notify::Pace::default(),
-            events: self.events.clone(),
-        });
+        let notify = self.notify(
+            notifications,
+            (&agenda.inputs, &calendar.inputs, &contacts.inputs),
+            reminders,
+        );
         let news = mail::News {
             reading: Some(reading.inputs.clone()),
             notify: Some(notify.inputs.clone()),
@@ -331,15 +409,15 @@ impl Around {
             self.network.clone(),
             self.events.clone(),
         );
-        let rules = rules::open(rules::Parts {
-            store: self.store.clone(),
-            clients: self.clients.clone(),
-            mailboxes: self.shared.mailboxes(),
-            network: self.network.clone(),
-            mail: Some(mail.inputs.clone()),
-            pace: rules::Pace::default(),
-            events: self.events.clone(),
-        });
+        tell_the_lists(&reading.inputs, mail.inputs.clone());
+        let rules = self.rules(mail.inputs.clone());
+        let import = self.import(
+            mail.inputs.clone(),
+            opened.inputs.clone(),
+            calendar.inputs.clone(),
+            contacts.inputs.clone(),
+        );
+        let export = self.export();
         let writing = writing::open(writing::Parts {
             config,
             store: self.store,
@@ -349,9 +427,21 @@ impl Around {
             settings: self.settings,
             notify: Some(notify.inputs.clone()),
             mail: mail.inputs.clone(),
+            reading: Some(reading.inputs.clone()),
+            from_files,
+            copies,
             accounts: Some(opened.inputs.downgrade()),
             events: self.events,
+            protects: self.protects,
+            opens: Some(self.protection),
+            key_news: self.key_news,
+            keys_say: self.keys_say,
         });
+        // It was made a moment ago too, and sends the answers to invitations that go by mail.
+        let _ = reading
+            .inputs
+            .send(reading::Input::Writer(writing.inputs.clone()));
+        tell_the_calendar(&calendar.inputs, &reading.inputs, &writing.inputs);
         opened.mail = Some(mail.inputs);
         opened.reading = Some(reading.inputs);
         opened.writing = Some(writing.inputs);
@@ -359,10 +449,13 @@ impl Around {
         opened.daily = Some(Daily {
             agenda: agenda.inputs,
             calendar: calendar.inputs,
+            contacts: contacts.inputs,
             notify: notify.inputs,
             storage: storage.inputs,
             replies: replies.inputs,
             rules: rules.inputs,
+            import: import.inputs,
+            export: export.inputs,
         });
         vec![
             mail.run,
@@ -371,14 +464,58 @@ impl Around {
             search.run,
             agenda.run,
             calendar.run,
+            contacts.run,
             notify.run,
             storage.run,
             replies.run,
             rules.run,
+            import.run,
+            export.run,
         ]
     }
 
-    fn storage(&self, waited_for: watch::Receiver<bool>, locks: reading::Locks) -> storage::Opened {
+    fn notify(
+        &self,
+        bus: Option<Bus>,
+        (agenda, calendar, contacts): (
+            &mpsc::UnboundedSender<agenda::Input>,
+            &mpsc::UnboundedSender<calendar::Input>,
+            &mpsc::UnboundedSender<contacts::Input>,
+        ),
+        reminders: mpsc::UnboundedReceiver<calendar::Note>,
+    ) -> notify::Opened {
+        notify::open(notify::Parts {
+            store: self.store.clone(),
+            settings: self.settings.clone(),
+            bus,
+            agenda: Some(agenda.clone()),
+            calendar: Some(calendar.clone()),
+            contacts: Some(contacts.clone()),
+            reminders: Some(reminders),
+            since: Timestamp::now(),
+            pace: notify::Pace::default(),
+            events: self.events.clone(),
+        })
+    }
+
+    fn rules(&self, mail: mpsc::UnboundedSender<mail::Input>) -> rules::Opened {
+        rules::open(rules::Parts {
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            mail: Some(mail),
+            pace: rules::Pace::default(),
+            events: self.events.clone(),
+        })
+    }
+
+    fn storage(
+        &self,
+        waited_for: watch::Receiver<bool>,
+        locks: reading::Locks,
+        calendars: Calendars,
+    ) -> storage::Opened {
         storage::open(storage::Parts {
             store: self.store.clone(),
             clients: self.clients.clone(),
@@ -387,9 +524,81 @@ impl Around {
             metered: self.metered.clone(),
             waited_for,
             locks,
+            calendars: Some(calendars),
             settings: self.settings.clone(),
             free_space: storage::free_space,
             pace: storage::Pace::default(),
+            events: self.events.clone(),
+        })
+    }
+
+    fn import(
+        &self,
+        mail: mpsc::UnboundedSender<mail::Input>,
+        accounts: mpsc::UnboundedSender<manager::Input>,
+        calendar: mpsc::UnboundedSender<calendar::Input>,
+        people: mpsc::UnboundedSender<contacts::Input>,
+    ) -> import::Opened {
+        let homes = import::RealHomes {
+            store: self.store.clone(),
+            mailboxes: self.shared.mailboxes(),
+            calendars: CalendarClients {
+                mail: self.clients.clone(),
+                store: self.store.clone(),
+            },
+            contacts: ContactClients {
+                mail: self.clients.clone(),
+                store: self.store.clone(),
+            },
+            calendar,
+            people,
+        };
+        import::open(import::Parts {
+            store: self.store.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            mail: Some(mail),
+            takers: import::RealTakers {
+                store: self.store.clone(),
+                clients: self.clients.clone(),
+                mailboxes: self.shared.mailboxes(),
+                accounts,
+            },
+            homes: Arc::new(homes),
+            files: import::files(),
+            free_space: storage::free_space,
+            pace: import::Pace::default(),
+            clock: import::Clock::REAL,
+            events: self.events.clone(),
+        })
+    }
+
+    fn export(&self) -> export::Opened {
+        export::open(export::Parts {
+            store: self.store.clone(),
+            mailboxes: self.shared.mailboxes(),
+            network: self.network.clone(),
+            sources: export::RealSources {
+                clients: self.clients.clone(),
+                mailboxes: self.shared.mailboxes(),
+            },
+            things: Arc::new(export::RealThings {
+                store: self.store.clone(),
+                mailboxes: self.shared.mailboxes(),
+                calendars: CalendarClients {
+                    mail: self.clients.clone(),
+                    store: self.store.clone(),
+                },
+                contacts: ContactClients {
+                    mail: self.clients.clone(),
+                    store: self.store.clone(),
+                },
+            }),
+            bus: self.portal.clone(),
+            documents: my_mail_system::folders::documents(),
+            zone: jiff::tz::TimeZone::system,
+            free_space: storage::free_space,
+            clock: import::Clock::REAL,
             events: self.events.clone(),
         })
     }
@@ -410,7 +619,7 @@ impl Around {
         &self,
         config: reading::ReadingConfig,
         waited_for: watch::Sender<bool>,
-        locks: reading::Locks,
+        (locks, from_files, calendars): (reading::Locks, reading::FromFiles, Calendars),
     ) -> reading::Opened {
         reading::open(reading::Parts {
             config,
@@ -422,6 +631,10 @@ impl Around {
             desktop: reading::DesktopPortal(self.portal.clone()),
             waited_for,
             locks,
+            protection: Some(Arc::clone(&self.protection)),
+            key_news: self.key_news.clone(),
+            from_files,
+            calendars: Some(calendars),
             events: self.events.clone(),
         })
     }
@@ -432,23 +645,38 @@ impl Around {
             clients: self.clients.clone(),
             mailboxes: self.shared.mailboxes(),
             network: self.network.clone(),
-            settings: self.settings.clone(),
             desktop: reading::DesktopPortal(self.portal.clone()),
             clock: agenda::clock::SystemClock::new(),
             events: self.events.clone(),
         })
     }
 
-    fn calendar(&self) -> calendar::Opened {
+    fn calendar(&self, cache: Option<PathBuf>) -> calendar::Opened {
         calendar::open(calendar::Parts {
             store: self.store.clone(),
             clients: self.clients.clone(),
             mailboxes: self.shared.mailboxes(),
             places: self.shared.places.clone(),
             network: self.network.clone(),
+            settings: self.settings.clone(),
             config: CalendarConfig::default(),
-            week: calendar::WorkWeek::default(),
-            work: calendar::WorkHours::default(),
+            cache,
+            desktop: reading::DesktopPortal(self.portal.clone()),
+            clock: agenda::clock::SystemClock::new(),
+            protects: self.protects.clone(),
+            events: self.events.clone(),
+        })
+    }
+
+    fn contacts(&self) -> contacts::OpenedHub {
+        contacts::open(contacts::Parts {
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            places: self.shared.address_books.clone(),
+            network: self.network.clone(),
+            settings: self.settings.clone(),
+            config: CalendarConfig::contacts(),
             clock: agenda::clock::SystemClock::new(),
             events: self.events.clone(),
         })

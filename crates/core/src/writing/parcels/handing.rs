@@ -1,4 +1,5 @@
-//! Sending a mail that was sealed here: one attempt, from the note that it begins to what is known of it.
+//! Sending a mail that was sealed here, through an outgoing server or at Gmail: one attempt, from the note that it begins to what is
+//! known of it.
 //!
 //! 1. It is written down that an attempt begins; then the task hands the bytes over ([`hand_over`]).
 //! 2. **The task writes one thing, the mark**: that nobody can know from now on whether the mail is out. What ended before that is
@@ -13,7 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use my_mail_compose::{AttemptId, FailureReason, OutboxItem, Outcome, State, Wait};
-use my_mail_model::{DraftId, Timestamp};
+use my_mail_model::{AccountId, DraftId, Timestamp};
+use my_mail_provider::Client;
+use my_mail_provider::gmail_post::GmailPost;
 use my_mail_provider::post::{MarkError, MessageFacts, Post};
 use my_mail_store::{CopyState, OutboxRow, ParcelEnd, ParcelRow, ParcelState, Store};
 use tokio::sync::oneshot;
@@ -21,12 +24,16 @@ use tokio::time::Instant;
 
 use super::looking::Behind;
 use super::{Job, Parcel, Pause, STORE_AGAIN, What, Work, later};
-use crate::mail::Mailbox;
+use crate::mail::{At, Mailbox};
 use crate::reading::Problem;
-use crate::writing::carrier::{Handed, Load, Pauses, hand_over};
+use crate::writing::carrier::{Handed, Load, NotHanded, Pauses, hand_over};
 use crate::writing::hub::{Hub, Report};
+use crate::writing::laying::{self, Laid, Letter, Notes};
+use crate::writing::mailing::{self, AtMicrosoft};
+use crate::writing::record::Answered;
 use crate::writing::seal::Look;
 use crate::writing::server_draft::End;
+use crate::writing::versions;
 
 /// The handing over of a sealed mail that is under way.
 pub(super) struct Handing<M> {
@@ -57,9 +64,32 @@ impl<M> Parcel<M> {
         }
     }
 
-    /// Whether a sealed part of it may be out, or is.
+    /// Whether a sealed part of it may be out, and nobody knows.
     pub(super) fn may_be_out(&self) -> bool {
-        self.row.parcels.iter().any(|one| !one.is_certainly_here())
+        let mut parcels = self.row.parcels.iter();
+        parcels.any(|one| one.state != ParcelState::Sent && !one.is_certainly_here())
+    }
+
+    /// Whether some have it, and others not yet: one who is in Bcc gets a part of his own.
+    pub(super) fn is_partly_sent(&self) -> bool {
+        let is_sent = |one: &ParcelRow| one.state == ParcelState::Sent;
+        let parcels = &self.row.parcels;
+        parcels.iter().any(is_sent) && !parcels.iter().all(is_sent)
+    }
+
+    /// Whether a part of it is certainly still to go, whatever became of the one that is in doubt.
+    pub(super) fn has_more(&self) -> bool {
+        let mut parcels = self.row.parcels.iter();
+        parcels.any(|one| one.state != ParcelState::Sent && one.is_certainly_here())
+    }
+
+    /// Those of which nobody knew are out, as it turned out.
+    pub(super) fn ends_of_doubt(&self, copy: CopyState) -> Vec<(i64, ParcelEnd)> {
+        let parcels = self.row.parcels.iter().enumerate();
+        parcels
+            .filter(|(_, one)| one.state != ParcelState::Sent && !one.is_certainly_here())
+            .map(|(place, one)| (one.id, ParcelEnd::Sent(copy_of_part(place, copy))))
+            .collect()
     }
 
     /// Whether the server ended the last conversation before it had the mail.
@@ -69,7 +99,13 @@ impl<M> Parcel<M> {
     }
 
     /// It waits like this, which began `at`.
-    fn waits(&mut self, wait: Wait, now: Instant, at: Timestamp, pauses: &[Duration; 4]) {
+    pub(super) fn waits(
+        &mut self,
+        wait: Wait,
+        now: Instant,
+        at: Timestamp,
+        pauses: &[Duration; 4],
+    ) {
         let until = |time: Timestamp| {
             let left = time.unix_millis().saturating_sub(at.unix_millis());
             now + Duration::from_millis(u64::try_from(left).unwrap_or_default())
@@ -105,10 +141,107 @@ impl Load {
     }
 }
 
+/// Only the first part has a copy in Sent: the others are the same mail.
+const fn copy_of_part(place: usize, copy: CopyState) -> CopyState {
+    if place == 0 { copy } else { CopyState::None }
+}
+
+/// How the mails of an account leave.
+enum Outlet {
+    Microsoft(std::sync::Arc<dyn AtMicrosoft>),
+    Server(Post),
+    Gmail(GmailPost),
+}
+
 /// Who is asked where Sent ends, and until when the mark waits for that.
 struct EndOfSent {
     behind: Option<Behind>,
     until: Instant,
+}
+
+/// The attempt under way, for what is written down of a mail at a provider that has drafts.
+struct AtProvider<'a> {
+    store: &'a Store,
+    parcel: i64,
+    order: OutboxRow,
+    is_marked: &'a AtomicBool,
+    #[cfg(test)]
+    dies: &'a crate::writing::tests::Death,
+}
+
+impl Notes for AtProvider<'_> {
+    async fn lies(&self, remote: String) -> Result<(), MarkError> {
+        match self.store.set_parcel_remote(self.parcel, remote).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(NotUnderWay.into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn mark(&self, remote: String) -> Result<(), MarkError> {
+        #[cfg(test)]
+        self.dies.at(false);
+        let marked = self
+            .store
+            .mark_parcel(self.parcel, self.order.clone(), None, Some(remote));
+        match marked.await {
+            Ok(true) => self.is_marked.store(true, Ordering::Relaxed),
+            Ok(false) => return Err(NotUnderWay.into()),
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(test)]
+        self.dies.at(true);
+        Ok(())
+    }
+}
+
+/// Hands one sealed mail over at Gmail or Microsoft, with the mark right before its draft is sent. `stopped` ends that only before the mark.
+async fn attempt_at_provider(
+    store: &Store,
+    outlet: &Outlet,
+    letter: Letter<'_>,
+    order: OutboxRow,
+    stopped: oneshot::Receiver<()>,
+    #[cfg(test)] dies: &crate::writing::tests::Death,
+) -> Laid {
+    let is_marked = AtomicBool::new(false);
+    let notes = AtProvider {
+        store,
+        parcel: letter.one.id,
+        order,
+        is_marked: &is_marked,
+        #[cfg(test)]
+        dies,
+    };
+    let stop = unwanted(stopped, &is_marked);
+    match outlet {
+        Outlet::Gmail(post) => laying::hand_over(store, post, letter, &notes, stop).await,
+        Outlet::Microsoft(post) => mailing::hand_over(store, &**post, letter, &notes, stop).await,
+        // It has a way of its own ([`attempt_once`]).
+        Outlet::Server(_) => Laid {
+            handed: Handed::Not(NotHanded::Stopped),
+            is_other_kept: false,
+        },
+    }
+}
+
+/// Completes when the attempt is not wanted any more and nothing is marked.
+async fn unwanted(stopped: oneshot::Receiver<()>, is_marked: &AtomicBool) {
+    let _ = stopped.await;
+    if is_marked.load(Ordering::Relaxed) {
+        // Its answer is wanted for as long as my-mail runs.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The first part that has not gone, when it and all after it only wait. The parts go one after the other, in their order.
+fn next_part(parts: &[ParcelRow]) -> Option<&ParcelRow> {
+    let mut left = parts.iter().filter(|one| one.state != ParcelState::Sent);
+    let one = left.next()?;
+    let can_go = one.marked_at.is_none()
+        && one.state == ParcelState::Waiting
+        && left.all(|one| one.state == ParcelState::Waiting);
+    can_go.then_some(one)
 }
 
 /// Hands one sealed mail over, with the mark right before its end leaves. `stopped` ends that only before the mark.
@@ -139,13 +272,7 @@ async fn attempt_once(
         dies.at(true);
         Ok(())
     };
-    let stop = async {
-        let _ = stopped.await;
-        if is_marked.load(Ordering::Relaxed) {
-            // Its answer is wanted for as long as my-mail runs.
-            std::future::pending::<()>().await;
-        }
-    };
+    let stop = unwanted(stopped, &is_marked);
     // It has to be known before the end of the mail leaves, and is asked for meanwhile.
     let find_end = async {
         if let Some(behind) = behind {
@@ -162,7 +289,95 @@ async fn attempt_once(
     }
 }
 
+/// One attempt, with all it needs.
+struct Attempt {
+    store: Store,
+    outlet: Outlet,
+    one: ParcelRow,
+    order: OutboxRow,
+    end: EndOfSent,
+    stopped: oneshot::Receiver<()>,
+    /// See [`Letter::may_go_twice`].
+    may_go_twice: bool,
+    answers: Option<Answered>,
+    #[cfg(test)]
+    dies: std::sync::Arc<crate::writing::tests::Death>,
+}
+
+impl Attempt {
+    async fn run(self) -> Laid {
+        let (store, one) = (&self.store, &self.one);
+        match &self.outlet {
+            Outlet::Server(outlet) => {
+                let handed = attempt_once(
+                    store,
+                    outlet,
+                    one,
+                    self.order,
+                    self.end,
+                    self.stopped,
+                    #[cfg(test)]
+                    &self.dies,
+                );
+                Laid {
+                    handed: handed.await,
+                    is_other_kept: false,
+                }
+            }
+            outlet @ (Outlet::Gmail(_) | Outlet::Microsoft(_)) => {
+                let letter = Letter {
+                    one,
+                    thread: versions::conversation(store, one.made_of.account, self.answers).await,
+                    may_go_twice: self.may_go_twice,
+                };
+                attempt_at_provider(
+                    store,
+                    outlet,
+                    letter,
+                    self.order,
+                    self.stopped,
+                    #[cfg(test)]
+                    &self.dies,
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Whose work the copy in Sent of a mail is that left from `mailbox`: Gmail and Microsoft keep one of their own.
+fn copy_at(mailbox: &impl Mailbox) -> CopyState {
+    let at = mailbox.at();
+    if at.is_microsoft() || matches!(at, At::Gmail(..)) {
+        CopyState::None
+    } else {
+        CopyState::Looking
+    }
+}
+
 impl<M: Mailbox> Hub<M> {
+    fn outlet(&self, account: AccountId, mailbox: &M) -> Option<Outlet> {
+        if let Some(post) = mailbox.outgoing() {
+            return Some(Outlet::Server(post));
+        }
+        match self.client(account)? {
+            Ok(Client::Gmail(mailbox)) => Some(Outlet::Gmail(GmailPost::new(&mailbox))),
+            Ok(Client::Graph(mailbox)) => Some(Outlet::Microsoft(std::sync::Arc::new(mailbox))),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "an account cannot be asked to send");
+                None
+            }
+        }
+    }
+
+    /// The same as [`copy_at`], for a mail that turned out to be sent.
+    pub(super) fn copy_after(&self, id: DraftId) -> CopyState {
+        let account = self.parcels.get(&id).map(|parcel| parcel.row.account);
+        let own = account.and_then(|account| self.own(account));
+        own.map_or(CopyState::Looking, |own| copy_at(&own.mailbox))
+    }
+
     /// From when on, while my-mail ends, no mail is handed over any more. The rest of the time is for the answers to those that are
     /// marked: without one nobody would know what became of them.
     pub(in crate::writing) fn sends_until(&self) -> Option<Instant> {
@@ -203,16 +418,17 @@ impl<M: Mailbox> Hub<M> {
             parcel.pause = Pause::SignIn;
             return;
         }
-        let Some(outlet) = mailbox.outgoing() else {
+        let outlet = self.outlet(account, &mailbox);
+        let Some(parcel) = self.parcels.get_mut(&id) else {
+            return;
+        };
+        let Some(outlet) = outlet else {
             tracing::warn!("it is not known how the mails of an account leave");
             return parcel.put_off(now, None, &pauses);
         };
-        let one = match parcel.row.parcels.as_slice() {
-            [one] if one.state == ParcelState::Waiting && one.marked_at.is_none() => one.clone(),
-            _ => {
-                tracing::error!("a sealed mail is not one that can go");
-                return self.failed(id, FailureReason::NotAsAgreed).await;
-            }
+        let Some(one) = next_part(&parcel.row.parcels).cloned() else {
+            tracing::error!("a sealed mail is not one that can go");
+            return self.failed(id, FailureReason::NotAsAgreed).await;
         };
         if one.may_be_out {
             // Only the user sends it once more, and by now it may be known that there is no need to.
@@ -233,6 +449,7 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         parcel.item = Some(item);
+        parcel.saving.has_to_look_again();
         let is_written = self.write_item(id).await.is_ok();
         // What the first attempt may have left in Sent is there already when it is sent again.
         let behind = self.behind(account).filter(|_| !one.may_be_out);
@@ -245,27 +462,26 @@ impl<M: Mailbox> Hub<M> {
             return parcel.put_off(now, Some(STORE_AGAIN), &pauses);
         };
         let sealed = one.id;
-        let end = EndOfSent {
-            behind,
-            until: Instant::now() + self.config.end_patience,
-        };
+        let (may_go_twice, answers) = (parcel.leave.sent, parcel.fields.answers.clone());
         let (stop, stopped) = oneshot::channel::<()>();
-        let store = self.store.clone();
-        #[cfg(test)]
-        let dies = std::sync::Arc::clone(&self.config.handing_dies);
+        let whole = Attempt {
+            store: self.store.clone(),
+            outlet,
+            one,
+            order,
+            end: EndOfSent {
+                behind,
+                until: Instant::now() + self.config.end_patience,
+            },
+            stopped,
+            may_go_twice,
+            answers,
+            #[cfg(test)]
+            dies: std::sync::Arc::clone(&self.config.handing_dies),
+        };
         let work = Work::begin(&mut self.tasks, async move {
-            let handed = attempt_once(
-                &store,
-                &outlet,
-                &one,
-                order,
-                end,
-                stopped,
-                #[cfg(test)]
-                &dies,
-            );
-            let handed = handed.await;
-            Report::Ended(id, End::Handed { attempt, handed })
+            let laid = whole.run().await;
+            Report::Ended(id, End::Handed { attempt, laid })
         });
         parcel.job = Some(Job {
             what: What::Send(attempt),
@@ -341,8 +557,21 @@ impl<M: Mailbox> Hub<M> {
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
+        let parts = &parcel.row.parcels;
+        let place = parts.iter().position(|one| one.id == handing.sealed);
+        let is_accepted = outcome == Outcome::Accepted;
+        let is_more = is_accepted
+            && parts
+                .iter()
+                .any(|one| one.id != handing.sealed && one.state != ParcelState::Sent);
         let Some(item) = &mut parcel.item else {
             return;
+        };
+        let outcome = if is_more {
+            // The next part goes at once, and that is no other try.
+            Outcome::NotMade(Wait::Nothing)
+        } else {
+            outcome
         };
         if let Err(error) = item.finish(attempt, outcome) {
             tracing::error!(%error, "the end of a sending fits no attempt");
@@ -354,7 +583,11 @@ impl<M: Mailbox> Hub<M> {
         parcel.pause = Pause::Nothing;
         let end = match state {
             // Where its copy is, is a question of its own.
-            State::Sent => ParcelEnd::Sent(CopyState::Looking),
+            _ if is_accepted => {
+                let copy = copy_at(&handing.mailbox);
+                ParcelEnd::Sent(copy_of_part(place.unwrap_or_default(), copy))
+            }
+            State::Sent => ParcelEnd::Sent(copy_at(&handing.mailbox)),
             State::Sending(_) | State::Unknown(_) => ParcelEnd::Unknown,
             State::Failed(_) => ParcelEnd::Refused { refused },
             State::Held { .. } | State::Queued(_) | State::TakenBack => {
@@ -404,18 +637,22 @@ impl<M: Mailbox> Hub<M> {
         id: DraftId,
         item: OutboxItem,
     ) -> Result<(), Problem> {
+        let copy = self.copy_after(id);
         let parcel = self.parcels.get_mut(&id).ok_or_else(Problem::not_found)?;
         let before = (
             parcel.item,
             std::mem::take(&mut parcel.ends),
             parcel.unwritten,
         );
-        let parcels = parcel.row.parcels.iter();
-        let not_sent = parcels.filter(|one| one.state != ParcelState::Sent);
-        parcel.ends = not_sent
-            .map(|one| (one.id, ParcelEnd::Sent(CopyState::Looking)))
-            .collect();
+        parcel.ends = parcel.ends_of_doubt(copy);
         parcel.item = Some(item);
+        if parcel.has_more() {
+            // The others have not got it: that goes on.
+            let mut item = before.0.unwrap_or(item);
+            item.send_again().map_err(|_| Problem::not_found())?;
+            parcel.item = Some(item);
+            (parcel.search, parcel.looked_at, parcel.looked) = (None, None, false);
+        }
         if let Err(problem) = self.write_item(id).await {
             if let Some(parcel) = self.parcels.get_mut(&id) {
                 (parcel.item, parcel.ends, parcel.unwritten) = before;

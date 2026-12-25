@@ -11,6 +11,7 @@ QtObject {
     property string hint
     property string signInAccount
     property string ageText
+    property string importText
 
     signal announcement(string text)
 

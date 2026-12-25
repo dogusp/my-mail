@@ -14,6 +14,14 @@ PickerPopup {
 
     // `more` and `categories` open at their button.
     signal menuRequested(string id, Item button, bool byKeyboard)
+    // Another time was asked for here, before the core hears of it.
+    signal proposeAsked()
+
+    function act(id: string) {
+        if (id === "propose")
+            proposeAsked()
+        details.act(id)
+    }
 
     // Beside `place`, on the side with more room, and inside the window.
     function showBeside(place: Item, view: Item, byKeyboard: bool) {
@@ -40,7 +48,10 @@ PickerPopup {
     rightPadding: Theme.space16
     topPadding: Theme.space14
     bottomPadding: Theme.space14
-    initialFocusItem: actions.first ?? foot.stop ?? closeButton
+    // Never on what takes the event away: a second Enter would do it. The foot comes back to the button used last, also for another event.
+    readonly property bool stopDeletes: foot.stopId === "delete"
+    initialFocusItem: actions.first ?? (stopDeletes ? null : foot.stop) ?? closeButton
+    initialHold: actions.first ? actions.firstHold : foot.stopHold
 
     onAboutToHide: details.close()
 
@@ -49,6 +60,11 @@ PickerPopup {
 
         function onFinished() {
             look.close()
+        }
+        // The panel is there before the core has told of the event: its first button comes later, and has the keys then (§4.4).
+        function onReplaced() {
+            if (closeButton.activeFocus)
+                look.takeFocus()
         }
     }
 
@@ -61,6 +77,20 @@ PickerPopup {
         clip: interactive
 
         T.ScrollBar.vertical: ScrollBar {}
+
+        // The keys of the event act here too (§4.4).
+        Keys.onPressed: (event) => {
+            const action = Session.placeAction("calendar", event.key, event.modifiers)
+            if (action === "delete" && look.details.foot.some(one => one.id === "delete"))
+                look.details.act("delete")
+            else if (action === "open-window" && look.details.foot.some(one => one.id === "window"))
+                look.details.act("window")
+            else if (action === "move-to-calendar")
+                look.details.moveToCalendar()
+            else
+                return
+            event.accepted = true
+        }
 
         Column {
             id: column
@@ -116,7 +146,7 @@ PickerPopup {
                 width: parent.width
                 notice: look.details.notice
                 onPane: true
-                onChosen: (id) => look.details.act(id)
+                onChosen: (id) => look.act(id)
             }
             CalendarFacts {
                 objectName: "lookFacts"
@@ -138,7 +168,7 @@ PickerPopup {
             CalendarProposal {
                 width: parent.width
                 proposal: look.details.proposal
-                onChosen: (id) => look.details.act(id)
+                onChosen: (id) => look.act(id)
             }
             CalendarActions {
                 id: actions
@@ -147,7 +177,7 @@ PickerPopup {
                 visible: look.details.actions.length > 0
                 width: parent.width
                 actions: look.details.actions
-                onChosen: (id, button, byKeyboard) => look.details.act(id)
+                onChosen: (id, button, byKeyboard) => look.act(id)
             }
 
             Rectangle {
@@ -170,7 +200,7 @@ PickerPopup {
                     if (id === "more" || id === "categories")
                         look.menuRequested(id, button, byKeyboard)
                     else
-                        look.details.act(id)
+                        look.act(id)
                 }
             }
         }

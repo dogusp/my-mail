@@ -5,11 +5,13 @@
 //!
 //! 1. it is made without people, which tells nobody;
 //! 2. the days that were called off are deleted from it, and read back;
-//! 3. people are invited, and the days are read back once more;
-//! 4. the old series is looked at again and ended.
+//! 3. the files that are wished with it are attached;
+//! 4. people are invited, and the days are read back once more;
+//! 5. the old series is looked at again and ended.
 //!
-//! Until the last step everything can be taken back, and is when the series is not what the user agreed to any more. A
-//! failure leaves the later meetings twice, never missing. The same call, made again, finds each step that was done.
+//! Until the last step everything can be taken back, and is when the series is not what the user agreed to any more, or when a step is
+//! refused for good. A failure leaves the later meetings twice, never missing, and is then told as one nobody knows the outcome of. The same
+//! call, made again, finds each step that was done.
 //!
 //! Whether Exchange puts back what differs **before** the cut when a series ends is said nowhere. So that is read
 //! afterwards too: a day that was called off is called off again, and a meeting that lost what was its own is named.
@@ -21,13 +23,16 @@ use my_mail_graph::{
 };
 use my_mail_model::{
     CutLosses, CutPlan, CutSince, CutStart, Day, EventNews, EventOutcome, EventSaved, EventWish,
-    Kept, LinkLoss, LostChange, NewItemKey, OccurrenceKey, SinceCut, Telling, Told, stored,
+    Kept, LinkLoss, LostChange, NewItemKey, OccurrenceKey, SinceCut, Telling, Told, WholeLosses,
+    WholeStart, stored,
 };
 use serde::{Deserialize, Serialize};
 
+use super::files::{ends_it, in_doubt};
 use super::{LOOKS, Microsoft, event, key_of, remote_id, service, told};
 use crate::calendar::cut::{self, CUT, set};
 use crate::calendar::error::{CalendarError, Refusal};
+use crate::calendar::files::Carried;
 use crate::calendar::{Attempt, FORM, rules, times};
 use crate::error::ErrorKind;
 
@@ -123,7 +128,7 @@ fn overlay(draft: &mut EventDraft, wished: &EventChanges) {
 }
 
 /// Whether the new series is still what was made, and nobody else wrote anything in it. Its people may still have to be invited.
-fn is_ours(made: &EventDraft, now: &Record) -> bool {
+pub(super) fn is_ours(made: &EventDraft, now: &Record) -> bool {
     let changes = EventChanges {
         subject: Some(made.subject.clone()),
         body: made.body.clone(),
@@ -139,6 +144,51 @@ fn is_ours(made: &EventDraft, now: &Record) -> bool {
     changes.are_in(now)
 }
 
+/// How far an earlier try came with the people of the new series.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invited {
+    /// Nobody is known to be, or somebody else changed who is.
+    Not,
+    /// Exactly those who are to be.
+    All,
+    /// As many as are to be, and nothing else was changed. Somebody among them can't be read.
+    Perhaps,
+}
+
+/// Whether the people of `made`, which an earlier try made, are those of `draft`.
+fn invited(draft: &EventDraft, made: &Record) -> Invited {
+    if draft.people.is_empty() {
+        return Invited::Not;
+    }
+    let invites = EventChanges {
+        people: Some(draft.people.clone()),
+        ..EventChanges::default()
+    };
+    if invites.are_in(made) {
+        return Invited::All;
+    }
+    let is_there = |wanted: &str| {
+        let mut there = made.people.iter();
+        there.any(|one| {
+            let address = one.mailbox.address.trim();
+            address.eq_ignore_ascii_case(wanted.trim())
+        })
+    };
+    // Those who can be read are to be nobody else, and those who can't exactly the rest.
+    let mut found = draft.clone();
+    found
+        .people
+        .retain(|person| is_there(&person.mailbox.address));
+    let missing = draft.people.len() - found.people.len();
+    let mut read = made.clone();
+    read.unread_people = 0;
+    if missing > 0 && missing == made.unread_people && is_ours(&found, &read) {
+        Invited::Perhaps
+    } else {
+        Invited::Not
+    }
+}
+
 /// A cut on its way.
 struct Cut<'a> {
     place: &'a CalendarPlace,
@@ -150,6 +200,21 @@ struct Cut<'a> {
     has_people: bool,
     /// The new series was there before this call.
     was_there: bool,
+    /// It has somebody by now who can't be read, so nobody can say who was invited to it.
+    is_unsure: bool,
+    /// They go with the new series. Those of the old one stay there.
+    files: &'a [Carried],
+}
+
+impl Cut<'_> {
+    /// Who was told, once both series are there.
+    fn told(&self) -> Told {
+        if self.has_people && self.is_unsure {
+            Told::Unknown
+        } else {
+            told(self.has_people)
+        }
+    }
 }
 
 /// Whether a cut goes on.
@@ -216,19 +281,93 @@ impl<M: AccessTokens> Microsoft<M> {
         })))
     }
 
+    /// What goes when the time of a whole series, or how it repeats, is changed.
+    pub(in crate::calendar) async fn plan_whole(
+        &self,
+        calendar: &my_mail_model::RemoteId,
+        kept: &Kept,
+    ) -> Result<WholeStart, CalendarError> {
+        let place = super::place(calendar)?;
+        let known = Record::from_stored(kept.as_str()).map_err(|_| Refusal::Kept)?;
+        let look = match self.look_at_all(&place, &known).await? {
+            Looked::Gone => return Ok(WholeStart::Gone),
+            Looked::Over(now) => return Ok(WholeStart::ChangedElsewhere(self.news(&now))),
+            Looked::GoesOn(look) => look,
+        };
+        if known.was_changed_in(&look.now) {
+            return Ok(WholeStart::ChangedElsewhere(self.news(&look.now)));
+        }
+        Ok(WholeStart::Ready(self.whole_losses(&known, &look)?))
+    }
+
+    /// What a change of a whole series would take from it now, when that is not what the user agreed to; to be asked right before the
+    /// change. `None` when nothing goes unseen, or when the series is another one: then the change itself finds that out.
+    ///
+    /// Exchange has no condition for all meetings of a series together. What somebody writes between this look and the change is lost.
+    pub(super) async fn unseen_losses(
+        &self,
+        place: &CalendarPlace,
+        known: &Record,
+        agreed: &WholeLosses,
+    ) -> Result<Option<Vec<EventNews>>, CalendarError> {
+        let look = match self.look_at_all(place, known).await? {
+            Looked::GoesOn(look) if !known.was_changed_in(&look.now) => look,
+            _ => return Ok(None),
+        };
+        let losses = self.whole_losses(known, &look)?;
+        if losses.is_empty() || losses == *agreed {
+            return Ok(None);
+        }
+        let series = remote_id(known.event.id.as_str()).ok_or(Refusal::Kept)?;
+        let left_out = losses.called_off.into_iter().map(|key| {
+            let series = series.clone();
+            EventNews::LeftOut { series, key }
+        });
+        Ok(Some(look.differing.into_iter().chain(left_out).collect()))
+    }
+
+    /// The series as it is now, with everything that differs in it.
+    async fn look_at_all(
+        &self,
+        place: &CalendarPlace,
+        known: &Record,
+    ) -> Result<Looked, CalendarError> {
+        let series = event(known, &self.own).ok_or(Refusal::Kept)?;
+        // From the first day on that is all of it.
+        let first = times::graph_date(times::first_day(&series.time)).ok_or(Refusal::Kept)?;
+        self.look(place, &known.event.id, first).await
+    }
+
+    fn whole_losses(&self, known: &Record, look: &Look) -> Result<WholeLosses, Refusal> {
+        let series = event(known, &self.own).ok_or(Refusal::Kept)?;
+        let mut called_off = look.called_off.clone();
+        called_off.sort_unstable();
+        Ok(WholeLosses {
+            changed: look.losses.changed.clone(),
+            called_off: self.keys(&series, called_off.into_iter())?,
+        })
+    }
+
     /// The names occurrences on these days have.
     pub(super) fn keys(
         &self,
         series: &my_mail_model::EventRecord,
         days: impl Iterator<Item = Day>,
     ) -> Result<Vec<OccurrenceKey>, Refusal> {
+        days.map(|day| self.key_on(series, day).ok_or(Refusal::Kept))
+            .collect()
+    }
+
+    /// The name the occurrence on this day has; `None` when it can have none.
+    pub(super) fn key_on(
+        &self,
+        series: &my_mail_model::EventRecord,
+        day: Day,
+    ) -> Option<OccurrenceKey> {
         let first = times::first_day(&series.time);
-        let key = |day: Day| {
-            let time = times::moved(&series.time, cut::days_between(first, day))?;
-            let (start, _) = times::calendar_times(&time).ok()?;
-            times::key_at(&start, &self.own)
-        };
-        days.map(|day| key(day).ok_or(Refusal::Kept)).collect()
+        let time = times::moved(&series.time, cut::days_between(first, day))?;
+        let (start, _) = times::calendar_times(&time).ok()?;
+        times::key_at(&start, &self.own)
     }
 
     /// The day an occurrence is on in a series that can be cut, or ended, before it.
@@ -408,6 +547,7 @@ impl<M: AccessTokens> Microsoft<M> {
         key: &NewItemKey,
         telling: Telling,
         attempt: Attempt,
+        files: &[Carried],
     ) -> Result<EventOutcome, CalendarError> {
         let (agreed, series, day) = Self::agreed(kept, seen)?;
         let following = self
@@ -422,7 +562,11 @@ impl<M: AccessTokens> Microsoft<M> {
         let quiet = following.draft.without_people();
         let there = match attempt {
             Attempt::First => None,
-            Attempt::Again => self.client.settle_new_event(place, &quiet, &name).await?,
+            Attempt::Again => {
+                // An earlier try may have made it.
+                let there = self.client.settle_new_event(place, &quiet, &name).await;
+                there.map_err(in_doubt)?
+            }
         };
         let cut = Cut {
             place,
@@ -432,6 +576,8 @@ impl<M: AccessTokens> Microsoft<M> {
             following,
             has_people,
             was_there: there.is_some(),
+            is_unsure: there.as_ref().is_some_and(|there| there.unread_people > 0),
+            files,
         };
         let first = self.check(&cut, there.as_ref()).await?;
         let made = match (first, there) {
@@ -455,7 +601,13 @@ impl<M: AccessTokens> Microsoft<M> {
 
     /// Whether the old series is still what the user agreed to. What was made is taken back when it is not.
     async fn check(&self, cut: &Cut<'_>, second: Option<&Record>) -> Result<Check, CalendarError> {
-        let look = match self.look(cut.place, &cut.series.event.id, cut.day).await? {
+        let looked = self.look(cut.place, &cut.series.event.id, cut.day).await;
+        let looked = match second {
+            // Both are there, and whether the old one goes on can't be seen: the new one stays until it can.
+            Some(_) => looked.map_err(in_doubt)?,
+            None => looked?,
+        };
+        let look = match looked {
             Looked::GoesOn(look) => look,
             Looked::Over(first) => return Ok(Check::IsEnded(first)),
             Looked::Gone => return Ok(Check::Stops(self.without_first(cut, second).await?)),
@@ -486,7 +638,11 @@ impl<M: AccessTokens> Microsoft<M> {
         };
         let ended = ended_before(&look.now, cut.day).ok_or(Refusal::Kept)?;
         let change = self.client.change_event(cut.place, &look.now, &ended);
-        match change.await? {
+        let changed = match change.await {
+            Ok(changed) => changed,
+            Err(error) => return Err(self.give_up(cut, second, error.into()).await),
+        };
+        match changed {
             ChangeOutcome::Changed(first) => self.finish(cut, *first, second, Some(&look)).await,
             ChangeOutcome::ChangedElsewhere(first) if is_over(&first, cut.day) => {
                 self.finish(cut, *first, second, Some(&look)).await
@@ -519,45 +675,72 @@ impl<M: AccessTokens> Microsoft<M> {
         Ok(EventOutcome::Cut {
             saved: EventSaved {
                 news: first.into_iter().chain(self.news(second)).collect(),
-                told: told(cut.has_people),
+                told: cut.told(),
                 is_as_wished: true,
             },
             since: CutSince::CannotTell,
         })
     }
 
-    /// Calls off in the new series what was called off, and invites its people. `None` when a day cannot be called off.
+    /// Calls off in the new series what was called off, attaches its files, and invites its people. `None` when a day cannot be called off.
     async fn make_ready(
         &self,
         cut: &Cut<'_>,
         made: &Record,
     ) -> Result<Option<Record>, CalendarError> {
         let (place, off) = (cut.place, &cut.following.off);
-        if !self.keep_off(place, made, off).await?.is_empty() {
-            return Ok(None);
+        match self.keep_off(place, made, off).await {
+            Ok(back) if back.is_empty() => {}
+            Ok(_) => return Ok(None),
+            Err(error) => return Err(self.give_up(cut, made, error).await),
         }
         let people = &cut.following.draft.people;
-        if people.is_empty() {
+        let earlier = if cut.was_there {
+            invited(&cut.following.draft, made)
+        } else {
+            Invited::Not
+        };
+        // They are invited last: a series that has them had its files, and its days were just seen to.
+        if earlier == Invited::All || people.is_empty() && cut.files.is_empty() {
             return Ok(Some(made.clone()));
         }
-        let invites = EventChanges {
-            people: Some(people.clone()),
-            ..EventChanges::default()
-        };
-        let gone = || CalendarError::from(my_mail_graph::GraphError::CheckAgain);
-        let now = self.client.whole_event(place, &made.event.id).await?;
-        let now = now.ok_or_else(gone)?;
-        let ready = if invites.are_in(&now) {
-            now
+        // Somebody who can't be read would be uninvited by asking the others once more. Whether it was this call that invited them is not
+        // certain, so the files are looked for.
+        let invites = if earlier == Invited::Perhaps {
+            &people[..0]
         } else {
-            match self.client.change_event(place, &now, &invites).await? {
-                ChangeOutcome::Changed(ready) => *ready,
-                ChangeOutcome::ChangedElsewhere(_) | ChangeOutcome::Gone => return Err(gone()),
-            }
+            &people[..]
         };
+        // Before anybody is invited: they would get the files only with another update.
+        let ready = self.attach_and_invite(place, &made.event.id, cut.files, invites);
+        let ready = match ready.await {
+            Ok(ready) => ready,
+            Err(error) => return Err(self.give_up(cut, made, error).await),
+        };
+        if people.is_empty() {
+            return Ok(Some(ready));
+        }
         // Whether inviting people brings such days back is said nowhere.
-        let back = self.keep_off(place, &ready, off).await?;
-        Ok(back.is_empty().then_some(ready))
+        match self.keep_off(place, &ready, off).await {
+            Ok(back) => Ok(back.is_empty().then_some(ready)),
+            Err(error) => Err(self.give_up(cut, &ready, error).await),
+        }
+    }
+
+    /// `error` stopped the cut while the old series still goes on. When it was refused for good the new one is taken back, or the user would
+    /// have all later meetings twice. Returns what they are told: that nobody knows what is there, when the new one stays.
+    async fn give_up(&self, cut: &Cut<'_>, second: &Record, error: CalendarError) -> CalendarError {
+        if !ends_it(&error) {
+            return error;
+        }
+        match (self.take_back_unchanged(cut, second).await, error) {
+            (Ok(true), CalendarError::Graph(error)) if second.has_people() => {
+                CalendarError::TakenBack(error)
+            }
+            (Ok(true), error) => error,
+            (Ok(false), _) => CalendarError::NotSeen,
+            (Err(doubt), _) => doubt,
+        }
     }
 
     /// Sees to it that a series has nothing on these days. Returns those where that cannot be done.
@@ -616,31 +799,39 @@ impl<M: AccessTokens> Microsoft<M> {
     }
 
     /// Deletes the new series again, now that the old one was just seen and still has the meetings from the cut on. When an earlier try
-    /// made it, somebody may work with it already: then both stay.
+    /// made it, somebody may work with it already: then both stay, and this is false.
     async fn take_back_unchanged(
         &self,
         cut: &Cut<'_>,
         second: &Record,
-    ) -> Result<(), CalendarError> {
+    ) -> Result<bool, CalendarError> {
         let id = &second.event.id;
         if cut.was_there {
-            let now = self.client.whole_event(cut.place, id).await?;
+            let now = self.client.whole_event(cut.place, id).await;
+            let now = now.map_err(in_doubt)?;
             if now.is_some_and(|now| !is_ours(&cut.following.draft, &now)) {
-                return Ok(());
+                return Ok(false);
             }
         }
-        self.take_back(cut.place, id).await
+        self.take_back(cut.place, id).await?;
+        Ok(true)
     }
 
-    /// Deletes the new series again. Whoever was invited hears of it.
+    /// Deletes the new series again. Whoever was invited hears of it. When that is refused, both are there: [`CalendarError::NotSeen`].
     async fn take_back(&self, place: &CalendarPlace, id: &EventId) -> Result<(), CalendarError> {
         for _ in 0..LOOKS {
-            let Some(now) = self.client.whole_event(place, id).await? else {
+            let now = self.client.whole_event(place, id).await;
+            let Some(now) = now.map_err(in_doubt)? else {
                 return Ok(());
             };
-            let deleted = self.delete(place, &now, "", Telling::People).await?;
-            if matches!(deleted, EventOutcome::Done(_)) {
-                return Ok(());
+            let deleted = self.delete(place, &now, "", Telling::People).await;
+            match deleted.map_err(in_doubt) {
+                Ok(EventOutcome::Done(_)) => return Ok(()),
+                Ok(_) => {}
+                // Its people may have their cancellation. Seen now, it is not made once more by the next try.
+                Err(CalendarError::Graph(error))
+                    if ErrorKind::from(error.kind()) == ErrorKind::OutcomeUnknown => {}
+                Err(error) => return Err(error),
             }
         }
         Err(my_mail_graph::GraphError::CheckAgain.into())
@@ -660,16 +851,19 @@ impl<M: AccessTokens> Microsoft<M> {
         let says = event(&first, &self.own).ok_or(Refusal::Kept)?;
         since.answers = cut::new_answers(cut::answers(&says), &cut.agreed.losses.answers);
         let second = self.client.whole_event(cut.place, &second.event.id).await?;
-        let is_as_wished = second
-            .as_ref()
-            .is_some_and(|second| cut.following.wished.are_in(second));
+        let mut wished = cut.following.wished.clone();
+        if cut.is_unsure {
+            // That is what [`Told::Unknown`] says.
+            wished.people = None;
+        }
+        let is_as_wished = second.as_ref().is_some_and(|second| wished.are_in(second));
         let mut news = self.news(&first);
         news.extend(look.into_iter().flat_map(|look| look.later.clone()));
         news.extend(second.iter().flat_map(|second| self.news(second)));
         Ok(EventOutcome::Cut {
             saved: EventSaved {
                 news,
-                told: told(cut.has_people),
+                told: cut.told(),
                 is_as_wished,
             },
             since: said(since),

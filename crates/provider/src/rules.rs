@@ -88,7 +88,8 @@ pub fn rule_obstacles(at: RulesAt, rule: &Rule<ServerId>) -> Vec<RuleObstacle> {
             .map(|(at, _)| RuleObstacle::FolderGone(RuleLine::Action(at)))
             .collect();
     };
-    match at {
+    let mut found = unsure_domains(rule);
+    let of_server = match at {
         RulesAt::Google => obstacles(&wish).into_iter().map(of_google).collect(),
         RulesAt::Microsoft => {
             let mut found: Vec<RuleObstacle> = match wish.for_microsoft() {
@@ -100,7 +101,39 @@ pub fn rule_obstacles(at: RulesAt, rule: &Rule<ServerId>) -> Vec<RuleObstacle> {
             }
             found
         }
+    };
+    for obstacle in of_server {
+        if !found.contains(&obstacle) {
+            found.push(obstacle);
+        }
     }
+    found
+}
+
+/// The lines with a domain that is read in other letters than it is sent in ("münchen.example" is "xn--mnchen-3ya.example"). Neither
+/// server says which of the two its rules compare, and one that never fits protects nothing; this computer knows both.
+fn unsure_domains(rule: &Rule<ServerId>) -> Vec<RuleObstacle> {
+    let is_unsure = |text: &str| {
+        text.rsplit_once('@')
+            .is_some_and(|(_, domain)| !domain.is_ascii() || domain.contains("xn--"))
+    };
+    let of = |tests: &[RuleTest], line: fn(usize) -> RuleLine| {
+        let has_one = |test: &RuleTest| {
+            let words = match test {
+                RuleTest::FromHas(words) | RuleTest::SentToHas(words) => &words[..],
+                _ => &[],
+            };
+            test.people().iter().any(|one| is_unsure(&one.address))
+                || words.iter().any(|word| is_unsure(word))
+        };
+        let lines = tests.iter().enumerate().filter(|(_, test)| has_one(test));
+        lines
+            .map(|(at, _)| RuleObstacle::NoSuchTest(line(at)))
+            .collect::<Vec<_>>()
+    };
+    let mut found = of(&rule.tests, RuleLine::Test);
+    found.extend(of(&rule.exceptions, RuleLine::Exception));
+    found
 }
 
 fn is_id(id: &ServerId) -> bool {
@@ -495,11 +528,9 @@ impl<T: AccessTokens> ServerRules<'_, T> {
                 let draft = google(mailbox, &wish).await?;
                 let rules = mailbox.rules().await?;
                 let Some(there) = rules.iter().find(|rule| rule.id().as_str() == id) else {
-                    // The new one was made before and the old one deleted, and nobody heard of it.
-                    let is_it = |rule: &&FilterRule| {
-                        let there = of_filter(rule);
-                        there.lock.is_none() && there.rule.says_the_same_as(wanted, |a, b| a == b)
-                    };
+                    // The new one was made before and the old one deleted, and nobody heard of it. It is known by what it does, as one filter
+                    // can be said in several ways.
+                    let is_it = |rule: &&FilterRule| draft.is_kept_in(rule);
                     return Ok(rules.iter().find(is_it).map_or(RuleOutcome::Gone, |rule| {
                         RuleOutcome::Done(Box::new(of_filter(rule)))
                     }));

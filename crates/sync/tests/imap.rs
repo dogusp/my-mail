@@ -12,14 +12,14 @@ use std::time::{Duration, Instant};
 
 use common::{PATIENCE, Patience, in_time};
 use my_mail_model::{
-    AccountId, Capabilities, FailureReason, FolderId, FolderRole, MailAction, MessageId,
-    MessageSummary, ServerId,
+    AccountId, Capabilities, CategoryName, FailureReason, Folder, FolderId, FolderRole, MailAction,
+    MessageId, MessageSummary, ServerId, StepId, Timestamp,
 };
 use my_mail_provider::Client;
 use my_mail_provider::imap::{AnyCredentials, ImapMailbox, MoveLog};
 use my_mail_store::{Chosen, Store};
 use my_mail_sync::{Activity, BegunMoves, Connectivity, Engine, Notice, Parts};
-use server::{EVERYTHING, Fake, PASSWORD, Passwords, Trick, mail};
+use server::{ALL_MAIL, BIN, EVERYTHING, Fake, PASSWORD, Passwords, SPAM, Trick, mail};
 use tokio::sync::{mpsc, watch};
 
 /// The token source of the clients that have one; a mail server has none.
@@ -38,12 +38,16 @@ struct Bench {
 
 impl Bench {
     async fn new(count: u32) -> Self {
+        Self::at(Fake::with_mails(EVERYTHING, count)).await
+    }
+
+    async fn at(fake: Fake) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).await.unwrap();
         let account = common::account(&store, 1).await;
         let (sender, notices) = mpsc::unbounded_channel();
         Self {
-            fake: Fake::with_mails(EVERYTHING, count),
+            fake,
             store,
             account,
             dir,
@@ -112,6 +116,42 @@ impl Bench {
         common::messages(&self.store, self.inbox().await).await
     }
 
+    /// Every message that is here, each with the folder it is shown in: its subject, and its categories.
+    async fn everything(&self) -> Vec<(FolderRole, String, Vec<String>)> {
+        let mut all = Vec::new();
+        for folder in self.store.folders(self.account).await.unwrap() {
+            // One of a label can go while they are read.
+            let messages = common::messages_if_there(&self.store, folder.id).await;
+            for message in messages.unwrap_or_default() {
+                let names = message.categories.iter();
+                let names = names.map(|name| name.as_str().to_owned()).collect();
+                all.push((folder.role, message.subject.to_string(), names));
+            }
+        }
+        all.sort_by(|one, other| one.1.cmp(&other.1));
+        all
+    }
+
+    /// Waits until exactly these are here.
+    async fn until_only(&self, wanted: &[(FolderRole, u32, &[&str])]) {
+        let wanted: Vec<(FolderRole, String, Vec<String>)> = wanted
+            .iter()
+            .map(|(role, number, names)| {
+                let names = names.iter().map(|&name| name.to_owned()).collect();
+                (*role, format!("Number {number}"), names)
+            })
+            .collect();
+        let began = Instant::now();
+        loop {
+            let there = self.everything().await;
+            if there == wanted {
+                return;
+            }
+            assert!(began.elapsed() < PATIENCE, "it stays at {there:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Waits until the Inbox holds what `wanted` says.
     async fn until(&self, wanted: impl Fn(&[MessageSummary]) -> bool) {
         let began = Instant::now();
@@ -148,8 +188,39 @@ impl Bench {
     fn time_passes(&self) {
         let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
         database.busy_timeout(PATIENCE).unwrap();
-        let due = "UPDATE message_shadows SET retry_at = 0 * retry_at, held_until = 0 * held_until";
-        database.execute(due, []).unwrap();
+        for table in ["message_shadows", "message_deletions"] {
+            let due =
+                format!("UPDATE {table} SET retry_at = 0 * retry_at, held_until = 0 * held_until");
+            database.execute(&due, []).unwrap();
+        }
+    }
+
+    /// Nothing that waits is due for an hour, or before [`Self::time_passes`]. While my-mail is stopped.
+    fn wait_long(&self) {
+        let database = rusqlite::Connection::open(self.dir.path().join("mail.db")).unwrap();
+        database
+            .execute_batch(
+                "UPDATE message_shadows SET retry_at = (unixepoch() + 3600) * 1000;
+                 UPDATE message_deletions SET retry_at = (unixepoch() + 3600) * 1000;",
+            )
+            .unwrap();
+    }
+
+    /// Message `number` where the list of `folder` has it.
+    async fn message_in(&self, folder: FolderId, number: u32) -> MessageId {
+        let messages = common::messages(&self.store, folder).await;
+        let subject = format!("Number {number}");
+        let mut found = messages
+            .iter()
+            .filter(|one| one.subject.as_str() == subject);
+        found.next().unwrap_or_else(|| panic!("no {subject}")).id
+    }
+
+    async fn delete_for_good(&self, message: MessageId) {
+        let chosen = Chosen::Messages(vec![message]);
+        let asked = self.store.act(chosen, MailAction::DeleteForever).await;
+        let asked = asked.unwrap().ask.unwrap();
+        self.store.delete_forever(asked).await.unwrap();
     }
 
     /// Waits until the server is listened to for the `times`th time.
@@ -180,6 +251,270 @@ async fn new_mail_is_here_when_the_server_says_so() {
     bench.fake.tell("* 1 EXPUNGE");
     bench.until(|messages| messages.len() == 3).await;
     bench.stop().await;
+}
+
+/// This server says nothing of conversations, so they come from the headers: also when the answer is read before what it answers, and again after
+/// the messages went to another folder.
+#[tokio::test]
+async fn an_answer_is_with_what_it_answers() {
+    let answer = |id: u32, headers: &str| {
+        format!(
+            "Message-ID: <m{id}@example.org>\r\n{headers}Subject: Re: Number 1\r\nFrom: Ada <ada@example.org>\r\n\
+             Content-Type: text/plain\r\n\r\nHello\r\n"
+        )
+        .into_bytes()
+    };
+    let mut bench = Bench::new(2).await;
+    let named = "References: <m1@example.org>\r\nIn-Reply-To: <m1@example.org>\r\n";
+    bench.fake.inbox(|inbox| {
+        inbox.add(&answer(3, named));
+        inbox.add(&answer(4, "In-Reply-To: <m3@example.org>\r\n"))
+    });
+    bench.start().await;
+    let talks = |messages: &[MessageSummary]| {
+        let mut talks: Vec<_> = messages
+            .iter()
+            .map(|one| (one.server_id.clone(), one.conversation.clone()))
+            .collect();
+        talks.sort_by(|one, other| one.0.as_str().cmp(other.0.as_str()));
+        talks
+            .into_iter()
+            .map(|(_, talk)| talk.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let messages = bench.messages().await;
+    let before = talks(&messages);
+    assert_eq!(before.len(), 4);
+    assert!(
+        before[0] == before[2] && before[2] == before[3],
+        "{before:?}"
+    );
+    assert_ne!(before[0], before[1]);
+    // What an answer to the last one names.
+    let last = messages
+        .iter()
+        .find(|one| one.server_id.as_str().ends_with(".4"));
+    let references = bench.store.references(last.unwrap().id).await.unwrap();
+    assert_eq!(references.to_line(), "<m3@example.org>");
+
+    let folders = bench.store.folders(bench.account).await.unwrap();
+    let archive = folders.iter().find(|one| one.role == FolderRole::Archive);
+    let archive = archive.unwrap().id;
+    let chosen = Chosen::Messages(messages.iter().map(|one| one.id).collect());
+    bench
+        .store
+        .act(chosen, MailAction::MoveTo(archive))
+        .await
+        .unwrap();
+    assert_eq!(bench.until_nothing_waits().await, 0);
+    let mut there = talks(&common::messages(&bench.store, archive).await);
+    there.sort_by(|one, other| one.as_str().cmp(other.as_str()));
+    let mut before = before;
+    before.sort_by(|one, other| one.as_str().cmp(other.as_str()));
+    assert_eq!(there, before);
+    bench.stop().await;
+}
+
+/// Gmail with an app password: a message with several labels is one, a label is a category, and what the user does goes there.
+#[tokio::test]
+async fn at_gmail_a_mail_is_one_mail_with_its_labels() {
+    let mut bench = Bench::at(Fake::labelled()).await;
+    bench.fake.deliver(ALL_MAIL, 1, &["\\Inbox", "Travel"]);
+    bench.fake.deliver(ALL_MAIL, 2, &["Travel"]);
+    bench.start().await;
+    let (inbox, archive) = (FolderRole::Inbox, FolderRole::Archive);
+    let travel: &[&str] = &["Travel"];
+    bench
+        .until_only(&[(inbox, 1, travel), (archive, 2, travel)])
+        .await;
+
+    // Whatever comes into the mailbox is heard of, also what never was in the Inbox.
+    bench.listened(1).await;
+    bench.fake.deliver(ALL_MAIL, 3, &["Work/Plans"]);
+    bench.fake.tell("* 3 EXISTS");
+    let plans: &[&str] = &["Work/Plans"];
+    let third = (archive, 3, plans);
+    bench
+        .until_only(&[(inbox, 1, travel), (archive, 2, travel), third])
+        .await;
+
+    let one = bench.messages().await.remove(0);
+    let name = |name: &str| vec![CategoryName::new(name).unwrap()];
+    let relabel = MailAction::Categories {
+        add: name("Work/Plans"),
+        remove: name("Travel"),
+    };
+    let folders = bench.store.folders(bench.account).await.unwrap();
+    let id_of = |role: FolderRole| folders.iter().find(|one| one.role == role).unwrap().id;
+    let at_gmail =
+        |labels: &[&str]| -> Vec<String> { labels.iter().map(|&label| label.to_owned()).collect() };
+    for (action, folder, labels) in [
+        (relabel, ALL_MAIL, at_gmail(&["Work/Plans", "\\Inbox"])),
+        (
+            MailAction::MoveTo(id_of(archive)),
+            ALL_MAIL,
+            at_gmail(plans),
+        ),
+        (MailAction::Delete, BIN, at_gmail(plans)),
+        (
+            MailAction::MoveTo(id_of(inbox)),
+            ALL_MAIL,
+            at_gmail(&["Work/Plans", "\\Inbox"]),
+        ),
+    ] {
+        let chosen = Chosen::Messages(vec![one.id]);
+        bench.store.act(chosen, action).await.unwrap();
+        assert_eq!(bench.until_nothing_waits().await, 0);
+        let there: (String, Vec<String>) = bench.fake.whereabouts(1).unwrap();
+        assert_eq!(there, (folder.to_owned(), labels));
+        assert_eq!(bench.fake.count_at_gmail(), 3);
+    }
+    bench.engine.as_ref().unwrap().refresh();
+    bench.up_to_date().await;
+    bench
+        .until_only(&[(inbox, 1, plans), (archive, 2, travel), third])
+        .await;
+    // It is the same one all the way.
+    assert_eq!(bench.messages().await[0].id, one.id);
+    bench.stop().await;
+}
+
+/// Such an account was followed folder by folder before, or the user had hidden one of Gmail's folders from IMAP: then a message is there once for
+/// every label. Afterwards it is one, and the folders of the labels are gone.
+#[tokio::test]
+async fn folders_turn_into_labels_and_no_mail_is_there_twice() {
+    let mut bench = Bench::at(Fake::labelled()).await;
+    bench.fake.deliver(ALL_MAIL, 1, &["\\Inbox", "Travel"]);
+    bench.fake.deliver(ALL_MAIL, 2, &["Travel"]);
+    let hidden = bench.fake.state().folders.remove(SPAM).unwrap();
+    bench.start().await;
+    let regular = FolderRole::Regular;
+    let is_there = |all: &[(FolderRole, String, Vec<String>)], role: FolderRole| {
+        let of_it = all.iter().filter(|(one, ..)| *one == role);
+        of_it.count()
+    };
+    let before = bench.everything().await;
+    assert_eq!(is_there(&before, regular), 2, "{before:?}");
+    assert_eq!(is_there(&before, FolderRole::Inbox), 1);
+    bench.stop().await;
+
+    bench.fake.state().folders.insert(SPAM.to_owned(), hidden);
+    bench.start().await;
+    let travel: &[&str] = &["Travel"];
+    let expected = [
+        (FolderRole::Inbox, 1, travel),
+        (FolderRole::Archive, 2, travel),
+    ];
+    bench.until_only(&expected).await;
+    let folders = bench.store.folders(bench.account).await.unwrap();
+    assert!(folders.iter().all(|folder| folder.role != regular));
+    assert_eq!(folders.len(), 6);
+    // And it stays so after a new start.
+    bench.stop().await;
+    bench.start().await;
+    bench.until_only(&expected).await;
+    bench.stop().await;
+}
+
+/// What the user did in a label's folder waits, and the folder becomes a label: it is done all the same. Only what was to be deleted for good stays,
+/// as nobody saw it where it is now, and the user hears of it.
+#[tokio::test]
+async fn what_waits_goes_on_when_folders_turn_into_labels() {
+    let mut bench = Bench::at(Fake::labelled()).await;
+    bench.fake.deliver(ALL_MAIL, 1, &["\\Inbox", "Travel"]);
+    bench.fake.deliver(ALL_MAIL, 2, &["Travel"]);
+    bench.fake.deliver(ALL_MAIL, 3, &["\\Inbox"]);
+    bench.fake.deliver(ALL_MAIL, 4, &["Travel"]);
+    let hidden = bench.fake.state().folders.remove(SPAM).unwrap();
+    bench.start().await;
+    bench.stop().await;
+    let folders = bench.store.folders(bench.account).await.unwrap();
+    let travel = folders.iter().find(|one| one.name.as_str() == "Travel");
+    let travel = travel.unwrap().id;
+    let inbox = bench.inbox().await;
+    let (second, third) = (
+        bench.message_in(travel, 2).await,
+        bench.message_in(inbox, 3).await,
+    );
+    let fourth = bench.message_in(travel, 4).await;
+    for (message, action) in [
+        (second, MailAction::Read(true)),
+        (third, MailAction::MoveTo(travel)),
+    ] {
+        let chosen = Chosen::Messages(vec![message]);
+        bench.store.act(chosen, action).await.unwrap();
+    }
+    bench.delete_for_good(fourth).await;
+    // Nothing of it is sent before the folders were read.
+    bench.wait_long();
+
+    bench.fake.state().folders.insert(SPAM.to_owned(), hidden);
+    bench.start().await;
+    assert_eq!(bench.until_nothing_waits().await, 1);
+    let labels: &[&str] = &["Travel"];
+    bench
+        .until_only(&[
+            (FolderRole::Inbox, 1, labels),
+            (FolderRole::Archive, 2, labels),
+            (FolderRole::Archive, 3, labels),
+            (FolderRole::Archive, 4, labels),
+        ])
+        .await;
+    let is_read = |number: u64| {
+        bench.fake.folder(ALL_MAIL, |all| {
+            let uid = all.uid_at_gmail(number).unwrap();
+            let mail = all.mails.iter().find(|mail| mail.uid == uid).unwrap();
+            mail.flags.contains("\\Seen")
+        })
+    };
+    assert_eq!([1, 2, 3, 4].map(is_read), [false, true, false, false]);
+    let there = (ALL_MAIL.to_owned(), vec!["Travel".to_owned()]);
+    assert_eq!(bench.fake.whereabouts(3), Some(there.clone()));
+    assert_eq!(bench.fake.whereabouts(4), Some(there));
+    // They are the same ones all the way.
+    for message in [second, third] {
+        assert!(bench.store.message(message).await.unwrap().is_some());
+    }
+    bench.stop().await;
+}
+
+/// Deleting for good goes by the bin at Gmail. my-mail ended when the mail was in it, or a page says first that it left its folder: it isn't gone
+/// before it is gone from there.
+#[tokio::test]
+async fn a_deletion_that_was_cut_off_in_the_bin_is_carried_out() {
+    for has_page_first in [false, true] {
+        let mut bench = Bench::at(Fake::labelled()).await;
+        bench.fake.deliver(ALL_MAIL, 1, &["\\Inbox"]);
+        bench.fake.deliver(ALL_MAIL, 2, &["\\Inbox"]);
+        bench.start().await;
+        let inbox = bench.inbox().await;
+        let one = bench.message_in(inbox, 1).await;
+        bench.fake.trick("UID MOVE", Trick::DoAndGo);
+        bench.delete_for_good(one).await;
+        bench.engine.as_ref().unwrap().changed();
+        let began = Instant::now();
+        while bench.fake.whereabouts(1).unwrap().0 != BIN {
+            assert!(began.elapsed() < PATIENCE, "it is not moved");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        bench.stop().await;
+        bench.fake.state().is_down = false;
+
+        if has_page_first {
+            bench.wait_long();
+        }
+        bench.start().await;
+        if has_page_first {
+            assert_eq!(bench.store.waiting_steps().await.unwrap(), 1);
+            assert_eq!(bench.fake.whereabouts(1).unwrap().0, BIN);
+        }
+        assert_eq!(bench.until_nothing_waits().await, 0, "{has_page_first}");
+        assert_eq!(bench.fake.whereabouts(1), None, "{has_page_first}");
+        assert_eq!(bench.fake.count_at_gmail(), 1);
+        bench.engine.as_ref().unwrap().refresh();
+        bench.until_only(&[(FolderRole::Inbox, 2, &[])]).await;
+        bench.stop().await;
+    }
 }
 
 /// What the user does goes there, and a message that moved is the same one under its new id.
@@ -625,6 +960,35 @@ async fn what_the_store_did_not_write_down_is_not_begun() {
     assert!(log.begun(ids).await.is_err());
 }
 
+/// A message that is deleted for good is not here any more, and what was begun of it is written down all the same: until the deletion ended.
+#[tokio::test]
+async fn what_was_begun_of_a_deletion_is_written_down() {
+    let mut bench = Bench::new(2).await;
+    bench.start().await;
+    bench.stop().await;
+    let messages = bench.messages().await;
+    let ids: Vec<_> = messages.iter().map(|one| bench.server_id(one.id)).collect();
+    bench.delete_for_good(messages[0].id).await;
+    let log = || BegunMoves::new(bench.store.clone(), bench.account);
+    assert!(log().begun(ids.clone()).await.unwrap().is_empty());
+    let note = (ids[0].clone(), "copied".to_owned());
+    log().begin(vec![note.clone()]).await.unwrap();
+    assert_eq!(
+        log().begun(ids.clone()).await.unwrap(),
+        HashMap::from([note.clone()])
+    );
+
+    let database = rusqlite::Connection::open(bench.dir.path().join("mail.db")).unwrap();
+    database
+        .execute("DELETE FROM message_deletions", [])
+        .unwrap();
+    assert!(log().begun(ids).await.unwrap().is_empty());
+    assert!(
+        log().begin(vec![note]).await.is_err(),
+        "nobody waits for it"
+    );
+}
+
 async fn cut_off(
     can: &str,
     command: &str,
@@ -709,4 +1073,129 @@ async fn cut_off(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     bench.stop().await;
+}
+
+/// The server has the user's folders below `prefix`, and these.
+fn lay_out(fake: &Fake, prefix: &str, names: Vec<String>) {
+    let mut state = fake.state();
+    state.namespace = format!(r#"(("{prefix}" "/")) NIL (("" "/"))"#);
+    state.folders.retain(|name, _| name == "INBOX");
+    for name in names {
+        let new = || server::Folder::new("");
+        state.folders.entry(name).or_insert_with(new);
+    }
+}
+
+/// The folder of the account with this name, of which there is one.
+async fn only(store: &Store, account: AccountId, name: &str) -> Folder {
+    let folders = store.folders(account).await.unwrap();
+    let mut found = folders.into_iter().filter(|one| one.name.as_str() == name);
+    let one = found.next().unwrap_or_else(|| panic!("no {name}"));
+    assert!(found.next().is_none(), "two of {name}");
+    one
+}
+
+/// A new folder in `parent`, and the step that made it.
+async fn make(
+    store: &Store,
+    account: AccountId,
+    parent: Option<FolderId>,
+    name: &str,
+) -> (FolderId, StepId) {
+    let made = store.create_folder(account, parent, name.to_owned(), None);
+    let (id, acted) = made.await.unwrap().unwrap();
+    (id, acted.done.unwrap().step)
+}
+
+/// Everything that is made at the top of a mailbox or goes there, at servers that have the top in three places: beside the inbox, inside it, and inside
+/// it with other people's folders beside it. What is there once is not made a second time.
+#[tokio::test]
+async fn the_top_is_where_the_server_has_it() {
+    for (prefix, beside) in [("", None), ("INBOX/", None), ("INBOX/", Some("Team"))] {
+        let mut bench = Bench::new(3).await;
+        let there = |names: &[&str]| {
+            let mut all: Vec<String> = names.iter().map(|name| format!("{prefix}{name}")).collect();
+            all.extend(beside.map(str::to_owned));
+            all.push("INBOX".to_owned());
+            all.sort();
+            all
+        };
+        lay_out(&bench.fake, prefix, there(&["Trash", "Work"]));
+        let on_server = |bench: &Bench| -> Vec<String> {
+            let state = bench.fake.state();
+            state.folders.keys().cloned().collect()
+        };
+        bench.start().await;
+        let store = bench.store.clone();
+        let account = bench.account;
+        let ids: Vec<MessageId> = bench.messages().await.iter().map(|one| one.id).collect();
+        let [first, second, third] = ids.try_into().unwrap();
+        let act = async |message, action| {
+            let chosen = Chosen::Messages(vec![message]);
+            store.act(chosen, action).await.unwrap();
+        };
+        let folder = |name: &'static str| only(&store, account, name);
+        act(first, MailAction::Archive).await;
+        let (sent, _) = make(&store, account, None, "Sent").await;
+        let (plans, made) = make(&store, account, None, "Plans").await;
+        let later = Timestamp::from_unix_millis(Timestamp::now().unix_millis() + 3_600_000);
+        act(second, MailAction::Snooze(later)).await;
+        let work = folder("Work").await.id;
+        let (inner, _) = make(&store, account, Some(work), "Inner").await;
+        assert_eq!(bench.until_nothing_waits().await, 0, "{prefix} {beside:?}");
+        assert_eq!(
+            on_server(&bench),
+            there(&[
+                "Archive",
+                "Plans",
+                "Sent",
+                "Snoozed",
+                "Trash",
+                "Work",
+                "Work/Inner"
+            ])
+        );
+        store.move_folder(inner, None).await.unwrap().unwrap();
+        assert_eq!(bench.until_nothing_waits().await, 0, "{prefix} {beside:?}");
+        let all = there(&[
+            "Archive", "Inner", "Plans", "Sent", "Snoozed", "Trash", "Work",
+        ]);
+        assert_eq!(on_server(&bench), all);
+
+        // The list says the same, and what was made is found again.
+        bench.engine.as_ref().unwrap().refresh();
+        bench.up_to_date().await;
+        for name in ["Archive", "Inner", "Plans", "Sent", "Snoozed"] {
+            let one = folder(name).await;
+            assert_eq!(
+                (one.parent, one.server_id.is_provisional()),
+                (None, false),
+                "{name}"
+            );
+        }
+        assert_eq!(folder("Sent").await.id, sent);
+        assert_eq!(folder("Plans").await.id, plans);
+        assert_eq!(folder("Sent").await.role, FolderRole::SentItems);
+        act(third, MailAction::Archive).await;
+        assert_eq!(bench.until_nothing_waits().await, 0);
+        let archive = folder("Archive").await.id;
+        assert_eq!(common::messages(&store, archive).await.len(), 2);
+        assert_eq!(on_server(&bench), all);
+
+        // Back again: the archived message, the moved folder, and the new one.
+        store.undo(None).await.unwrap().unwrap();
+        store.move_folder(inner, Some(work)).await.unwrap().unwrap();
+        store.undo(None).await.unwrap().unwrap();
+        store.undo(Some(made)).await.unwrap().unwrap();
+        assert_eq!(bench.until_nothing_waits().await, 0, "{prefix} {beside:?}");
+        let left = on_server(&bench);
+        let at = |name: &str| left.contains(&format!("{prefix}{name}"));
+        // "Sent" is where the mailbox keeps what was sent by now, so it would stay.
+        assert!(
+            at("Inner") && !at("Work/Inner") && at("Sent") && !at("Plans"),
+            "{left:?}"
+        );
+        assert_eq!(common::messages(&store, archive).await.len(), 1);
+        bench.stop().await;
+    }
 }

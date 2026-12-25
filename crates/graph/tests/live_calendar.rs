@@ -30,7 +30,7 @@ use my_mail_graph::{
     EventRecord, EventTime, GraphClient, NewAttachment, Recurrence, RecurrenceEnd,
     RecurrencePattern, SeriesCut, SeriesRule, TimeSpan, TransactionId, Weekday, Zone,
 };
-use my_mail_model::Timestamp;
+use my_mail_model::{EmailAddress, Timestamp};
 use serde_json::json;
 
 const HOUR: i64 = 3_600_000;
@@ -355,12 +355,17 @@ async fn calendar_work() {
         round_trip(LiveTestSlot::Work).await;
         let graph = client(&session(LiveTestSlot::Work).await, 50);
         let me = graph.mailbox_addresses().await.unwrap();
-        let me = me.first().and_then(|address| address.parse().ok());
+        let me: EmailAddress = me[0].parse().unwrap();
         let known = graph
-            .free_busy(&[me.expect("an address")], spring_week())
+            .free_busy(std::slice::from_ref(&me), spring_week())
             .await
             .unwrap();
         assert!(known[0].busy.is_some(), "work: the user's own free times");
+        // The way to a colleague's calendar, with the one address that shares everything with this account: its own.
+        let by_address = CalendarPlace::Colleague(me);
+        let found = graph.calendar(&by_address).await.unwrap();
+        assert!(found.is_some(), "work: a calendar by its address");
+        graph.events_in(&by_address, spring_week()).await.unwrap();
         let nobody: CalendarPlace = CalendarPlace::Colleague("nobody@example.com".parse().unwrap());
         let refused = graph.calendar(&nobody).await.map(|found| found.is_some());
         let refused = refused.map_err(|error| error.kind());

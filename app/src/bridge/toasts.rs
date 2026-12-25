@@ -8,18 +8,24 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use my_mail_core::contacts::ContactsEvent;
 use my_mail_core::writing::DraftId;
-use my_mail_core::{AccountId, Command, Event};
+use my_mail_core::{AccountId, Command, Event, Timestamp};
 
 use super::acting;
+use super::contacts_doing::{Does, carry_out};
+use super::contacts_told::Told as ContactsTold;
 use super::desktop::ffi::copy_to_clipboard;
 use super::hub;
+use super::import_text::stopped_with_account;
+use super::mail_files::{being_saved, unfinished};
 use super::reading_view::{Notice, Offer};
 use super::sign_in::send;
 use super::toast_view::{Outcome, ToastView, Toasts};
+use super::when::Calendar;
 use super::writing_desk::Told;
 use crate::context;
-use crate::dispatch::Delivery;
+use crate::dispatch::{Delivery, Once};
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -84,6 +90,8 @@ pub struct ToastsRust {
     toasts: Toasts,
     /// The accounts in the core's last list, to word a failed removal.
     listed: Vec<AccountId>,
+    /// What was done with contacts.
+    contacts: ContactsTold,
 }
 
 impl cxx_qt::Initialize for qobject::Toasts {
@@ -94,7 +102,24 @@ impl cxx_qt::Initialize for qobject::Toasts {
             tracing::error!("Toasts created without an application context; it stays empty");
             return;
         };
-        context.dispatcher.attach(Box::new(move |event: &Event| {
+        // What came before this was there is said now.
+        let of_contacts = thread.clone();
+        let contacts = move |event: &Event| {
+            let Event::Contacts(event) = event else {
+                return Delivery::Delivered;
+            };
+            if !ContactsTold::is_told(event) {
+                return Delivery::Delivered;
+            }
+            let event = event.clone();
+            match of_contacts.queue(move |toasts| toasts.contacts_told(&event)) {
+                Ok(()) => Delivery::Delivered,
+                Err(_) => Delivery::Gone,
+            }
+        };
+        let dispatcher = &context.dispatcher;
+        dispatcher.attach_for(Once::Contacts, Box::new(contacts));
+        let accounts = Box::new(move |event: &Event| {
             if !matches!(
                 event,
                 Event::Accounts(_) | Event::AccountRemoved(_) | Event::AccountsProblem(_)
@@ -106,11 +131,29 @@ impl cxx_qt::Initialize for qobject::Toasts {
                 Ok(()) => Delivery::Delivered,
                 Err(_) => Delivery::Gone,
             }
-        }));
+        });
+        dispatcher.attach_for(Once::Accounts, accounts);
     }
 }
 
 impl qobject::Toasts {
+    /// Something was done with contacts, or could not be.
+    fn contacts_told(mut self: Pin<&mut Self>, event: &ContactsEvent) {
+        let calendar = Calendar::system(Timestamp::now());
+        let notice = acting::with(|acting| {
+            let mut object = self.as_mut().rust_mut();
+            object.contacts.apply(event, &acting.data, &calendar)
+        });
+        match notice {
+            // Several can stop at once.
+            Some(notice) if matches!(event, ContactsEvent::Ended(_)) => {
+                self.tell_in_turn(notice, None);
+            }
+            Some(notice) => self.tell(notice),
+            None => {}
+        }
+    }
+
     fn apply(mut self: Pin<&mut Self>, event: &Event) {
         let command = match event {
             Event::Accounts(list) => {
@@ -126,11 +169,13 @@ impl qobject::Toasts {
                 return;
             }
             Event::AccountRemoved(account) => {
-                let command = self
-                    .as_mut()
-                    .rust_mut()
-                    .toasts
-                    .removed(account.id, &account.address);
+                let stopped =
+                    stopped_with_account(&unfinished(account.id), &being_saved(account.id));
+                let command =
+                    self.as_mut()
+                        .rust_mut()
+                        .toasts
+                        .removed(account.id, &account.address, &stopped);
                 hub::change(|shared| shared.set_removal_pending(true));
                 command
             }
@@ -154,6 +199,12 @@ impl qobject::Toasts {
         self.tell_with(notice, None);
     }
 
+    /// Something that nobody may miss, in its turn.
+    pub(crate) fn tell_in_turn(mut self: Pin<&mut Self>, notice: Notice, seen: Option<Command>) {
+        let command = self.as_mut().rust_mut().toasts.tell_in_turn(notice, seen);
+        self.told(command);
+    }
+
     /// The same, with a second button.
     pub(crate) fn tell_with(
         mut self: Pin<&mut Self>,
@@ -164,10 +215,44 @@ impl qobject::Toasts {
         self.told(command);
     }
 
+    /// How far something is.
+    pub(crate) fn tell_progress(mut self: Pin<&mut Self>, notice: Notice, begins: bool) {
+        let command = self
+            .as_mut()
+            .rust_mut()
+            .toasts
+            .tell_progress(notice, begins);
+        self.told(command);
+    }
+
+    /// It is over, and nothing is said about it.
+    pub(crate) fn progress_over(mut self: Pin<&mut Self>) {
+        if self.as_mut().rust_mut().toasts.progress_over() {
+            self.told(None);
+        }
+    }
+
     /// Something about a mail that was written.
     pub(crate) fn tell_writing(mut self: Pin<&mut Self>, told: Told) {
         let command = self.as_mut().rust_mut().toasts.tell_writing(told);
         self.told(command);
+    }
+
+    /// A change in the calendar that can be taken back.
+    pub(crate) fn tell_step(mut self: Pin<&mut Self>, step: i64, notice: Notice, starts: bool) {
+        let command = self
+            .as_mut()
+            .rust_mut()
+            .toasts
+            .tell_step(step, notice, starts);
+        self.told(command);
+    }
+
+    /// It can't be taken back any more.
+    pub(crate) fn step_over(mut self: Pin<&mut Self>, step: i64) {
+        if self.as_mut().rust_mut().toasts.step_over(step) {
+            self.told(None);
+        }
     }
 
     /// The message is not being sent any more.
@@ -179,12 +264,11 @@ impl qobject::Toasts {
 
     /// Another toast shows, and `command` follows from the one before.
     fn told(mut self: Pin<&mut Self>, command: Option<Command>) {
+        let seen = self.as_mut().rust_mut().toasts.go_on();
         let pending = self.toasts.removal_pending();
         hub::change(|shared| shared.set_removal_pending(pending));
         self.as_mut().refresh();
-        if let Some(command) = command {
-            send(command);
-        }
+        command.into_iter().chain(seen).for_each(send);
     }
 
     pub(crate) fn act(self: Pin<&mut Self>) {
@@ -205,12 +289,20 @@ impl qobject::Toasts {
 
     fn finish(mut self: Pin<&mut Self>, outcome: Outcome) {
         let offer = self.as_mut().rust_mut().toasts.outcome(outcome);
+        // The next one takes its place at once.
+        let seen = self.as_mut().rust_mut().toasts.go_on();
         let pending = self.toasts.removal_pending();
         hub::change(|shared| shared.set_removal_pending(pending));
         self.as_mut().refresh();
+        if let Some(seen) = seen {
+            send(seen);
+        }
         match offer {
             Some(Offer::Send(command)) => send(command),
             Some(Offer::SendAll(commands)) => commands.into_iter().for_each(send),
+            Some(Offer::RuleEditor) => {
+                hub::rule_editor(super::rule_editor::qobject::RuleEditor::bring_back);
+            }
             Some(Offer::Copy(text)) => copy_to_clipboard(&QString::from(&text)),
             Some(Offer::OpenDrafts(drafts, at)) => {
                 super::compose::run(|desk| desk.open_again(drafts, at));
@@ -219,7 +311,21 @@ impl qobject::Toasts {
                 hub::account_page(move |page| page.show_in_settings(account));
             }
             Some(Offer::SaveSignatures) => hub::save_signatures_again(),
+            Some(Offer::ContactForm(closed)) => {
+                hub::contact_form(move |form| form.again(*closed));
+                hub::contact_details(
+                    super::contact_details::qobject::ContactDetails::edit_requested,
+                );
+            }
+            Some(Offer::EditContact(contact)) => {
+                carry_out(Does::Person(contact));
+                carry_out(Does::Edit { contact, at: "" });
+            }
+            Some(Offer::ShowContact(contact)) => carry_out(Does::Person(contact)),
             Some(Offer::Outbox(draft)) => hub::open_outbox(Some(draft)),
+            Some(Offer::ShowEvent(key, day)) => super::calendar::show_event(key, Some(day)),
+            Some(Offer::EventForm(how)) => super::event_forms::open(how),
+            Some(Offer::QuickEvent(thrown)) => super::quick_event::bring_back(thrown),
             None => {}
         }
     }

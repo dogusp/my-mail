@@ -9,12 +9,14 @@
 //! Written from <https://support.google.com/mail/answer/7190> and
 //! <https://developers.google.com/workspace/gmail/api/guides/filtering>.
 
+use std::sync::Arc;
+
 use jiff::civil::Date;
 use my_mail_gmail::{ListQuery, MessageId, PageToken};
 use my_mail_model::{ServerId, Timestamp};
 use my_mail_search::{Filter, State, Term, Text, fold, quotable};
 
-use super::labels::{Target, label_of, target};
+use super::labels::Target;
 use super::{GmailMailbox, NAME, map};
 use crate::error::ProviderError;
 use crate::reading::{Found, Rest, Search, SearchOn};
@@ -202,11 +204,15 @@ impl GmailMailbox {
         if words.is_empty() {
             return Ok(Found::default());
         }
+        let labels = match folder {
+            Some(_) => self.labels_to_move().await?,
+            None => Arc::default(),
+        };
         let mut query = match folder {
             None => ListQuery::all().with_spam_and_trash(),
-            Some(folder) => match target(folder).ok_or(ProviderError::Gone(NAME))? {
+            Some(folder) => match labels.target(folder).ok_or(ProviderError::Gone(NAME))? {
                 Target::In(place) => {
-                    ListQuery::labelled(label_of(place).ok_or(ProviderError::Gone(NAME))?)
+                    ListQuery::labelled(labels.of_place(place).ok_or(ProviderError::Gone(NAME))?)
                 }
                 Target::AllMail => {
                     let elsewhere = ["-in:inbox", "-in:sent", "-in:drafts"];

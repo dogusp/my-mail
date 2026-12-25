@@ -36,8 +36,15 @@ impl Writing {
             settings: settings.subscribe(),
             notify: None,
             mail: bench.inputs.clone(),
+            reading: None,
+            from_files: crate::reading::FromFiles::default(),
+            copies: crate::reading::files::Copies::new(None),
             accounts: None,
             events: EventSink::new(tx),
+            protects: None,
+            opens: None,
+            key_news: None,
+            keys_say: None,
         });
         Self {
             inputs: opened.inputs,

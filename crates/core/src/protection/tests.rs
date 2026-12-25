@@ -13,7 +13,7 @@ use my_mail_store::{KeyAddress, KeyForm, KeyKind, KeyName, KeyRef, OwnKeyId, Sto
 
 use super::say::{Around, closed, signature, unchecked};
 use super::view::{
-    CannotOpen, Doubt, HowKnown, LookedUp, NotKnown, ProtectionNotice as Notice,
+    CannotOpen, Doubt, HowKnown, KeyChoice, LookedUp, NotKnown, ProtectionNotice as Notice,
     SignatureMark as Mark,
 };
 use crate::keys::{NoKey, NoPassphrase, NoStore};
@@ -103,7 +103,11 @@ fn every_other_verdict_has_its_mark_and_its_notice() {
             Mark::NotCompared { is_first: false },
             None,
         ),
-        (Verdict::KeyChanged, Mark::NewKey, Some(Notice::KeyChanged)),
+        (
+            Verdict::KeyChanged,
+            Mark::NewKey,
+            Some(Notice::KeyChanged { until: None }),
+        ),
         (
             Verdict::OtherSender(others.clone()),
             Mark::SomebodyElse,
@@ -194,6 +198,17 @@ async fn numbers() -> Vec<OwnKeyId> {
     numbers
 }
 
+fn choice(key: OwnKeyId) -> KeyChoice {
+    KeyChoice {
+        key,
+        address: None,
+        is_used: true,
+        made: None,
+        until: None,
+        fingerprint: String::new(),
+    }
+}
+
 #[tokio::test]
 async fn a_closed_message_says_why_and_what_helps() {
     let numbers = numbers().await;
@@ -207,14 +222,15 @@ async fn a_closed_message_says_why_and_what_helps() {
         is_kept: true,
         ..around()
     };
+    let choices: Vec<_> = numbers.iter().copied().map(choice).collect();
     let which = |tried| Around {
-        choices: numbers.clone(),
+        choices: choices.clone(),
         tried,
         ..Around::default()
     };
     let unlock = |is_wrong| Notice::Unlock { key, is_wrong };
     let which_notice = |tried| Notice::WhichKey {
-        choices: numbers.clone(),
+        choices: choices.clone(),
         tried,
     };
     for (why, around, told) in [

@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use my_mail_discover::{AddressProblem, Discoverer, Limits, Outcome, Problem, TestNetwork};
+use my_mail_imap::ImapServer;
 use my_mail_model::{AccountKind, Encryption, Identity, MailAccess, Origin};
 use my_mail_net::{Fingerprint, Host, TlsClient};
 use my_mail_store::StoreError;
@@ -35,6 +36,8 @@ pub(super) struct World {
     pub(super) smtp: Mail,
     /// How Google is reached, once a test has one.
     pub(super) google: Option<Google>,
+    /// Where Gmail's mail server is, for a test that needs its mail.
+    pub(super) gmail_imap: Option<ImapServer>,
     /// Who has calendars and contacts, once a test has somebody.
     pub(super) dav: Option<Davs>,
     /// The servers of the last card that had some: what is typed is for them.
@@ -80,6 +83,7 @@ impl World {
             imap,
             smtp,
             google: None,
+            gmail_imap: None,
             dav: None,
             shown: no_servers(),
         };
@@ -112,6 +116,9 @@ impl World {
         if let Some(dav) = &self.dav {
             assert!(shared.davs.set(dav.clone()).is_ok());
         }
+        if let Some(server) = &self.gmail_imap {
+            assert!(shared.gmail_imap.set(server.clone()).is_ok());
+        }
         if let Some(google) = &self.google {
             assert!(shared.google.set(google.clone()).is_ok());
         }
@@ -140,6 +147,7 @@ impl World {
 
     pub(super) fn start(&self, address: &str) {
         self.press(AddingCommand::Start {
+            attempt: crate::SignInAttempt::default(),
             address: address.to_owned(),
             window: ParentWindow::none(),
         });
@@ -821,6 +829,35 @@ pub(super) async fn by_hand(world: &mut World, address: &str, servers: TypedServ
     assert_eq!(world.state().await, looking());
     assert!(matches!(world.state().await, AddingState::ByHand { .. }));
     world.press(AddingCommand::UseServers(Box::new(servers)));
+}
+
+/// One that is known by its address before anything is asked, at "münchen.example" as it is read and as it is sent.
+#[tokio::test]
+async fn an_account_that_is_here_is_named_however_its_domain_is_written() {
+    let mut world = World::new().await;
+    world.smtp.user = "ann";
+    world.smtp.tls = world.imap.tls.clone();
+    world.internet.mail(465, world.smtp.clone()).await;
+    world.renew().await;
+    let mut typed = servers("localhost");
+    typed.outgoing_password = None;
+    typed.outgoing = fields("localhost", "465", Encryption::Tls, "");
+    world.start("ann@m\u{fc}nchen.example");
+    world.press(AddingCommand::EnterServers);
+    assert!(matches!(world.state().await, AddingState::Looking { .. }));
+    assert!(matches!(world.state().await, AddingState::ByHand { .. }));
+    world.press(AddingCommand::UseServers(Box::new(typed)));
+    let (account, _) = world.added().await;
+    let asked = world.internet.state().questions.len();
+    for again in ["Ann@xn--mnchen-3ya.example", "ann@M\u{dc}NCHEN.example"] {
+        world.start(again);
+        let existing = account.clone();
+        assert_eq!(world.state().await, AddingState::AlreadyAdded { existing });
+        assert_eq!(world.internet.state().questions.len(), asked);
+    }
+    // One that only looks like it is another.
+    world.start("ann@munchen.example");
+    assert!(matches!(world.state().await, AddingState::Looking { .. }));
 }
 
 #[tokio::test]

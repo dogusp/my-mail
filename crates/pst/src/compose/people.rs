@@ -9,7 +9,7 @@ use std::io::{Read, Seek};
 
 use my_mail_compose::Recipient;
 use my_mail_mime::{Outgoing, Seed, SentTime};
-use my_mail_model::{EmailAddress, Timestamp};
+use my_mail_model::{EmailAddress, Timestamp, address_key};
 
 use super::Composer;
 use crate::LossKind;
@@ -44,16 +44,18 @@ pub(super) struct People {
 }
 
 /// The properties one person is in: name, address, internet address, entry id.
-type Names = [u16; 4];
+pub(super) type Names = [u16; 4];
 
-const FROM: Names = [0x0042, 0x0065, 0x5d02, 0x0041];
-const SENDER: Names = [0x0c1a, 0x0c1f, 0x5d01, 0x0c19];
+pub(super) const FROM: Names = [0x0042, 0x0065, 0x5d02, 0x0041];
+pub(super) const SENDER: Names = [0x0c1a, 0x0c1f, 0x5d01, 0x0c19];
 /// The columns of a recipient.
 const RECIPIENT: Names = [0x3001, 0x3003, 0x39fe, 0x0fff];
 const OTHER_NAME: u16 = 0x5ff6;
 const NOTE: u16 = 0x0c1b;
 const REPORT: u16 = 0x1001;
 const KIND: u16 = 0x0c15;
+const ABOUT: u16 = 0x5ffd;
+const ANSWER: u16 = 0x5fff;
 const REPLY_TO: u16 = 0x004f;
 /// What Outlook shows of the people it goes to: `PidTagDisplayTo`, `PidTagDisplayCc`, `PidTagDisplayBcc`.
 const SHOWN: [u16; 3] = [0x0e04, 0x0e03, 0x0e02];
@@ -79,7 +81,7 @@ pub(super) fn address(text: &str) -> Option<EmailAddress> {
 
 impl Person {
     /// Somebody by their name and the first of `addresses` that is one. `None` when nothing is known.
-    fn new(name: Option<String>, addresses: &[Option<String>; 3]) -> Option<Self> {
+    pub(super) fn new(name: Option<String>, addresses: &[Option<String>; 3]) -> Option<Self> {
         let written = addresses.iter().flatten().next().cloned();
         let address = addresses
             .iter()
@@ -108,6 +110,17 @@ impl Person {
             note: None,
         })
     }
+}
+
+/// Somebody in the list of recipients.
+pub(super) struct Invited {
+    /// 1: they are needed; 2: they need not come; 3: a room or a thing. Of mail: to, copy, hidden copy.
+    pub(super) kind: i64,
+    /// `PidTagRecipientFlags`.
+    pub(super) flags: i64,
+    /// `PidTagRecipientTrackStatus`.
+    pub(super) answer: i64,
+    pub(super) person: Person,
 }
 
 impl People {
@@ -146,7 +159,7 @@ impl<R: Read + Seek> Composer<'_, R> {
             (Some(from), Some(sender)) => {
                 let is_other = match (&from.address, &sender.address) {
                     (Some(from), Some(sender)) => {
-                        !from.as_str().eq_ignore_ascii_case(sender.as_str())
+                        address_key(from.as_str()) != address_key(sender.as_str())
                     }
                     _ => from.name != sender.name,
                 };
@@ -168,7 +181,7 @@ impl<R: Read + Seek> Composer<'_, R> {
         Ok(people)
     }
 
-    fn person(
+    pub(super) fn person(
         &mut self,
         props: &Props,
         [name, email, smtp, id]: Names,
@@ -217,6 +230,23 @@ impl<R: Read + Seek> Composer<'_, R> {
         page: Option<u32>,
         people: &mut People,
     ) -> Result<(), Fault> {
+        for one in self.everybody_invited(props, page)? {
+            match one.kind {
+                2 => people.cc.push(one.person),
+                3 => people.bcc.push(one.person),
+                _ => people.to.push(one.person),
+            }
+        }
+        Ok(())
+    }
+
+    /// Everybody a message goes to, or an appointment is with, in the order of the file.
+    pub(super) fn everybody_invited(
+        &mut self,
+        props: &Props,
+        page: Option<u32>,
+    ) -> Result<Vec<Invited>, Fault> {
+        let mut all = Vec::new();
         let mut first = 0;
         let mut count = 0;
         let table = match whole(self.ndb.sub_node(props.sub, RECIPIENTS))? {
@@ -227,37 +257,33 @@ impl<R: Read + Seek> Composer<'_, R> {
                         break;
                     }
                 }
-                return Ok(());
+                return Ok(all);
             }
             Ok(Some(node)) => whole(Table::open(self.ndb, node))?,
             Err(damage) => Err(damage),
         };
         let Ok(table) = table else {
             self.lose(LossKind::People, None);
-            return Ok(());
+            return Ok(all);
         };
         loop {
             let Ok(rows) = whole(table.row_ids(self.ndb, first))? else {
                 self.lose(LossKind::People, None);
-                return Ok(());
+                return Ok(all);
             };
             let Some((last, _)) = rows.last() else {
-                return Ok(());
+                return Ok(all);
             };
             first = u64::from(*last) + 1;
             for (_, row) in rows {
                 count += 1;
                 if count > MAX_PEOPLE {
                     self.lose(LossKind::People, None);
-                    return Ok(());
+                    return Ok(all);
                 }
                 match whole(self.recipient(&table, row, page))? {
-                    Ok((kind, Some(person))) => match kind {
-                        2 => people.cc.push(person),
-                        3 => people.bcc.push(person),
-                        _ => people.to.push(person),
-                    },
-                    Ok((_, None)) | Err(_) => self.lose(LossKind::People, None),
+                    Ok(Some(one)) => all.push(one),
+                    Ok(None) | Err(_) => self.lose(LossKind::People, None),
                 }
             }
         }
@@ -269,7 +295,7 @@ impl<R: Read + Seek> Composer<'_, R> {
         table: &Table,
         row: u32,
         page: Option<u32>,
-    ) -> Result<(i64, Option<Person>), Fault> {
+    ) -> Result<Option<Invited>, Fault> {
         let row = table.row(self.ndb, row)?;
         let mut damage = None::<Damage>;
         let mut cell = |id: u16| {
@@ -279,7 +305,10 @@ impl<R: Read + Seek> Composer<'_, R> {
                 None
             }))
         };
-        let kind = cell(KIND)?.and_then(|kind| kind.number()).unwrap_or(1);
+        let mut number = |id: u16| Ok::<_, Fault>(cell(id)?.and_then(|value| value.number()));
+        let kind = number(KIND)?.unwrap_or(1);
+        let flags = number(ABOUT)?.unwrap_or_default();
+        let answer = number(ANSWER)?.unwrap_or_default();
         let mut text = |id: u16| {
             let text = cell(id)?.and_then(|text| text.text(page));
             Ok::<_, Fault>(text.filter(|text| !text.trim().is_empty()))
@@ -295,8 +324,13 @@ impl<R: Read + Seek> Composer<'_, R> {
         if let (None, Some(damage)) = (&person, damage) {
             return Err(damage.into());
         }
-        // The upper bits say other things about them.
-        Ok((kind & 3, person.map(|person| Person { note, ..person })))
+        Ok(person.map(|person| Invited {
+            // The upper bits say other things about them.
+            kind: kind & 3,
+            flags,
+            answer,
+            person: Person { note, ..person },
+        }))
     }
 }
 

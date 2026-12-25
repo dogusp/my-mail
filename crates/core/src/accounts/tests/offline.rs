@@ -11,6 +11,7 @@ use my_mail_sync::Connectivity;
 
 fn ours() -> Command {
     Command::StartSignIn {
+        attempt: crate::SignInAttempt::default(),
         target: SignInTarget::Ours,
         window: ParentWindow::wayland("exported-handle"),
     }
@@ -136,7 +137,9 @@ async fn cancel_or_another_sign_in_disarms_the_retry() {
     let mut bench = unreachable(Connectivity::Offline).await;
     bench.send(ours());
     assert_eq!(fails_offline(&mut bench).await, offline(true));
-    bench.send(Command::CancelSignIn);
+    bench.send(Command::CancelSignIn {
+        attempt: crate::SignInAttempt::default(),
+    });
     assert_eq!(bench.state().await, SignInState::Idle);
     bench.network.send_replace(Connectivity::Online);
     bench.quiet().await;
@@ -147,6 +150,7 @@ async fn cancel_or_another_sign_in_disarms_the_retry() {
     bench.send(ours());
     assert_eq!(fails_offline(&mut bench).await, offline(true));
     bench.send(Command::StartSignIn {
+        attempt: crate::SignInAttempt::default(),
         target: SignInTarget::Organisation {
             client_id: super::support::CLIENT.to_owned(),
             tenant: super::support::TENANT.to_owned(),
@@ -178,6 +182,7 @@ async fn signing_in_again_offline_is_repeated_for_the_same_account() {
     let mut bench = Bench::start_over(dir, vault, Some(Platform::offline().await)).await;
     bench.network.send_replace(Connectivity::Offline);
     bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: account.id,
         window: ParentWindow::none(),
     });
@@ -213,6 +218,7 @@ async fn an_account_removed_while_the_retry_waits_is_gone_when_it_runs() {
     let mut bench = Bench::start_over(dir, vault, Some(Platform::offline().await)).await;
     bench.network.send_replace(Connectivity::Offline);
     bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: account.id,
         window: ParentWindow::none(),
     });

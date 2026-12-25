@@ -14,12 +14,21 @@ use crate::system;
 /// So much of the beginning and of the end of a file is compared.
 const ENDS: u64 = 1024 * 1024;
 
+/// So many pieces between them are too, spread evenly over the file.
+const PIECES: u64 = 16;
+
+/// The size of each.
+const PIECE: u64 = 64 * 1024;
+
 /// What an import needs of its source to go on after a restart, to be stored in any format of `serde`.
 ///
-/// It holds the places of the files, and what tells them from others: their size, and a checksum of their first and
-/// last megabyte. A copy of a file is as good as the file ([`Self::moved_to`]). A file in which something was
-/// changed in the middle without a change of its size passes; Thunderbird does that when a message is marked as
-/// read, and all messages are still where they were. Each message is looked at again when it is read.
+/// It holds the places of the files, and what tells them from others: their size, when they were changed last, and a
+/// checksum of their first and last megabyte and of some places in between. A copy of a file is as good as the file
+/// ([`Self::moved_to`]), whatever its time is.
+///
+/// While an import runs, a file with another time goes on as long as the rest is the same: Thunderbird writes into it
+/// when a message is marked as read, and all messages are still where they were. When the import goes on in another
+/// run, nobody knows what was written meanwhile, and the file counts as changed.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// What was chosen.
@@ -29,6 +38,9 @@ pub struct Record {
     /// What the person said Gmail's labels mean: the messages are what they are by it.
     pub(crate) labels: crate::Labels,
     pub(crate) notes: Vec<Note>,
+    /// The files of calendars and contacts, in the order of their numbers.
+    #[serde(default)]
+    pub(crate) shelves: Vec<FileRecord>,
 }
 
 impl Record {
@@ -36,6 +48,29 @@ impl Record {
     #[must_use]
     pub fn moved_to(mut self, places: &[PathBuf]) -> Self {
         self.roots = places.iter().map(|place| SavedPath::new(place)).collect();
+        for file in self.files.iter_mut().chain(&mut self.shelves) {
+            file.print.changed = None;
+        }
+        self
+    }
+
+    /// Notes when the files were changed last, as they are now, after [`Self::moved_to`]. Whether they are the same is seen when they are
+    /// opened. It waits for the disk.
+    #[must_use]
+    pub fn with_times(mut self) -> Self {
+        let roots = self.places();
+        for file in self.files.iter_mut().chain(&mut self.shelves) {
+            let root = usize::try_from(file.root).ok();
+            let root = root.and_then(|root| roots.get(root));
+            let opened = root.zip(file.inside.path()).and_then(|(root, inside)| {
+                if inside.as_os_str().is_empty() {
+                    system::open_chosen(root).ok()
+                } else {
+                    system::open_inside(root, &inside).ok()
+                }
+            });
+            file.print.changed = opened.and_then(|(_, metadata)| millis(&metadata));
+        }
         self
     }
 
@@ -115,6 +150,17 @@ pub(crate) enum SavedPath {
     Units(Vec<u16>),
 }
 
+impl fmt::Debug for FileRecord {
+    /// Without the path.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FileRecord")
+            .field("root", &self.root)
+            .field("is_message", &self.is_message)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SavedPath {
     pub(crate) fn new(path: &Path) -> Self {
         match path.to_str() {
@@ -135,8 +181,20 @@ impl SavedPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Print {
     pub(crate) size: u64,
-    /// Of the first and the last megabyte.
-    ends: [u8; 32],
+    /// When it was changed last, in milliseconds since 1970; `None` when nobody can say, or for a copy.
+    changed: Option<i64>,
+    /// Of the first and the last megabyte, and of some places in between.
+    sum: [u8; 32],
+}
+
+fn millis(metadata: &Metadata) -> Option<i64> {
+    let changed = metadata.modified().ok()?;
+    match changed.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_millis()).ok(),
+        Err(before) => i64::try_from(before.duration().as_millis())
+            .ok()
+            .map(|millis| -millis),
+    }
 }
 
 /// What the system says about a file: as long as it is the same, nobody wrote into it.
@@ -170,9 +228,16 @@ impl Print {
         let size = file.seek(SeekFrom::End(0))?;
         let mut hash = Sha256::new();
         let mut buffer = vec![0; 64 * 1024];
-        for start in [0, size.saturating_sub(ENDS)] {
+        let changed = millis(&file.metadata()?);
+        let last = size.saturating_sub(ENDS);
+        let between = last.saturating_sub(ENDS);
+        let pieces = (0..PIECES)
+            .map(|piece| (ENDS + between / PIECES * piece, PIECE))
+            .filter(|_| between > 0);
+        let parts = [(0, ENDS)].into_iter().chain(pieces).chain([(last, ENDS)]);
+        for (start, length) in parts {
             file.seek(SeekFrom::Start(start))?;
-            let mut part = file.take(ENDS);
+            let mut part = file.take(length);
             loop {
                 let count = match part.read(&mut buffer) {
                     Ok(0) => break,
@@ -185,8 +250,20 @@ impl Print {
         }
         Ok(Self {
             size,
-            ends: hash.finalize().into(),
+            changed,
+            sum: hash.finalize().into(),
         })
+    }
+
+    /// Whether the same stands in both, as far as they are compared.
+    pub(crate) fn has_same_content(&self, other: &Self) -> bool {
+        self.size == other.size && self.sum == other.sum
+    }
+
+    /// Whether nobody wrote into it since, either. A time that is not known says nothing.
+    pub(crate) fn is_untouched(&self, now: &Self) -> bool {
+        let times = self.changed.zip(now.changed);
+        self.has_same_content(now) && times.is_none_or(|(then, now)| then == now)
     }
 }
 
@@ -203,27 +280,65 @@ mod tests {
     }
 
     #[test]
-    fn a_print_covers_the_size_and_both_ends() {
-        let mut bytes = vec![b'a'; 3 << 20];
+    fn a_print_covers_the_size_both_ends_and_places_between() {
+        const MIB: usize = 1 << 20;
+        // Between the ends there are 16 MiB, so a piece begins at each.
+        let mut bytes = vec![b'a'; 18 * MIB];
         let whole = print(&bytes);
-        assert_eq!(whole.size, 3 << 20);
+        let is_same = |bytes: &[u8]| whole.has_same_content(&print(bytes));
+        assert!(is_same(&bytes));
         bytes.push(b'a');
-        assert_ne!(print(&bytes), whole);
+        assert!(!is_same(&bytes));
         bytes.pop();
         for (at, is_seen) in [
             (0, true),
-            ((1 << 20) - 1, true),
-            (1 << 20, false),
-            ((2 << 20) - 1, false),
-            (2 << 20, true),
-            ((3 << 20) - 1, true),
+            (MIB - 1, true),
+            (MIB, true),
+            (MIB + (64 << 10), false),
+            (9 * MIB, true),
+            (16 * MIB + (64 << 10) - 1, true),
+            (17 * MIB - 1, false),
+            (17 * MIB, true),
+            (18 * MIB - 1, true),
         ] {
             bytes[at] = b'b';
-            assert_eq!(print(&bytes) != whole, is_seen, "{at}");
+            assert_eq!(!is_same(&bytes), is_seen, "{at}");
             bytes[at] = b'a';
         }
-        assert_eq!(print(&bytes), whole);
-        assert_ne!(print(b""), print(b"a"));
+        assert!(!print(b"").has_same_content(&print(b"a")));
+        // All of a small one is covered.
+        let small = vec![b'a'; 2 * MIB + 5];
+        let whole = print(&small);
+        for at in (0..small.len()).step_by(16_001) {
+            let mut other = small.clone();
+            other[at] = b'b';
+            assert!(!whole.has_same_content(&print(&other)), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_file_somebody_wrote_into_is_not_untouched() {
+        use std::time::Duration;
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"text").unwrap();
+        let at = |time| {
+            file.set_modified(time).unwrap();
+            Print::of(&file).unwrap()
+        };
+        let whole = at(UNIX_EPOCH + Duration::from_millis(5000));
+        assert_eq!(whole.changed, Some(5000));
+        assert!(whole.is_untouched(&at(UNIX_EPOCH + Duration::from_millis(5000))));
+        let later = at(UNIX_EPOCH + Duration::from_millis(5001));
+        assert!(whole.has_same_content(&later) && !whole.is_untouched(&later));
+        assert_eq!(at(UNIX_EPOCH - Duration::from_secs(1)).changed, Some(-1000));
+        // Nobody knows the time.
+        let copy = Print {
+            changed: None,
+            ..whole
+        };
+        assert!(copy.is_untouched(&later) && later.is_untouched(&copy));
+        assert!(!copy.is_untouched(&print(b"next")));
     }
 
     #[test]

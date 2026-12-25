@@ -27,6 +27,10 @@ fn to_folder(id: &str) -> WishedAction {
     WishedAction::Do(RuleAction::MoveTo(FolderId::from_stored(id).unwrap()))
 }
 
+fn labelled(name: &str) -> WishedAction {
+    WishedAction::Do(RuleAction::Categorise(list(&[name])))
+}
+
 fn wish(tests: Vec<RuleTest>, one_is_enough: bool, exceptions: Vec<RuleTest>) -> RuleWish {
     RuleWish {
         name: String::new(),
@@ -244,7 +248,13 @@ async fn what_is_done_becomes_labels() {
 async fn a_rule_is_made_once_changed_and_deleted() {
     let gmail = FakeGmail::start().await;
     let (mailbox, ids) = with_labels(&gmail, &["Travel"]);
-    let made = acting(vec![to_folder(&ids[0])]);
+    let made = acting(vec![labelled("Travel"), to_folder(ALL_MAIL)]);
+    // By the label's id it is the same filter.
+    let by_id = acting(vec![to_folder(&ids[0])]);
+    assert_eq!(
+        mailbox.rule_for_google(&by_id).await.unwrap(),
+        mailbox.rule_for_google(&made).await.unwrap()
+    );
     let draft = mailbox.rule_for_google(&made).await.unwrap().unwrap();
     // The answer is lost, and it is there all the same.
     gmail.fail("POST settings/filters", 1, Fault::LostAnswer);
@@ -319,6 +329,51 @@ async fn a_label_made_meanwhile_is_found_and_one_that_is_gone_is_said() {
     let read = read_filter(filter, &Labels::default());
     assert!(read.label_is_gone);
     assert_eq!(read.wish, Some(gone));
+}
+
+/// "Apply the label, skip the Inbox" says the label by its name, whoever made it, and in whichever order it was said here.
+#[tokio::test]
+async fn a_label_that_takes_mail_out_of_the_inbox_is_read_by_its_name() {
+    let gmail = FakeGmail::start().await;
+    let (mailbox, ids) = with_labels(&gmail, &["Travel"]);
+    let labels = mailbox.labels().await.unwrap();
+    let read = |action: Value| {
+        let rule = read_filter(filter(&action), &labels);
+        assert!(rule.lock.is_none() && !rule.label_is_gone, "{action}");
+        rule.wish.unwrap().actions
+    };
+    let (label, archive) = (labelled("Travel"), to_folder(ALL_MAIL));
+    assert_eq!(
+        read(json!({"addLabelIds": [ids[0]], "removeLabelIds": ["INBOX"]})),
+        [label.clone(), archive.clone()]
+    );
+    assert_eq!(
+        read(json!({"addLabelIds": ["STARRED", ids[0]], "removeLabelIds": ["UNREAD", "INBOX"]})),
+        [
+            label.clone(),
+            archive.clone(),
+            WishedAction::Flag,
+            WishedAction::Do(RuleAction::MarkRead)
+        ]
+    );
+    assert_eq!(
+        read(json!({"addLabelIds": [ids[0]]})),
+        std::slice::from_ref(&label)
+    );
+    assert_eq!(
+        read(json!({"removeLabelIds": ["INBOX"]})),
+        std::slice::from_ref(&archive)
+    );
+    for said in [[label.clone(), archive.clone()], [archive, label]] {
+        let wish = acting(said.to_vec());
+        let draft = mailbox.rule_for_google(&wish).await.unwrap().unwrap();
+        let made = mailbox.create_rule(&draft).await.unwrap();
+        assert!(draft.is_kept_in(&made));
+        let mut there = made.wish.unwrap().actions;
+        there.sort_by_key(|action| action != &said[0]);
+        assert_eq!(there, said);
+    }
+    assert_eq!(mailbox.rules().await.unwrap().len(), 1);
 }
 
 fn filter(action: &Value) -> Filter {

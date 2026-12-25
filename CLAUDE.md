@@ -53,26 +53,35 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   hand" in ROADMAP; everything else continues meanwhile, with fixtures and fakes where needed.
   **One exception: the look** (the owner's rule, 2026-12-15). Screens are drawn on the design canvas
   first; no interface code is written for a screen until the owner has approved its drawing.
+  **Words are not part of that exception** (the owner's permanent rule, 2026-12-25): sentences, labels, button names and what screen readers
+  say are never asked about again. Whoever writes a part words them in the voice of `docs/DESIGN.md`, from approved parts of the interface,
+  puts them on screen with their tests and writes them into `docs/DESIGN.md` in the same change. The reviewers check them, and the owner
+  reads them there. New screens and a new look are still drawn and approved first.
 - **End to end, industry standard.** A milestone is built through every layer (core, bridge,
   interface, tests, docs, CI) to production quality, not as a prototype: typed errors, no panics in
   library code, documented public APIs, accessible and keyboard-operable interface, light and dark.
-- **Tests always run.** Unit, integration (recorded fixtures), property, fuzz and QML tests, live
-  tests against the test accounts, and running the app on Linux. Before every commit:
-  `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  the tests of what changed (next rule), plus the live tests when the change touches a provider. The `testing`
-  skill has the details. Report real results only.
-- **Test what changed, once** (the owner's rule, 2026-12-22). While working and before a commit, run only
-  the tests of the crates, controls and views that changed (`cargo test -p <crate>`, a filter, or
-  one QML file), once. Never the whole workspace, never the same green tests again "to be sure", no
-  long fuzz runs or benchmarks for a change that does not touch them. CI runs the whole suite on
-  every push, in another environment, and is the safety net: nobody waits for it, a red CI is fixed
-  first. One green run here is enough to push. A test that fails now and then is
-  repeated only to find out why. This goes into every agent's brief.
+- **Write first, build once** (the owner's permanent rule, 2026-12-25; it replaces "test what changed" of 2026-12-22 and the
+  checks before every commit). In this order:
+  1. **Agents write** their whole part: code, screens, docs and its complete tests. **No agent compiles or runs anything**: no
+     `cargo build`, `check`, `clippy`, `test` or `run`, no QML run, no test desk. `cargo fmt` is fine. As no compiler tells them,
+     they read the types and signatures they use at their source, and their own diff from start to end.
+  2. **Agents review** every part by reading, without building either. The writer mends what is found.
+  3. **The main session merges** all parts itself, **in the repository's own files** and not in a copy, so that the owner sees them there
+     (2026-12-25). Agents don't join each other's work.
+  4. When every part is in, **the main session builds once and runs the whole suite once**: fmt, clippy, all tests, the QML and
+     desk tests, and the app itself. That is before the push, and always before a release. What falls goes back to
+     whoever wrote it, with the log; after the mend only what fell and what the mend touched runs again.
+  Nothing is left out for speed: no test skipped, weakened or made smaller. A part says plainly that it is **not built** until
+  that build was green; nobody writes "works" before. Live tests against the test accounts come at the end, before the release.
+  CI runs the whole suite on every push, in another environment: nobody waits for it, a red CI is fixed first. This goes into
+  every agent's brief.
+- **At most five agents at the same time** (the owner's permanent rule, 2026-12-25), writers and reviewers counted together. What
+  is left waits in a queue; a message to a finished agent wakes it and counts.
 - **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in
-  `.claude/agents/` in parallel: `rust-core`, `provider-api` for the core, `qml-ui` for the
-  interface after `ux-designer` has decided how it works, `test-engineer` after every change,
-  `code-reviewer` and `security-reviewer` on every diff before it is committed, `release-engineer`
-  for CI and packages. Fix what the reviewers find before committing.
+  `.claude/agents/`: `rust-core`, `provider-api` for the core, `qml-ui` for the
+  interface after `ux-designer` has decided how it works, `test-engineer` for the tests a part lacks,
+  `code-reviewer` and `security-reviewer` on every part before it is merged, `release-engineer`
+  for CI and packages. What the reviewers find is mended before the merge.
 - **Skills** in `.claude/skills/`: `cxx-qt-bridge`, `qml-controls`, `testing`, `release`,
   `graph-mail`, `untrusted-content`. Read the relevant one before working in its area.
 - **`main` only** (the owner's rule, 2026-12-15): the whole project is developed on `main`. No
@@ -92,7 +101,7 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 ## Working conventions
 
 - Development and testing happen on the owner's Fedora machine (2026-12-15).
-- Small, tested steps that follow the roadmap's milestones; mark a milestone done in ROADMAP.md
+- Parts that follow the roadmap's milestones; mark a milestone done in ROADMAP.md
   in the change that finishes it.
 - **Self-contained.** This project shares no code with the owner's other projects (`my-drive`,
   `my-kde`): its backend and its interface are its own. No shared crates or QML modules; what looks
@@ -265,3 +274,50 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   the rules' screens (§3.42), import and saving (§3.43), contacts (§3.36 to §3.38, with "Add a number") and keys (§3.41, with people's keys
   and a damaged file with keys). Each is written into `docs/DESIGN.md` with the change that shows it. The open questions about invitations by
   mail are not among them.
+- **The words of six more groups approved by the owner without a drawing** (2026-12-25): the calendar's sentences (why a change couldn't be saved,
+  too late to take back, an event that is gone, reminders and the event's window); a change of "this one and all later ones" that was cut off; invitations by
+  mail (a change that comes from somebody other than the organiser gets a warning and no buttons; where the sender can't be checked, a button writes a
+  guest's answer into the calendar; mails to others have plain subjects such as "Accepted: Q1 planning"); setting up Gmail's calendar and contacts ("Not just
+  yet", "Your other calendars leave my-mail"); labels ("Find a label", "Show all", "Hide all"); and the changed words of an import ("Contacts into your
+  address book"). Each is written into `docs/DESIGN.md` with the change that shows it.
+- **More words approved by the owner without a drawing** (2026-12-25): saving calendars and contacts as files (with the losses named, and the warning kept
+  when the server doesn't give out the contacts' pictures; no extra entries for it in the menus of contacts and calendars); a reminder's first line far ahead
+  ("Starts tomorrow at 10:00") and "Opens the event in the calendar"; the two toasts of labels ("Labelled Travel/Norway, out of Spam", a label in another
+  account); and "Stop here" while an import waits for a permission.
+- **The words for writing encrypted mail approved by the owner without a drawing** (2026-12-25), in `docs/DESIGN.md` §3.40: more cases of the approved
+  bars, the Outbox's reasons, the dialog "What does encrypting do?", the toasts, what is read aloud, and "This draft was encrypted by another program, so
+  my-mail can't open it for writing."
+- **Nine more texts of the event's window approved by the owner without a drawing** (2026-12-25): what a calendar can't keep, a text too long for an event,
+  what was changed elsewhere, "Couldn't open “Offsite”.", people who can't be shown, an Undo that comes too late ("Too late to take that back: “Design
+  review” is cancelled.") and "Nobody can say whether “Design review” was cancelled." Each is written into `docs/DESIGN.md` with the change that shows it.
+- **Eight more texts of the calendar approved by the owner without a drawing** (2026-12-25): the choices of "Remind me" ("None", "When it starts", "5 minutes
+  before" to "1 day before"), "The end is before the start.", "From your mailbox, me@example.com", "There are more. Type another word, or choose fewer days.",
+  a time moved to another day, "Couldn't open this event.", "In your calendar it repeats in another way." and "the organiser" where an invitation names nobody.
+  Each is written into `docs/DESIGN.md` with the change that shows it.
+- **Five texts about who is free approved by the owner without a drawing** (2026-12-25): "Mara Lindqvist may be busy until 16:00", more than two people in one
+  line ("… and 2 more can't", "3 aren't known"), "Jonas Weber is busy until Friday, 09:00", "Taken until 14:30" for a room, and what screen readers say about a
+  person's day. Each is written into `docs/DESIGN.md` with the change that shows it.
+- **Six texts for opening a colleague's calendar approved by the owner without a drawing** (2026-12-25): "Work has to be signed in again first.", "The keyring
+  is locked. Unlock it and try again.", "Your organisation doesn't let my-mail open calendars of others.", "Microsoft doesn't answer. Try again in a moment.",
+  "Couldn't save this on your computer. Try again." and "Changes in Mara's calendar aren't saved online yet. Try again when they are."
+- **Four small variants for setting up Gmail's calendar and contacts approved by the owner without a drawing** (2026-12-25): "Your other contacts leave my-mail",
+  the sentence for calendars and contacts at two servers, "A change to your calendar or contacts hasn't reached dav.example.org yet. my-mail changes nothing
+  until that is done.", and "2 stars that are only on this computer go with them."
+- **More words approved by the owner without a drawing** (2026-12-25): for encrypted mail the question before a key is removed that drafts need ("Remove this key?",
+  "Remove anyway"), the limit "What you wrote before you switched Encrypt on may stay on this computer's disk for a while, though my-mail deletes it." and
+  "“Lunch” wasn't sent: my-mail was closed before it knew whether to encrypt it. It is in Drafts."; "2 more may be busy"; the sentences about a colleague's
+  calendar where nobody knows the name, with the mail that asks for it; and "1 star that is only on this computer goes with them."
+- **Small words of the event's form, and one of saving, approved by the owner without a drawing** (2026-12-25): "Give the event a title.", "Choose a day.", "Once
+  less often", "Once more often", "Last day", "Couldn't save “Lunch with Sam”.", "Sending…" and "Saving…" beside Discard, and "the name each contact is filed
+  under is missing".
+- **Six texts of invitations by mail approved by the owner without a drawing** (2026-12-25): "2 people have no mail address and weren't told.", "2 people couldn't be
+  told of “Offsite”.", "Cancelled “Offsite”. my-mail told nobody.", "my-mail isn't sure the cancellation of “Offsite” was sent.", "Couldn't write the mail about
+  “Offsite”. Nobody was told." and "It may have told them already, or not." Each is written into `docs/DESIGN.md` with the change that shows it.
+- **Mails about meetings to somebody marked "Always encrypt" ask first, approved by the owner without a drawing** (2026-12-25): they can't be encrypted, so nothing goes
+  out readable by itself. "Send this without encryption?" ("Send anyway", "Don't send"), "Mateo Silva wasn't told of “Offsite”. You always encrypt to them, and mails
+  about meetings can't be encrypted.", and the limit "Mails about meetings, such as invitations and answers, can't be encrypted." With them: "5 more reminders" with
+  "Open", one notification for what is left when more than three reminders come within a minute.
+- **Three texts about the files of an event approved by the owner without a drawing** (2026-12-25): "This calendar can't keep the attached files.", "Couldn't save “Offsite”.
+  my-mail's copy of an attached file is damaged or gone. Attach the file again." and "Can't be opened from here". With them the owner's rule that words are not asked about
+  any more (see "How to work").
+- **JMAP comes after the first release** (the owner, 2026-12-25): Fastmail works through IMAP, SMTP, CalDAV and CardDAV in the first one.

@@ -5,6 +5,7 @@ use my_mail_model::{MessageId, Subject, Timestamp};
 use rusqlite::params;
 
 use super::rows;
+use crate::address;
 use crate::calendars::{FoundEvent, events_with};
 use crate::db::Db;
 use crate::{Store, StoreError};
@@ -97,7 +98,8 @@ fn lately(
     keys.sort_unstable();
     keys.dedup();
     let mut found = Lately::default();
-    for key in &keys {
+    for key in keys.iter().flat_map(|key| address::written(key)) {
+        let key = &key;
         found.messages.extend(messages(db, key, most)?);
         found.files.extend(files(db, key, most)?);
         let first: Option<i64> = db

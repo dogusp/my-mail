@@ -337,7 +337,7 @@ async fn thrown_away_without_a_connection_nothing_of_it_is_left() {
         .await;
     bench.stop().await;
     let begin = my_mail_model::Timestamp::from_unix_millis(0);
-    bench.store.tidy_drafts(begin).await.unwrap();
+    bench.store.tidy_drafts(begin, Vec::new()).await.unwrap();
     assert_eq!(on_disk(&bench), BTreeSet::new());
 }
 
@@ -434,9 +434,11 @@ async fn a_file_is_fetched_or_taken_out_or_said_to_be_missing() {
             media_type: "image/png".to_owned(),
             size: PNG.len() as u64,
             content_id: None,
+            sealed_for: None,
             copy: None,
             server_id: None,
             origin,
+            hidden: None,
         };
         bench.store.add_draft_file(id, file).await.unwrap();
     }
@@ -444,6 +446,7 @@ async fn a_file_is_fetched_or_taken_out_or_said_to_be_missing() {
     let sources = Sources {
         store: bench.store.clone(),
         clients: BTreeMap::from([(bench.account(), client)]),
+        closer: None,
     };
     let files = row(&bench, id).await.files;
     sources.settle(id, files[0].clone()).await.unwrap();

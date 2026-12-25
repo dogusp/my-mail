@@ -1,17 +1,17 @@
-import QtQml
+import QtQml.Models
 
-// A stand-in for the core's `SharedCalendar` in the QML tests: opening a colleague's calendar, step by step.
-QtObject {
+// A stand-in for the core's `SharedCalendar` in the QML tests: opening a colleague's calendar, step by step. Its rows are the people under
+// the field, and what the company's directory has to say.
+ListModel {
     id: shared
 
     property string state
     property bool byKeyboard: true
-    property var accounts: ["Work · alex@example.com"]
+    property list<string> accounts: ["Work · alex@example.com"]
     property int account: 0
     property string address
     property string problem
     property bool canOpen: address.length > 0
-    property string directoryText
     property string permissionText
     property string title
     property string words
@@ -22,6 +22,11 @@ QtObject {
     property var actions: []
 
     property var calls: []
+    readonly property var people: [["Priya Nair", "priya.nair@work.example.com", "PN"],
+        ["Priyanka Desai", "priyanka.desai@example.org", "PD"], ["Tom Becker", "tom.becker@example.com", "TB"]]
+
+    signal announcement(string text)
+    signal cardWanted()
 
     function record(call: string) { calls = calls.concat([call]) }
 
@@ -65,9 +70,29 @@ QtObject {
     function setAddress(text: string) {
         address = text
         problem = ""
-        directoryText = text.length > 1 ? "Search Example Ltd for “" + text + "”" : ""
+        clear()
+        if (text.length === 0)
+            return
+        const found = people.filter(([name, address]) => (name + " " + address).toLowerCase().includes(text.toLowerCase()))
+        if (!found.some(([name, address]) => address === text)) {
+            for (const [name, address, initials] of found)
+                append(line("person", name, address, initials, ""))
+        }
+        if (text.length > 1)
+            append(line("ask-directory", "Search example.com for “" + text + "”", "", "", ""))
     }
-    function searchDirectory() { record("searchDirectory") }
+    function line(kind: string, name: string, address: string, initials: string, trailing: string): var {
+        return { kind: kind, name: name, nameMarks: "", address: address, addressMarks: "", initials: initials, trailing: trailing }
+    }
+    function accept(row: int) {
+        record("accept " + row)
+        if (get(row).kind === "person") {
+            address = get(row).address
+            clear()
+        } else {
+            set(row, line("searching", "Searching example.com…", "", "", ""))
+        }
+    }
     function open() {
         record("open " + address)
         if (address.indexOf("@") < 0)

@@ -72,6 +72,16 @@ TestCase {
             Core.CalendarDay { id: calendarDay }
             Core.CalendarDate { id: calendarDate }
             Core.NextMeeting { id: nextMeeting }
+            Core.SmallMonth { id: smallMonth }
+            Core.Calendars { id: calendars }
+            Core.CalendarZones { id: calendarZones }
+            Core.CalendarSearch { id: calendarSearch }
+            Core.MeetingReminder {
+                id: meetingReminder
+
+                next: nextMeeting
+            }
+            Core.Reminders { id: reminders }
             Core.Search {
                 id: search
 
@@ -102,6 +112,14 @@ TestCase {
                 }
             }
             Core.Notices { id: notices }
+            Core.Contacts { id: contacts }
+            Core.ContactsPane { id: contactsPane }
+            Core.ContactDetails { id: contactDetails }
+            Core.ContactForm { id: contactForm }
+            Core.ContactGroups { id: contactGroups }
+            Core.GroupPeople { id: groupPeople }
+            Core.ContactTwins { id: contactTwins }
+            Core.PersonCard { id: personCard }
 
             MainScreen {
                 id: screen
@@ -122,9 +140,16 @@ TestCase {
                 calendarDay: calendarDay
                 calendarDate: calendarDate
                 nextMeeting: nextMeeting
+                smallMonth: smallMonth
+                calendars: calendars
+                calendarZones: calendarZones
+                calendarSearch: calendarSearch
+                meetingReminder: meetingReminder
+                reminders: reminders
                 search: search
                 searchDates: searchDates
                 actions: actions
+                mailFiles: MailFiles
                 folderPicker: folderPicker
                 categoryPicker: categoryPicker
                 timeChoices: timeChoices
@@ -135,6 +160,14 @@ TestCase {
                 compose: compose
                 outbox: outbox
                 notices: notices
+                contacts: contacts
+                contactsPane: contactsPane
+                contactDetails: contactDetails
+                contactForm: contactForm
+                contactGroups: contactGroups
+                groupPeople: groupPeople
+                contactTwins: contactTwins
+                personCard: personCard
                 partsOf: (draftId, owner) => {
                     const made = partsComponent.createObject(owner)
                     made.draft.draftId = draftId

@@ -36,7 +36,8 @@ use super::super::failure::error_details;
 use super::super::ports::{Browser, Records, Vault};
 use super::super::tokens::Seen;
 use super::super::view::{AccountSummary, LocalProblem, ParentWindow};
-use super::google::{GoogleEnd, Own};
+use super::google::{GoogleEnd, Own, OwnClient};
+use super::own_client::{Prepared, Unprepared};
 use super::{Flow, Fresh, Input, Mailbox, Manager, Plan, Purpose, Way};
 use crate::Command;
 
@@ -59,6 +60,8 @@ pub(crate) enum Step {
     Page(String),
     /// The sign-in at Google ended.
     Google(GoogleEnd),
+    /// Gmail said what the mail of an account with an app password is called with the user's own client.
+    Prepared(Box<OwnClient>, Result<Prepared, Unprepared>),
 }
 
 /// Both servers let the user in.
@@ -176,6 +179,7 @@ pub(super) enum Card {
     ClientReady,
     ReadingClient,
     LockedClient,
+    OthersLeave,
     AtGoogle,
     LookingAtGmail,
     GoogleFailed,
@@ -350,7 +354,12 @@ fn place(settings: &Settings) -> String {
 impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     pub(super) async fn adding(&mut self, command: AddingCommand) {
         match command {
-            AddingCommand::Start { address, window } => {
+            AddingCommand::Start {
+                attempt,
+                address,
+                window,
+            } => {
+                self.attempt = attempt;
                 self.start_adding(&address, window, true);
             }
             AddingCommand::NewPassword { account } => {
@@ -358,6 +367,9 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             }
             AddingCommand::ChangeServers { account } => {
                 self.open_known(account, Wants::Servers).await;
+            }
+            AddingCommand::SetUpOwnClient { account, agreed } => {
+                self.set_up_own_client(account, agreed).await;
             }
             AddingCommand::ChangeAnyway => self.change_anyway(),
             AddingCommand::AskGoogleAgain { account, window } => {
@@ -502,12 +514,9 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             }
         };
         // Microsoft says itself who somebody is: there the sign-in decides whether it is the same account.
-        let typed = address.email().as_str();
-        let existing = self.accounts.iter().find(|account| {
-            !account.removal_pending
-                && !account.kind().is_microsoft()
-                && account.address.as_str().eq_ignore_ascii_case(typed)
-        });
+        let existing = self
+            .visible_at(address.email())
+            .find(|account| !account.kind().is_microsoft());
         if let Some(existing) = existing {
             let existing = self.summary(existing);
             self.adding_state(AddingState::AlreadyAdded { existing });
@@ -547,6 +556,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 self.open_google_page(adding, window);
             }
             (AddingCommand::Continue, Card::LockedClient) => self.keyring_open(adding),
+            (AddingCommand::SetUpAnyway, Card::OthersLeave) => self.others_may_leave(adding),
             (AddingCommand::AskThunderbird, Card::NotFound) => {
                 self.look(adding, Again::Thunderbird);
             }
@@ -901,6 +911,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 self.google_failed(&mut adding, end);
                 self.flow = Flow::Adding(adding);
             }
+            Step::Prepared(own, result) => self.prepared(adding, *own, result),
             Step::Checked(Ok(checked)) => self.checked(*adding, *checked).await,
             Step::Checked(Err(Refused::Servers(failure))) => {
                 self.refused(&mut adding, *failure);
@@ -923,8 +934,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let address = adding.address.email().as_str();
         let request = SignInRequest::new(SignInRegistration::ours()).with_login_hint(address);
         let window = adding.window;
+        let attempt = self.attempt;
         let retry = adding.may_retry.then(|| {
             Command::Adding(AddingCommand::Start {
+                attempt,
                 address: address.to_owned(),
                 window: window.clone(),
             })

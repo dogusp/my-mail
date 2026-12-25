@@ -305,7 +305,7 @@ fn talk(number: i64) -> ConversationId {
 
 fn key(mail: &Mail) -> ConversationKey {
     ConversationKey {
-        folder: folder_id(mail.folder),
+        place: folder_id(mail.folder).into(),
         conversation: talk(mail.talk),
     }
 }

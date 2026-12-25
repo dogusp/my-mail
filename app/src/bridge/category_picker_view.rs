@@ -3,12 +3,13 @@
 
 use my_mail_core::{
     AccountId, ActionCommand, CATEGORY_COLOURS, CategoryColour, CategoryName, CategoryProblem,
-    MailAction, category_colour, category_colour_id, message_count,
+    LabelId, MailAction, category_colour, category_colour_id, message_count,
 };
 
 use super::acting::Acting;
 use super::actions_text::category_problem;
-use super::folder_picker_view::Does;
+use super::folder_picker_view::{Does, top};
+use super::label_rows::{LabelRow, label_rows, none_text};
 use super::shortcuts_view::{found, heard, marks};
 
 /// A row of the list.
@@ -24,6 +25,8 @@ pub(crate) struct Line {
     messages: u32,
     pub(crate) messages_text: String,
     pub(crate) spoken_name: String,
+    /// What the list of them says of it besides: the folder list does not show the label.
+    pub(crate) note: &'static str,
 }
 
 /// What the object shows besides the rows.
@@ -42,6 +45,11 @@ pub(crate) struct Face {
     pub(crate) new_colour: &'static str,
     pub(crate) colour_text: String,
     pub(crate) problem: String,
+    /// The label a new one goes in; empty for a category.
+    pub(crate) new_place: String,
+    /// Where it can go: the top, then every label.
+    pub(crate) places: Vec<LabelRow>,
+    pub(crate) places_empty: String,
 }
 
 #[derive(Debug, Default)]
@@ -58,6 +66,9 @@ pub(crate) struct CategoryPickerView {
     marked: usize,
     new_name: String,
     new_colour: &'static str,
+    /// The label the new one goes in; `None`: into none.
+    inside: Option<LabelId>,
+    place_query: String,
     problem: String,
     asked: Option<(u64, String)>,
 }
@@ -117,6 +128,11 @@ impl CategoryPickerView {
                     marks: marks(&name, query),
                     messages: one.messages,
                     messages_text: message_count(one.messages),
+                    note: if self.labels && !one.shown {
+                        "Hidden in the folder list"
+                    } else {
+                        ""
+                    },
                     spoken_name: if count_text.is_empty() {
                         name.clone()
                     } else {
@@ -154,6 +170,8 @@ impl CategoryPickerView {
         self.query.trim().clone_into(&mut self.new_name);
         self.problem.clear();
         self.creating = true;
+        self.inside = None;
+        self.place_query.clear();
         let used = self
             .account
             .map_or(&[][..], |account| acting.categories(account));
@@ -178,6 +196,45 @@ impl CategoryPickerView {
         }
     }
 
+    /// Shows the places that fit what is typed.
+    pub(crate) fn find_place(&mut self, text: &str) {
+        text.clone_into(&mut self.place_query);
+    }
+
+    /// Where the new label can go. Nothing while none is made: nobody looks at it.
+    fn places(&self, acting: &Acting) -> Vec<LabelRow> {
+        if !(self.labels && self.creating) {
+            return Vec::new();
+        }
+        let labels = self
+            .account
+            .map_or(&[][..], |account| acting.categories(account));
+        let top = self
+            .place_query
+            .trim()
+            .is_empty()
+            .then(|| LabelRow::top(top(acting, self.account)));
+        let rows = label_rows(labels, &self.place_query);
+        top.into_iter().chain(rows).collect()
+    }
+
+    /// The new label goes into this row of the places.
+    pub(crate) fn choose_place(&mut self, row: usize, acting: &Acting) {
+        let places = self.places(acting);
+        let Some(row) = places.get(row) else {
+            return;
+        };
+        self.inside = row.id;
+        self.problem.clear();
+        self.place_query.clear();
+    }
+
+    /// The name of the label the new one goes in, as long as that is there.
+    fn inside<'a>(&self, acting: &'a Acting) -> Option<&'a str> {
+        let (_, label) = acting.data.label(self.inside?)?;
+        Some(label.name.as_str())
+    }
+
     pub(crate) fn create(&mut self, name: &str, request: u64, acting: &Acting) -> Option<Does> {
         if self.asked.is_some() {
             return None;
@@ -187,10 +244,15 @@ impl CategoryPickerView {
             self.problem = category_problem(&CategoryProblem::NoName, name, self.labels);
             return None;
         }
+        // Gmail knows a label's place only by its name (DESIGN §3.36).
+        let name = match self.inside(acting) {
+            Some(parent) => format!("{parent}/{}", name.trim()),
+            None => name.to_owned(),
+        };
         let command = ActionCommand::CreateCategory {
             request,
             account: self.account?,
-            name: name.to_owned(),
+            name: name.clone(),
             colour: category_colour(self.new_colour).unwrap_or(CategoryColour::NONE),
             add_to: if self.managing {
                 None
@@ -198,7 +260,7 @@ impl CategoryPickerView {
                 acting.selection()
             },
         };
-        self.asked = Some((request, name.to_owned()));
+        self.asked = Some((request, name));
         Some(Does::Send(command))
     }
 
@@ -261,7 +323,16 @@ impl CategoryPickerView {
         } else {
             String::new()
         };
+        let places = self.places(acting);
         Face {
+            new_place: if labels {
+                self.inside(acting)
+                    .map_or_else(|| top(acting, self.account), str::to_owned)
+            } else {
+                String::new()
+            },
+            places_empty: none_text(&places, &self.place_query),
+            places,
             page: if self.creating {
                 "create"
             } else {
@@ -300,10 +371,11 @@ impl CategoryPickerView {
 #[cfg(test)]
 mod tests {
     use my_mail_core::{
-        AccountCategories, ActionEvent, Category, Event, MailEvent, SelectionFacts,
+        AccountCategories, ActionEvent, Category, Event, LabelId, MailEvent, SelectionFacts,
     };
 
     use super::super::acting::tests::{acting, choose};
+    use super::super::mail_data::tests::labels_of;
     use super::*;
 
     fn name(name: &str) -> CategoryName {
@@ -313,13 +385,17 @@ mod tests {
     /// Two messages of Work selected; "Clients" on one, "Travel" on both.
     fn with_categories() -> (Acting, CategoryPickerView) {
         let (mut acting, work, _) = acting();
-        let one = |text, preset, messages| Category {
+        let one = |text, preset: u8, messages| Category {
+            id: LabelId::from_raw(i64::from(preset) + 1).expect("an id"),
             name: name(text),
             colour: CategoryColour::preset(preset).expect("a preset"),
             messages,
+            unread: 0,
+            shown: true,
         };
         let list = AccountCategories {
             account: work.id,
+            tags: my_mail_core::Tags::Categories,
             categories: vec![
                 one("Clients", 0, 1),
                 one("Finance", 1, 64),
@@ -340,15 +416,66 @@ mod tests {
         (acting, view)
     }
 
+    /// The same names, at an account that has labels.
+    fn become_labels(acting: &mut Acting) {
+        let account = acting.data.accounts()[0].id;
+        let categories = acting.categories(account).to_vec();
+        acting.apply(&labels_of(account, categories));
+    }
+
+    #[test]
+    fn a_new_label_can_go_in_another() {
+        let (mut acting, mut view) = with_categories();
+        view.start_create(&acting);
+        let face = view.face(&acting);
+        assert_eq!(
+            (face.new_place.as_str(), face.places.len()),
+            ("", 0),
+            "a category lies in nothing"
+        );
+        become_labels(&mut acting);
+        view.open(false, &acting);
+        assert_eq!(view.face(&acting).places.len(), 0, "nobody looks at them");
+        view.start_create(&acting);
+        let top = top(&acting, Some(acting.data.accounts()[0].id));
+        let face = view.face(&acting);
+        assert_eq!(face.new_place, top);
+        let names: Vec<&str> = face.places.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, [top.as_str(), "Clients", "Finance", "Travel"]);
+        view.find_place("tra");
+        assert_eq!(
+            view.face(&acting).places.len(),
+            1,
+            "the top is not looked for"
+        );
+        view.choose_place(0, &acting);
+        assert_eq!(view.face(&acting).new_place, "Travel");
+        let Some(Does::Send(ActionCommand::CreateCategory { name, .. })) =
+            view.create(" Norway ", 7, &acting)
+        else {
+            panic!("it is made");
+        };
+        assert_eq!(name, "Travel/Norway");
+        // Into none again; and a place that is gone is none.
+        view.choose_place(0, &acting);
+        assert_eq!(view.face(&acting).new_place, top);
+        view.find_place("xyz");
+        assert_eq!(view.face(&acting).places_empty, "No label matches “xyz”.");
+        view.choose_place(3, &acting);
+        assert_eq!(view.face(&acting).new_place, top, "there is no such row");
+        view.find_place("");
+        view.choose_place(3, &acting);
+        assert_eq!(view.face(&acting).new_place, "Travel");
+        let account = acting.data.accounts()[0].id;
+        acting.apply(&labels_of(account, Vec::new()));
+        assert_eq!(view.face(&acting).new_place, top);
+    }
+
     #[test]
     fn gmail_has_labels_in_place_of_categories() {
         let (mut acting, mut view) = with_categories();
         assert_eq!(view.delete_question(1), None);
-        let mut accounts = acting.data.accounts().to_vec();
-        for account in &mut accounts {
-            account.kind = my_mail_core::AccountKind::Gmail;
-        }
-        acting.apply(&Event::Accounts(accounts));
+        become_labels(&mut acting);
         view.open(true, &acting);
         assert!(view.face(&acting).labels);
         assert!(view.face(&acting).manage_title.starts_with("Labels in "));
@@ -368,6 +495,31 @@ mod tests {
         assert_eq!(view.face(&acting).empty_text, "No label matches “xyz”.");
         assert_eq!(view.create(" ", 1, &acting), None);
         assert_eq!(view.face(&acting).problem, "Give the label a name.");
+    }
+
+    #[test]
+    fn a_label_that_the_folder_list_does_not_show_says_so() {
+        let (mut acting, mut view) = with_categories();
+        let account = acting.data.accounts()[0].id;
+        let mut labels = acting.categories(account).to_vec();
+        labels[1].shown = false;
+        // A category has no place there: nothing is said of it.
+        let told = |tags| AccountCategories {
+            account,
+            tags,
+            categories: labels.clone(),
+        };
+        let mut notes = |tags| -> Vec<&'static str> {
+            let event = ActionEvent::Categories(told(tags));
+            acting.apply(&Event::Mail(MailEvent::Did(event)));
+            view.open(true, &acting);
+            view.lines().iter().map(|line| line.note).collect()
+        };
+        assert_eq!(notes(my_mail_core::Tags::Categories), ["", "", ""]);
+        assert_eq!(
+            notes(my_mail_core::Tags::Labels),
+            ["", "Hidden in the folder list", ""]
+        );
     }
 
     #[test]

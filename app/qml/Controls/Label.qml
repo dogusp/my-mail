@@ -25,7 +25,8 @@ T.Label {
         Title,
         TitleLg,
         Display,
-        Mono
+        Mono,
+        KeyGroups
     }
 
     enum Tone {
@@ -56,6 +57,7 @@ T.Label {
         case Label.TitleLg: return Theme.titleLg
         case Label.Display: return Theme.display
         case Label.Mono: return Theme.mono
+        case Label.KeyGroups: return Theme.keyGroups
         default: return Theme.textMd
         }
     }
@@ -74,6 +76,7 @@ T.Label {
         case Label.TitleLg: return Theme.titleLgLine
         case Label.Display: return Theme.displayLine
         case Label.Mono: return Theme.monoLine
+        case Label.KeyGroups: return Theme.keyGroupsLine
         default: return Theme.textMdLine
         }
     }
@@ -104,7 +107,7 @@ T.Label {
         }
     }
 
-    font.family: textStyle === Label.Mono ? Theme.monoFontFamily : Theme.fontFamily
+    font.family: textStyle === Label.Mono || textStyle === Label.KeyGroups ? Theme.monoFontFamily : Theme.fontFamily
     font.pixelSize: stylePixelSize
     font.weight: weight
     lineHeightMode: Text.FixedHeight

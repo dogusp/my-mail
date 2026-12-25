@@ -15,6 +15,7 @@ use super::category_picker_view::{CategoryPickerView, Face, Line};
 use super::commands::act_on;
 use super::folder_picker_view::Does;
 use super::hub;
+use super::label_rows::label_values;
 use super::sign_in::send;
 use super::values::{list, object, text};
 
@@ -61,6 +62,9 @@ pub mod qobject {
         #[qproperty(QString, marked_text, READ, NOTIFY)]
         #[qproperty(QString, page, READ, NOTIFY)]
         #[qproperty(QVariant, colours, READ, CONSTANT)]
+        #[qproperty(QString, new_place, READ, NOTIFY)]
+        #[qproperty(QVariant, places, READ, NOTIFY)]
+        #[qproperty(QString, places_empty, READ, NOTIFY)]
         type CategoryPicker = super::CategoryPickerRust;
 
         /// Starts for the selected messages.
@@ -98,6 +102,14 @@ pub mod qobject {
         /// The colour of the new one.
         #[qinvokable]
         fn choose_colour(self: Pin<&mut CategoryPicker>, colour: &QString);
+
+        /// Shows the labels a new one can go in that fit what is typed.
+        #[qinvokable]
+        fn find_place(self: Pin<&mut CategoryPicker>, text: &QString);
+
+        /// The new label goes into this row of `places`.
+        #[qinvokable]
+        fn choose_place(self: Pin<&mut CategoryPicker>, row: i32);
 
         /// Makes the category.
         #[qinvokable]
@@ -161,7 +173,7 @@ pub mod qobject {
     impl cxx_qt::Initialize for CategoryPicker {}
 }
 
-const ROLES: [&str; 7] = [
+const ROLES: [&str; 8] = [
     "name",
     "colour",
     "box",
@@ -169,6 +181,7 @@ const ROLES: [&str; 7] = [
     "marks",
     "messagesText",
     "spokenName",
+    "note",
 ];
 const FIRST_ROLE: i32 = 256;
 
@@ -187,6 +200,9 @@ pub struct CategoryPickerRust {
     marked_text: QString,
     page: QString,
     colours: QVariant,
+    new_place: QString,
+    places: QVariant,
+    places_empty: QString,
     rows: Vec<Line>,
     face: Face,
     view: CategoryPickerView,
@@ -211,6 +227,9 @@ impl Default for CategoryPickerRust {
             marked_text: QString::default(),
             page: QString::default(),
             colours: list(colours),
+            new_place: QString::default(),
+            places: list([]),
+            places_empty: QString::default(),
             rows: Vec::new(),
             face: Face::default(),
             view: CategoryPickerView::default(),
@@ -285,6 +304,17 @@ impl qobject::CategoryPicker {
         self.with(|view, _| view.choose_colour(&colour));
     }
 
+    fn find_place(self: Pin<&mut Self>, typed: &QString) {
+        let typed = typed.to_string();
+        self.with(|view, _| view.find_place(&typed));
+    }
+
+    fn choose_place(self: Pin<&mut Self>, row: i32) {
+        if let Ok(row) = usize::try_from(row) {
+            self.with(|view, acting| view.choose_place(row, acting));
+        }
+    }
+
     fn create(self: Pin<&mut Self>, name: &QString) {
         let name = name.to_string();
         let request = acting::with(Acting::ask);
@@ -357,6 +387,18 @@ impl qobject::CategoryPicker {
             self.as_mut().rust_mut().problem = QString::from(&*next.problem);
             self.as_mut().problem_changed();
         }
+        if before.new_place != next.new_place {
+            self.as_mut().rust_mut().new_place = QString::from(&*next.new_place);
+            self.as_mut().new_place_changed();
+        }
+        if before.places != next.places {
+            self.as_mut().rust_mut().places = label_values(&next.places);
+            self.as_mut().places_changed();
+        }
+        if before.places_empty != next.places_empty {
+            self.as_mut().rust_mut().places_empty = QString::from(&*next.places_empty);
+            self.as_mut().places_empty_changed();
+        }
         if before.empty_text != next.empty_text {
             self.as_mut().rust_mut().empty_text = QString::from(&*next.empty_text);
             self.as_mut().empty_text_changed();
@@ -419,6 +461,7 @@ impl qobject::CategoryPicker {
             4 => text(&row.marks),
             5 => text(&row.messages_text),
             6 => text(&row.spoken_name),
+            7 => text(row.note),
             _ => QVariant::default(),
         }
     }

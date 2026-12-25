@@ -8,7 +8,8 @@
 mod body;
 mod files;
 mod header;
-mod people;
+pub(crate) mod items;
+pub(crate) mod people;
 mod signed;
 mod splice;
 
@@ -88,7 +89,7 @@ pub enum LossKind {
     People,
     /// An address: only the name is known.
     Address,
-    /// A file.
+    /// A file, or the picture of a contact.
     File,
     /// The end of a file. Its beginning is there.
     FileEnd,
@@ -96,6 +97,11 @@ pub enum LossKind {
     Link,
     /// An attached message.
     Message,
+    /// How an appointment repeats: that it does, or some of its times.
+    Repetition,
+    /// Something of an appointment or a contact that calendar and address files have no place for, by its name and what
+    /// it says.
+    Field,
     /// What makes an invitation more than its text: Outlook's own details of the meeting.
     Meeting,
     /// Nothing for certain: a checksum was wrong, so something may read differently than it was.
@@ -206,18 +212,7 @@ pub(crate) fn write<R: Read + Seek>(
     if item != ItemKind::Mail {
         return Err(MessageError::NotMail(item));
     }
-    let mut composer = Composer {
-        ndb,
-        options,
-        losses: Vec::new(),
-        parts: 0,
-        messages: 0,
-        salt: [0; 32],
-        content_type: Named::NotLookedUp,
-        read_html: 0,
-        absent: Sha256::new(),
-        content: None,
-    };
+    let mut composer = Composer::new(ndb, options);
     let message = composer.read(&props, &class, 0)?;
     composer.content = message.fields.room.as_ref().map(|_| Files::default());
     composer.write(&message, 0, out)?;
@@ -367,7 +362,22 @@ struct Pages {
     html: Option<u32>,
 }
 
-impl<R: Read + Seek> Composer<'_, R> {
+impl<'a, R: Read + Seek> Composer<'a, R> {
+    fn new(ndb: &'a mut Ndb<R>, options: Options) -> Self {
+        Self {
+            ndb,
+            options,
+            losses: Vec::new(),
+            parts: 0,
+            messages: 0,
+            salt: [0; 32],
+            content_type: Named::NotLookedUp,
+            read_html: 0,
+            absent: Sha256::new(),
+            content: None,
+        }
+    }
+
     fn lose(&mut self, what: LossKind, name: Option<String>) {
         let loss = Loss::new(what, name);
         // Whatever hides in a message, its losses are a list somebody can read.
@@ -427,12 +437,8 @@ impl<R: Read + Seek> Composer<'_, R> {
         Ok(id.and_then(|id| person_of(&id, page)?.1))
     }
 
-    /// Reads everything of a message but its files.
-    fn read(&mut self, props: &Props, class: &str, depth: usize) -> Result<Message, Fault> {
-        self.messages += 1;
-        if props.damage.is_some() {
-            self.lose(LossKind::Details, None);
-        }
+    /// The code pages a message says it has.
+    fn pages(&mut self, props: &Props) -> Result<Pages, Fault> {
         let page = |number: Option<i64>| {
             number
                 .and_then(|page| u32::try_from(page).ok())
@@ -440,10 +446,19 @@ impl<R: Read + Seek> Composer<'_, R> {
         };
         let html = page(self.number(props, id::HTML_PAGE)?);
         let text = page(self.number(props, id::TEXT_PAGE)?);
-        let pages = Pages {
+        Ok(Pages {
             text: text.or(html).or(self.options.code_page),
             html: html.or(text).or(self.options.code_page),
-        };
+        })
+    }
+
+    /// Reads everything of a message but its files.
+    fn read(&mut self, props: &Props, class: &str, depth: usize) -> Result<Message, Fault> {
+        self.messages += 1;
+        if props.damage.is_some() {
+            self.lose(LossKind::Details, None);
+        }
+        let pages = self.pages(props)?;
         let subject = self.text(props, id::SUBJECT, pages.text)?;
         let subject = subject.map(|subject| text::subject(&subject).to_owned());
         let sent = self.time(props, id::SENT_AT)?;

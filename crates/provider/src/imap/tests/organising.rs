@@ -265,20 +265,20 @@ async fn the_list_of_categories_is_my_mails_own() {
         name: CategoryName::new("Follow up").unwrap(),
         task,
     };
-    let result = |task| match mailbox.change_category(&of(task)).unwrap() {
+    let result = async |task| match mailbox.change_category(&of(task)).await.unwrap() {
         CategorySent::Result(result) => result,
         list @ CategorySent::List(..) => panic!("{list:?}"),
     };
-    let CategoryResult::Now(made) = result(CategoryTask::Create(blue)) else {
+    let CategoryResult::Now(made) = result(CategoryTask::Create(blue)).await else {
         panic!("not made");
     };
     assert_eq!((made.server_id.as_str(), made.colour), ("follow_up", blue));
     let id = made.server_id;
     assert!(matches!(
-        result(CategoryTask::Recolour(id.clone(), CategoryColour::NONE)),
+        result(CategoryTask::Recolour(id.clone(), CategoryColour::NONE)).await,
         CategoryResult::Now(_)
     ));
-    assert_eq!(result(CategoryTask::Delete(id)), CategoryResult::Gone);
+    assert_eq!(result(CategoryTask::Delete(id)).await, CategoryResult::Gone);
     let sender = |look_first| SenderWork {
         sender: Mailbox {
             name: my_mail_model::DisplayName::new("Bo"),
@@ -371,7 +371,7 @@ async fn an_outage_is_nothing_to_categories_and_senders() {
         task: CategoryTask::Create(CategoryColour::NONE),
     };
     assert!(matches!(
-        mailbox.change_category(&made),
+        mailbox.change_category(&made).await,
         Ok(CategorySent::Result(CategoryResult::Now(_)))
     ));
     let sender = SenderWork {

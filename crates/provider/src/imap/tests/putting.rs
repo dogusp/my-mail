@@ -5,7 +5,7 @@ use std::io::Cursor;
 use my_mail_model::{CategoryName, FolderName, InternetId, Timestamp};
 use sha2::{Digest as _, Sha256};
 
-use super::common::{BARE, EVERYTHING, PLAIN, Trick, mail};
+use super::common::{ALL_MAIL, BARE, EVERYTHING, PLAIN, State, Trick, mail};
 use super::*;
 use crate::error::ErrorKind;
 use crate::imap::ids::message_id;
@@ -25,6 +25,7 @@ struct Old {
     sha: Sha,
     labels: Vec<CategoryName>,
     flagged: bool,
+    came_in: Option<Timestamp>,
 }
 
 impl Old {
@@ -34,6 +35,7 @@ impl Old {
             name: InternetId::new(name).unwrap(),
             labels: Vec::new(),
             flagged: false,
+            came_in: None,
             raw,
         }
     }
@@ -61,6 +63,7 @@ impl Old {
             flagged: self.flagged,
             answered: self.flagged,
             labels: &self.labels,
+            came_in: self.came_in,
         }
     }
 
@@ -85,6 +88,13 @@ impl Old {
 /// An import into the archive, which the store knows.
 async fn import(fake: &Fake) -> (Putting, PutFolder) {
     let (mailbox, holder, _) = ready(fake).await;
+    if mailbox.is_labelled() {
+        // There a folder of the user's is a label, which the list of folders doesn't have.
+        let putting = Putting::imap(mailbox);
+        let name = my_mail_model::FolderName::new("Archive");
+        let folder = putting.find_folder(None, &name).await.unwrap();
+        return (putting, folder.unwrap());
+    }
     let folder = PutFolder {
         server_id: holder.token("Archive"),
         path: None,
@@ -416,7 +426,7 @@ async fn only_what_the_import_put_there_is_removed() {
     let left = fake.folder("Archive", |folder| folder.uids());
     assert_eq!(left, [own]);
 
-    // Numbered anew: each is looked for, and what is not certain stays.
+    // Numbered anew: nobody can say any more which are ours, though every byte is the same, so all of them stay.
     let fake = Fake::new(EVERYTHING);
     let (putting, folder) = import(&fake).await;
     let mut put = Vec::new();
@@ -427,15 +437,15 @@ async fn only_what_the_import_put_there_is_removed() {
         let mails = std::mem::take(&mut folder.mails);
         folder.validity += 1;
         folder.next = 1;
-        // The third is not there, and of the second there are two.
-        for raw in [&mails[1].raw, &mails[1].raw, &mails[0].raw] {
+        for raw in [&mails[2].raw, &mails[1].raw, &mails[0].raw] {
             folder.add(raw);
             folder.mails.last_mut().unwrap().received = AS_SENT.to_owned();
         }
     });
     let removed = putting.remove(&folder, &put, None).await.unwrap();
-    assert_eq!(removed, [Removed::Gone, Removed::Left, Removed::Gone]);
-    assert_eq!(fake.folder("Archive", |folder| folder.uids()), [1, 2]);
+    assert_eq!(removed, [Removed::Left; 3]);
+    assert_eq!(fake.folder("Archive", |folder| folder.uids()), [1, 2, 3]);
+    assert_eq!(fake.count("EXPUNGE"), 0);
 }
 
 /// The message, with the same name, date and size, and other words.
@@ -510,11 +520,17 @@ async fn a_message_that_was_not_read_to_its_end_is_no_other_one() {
             if is_renumbered {
                 renumber(&fake);
             }
-            cut();
-            putting.remove(&folder, &put, None).await.unwrap_err();
-            assert_eq!(mails(&fake).len(), 1);
+            let expected = if is_renumbered {
+                // It is not even read.
+                Removed::Left
+            } else {
+                cut();
+                putting.remove(&folder, &put, None).await.unwrap_err();
+                assert_eq!(mails(&fake).len(), 1);
+                Removed::Gone
+            };
             let removed = putting.remove(&folder, &put, None).await.unwrap();
-            assert_eq!(removed, [Removed::Gone]);
+            assert_eq!(removed, [expected]);
         }
     }
     let fake = Fake::new(EVERYTHING);
@@ -607,7 +623,7 @@ async fn such_a_name_is_as_little_a_proof_as_any() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn such_a_message_is_removed_after_the_folder_was_numbered_anew() {
+async fn nothing_is_removed_after_the_folder_was_numbered_anew() {
     let fake = Fake::new(EVERYTHING);
     let (putting, folder) = import(&fake).await;
     let old = [foreign("Hello"), Old::new(2), Old::new(3)];
@@ -615,16 +631,18 @@ async fn such_a_message_is_removed_after_the_folder_was_numbered_anew() {
     for old in &old {
         put.push((old.id(&putting, &folder).await, old.message()));
     }
-    let own = stranger(&fake, &foreign("Mine!").raw, AS_SENT);
     renumber(&fake);
+    // Each is there once and the same in every byte. It can be a copy of the user's all the same, who threw ours away.
     fake.state().commands.clear();
     let removed = putting.remove(&folder, &put, None).await.unwrap();
-    assert_eq!(removed, [Removed::Gone; 3]);
-    assert_eq!(fake.folder("Archive", |folder| folder.uids()), [own]);
-    // The folder was gone through once, not for each.
+    assert_eq!(removed, [Removed::Left; 3]);
+    assert_eq!(mails(&fake).len(), 3);
+    // Nothing is looked for.
     let commands = fake.state().commands.clone();
-    let of_all = commands.iter().filter(|command| command.ends_with(" ALL"));
-    assert_eq!(of_all.count(), 1);
+    let mut looked = commands
+        .iter()
+        .filter(|command| command.contains("FETCH") || command.contains("SEARCH"));
+    assert_eq!(looked.next(), None);
 }
 
 /// The letters of a name can be written in two ways: what the import read and what the server gives are compared by the bytes of the mail.
@@ -658,8 +676,7 @@ async fn what_the_server_does_not_describe_is_not_said_to_be_removed() {
 
 #[tokio::test(start_paused = true)]
 async fn at_gmail_mail_goes_into_the_bin_and_not_only_out_of_the_folder() {
-    let gmail = "IMAP4rev1 UIDPLUS MOVE ESEARCH X-GM-EXT-1";
-    let fake = Fake::new(gmail);
+    let fake = Fake::gmail();
     let (putting, folder) = import(&fake).await;
     assert!(!putting.facts(Some(&folder)).await.unwrap().can_delete);
     let old = Old::new(1);
@@ -671,10 +688,10 @@ async fn at_gmail_mail_goes_into_the_bin_and_not_only_out_of_the_folder() {
     assert_eq!(fake.count("EXPUNGE"), 0);
 
     // The user hides the bin from IMAP: it stays, and that is said.
-    let fake = Fake::new(gmail);
-    fake.state().folders.remove("Trash");
+    let fake = Fake::gmail();
     let (putting, folder) = import(&fake).await;
     let put = [(old.id(&putting, &folder).await, old.message())];
+    fake.state().folders.remove("Trash");
     let removed = putting.remove(&folder, &put, None).await.unwrap();
     assert_eq!(removed, [Removed::Left]);
     assert_eq!(mails(&fake).len(), 1);
@@ -778,7 +795,9 @@ async fn a_server_that_cannot_delete_one_message_needs_a_bin() {
     };
     let bin = holder.token("Trash");
     let putting = Putting::imap(mailbox);
-    assert!(!putting.facts(None).await.unwrap().can_delete);
+    let facts = putting.facts(None).await.unwrap();
+    // The answer to what is put in names nothing, so an import can take nothing out here.
+    assert!(!facts.can_delete && !facts.names_messages);
     let old = Old::new(1);
     old.put(&putting, &folder).await.unwrap();
     let Found::There(ids) = old.find(&putting, &folder).await else {
@@ -991,5 +1010,202 @@ async fn servers_keep_an_old_message() {
     assert_eq!(is_empty, facts.can_delete);
     if is_empty {
         assert!(putting.remove_folder_if_empty(&top).await.unwrap());
+    }
+}
+
+/// The user has the very same message. Whether Gmail makes one of the two, nobody knows: then the number it answers with is the user's own.
+#[tokio::test(start_paused = true)]
+async fn at_gmail_only_a_message_that_was_not_there_is_the_imports() {
+    let old = Old::new(1);
+    for own in [
+        None,
+        Some("INBOX"),
+        Some(ALL_MAIL),
+        Some("Trash"),
+        Some("[Gmail]/Spam"),
+    ] {
+        for puts_together in [false, true] {
+            let fake = Fake::gmail();
+            let (putting, folder) = import(&fake).await;
+            {
+                let mut state = fake.state();
+                state.puts_together = puts_together;
+                // Something else, so that the numbers of the folders are not the same by chance.
+                let other = state.folders.get_mut("INBOX").unwrap().add(&mail(2));
+                state.keep_as_gmail("INBOX", other);
+                if let Some(own) = own {
+                    let uid = state.folders.get_mut(own).unwrap().add(&old.raw);
+                    state.keep_as_gmail(own, uid);
+                }
+            }
+            let end = old.put(&putting, &folder).await.unwrap();
+            let PutEnd::Put(id) = end else {
+                panic!("{end:?}");
+            };
+            let is_new = own.is_none() || !puts_together;
+            assert_eq!(id.is_some(), is_new, "{own:?} {puts_together}");
+            assert_eq!(mails(&fake).len(), 1);
+        }
+    }
+}
+
+/// What can't be asked is not told as new, and the message came in all the same.
+#[tokio::test(start_paused = true)]
+async fn at_gmail_a_message_nobody_can_say_is_new_is_only_there() {
+    let old = Old::new(1);
+    for hidden in [ALL_MAIL, "Trash", "[Gmail]/Spam"] {
+        let fake = Fake::gmail();
+        fake.state().folders.remove(hidden);
+        let (putting, folder) = import(&fake).await;
+        assert_eq!(old.put(&putting, &folder).await.unwrap(), PutEnd::Put(None));
+        assert_eq!(mails(&fake).len(), 1, "{hidden}");
+        assert!(matches!(old.find(&putting, &folder).await, Found::There(_)));
+    }
+    // Hidden after it was known.
+    let fake = Fake::gmail();
+    let (putting, folder) = import(&fake).await;
+    old.id(&putting, &folder).await;
+    let bin = fake.state().folders.remove("Trash").unwrap();
+    assert_eq!(old.put(&putting, &folder).await.unwrap(), PutEnd::Put(None));
+    fake.state().folders.insert("Trash".to_owned(), bin);
+    old.id(&putting, &folder).await;
+    // The answers to the questions afterwards are lost.
+    for question in ["(ALL) UID ", "X-GM-MSGID"] {
+        fake.trick(question, Trick::Cut);
+        assert_eq!(old.put(&putting, &folder).await.unwrap(), PutEnd::Put(None));
+    }
+    let before = mails(&fake).len();
+    // Something went out of the bin meanwhile: it can have been this one.
+    fake.folder("Trash", |bin| bin.add(&mail(3)));
+    let empties = |state: &mut State| state.folders.get_mut("Trash").unwrap().mails.clear();
+    fake.trick("APPEND", Trick::Meanwhile(empties));
+    assert_eq!(old.put(&putting, &folder).await.unwrap(), PutEnd::Put(None));
+    assert_eq!(mails(&fake).len(), before + 1);
+}
+
+/// Somebody did something with one since it came in: it is theirs.
+#[tokio::test(start_paused = true)]
+async fn what_the_user_did_something_with_stays() {
+    for (flag, is_theirs) in [
+        ("\\Flagged", true),
+        ("\\Answered", true),
+        ("$Forwarded", true),
+        ("Travel", true),
+        ("$label1", true),
+        // Marks of programs.
+        ("$NotJunk", false),
+        ("NonJunk", false),
+    ] {
+        let fake = Fake::new(EVERYTHING);
+        let (putting, folder) = import(&fake).await;
+        let (one, other) = (Old::new(1), Old::new(2));
+        let put = [
+            (one.id(&putting, &folder).await, one.message()),
+            (other.id(&putting, &folder).await, other.message()),
+        ];
+        fake.folder("Archive", |folder| folder.flag(1, flag, true));
+        let removed = putting.remove(&folder, &put, None).await.unwrap();
+        let first = if is_theirs {
+            Removed::Changed
+        } else {
+            Removed::Gone
+        };
+        assert_eq!(removed, [first, Removed::Gone], "{flag}");
+        assert_eq!(mails(&fake).len(), usize::from(is_theirs));
+    }
+    // What it came with is no doing of the user's, and what is unread now is nobody's yet.
+    let fake = Fake::new(EVERYTHING);
+    let (putting, folder) = import(&fake).await;
+    let old = Old::marked(1, &["Plans"]);
+    let put = [(old.id(&putting, &folder).await, old.message())];
+    let flags = mails(&fake)[0].flags.clone();
+    assert!(
+        flags.contains("\\Answered") && flags.contains("Plans"),
+        "{flags:?}"
+    );
+    fake.folder("Archive", |folder| folder.flag(1, "\\Seen", false));
+    let removed = putting.remove(&folder, &put, None).await.unwrap();
+    assert_eq!(removed, [Removed::Gone]);
+}
+
+/// The user sets a flag while the messages are being read, right before they would go.
+#[tokio::test(start_paused = true)]
+async fn a_flag_that_comes_at_the_last_moment_counts() {
+    let fake = Fake::new(EVERYTHING);
+    let (putting, folder) = import(&fake).await;
+    let old = Old::new(1);
+    let put = [(old.id(&putting, &folder).await, old.message())];
+    let flags = |state: &mut State| {
+        let folder = state.folders.get_mut("Archive").unwrap();
+        folder.flag(1, "\\Flagged", true);
+    };
+    fake.trick("BODY.PEEK[]", Trick::Meanwhile(flags));
+    let removed = putting.remove(&folder, &put, None).await.unwrap();
+    assert_eq!(removed, [Removed::Changed]);
+    assert_eq!(mails(&fake).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_gmail_labels_and_answers_show_what_the_user_did() {
+    let day = |text: &str| format!("{text} 10:00:00 +0000");
+    for (labels, sent, expected) in [
+        ("", None, Removed::Gone),
+        // Gmail's own doing, and the label of the folder itself.
+        ("\\Important \\Sent Archive", None, Removed::Gone),
+        ("\\Inbox", None, Removed::Changed),
+        ("\"Trips &- more\"", None, Removed::Changed),
+        // Answered after it came in, on 1 March; before that nobody can have answered this one.
+        ("", Some("02-Mar-2026"), Removed::Changed),
+        ("", Some("20-Feb-2026"), Removed::Gone),
+    ] {
+        let fake = Fake::gmail();
+        let (putting, folder) = import(&fake).await;
+        let old = Old {
+            came_in: Some(Timestamp::from_unix_millis(1_772_359_200_000)),
+            ..Old::new(1)
+        };
+        let put = [(old.id(&putting, &folder).await, old.message())];
+        let (_, thread) = fake.folder("Archive", |folder| {
+            folder.mails[0].labels = labels.to_owned();
+            folder.mails[0].gmail.unwrap()
+        });
+        if let Some(date) = sent {
+            fake.folder("[Gmail]/Sent Mail", |folder| {
+                folder.add(&mail(9));
+                folder.mails[0].gmail = Some((77, thread));
+                folder.mails[0].received = day(date);
+            });
+        }
+        let removed = putting.remove(&folder, &put, None).await.unwrap();
+        assert_eq!(removed, [expected], "{labels} {sent:?}");
+        // Without a moment to count from, every answer counts.
+        if sent.is_some() && expected == Removed::Gone {
+            let fresh = Old::new(2);
+            let put = [(fresh.id(&putting, &folder).await, fresh.message())];
+            let uid = MessageAt::read(&put[0].0).unwrap().uid.get();
+            fake.folder("Archive", |folder| {
+                let mails = folder.mails.iter_mut();
+                mails
+                    .filter(|mail| mail.uid == uid)
+                    .for_each(|mail| mail.gmail = Some((78, thread)));
+            });
+            let removed = putting.remove(&folder, &put, None).await.unwrap();
+            assert_eq!(removed, [Removed::Changed]);
+        }
+    }
+    // Sent is hidden from IMAP, or Gmail doesn't say its numbers: nobody can tell.
+    for hides in [true, false] {
+        let fake = Fake::gmail();
+        let (putting, folder) = import(&fake).await;
+        let old = Old::new(1);
+        let put = [(old.id(&putting, &folder).await, old.message())];
+        if hides {
+            fake.state().folders.remove("[Gmail]/Sent Mail");
+        } else {
+            fake.folder("Archive", |folder| folder.mails[0].gmail = None);
+        }
+        let removed = putting.remove(&folder, &put, None).await.unwrap();
+        assert_eq!(removed, [Removed::Left]);
+        assert_eq!(mails(&fake).len(), 1);
     }
 }

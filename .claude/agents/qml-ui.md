@@ -28,6 +28,6 @@ ask. When you finish, report what you changed, which commands you ran and their 
   Enter opens, Delete deletes (undoable), Ctrl shortcuts, context menus, drag and drop.
 
 ## Done means
-The app builds and runs, the changed screens were run and looked at on Linux (say which desktop and
-session: Wayland first, X11 too), in light and dark, with keyboard only, and the QML tests for the
-changed views pass (see the `testing` skill).
+Written in full with its complete tests, read from start to end, and handed over as **not built** ("Write first, build once" in
+`CLAUDE.md`): you compile and run nothing, `cargo fmt` aside. Name the new tests and what must be seen in the one build:
+which screens, on Wayland and X11, in light and dark, and with the keyboard only.

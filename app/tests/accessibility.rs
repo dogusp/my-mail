@@ -267,9 +267,13 @@ fn everything_that_can_be_used_has_a_name() {
             for page in [
                 "Appearance",
                 "Mail",
+                "Rules",
+                "Calendar",
                 "Writing",
+                "Encryption",
                 "Automatic replies",
                 "Notifications",
+                "Import and export",
                 "Keyboard",
                 "About",
             ] {

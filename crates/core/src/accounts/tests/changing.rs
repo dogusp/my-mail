@@ -974,3 +974,36 @@ async fn an_entry_nobody_here_wrote_down_stays() {
         assert!(world.bench.vault.secret(&theirs).is_some());
     }
 }
+
+/// "Cancel" of the card before comes late, while the account's servers are open. What it stops says so, or their card would stay open over nothing.
+#[tokio::test]
+async fn a_late_cancel_of_a_sign_in_closes_the_servers_card() {
+    let old = Fake::with_mails(EVERYTHING, 1);
+    let mut world = World::new().await;
+    let port = put_up(&world, &old).await;
+    let account = add(&mut world, port).await.id;
+    servers_card(&mut world, account).await;
+    world.bench.send(Command::CancelSignIn {
+        attempt: crate::SignInAttempt::default(),
+    });
+    loop {
+        match world.bench.next().await {
+            Event::Adding(state) => {
+                assert_eq!(state, AddingState::Idle);
+                break;
+            }
+            Event::Accounts(_) | Event::Status(_) => {}
+            other => panic!("expected the card's end, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        world.bench.next().await,
+        Event::SignIn {
+            state: crate::accounts::SignInState::Idle,
+            ..
+        }
+    ));
+    // It can be opened again.
+    servers_card(&mut world, account).await;
+    world.bench.stop().await;
+}

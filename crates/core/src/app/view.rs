@@ -1,6 +1,7 @@
 //! What the interface sends to and hears from the application hub (`docs/ARCHITECTURE.md` §9.11).
 
 use std::fmt;
+use std::path::PathBuf;
 
 use my_mail_compose::{MailLink, Recipient};
 use my_mail_model::{DraftId, MessageId, Timestamp};
@@ -110,6 +111,8 @@ pub enum AppCommand {
     /// The user wants to know whether there is a newer my-mail. The only command that has GitHub asked; answered with
     /// [`AppEvent::NewVersion`], once however often it is sent meanwhile.
     AskForNewVersion,
+    /// Whoever shows how old this version is, is there: [`AppEvent::Old`] comes from now on, once a month.
+    TellAge,
     /// The user does not want to know any more: no answer comes.
     StopAsking,
     /// Open a page about my-mail in the browser.
@@ -141,6 +144,7 @@ impl fmt::Debug for AppCommand {
             Self::GotIt => "GotIt",
             Self::QueryDetails { .. } => "QueryDetails",
             Self::AskForNewVersion => "AskForNewVersion",
+            Self::TellAge => "TellAge",
             Self::StopAsking => "StopAsking",
             Self::OpenPage { .. } => "OpenPage",
             Self::OpenLink { .. } => "OpenLink",
@@ -218,6 +222,13 @@ pub enum AppEvent {
         /// application.
         activation: Option<String>,
     },
+    /// my-mail was given a file, which may hold a message: read it ([`ReadingCommand::TakeFile`](crate::ReadingCommand::TakeFile)).
+    OpenFile {
+        /// The file.
+        path: PathBuf,
+        /// The XDG activation token for its window.
+        activation: Option<String>,
+    },
     /// A link waits until there is an account; then [`AppEvent::Write`] comes.
     LinkWaits {
         /// Who it is to.
@@ -268,6 +279,7 @@ impl AppEvent {
         match self {
             Self::Started(_) => "App.Started",
             Self::Write { .. } => "App.Write",
+            Self::OpenFile { .. } => "App.OpenFile",
             Self::LinkWaits { .. } => "App.LinkWaits",
             Self::BadLink { .. } => "App.BadLink",
             Self::Raise { .. } => "App.Raise",

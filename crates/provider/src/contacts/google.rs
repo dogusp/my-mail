@@ -34,6 +34,22 @@ const PLACE: &str = "contacts";
 /// So long a new contact can stay unseen: "writes may have a propagation delay of several minutes".
 const LAG: Duration = Duration::from_mins(10);
 
+/// What they can do.
+pub(super) const fn abilities(
+    can: my_mail_google::ContactAbilities,
+    in_organisation: bool,
+) -> ContactAbilities {
+    ContactAbilities {
+        groups: ContactGroups::Items,
+        favourites: can.favourites,
+        // Whether the permission was granted turns out when it is searched.
+        directory: in_organisation,
+        kinds_of_email: can.kinds_of_email,
+        birthday_without_year: can.birthday_without_year,
+        limits: None,
+    }
+}
+
 /// The contacts of a Google account.
 #[derive(Debug)]
 pub struct Google<G> {
@@ -266,7 +282,14 @@ fn group_news(now: &Group) -> Vec<ContactNews> {
     now.into_iter().collect()
 }
 
-fn read_kept(kept: &Kept, id: &RemoteId) -> Result<Record, ContactRefusal> {
+/// Whether it is a contact of Google's that says something else than what is shown; `None` when nothing of that is known.
+pub(super) fn holds_more(kept: &Kept) -> Option<bool> {
+    let card = Record::from_stored(kept.as_str())?.card;
+    let is_more = !(card.occasions.is_empty() && card.related.is_empty() && card.custom.is_empty());
+    is_more.then_some(true)
+}
+
+pub(super) fn read_kept(kept: &Kept, id: &RemoteId) -> Result<Record, ContactRefusal> {
     Record::from_stored(kept.as_str())
         .filter(|record| record.id.as_str() == id.as_str())
         .ok_or(ContactRefusal::Kept)
@@ -313,15 +336,7 @@ impl<G> Google<G> {
     }
 
     pub(super) const fn abilities(&self) -> ContactAbilities {
-        ContactAbilities {
-            groups: ContactGroups::Items,
-            favourites: self.can.favourites,
-            // Whether the permission was granted turns out when it is searched.
-            directory: self.in_organisation,
-            kinds_of_email: self.can.kinds_of_email,
-            birthday_without_year: self.can.birthday_without_year,
-            limits: None,
-        }
+        abilities(self.can, self.in_organisation)
     }
 }
 
@@ -388,6 +403,10 @@ impl<G: AccessTokens> Google<G> {
             ContactWork::Change { id, wish } => self.change(kept(id)?, wish).await,
             ContactWork::Delete { id } => {
                 let seen = kept(id)?;
+                // Google gives contacts other ids, and only its list says so: one that isn't there may not have been deleted.
+                if self.client.contact(&seen.id).await?.is_none() {
+                    return Ok(ContactOutcome::Gone);
+                }
                 Ok(match self.client.delete_contact(&seen).await? {
                     Outcome::ChangedElsewhere { now, .. } => ContactOutcome::ChangedElsewhere {
                         fields: card(&seen.card).differences(&card(&now.card)),
@@ -556,10 +575,12 @@ impl<G: AccessTokens> Google<G> {
             joined: ids(join, &|id| !answer.gone.contains(id)),
             left: ids(leave, &|id| !answer.kept.contains(id)),
         }));
-        let missing = ids(join, &|id| answer.gone.contains(id));
+        let mut missing = ids(join, &|id| answer.gone.contains(id));
+        let is_as_wished = missing.is_empty() && answer.kept.is_empty();
+        missing.extend(ids(leave, &|id| answer.gone.contains(id)));
         Ok(ContactOutcome::Done(ContactSaved {
             news,
-            is_as_wished: missing.is_empty() && answer.kept.is_empty(),
+            is_as_wished,
             missing,
         }))
     }

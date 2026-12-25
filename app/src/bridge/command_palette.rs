@@ -225,6 +225,7 @@ impl qobject::CommandPalette {
             }
             Does::SnoozeDate => hub::run_command(SNOOZE_DATE),
             Does::Open(folder) => hub::go_to_folder(folder),
+            Does::OpenLabel(label) => hub::go_to_label(label),
             Does::OpenAccount(account) => hub::go_to_account(account),
             Does::Act(action) => act_on(None, action),
             Does::Core(command) => send(act(command)),

@@ -172,7 +172,7 @@ impl Store {
                 "SELECT q.draft_id, q.news, CASE WHEN s.is_listed THEN d.fields END, \
                  CASE WHEN s.is_listed THEN d.body END \
                  FROM drafts_to_list AS q JOIN drafts AS d ON d.id = q.draft_id \
-                 JOIN (SELECT id, server_id IS NULL AND dropped = 0 \
+                 JOIN (SELECT id, server_id IS NULL AND dropped = 0 AND purpose = 'mail' \
                    AND id NOT IN (SELECT draft_id FROM outbox) AS is_listed FROM drafts) AS s \
                    ON s.id = d.id ORDER BY q.draft_id LIMIT ?1",
                 [PIECE],
@@ -262,7 +262,7 @@ fn settle(
 ) -> Result<(), StoreError> {
     let standing = db.first(
         "SELECT account_id, server_id, dropped, changed_at, \
-         EXISTS (SELECT 1 FROM outbox WHERE draft_id = id) FROM drafts WHERE id = ?1",
+         purpose = 'meeting' OR EXISTS (SELECT 1 FROM outbox WHERE draft_id = id) FROM drafts WHERE id = ?1",
         [draft.raw()],
         |row| {
             Ok(Standing {

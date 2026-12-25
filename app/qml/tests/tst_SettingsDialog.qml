@@ -569,16 +569,16 @@ TestCase {
         compare(title.text, "Appearance")
         verify(!h.dialog.accountsPage, "a section without its object has no page")
         keyClick(Qt.Key_End)
-        compare(h.settings.section, 7)
+        compare(h.settings.section, 10)
         keyClick(Qt.Key_Down)
-        compare(h.settings.section, 7, "the last stays the last")
+        compare(h.settings.section, 10, "the last stays the last")
         keyClick(Qt.Key_Up)
-        compare(h.settings.section, 6)
+        compare(h.settings.section, 9)
         keyClick(Qt.Key_Home)
         compare(h.settings.section, 0)
         keyClick(Qt.Key_Up)
         compare(h.settings.section, 0)
-        compare(h.settings.calls, ["showSection 1", "showSection 7", "showSection 6", "showSection 0"])
+        compare(h.settings.calls, ["showSection 1", "showSection 8", "showSection 7", "showSection 0"])
         verify(h.dialog.navigation.activeFocus, "the navigation keeps the focus")
     }
 
@@ -586,10 +586,10 @@ TestCase {
         const h = make()
         openFromKeyboard(h)
         const list = h.dialog.navigation.contentItem
-        const item = list.itemAtIndex(3)
+        const item = list.itemAtIndex(4)
         compare(item.modelData, "Writing")
         mouseClick(item)
-        compare(h.settings.section, 3)
+        compare(h.settings.section, 4)
         verify(h.dialog.navigation.activeFocus)
         verify(!h.dialog.navigation.visualFocus)
     }
@@ -1500,5 +1500,111 @@ TestCase {
                 return one
         }
         return null
+    }
+
+    // --- Labels in the folder list (DESIGN §3.35) -------------------------------------------------------
+
+    function openLabels(): var {
+        const h = make()
+        openFromKeyboard(h)
+        h.dialog.openAccount("a2", true)
+        compare(h.dialog.subPage, "account")
+        h.accountPage.gmail()
+        const button = () => findChild(h.dialog.page, "change-labels")
+        tryVerify(() => button() !== null && button().visible)
+        compare(button().Accessible.name, "Choose… Labels in the folder list")
+        button().forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        const panel = findChild(h.dialog.page, "labelsPanel")
+        tryCompare(panel, "opened", true)
+        return { h: h, panel: panel, button: button() }
+    }
+
+    function test_labels_are_ticked_by_keyboard() {
+        const { h, panel, button } = openLabels()
+        const field = findChild(panel.contentItem, "labelsField")
+        verify(field.activeFocus)
+        compare(field.Accessible.name, "Labels in the folder list")
+        compare(field.placeholderText, "Find a label")
+        const row = at => findChild(panel.contentItem, "label-" + at)
+        compare(row(0).Accessible.role, Accessible.CheckBox)
+        compare(row(0).Accessible.checked, true)
+        compare(row(3).Accessible.checked, false)
+        verify(row(3).indent > row(2).indent, "one inside another")
+        h.accountPage.calls = []
+        keyClick(Qt.Key_Space)
+        compare(row(0).Accessible.checked, false)
+        compare(findChild(row(0), "labelBox").value, CheckMark.Off)
+        for (let step = 0; step < 3; ++step)
+            keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        compare(h.accountPage.calls, ["toggleLabel 0", "toggleLabel 3"])
+        compare(row(3).Accessible.checked, true)
+        verify(row(3).marked, "the mark stays for the next one")
+        verify(panel.opened)
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+        verify(h.dialog.opened, "only the panel closes")
+        tryVerify(() => button.activeFocus)
+        h.dialog.close()
+        tryCompare(h.dialog, "visible", false)
+    }
+
+    function test_all_labels_are_shown_or_hidden_at_once() {
+        const { h, panel } = openLabels()
+        const field = findChild(panel.contentItem, "labelsField")
+        const show = findChild(panel.contentItem, "labelsShowAll")
+        const hide = findChild(panel.contentItem, "labelsHideAll")
+        const shown = () => h.accountPage.allLabels.map(one => one[3])
+        compare([show.text, hide.text], ["Show all", "Hide all"])
+        verify(show.visible && hide.visible)
+        h.accountPage.calls = []
+        keyClick(Qt.Key_Tab)
+        verify(show.activeFocus)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => shown().every(one => one))
+        compare(h.accountPage.calls, ["showLabels true"])
+        verify(!show.enabled, "nothing is left to show")
+        verify(field.activeFocus, "the keys are not lost with the button")
+        keyClick(Qt.Key_Tab)
+        verify(hide.activeFocus)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => shown().every(one => !one))
+        verify(!hide.enabled && show.enabled)
+        verify(field.activeFocus && panel.opened)
+        // With something typed: those that are listed, and only those.
+        for (const letter of "nor")
+            keyClick(letter)
+        compare(h.accountPage.labels.length, 1)
+        mouseClick(show)
+        tryVerify(() => shown()[3])
+        compare(shown(), [false, false, false, true])
+        verify(!show.enabled && hide.enabled)
+        keyClick(Qt.Key_X)
+        verify(!show.enabled && !hide.enabled, "none is listed")
+        panel.close()
+        tryCompare(panel, "visible", false)
+        h.dialog.close()
+        tryCompare(h.dialog, "visible", false)
+    }
+
+    function test_labels_are_found_and_ticked_with_the_pointer() {
+        const { h, panel } = openLabels()
+        for (const letter of "nor")
+            keyClick(letter)
+        compare(h.accountPage.labels.length, 1)
+        const row = findChild(panel.contentItem, "label-0")
+        compare(row.text, "Travel/Norway")
+        mouseClick(row)
+        compare(h.accountPage.labels[0].shown, true)
+        keyClick(Qt.Key_X)
+        const none = findChild(panel.contentItem, "labelsNone")
+        compare(none.text, "No label matches “norx”.")
+        verify(none.visible)
+        panel.close()
+        tryCompare(panel, "visible", false)
+        compare(h.accountPage.labels.length, 4, "the next time all of them are there")
+        h.dialog.close()
+        tryCompare(h.dialog, "visible", false)
     }
 }

@@ -90,6 +90,7 @@ fn change(world: &World, wish: EventWish) -> EventWork {
     EventWork::Change {
         seen: world.seen("Stand-up", None),
         wish: Box::new(wish),
+        loses: Box::default(),
     }
 }
 
@@ -152,6 +153,7 @@ async fn a_meeting_with_a_time_of_its_own_stays_when_the_series_moves() {
         let one = EventWork::Change {
             seen: world.seen("Stand-up", Some(key(3, 22, 9))),
             wish: Box::new(timed(hour(3, 24, 15))),
+            loses: Box::default(),
         };
         done(world.act(one, Telling::Nobody).await.unwrap());
         world.read().await;

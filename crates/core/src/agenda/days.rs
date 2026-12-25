@@ -4,7 +4,7 @@
 
 use jiff::civil;
 use jiff::tz::TimeZone;
-use my_mail_model::{Day, EmailAddress, Timestamp};
+use my_mail_model::{Day, EmailAddress, Timestamp, address_key};
 use my_mail_store::{CalendarAnswer, CalendarEntry, CalendarTime, KeptAgenda};
 
 use super::join;
@@ -116,13 +116,13 @@ pub(super) struct Item {
 
 /// A timed event's start and end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Span {
-    pub(super) start: Timestamp,
-    pub(super) end: Timestamp,
+pub(crate) struct Span {
+    pub(crate) start: Timestamp,
+    pub(crate) end: Timestamp,
 }
 
 impl Span {
-    pub(super) fn overlaps(self, other: Self) -> bool {
+    pub(crate) fn overlaps(self, other: Self) -> bool {
         self.start < other.end && other.start < self.end
             // A moment takes no time from anything.
             && self.start < self.end
@@ -134,7 +134,7 @@ impl Span {
         self.start < until && (self.end > from || self.start >= from)
     }
 
-    pub(super) fn phase(self, now: Timestamp) -> Phase {
+    pub(crate) fn phase(self, now: Timestamp) -> Phase {
         if now < self.start {
             Phase::Ahead
         } else if now < self.end {
@@ -393,7 +393,7 @@ fn row(item: &Item, here: &Here<'_>, day: Day, overlaps: Vec<String>) -> AgendaR
 }
 
 /// How far a meeting is at `now`.
-pub(super) fn countdown(span: Span, now: Timestamp) -> Countdown {
+pub(crate) fn countdown(span: Span, now: Timestamp) -> Countdown {
     match span.phase(now) {
         Phase::Ahead => minutes(now, span.start).map_or(Countdown::StartsAt, Countdown::StartsIn),
         Phase::Now => minutes(now, span.end).map_or(Countdown::EndsAt, Countdown::EndsIn),
@@ -411,7 +411,7 @@ fn minutes(now: Timestamp, then: Timestamp) -> Option<u8> {
 }
 
 /// When the countdown to `then` says something else.
-fn next_tick(now: Timestamp, then: Timestamp) -> Timestamp {
+pub(crate) fn next_tick(now: Timestamp, then: Timestamp) -> Timestamp {
     let left = match minutes(now, then) {
         Some(minutes) => i64::from(minutes.saturating_sub(1)) * MINUTE,
         None => COUNTED,
@@ -484,7 +484,7 @@ fn people(entry: &CalendarEntry, own: Option<&EmailAddress>) -> Vec<Participant>
         return Vec::new();
     }
     let is = |mailbox: &my_mail_model::Mailbox, address: &str| {
-        mailbox.address.as_str().eq_ignore_ascii_case(address)
+        mailbox.address.key() == address_key(address)
     };
     let you = |mailbox| own.is_some_and(|own| is(mailbox, own.as_str()));
     let is_organiser = |mailbox| {

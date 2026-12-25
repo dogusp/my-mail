@@ -54,7 +54,7 @@ pub(crate) fn definition(name: &str, since: Date) -> Option<Component> {
     }
 
     let mut described = Component::new("VTIMEZONE");
-    described.push(Property::raw("TZID", name));
+    described.push(Property::text("TZID", name));
     if let Some(iana) = zone.iana_name().filter(|iana| *iana != name) {
         described.push(Property::raw("X-LIC-LOCATION", iana));
     }

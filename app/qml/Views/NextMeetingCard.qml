@@ -9,16 +9,15 @@ import MyMail
 // nothing is left today. The core (`nextMeeting`, ARCHITECTURE §9.10) decides what it says and when it
 // says something else: nothing here counts minutes.
 //
-// At a reminder's time it is the reminder (§3.28): an `accent` outline, and "Join", "Snooze" and Done in a row of their own. It is
-// said once, politely.
+// At a reminder's time it is the reminder (§3.28): an `accent` outline, and "Join", "Snooze" and Done in a row of their own. Each time
+// one rings it is said once, politely; every pane has a card, and the one that is seen says it.
 //
 // The card is a button that opens the agenda at the meeting; "Today" and "Join" are links of their own.
 FocusScope {
     id: card
 
     required property var nextMeeting
-    // What can be done with a reminder: `snoozes`, `snooze(id)`, `done()`. Without it the card is the meeting's at that time too.
-    // Nothing gives it yet: it waits for the core's reminders.
+    // What can be done with a reminder (`MeetingReminder`). Without it the card is the meeting's at that time too.
     property var reminder: null
 
     readonly property bool shown: nextMeeting.state !== "hidden"
@@ -26,9 +25,7 @@ FocusScope {
     readonly property bool whole: ["meeting", "reminder"].includes(nextMeeting.state)
 
     onRemindsChanged: {
-        if (reminds)
-            Qt.callLater(card.sayReminder)
-        else
+        if (!reminds)
             keepKeyboard()
     }
     // The buttons go with the reminder; the keyboard that was on one of them, or in the menu, stays on the card.
@@ -36,12 +33,19 @@ FocusScope {
         if (reminderButtons.activeFocus || snoozeMenu.visible || [joinNow, snooze, done].some(part => part.activeFocus))
             button.forceActiveFocus(Qt.TabFocusReason)
     }
-    Component.onCompleted: if (reminds) Qt.callLater(card.sayReminder)
+    // Another number is another ringing.
+    readonly property int ring: reminds ? nextMeeting.ring : 0
+    onRingChanged: Qt.callLater(card.sayReminder)
+    Component.onCompleted: Qt.callLater(card.sayReminder)
     // Its words may follow a moment after it.
     function sayReminder() {
-        if (reminds)
+        if (ring > 0 && visible) {
             Accessible.announce(nextMeeting.spokenName, Accessible.Polite)
+            said(nextMeeting.spokenName)
+        }
     }
+    // It was said aloud.
+    signal said(string words)
 
     // What has the keyboard of the window.
     readonly property Item focused: Window.activeFocusItem
@@ -84,7 +88,7 @@ FocusScope {
 
         Accessible.role: Accessible.Button
         Accessible.name: card.nextMeeting.spokenName
-        Accessible.description: "Opens the agenda"
+        Accessible.description: card.reminds ? "Opens the event in the calendar" : "Opens the agenda"
         Accessible.focusable: true
         Accessible.onPressAction: button.click()
     }

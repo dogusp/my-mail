@@ -6,7 +6,8 @@
 //! is a stranger's.
 //!
 //! What a card may claim depends on whether anybody looked into the calendar ([`Held`]). As long as nobody does, it says
-//! nothing about it: neither that a meeting is there, nor that it is not.
+//! nothing about it: neither that a meeting is there, nor that it is not. What the mail does to a calendar, by a button or by itself, is
+//! found out in [`offers`].
 
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -24,6 +25,11 @@ use serde::{Deserialize, Serialize};
 use super::{Answer, FromMail, Meeting, State, Time};
 use crate::reading::sender::name_claims;
 use crate::reading::view::InvitationNote;
+
+mod google;
+mod offers;
+
+pub(in crate::reading) use offers::{Delegate, Learned, Offers};
 
 /// The calendar texts of a mail as they are kept beside its body, and what the mail said of itself.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +68,17 @@ pub(in crate::reading) enum Found {
     Card(Meeting),
 }
 
+/// What an answer is an answer to.
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::reading) struct MeetingKey {
+    /// The name the meeting has in everybody's calendar.
+    pub(in crate::reading) uid: String,
+    /// The meetings of a series the mail is about when it isn't about all of it; empty for the whole.
+    pub(in crate::reading) occurrence: String,
+    /// When it is and how it repeats. An answer is one to a time: another one is asked about again.
+    pub(in crate::reading) about: String,
+}
+
 /// Who reads the mail, and where.
 pub(in crate::reading) struct Reading {
     /// The addresses of the account that received it, and of no other: from one's work to one's private address is an
@@ -87,18 +104,15 @@ impl Reading {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "an answer, which waits for the outbox (`reply`)")
-    )]
+    /// The address the mail names as its sender's.
+    pub(in crate::reading) fn from_address(&self) -> Option<&str> {
+        self.from.as_ref().map(|from| from.address.as_str())
+    }
+
     pub(super) fn own(&self) -> &[Address] {
         &self.me
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "an answer, which waits for the outbox (`reply`)")
-    )]
     pub(super) const fn zone(&self) -> &TimeZone {
         &self.zone
     }
@@ -111,26 +125,23 @@ impl Reading {
 /// What the account's calendars have under the name of the meeting.
 #[derive(Clone, Copy)]
 pub(in crate::reading) enum Held<'a> {
-    /// Nobody looked.
+    /// Nobody looked, or there is no calendar to look into.
     NotAsked,
+    /// Somebody looked, and can't say yet.
+    Unsure,
     /// They don't have it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the calendars' store, which is merged after this")
-    )]
     NotThere,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the calendars' store, which is merged after this")
-    )]
+    /// There is no calendar, and this is what earlier mail said of it. The user never put it anywhere, so nothing is said of it: it only
+    /// tells an old mail from a new one, and whose meeting it is.
+    Remembered(&'a Known),
     There(&'a Known),
 }
 
 impl<'a> Held<'a> {
     const fn known(self) -> Option<&'a Known> {
         match self {
-            Self::There(known) => Some(known),
-            Self::NotAsked | Self::NotThere => None,
+            Self::There(known) | Self::Remembered(known) => Some(known),
+            Self::NotAsked | Self::Unsure | Self::NotThere => None,
         }
     }
 }
@@ -188,10 +199,6 @@ impl ByMail {
     }
 
     /// The `Message-ID` and the references of the mail, as an answer names them.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "an answer, which waits for the outbox (`reply`)")
-    )]
     pub(super) fn names(&self) -> (Option<MessageIdHeader>, Vec<MessageIdHeader>) {
         let read = |id: &String| format!("<{id}>").parse().ok();
         (
@@ -206,16 +213,93 @@ impl ByMail {
         Message::of_mail(parts.map(|(method, text)| (method.as_str(), text.as_bytes())))
     }
 
+    /// What an answer to the mail is one to; `None` where there is no one meeting, or it has no name or time.
+    pub(in crate::reading) fn key(&self, reading: &Reading) -> Option<MeetingKey> {
+        let InMail::One(message) = self.message() else {
+            return None;
+        };
+        let series = message.calendar.series.first()?;
+        let zone = reading.zone();
+        let uid = Some(series.uid()).filter(|uid| !uid.is_empty())?;
+        let mut occurrences = Vec::new();
+        if series.master().is_none() {
+            for event in series.events() {
+                let id = series.id_of(&event.occurrence()?.original, zone)?;
+                occurrences.push(id.to_string());
+            }
+            occurrences.sort_unstable();
+        }
+        Some(MeetingKey {
+            uid,
+            occurrence: occurrences.join(","),
+            about: times_of(series, series.events(), zone)?,
+        })
+    }
+
     /// What the mail comes to for whoever reads it. It takes time in proportion to the text: call it on a blocking thread.
     pub(in crate::reading) fn judge(&self, reading: &Reading, held: Held<'_>) -> Found {
-        match self.message() {
-            InMail::Nothing => Found::Nothing,
-            InMail::Several(count) => Found::Several(count),
-            InMail::One(message) => Judging::new(self, reading, held, &message)
-                .and_then(Judging::card)
-                .map_or(Found::Nothing, Found::Card),
-        }
+        self.judge_all(reading, held).0
     }
+
+    /// The same, with what the mail does to the calendar.
+    pub(in crate::reading) fn judge_all(
+        &self,
+        reading: &Reading,
+        held: Held<'_>,
+    ) -> (Found, Offers) {
+        let message = match self.message() {
+            InMail::Nothing => return (Found::Nothing, Offers::default()),
+            InMail::Several(count) => return (Found::Several(count), Offers::default()),
+            InMail::One(message) => message,
+        };
+        let judging = Judging::new(self, reading, held, &message);
+        let judged = judging.and_then(|judging| Some((judging.verdict()?, judging)));
+        let Some((verdict, judging)) = judged else {
+            return (Found::Nothing, Offers::default());
+        };
+        if matches!(held, Held::Remembered(_))
+            && matches!(verdict, Verdict::Ignore(Ignored::NotTheOrganizer))
+        {
+            // Whoever wrote first under this number has no right to it.
+            return self.judge_all(reading, Held::NotAsked);
+        }
+        let mut card = judging.card_of(&verdict);
+        let offers = judging.offers(&verdict, card.as_mut());
+        (card.map_or(Found::Nothing, Found::Card), offers)
+    }
+}
+
+/// When these events of a series are and how they repeat, as an answer to them is remembered ([`MeetingKey::about`]). `None` when one
+/// has no time.
+pub(crate) fn times_of<'a>(
+    series: &Series,
+    events: impl Iterator<Item = &'a Event>,
+    zone: &TimeZone,
+) -> Option<String> {
+    let mut times = Vec::new();
+    for event in events {
+        let (start, end) = event.start().zip(event.end())?;
+        let moment = |time| series.zones().moment(time, zone);
+        let mut time = if start.is_day() {
+            format!("{}/{}", start.date(), end.date())
+        } else {
+            format!("{}/{}", moment(&start)?, moment(&end)?)
+        };
+        let repeats = event.repeats();
+        if repeats.is_series() {
+            for rule in &repeats.rules {
+                time.push(' ');
+                time.push_str(&rule.to_string());
+            }
+            // On another clock it is at another time from the next change of the clocks on.
+            let clock = series.zones().zone_of(&start, zone);
+            time.push(' ');
+            time.push_str(clock.iana_name().unwrap_or_default());
+        }
+        times.push(time);
+    }
+    times.sort_unstable();
+    Some(times.join(","))
 }
 
 /// One message, while it is judged.
@@ -273,19 +357,20 @@ impl<'a> Judging<'a> {
         }
     }
 
-    fn card(self) -> Option<Meeting> {
-        let is_new = matches!(self.held, Held::NotThere | Held::NotAsked);
-        match self.verdict()? {
-            Verdict::Update(update) => Some(self.organisers_word(&update)),
+    fn card_of(&self, verdict: &Verdict) -> Option<Meeting> {
+        let is_new = self.held.known().is_none();
+        match verdict {
+            Verdict::Update(update) => Some(self.organisers_word(update)),
             Verdict::Proposed { by, start, end } => {
-                Some(self.proposal(&by.who.address, &by.who.name, by.who.answer, &start, &end))
+                Some(self.proposal(&by.who.address, &by.who.name, by.who.answer, start, end))
             }
-            // The mail says all of it. Writing a guest's answer into the meeting waits for the calendars' store.
-            Verdict::Answered { .. }
-            | Verdict::ProposalDeclined { .. }
-            | Verdict::AskedAgain(_) => None,
+            Verdict::Answered { answers, .. } => self.guests_answer(answers),
+            // The mail says all of it.
+            Verdict::ProposalDeclined { .. } | Verdict::AskedAgain(_) => None,
             Verdict::Ignore(why) => match why {
+                Ignored::Older if self.is_of_a_guest() => None,
                 Ignored::Older => Some(self.bare(State::OutOfDate)),
+                Ignored::Known if self.is_of_a_guest() => self.answer_that_is_written(),
                 Ignored::Known => self.known(),
                 Ignored::Own if matches!(self.held, Held::NotThere) => {
                     Some(self.bare(State::NotInCalendar))
@@ -319,7 +404,10 @@ impl<'a> Judging<'a> {
             takes_proposals: false,
             proposed: None,
             instead_of: None,
-            from_mail: Some(FromMail::default()),
+            from_mail: Some(FromMail {
+                organiser: self.organiser(),
+                notes: Vec::new(),
+            }),
         }
     }
 
@@ -384,7 +472,7 @@ impl<'a> Judging<'a> {
 
     /// Puts what the calendar has beside what the mail says differently.
     fn show_differences(&self, card: &mut Meeting) -> Unlike {
-        let Some(known) = self.held.known() else {
+        let Held::There(known) = self.held else {
             return Unlike::default();
         };
         card.instead_of = self.other_time_there(card.time);
@@ -566,7 +654,7 @@ impl<'a> Judging<'a> {
     }
 
     fn is_there(&self) -> bool {
-        self.held.known().is_some()
+        matches!(self.held, Held::There(_))
     }
 
     /// Whoever holds the meeting: by the calendar if it knows, else as the mail says.
@@ -595,6 +683,11 @@ impl<'a> Judging<'a> {
         if self.message.unlike(series, &self.reading.zone).is_any() {
             return None;
         }
+        self.answer_in(series)
+    }
+
+    /// What the user answered to what the mail is about, whatever the mail says of it.
+    fn answer_in(&self, series: &Series) -> Option<Answer> {
         let event = self.about_in(series)?;
         let people = event.attendees();
         let mine = people.iter().find(|one| self.reading.is_me(&one.address))?;
@@ -632,7 +725,10 @@ impl<'a> Judging<'a> {
 
     /// The time the calendar has, when `said` is another.
     fn other_time_there(&self, said: Option<Time>) -> Option<Time> {
-        let series = &self.held.known()?.series;
+        let Held::There(known) = self.held else {
+            return None;
+        };
+        let series = &known.series;
         let there = self.about_in(series)?;
         self.time_of(series, &there)
             .filter(|there| said.is_some_and(|said| said != *there))

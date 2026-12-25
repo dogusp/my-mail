@@ -20,6 +20,7 @@ struct Old {
     sha: Sha,
     labels: Vec<CategoryName>,
     read: bool,
+    came_in: Option<Timestamp>,
 }
 
 impl Old {
@@ -29,6 +30,7 @@ impl Old {
             name: InternetId::new(name).unwrap(),
             labels: Vec::new(),
             read: true,
+            came_in: None,
             raw: raw.into_bytes(),
         }
     }
@@ -51,6 +53,7 @@ impl Old {
             flagged: !self.labels.is_empty(),
             answered: false,
             labels: &self.labels,
+            came_in: self.came_in,
         }
     }
 
@@ -308,7 +311,7 @@ async fn only_what_is_still_in_the_folder_is_removed() {
     let removed = putting.remove(&folder, &put, None).await.unwrap();
     assert_eq!(
         removed,
-        [Removed::Gone, Removed::Left, Removed::Gone, Removed::Gone]
+        [Removed::Gone, Removed::Moved, Removed::Gone, Removed::Gone]
     );
     assert!(labels(&gmail, &put[0].0).contains(&"TRASH".to_owned()));
     assert_eq!(labels(&gmail, &put[1].0), ["INBOX"]);
@@ -413,4 +416,97 @@ async fn an_import_leaves_the_users_part_of_the_budget() {
     assert!(import.is_err(), "it waits");
     assert_eq!(count(&gmail, "messages"), 0);
     mailbox.client.labels().await.unwrap();
+}
+
+/// The user has the very same message, and Gmail makes one of the two: its answer names the user's own.
+#[tokio::test]
+async fn an_id_of_a_message_that_was_there_is_not_the_imports() {
+    for at in ["INBOX", "TRASH", "SPAM"] {
+        let gmail = FakeGmail::start().await;
+        let (putting, folder) = import(&gmail);
+        gmail.puts_together(true);
+        let old = Old::new("a@example.com");
+        let own = gmail.deliver(&old.raw, &[at]);
+        assert_eq!(old.put(&putting, &folder).await.unwrap(), PutEnd::Put(None));
+        assert_eq!(gmail.messages().len(), 1);
+        assert!(labels(&gmail, &server(&own)).contains(&folder.server_id.as_str().to_owned()));
+        // A message nobody had is the import's, also while others come in.
+        let new = Old::new("b@example.com");
+        assert_eq!(
+            new.id(&putting, &folder).await,
+            server(&gmail.messages()[1].id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn what_the_history_does_not_say_is_only_there() {
+    let gmail = FakeGmail::start().await;
+    let (putting, folder) = import(&gmail);
+    let silent = Fault::Body(r#"{"historyId":"99999"}"#.to_owned());
+    // It is behind for a moment, and then for longer.
+    let old = Old::new("a@example.com");
+    gmail.fail("GET history", 1, silent.clone());
+    old.id(&putting, &folder).await;
+    gmail.fail("GET history", 2, silent);
+    assert_eq!(old.put(&putting, &folder).await.unwrap(), PutEnd::Put(None));
+    gmail.fail("GET history", 1, Fault::status(404, "notFound"));
+    assert_eq!(old.put(&putting, &folder).await.unwrap(), PutEnd::Put(None));
+    assert_eq!(gmail.messages().len(), 3);
+    // Nothing is put in when the account can't be asked before.
+    gmail.fail(
+        "GET profile",
+        1,
+        Fault::status(403, "insufficientPermissions"),
+    );
+    old.put(&putting, &folder).await.unwrap_err();
+    assert_eq!(gmail.messages().len(), 3);
+}
+
+/// The user did something with a message since it came in: it is theirs.
+#[tokio::test]
+async fn what_the_user_did_something_with_stays() {
+    let gmail = FakeGmail::start().await;
+    let (putting, folder) = import(&gmail);
+    let travel = gmail.add_label("Travel");
+    let came_in = Some(Timestamp::from_unix_millis(1_700_000_000_000));
+    let olds: Vec<Old> = (0..8)
+        .map(|at| Old {
+            came_in,
+            ..Old::new(&format!("m{at}@example.com"))
+        })
+        .collect();
+    let mut put = Vec::new();
+    for old in &olds {
+        put.push((old.id(&putting, &folder).await, old.message()));
+    }
+    let id = |at: usize| MessageId::new(put[at].0.as_str()).unwrap();
+    gmail.relabel(&id(0), &["STARRED"], &[]);
+    gmail.relabel(&id(1), &["INBOX"], &[]);
+    gmail.relabel(&id(2), &[travel.as_str()], &[]);
+    // An answer sent now, and one from long before the import.
+    gmail.deliver_answer(&id(3), &Old::new("answer@example.com").raw, &["SENT"]);
+    let old_answer = gmail.deliver_answer(&id(4), &Old::new("before@example.com").raw, &["SENT"]);
+    gmail.date(&old_answer, LONG_AGO);
+    // Somebody else's answer, and what Gmail does by itself.
+    gmail.deliver_answer(&id(5), &Old::new("theirs@example.com").raw, &["INBOX"]);
+    gmail.relabel(&id(6), &["IMPORTANT", "SENT"], &[]);
+    gmail.relabel(&id(7), &["UNREAD"], &[]);
+    let removed = putting.remove(&folder, &put, None).await.unwrap();
+    let theirs = [Removed::Changed; 4];
+    assert_eq!(removed[..4], theirs);
+    assert_eq!(removed[4..], [Removed::Gone; 4]);
+    for (id, _) in &put[..4] {
+        assert!(!labels(&gmail, id).contains(&"TRASH".to_owned()), "{id:?}");
+    }
+
+    // What it was given is no doing of the user's.
+    let given = Old {
+        labels: vec![category("Travel")],
+        ..Old::new("given@example.com")
+    };
+    let put = [(given.id(&putting, &folder).await, given.message())];
+    assert!(labels(&gmail, &put[0].0).contains(&"STARRED".to_owned()));
+    let removed = putting.remove(&folder, &put, None).await.unwrap();
+    assert_eq!(removed, [Removed::Gone]);
 }

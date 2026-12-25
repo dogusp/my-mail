@@ -37,6 +37,9 @@ SettingsPage {
         replyText.dirty = false
     }
 
+    // The contacts are to be shown.
+    signal contactsRequested()
+
     title: "Automatic replies"
 
     Component.onCompleted: replies.open()
@@ -352,8 +355,9 @@ SettingsPage {
                 visible: box.outside
                 width: parent.width
                 // The button goes under the choice when both do not fit.
-                readonly property bool tight: copyOther.visible && audienceLabel.x + audienceLabel.implicitWidth
-                    + Theme.scaled(Theme.replyAudienceWidth) + copyOther.implicitWidth + 3 * Theme.space8 > width
+                readonly property real choiceEnd: audienceLabel.x + audienceLabel.implicitWidth + Theme.space8
+                    + Theme.scaled(Theme.replyAudienceWidth) + (toContacts.visible ? toContacts.implicitWidth : 0)
+                readonly property bool tight: copyOther.visible && choiceEnd + copyOther.implicitWidth + 2 * Theme.space8 > width
                 readonly property real rowHeight: Math.max(Theme.headerHeight, Theme.control + Theme.space12)
                 height: visible ? rowHeight + (tight ? Theme.control + Theme.space6 : 0) : 0
 
@@ -369,11 +373,14 @@ SettingsPage {
                 }
 
                 DropDown {
+                    id: audienceChoice
+
                     objectName: "replyAudience"
                     anchors.left: audienceLabel.right
                     anchors.leftMargin: Theme.space8
                     y: Math.round((audience.rowHeight - height) / 2)
-                    width: Math.min(Theme.scaled(Theme.replyAudienceWidth), parent.width - x - Theme.space8)
+                    width: Math.min(Theme.scaled(Theme.replyAudienceWidth),
+                                    parent.width - x - Theme.space8 - (toContacts.visible ? toContacts.width : 0))
                     small: true
                     enabled: !page.replies.saving
                     menuWidth: Theme.scaled(Theme.audienceMenuWidth)
@@ -387,6 +394,19 @@ SettingsPage {
                         page.keep()
                         page.replies.setAudience(index)
                     }
+                }
+
+                // Who they are (DESIGN §3.37).
+                TextButton {
+                    id: toContacts
+
+                    objectName: "showContacts"
+                    visible: page.replies.audience === 1
+                    anchors.left: audienceChoice.right
+                    y: Math.round((audience.rowHeight - height) / 2)
+                    font.pixelSize: Theme.textMd
+                    text: "Contacts"
+                    onClicked: page.contactsRequested()
                 }
 
                 TextButton {

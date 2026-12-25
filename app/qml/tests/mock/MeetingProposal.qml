@@ -22,7 +22,11 @@ QtObject {
     property string availabilityText
     property string answer: "tentative"
     property string note
+    // Where it was asked for, and at which piece of the calendar.
+    property string owner
+    property int row: -1
 
+    signal requested()
     signal finished()
 
     property var calls: []
@@ -98,6 +102,16 @@ QtObject {
         answer = "tentative"
         note = ""
         pick(new Date(2026, 11, 17))
+    }
+
+    // What `EventDetails` and `CalendarQuestion` do: `place` is `calendar` or an event's window. Dropped on a day, it starts there.
+    function startAt(place: string, piece: int, day: string) {
+        start()
+        if (day.length > 0)
+            pick(parse(day))
+        owner = place
+        row = piece
+        requested()
     }
 
     function stepMonth(step: int) {

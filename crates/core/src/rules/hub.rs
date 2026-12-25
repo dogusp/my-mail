@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use my_mail_model::{AccountId, Rule, RuleFolder, RuleId, RuleLock, StepId, Timestamp};
+use my_mail_model::{
+    AccountId, MessageId, Rule, RuleFolder, RuleId, RuleLock, RulePerson, StepId, Timestamp,
+    rule_text,
+};
 use my_mail_provider::{Client, RulesAt};
 use my_mail_store::{KeptRule, RuleSaved, Store, StoreError, Touched, mail_actions};
 use my_mail_sync::Connectivity;
@@ -16,7 +19,7 @@ use tokio::time::Instant;
 use super::form::{self, RuleHome};
 use super::send::{self, Ended};
 use super::sort::{self, Sorted};
-use super::view::{RuleRow, RulesCommand, RulesEvent, RulesPage, RulesState};
+use super::view::{RuleFound, RuleLike, RuleRow, RulesCommand, RulesEvent, RulesPage, RulesState};
 use super::{Input, Pace, Parts};
 use crate::Event;
 use crate::accounts::tokens::Mailboxes;
@@ -470,6 +473,10 @@ impl<M: Mailbox> Hub<M> {
                 request,
                 rule,
             } => self.find(account, request, rule),
+            RulesCommand::Like { request, message } => {
+                let like = self.like(message).await?.map(Box::new);
+                self.emit(RulesEvent::Like { request, like });
+            }
             RulesCommand::Save {
                 account,
                 id,
@@ -576,6 +583,19 @@ impl<M: Mailbox> Hub<M> {
             self.emit(RulesEvent::Gone);
             return Ok(());
         };
+        let there = match id {
+            Some((id, _)) => self.store.rule(id).await?,
+            None => None,
+        };
+        // Nothing was changed, so nothing is written, whatever is thought of the rule by now.
+        if let (Some((id, version)), Some(there)) = (id, &there)
+            && there.version == version
+            && there.account == account
+            && there.rule.is_unchanged_from(&rule)
+        {
+            self.saved(account, id, false, also_inbox).await?;
+            return Ok(());
+        }
         let checked = form::check(&rule, own.server);
         let Some(runs) = checked.runs else {
             let mistakes = checked.mistakes;
@@ -583,22 +603,15 @@ impl<M: Mailbox> Hub<M> {
             return Ok(());
         };
         let at_server = runs != RuleHome::Here;
-        let was_there = match id {
-            Some((id, _)) => self
-                .store
-                .rule(id)
-                .await?
-                .is_some_and(|rule| rule.at_server),
-            None => false,
-        };
+        let was_there = there.is_some_and(|rule| rule.at_server);
         if (at_server || was_there) && !self.may_change_server(account).await? {
             return Ok(());
         }
-        let mut rule = rule.cleaned();
-        // At Google a rule may have none, and its sentence is shown.
-        if rule.name.is_empty() && self.server_at(account) != Some(RulesAt::Google) {
+        // The store tidies up what is new in it, and only that. At Google a rule may have no name, and its sentence is shown.
+        let mut rule = rule;
+        let is_nameless = rule_text(&rule.name).is_empty();
+        if is_nameless && self.server_at(account) != Some(RulesAt::Google) {
             rule.name = checked.sentence;
-            rule = rule.cleaned();
         }
         let now = Timestamp::now();
         let saved = self
@@ -621,10 +634,21 @@ impl<M: Mailbox> Hub<M> {
         // It is another rule now than the one that is being run.
         self.stop_run_of(saved);
         self.after(account, true);
+        self.saved(account, saved, id.is_none(), also_inbox).await
+    }
+
+    /// The rule is kept as the user wants it; `also_inbox`: it is run on the messages there, too.
+    async fn saved(
+        &mut self,
+        account: AccountId,
+        saved: RuleId,
+        is_new: bool,
+        also_inbox: bool,
+    ) -> Result<(), StoreError> {
         self.emit(RulesEvent::Saved {
             account,
             id: saved,
-            is_new: id.is_none(),
+            is_new,
         });
         if also_inbox && let Some(rule) = self.store.rule(saved).await? {
             if can_run_here(&rule) {
@@ -662,6 +686,31 @@ impl<M: Mailbox> Hub<M> {
 
     // ----- The Inbox -----
 
+    /// What a rule for mail like `message` can look for.
+    async fn like(&self, message: MessageId) -> Result<Option<RuleLike>, StoreError> {
+        let mail = self.store.message(message).await?;
+        Ok(mail.map(|mail| RuleLike {
+            account: mail.account,
+            from: mail
+                .from
+                .map(|from| RulePerson {
+                    // A name that is an address says nothing, and may say something wrong.
+                    name: if from.name.looks_like_address() {
+                        String::new()
+                    } else {
+                        from.name.as_str().to_owned()
+                    },
+                    address: from.address.as_str().to_owned(),
+                })
+                // What stands there may be no address.
+                .filter(|from| from.has_address() || from.has_exchange_address()),
+            // A rule may stand at the server, where nobody is to read a word of a subject that is hidden inside.
+            word: (!mail.hides_subject)
+                .then(|| form::telling_word(mail.subject.as_str()))
+                .flatten(),
+        }))
+    }
+
     fn find(&mut self, account: AccountId, request: u64, rule: Rule<RuleFolder>) {
         let (store, events) = (self.store.clone(), self.events.clone());
         let is_told = form::check(&rule, None).not_here.is_empty();
@@ -671,10 +720,32 @@ impl<M: Mailbox> Hub<M> {
             } else {
                 Ok(sort::Fitting::default())
             };
+            let found = match found {
+                Ok(found) => {
+                    let first = found
+                        .look
+                        .mails
+                        .iter()
+                        .take(RuleFound::SHOWN)
+                        .map(|mail| mail.id);
+                    let first = store.mails_for_rules(first.collect()).await;
+                    first.map(|first| (found, first))
+                }
+                Err(error) => Err(error),
+            };
             events.emit(Event::Rules(match found {
-                Ok(found) => RulesEvent::Found {
+                Ok((found, first)) => RulesEvent::Found {
                     request,
                     messages: found.look.mails.iter().map(|mail| mail.id).collect(),
+                    first: first
+                        .into_iter()
+                        .map(|mail| RuleFound {
+                            from: mail
+                                .from
+                                .map_or_else(String::new, |from| from.label().to_owned()),
+                            subject: mail.subject,
+                        })
+                        .collect(),
                     unread: found.unread,
                 },
                 Err(error) => RulesEvent::Failed(Problem::from_store(&error)),

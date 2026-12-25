@@ -32,10 +32,10 @@ use crate::{AccountSummary, Command, Event};
 
 /// What is typed; the made-up Google signs in [`SIGNED_IN`].
 pub(super) const TYPED: &str = "ada@gmail.com";
-const SIGNED_IN: &str = "ada@example.com";
-const SUBJECT: &str = "100000000000000000001";
+pub(super) const SIGNED_IN: &str = "ada@example.com";
+pub(super) const SUBJECT: &str = "100000000000000000001";
 
-async fn with_google() -> (World, FakeGmail) {
+pub(super) async fn with_google() -> (World, FakeGmail) {
     let gmail = FakeGmail::start().await;
     let retry = RetryPolicy::new(1, Duration::from_millis(1), Duration::from_millis(5));
     let accounts = SignInConfig::default().with_accounts(gmail.accounts());
@@ -45,6 +45,7 @@ async fn with_google() -> (World, FakeGmail) {
             .with_endpoint(gmail.endpoint())
             .with_retry(retry),
         calendar: my_mail_google::ServiceConfig::calendar(),
+        contacts: my_mail_google::ServiceConfig::contacts(),
     };
     let mut world = World::new().await;
     assert!(world.bench.shared.google.set(google.clone()).is_ok());
@@ -53,7 +54,7 @@ async fn with_google() -> (World, FakeGmail) {
 }
 
 /// The next card, past what is said of the list and of how far it is.
-async fn end(world: &mut World) -> AddingState {
+pub(super) async fn end(world: &mut World) -> AddingState {
     loop {
         match world.bench.next().await {
             Event::Adding(
@@ -84,7 +85,7 @@ fn steps(problem: Option<ClientProblem>) -> AddingState {
     }
 }
 
-fn paste(world: &World, gmail: &FakeGmail) {
+pub(super) fn paste(world: &World, gmail: &FakeGmail) {
     let client = gmail.client();
     world.press(AddingCommand::PasteClient {
         id: client.id().to_owned(),
@@ -118,7 +119,7 @@ async fn page(world: &mut World) -> Url {
 }
 
 /// Presses the button and gives the page; the user does nothing there yet.
-async fn go_to_google(world: &mut World) -> Url {
+pub(super) async fn go_to_google(world: &mut World) -> Url {
     world.bench.browser.will(&[Visit::Linger]);
     world.press(AddingCommand::SignInWithGoogle {
         window: ParentWindow::none(),
@@ -131,7 +132,7 @@ fn asked(url: &Url, what: &str) -> Option<String> {
     pairs.find_map(|(name, value)| (name == what).then(|| value.into_owned()))
 }
 
-async fn added(world: &mut World) -> (AccountSummary, LeftOut) {
+pub(super) async fn added(world: &mut World) -> (AccountSummary, LeftOut) {
     match end(world).await {
         AddingState::Added {
             account,
@@ -142,14 +143,14 @@ async fn added(world: &mut World) -> (AccountSummary, LeftOut) {
     }
 }
 
-async fn renewed(world: &mut World) -> (AccountSummary, LeftOut) {
+pub(super) async fn renewed(world: &mut World) -> (AccountSummary, LeftOut) {
     match end(world).await {
         AddingState::Renewed { account, left_out } => (account, left_out),
         other => panic!("expected the account, got {other:?}"),
     }
 }
 
-async fn add(world: &mut World, gmail: &FakeGmail) -> AccountId {
+pub(super) async fn add(world: &mut World, gmail: &FakeGmail) -> AccountId {
     client(world, gmail).await;
     let url = go_to_google(world).await;
     gmail.approve(&url).await;
@@ -158,14 +159,14 @@ async fn add(world: &mut World, gmail: &FakeGmail) -> AccountId {
     account.id
 }
 
-async fn trouble(world: &mut World) -> GoogleProblem {
+pub(super) async fn trouble(world: &mut World) -> GoogleProblem {
     match end(world).await {
         AddingState::Google(problem) => problem,
         other => panic!("expected a problem, got {other:?}"),
     }
 }
 
-fn identity(subject: &str) -> Identity {
+pub(super) fn identity(subject: &str) -> Identity {
     Identity::Google(subject.parse().unwrap())
 }
 
@@ -180,7 +181,11 @@ async fn can(world: &World, account: AccountId) -> Capabilities {
 }
 
 /// An account of the store whose sign-in is in the keyring, as after an earlier run.
-async fn put_in_store(world: &mut World, subject: &str, kept: AccountSecret) -> AccountId {
+pub(super) async fn put_in_store(
+    world: &mut World,
+    subject: &str,
+    kept: AccountSecret,
+) -> AccountId {
     let new = NewAccount {
         identity: identity(subject),
         address: SIGNED_IN.parse().unwrap(),
@@ -483,6 +488,7 @@ async fn a_sign_in_that_ended_goes_on_with_the_same_client() {
     assert!(world.bench.list().await[0].needs_sign_in);
 
     world.bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: id,
         window: ParentWindow::none(),
     });
@@ -520,6 +526,7 @@ async fn somebody_else_signing_in_changes_nothing() {
     let before = kept.refresh.as_ref().unwrap().expose_secret().to_owned();
     let id = put_in_store(&mut world, "200000000000000000002", kept).await;
     world.bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: id,
         window: ParentWindow::none(),
     });
@@ -594,6 +601,7 @@ async fn a_locked_keyring_holds_the_sign_in_and_the_client() {
 
     world.bench.vault.set_door(Door::Locked);
     world.bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: id,
         window: ParentWindow::none(),
     });
@@ -696,13 +704,30 @@ async fn an_account_that_is_here_is_not_added_twice() {
     assert_eq!(world.bench.rows().await.len(), 1);
 }
 
-/// `SIGNED_IN` at Gmail's servers, with a password.
-async fn with_password(world: &mut World) {
+/// Puts Gmail's two servers up where an address is checked, for `address`.
+pub(super) async fn gmails_servers(world: &mut World, address: &'static str) {
+    let names = ["imap.gmail.com", "smtp.gmail.com"];
+    let acceptor = world.internet.root.server(&names);
+    let mut imap = Mail::imap(Tls::First(acceptor.clone()));
+    imap.user = address;
+    imap.folders = world.imap.folders;
+    let mut smtp = Mail::smtp(Tls::First(acceptor));
+    smtp.user = address;
+    world.internet.mail(993, imap).await;
+    world.internet.mail(465, smtp).await;
+    for name in names {
+        world.internet.here(name);
+    }
+    world.restart().await;
+}
+
+/// `address` at Gmail's servers, with a password.
+pub(super) async fn with_password(world: &mut World, address: &str) {
     let fields = |host: &str, port: &str| ServerFields {
         host: host.to_owned(),
         port: port.to_owned(),
         encryption: Encryption::Tls,
-        user: SIGNED_IN.to_owned(),
+        user: address.to_owned(),
     };
     let servers = TypedServers {
         incoming: fields("imap.gmail.com", "993"),
@@ -710,7 +735,7 @@ async fn with_password(world: &mut World) {
         outgoing: fields("smtp.gmail.com", "465"),
         outgoing_password: None,
     };
-    world.start(SIGNED_IN);
+    world.start(address);
     world.press(AddingCommand::EnterServers);
     assert!(matches!(end(world).await, AddingState::Looking { .. }));
     assert!(matches!(end(world).await, AddingState::ByHand { .. }));
@@ -720,22 +745,10 @@ async fn with_password(world: &mut World) {
 #[tokio::test]
 async fn one_mailbox_is_not_here_both_ways() {
     let (mut world, gmail) = with_google().await;
-    let names = ["imap.gmail.com", "smtp.gmail.com"];
-    let acceptor = world.internet.root.server(&names);
-    let mut imap = Mail::imap(Tls::First(acceptor.clone()));
-    imap.user = SIGNED_IN;
-    imap.folders = world.imap.folders;
-    let mut smtp = Mail::smtp(Tls::First(acceptor));
-    smtp.user = SIGNED_IN;
-    world.internet.mail(993, imap).await;
-    world.internet.mail(465, smtp).await;
-    for name in names {
-        world.internet.here(name);
-    }
-    world.restart().await;
+    gmails_servers(&mut world, SIGNED_IN).await;
 
     // First with a password, then with the client.
-    with_password(&mut world).await;
+    with_password(&mut world, SIGNED_IN).await;
     let id = added(&mut world).await.0.id;
     client(&mut world, &gmail).await;
     let url = go_to_google(&mut world).await;
@@ -804,6 +817,7 @@ async fn the_directory_is_asked_for_when_it_is_first_searched() {
     let account = add(&mut world, &gmail).await;
     world.bench.permissions();
     let allow = Command::Permission(PermissionCommand::Allow {
+        attempt: crate::SignInAttempt::default(),
         account,
         permission: Permission::Directory,
         window: ParentWindow::none(),

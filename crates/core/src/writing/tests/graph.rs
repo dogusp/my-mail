@@ -14,7 +14,7 @@ const fn requests(what: Moment) -> &'static str {
         Moment::Write => "PATCH",
         Moment::Make => "POST /messages",
         Moment::Send => "/send",
-        Moment::Bin => "/move",
+        Moment::Bin => "/move|/permanentDelete",
         Moment::Files => "/attachments",
         Moment::Upload => "POST /messages/*/attachments",
         Moment::Look => "GET /messages",
@@ -35,7 +35,7 @@ const fn answer(how: Wrong) -> Fault {
 }
 
 impl World for Graph {
-    const SAVES_DRAFTS: bool = true;
+    const SAVES_PAST_STORE: bool = true;
 
     async fn open() -> (Self, Bench) {
         let bench = Bench::new().await;

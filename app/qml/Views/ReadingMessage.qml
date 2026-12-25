@@ -26,6 +26,8 @@ Item {
     required property bool nameMismatch
     required property var people
     required property var invitation
+    // That it has several, which are among its files; empty otherwise.
+    required property string invitationsText
     required property bool picturesBlocked
     required property string picturesMissing
     required property string picturesFrom
@@ -38,6 +40,14 @@ Item {
     required property bool paper
     required property string errorReason
     required property string errorDetails
+    required property bool picturesNever
+    // What of it is signed or encrypted (DESIGN §3.39).
+    required property var protection
+
+    readonly property var marks: protection.marks ?? []
+    readonly property var frames: protection.frames ?? []
+    // The one of its marks that the panel is open under.
+    property Item openMark: null
 
     readonly property bool isMore: moreText.length > 0
     // Between the heading and the message, as between two messages.
@@ -73,9 +83,28 @@ Item {
     // What shows an HTML message, for the pane to scroll it; null for any other.
     readonly property var pageView: (whole.item as Whole)?.pageView ?? null
 
+    // A press on somebody's name asks for the small card (DESIGN §3.38).
+    property bool opensPeople: false
+
     signal proposeRequested(Item button, bool fromKeyboard)
+    signal personRequested(string address, string name, Item place, Item asker, bool byKeyboard)
     signal unfoldMoreRequested(bool byKeyboard)
     signal lackingPicturesRequested()
+    // What a mark means.
+    signal protectionRequested(Item mark, bool byKeyboard)
+
+    // A question about an answer to its invitation is over.
+    function takeKeyboardBack() {
+        (whole.item as Whole)?.takeKeyboardBack()
+    }
+
+    // A button of what is said of a signature or of encryption.
+    function actOnProtection(part: string, action: string, byKeyboard: bool) {
+        if (action === "explain")
+            (whole.item as Whole)?.explain(byKeyboard)
+        else
+            reading.actOnProtection(index, part, action)
+    }
 
     // Opening takes the folded row away: the keyboard goes on from the sender.
     function unfold(byKeyboard: bool) {
@@ -177,6 +206,17 @@ Item {
         readonly property var pageView: messageBody.pageView
         readonly property bool waiting: messageBody.wantsPlaceholder
 
+        function takeKeyboardBack() {
+            (invitationCards.itemAt(0) as ReadingInvitation)?.takeKeyboardBack()
+        }
+
+        // The mark that warns is the last one.
+        function explain(byKeyboard: bool) {
+            const mark = marks.itemAt(marks.count - 1)
+            if (mark)
+                message.protectionRequested(mark, byKeyboard)
+        }
+
         spacing: message.card ? Theme.space10 : Theme.space14
 
         ReadingSender {
@@ -191,7 +231,14 @@ Item {
             summary: message.summary
             unread: message.unread
             detailsOpen: message.detailsShown
-            onClicked: message.detailsShown = !message.detailsShown
+            opensPerson: message.opensPeople && message.address.length > 0
+            onClicked: {
+                if (opensPerson)
+                    message.personRequested(message.address, message.sender, place, senderRow, visualFocus)
+                else
+                    message.detailsShown = !message.detailsShown
+            }
+            onDetailsRequested: message.detailsShown = !message.detailsShown
             // Left folds a message of a conversation, as it closes one in the list.
             Keys.onLeftPressed: (event) => {
                 event.accepted = message.card
@@ -200,30 +247,54 @@ Item {
             }
         }
 
-        Item {
+        SenderWarning {
             objectName: "nameMismatch"
             visible: message.nameMismatch
+            text: "This name doesn't match the sender's address."
+        }
+
+        SenderWarning {
+            objectName: "otherSender"
+            visible: text.length > 0
+            text: message.protection.otherSender ?? ""
+        }
+
+        // In line with the sender's name.
+        Flow {
+            objectName: "protectionMarks"
+            x: (message.card ? Theme.avatarCard + Theme.space10 : Theme.avatarLg + Theme.space12) - Theme.space6
+            visible: marks.count > 0
+            width: parent.width - x
+            spacing: Theme.space4
+
+            Repeater {
+                id: marks
+
+                model: message.marks.length
+                delegate: ProtectionMark {
+                    required property int index
+                    readonly property var mark: message.marks[index] ?? ({})
+
+                    objectName: "protectionMark"
+                    width: Math.min(implicitWidth, parent?.width ?? implicitWidth)
+                    glyph: mark.icon ?? ""
+                    tone: mark.tone ?? ""
+                    text: mark.text ?? ""
+                    spoken: mark.spoken ?? ""
+                    shown: message.openMark === this
+                    onClicked: message.protectionRequested(this, visualFocus)
+                }
+            }
+        }
+
+        ProtectionNotice {
             width: parent.width
-            implicitHeight: mismatchText.implicitHeight
-
-            Icon {
-                y: Math.round((Theme.textMdLine - height) / 2)
-                glyph: "warning"
-                size: Theme.iconRow
-                color: Theme.warning
-            }
-
-            Label {
-                id: mismatchText
-
-                x: Theme.iconRow + Theme.space8
-                width: parent.width - x
-                wrapMode: Text.Wrap
-                textStyle: Label.Md
-                tone: Label.Soft
-                text: "This name doesn't match the sender's address."
-                Accessible.role: Accessible.AlertMessage
-            }
+            onPane: !message.card
+            notice: message.protection.notices?.[0] ?? ({})
+            onActed: (action, byKeyboard) => message.actOnProtection("", action, byKeyboard)
+            onUnlockRequested: (passphrase, kept) => message.reading.unlockKey(message.index, "", passphrase, kept)
+            onKeyTried: (choice) => message.reading.tryKey(message.index, "", choice)
+            onFocusLeft: senderRow.forceActiveFocus(Qt.TabFocusReason)
         }
 
         Loader {
@@ -234,11 +305,16 @@ Item {
             sourceComponent: ReadingDetails {
                 objectName: "senderDetails"
                 people: message.people
+                opensPeople: message.opensPeople
+                onPersonRequested: (address, name, place, asker, byKeyboard) =>
+                    message.personRequested(address, name, place, asker, byKeyboard)
                 onCopyRequested: (person) => message.reading.copyAddress(message.index, person)
             }
         }
 
         Repeater {
+            id: invitationCards
+
             model: message.invitation
             delegate: ReadingInvitation {
                 objectName: "invitationCard"
@@ -248,12 +324,24 @@ Item {
                 onAnswered: (answer) => message.reading.answerInvitation(message.index, answer)
                 onProposeRequested: (button, fromKeyboard) => message.proposeRequested(button, fromKeyboard)
                 onRemoveRequested: message.reading.removeFromCalendar(message.index)
+                onSendAgainRequested: message.reading.sendAnswerAgain(message.index)
+                onTakeRequested: message.reading.takeIntoCalendar(message.index)
+                onTryCalendarRequested: message.reading.tryCalendarAgain(message.index)
+                onShowRequested: message.reading.showInCalendar(message.index)
             }
+        }
+
+        ReadingInvitations {
+            objectName: "invitationsBar"
+            visible: text.length > 0
+            width: parent.width
+            text: message.invitationsText
         }
 
         ReadingPictures {
             objectName: "picturesBar"
-            visible: message.picturesBlocked || message.picturesMissing.length > 0
+            visible: message.picturesBlocked || message.picturesNever || message.picturesMissing.length > 0
+            never: message.picturesNever
             width: parent.width
             from: message.picturesFrom
             missing: message.picturesMissing
@@ -312,6 +400,7 @@ Item {
             id: messageBody
 
             objectName: "messageBody"
+            visible: message.bodyState !== "closed"
             width: parent.width
             row: message.index
             bodyState: message.bodyState
@@ -327,6 +416,53 @@ Item {
             reading: message.reading
             htmlView: message.htmlView
             live: message.live
+        }
+
+        Repeater {
+            model: message.frames.length
+            delegate: ProtectionFrame {
+                required property int index
+
+                width: message.width - 2 * whole.x
+                onPane: !message.card
+                shown: message.frames[index] ?? ({})
+                zoom: message.reading.zoom
+                onActed: (action, byKeyboard) => message.actOnProtection(part, action, byKeyboard)
+                onUnlockRequested: (passphrase, kept) => message.reading.unlockKey(message.index, part, passphrase, kept)
+                onKeyTried: (choice) => message.reading.tryKey(message.index, part, choice)
+                onLinkActivated: (url) => message.reading.openLink(message.index, url)
+                onLinkPointed: (url) => message.reading.pointAtLink(url)
+            }
+        }
+    }
+
+    // Something about who it is from that the user should see.
+    component SenderWarning: Item {
+        id: warning
+
+        required property string text
+
+        width: parent?.width ?? 0
+        implicitHeight: warningText.implicitHeight
+
+        Icon {
+            y: Math.round((Theme.textMdLine - height) / 2)
+            glyph: "warning"
+            size: Theme.iconRow
+            color: Theme.warning
+        }
+
+        AnyScriptLabel {
+            id: warningText
+
+            x: Theme.iconRow + Theme.space8
+            width: parent.width - x
+            horizontalAlignment: Text.AlignLeft
+            wrapMode: Text.Wrap
+            textStyle: Label.Md
+            tone: Label.Soft
+            text: warning.text
+            Accessible.role: Accessible.AlertMessage
         }
     }
 }

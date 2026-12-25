@@ -3,7 +3,7 @@
 //! All of it is read on a connection of its own ([`Store::views`]), so nobody looking at the calendar waits for what is being
 //! written. `occurrences` has what is drawn in the order of time; a month counts in an index and reads the few rows it has room for.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use my_mail_model::{
     AccountId, Answer, CalendarId, Day, EventId, EventRecord, Kept, OccurrenceKey, OccurrenceTime,
@@ -13,8 +13,8 @@ use rusqlite::params;
 
 use super::counting::{CANNOT_COUNT, CUT_OFF};
 use super::rows::{
-    self, CANCELLED, DAY, EventRow, FILES, LONG_DAYS, ONLINE, OWN, PEOPLE, REPEATS, TENTATIVE,
-    WANTS_ANSWER,
+    self, CAN_JOIN, CANCELLED, DAY, EventRow, FILES, LONG_DAYS, ONLINE, OWN, PEOPLE, REPEATS,
+    TENTATIVE, WANTS_ANSWER,
 };
 use super::shown;
 use crate::db::Db;
@@ -43,6 +43,8 @@ pub struct EventSigns {
     pub has_people: bool,
     /// It is held online.
     pub is_online: bool,
+    /// There is a link to join it with, of a meeting service that is known.
+    pub can_join: bool,
     /// Files belong to it.
     pub has_files: bool,
     /// The user holds it.
@@ -120,8 +122,40 @@ pub struct CalendarView {
     pub is_cut_off: bool,
     /// Of these events only the first day is shown: nobody here can say when they take place.
     pub first_day_only: Vec<EventId>,
+    /// Nobody knows whether the people in these events were told of the last change, and the user hasn't decided about it.
+    pub untold: Vec<EventId>,
     /// Accounts whose main calendar was not read through yet: what the agenda kept before stands for them.
     pub from_agenda: Vec<AccountId>,
+}
+
+/// A series that is not shown in full. `Debug` shows no title.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SeriesInPart {
+    /// Which.
+    pub event: EventId,
+    /// Its title.
+    pub title: Subject,
+    /// What of it is not shown.
+    pub missing: MissingMeetings,
+}
+
+/// Which meetings of a series are not shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingMeetings {
+    /// All after this one: there are too many to count further.
+    After(OccurrenceTime),
+    /// Some of those from the first to the last of these: too many differ from the series.
+    Among(OccurrenceKey, OccurrenceKey),
+}
+
+impl std::fmt::Debug for SeriesInPart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SeriesInPart")
+            .field("event", &self.event)
+            .field("missing", &self.missing)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The days of a month's view, or of any grid that has room for a few events a day.
@@ -159,8 +193,48 @@ pub struct CalendarMonth {
     pub is_cut_off: bool,
     /// As [`CalendarView::first_day_only`].
     pub first_day_only: Vec<EventId>,
+    /// As [`CalendarView::untold`].
+    pub untold: Vec<EventId>,
     /// As [`CalendarView::from_agenda`].
     pub from_agenda: Vec<AccountId>,
+}
+
+/// What the events of the next weeks are, for the next meeting and for reminders. Those of hidden calendars are among them: who hides one
+/// tidies the view and still wants to be reminded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsAhead {
+    /// The events, as a view has them, and after them those that begin later and of which a reminder comes within the span. What it says
+    /// of missing calendars is about those that are shown.
+    pub view: CalendarView,
+    /// What tells an event apart from another, for those in `view`.
+    pub names: HashMap<EventId, EventName>,
+}
+
+/// What an event is called elsewhere. `Debug` shows neither.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct EventName {
+    /// The same in every calendar that has the event: a hash of what everybody calls it.
+    pub uid: Option<[u8; 32]>,
+    /// Its id at its server; `None` for one the server doesn't have yet.
+    pub remote: Option<RemoteId>,
+    /// Its calendar's id at the server; `None` for one the server doesn't have yet.
+    pub calendar: Option<RemoteId>,
+    /// The id is that of a whole series: its occurrences can have ids of their own there.
+    pub is_series: bool,
+    /// So many minutes before it begins the user is reminded, each time once: the earliest first.
+    pub reminders: Vec<u32>,
+}
+
+impl std::fmt::Debug for EventName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EventName")
+            .field("uid", &self.uid.is_some())
+            .field("remote", &self.remote.is_some())
+            .field("is_series", &self.is_series)
+            .field("reminders", &self.reminders)
+            .finish()
+    }
 }
 
 /// An event that is to be read whole.
@@ -196,6 +270,9 @@ pub struct OpenEvent {
     pub waits: Waits,
     /// Nobody can say whether the guests were told.
     pub told_unknown: bool,
+    /// By what the server says it takes place. `false` for an occurrence that was called off, or that the series does not come to any more:
+    /// then this is what it would be, and whoever writes to it makes a meeting that nobody has.
+    pub is_there: bool,
     /// It could not be read since then.
     pub stuck_since: Option<Timestamp>,
 }
@@ -208,7 +285,38 @@ impl Store {
     /// The read errors of [`Store::accounts`].
     pub async fn calendar_view(&self, span: ViewSpan) -> Result<CalendarView, StoreError> {
         self.views()
-            .read(move |connection, path| view(Db::new(connection, path), span))
+            .read(move |connection, path| {
+                let db = Db::new(connection, path);
+                view(db, span, &visible(db)?)
+            })
+            .await
+    }
+
+    /// The events of a span in every calendar, hidden ones too, and those after it that remind within it.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn events_ahead(&self, span: ViewSpan) -> Result<EventsAhead, StoreError> {
+        self.views()
+            .read(move |connection, path| {
+                let db = Db::new(connection, path);
+                let there = there(db, true)?;
+                let mut view = view(db, span, &there)?;
+                view.rows.extend(reminding_from_afar(db, span, &there)?);
+                let mut names = HashMap::new();
+                for row in &view.rows {
+                    if let std::collections::hash_map::Entry::Vacant(place) = names.entry(row.event)
+                    {
+                        let mut name = event_name(db, row.event)?;
+                        if row.reminder.is_some() {
+                            name.reminders = reminders(db, row.event)?;
+                        }
+                        place.insert(name);
+                    }
+                }
+                Ok(EventsAhead { view, names })
+            })
             .await
     }
 
@@ -221,6 +329,17 @@ impl Store {
     pub async fn calendar_month(&self, span: MonthSpan) -> Result<CalendarMonth, StoreError> {
         self.views()
             .read(move |connection, path| month(Db::new(connection, path), &span))
+            .await
+    }
+
+    /// The series for which [`CalendarView::is_cut_off`] is said.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn series_in_part(&self) -> Result<Vec<SeriesInPart>, StoreError> {
+        self.views()
+            .read(|connection, path| series_in_part(Db::new(connection, path)))
             .await
     }
 
@@ -316,6 +435,7 @@ const fn signs(code: i64) -> EventSigns {
         repeats: code & REPEATS != 0,
         has_people: code & PEOPLE != 0,
         is_online: code & ONLINE != 0,
+        can_join: code & CAN_JOIN != 0,
         has_files: code & FILES != 0,
         is_own: code & OWN != 0,
         is_cancelled: code & CANCELLED != 0,
@@ -324,8 +444,15 @@ const fn signs(code: i64) -> EventSigns {
     }
 }
 
-const DRAWN: &str = "SELECT o.event_id, o.key, o.calendar_id, o.title, o.place, o.all_day, o.starts, o.ends, o.show_as, o.privacy, \
-     o.answer, o.reminder, o.signs, o.waits FROM occurrences AS o";
+/// What [`raw`] reads of an occurrence.
+macro_rules! columns {
+    () => {
+        "o.event_id, o.key, o.calendar_id, o.title, o.place, o.all_day, o.starts, o.ends, o.show_as, o.privacy, \
+         o.answer, o.reminder, o.signs, o.waits"
+    };
+}
+pub(super) const COLUMNS: &str = columns!();
+const DRAWN: &str = concat!("SELECT ", columns!(), " FROM occurrences AS o");
 
 /// Something without any length is there when it begins in the span.
 const TOUCHES: &str = "(o.ends > ?2 OR (o.ends = o.starts AND o.starts >= ?2))";
@@ -341,6 +468,20 @@ pub(super) fn statements() -> [String; 2] {
         format!(
             "{DRAWN} INDEXED BY occurrences_long WHERE o.all_day = ?1 AND o.is_long = 1 AND o.is_shown = 1 AND o.ends > ?2 \
              AND o.starts < ?3 AND ?4 > 0"
+        ),
+    ]
+}
+
+/// What begins after a span and reminds within it.
+pub(super) fn afar_statements() -> [String; 2] {
+    let reminds = "o.starts >= ?2 AND (o.starts - ?2) * ?3 < o.reminder * ?4";
+    [
+        format!(
+            "{DRAWN} INDEXED BY occurrences_drawn WHERE o.all_day = ?1 AND o.is_long = 0 AND o.is_shown = 1 AND {reminds}"
+        ),
+        format!(
+            "{DRAWN} INDEXED BY occurrences_long WHERE o.all_day = ?1 AND o.is_long = 1 AND o.is_shown = 1 AND o.ends > ?2 \
+             AND {reminds}"
         ),
     ]
 }
@@ -371,7 +512,7 @@ pub(super) fn row_statements() -> [String; 2] {
     ]
 }
 
-struct Raw {
+pub(super) struct Raw {
     ids: (i64, i64),
     key: String,
     title: String,
@@ -383,7 +524,7 @@ struct Raw {
     waits: i64,
 }
 
-fn raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<Raw> {
+pub(super) fn raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<Raw> {
     Ok(Raw {
         ids: (row.get(0)?, row.get(2)?),
         key: row.get(1)?,
@@ -403,7 +544,7 @@ impl Raw {
         (!all_day, starts, -ends, self.ids.0, &self.key)
     }
 
-    fn row(self, db: Db<'_>) -> Result<ViewRow, StoreError> {
+    pub(super) fn row(self, db: Db<'_>) -> Result<ViewRow, StoreError> {
         let bad = |column| db.invalid("events", column);
         let (all_day, from, until) = self.time;
         let (show_as, privacy, answer) = self.codes;
@@ -432,13 +573,96 @@ impl Raw {
 
 /// The calendars that are on the screen.
 fn visible(db: Db<'_>) -> Result<HashSet<i64>, StoreError> {
+    there(db, false)
+}
+
+/// The calendars there are; those the user hides only with `hidden_too`.
+fn there(db: Db<'_>, hidden_too: bool) -> Result<HashSet<i64>, StoreError> {
     let ids = db.all(
-        "SELECT c.id FROM calendars AS c JOIN accounts AS a ON a.id = c.account_id WHERE c.is_hidden = 0 \
+        "SELECT c.id FROM calendars AS c JOIN accounts AS a ON a.id = c.account_id WHERE (c.is_hidden = 0 OR ?1) \
          AND c.gone_since IS NULL AND a.removal_pending = 0",
-        [],
+        [hidden_too],
         |row| row.get(0),
     )?;
     Ok(ids.into_iter().collect())
+}
+
+/// What an event is called elsewhere.
+fn event_name(db: Db<'_>, event: EventId) -> Result<EventName, StoreError> {
+    type Found = (i64, String, String, Option<[u8; 32]>);
+    let found: Option<Found> = db.first(
+        "SELECT e.kind, e.remote_id, c.remote_id, t.uid FROM events AS e JOIN calendars AS c ON c.id = e.calendar_id \
+         LEFT JOIN event_texts AS t ON t.event_id = e.id WHERE e.id = ?1",
+        [event.raw()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let Some((kind, remote, calendar, uid)) = found else {
+        return Ok(EventName::default());
+    };
+    let known = |table, id: String| {
+        let id = (!id.starts_with("new:")).then(|| id.parse());
+        id.transpose().map_err(|_| db.invalid(table, "remote_id"))
+    };
+    Ok(EventName {
+        uid,
+        remote: known("events", remote)?,
+        calendar: known("calendars", calendar)?,
+        is_series: kind == 1,
+        reminders: Vec::new(),
+    })
+}
+
+/// When an event reminds, as it is shown: every one of its reminders, of which the table has the earliest alone.
+fn reminders(db: Db<'_>, event: EventId) -> Result<Vec<u32>, StoreError> {
+    let Some(row) = EventRow::of(db, event.raw())? else {
+        return Ok(Vec::new());
+    };
+    let Some(calendar) = rows::calendar(db, row.calendar)? else {
+        return Ok(Vec::new());
+    };
+    let series = EventRow::root(db, row.calendar, row.family())?
+        .map(|root| shown::root(db, &calendar, &root, i64::MAX))
+        .transpose()?
+        .flatten();
+    let event = if row.key.is_empty() {
+        series.map(|root| root.event)
+    } else {
+        shown::part(db, &calendar, &row, series.as_ref())?.map(|part| part.event)
+    };
+    let usual = &calendar.record.usual_reminders;
+    let mut all: Vec<u32> = event
+        .iter()
+        .flat_map(|event| event.reminders.on_screen(usual))
+        .collect();
+    all.sort_unstable_by_key(|minutes| std::cmp::Reverse(*minutes));
+    all.dedup();
+    Ok(all)
+}
+
+/// What begins after the span and has a reminder that comes within it. The index has the reminder, so that nothing else is read.
+fn reminding_from_afar(
+    db: Db<'_>,
+    span: ViewSpan,
+    there: &HashSet<i64>,
+) -> Result<Vec<ViewRow>, StoreError> {
+    // Whole days count in days, the others in milliseconds, and reminders in minutes.
+    let days = (true, i64::from(span.end.epoch_days()), 1_440, 1);
+    let moments = (false, span.until.unix_millis(), 1, 60_000);
+    let mut found: Vec<Raw> = Vec::new();
+    for (all_day, until, by, minute) in [days, moments] {
+        for sql in afar_statements() {
+            let some = db.all(&sql, params![all_day, until, by, minute], |row| {
+                Ok(if there.contains(&row.get(2)?) {
+                    Some(raw(row)?)
+                } else {
+                    None
+                })
+            })?;
+            found.extend(some.into_iter().flatten());
+        }
+    }
+    found.sort_by(|one, other| one.place().cmp(&other.place()));
+    found.into_iter().map(|raw| raw.row(db)).collect()
 }
 
 /// What a span of days or of moments goes back, so that what began before and still lasts is found: an event of just two days
@@ -447,13 +671,12 @@ const fn back(unit: i64) -> i64 {
     LONG_DAYS * unit + 1
 }
 
-fn view(db: Db<'_>, span: ViewSpan) -> Result<CalendarView, StoreError> {
+fn view(db: Db<'_>, span: ViewSpan, visible: &HashSet<i64>) -> Result<CalendarView, StoreError> {
     let days = (
         i64::from(span.first.epoch_days()),
         i64::from(span.end.epoch_days()),
     );
     let moments = (span.from.unix_millis(), span.until.unix_millis());
-    let visible = visible(db)?;
     let mut found: Vec<Raw> = Vec::new();
     for (all_day, (from, until), unit) in [(true, days, 1), (false, moments, DAY)] {
         for sql in statements() {
@@ -477,6 +700,7 @@ fn view(db: Db<'_>, span: ViewSpan) -> Result<CalendarView, StoreError> {
         not_here: said.not_here,
         is_cut_off: said.is_cut_off,
         first_day_only: said.first_day_only,
+        untold: said.untold,
         from_agenda: said.from_agenda,
     })
 }
@@ -562,6 +786,7 @@ fn month(db: Db<'_>, span: &MonthSpan) -> Result<CalendarMonth, StoreError> {
         not_here: said.not_here,
         is_cut_off: said.is_cut_off,
         first_day_only: said.first_day_only,
+        untold: said.untold,
         from_agenda: said.from_agenda,
     })
 }
@@ -626,6 +851,7 @@ struct Said {
     not_here: Vec<CalendarId>,
     is_cut_off: bool,
     first_day_only: Vec<EventId>,
+    untold: Vec<EventId>,
     from_agenda: Vec<AccountId>,
 }
 
@@ -646,8 +872,23 @@ fn said(db: Db<'_>, moments: (i64, i64)) -> Result<Said, StoreError> {
         not_here,
         is_cut_off: !cut_off(db, CUT_OFF)?.is_empty() || has_left_out(db)?,
         first_day_only: cut_off(db, CANNOT_COUNT)?,
+        untold: untold(db)?,
         from_agenda: from_agenda(db)?,
     })
+}
+
+/// The events whose people may not have been told, unless a mail to them is on its way.
+fn untold(db: Db<'_>) -> Result<Vec<EventId>, StoreError> {
+    let ids: Vec<i64> = db.all(
+        &format!(
+            "SELECT e.id FROM events AS e INDEXED BY events_untold WHERE e.told_unknown = 1 AND NOT EXISTS \
+             (SELECT 1 FROM item_notices AS n WHERE n.event_id = e.id AND {}) ORDER BY e.id",
+            crate::meeting_orders::IS_ANSWERED
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    ids.into_iter().map(|id| rows::event_id(db, id)).collect()
 }
 
 /// The events of the calendars on the screen that are shown in part, for this reason.
@@ -660,6 +901,56 @@ fn cut_off(db: Db<'_>, how: i64) -> Result<Vec<EventId>, StoreError> {
         |row| row.get(0),
     )?;
     ids.into_iter().map(|id| rows::event_id(db, id)).collect()
+}
+
+fn series_in_part(db: Db<'_>) -> Result<Vec<SeriesInPart>, StoreError> {
+    let left_out: Vec<(i64, String, String)> = db.all(
+        "SELECT e.id, min(l.key), max(l.key) FROM event_left_out AS l \
+         JOIN events AS e ON e.calendar_id = l.calendar_id AND e.remote_id = l.series AND e.key = '' \
+         JOIN calendars AS c ON c.id = l.calendar_id JOIN accounts AS a ON a.id = c.account_id \
+         WHERE l.for_room = 1 AND e.is_hidden = 0 AND c.is_hidden = 0 AND c.gone_since IS NULL AND a.removal_pending = 0 \
+         GROUP BY e.id",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut missing = BTreeMap::new();
+    let key = |key: &str| {
+        key.parse::<OccurrenceKey>()
+            .map_err(|_| db.invalid("event_left_out", "key"))
+    };
+    for (id, first, last) in left_out {
+        missing.insert(id, MissingMeetings::Among(key(&first)?, key(&last)?));
+    }
+    // Where it is not counted to its end, everything after the last that is there is missing too.
+    for event in cut_off(db, CUT_OFF)? {
+        if let Some(last) = last_of(db, event.raw())? {
+            missing.insert(event.raw(), MissingMeetings::After(last));
+        }
+    }
+    let mut series = Vec::with_capacity(missing.len());
+    for (id, missing) in missing {
+        if let Some(open) = open(db, id, None)? {
+            series.push(SeriesInPart {
+                event: open.id,
+                title: open.event.title,
+                missing,
+            });
+        }
+    }
+    Ok(series)
+}
+
+/// When the last occurrence takes place that was counted; the keys of a series sort by time.
+fn last_of(db: Db<'_>, event: i64) -> Result<Option<OccurrenceTime>, StoreError> {
+    let last: Option<(bool, i64, i64)> = db.first(
+        "SELECT all_day, starts, ends FROM occurrences WHERE event_id = ?1 ORDER BY key DESC LIMIT 1",
+        [event],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    last.map(|(all_day, from, until)| {
+        time(all_day, from, until).ok_or_else(|| db.invalid("occurrences", "starts"))
+    })
+    .transpose()
 }
 
 /// Whether a series on the screen had no room for all that differs from it.
@@ -706,6 +997,48 @@ fn from_agenda(db: Db<'_>) -> Result<Vec<AccountId>, StoreError> {
         .collect()
 }
 
+/// Whether an occurrence still takes place by what the server says. `key` is that of one which is not counted with its series; one with a
+/// row of its own has the key there. It is only said to be gone when that is certain.
+fn is_there(
+    db: Db<'_>,
+    calendar: &rows::CalendarRow,
+    row: &EventRow,
+    key: Option<OccurrenceKey>,
+) -> Result<bool, StoreError> {
+    let own = (!row.key.is_empty()).then(|| row.key.clone());
+    let Some(text) = own.clone().or_else(|| key.map(|key| key.to_string())) else {
+        return Ok(true);
+    };
+    let is_left_out = db.exists(
+        "SELECT 1 FROM event_left_out WHERE calendar_id = ?1 AND series = ?2 AND key = ?3 AND for_room = 0",
+        params![row.calendar, row.family(), text],
+    )?;
+    if is_left_out {
+        return Ok(false);
+    }
+    let (None, Some(key), false) = (own, key, calendar.is_counted_there) else {
+        return Ok(true);
+    };
+    // The series may have come to its end before, or have another rule or another hour by now.
+    let is_counted = db.exists(
+        "SELECT 1 FROM events WHERE id = ?1 AND kind = 1 AND to_count = 0 AND is_cut_off = 0",
+        [row.id],
+    )?;
+    let day = match key {
+        OccurrenceKey::Day(day) => day,
+        OccurrenceKey::Utc(at) | OccurrenceKey::Floating(at) => at.day(),
+    };
+    // Whatever zone the day is of.
+    let around = |days: i64| (i64::from(day.epoch_days()) + days).saturating_mul(rows::DAY);
+    if !is_counted || !is_here(db, row.calendar, (around(-1), around(2)))? {
+        return Ok(true);
+    }
+    db.exists(
+        "SELECT 1 FROM occurrences WHERE event_id = ?1 AND key = ?2",
+        params![row.id, text],
+    )
+}
+
 fn open(db: Db<'_>, id: i64, key: Option<OccurrenceKey>) -> Result<Option<OpenEvent>, StoreError> {
     let Some(asked) = EventRow::of(db, id)? else {
         return Ok(None);
@@ -733,6 +1066,7 @@ fn open(db: Db<'_>, id: i64, key: Option<OccurrenceKey>) -> Result<Option<OpenEv
         .map(|root| shown::root(db, &calendar, &root, i64::MAX))
         .transpose()?
         .flatten();
+    let is_there = is_there(db, &calendar, &row, key.filter(|_| !is_by_series))?;
     let shown = if row.key.is_empty() {
         series.map(|root| {
             let event = match key {
@@ -748,7 +1082,11 @@ fn open(db: Db<'_>, id: i64, key: Option<OccurrenceKey>) -> Result<Option<OpenEv
         return Ok(None);
     };
     let state = db.first(
-        "SELECT waits, told_unknown, stuck_since, to_read FROM events WHERE id = ?1",
+        &format!(
+            "SELECT waits, told_unknown AND NOT EXISTS (SELECT 1 FROM item_notices AS n WHERE n.event_id = events.id AND {}), \
+             stuck_since, to_read FROM events WHERE id = ?1",
+            crate::meeting_orders::IS_ANSWERED
+        ),
         [row.id],
         |row| {
             Ok((
@@ -771,6 +1109,7 @@ fn open(db: Db<'_>, id: i64, key: Option<OccurrenceKey>) -> Result<Option<OpenEv
         series: of.map(|id| rows::event_id(db, id)).transpose()?,
         waits: waits(db, code)?,
         told_unknown,
+        is_there,
         stuck_since: stuck_since.map(Timestamp::from_unix_millis),
     }))
 }

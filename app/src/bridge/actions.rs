@@ -5,11 +5,11 @@
 use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QString, QVariant};
+use cxx_qt_lib::{QString, QStringList, QVariant};
 use my_mail_core::commands::{CommandId, find, pane};
 use my_mail_core::{
     AccountId, ActionCommand, ActionEvent, ActionKind, CategoryName, Command, Event, ListScope,
-    MailAction, MailCommand, MailEvent, Timestamp,
+    MailAction, MailCommand, MailEvent, ReadingEvent, Timestamp,
 };
 
 use super::acting::{self, Acting, PaneRow};
@@ -18,6 +18,7 @@ use super::actions_view::{self as entries, ActionsView, Entry, Face, Notes, Type
 use super::commands::{act_on, perform};
 use super::commands_view::Naming;
 use super::compose::run;
+use super::drag_out::{DragOut, Went};
 use super::folders_view::Key;
 use super::hub;
 use super::reading_view::{Notice, Offer};
@@ -33,6 +34,9 @@ pub mod qobject {
         include!("cxx-qt-lib/qstring.h");
         /// Qt's string type.
         type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qstringlist.h");
+        /// Qt's list of strings.
+        type QStringList = cxx_qt_lib::QStringList;
         include!("cxx-qt-lib/qvariant.h");
         /// Any value.
         type QVariant = cxx_qt_lib::QVariant;
@@ -54,6 +58,7 @@ pub mod qobject {
         #[qproperty(QString, question_action, READ, NOTIFY)]
         #[qproperty(QString, edit_text, READ, NOTIFY)]
         #[qproperty(QString, drag_text, READ, NOTIFY)]
+        #[qproperty(QStringList, drag_files, READ, NOTIFY)]
         #[qproperty(bool, everything, READ, NOTIFY)]
         #[qproperty(i32, count, READ, NOTIFY)]
         #[qproperty(bool, selecting, READ, NOTIFY)]
@@ -132,7 +137,7 @@ pub mod qobject {
 
         /// They are not any more.
         #[qinvokable]
-        fn end_drag(self: Pin<&mut Actions>);
+        fn end_drag(self: Pin<&mut Actions>, went: &QString);
 
         /// Whether they can go to this row of the folder pane.
         #[qinvokable]
@@ -177,6 +182,7 @@ pub struct ActionsRust {
     question_action: QString,
     edit_text: QString,
     drag_text: QString,
+    drag_files: QStringList,
     everything: bool,
     count: i32,
     selecting: bool,
@@ -185,6 +191,7 @@ pub struct ActionsRust {
     edit_problem: QString,
     face: Face,
     view: ActionsView,
+    drag: DragOut,
 }
 
 impl Default for ActionsRust {
@@ -202,6 +209,7 @@ impl Default for ActionsRust {
             question_action: QString::default(),
             edit_text: QString::default(),
             drag_text: QString::default(),
+            drag_files: QStringList::default(),
             everything: false,
             count: 0,
             selecting: false,
@@ -213,6 +221,7 @@ impl Default for ActionsRust {
                 ..Face::default()
             },
             view: ActionsView::default(),
+            drag: DragOut::default(),
         }
     }
 }
@@ -226,7 +235,10 @@ impl cxx_qt::Initialize for qobject::Actions {
             return;
         };
         context.dispatcher.attach(Box::new(move |event: &Event| {
-            if !matches!(event, Event::Accounts(_) | Event::Mail(_)) {
+            if !matches!(
+                event,
+                Event::Accounts(_) | Event::Mail(_) | Event::Reading(ReadingEvent::DragOut { .. })
+            ) {
                 return Delivery::Delivered;
             }
             let event = event.clone();
@@ -237,6 +249,8 @@ impl cxx_qt::Initialize for qobject::Actions {
         }));
         send(Command::QueryAccounts);
         send(Command::Mail(MailCommand::Query));
+        // What failed when nobody was there to hear it is said now.
+        send(act(ActionCommand::Listen));
     }
 }
 
@@ -272,6 +286,10 @@ fn values(entries: &[Entry]) -> QVariant {
 
 impl qobject::Actions {
     fn apply(mut self: Pin<&mut Self>, event: &Event) {
+        if let Some(command) = self.as_mut().rust_mut().drag.apply(event) {
+            send(command);
+        }
+        self.as_mut().show_drag();
         let (is_ours, refused) = acting::with(|acting| {
             let before = acting.data.refused_passwords();
             let is_first = acting.data.accounts().is_empty();
@@ -297,7 +315,7 @@ impl qobject::Actions {
         match event {
             ActionEvent::Done(step) => {
                 let calendar = Calendar::system(Timestamp::now());
-                let told = done(step, &calendar);
+                let told = done(step, &calendar, has_labels(step.account));
                 let deleted = step.kind == ActionKind::Delete
                     && run(|desk| {
                         let told = told.as_ref().map(|(notice, _)| {
@@ -314,12 +332,15 @@ impl qobject::Actions {
                 }
             }
             ActionEvent::Undone(step) => {
-                hub::tell(undone(step));
+                hub::tell(undone(step, has_labels(step.account)));
                 self.taken_back();
             }
             ActionEvent::Failed(failure) => {
                 tracing::debug!(failed = failure.failed, "an action was refused");
-                hub::tell(failed(failure));
+                let seen = act(ActionCommand::Seen {
+                    failure: failure.failure,
+                });
+                hub::tell_in_turn(failed(failure, has_labels(failure.account)), Some(seen));
                 self.taken_back();
             }
             ActionEvent::NotDone { .. } => {
@@ -518,6 +539,9 @@ impl qobject::Actions {
                 } else if command.id == CommandId::MarkAllRead {
                     send(act(match at.key {
                         Key::Account(account) => ActionCommand::MarkAccountRead { account },
+                        Key::Label(label) => ActionCommand::MarkAllRead {
+                            scope: ListScope::Label(label),
+                        },
                         _ => ActionCommand::MarkAllRead {
                             scope: ListScope::AllInboxes,
                         },
@@ -601,12 +625,42 @@ impl qobject::Actions {
         self.refresh();
     }
 
-    fn begin_drag(self: Pin<&mut Self>) {
-        tracing::debug!("messages dragged");
+    fn begin_drag(mut self: Pin<&mut Self>) {
+        let (selection, count) =
+            acting::with(|acting| (acting.choice().selection.clone(), acting.facts().messages));
+        let begun = self.as_mut().rust_mut().drag.begin(selection, count);
+        if let Some(command) = begun {
+            send(command);
+        }
+        self.show_drag();
     }
 
-    fn end_drag(self: Pin<&mut Self>) {
-        tracing::debug!("messages let go");
+    fn end_drag(mut self: Pin<&mut Self>, went: &QString) {
+        let went = match &*went.to_string() {
+            "out" => Went::Out,
+            "outside" => Went::Nowhere,
+            _ => Went::Back,
+        };
+        let (command, notice) = self.as_mut().rust_mut().drag.end(went);
+        if let Some(command) = command {
+            send(command);
+        }
+        if let Some(notice) = notice {
+            hub::tell(notice);
+        }
+        self.show_drag();
+    }
+
+    fn show_drag(mut self: Pin<&mut Self>) {
+        let mut files = QStringList::default();
+        for url in self.drag.urls() {
+            files.append(QString::from(url));
+        }
+        if files != self.drag_files {
+            tracing::debug!(files = files.len(), "dragged messages shown");
+            self.as_mut().rust_mut().drag_files = files;
+            self.drag_files_changed();
+        }
     }
 
     fn can_drop(&self, row: i32) -> bool {
@@ -622,10 +676,19 @@ impl qobject::Actions {
     }
 
     fn drop_on(self: Pin<&mut Self>, row: i32) {
-        if let Some(folder) = acting::with(|acting| acting.takes(row)) {
-            act_on(None, MailAction::MoveTo(folder));
+        let takes = acting::with(|acting| acting.takes(row).map(|(action, _)| action));
+        if let Some(action) = takes {
+            act_on(None, action);
         }
     }
+}
+
+/// Whether what was done in this account (`None`: in several) is said of labels: in several, when all there are have them.
+fn has_labels(account: Option<AccountId>) -> bool {
+    acting::with(|acting| match account {
+        Some(account) => acting.data.has_labels(account),
+        None => acting.all_accounts(|account| acting.data.has_labels(account.id)),
+    })
 }
 
 /// Moves an account or a favourite up or down among the others; no other row moves.

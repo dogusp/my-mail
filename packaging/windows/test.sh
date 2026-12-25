@@ -85,10 +85,12 @@ fi
 say "installs, for this user"
 install first
 for key in 'Classes\my-mail.Url.mailto\shell\open\command' 'my-mail\Capabilities\UrlAssociations' \
+  'Classes\my-mail.File.eml\shell\open\command' 'my-mail\Capabilities\FileAssociations' \
   'Classes\AppUserModelId\io.github.dogusp.my-mail'; do
   registered "$key" || { echo "error: no $key" >&2; exit 1; }
 done
 reg.exe query 'HKCU\Software\RegisteredApplications' /v my-mail
+reg.exe query 'HKCU\Software\Classes\.eml\OpenWithProgids' /v my-mail.File.eml
 test -s "$(cygpath -u "$APPDATA")/Microsoft/Windows/Start Menu/Programs/my-mail.lnk"
 if reg.exe query 'HKLM\Software\my-mail' > /dev/null 2>&1; then
   echo "error: it wrote to the whole machine" >&2
@@ -188,7 +190,7 @@ still_there "$place"
 rm -r "${local:?}/Programs/my-mail"
 test -s "$data/mail.db"
 [[ $(secrets) != 0 ]] || { echo "error: the sign-in is gone" >&2; exit 1; }
-for key in 'Classes\my-mail.Url.mailto' 'my-mail' 'Classes\AppUserModelId\io.github.dogusp.my-mail'; do
+for key in 'Classes\my-mail.Url.mailto' 'Classes\my-mail.File.eml' 'my-mail' 'Classes\AppUserModelId\io.github.dogusp.my-mail'; do
   if registered "$key"; then echo "error: $key is left" >&2; exit 1; fi
 done
 

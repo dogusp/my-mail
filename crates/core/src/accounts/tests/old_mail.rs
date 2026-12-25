@@ -5,22 +5,28 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use my_mail_graph::GraphConfig;
 use my_mail_imap::{ImapServer, Security};
 use my_mail_model::{AccountId, EmailAddress};
 use my_mail_net::{Host, TlsClient};
+use my_mail_provider::ErrorKind;
 use my_mail_provider::imap::ImapMailbox;
 use tokio::io::{AsyncRead, AsyncWrite, duplex, split};
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 
 use super::gmail_imap::each_line;
 use super::imap_server::{Fake, PASSWORD, USER};
 use super::internet::Authority;
 use super::permission::{allow, allowed, further, of, shown};
 use super::support::{Bench, FakeVault, Person, Refresh, Visit, error_body};
-use crate::Command;
+use crate::ParentWindow;
+use crate::accounts::manager::Input;
 use crate::accounts::tokens::{Shared, TokenError, TokenService};
 use crate::accounts::{Permission, PermissionCommand, PermissionState, SignInFailure, SignInState};
+use crate::import::{Can, RealTakers, Takers as _, Way as _};
 use crate::mail::clients::Clients;
+use crate::{Command, Event};
 
 const IMAP: &str = my_mail_auth::IMAP_PERMISSION;
 /// What the server says of itself, with the one way to sign in that Microsoft left.
@@ -277,5 +283,164 @@ async fn the_user_can_end_it() {
     let mut bench = bench.restart().await;
     let now = shown(&mut bench, account).await;
     assert_eq!(now.state(Permission::OldMail), PermissionState::Needed);
+    bench.stop().await;
+}
+
+type Real = RealTakers<TokenService<Arc<FakeVault>>>;
+
+/// The accounts as an import has them.
+fn takers(bench: &Bench) -> Arc<Real> {
+    Arc::new(RealTakers {
+        store: bench.records.store().clone(),
+        clients: Clients::new(GraphConfig::default(), bench.records.store().clone()),
+        mailboxes: bench.shared.mailboxes(),
+        accounts: bench.inputs.clone(),
+    })
+}
+
+/// "Bring in" was pressed.
+fn asks(takers: &Arc<Real>, account: AccountId) -> JoinHandle<Can> {
+    let takers = Arc::clone(takers);
+    tokio::spawn(async move { takers.allow(account, ParentWindow::none()).await })
+}
+
+/// How the sign-in in progress ends.
+async fn end(bench: &mut Bench) -> SignInState {
+    loop {
+        match bench.next().await {
+            Event::SignIn {
+                state: SignInState::WaitingForBrowser { .. } | SignInState::Finishing,
+                ..
+            }
+            | Event::Accounts(_) => {}
+            Event::SignIn { state: end, .. } => return end,
+            other => panic!("expected a sign-in, got {other:?}"),
+        }
+    }
+}
+
+/// An account at Microsoft that has not allowed it yet, and the mail server.
+async fn before_it_is_allowed() -> (Bench, AccountId, Arc<Real>) {
+    let mut bench = Bench::start().await;
+    let root = Authority::new("Outlook");
+    let (_outlook, server) = Outlook::put_up(&root).await;
+    prepare(&bench.shared, &root, &server);
+    let account = bench.add(&Person::work(1)).await.id;
+    let takers = takers(&bench);
+    (bench, account, takers)
+}
+
+#[tokio::test]
+async fn an_import_asks_in_the_browser_and_goes_in_at_the_mail_server() {
+    let (mut bench, account, takers) = before_it_is_allowed().await;
+    assert!(matches!(takers.can(account).await, Can::Permission(_)));
+    let way = takers.way(account).unwrap();
+    let fault = way.facts(None).await.unwrap_err();
+    assert_eq!(fault.kind, ErrorKind::PermissionMissing);
+
+    let asked = asks(&takers, account);
+    assert_eq!(further(bench.state().await).0, [IMAP]);
+    assert!(matches!(
+        end(&mut bench).await,
+        SignInState::SignedIn { .. }
+    ));
+    let Can::Yes(facts) = asked.await.unwrap() else {
+        panic!("it is allowed now");
+    };
+    assert_eq!(facts.rules.separator, Some('/'));
+    assert_eq!(takers.can(account).await, Can::Yes(facts));
+    // Also for the way that was refused before.
+    assert!(takers.way(account).unwrap().facts(None).await.is_ok());
+
+    // Allowed already: no browser, and an answer at once.
+    let again = takers.allow(account, ParentWindow::none()).await;
+    assert_eq!(again, Can::Yes(facts));
+    shown(&mut bench, account).await;
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn an_import_hears_who_said_no() {
+    let (mut bench, account, takers) = before_it_is_allowed().await;
+    // The user: it can be asked again.
+    bench.browser.will(&[Visit::Deny]);
+    let asked = asks(&takers, account);
+    let cancelled = SignInState::Failed(SignInFailure::Cancelled);
+    assert_eq!(end(&mut bench).await, cancelled);
+    assert!(matches!(asked.await.unwrap(), Can::Permission(_)));
+
+    // The organisation.
+    let approval = error_body("invalid_grant", 90094, "Needs administrator approval.");
+    let blocked = error_body("invalid_grant", 53003, "Blocked by Conditional Access.");
+    for (error, words) in [(approval, "AADSTS90094"), (blocked, "AADSTS53003")] {
+        bench.platform.script.lock().unwrap().old_mail_error = Some(error);
+        let asked = asks(&takers, account);
+        assert!(matches!(end(&mut bench).await, SignInState::Failed(_)));
+        let Can::Blocked(details) = asked.await.unwrap() else {
+            panic!("it is refused");
+        };
+        assert!(details.contains(words), "{details}");
+    }
+
+    // An account that is gone.
+    let gone = asks(&takers, AccountId::random());
+    let is_gone = SignInState::Failed(SignInFailure::AccountGone);
+    assert_eq!(end(&mut bench).await, is_gone);
+    assert!(matches!(gone.await.unwrap(), Can::NotNow(_)));
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn an_import_that_no_longer_waits_ends_its_question_and_no_other() {
+    let (mut bench, account, takers) = before_it_is_allowed().await;
+    bench
+        .browser
+        .will(&[Visit::Linger, Visit::Linger, Visit::Linger]);
+    let asked = asks(&takers, account);
+    further(bench.state().await);
+    asked.abort();
+    assert_eq!(bench.state().await, SignInState::Idle);
+
+    // Another sign-in takes its place: that one goes on.
+    let asked = asks(&takers, account);
+    further(bench.state().await);
+    allow(&bench, account, Permission::Contacts);
+    assert!(matches!(asked.await.unwrap(), Can::Permission(_)));
+    assert_eq!(further(bench.state().await).0, ["Contacts.ReadWrite"]);
+    bench.inputs.send(Input::ImportGivenUp).unwrap();
+    shown(&mut bench, account).await;
+    bench.send(Command::CancelSignIn {
+        attempt: crate::SignInAttempt::default(),
+    });
+    assert_eq!(bench.state().await, SignInState::Idle);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_running_import_waits_for_the_permission_or_for_the_sign_in() {
+    // Microsoft took back this one permission.
+    let (bench, account, ..) = with_outlook().await;
+    let taking = takers(&bench);
+    let way = taking.way(account).unwrap();
+    way.facts(None).await.unwrap();
+    let text = "The user or administrator has not consented to use the application.";
+    let error = error_body("invalid_grant", 65001, text);
+    bench.platform.script.lock().unwrap().old_mail_error = Some(error);
+    let token = bench.tokens(account).imap_token().await.unwrap();
+    bench.tokens(account).reject(&token).await;
+    let fresh = taking.way(account).unwrap();
+    let fault = fresh.facts(None).await.unwrap_err();
+    assert_eq!(fault.kind, ErrorKind::PermissionMissing);
+    assert!(matches!(taking.can(account).await, Can::Permission(_)));
+    bench.stop().await;
+
+    // The whole sign-in is over.
+    let (bench, account, ..) = with_outlook().await;
+    let taking = takers(&bench);
+    let token = bench.tokens(account).imap_token().await.unwrap();
+    bench.tokens(account).reject(&token).await;
+    bench.platform.refreshes(Refresh::Refuse);
+    let fault = taking.way(account).unwrap().facts(None).await;
+    assert_eq!(fault.unwrap_err().kind, ErrorKind::SignInAgain);
     bench.stop().await;
 }

@@ -9,6 +9,8 @@
 //!   when it is another message: a draft saved again as it was is found, and is both.
 //! - **A copy is known by what the server shows**, not by what it was given ([`OwnCopy::size`]): some add lines of their own.
 //! - **Another number is no other message** when the folder was numbered anew in between ([`MessageAt`]): then nothing is removed.
+//! - **At Gmail, where labels are followed**, a message is put into the folder of its label and named by the one that holds it
+//!   ([`super::labelled`]). An old draft goes by the bin, as Gmail only takes the label off where a message is expunged in a folder of one.
 //! - **An old draft goes only when it is ours.** One that somebody changed elsewhere, or that is not where it was, stays, and
 //!   there are two drafts. The new one is safe before the old one is touched.
 
@@ -21,6 +23,7 @@ use tokio::io::AsyncRead;
 
 use super::act::{named, read};
 use super::ids::{Mark, MessageAt, message_id};
+use super::labelled::Labelled;
 use super::{ImapMailbox, Place, map, validity_of};
 use crate::error::{ErrorKind, ProviderError};
 
@@ -75,6 +78,9 @@ pub enum OldDraft {
     Removed,
     /// It was not there any more.
     Gone,
+    /// The server numbered the folder anew and does not show it. Its search can be behind, so that is not [`OldDraft::Gone`] for a while:
+    /// ask again later. Nothing was removed.
+    Unseen,
     /// It is another message by now, or nobody can say which it is. It was left alone.
     NotOurs,
     /// It is still there, because the server would not remove it. It can be tried again with [`ImapMailbox::remove_old`],
@@ -226,6 +232,38 @@ impl ImapMailbox {
         .map(|(kept, _)| kept)
     }
 
+    /// The same copy, named by the folder that holds it. One that is not to be seen there yet is found by the next try.
+    async fn kept_held(
+        &self,
+        connection: &mut Connection,
+        kept: Kept,
+    ) -> Result<Kept, ProviderError> {
+        let Kept::There(copy) = kept else {
+            return Ok(kept);
+        };
+        // It is there, whatever went wrong with asking for its name.
+        let held = match self.held(connection, copy.server_id).await {
+            Ok(held) => held,
+            Err(error) => {
+                tracing::debug!(%error, "what a message of ours is called is not known");
+                None
+            }
+        };
+        Ok(held.map_or(Kept::Unseen, |server_id| {
+            Kept::There(OwnCopy { server_id, ..copy })
+        }))
+    }
+
+    /// Whether this is where a draft lies that was saved in `folder`.
+    fn holds_drafts_of(labelled: Option<&Labelled>, folder: &ServerId, at: &MessageAt) -> bool {
+        match labelled {
+            Some(labelled) => labelled
+                .holder(&at.folder)
+                .is_some_and(|holder| holder.place.is_none()),
+            None => at.folder == *folder,
+        }
+    }
+
     /// Saves a draft in this folder, and removes the version before it if that is still ours.
     ///
     /// # Errors
@@ -239,6 +277,8 @@ impl ImapMailbox {
     ) -> Result<KeptDraft, ProviderError> {
         let place = self.place(folder)?;
         let mut connection = self.connection_for(&place.name).await?;
+        let labelled = self.labelled(&mut connection).await?;
+        let labelled = labelled.as_deref();
         let (mut said, ready) = match old {
             None => (OldDraft::None, None),
             Some(old) => self.ready(&mut connection, old).await?,
@@ -247,11 +287,11 @@ impl ImapMailbox {
         let internet_id = message.internet_id;
         if let (Some(old), Some(ready)) = (old, &ready)
             && old.internet_id == *internet_id
-            && ready.at.folder == *folder
+            && Self::holds_drafts_of(labelled, folder, &ready.at)
         {
             // This version was just seen there: it is the old one and the new one, whatever number it has by now.
             let at = &ready.at;
-            let copy = own_copy(folder, at.validity, at.uid, internet_id, old.size);
+            let copy = own_copy(&at.folder, at.validity, at.uid, internet_id, old.size);
             return Ok(KeptDraft {
                 new: Kept::There(copy),
                 old: OldDraft::Same,
@@ -265,10 +305,9 @@ impl ImapMailbox {
             .put(&mut connection, folder, &place, message, &flags, together)
             .await?;
         if new == Kept::Unsure {
-            let old = if said == OldDraft::Gone || said == OldDraft::None {
-                said
-            } else {
-                OldDraft::NotOurs
+            let old = match said {
+                OldDraft::Gone | OldDraft::None | OldDraft::Unseen => said,
+                _ => OldDraft::NotOurs,
             };
             return Ok(KeptDraft { new, old });
         }
@@ -287,9 +326,9 @@ impl ImapMailbox {
                             validity: at.validity,
                             uid: at.uid,
                         };
+                        let name = self.place(&at.folder)?.name;
                         let look =
-                            own_at(&mut connection, &place.name, said, internet_id, copy.size)
-                                .await;
+                            own_at(&mut connection, &name, said, internet_id, copy.size).await;
                         if !matches!(look, Ok(Own::One(..))) {
                             // It went meanwhile, or nobody can say: the old one is all there is.
                             return Ok(KeptDraft {
@@ -297,7 +336,7 @@ impl ImapMailbox {
                                 old: OldDraft::Left,
                             });
                         }
-                        take_away(&mut connection, &ready).await
+                        self.take_away(&mut connection, labelled, &ready).await
                     }
                     // The folder was numbered anew in between: nobody can say by the numbers that they are two.
                     Some((None, _)) | None => OldDraft::Left,
@@ -312,7 +351,8 @@ impl ImapMailbox {
     /// Removes the version before `new`, which is still there ([`OldDraft::Left`]), or one that turned out to be there twice.
     ///
     /// Both are seen first, in one numbering of their folder and under two numbers. Otherwise nothing is removed, as it may be the
-    /// only one: [`OldDraft::Same`] when they are one message, [`OldDraft::Left`] when nobody can say or `new` is not to be seen.
+    /// only one: [`OldDraft::Same`] when they are one message, [`OldDraft::Left`] when nobody can say or `new` is not to be seen, and
+    /// [`OldDraft::Unseen`] when the old one isn't.
     ///
     /// # Errors
     ///
@@ -328,9 +368,13 @@ impl ImapMailbox {
             return Ok(said);
         };
         let (_, stays) = self.ready(&mut connection, new).await?;
+        let labelled = self.labelled(&mut connection).await?;
         Ok(match stays.and_then(|stays| stays.at.is(&ready.at)) {
             Some(true) => OldDraft::Same,
-            Some(false) => take_away(&mut connection, &ready).await,
+            Some(false) => {
+                self.take_away(&mut connection, labelled.as_deref(), &ready)
+                    .await
+            }
             None => OldDraft::Left,
         })
     }
@@ -344,10 +388,13 @@ impl ImapMailbox {
     pub async fn remove_draft(&self, draft: &OwnCopy) -> Result<OldDraft, ProviderError> {
         let mut connection = self.connection().await?;
         let (said, ready) = self.ready(&mut connection, draft).await?;
-        Ok(match ready {
-            Some(ready) => take_away(&mut connection, &ready).await,
-            None => said,
-        })
+        let Some(ready) = ready else {
+            return Ok(said);
+        };
+        let labelled = self.labelled(&mut connection).await?;
+        Ok(self
+            .take_away(&mut connection, labelled.as_deref(), &ready)
+            .await)
     }
 
     /// Looks for a message of our own whose upload got no answer, or was not to be seen, and uploads nothing. `size` is that of what was
@@ -368,7 +415,12 @@ impl ImapMailbox {
         let found = find_own(&mut connection, &place, internet_id, size, since).await?;
         Ok(match found {
             Own::One(validity, uid, size) => {
-                OwnLook::There(own_copy(folder, validity, uid, internet_id, size))
+                let copy = own_copy(folder, validity, uid, internet_id, size);
+                match self.held(&mut connection, copy.server_id).await? {
+                    Some(server_id) => OwnLook::There(OwnCopy { server_id, ..copy }),
+                    // It is there, and nobody can say yet what it is called.
+                    None => OwnLook::Unsure,
+                }
             }
             Own::None => OwnLook::Nothing,
             Own::Unsure => OwnLook::Unsure,
@@ -425,7 +477,7 @@ impl ImapMailbox {
                 let (name, size) = (&draft.internet_id, draft.size);
                 match find_own(connection, &place, name, size, since).await? {
                     // Not found by its name is not gone: the search can be behind.
-                    Own::None => Own::Unsure,
+                    Own::None => return Ok((OldDraft::Unseen, None)),
                     found => found,
                 }
             }
@@ -441,15 +493,51 @@ impl ImapMailbox {
                     validity,
                     uid,
                 };
+                // One from before the labels were followed is named by the folder of a label.
+                let held = self.held(connection, at.id()).await?;
+                let Some(at) = held.as_ref().and_then(MessageAt::read) else {
+                    return Ok((OldDraft::Unseen, None));
+                };
+                let place = self.place(&at.folder)?;
                 let ready = Ready { place, at };
                 (OldDraft::Left, Some(ready))
             }
         })
     }
 
+    /// Removes a draft that was just seen to be ours. The message that takes its place is safe, so no failure is one of the whole.
+    async fn take_away(
+        &self,
+        connection: &mut Connection,
+        labelled: Option<&Labelled>,
+        ready: &Ready,
+    ) -> OldDraft {
+        match labelled {
+            Some(labelled) => {
+                self.bin_draft(connection, labelled, &ready.place.name, &ready.at)
+                    .await
+            }
+            None => take_away(connection, ready).await,
+        }
+    }
+
     /// Puts a message into a folder unless it is there, in place of `old` if one is given. The second answer says whether that
     /// one is gone; `None` when it was not touched.
     async fn put(
+        &self,
+        connection: &mut Connection,
+        folder: &ServerId,
+        place: &Place,
+        message: OwnMessage<'_>,
+        flags: &[Flag],
+        old: Option<(UidValidity, Uid)>,
+    ) -> Result<(Kept, Option<bool>), ProviderError> {
+        let put = self.put_into(connection, folder, place, message, flags, old);
+        let (kept, replaced) = put.await?;
+        Ok((self.kept_held(connection, kept).await?, replaced))
+    }
+
+    async fn put_into(
         &self,
         connection: &mut Connection,
         folder: &ServerId,
@@ -551,7 +639,7 @@ pub(super) async fn newest_in(
     Ok(newest.iter().min().map(|first| Mark::new(validity, first)))
 }
 
-/// Removes a draft that was just seen to be ours. The message that takes its place is safe, so no failure is one of the whole.
+/// The same in the folder it lies in, at a server with folders.
 async fn take_away(connection: &mut Connection, ready: &Ready) -> OldDraft {
     let folder = FolderRef {
         name: &ready.place.name,

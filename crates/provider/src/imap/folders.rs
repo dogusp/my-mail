@@ -5,17 +5,22 @@
 //! **Roles.** The server's word first (`SPECIAL-USE`), then well-known names in several languages at the top level. Every
 //! role has one folder at most. What the user confirmed stands over both, in the store.
 //!
-//! **The inbox as the root.** Some servers put every folder inside the inbox (`INBOX.Sent`). When all are there, they are shown
-//! beside it, as the user's other programs do.
+//! **The inbox as the root.** Some servers put every folder inside the inbox (`INBOX.Sent`). When the server says so, or all are there, they are
+//! shown beside it, as the user's other programs do. What is made at the top goes where the top is shown ([`name_at_top`]): the store
+//! recognises a folder by its place and its name.
+//!
+//! **At Gmail, where labels are followed** ([`super::labelled`]), only its own six folders are in the list, and ours for snoozed messages.
 
 use std::collections::{HashMap, HashSet};
 
 use my_mail_imap::{Connection, Feature, FolderStatus, ImapError, MailboxName, Role, ServerFolder};
 use my_mail_model::{
-    DeltaCursor, DeltaLink, Folder, FolderName, FolderRole, RemoteFolder, ServerId,
+    CategoryName, DeltaCursor, DeltaLink, Folder, FolderName, FolderRole, RemoteFolder, SNOOZED,
+    ServerId,
 };
 use my_mail_store::FolderChange;
 
+use super::labelled::Followed;
 use super::{ImapMailbox, NAME, ids};
 use crate::error::ProviderError;
 use crate::sync::{FolderChanges, Roles};
@@ -172,6 +177,10 @@ pub struct ListedFolders {
     is_first: bool,
     /// Whether the folder with all mail is where mail goes that is put away: at Gmail.
     archives_in_all: bool,
+    /// Whether the folders inside the inbox are those at the top.
+    below_inbox: bool,
+    /// Whether they are the places of a mailbox whose labels are followed.
+    followed: Followed,
 }
 
 /// What was told of the folders last.
@@ -197,15 +206,19 @@ impl ImapMailbox {
             .map_err(|_| ProviderError::UnusableCursor(NAME))?;
         let mut connection = self.connection().await?;
         let mut folders = connection.folders().await?;
+        let followed = self.follow(&connection, &mut folders);
         self.count(&mut connection, &mut folders, since.is_none())
             .await?;
         let archives_in_all = connection.can(Feature::Gmail);
+        let below_inbox = is_inbox_the_top(&mut connection, &folders).await?;
         Ok((
             DeltaCursor::Done(link),
             ListedFolders {
                 folders,
                 is_first: since.is_none(),
                 archives_in_all,
+                below_inbox,
+                followed,
             },
         ))
     }
@@ -282,6 +295,10 @@ impl ImapMailbox {
             return Err(ImapError::Incomplete.into());
         }
         let folders = self.described(round, &stored)?;
+        let mut became: HashMap<ServerId, CategoryName> = stored
+            .keys()
+            .filter_map(|token| Some(((*token).clone(), self.became(&round.followed, token)?)))
+            .collect();
         let mut known = self.known();
         let mut changes = Vec::new();
         roles.ids.clear();
@@ -307,8 +324,12 @@ impl ImapMailbox {
             .map(|(folder, _)| &folder.server_id)
             .collect();
         for token in stored.keys().filter(|token| !there.contains(*token)) {
-            changes.push(FolderChange::Remove((*token).clone()));
-            known.folders.remove(*token);
+            let token = (*token).clone();
+            known.folders.remove(&token);
+            changes.push(match became.remove(&token) {
+                Some(label) => FolderChange::BecameLabel(token, label),
+                None => FolderChange::Remove(token),
+            });
         }
         known.listed.told = folders
             .into_iter()
@@ -332,13 +353,15 @@ impl ImapMailbox {
     pub(super) fn described_one(
         &self,
         folders: Vec<ServerFolder>,
-        archives_in_all: bool,
+        (archives_in_all, below_inbox): (bool, bool),
         name: &MailboxName,
     ) -> Result<Option<(RemoteFolder, String)>, ProviderError> {
         let round = ListedFolders {
             folders,
             is_first: false,
             archives_in_all,
+            below_inbox,
+            followed: Followed::default(),
         };
         let all = self.described(&round, &HashMap::new())?;
         Ok(all
@@ -367,14 +390,18 @@ impl ImapMailbox {
             tokens.insert(&folder.name, token);
             kept.push((folder, path));
         }
-        let below_inbox = is_inbox_the_root(&round.folders);
+        let below_inbox = round.below_inbox;
         let roles = roles_of(&round.folders, round.archives_in_all, below_inbox);
         let mut described = Vec::with_capacity(kept.len());
         for (folder, path) in kept {
             let Some(token) = tokens.get(&folder.name) else {
                 continue;
             };
-            let (parent, name) = above(folder, &tokens, below_inbox);
+            let (parent, name) = if round.followed.labelled {
+                (None, place_name(folder, round.followed.snoozed.as_ref()))
+            } else {
+                above(folder, &tokens, below_inbox)
+            };
             let counts = counts(folder, stored.get(token).copied());
             let role = roles.get(&folder.name).copied();
             described.push((
@@ -390,6 +417,9 @@ impl ImapMailbox {
                 },
                 path,
             ));
+        }
+        if round.followed.labelled {
+            count_archive(&round.folders, &mut described);
         }
         Ok(described)
     }
@@ -424,6 +454,53 @@ impl ImapMailbox {
     }
 }
 
+/// What one of Gmail's own folders is called: as the server gives it, without the level it is in. Ours for snoozed messages has our name.
+fn place_name(folder: &ServerFolder, snoozed: Option<&MailboxName>) -> String {
+    if folder.name.is_inbox() {
+        "Inbox".to_owned()
+    } else if snoozed == Some(&folder.name) {
+        SNOOZED.to_owned()
+    } else {
+        folder.name.split_leaf(folder.delimiter).1
+    }
+}
+
+/// All Mail has every message, and is shown as the archive: what is in another place is not counted there. One that is in two others is
+/// counted too few.
+fn count_archive(folders: &[ServerFolder], described: &mut [(RemoteFolder, String)]) {
+    let all = folders
+        .iter()
+        .find(|folder| folder.role == Some(Role::All))
+        .and_then(|folder| folder.status.as_ref());
+    // Not counted this time: what is stored is without the others already.
+    if all.is_none_or(|status| status.messages.is_none() || status.unseen.is_none()) {
+        return;
+    }
+    let elsewhere = described
+        .iter()
+        .map(|(folder, _)| folder)
+        // Neither of these is in All Mail.
+        .filter(|folder| {
+            !matches!(
+                folder.role,
+                FolderRole::Archive | FolderRole::JunkEmail | FolderRole::DeletedItems
+            )
+        })
+        .fold((0_u32, 0_u32), |sum, folder| {
+            (
+                sum.0.saturating_add(folder.unread),
+                sum.1.saturating_add(folder.total),
+            )
+        });
+    let archive = described
+        .iter_mut()
+        .find(|(folder, _)| folder.role == FolderRole::Archive);
+    if let Some((archive, _)) = archive {
+        archive.unread = archive.unread.saturating_sub(elsewhere.0);
+        archive.total = archive.total.saturating_sub(elsewhere.1);
+    }
+}
+
 /// Whether the stored folder is what a round would write.
 fn is_same(folder: &RemoteFolder, stored: &Folder) -> bool {
     folder.parent == stored.parent
@@ -443,6 +520,33 @@ fn counts(folder: &ServerFolder, stored: Option<&Folder>) -> (u32, u32) {
         }) => (unseen.unwrap_or(before.0), messages.unwrap_or(before.1)),
         None => before,
     }
+}
+
+/// Whether the folders inside the inbox are shown at the top: the server says that this is the user's place, or nothing is anywhere else.
+pub(super) async fn is_inbox_the_top(
+    connection: &mut Connection,
+    folders: &[ServerFolder],
+) -> Result<bool, ImapError> {
+    Ok(connection.is_top_in_inbox().await? || is_inbox_the_root(folders))
+}
+
+/// The name of a new folder at the top, as [`is_inbox_the_top`] has it.
+///
+/// # Errors
+///
+/// As [`Connection::new_folder_name`].
+pub(super) async fn name_at_top(
+    connection: &mut Connection,
+    folders: &[ServerFolder],
+    leaf: &str,
+) -> Result<MailboxName, ImapError> {
+    let inbox = if is_inbox_the_top(connection, folders).await? {
+        let mut all = folders.iter();
+        all.find(|folder| folder.name.is_inbox() && folder.can_have_children)
+    } else {
+        None
+    };
+    connection.new_folder_name(inbox, leaf).await
 }
 
 /// Whether every other folder lies inside the inbox.
@@ -503,8 +607,8 @@ pub(super) fn is_in(folder: &MailboxName, other: &MailboxName, delimiter: Option
 }
 
 /// The folder with sent mail.
-pub(super) fn sent_folder(folders: &[ServerFolder]) -> Option<MailboxName> {
-    roles_of(folders, false, is_inbox_the_root(folders))
+pub(super) fn sent_folder(folders: &[ServerFolder], below_inbox: bool) -> Option<MailboxName> {
+    roles_of(folders, false, below_inbox)
         .into_iter()
         .find_map(|(name, role)| (role == FolderRole::SentItems).then_some(name))
 }
@@ -547,7 +651,11 @@ fn roles_of(
         for name in names {
             let found = folders.iter().find(|folder| {
                 let (parent, leaf) = folder.name.split_leaf(folder.delimiter);
-                let is_at_top = parent.is_none_or(|parent| below_inbox && parent.is_inbox());
+                // Beside an inbox that has the user's folders are other people's.
+                let is_at_top = match parent {
+                    Some(parent) => below_inbox && parent.is_inbox(),
+                    None => !below_inbox,
+                };
                 folder.role.is_none() && is_at_top && leaf.to_lowercase() == *name
             });
             if let Some(folder) = found {

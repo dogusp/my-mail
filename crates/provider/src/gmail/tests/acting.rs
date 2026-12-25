@@ -19,6 +19,7 @@ fn to(folder: &str) -> Send {
     Send::Move {
         folder: FolderId::from_raw(1).unwrap(),
         server_id: folder.parse().unwrap(),
+        places: None,
     }
 }
 
@@ -130,6 +131,32 @@ async fn a_message_is_where_it_was_moved_to_and_nowhere_else() {
         moved.report[0].1,
         [Sent::Refused(FailureReason::FolderGone, None), Sent::Done]
     );
+}
+
+/// Undo: the folder alone does not say that a draft was in the inbox too.
+#[tokio::test]
+async fn a_message_goes_back_into_every_place_it_was_in() {
+    let gmail = FakeGmail::start().await;
+    let mailbox = mailbox(&gmail);
+    let raw = b"From: ada@example.com\r\nSubject: Hello\r\n\r\nHello\r\n";
+    for (before, away) in [
+        (&["DRAFT", "INBOX"][..], ALL_MAIL),
+        (&["DRAFT", "INBOX"], "TRASH"),
+        (&["INBOX", "SENT"], "TRASH"),
+    ] {
+        let id = gmail.deliver(raw, before);
+        let sent = act(&mailbox, vec![work(&id, vec![to(away)])]).await;
+        assert_eq!(sent, [[Sent::Done]]);
+        let places = [Place::Inbox].into_iter().collect();
+        let back = Send::Move {
+            folder: FolderId::from_raw(1).unwrap(),
+            server_id: before[0].parse().unwrap(),
+            places: Some(places),
+        };
+        let sent = act(&mailbox, vec![work(&id, vec![back])]).await;
+        assert_eq!(sent, [[Sent::Done]]);
+        assert_eq!(labels(&gmail, &id), before);
+    }
 }
 
 #[tokio::test]
@@ -350,6 +377,7 @@ async fn nothing_is_deleted_for_good() {
     let work = |id: &MessageId| DeletionWork {
         server_id: server(id),
         folders: Vec::new(),
+        facts: None,
     };
     let deleted = mailbox
         .delete_forever(vec![work(&there), work(&gone)])
@@ -742,6 +770,7 @@ async fn a_mail_that_cannot_be_looked_at_holds_up_no_deletion() {
     let work = ids.iter().map(|id| DeletionWork {
         server_id: server(id),
         folders: Vec::new(),
+        facts: None,
     });
     let deleted = mailbox(&gmail).delete_forever(work.collect()).await;
     // It answers for the third and has no time for the two: that is no try of theirs.
@@ -763,6 +792,7 @@ async fn a_service_without_time_is_no_try_of_a_deletion() {
     let work = |id: &MessageId| DeletionWork {
         server_id: server(id),
         folders: Vec::new(),
+        facts: None,
     };
     for status in [500, 502, 503, 504] {
         let id = gmail.deliver_text("bob@example.com", "Hello", "Hello");

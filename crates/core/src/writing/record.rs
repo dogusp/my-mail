@@ -14,8 +14,10 @@ use my_mail_compose::{
     parse_address_list,
 };
 use my_mail_graph::{BodyContent, Importance as GraphImportance, Mailbox as GraphMailbox};
-use my_mail_model::{Account, Importance, MessageId, ServerId, Subject, Timestamp};
-use my_mail_store::{Agreed, DraftFile, DraftRow, OutboxRow, ParcelRow};
+use my_mail_model::{
+    Account, Importance, InternetId, MessageId, ServerId, Subject, Timestamp, address_key,
+};
+use my_mail_store::{Agreed, DraftFile, DraftRow, OutboxRow, ParcelRow, ParcelState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -34,6 +36,8 @@ pub(super) struct Fields {
     pub(super) signature: SignatureMark,
     pub(super) importance: i8,
     pub(super) answers: Option<Answered>,
+    /// What a draft another program wrote says of its conversation: which message of ours it answers is not known.
+    pub(super) thread: Thread,
     pub(super) quote_from: String,
     /// In Unix milliseconds.
     pub(super) quote_at: Option<i64>,
@@ -43,6 +47,8 @@ pub(super) struct Fields {
     pub(super) is_past: bool,
     /// Of which texts a part is missing.
     pub(super) missing: Missing,
+    /// What the user said of its encryption.
+    pub(super) protection: super::guard::Kept,
 }
 
 /// What the signature in the text is.
@@ -83,6 +89,17 @@ impl std::fmt::Debug for Thread {
     /// How many: ids name servers and sometimes people.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Thread({} references)", self.references.len())
+    }
+}
+
+impl Thread {
+    /// Of a draft at a server, as it says it itself.
+    pub(super) fn named(in_reply_to: &[InternetId], references: &[InternetId]) -> Self {
+        let text = |id: &InternetId| format!("<{}>", id.as_str());
+        Self {
+            in_reply_to: in_reply_to.first().map(text),
+            references: references.iter().map(text).collect(),
+        }
     }
 }
 
@@ -190,7 +207,13 @@ impl Fields {
         all.entries().to_vec()
     }
 
-    /// The draft for Microsoft Graph with this text: what no address is stays here.
+    /// Whether somebody was typed as a recipient who is no address yet. The server's version lacks that.
+    pub(super) fn has_loose_recipient(&self) -> bool {
+        let mut lists = [&self.to, &self.cc, &self.bcc].into_iter();
+        lists.any(|list| read_list(list).invalid().next().is_some())
+    }
+
+    /// The draft for Microsoft Graph with this text: what no address is stays here, and so does a subject that is hidden.
     pub(super) fn for_graph(&self, body: &str) -> my_mail_graph::Draft {
         let mut seen = std::collections::HashSet::new();
         let mut people = |list: &[String]| -> Vec<GraphMailbox> {
@@ -204,7 +227,7 @@ impl Fields {
                 .collect()
         };
         my_mail_graph::Draft {
-            subject: self.subject.clone(),
+            subject: self.protection.subject_outside(&self.subject).to_owned(),
             body: BodyContent::Html(body.to_owned()),
             to: people(&self.to),
             cc: people(&self.cc),
@@ -390,7 +413,7 @@ fn words(
     };
     add(subject);
     for field in people {
-        let field: std::collections::BTreeSet<String> = field.map(str::to_lowercase).collect();
+        let field: std::collections::BTreeSet<String> = field.map(address_key).collect();
         add(&field.into_iter().collect::<Vec<_>>().join(","));
     }
     let html = match body {
@@ -469,7 +492,7 @@ pub(super) fn seen(
     for (field, people) in [("to", &record.to), ("cc", &record.cc), ("bcc", &body.bcc)] {
         add(field);
         for person in people {
-            add(&person.address.to_lowercase());
+            add(&address_key(&person.address));
         }
     }
     match &body.content {
@@ -484,7 +507,7 @@ pub(super) fn graph_id(id: &ServerId) -> Option<my_mail_graph::MessageId> {
 }
 
 /// The words for why a message was not sent.
-const REASONS: [(FailureReason, &str); 12] = [
+const REASONS: [(FailureReason, &str); 20] = [
     (FailureReason::RecipientRefused, "recipient"),
     (FailureReason::TooLarge, "too_large"),
     (FailureReason::SendingNotAllowed, "not_allowed"),
@@ -496,7 +519,15 @@ const REASONS: [(FailureReason, &str); 12] = [
     (FailureReason::TriedTooOften, "too_often"),
     (FailureReason::SentElsewhere, "sent_elsewhere"),
     (FailureReason::DeletedElsewhere, "deleted_elsewhere"),
+    (FailureReason::GoneFromServer, "gone_from_server"),
     (FailureReason::NotAsAgreed, "not_agreed"),
+    (FailureReason::KeyringLocked, "keyring_locked"),
+    (FailureReason::NoKeyring, "no_keyring"),
+    (FailureReason::KeyLocked, "key_locked"),
+    (FailureReason::KeyUnusable, "key_unusable"),
+    (FailureReason::KeyOver, "key_over"),
+    (FailureReason::RecipientKey, "recipient_key"),
+    (FailureReason::NoEncryption, "no_encryption"),
 ];
 
 /// The word for a reason, as it is written down.
@@ -558,7 +589,9 @@ pub(super) fn read_outbox(row: &OutboxRow, parcels: &[ParcelRow]) -> OutboxItem 
         unanswered: row.unanswered,
         uploads_pending: row.uploads_pending,
     };
-    if !parcels.is_empty() && parcels.iter().all(|one| one.marked_at.is_none()) {
+    // Of one that goes in several parts, those that are out say nothing of the last attempt.
+    let mut left = parcels.iter().filter(|one| one.state != ParcelState::Sent);
+    if !parcels.is_empty() && left.all(|one| one.marked_at.is_none()) {
         OutboxItem::restored_unsent(record)
     } else {
         OutboxItem::restored(record)
@@ -708,6 +741,24 @@ mod tests {
         ] {
             assert_eq!(picture_source(foreign), None, "{foreign}");
         }
+    }
+
+    #[test]
+    fn an_address_written_in_another_way_is_no_change_of_a_draft() {
+        let sent = |address: &str| {
+            let draft = my_mail_graph::Draft {
+                to: vec![GraphMailbox {
+                    name: String::new(),
+                    address: address.to_owned(),
+                }],
+                ..Fields::default().for_graph("<p>x</p>")
+            };
+            words_sent(&draft).expect("words")
+        };
+        let written = sent("Mara@m\u{fc}nchen.example");
+        assert_eq!(written, sent("mara@xn--mnchen-3ya.example"));
+        assert_ne!(written, sent("mara@munchen.example"));
+        assert_ne!(sent("kim@example.com"), sent("\u{212a}im@example.com"));
     }
 
     #[test]

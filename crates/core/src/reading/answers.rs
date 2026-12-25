@@ -51,7 +51,7 @@ pub(super) async fn send<M: Mailbox>(
     };
     if let Some((start, _)) = pending.propose {
         // Both may have changed while it waited for a connection.
-        if !now.asks.allows_proposals {
+        if !now.takes_proposals() {
             return Outcome::Refused(Problem::no_proposals());
         }
         if start <= Timestamp::now() {

@@ -523,13 +523,51 @@ fn a_time_is_chosen_or_typed() {
     view.move_mark(i32::MAX);
     assert_eq!(view.take(), Some((End::Until, (23, 30))));
     view.typed("8:");
-    assert_eq!(view.face(&calendar).problem, "Write a time like 8:00");
+    assert_eq!(view.face(&calendar).problem, "Type a time like 08:00.");
     assert_eq!(view.take(), None);
     view.typed("7");
     assert_eq!(view.take(), Some((End::Until, (7, 0))));
     assert_eq!(view.choose(16), Some((End::Until, (8, 0))));
     assert_eq!(view.choose(48), None);
     assert_eq!(view.choose(-1), None);
+}
+
+/// The calendar's second time zone can be none.
+#[test]
+fn none_stands_before_ones_own_zones() {
+    let zone = |city: &str, is_computers| Zone {
+        id: format!("Europe/{city}"),
+        city: city.to_owned(),
+        offset_minutes: 60,
+        is_computers,
+        is_mailboxes: false,
+    };
+    let berlin = || zone("Berlin", true);
+    let mut view = ZonesView::with_none();
+    assert_eq!(view.query(""), "");
+    view.told(&[berlin()]);
+    let cities = |view: &ZonesView| -> Vec<String> {
+        view.rows().iter().map(|row| row.city.clone()).collect()
+    };
+    assert_eq!(cities(&view), ["None", "Berlin"]);
+    assert_eq!(view.face().marked_text, "None");
+    assert_eq!(view.choose(0), Some(""));
+    assert_eq!(view.choose(1), Some("Europe/Berlin"));
+
+    // What matches comes first.
+    assert_eq!(view.query(" No "), "No");
+    assert_eq!(view.choose(0), None, "until the answer is there");
+    view.told(&[berlin(), zone("Novosibirsk", false)]);
+    assert_eq!(cities(&view), ["Novosibirsk", "None", "Berlin"]);
+    assert_eq!(
+        (view.rows()[1].marks.as_str(), view.rows()[1].separated),
+        ("0+2", true)
+    );
+    assert_eq!(view.face().empty_text, "");
+
+    view.query("lisb");
+    view.told(&[berlin(), zone("Lisbon", false)]);
+    assert_eq!(cities(&view), ["Lisbon", "Berlin"]);
 }
 
 #[test]

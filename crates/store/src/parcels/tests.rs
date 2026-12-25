@@ -124,15 +124,24 @@ impl Bench {
 
     /// Its first parcel is being sent, and nobody can know any more.
     async fn marked() -> (Self, i64) {
+        Self::marked_at(Some("remote")).await
+    }
+
+    /// The same, where nothing or this was laid down at the provider.
+    async fn marked_at(remote: Option<&str>) -> (Self, i64) {
         let bench = Self::new().await;
         assert!(bench.seal(&["one"]).await);
         let id = bench.parcels().await[0].id;
         bench.queue("sending:1").await;
-        assert!(bench.mark(id, "sending:1").await);
+        assert!(bench.mark_at(id, "sending:1", remote).await);
         (bench, id)
     }
 
     async fn mark(&self, id: i64, state: &str) -> bool {
+        self.mark_at(id, state, Some("remote")).await
+    }
+
+    async fn mark_at(&self, id: i64, state: &str, remote: Option<&str>) -> bool {
         let order = order(state, &self.agreed().await);
         let end = SentEnd {
             folder: "sent".parse().unwrap(),
@@ -140,7 +149,7 @@ impl Bench {
         };
         let marked = self
             .store
-            .mark_parcel(id, order, Some(end), Some("remote".to_owned()));
+            .mark_parcel(id, order, Some(end), remote.map(str::to_owned));
         marked.await.unwrap()
     }
 
@@ -377,9 +386,11 @@ async fn the_files_are_part_of_what_is_agreed_to() {
         media_type: String::new(),
         size: 4,
         content_id: None,
+        sealed_for: None,
         copy: None,
         server_id: None,
         origin: None,
+        hidden: None,
     };
     let number = bench
         .store
@@ -768,7 +779,7 @@ async fn a_mail_that_may_be_out_does_not_become_a_draft() {
         assert!(bench.is_refused().await, "{end:?}");
     }
     // One that certainly stayed here does, and nothing is left of what it was sealed as.
-    let (bench, id) = Bench::marked().await;
+    let (bench, id) = Bench::marked_at(None).await;
     bench
         .settle("queued", id, ParcelEnd::NotSent { refused: None })
         .await;
@@ -861,7 +872,7 @@ async fn a_mail_goes_when_all_of_it_is_settled() {
     let (draft, row) = found.unwrap();
     assert_eq!((draft, row.state), (None, ParcelState::Sent));
 
-    bench.store.tidy_drafts(at(0)).await.unwrap();
+    bench.store.tidy_drafts(at(0), Vec::new()).await.unwrap();
     assert_eq!(bench.sql("SELECT internet_id FROM parcels").await.len(), 2);
     bench
         .store
@@ -873,7 +884,7 @@ async fn a_mail_goes_when_all_of_it_is_settled() {
         })
         .await
         .unwrap();
-    bench.store.tidy_drafts(at(0)).await.unwrap();
+    bench.store.tidy_drafts(at(0), Vec::new()).await.unwrap();
     assert_eq!(bench.sql("SELECT internet_id FROM parcels").await, [""; 0]);
     let first = bench
         .store
@@ -887,7 +898,7 @@ async fn a_mail_goes_when_all_of_it_is_settled() {
 #[tokio::test]
 async fn one_that_is_thrown_away_leaves_its_name_when_it_may_be_out() {
     for is_marked in [false, true] {
-        let (bench, id) = Bench::marked().await;
+        let (bench, id) = Bench::marked_at(None).await;
         if !is_marked {
             bench
                 .settle("queued", id, ParcelEnd::NotSent { refused: None })
@@ -931,7 +942,7 @@ async fn the_start_keeps_the_files_of_parcels() {
     // As a crash leaves it.
     std::mem::forget(bench.bytes("lost"));
     assert_eq!(bench.files(), 3);
-    bench.store.tidy_drafts(at(0)).await.unwrap();
+    bench.store.tidy_drafts(at(0), Vec::new()).await.unwrap();
     assert_eq!(bench.files(), 2);
     let row = &bench.parcels().await[0];
     for bytes in [&row.bytes, row.for_sent.as_ref().unwrap()] {
@@ -976,4 +987,131 @@ async fn copies_follow_the_ids_of_their_messages() {
         bench.parcels().await[0].copy.id,
         Some("new".parse().unwrap())
     );
+}
+
+impl Bench {
+    /// What lies at the provider for a mail that is not to go any more.
+    async fn left(&self) -> Vec<String> {
+        let behind = self.store.laid_behind().await.unwrap();
+        assert!(behind.iter().all(|one| one.account == self.account));
+        behind.into_iter().map(|one| one.remote).collect()
+    }
+
+    /// More than that, and my-mail starts again.
+    async fn a_day_passes(&self) {
+        let sql = "UPDATE parcels SET done_at = 1 WHERE done_at IS NOT NULL";
+        let write = move |connection: &mut _, path: &_| Db::new(connection, path).run(sql, []);
+        self.store.call(write).await.unwrap();
+        self.store.tidy_drafts(at(0), Vec::new()).await.unwrap();
+    }
+
+    async fn lies(&self, id: i64, remote: &str) -> bool {
+        let noted = self.store.set_parcel_remote(id, remote.to_owned());
+        noted.await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn where_a_mail_lies_is_noted_until_its_end_is_marked() {
+    let bench = Bench::new().await;
+    assert!(bench.seal(&["one"]).await);
+    let id = bench.parcels().await[0].id;
+    for remote in ["asked", "laid"] {
+        assert!(bench.lies(id, remote).await);
+        assert_eq!(bench.parcels().await[0].remote.as_deref(), Some(remote));
+    }
+    bench.queue("sending:1").await;
+    assert!(bench.mark(id, "sending:1").await);
+    assert!(!bench.lies(id, "late").await);
+    assert_eq!(bench.parcels().await[0].remote.as_deref(), Some("remote"));
+    assert!(!bench.lies(id + 1, "nothing").await);
+    assert_eq!(bench.left().await, [""; 0], "it is still to go");
+}
+
+/// Whatever way it leaves the outbox without being sent, what lies there is known until it is gone, also after a day.
+#[tokio::test]
+async fn what_lies_at_the_provider_is_known_after_the_mail_is_not_to_go() {
+    for is_thrown_away in [false, true] {
+        let bench = Bench::new().await;
+        assert!(bench.seal(&["one", "two"]).await);
+        let id = bench.parcels().await[0].id;
+        assert!(bench.lies(id, "laid").await);
+        if is_thrown_away {
+            bench.store.drop_draft(bench.draft, true).await.unwrap();
+            bench.store.finish_discard(bench.draft, None).await.unwrap();
+        } else {
+            bench.store.leave_outbox(bench.draft).await.unwrap();
+            assert_eq!(bench.parcels().await, []);
+            // It is not in the way of another sealing.
+            bench.queue("queued").await;
+            assert!(bench.seal(&["three"]).await);
+            assert!(bench.lies(bench.parcels().await[0].id, "other").await);
+        }
+        assert!(!bench.lies(id, "late").await);
+        assert_eq!(bench.left().await, ["laid"], "{is_thrown_away}");
+        // Its bytes are not needed for that.
+        assert_eq!(bench.files(), if is_thrown_away { 0 } else { 2 });
+        bench.a_day_passes().await;
+        assert_eq!(bench.left().await, ["laid"]);
+        bench.store.forget_laid(id).await.unwrap();
+        assert_eq!(bench.left().await, [""; 0]);
+        bench.a_day_passes().await;
+        let ids = "SELECT CAST(count(*) AS TEXT) FROM parcels WHERE done_at IS NOT NULL";
+        assert_eq!(bench.sql(ids).await, ["0"]);
+    }
+}
+
+/// Of two there is one now: what the second laid down belongs to nobody. What the first did it goes on with.
+#[tokio::test]
+async fn what_lies_there_for_a_parcel_too_many_is_known() {
+    let bench = Bench::new().await;
+    assert!(bench.seal(&["one", "two"]).await);
+    let ids: Vec<i64> = bench.parcels().await.iter().map(|one| one.id).collect();
+    assert!(bench.lies(ids[0], "first").await && bench.lies(ids[1], "second").await);
+    assert!(bench.seal(&["three"]).await);
+    assert_eq!(bench.parcels().await[0].remote.as_deref(), Some("first"));
+    assert_eq!(bench.left().await, ["second"]);
+}
+
+/// One that was sent used its draft up.
+#[tokio::test]
+async fn nothing_lies_there_of_a_mail_that_was_sent() {
+    let (bench, id) = Bench::marked().await;
+    let end = ParcelEnd::Sent(CopyState::None);
+    bench.settle("sent", id, end).await;
+    bench.store.delete_draft(bench.draft).await.unwrap();
+    assert_eq!(bench.left().await, [""; 0]);
+}
+
+/// The draft that was saved at Gmail is the one the mail is laid into. Where a mail has a place already, that stays.
+#[tokio::test]
+async fn a_saved_draft_becomes_the_place_of_its_mail() {
+    let bench = Bench::new().await;
+    assert!(bench.seal(&["one"]).await);
+    let id = bench.parcels().await[0].id;
+    let saved = crate::NewDraftCopy {
+        internet_id: crate::parcels::tests::id("saved"),
+        size: 9,
+        revision: 1,
+        files: Vec::new(),
+        is_readable: true,
+        remote: Some("draft".to_owned()),
+    };
+    let (store, draft) = (&bench.store, bench.draft);
+    let copy = store.ask_draft_copy(draft, bench.account, saved).await;
+    let seen = crate::SeenDraftCopy {
+        server_id: "m1".parse().unwrap(),
+        size: 9,
+        remote: Some("draft".to_owned()),
+    };
+    let there = store.draft_copy_there(copy.unwrap().unwrap(), seen, crate::DraftBefore::Done);
+    there.await.unwrap();
+    let give = async |remote: &str| store.draft_copies_to_parcel(id, remote.to_owned()).await;
+    assert!(give("draft").await.unwrap());
+    let row = store.draft(draft).await.unwrap().unwrap();
+    assert_eq!((row.copies.len(), row.server), (0, None));
+    assert_eq!(row.parcels[0].remote.as_deref(), Some("draft"));
+    assert!(!give("another").await.unwrap());
+    let parcels = bench.parcels().await;
+    assert_eq!(parcels[0].remote.as_deref(), Some("draft"));
 }

@@ -1156,20 +1156,19 @@ async fn write<R: Records, V: Vault>(
         Err(CommitError::Keyring(error)) => return Err(unkept(&error)),
         Err(CommitError::Store(error)) => return Err(unread(&error)),
     }
-    // First, as saving a new token takes the keyring's lock too. Whoever works with the calendars begins anew afterwards, with the
+    // First, as saving a new token takes the keyring's lock too. Whoever works with the calendars or contacts begins anew afterwards, with the
     // server and the password there are then.
-    let _changing = match kind {
-        BesideKind::Calendars => {
-            let limit = shared.work_ends_within.get().copied();
-            let changing = shared.places.change(id, limit.unwrap_or(WORK_ENDS_WITHIN));
-            Some(changing.await.ok_or_else(|| {
-                Unwritten::Problem(BesideProblem::Other {
-                    details: error_details(&StillAtWork),
-                })
-            })?)
-        }
-        BesideKind::Contacts => None,
+    let places = match kind {
+        BesideKind::Calendars => &shared.places,
+        BesideKind::Contacts => &shared.address_books,
     };
+    let limit = shared.work_ends_within.get().copied();
+    let changing = places.change(id, limit.unwrap_or(WORK_ENDS_WITHIN));
+    let _changing = changing.await.ok_or_else(|| {
+        Unwritten::Problem(BesideProblem::Other {
+            details: error_details(&StillAtWork),
+        })
+    })?;
     let _writes = shared.writes.lock().await;
     let account = records.account(id).await.map_err(|error| unread(&error))?;
     let account = account.filter(|account| !account.removal_pending);
@@ -1261,7 +1260,7 @@ fn shown(secret: &SecretString) -> &str {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("the calendars are still being read or written")]
+#[error("what is there is still being read or written")]
 struct StillAtWork;
 
 #[derive(Debug, thiserror::Error)]

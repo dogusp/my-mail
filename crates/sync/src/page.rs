@@ -248,9 +248,14 @@ async fn entries(
 
 /// A whole message as the store takes it.
 fn upsert(placed: Placed) -> store::MessageChange {
-    match placed.internet_id {
-        None => store::MessageChange::Upsert(placed.message),
-        id => store::MessageChange::UpsertNamed(placed.message, id),
+    let names = store::MailNames {
+        internet_id: placed.internet_id,
+        references: placed.references,
+    };
+    if names.is_empty() {
+        store::MessageChange::Upsert(placed.message)
+    } else {
+        store::MessageChange::UpsertNamed(placed.message, names)
     }
 }
 

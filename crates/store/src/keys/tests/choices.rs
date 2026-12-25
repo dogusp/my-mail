@@ -107,7 +107,7 @@ async fn in_both(world: &mut World, sql: &'static str) {
 async fn an_older_file_goes_on() {
     let mut world = World::new().await;
     asked(&world.store, FIRST).await;
-    let older = "DROP TABLE key_choices; DROP TABLE peer_choices; DROP TABLE key_settings; UPDATE key_steps SET version = 1; PRAGMA user_version = 1";
+    let older = "DROP TABLE key_choices; DROP TABLE peer_choices; DROP TABLE key_settings; DROP TABLE trusted_companies; UPDATE key_steps SET version = 1; PRAGMA user_version = 1";
     in_both(&mut world, older).await;
     let keys = world.store.own_keys().await.unwrap();
     assert_eq!(keys[0].choices, KeyChoices::default());

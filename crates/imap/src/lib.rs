@@ -33,6 +33,7 @@ mod error;
 mod folders;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
+mod gmail;
 mod idle;
 mod lexer;
 mod marks;
@@ -54,6 +55,7 @@ pub use connection::Pipes;
 pub use connection::{Connection, FolderRef, Greeted, ImapServer, OpenFolder, Security, Timeouts};
 pub use error::{CredentialProblem, CredentialUnavailable, ErrorKind, ImapError, ServerReply};
 pub use folders::{Role, ServerFolder};
+pub use gmail::GmailLabel;
 pub use idle::{Hints, IdleEnd, IdlePeriod};
 pub use lexer::Malformed;
 pub use mutf7::{InvalidName, MailboxName};
@@ -61,7 +63,8 @@ pub use response::{
     Flags, FolderStatus, GmailData, Keyword, ModSeq, ObjectId, PermanentFlags, Status,
 };
 pub use scan::{
-    Content, FlagBatch, HeaderBytes, MessageBatch, MessageFlags, MessageRecord, Preview,
+    Content, FlagBatch, GmailIdBatch, GmailIds, HeaderBytes, MessageBatch, MessageFlags,
+    MessageRecord, Preview,
 };
 pub use search::{Condition, Query, Term};
 pub use structure::{Parameter, Part, PartKind, PartPath, Structure, UnreadableStructure};

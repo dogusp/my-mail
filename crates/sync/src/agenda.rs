@@ -119,6 +119,8 @@ pub(crate) enum Outcome {
         /// The folder list is wanted: a folder something was to be moved to is gone.
         folders: bool,
     },
+    /// A piece of what is in doubt was asked about, which nobody waits for. There can be a whole mailbox of it.
+    Checked,
     /// Nothing the user changed is to be sent before this (`None`: before they change something).
     NothingToSend(Option<Timestamp>),
     Failed(Fault),
@@ -355,6 +357,9 @@ enum Why {
     Problem(ProblemKind, String),
 }
 
+/// The pause between two pieces of what is only in doubt. At Gmail one is 400 of the 6,000 units a minute, so this takes less than half of them.
+const CHECKS_EVERY: Duration = Duration::from_secs(10);
+
 /// When what the user changed is looked at.
 #[derive(Debug)]
 struct Changes {
@@ -450,6 +455,15 @@ impl Agenda {
         self.listed = true;
         self.first_load = folders.iter().any(|folder| !folder.stored.whole);
         self.list(folders);
+    }
+
+    /// How the account is read from now on. When that is another way, everything is looked at again, once the list of folders comes.
+    pub(crate) fn read_by(&mut self, scope: SyncScope) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.items.clear();
+            self.catching_up = true;
+        }
     }
 
     /// Takes the folder list, in the folder pane's order. A folder whose counts moved is checked
@@ -830,6 +844,12 @@ impl Agenda {
                 self.changes.check.asap = true;
                 self.folders.asap |= folders;
             }
+            // Everything else goes before the next piece, and what the user does at once.
+            Outcome::Checked => {
+                self.changes.check.succeeded();
+                self.changes.check.asap = self.changes.meanwhile;
+                self.changes.at = Some(now.at + CHECKS_EVERY);
+            }
             Outcome::NothingToSend(next) => {
                 self.changes.check.finished(now);
                 self.changes.check.asap = self.changes.meanwhile;
@@ -1128,8 +1148,8 @@ fn is_open(opened: Option<ListScope>, item: &Item) -> bool {
         Some(ListScope::Folder(id)) => item.holds.iter().any(|(held, _)| *held == id),
         Some(ListScope::AllInboxes) => item.has_role(FolderRole::Inbox),
         Some(ListScope::Drafts) => item.has_role(FolderRole::Drafts),
-        // Flagged messages are in any folder; none of them is more pressing for it.
-        Some(ListScope::Flagged) | None => false,
+        // Flagged messages, and those with a label, are in any folder; none of them is more pressing for it.
+        Some(ListScope::Flagged | ListScope::Label(_)) | None => false,
     }
 }
 

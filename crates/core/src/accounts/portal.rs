@@ -10,12 +10,12 @@ mod shell;
 
 use std::fmt;
 
-#[cfg(all(test, not(any(windows, target_os = "macos"))))]
-pub(crate) use openuri::request_path;
 #[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) use openuri::{Asking, open_file, open_uri};
+pub(crate) use openuri::{Asking, open_file, open_folder, open_folder_of, open_uri};
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
+pub(crate) use openuri::{request_path, tests::FakeFiles};
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) use shell::{open_file, open_uri};
+pub(crate) use shell::{open_file, open_folder, open_folder_of, open_uri};
 
 /// Why the browser could not be opened. Every one leads to state 2 ("Couldn't open your
 /// browser"), where the user copies the link instead.

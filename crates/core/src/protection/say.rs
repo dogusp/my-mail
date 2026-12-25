@@ -3,15 +3,13 @@
 //! **No `_` in a `match` over [`Verdict`], [`Unchecked`] or [`Closed`]**: a case that is new in those crates must not compile here
 //! until somebody has said what the user is told.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "reading uses it next"))]
-
 use my_mail_layers::{Closed, Unchecked};
 use my_mail_seal::facts::{WhyWithdrawn, Withdrawn};
 use my_mail_seal::verdict::{HowKnown as Why, InOrder, LookedUp as Looked, Verdict};
 use my_mail_store::OwnKeyId;
 
 use super::view::{
-    CannotOpen, Doubt, HowKnown, LookedUp, NotKnown, ProtectionNotice as Notice,
+    CannotOpen, Doubt, HowKnown, KeyChoice, LookedUp, NotKnown, ProtectionNotice as Notice,
     SignatureMark as Mark,
 };
 use crate::keys::{NoKey, NoPassphrase, NoStore};
@@ -42,7 +40,7 @@ pub(crate) fn signature(verdict: &Verdict, is_by_sender: bool) -> (Mark, Option<
             },
             is_first.then_some(Notice::FirstKey),
         ),
-        Verdict::KeyChanged => (Mark::NewKey, Some(Notice::KeyChanged)),
+        Verdict::KeyChanged => (Mark::NewKey, Some(Notice::KeyChanged { until: None })),
         Verdict::OtherSender(addresses) => (
             Mark::SomebodyElse,
             Some(Notice::OtherSigner(addresses.clone())),
@@ -105,7 +103,7 @@ pub(crate) struct Around<'a> {
     /// Why the key wasn't given out ([`Opener::why`](crate::keys::Opener)).
     pub(crate) why: Option<&'a NoKey>,
     /// For [`Closed::WhichKey`], and after a chosen key didn't open it: the keys it may be for.
-    pub(crate) choices: Vec<OwnKeyId>,
+    pub(crate) choices: Vec<KeyChoice>,
     /// Those of them that were tried.
     pub(crate) tried: Vec<OwnKeyId>,
 }

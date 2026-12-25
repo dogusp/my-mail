@@ -8,6 +8,7 @@ mod after_own;
 mod graph;
 mod missing;
 mod own_ways;
+mod saving;
 mod world;
 
 use my_mail_model::{
@@ -184,7 +185,12 @@ async fn a_lost_answer_is_found_out_and_nothing_is_done_twice() {
             let saved = done(world.change(&lena, wish).await.unwrap());
             assert!(saved.is_as_wished, "{} {mishap:?}", world.name);
             world.next_write(mishap);
-            done(world.act(ContactWork::Delete { id: lena }).await.unwrap());
+            let outcome = world.act(ContactWork::Delete { id: lena.clone() }).await;
+            if mishap == Mishap::LostAnswer {
+                world.is_deleted_already(outcome.unwrap(), &lena);
+            } else {
+                done(outcome.unwrap());
+            }
             assert_eq!(world.count(), 1, "{} {mishap:?}", world.name);
             world.read().await;
             assert_eq!(world.shelf.contacts.len(), 1, "{}", world.name);
@@ -221,13 +227,9 @@ async fn what_is_gone_is_said_to_be_gone() {
         assert_eq!(outcome, ContactOutcome::Gone, "{}", world.name);
         let gone = world.client.contact(&world.place, &lena).await.unwrap();
         assert_eq!(gone, ContactNews::Removed(lena.clone()), "{}", world.name);
-        let saved = done(
-            world
-                .act(ContactWork::Delete { id: lena.clone() })
-                .await
-                .unwrap(),
-        );
-        assert_eq!(saved.news, [ContactNews::Removed(lena)], "{}", world.name);
+        let work = ContactWork::Delete { id: lena.clone() };
+        let outcome = world.act(work).await.unwrap();
+        world.is_deleted_already(outcome, &lena);
     }
 }
 

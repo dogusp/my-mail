@@ -32,6 +32,8 @@ pub fn hears_of(work: &EventWork, event: Option<&EventRecord>) -> bool {
         EventWork::Cut { wish, .. } => has_people || invites(wish.people.as_ref()),
         // An answer is for whoever holds the meeting.
         EventWork::Answer { .. } => !is_own,
+        // What a mail says its sender has told everybody.
+        EventWork::Take { answer, .. } => answer.is_some(),
         // Somebody else's meeting that is only deleted leaves in silence; to say so, it is declined.
         EventWork::Delete { .. } | EventWork::End { .. } => has_people && is_own,
     }
@@ -53,6 +55,7 @@ pub const fn telling(
         // Chosen is whether people are told. It holds too when the server says by now who does it: then the provider's side
         // makes it `People` or `Nobody`, or asks before a server tells somebody it shouldn't.
         (_, Some(choice)) => Tell::As(Telling::Chosen(choice)),
+        // Where the server certainly tells nobody, my-mail writes to them itself (`super::mails`): there is nothing to ask.
         (Invitations::ByServer | Invitations::ByMail, None) => Tell::As(Telling::People),
         (Invitations::Undecided, None) => Tell::Ask,
     }
@@ -126,6 +129,7 @@ mod tests {
         EventWork::Change {
             seen: seen(),
             wish: Box::new(wish),
+            loses: Box::default(),
         }
     }
 
@@ -184,6 +188,19 @@ mod tests {
             reply: Reply::new(Answer::Accepted),
         };
         let end = EventWork::End { seen: seen() };
+        let taken = |answer| EventWork::Take {
+            seen: None,
+            key,
+            came: Box::new(my_mail_model::CameByMail {
+                text: String::new(),
+                delegates: Vec::new(),
+            }),
+            from: "ann@example.com".parse().unwrap(),
+            is_checked: false,
+            by: my_mail_model::TakenBy::User,
+            answer,
+            shown: None,
+        };
         for (work, event, hears) in [
             (create(None), None, false),
             (create(Some(Vec::new())), None, false),
@@ -205,6 +222,15 @@ mod tests {
             (end, Some(&alone), false),
             (answer.clone(), Some(&theirs), true),
             (answer, Some(&own), false),
+            // From a mail: only what the user answers with it is for anybody's ears.
+            (taken(Some(Reply::new(Answer::Accepted))), None, true),
+            (
+                taken(Some(Reply::new(Answer::Declined))),
+                Some(&theirs),
+                true,
+            ),
+            (taken(None), Some(&theirs), false),
+            (taken(None), None, false),
         ] {
             assert_eq!(hears_of(&work, event), hears, "{work:?}");
         }
@@ -223,6 +249,12 @@ mod tests {
             ),
             (true, Invitations::ByServer, None, Tell::As(Telling::People)),
             (true, Invitations::ByMail, None, Tell::As(Telling::People)),
+            (
+                true,
+                Invitations::ByMail,
+                Some(TellingChoice::Nobody),
+                Tell::As(Telling::Chosen(TellingChoice::Nobody)),
+            ),
             // What was chosen while the server said nothing still holds when it does: "nobody" stays nobody.
             (
                 true,

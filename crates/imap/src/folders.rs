@@ -221,6 +221,22 @@ impl Connection {
         Ok(found)
     }
 
+    /// Whether the server says that the user's folders lie inside the inbox (`INBOX.`), so that this is where the top is. Shared folders can stand
+    /// beside it, so the list alone does not tell.
+    ///
+    /// # Errors
+    ///
+    /// The connection's own errors.
+    pub async fn is_top_in_inbox(&mut self) -> Result<bool, ImapError> {
+        let namespaces = self.namespaces().await?;
+        let Some((prefix, Some(delimiter))) = namespaces.personal.first() else {
+            return Ok(false);
+        };
+        let mut end = [0; 4];
+        let inbox = prefix.strip_suffix(delimiter.encode_utf8(&mut end).as_bytes());
+        Ok(inbox.is_some_and(|name| name.eq_ignore_ascii_case(b"INBOX")))
+    }
+
     /// The name of a new folder: `leaf` inside `parent`, or at the top, which on some servers is
     /// inside the inbox.
     ///

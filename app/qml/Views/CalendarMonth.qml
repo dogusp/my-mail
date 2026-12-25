@@ -345,7 +345,7 @@ T.Control {
 
     // --- An event is moved, named, or its menu opened (§3.29) ---
 
-    // Over everything where events can go. `null` is not connected: it waits for the core to move events.
+    // Over everything where events can go.
     property CalendarDrag drag: null
 
     signal menuRequested(int row, Item item, var at, bool byKeyboard)

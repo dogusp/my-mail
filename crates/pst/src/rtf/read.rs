@@ -29,7 +29,9 @@ pub(crate) enum Kind {
 pub(crate) struct Text {
     pub(crate) kind: Kind,
     /// HTML, or plain text.
-    pub(crate) text: String,
+    pub(crate) content: String,
+    /// Whether it looks like more than plain text: something is bold, a list, a picture.
+    pub(crate) has_look: bool,
 }
 
 impl std::fmt::Debug for Text {
@@ -39,7 +41,7 @@ impl std::fmt::Debug for Text {
             formatter,
             "Text({:?}, {} bytes)",
             self.kind,
-            self.text.len()
+            self.content.len()
         )
     }
 }
@@ -65,6 +67,26 @@ const HIDDEN: &[&[u8]] = &[
     b"private",
     b"stylesheet",
     b"title",
+];
+
+/// Words that make text look like more than it says. The font, its size and the space around it are not among them: all rich
+/// text has those.
+const LOOKS: &[&[u8]] = &[
+    b"b",
+    b"field",
+    b"highlight",
+    b"i",
+    b"listtext",
+    b"object",
+    b"pict",
+    b"pntext",
+    b"strike",
+    b"striked",
+    b"trowd",
+    b"ul",
+    b"uld",
+    b"uldb",
+    b"ulw",
 ];
 
 /// What holds inside a group, and is over at its end.
@@ -217,6 +239,7 @@ pub(crate) fn read(rtf: &[u8]) -> Option<Text> {
         described: 0,
         is_starred: false,
         left_out: 0,
+        has_look: false,
         output: Output {
             text: String::new(),
             bytes: Vec::new(),
@@ -232,7 +255,8 @@ pub(crate) fn read(rtf: &[u8]) -> Option<Text> {
     reader.output.flush();
     Some(Text {
         kind,
-        text: reader.output.text,
+        content: reader.output.text,
+        has_look: reader.has_look,
     })
 }
 
@@ -251,6 +275,7 @@ struct Reader {
     is_starred: bool,
     /// How many characters still stand in for a `\uN`.
     left_out: u32,
+    has_look: bool,
     output: Output,
 }
 
@@ -365,6 +390,7 @@ impl Reader {
                 _ => self.state.is_hidden = true,
             }
         }
+        self.has_look |= self.is_shown() && number != Some(0) && LOOKS.contains(&word);
         match word {
             b"ansi" => self.code_page = 1252,
             b"mac" => self.code_page = 10000,
@@ -434,13 +460,31 @@ mod tests {
         let text =
             read(format!("{{\\rtf1\\ansi\\ansicpg1252\\fromhtml1 {rtf}}}").as_bytes()).unwrap();
         assert_eq!(text.kind, Kind::Html);
-        text.text
+        text.content
     }
 
     fn rich(rtf: &str) -> String {
         let text = read(format!("{{\\rtf1\\ansi {rtf}}}").as_bytes()).unwrap();
         assert_eq!(text.kind, Kind::Rich);
-        text.text
+        text.content
+    }
+
+    #[test]
+    fn what_has_a_look() {
+        for (rtf, has_look) in [
+            (
+                r"{\fonttbl{\f0 Arial;}}{\stylesheet{\b\i Title;}}\f0\fs20\cf1\ql Text\par",
+                false,
+            ),
+            (r"{\*\generator \b x;}Text\b0  here\i0", false),
+            (r"Text \b here\b0 .", true),
+            (r"{\pict\wmetafile8 00}", true),
+            (r"{\field{\*\fldinst HYPERLINK}{\fldrslt here}}", true),
+            (r"{\pntext\bullet\tab}One", true),
+        ] {
+            let text = read(format!("{{\\rtf1\\ansi {rtf}}}").as_bytes()).unwrap();
+            assert_eq!(text.has_look, has_look, "{rtf}");
+        }
     }
 
     #[test]
@@ -469,7 +513,7 @@ class="MsoNormal">}
         let text = read(rtf.as_bytes()).unwrap();
         assert_eq!(text.kind, Kind::Html);
         assert_eq!(
-            text.text,
+            text.content,
             "<HTML><head>\r\np.MsoNormal, li.MsoNormal {font-family:Arial;}\r\n\t<!-- a comment -->\r\n\
              <p\r\nclass=\"MsoNormal\">Note the line break inside a P tag. <b>This is a bold text</b> \
              </p>\r\nReferences: &nbsp;&uml;<br>\r\n{}\\<br>\r\n</HTML>\r\n"
@@ -511,7 +555,7 @@ class="MsoNormal">}
         assert_eq!(rich(words), "‘a’“b”•–—\tc\r\nd");
         let html = format!("{{\\rtf1\\ansi\\fromhtml1 {words}}}");
         assert_eq!(
-            read(html.as_bytes()).unwrap().text,
+            read(html.as_bytes()).unwrap().content,
             "&lsquo;a&rsquo;&ldquo;b&rdquo;&bull;&ndash;&mdash;\tc\r\nd"
         );
     }
@@ -579,7 +623,10 @@ class="MsoNormal">}
             b"{\\rtf1\\ansi\\fromtext \\fbidi \\deff0{\\fonttbl{\\f0 A;}}a\\par\r\nb \\{\\}}junk",
         )
         .unwrap();
-        assert_eq!((text.kind, text.text.as_str()), (Kind::Plain, "a\r\nb {}"));
+        assert_eq!(
+            (text.kind, text.content.as_str()),
+            (Kind::Plain, "a\r\nb {}")
+        );
         // It has to say so at the start.
         let late = read(b"{\\rtf1 a\\fromhtml1 b}").unwrap();
         assert_eq!(late.kind, Kind::Rich);
@@ -600,7 +647,7 @@ class="MsoNormal">}
             assert_eq!(
                 read(format!("{{\\rtf1\\{word}\\'8e}}").as_bytes())
                     .unwrap()
-                    .text,
+                    .content,
                 text
             );
         }
@@ -613,9 +660,9 @@ class="MsoNormal">}
             "{".repeat(100_000),
             "}".repeat(100_000)
         );
-        assert_eq!(read(deep.as_bytes()).unwrap().text, "ab");
+        assert_eq!(read(deep.as_bytes()).unwrap().content, "ab");
         let open = format!("{{\\rtf1 {}", "{".repeat(100_000));
-        assert_eq!(read(open.as_bytes()).unwrap().text, "");
+        assert_eq!(read(open.as_bytes()).unwrap().content, "");
     }
 
     proptest! {
@@ -623,7 +670,7 @@ class="MsoNormal">}
         fn any_text_is_read(rtf in "(\\{|\\}|\\\\(u|uc|f|htmlrtf|\\*\\\\htmltag|bin|fonttbl|upr|par|fcharset)-?[0-9]{0,6} ?|\\\\'[0-9a-f]{2}|[a-z?]){0,60}") {
             let rtf = format!("{{\\rtf1\\fromhtml1 {rtf}");
             let text = read(rtf.as_bytes()).unwrap();
-            prop_assert!(text.text.len() <= rtf.len() * 4);
+            prop_assert!(text.content.len() <= rtf.len() * 4);
         }
     }
 }

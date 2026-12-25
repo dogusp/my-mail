@@ -4,12 +4,15 @@
 
 use my_mail_model::{
     AccountId, ActionKind, CategoryColour, CategoryName, FailureReason, FolderId, FolderName,
-    FolderRole, MailAction, MessageId, StepId, Subject,
+    FolderRole, LabelId, MailAction, MessageId, StepId, Subject, Tags,
 };
 use my_mail_store::{ChosenFacts, Deletion, HistoryStep, StepDone, StepFailure, StoreError};
 
 use super::view::ListId;
 use crate::accounts::error_details;
+
+/// So many messages can be dragged out of my-mail at once.
+pub const MOST_DRAGGED: usize = 100;
 
 /// Which messages. "Select all" names what it leaves out, so nobody lists 100 000 ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +63,14 @@ pub enum ActionCommand {
         /// The selection.
         selection: Selection,
     },
+    /// Say which messages a selection has, to drag them out of my-mail. Always answered, with
+    /// [`ActionEvent::MessagesNamed`].
+    NameMessages {
+        /// The interface's number for the request, repeated in the answer.
+        request: u64,
+        /// The selection.
+        selection: Selection,
+    },
     /// Do something to messages: at once here, then on the server.
     Act {
         /// To these.
@@ -71,6 +82,13 @@ pub enum ActionCommand {
     Undo {
         /// The step.
         step: Option<StepId>,
+    },
+    /// Whoever shows what failed is there: every [`ActionEvent::Failed`] that nobody was told of comes now, and none before.
+    Listen,
+    /// The user was told of a failure. Until then it comes again in every run.
+    Seen {
+        /// The step of the [`ActionFailed`].
+        failure: StepId,
     },
     /// Do again what a step could not.
     TryAgain {
@@ -173,6 +191,14 @@ pub enum ActionCommand {
         /// The colour.
         colour: CategoryColour,
     },
+    /// Show labels of an account in the folder pane (`true`) or hide them there ("Labels in the folder list"). The answer is
+    /// [`ActionEvent::Categories`], where each says whether it is shown.
+    ShowLabels {
+        /// The account.
+        account: AccountId,
+        /// Those that change.
+        labels: Vec<(LabelId, bool)>,
+    },
     /// Take a category off an account's list. Messages keep its name.
     DeleteCategory {
         /// The account.
@@ -192,6 +218,14 @@ pub enum ActionEvent {
         request: u64,
         /// The facts; those of nothing when the list is not open, or cannot be read.
         facts: SelectionFacts,
+    },
+    /// The messages of a selection.
+    MessagesNamed {
+        /// The request's number.
+        request: u64,
+        /// The messages. None when there are more than [`MOST_DRAGGED`], when one is only on this computer, or when the
+        /// list is not open or cannot be read.
+        messages: Vec<MessageId>,
     },
     /// Something was done.
     Done(ActionDone),
@@ -241,6 +275,7 @@ impl ActionEvent {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::Selection { .. } => "Mail::Selection",
+            Self::MessagesNamed { .. } => "Mail::MessagesNamed",
             Self::Done(_) => "Mail::Done",
             Self::Undone(_) => "Mail::Undone",
             Self::Failed(_) => "Mail::Failed",
@@ -267,6 +302,9 @@ pub struct ActionDone {
     pub messages: u32,
     /// The subject, of one message.
     pub subject: Option<Subject>,
+    /// The account it was done in; `None` when there were several. What is a category at one is a label at another
+    /// ([`Capabilities::tags`](my_mail_model::Capabilities)).
+    pub account: Option<AccountId>,
     /// Whether a toast says so. Reading or flagging one message shows in its row.
     pub toast: bool,
     /// Whether it can be undone.
@@ -285,6 +323,7 @@ impl From<StepDone> for ActionDone {
             kind: done.kind,
             messages: done.messages,
             subject: done.subject,
+            account: done.account,
             undo: done.undo,
         }
     }
@@ -297,6 +336,8 @@ pub struct ActionUndone {
     pub kind: ActionKind,
     /// How many messages changed back.
     pub messages: u32,
+    /// The account; `None` when there were several.
+    pub account: Option<AccountId>,
     /// The folder they are back in, when it is one.
     pub back_in: Option<FolderName>,
 }
@@ -314,6 +355,8 @@ pub struct ActionFailed {
     pub messages: u32,
     /// The subject, of one message.
     pub subject: Option<Subject>,
+    /// The account, when it is one; `None` also for a folder.
+    pub account: Option<AccountId>,
     /// The folder the messages are back in, when it is one.
     pub back_in: Option<FolderName>,
     /// Why.
@@ -332,6 +375,7 @@ impl From<StepFailure> for ActionFailed {
             failed: failure.failed,
             messages: failure.messages,
             subject: failure.subject,
+            account: failure.account,
             back_in: failure.back_in,
             reason: failure.reason,
             try_again: my_mail_store::can_try_again(failure.reason),
@@ -411,6 +455,8 @@ pub enum FolderProblem {
     InsideItself,
     /// The folder, or the one it was to be in, is gone.
     Gone,
+    /// The account's folders have not been read yet.
+    NotReadYet,
     /// The mail database failed.
     Storage {
         /// The technical detail.
@@ -428,6 +474,7 @@ impl From<my_mail_store::FolderProblem> for FolderProblem {
             Stored::Standard => Self::Standard,
             Stored::InsideItself => Self::InsideItself,
             Stored::Gone => Self::Gone,
+            Stored::NotReadYet => Self::NotReadYet,
         }
     }
 }
@@ -491,6 +538,8 @@ impl From<&StoreError> for CategoryProblem {
 pub struct AccountCategories {
     /// The account.
     pub account: AccountId,
+    /// What they are there: categories, Gmail's labels, or a server's keywords.
+    pub tags: Tags,
     /// The categories.
     pub categories: Vec<Category>,
 }

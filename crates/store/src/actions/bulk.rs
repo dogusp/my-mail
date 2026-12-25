@@ -35,10 +35,13 @@ struct Columns {
     set: Vec<(&'static str, String)>,
     /// The condition that a row has it already.
     is_so: String,
+    /// The condition that its way back is one of its own ([`State::way_back`](super::value::State::way_back)).
+    is_apart: String,
 }
 
-/// Moving into `folder`. In a mailbox that has labels that changes the places of a message, and the folder that shows it follows.
-fn move_into(db: Db<'_>, folder: i64) -> Result<Columns, StoreError> {
+/// Moving into `folder`, or back into exactly `places`. In a mailbox that has labels that changes the places of a message, and the folder that
+/// shows it follows.
+fn move_into(db: Db<'_>, folder: i64, places: Option<u8>) -> Result<Columns, StoreError> {
     let in_folder = format!("{{row}}.folder_id IS {folder}");
     let account: Option<String> = db.first(
         "SELECT account_id FROM folders WHERE id = ?1",
@@ -53,9 +56,14 @@ fn move_into(db: Db<'_>, folder: i64) -> Result<Columns, StoreError> {
         return Ok(Columns {
             set: vec![("folder_id", folder.to_string())],
             is_so: in_folder,
+            is_apart: "0".to_owned(),
         });
     };
-    let (on, off) = Places::of_move(place);
+    let exactly = places.and_then(Places::from_bits);
+    let (on, off) = exactly.map_or_else(|| Places::of_move(place), Places::of_return);
+    let lost = (0..=u8::MAX).map_while(Places::from_bits);
+    let lost = lost.filter(|places| places.are_lost_by(places.without(off).with(on)));
+    let lost: Vec<_> = lost.map(|places| places.bits().to_string()).collect();
     let moved = format!("(({{row}}.places & ~{}) | {})", off.bits(), on.bits());
     Ok(Columns {
         set: vec![
@@ -71,6 +79,7 @@ fn move_into(db: Db<'_>, folder: i64) -> Result<Columns, StoreError> {
         is_so: format!(
             "CASE WHEN {{row}}.places IS NULL THEN {in_folder} ELSE {{row}}.places = {moved} END"
         ),
+        is_apart: format!("coalesce({{row}}.places IN ({}), 0)", lost.join(", ")),
     })
 }
 
@@ -86,8 +95,9 @@ fn columns(db: Db<'_>, value: &Value) -> Result<Option<Columns>, StoreError> {
         Value::Focus(focus) => vec![("classification", focus.to_string())],
         Value::Place {
             folder: Some(folder),
-        } => return move_into(db, *folder).map(Some),
-        Value::Place { folder: None }
+            places,
+        } => return move_into(db, *folder, *places).map(Some),
+        Value::Place { folder: None, .. }
         | Value::Categories(_)
         | Value::Snooze { .. }
         | Value::Gone => return Ok(None),
@@ -97,7 +107,11 @@ fn columns(db: Db<'_>, value: &Value) -> Result<Option<Columns>, StoreError> {
         .map(|(name, value)| format!("{{row}}.{name} IS {value}"))
         .collect::<Vec<_>>()
         .join(" AND ");
-    Ok(Some(Columns { set, is_so }))
+    Ok(Some(Columns {
+        set,
+        is_so,
+        is_apart: "0".to_owned(),
+    }))
 }
 
 /// The condition that the row `alias` has `columns`.
@@ -109,6 +123,7 @@ fn has(alias: &str, columns: &Columns) -> String {
 fn is_shown_with(db: Db<'_>, alias: &str, value: &Value) -> Result<String, StoreError> {
     if let Value::Place {
         folder: Some(folder),
+        ..
     } = value
     {
         return Ok(format!("{alias}.folder_id IS {folder}"));
@@ -224,7 +239,9 @@ fn keep_simple(db: Db<'_>, field: Field, columns: &Columns) -> Result<Vec<i64>, 
     let mut rest = db.all(
         &format!(
             "DELETE FROM bulk WHERE EXISTS (SELECT 1 FROM message_shadows AS s \
-             WHERE s.message_id = bulk.id AND NOT ({settled})) {snoozed} RETURNING id"
+             WHERE s.message_id = bulk.id AND NOT ({settled})) {snoozed} \
+             OR EXISTS (SELECT 1 FROM messages AS m WHERE m.id = bulk.id AND {}) RETURNING id",
+            columns.is_apart.replace("{row}", "m")
         ),
         [],
         |row| row.get::<_, i64>(0),
@@ -329,7 +346,7 @@ fn write(
 fn are_of_both_kinds(db: Db<'_>, folders: &[Value]) -> Result<bool, StoreError> {
     let mut first = None;
     for value in folders {
-        if let Value::Place { folder } = value {
+        if let Value::Place { folder, .. } = value {
             let recipients = overlay::shows_recipients(db, *folder)?;
             if *first.get_or_insert(recipients) != recipients {
                 return Ok(true);
@@ -508,7 +525,10 @@ mod tests {
     fn what_has_no_one_value_is_left_for_one_by_one() {
         let (connection, ids, _) = mailbox(false);
         let db = Db::new(&connection, path());
-        let nowhere = Value::Place { folder: None };
+        let nowhere = Value::Place {
+            folder: None,
+            places: None,
+        };
         let done = change(db, &ids, &nowhere, 1).unwrap();
         assert_eq!(done.changed, [0; 0]);
         assert_eq!(done.rest, ids);

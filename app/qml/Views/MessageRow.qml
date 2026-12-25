@@ -35,6 +35,9 @@ Item {
     required property bool invitation
     required property bool attachments
     required property bool flagged
+    // Something of it is signed or encrypted; and what it is about is not known before it is opened (DESIGN §3.39).
+    required property bool locked
+    required property bool sealed
     required property string spokenName
     required property bool checked
     required property string category
@@ -400,6 +403,12 @@ Item {
                     color: row.secondary
                 }
                 Icon {
+                    objectName: "lockMark"
+                    glyph: row.locked ? "lock" : ""
+                    size: Theme.iconRow
+                    color: row.secondary
+                }
+                Icon {
                     objectName: "flagMark"
                     glyph: row.flagged ? "flag" : ""
                     size: Theme.iconRow
@@ -472,7 +481,7 @@ Item {
                 textFormat: Text.PlainText
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.textMd
-                color: row.secondary
+                color: row.sealed && !row.lit ? Theme.textSoft : row.secondary
                 elide: Text.ElideRight
             }
         }

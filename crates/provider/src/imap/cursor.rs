@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use my_mail_imap::{ModSeq, Uid, UidSet, UidValidity};
 
 /// The most bytes: their text stays below the store's limit for a cursor (16 KB).
-const MAX_BYTES: usize = 12_000;
+pub(super) const MAX_BYTES: usize = 12_000;
 /// The first byte, to tell another form of a later version.
 const VERSION: u64 = 1;
 
@@ -198,16 +198,16 @@ impl Position {
         self.reading.is_some() || self.comparing.is_some()
     }
 
-    /// The text of it, below the store's limit.
-    pub(super) fn write(&self) -> String {
+    /// The text of it, with at most `room` bytes in it, which are four thirds as many letters.
+    pub(super) fn write(&self, room: usize) -> String {
         let mut known = self.known.clone();
         loop {
             let bytes = self.bytes(&known);
-            if bytes.len() <= MAX_BYTES {
+            if bytes.len() <= room {
                 return URL_SAFE_NO_PAD.encode(bytes);
             }
             // The rest of it is short, so fewer stretches always end this.
-            let most = known.0.len() * MAX_BYTES / bytes.len();
+            let most = known.0.len() * room / bytes.len();
             known.close_gaps(most * 19 / 20);
         }
     }
@@ -322,8 +322,19 @@ mod tests {
     #[test]
     fn a_folder_full_of_gaps_fits_and_loses_nothing() {
         let there = gaps();
-        let text = position(&there).write();
+        let text = position(&there).write(MAX_BYTES);
         assert!(text.len() < 16 * 1024, "{}", text.len());
+        // Less room is kept to as well, and what is written there is read.
+        for room in [1_400, 9_000] {
+            let text = position(&there).write(room);
+            assert!(
+                text.len() <= (room * 4).div_ceil(3),
+                "{room}: {}",
+                text.len()
+            );
+            let known = Position::read(&text).unwrap().known;
+            assert!(known.beside(&there).difference(&there).is_empty());
+        }
         let known = Position::read(&text).unwrap().known;
         assert_eq!(known.exactly(), None);
         // Nothing left, much came: the very same messages.
@@ -341,7 +352,7 @@ mod tests {
 
     #[test]
     fn what_is_no_cursor_is_none() {
-        let good = position(&gaps()).write();
+        let good = position(&gaps()).write(MAX_BYTES);
         for bad in [
             "",
             "-",
@@ -369,7 +380,7 @@ mod tests {
         #[test]
         fn a_small_folder_is_kept_exactly(known in sets()) {
             let position = position(&known);
-            let read = Position::read(&position.write()).unwrap();
+            let read = Position::read(&position.write(MAX_BYTES)).unwrap();
             prop_assert_eq!(&read, &position);
             prop_assert!(read.known.exactly().unwrap() == known);
         }

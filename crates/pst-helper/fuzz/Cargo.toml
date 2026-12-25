@@ -19,6 +19,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 my-mail-confine = { path = "../../confine", features = ["fuzzing"] }
+my-mail-pst = { path = "../../pst" }
 my-mail-pst-helper = { path = "..", features = ["fuzzing"] }
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "io-util"] }
 

@@ -116,8 +116,7 @@ fn having(
     let mut found = BTreeSet::new();
     for key in keys {
         found.extend(db.all(
-            "SELECT m.id FROM message_categories AS c JOIN messages AS m ON m.id = c.message_id \
-             WHERE c.name_key = ?1 AND m.account_id = ?2",
+            "SELECT message_id FROM message_categories WHERE name_key = ?1 AND account_id = ?2",
             [key.as_str(), account],
             |row| row.get::<_, i64>(0),
         )?);

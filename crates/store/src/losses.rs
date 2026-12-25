@@ -66,7 +66,7 @@ pub(crate) fn of(db: Db<'_>, account: &str) -> Result<NotOnServer, StoreError> {
             .saturating_add(rules::waiting(db, account)?),
         drafts: drafts_not_on_server(db, account)?,
         event_drafts: db.count(
-            "SELECT count(*) FROM event_drafts WHERE account_id = ?1",
+            "SELECT count(*) FROM event_drafts WHERE account_id = ?1 AND sent_step IS NULL",
             [account],
         )?,
         unsent: db.count(
@@ -139,7 +139,7 @@ mod tests {
 
     /// Every table. One that is new belongs here and in ARCHITECTURE §9.2, once it is decided whether
     /// the question before an account is removed has to count it.
-    const TABLES: [(&str, Fate); 92] = [
+    const TABLES: [(&str, Fate); 122] = [
         ("account_addresses", Elsewhere),
         ("account_capabilities", Elsewhere),
         ("account_dav_declined", Taste),
@@ -159,6 +159,7 @@ mod tests {
         ("categories", Counted),
         ("change_kept", Elsewhere),
         ("change_own", Elsewhere),
+        ("chosen_keys", Taste),
         ("collapsed_accounts", Taste),
         ("collapsed_folders", Taste),
         ("confirmed_folders", Taste),
@@ -179,24 +180,49 @@ mod tests {
         ("drafts", Counted),
         ("drafts_to_list", Elsewhere),
         ("event_drafts", Counted),
+        // With the drafts and the changes they are for.
+        ("event_files", Counted),
         ("event_index", Elsewhere),
         ("event_left_out", Elsewhere),
         ("event_texts", Elsewhere),
         ("events", Elsewhere),
+        // The files are not touched: it can be begun again.
+        ("export_files", Taste),
+        ("export_items", Taste),
+        ("export_losses", Taste),
+        ("export_shelves", Taste),
+        ("exports", Taste),
         ("favourite_folders", Taste),
         ("folder_changes", Counted),
         ("folder_list_sync", Elsewhere),
         ("folder_numberings", Elsewhere),
         ("folders", Elsewhere),
         ("group_members", Elsewhere),
+        ("group_members_sought", Elsewhere),
         ("handed_out", Elsewhere),
         ("item_change_links", Elsewhere),
         ("item_changes", Counted),
         ("item_notices", Taste),
+        ("import_folders", Taste),
+        ("import_hours", Taste),
+        ("import_items", Taste),
+        ("import_losses", Taste),
+        ("import_calls", Taste),
+        ("import_made", Taste),
+        ("import_shelves", Taste),
+        ("import_targets", Taste),
+        ("import_there", Taste),
+        ("import_things", Taste),
+        ("imports", Taste),
+        ("labels", Taste),
         ("loose_contents", Elsewhere),
         ("mailbox_missing", Elsewhere),
         ("mailbox_sync", Elsewhere),
         ("meeting_answers", Counted),
+        // The mail in Sent says it; one on its way is counted with the outbox.
+        ("meeting_replies", Elsewhere),
+        // Counted with the change it belongs to.
+        ("meeting_takes", Elsewhere),
         ("meetings_by_mail", Elsewhere),
         ("message_arrivals", Elsewhere),
         ("message_attachments", Elsewhere),
@@ -205,15 +231,22 @@ mod tests {
         ("message_changes", Counted),
         ("message_deletions", Counted),
         ("message_shadows", Elsewhere),
+        ("message_sources", Elsewhere),
         ("message_sync", Elsewhere),
+        ("message_refs", Elsewhere),
         ("messages", Elsewhere),
         ("missing_messages", Elsewhere),
+        ("notice_mails", Taste),
         ("occurrences", Elsewhere),
+        ("opened_messages", Elsewhere),
+        // It is opened again.
+        ("opened_texts", Elsewhere),
         ("outbox", Counted),
         ("parcel_ids", Taste),
         ("parcels", Counted),
         ("picture_senders", Taste),
         ("read_marks", Counted),
+        ("recent_event_searches", Stays),
         ("recent_folders", Taste),
         ("recent_searches", Stays),
         ("recipients", Elsewhere),
@@ -232,10 +265,13 @@ mod tests {
         ("signatures", Stays),
         ("snoozed_folders", Elsewhere),
         ("snoozes", Counted),
+        ("thread_ids", Elsewhere),
+        ("work_times", Elsewhere),
     ];
     /// The rest: how far things are, and what "Undo" and "Try again" go by.
-    const OURS: [(&str, Fate); 6] = [
+    const OURS: [(&str, Fate); 7] = [
         ("entries_to_remove", Stays),
+        ("opened_text_rule", Stays),
         ("rule_marks", Taste),
         ("rule_steps", Taste),
         ("space_freed", Stays),

@@ -11,7 +11,7 @@ use proptest::prelude::*;
 use super::super::news::MISSED;
 use super::super::*;
 use super::world::{Fate, Kind, LATER, Somebody, World, card, email, id};
-use crate::{ItemState, ItemsAdded};
+use crate::{ItemCall, ItemState, ItemsAdded};
 
 /// What happens next, and numbers for which and how.
 #[derive(Debug, Clone, Copy)]
@@ -445,6 +445,7 @@ impl History {
         }
         self.world.lag = 0;
         self.world.now += LATER;
+        let mut lists = std::collections::BTreeMap::new();
         for _ in 0..400 {
             if self.world.ask(0, Fate::Fine).await {
                 continue;
@@ -453,8 +454,22 @@ impl History {
             let Some(one) = waiting.first() else { break };
             let stopped = waiting
                 .iter()
-                .find(|one| matches!(one.state, ItemState::Question | ItemState::Failed))
-                .unwrap_or_else(|| panic!("{one:?} waits for nothing"));
+                .find(|one| matches!(one.state, ItemState::Question | ItemState::Failed));
+            let Some(stopped) = stopped else {
+                // Only a deletion of somebody who is gone waits, for a list that would name them under another id: never for longer.
+                let ItemCall::Contact(call) = &one.call else {
+                    panic!("{one:?}")
+                };
+                let lists = lists.entry(one.id.raw()).or_insert(0);
+                assert!(
+                    matches!(call.work, ContactWork::Delete { .. }) && *lists < 2,
+                    "{one:?} waits for nothing"
+                );
+                *lists += 1;
+                self.world.now += LATER;
+                self.world.sync().await;
+                continue;
+            };
             let store = &self.world.store;
             assert!(store.let_item_change_go(stopped.id).await.unwrap());
         }
@@ -465,6 +480,18 @@ impl History {
             self.world.sync().await;
         }
         self.world.read_whole().await;
+        // Who had another id when they joined or left a group is known by it only now, and joins or leaves.
+        let waiting = self.world.store.waiting_items().await.unwrap();
+        for one in &waiting {
+            let ItemCall::Contact(call) = &one.call else {
+                panic!("{one:?}")
+            };
+            let is_sought = matches!(&call.work, ContactWork::ChangeMembers { join, leave, .. } if join.is_empty() != leave.is_empty());
+            assert!(is_sought && one.state == ItemState::Ready, "{one:?}");
+        }
+        self.world.work().await;
+        assert_eq!(self.world.store.waiting_items().await.unwrap(), []);
+        self.world.sync().await;
         self.world.check().await;
     }
 }
@@ -528,6 +555,142 @@ async fn a_star_of_somebody_who_is_gone_is_not_kept_for_ever() {
         Step::Elsewhere(0, 0, 0),
     ];
     run([Kind::Files, Kind::Names], false, false, &steps).await;
+}
+
+/// Who is to be deleted is not there any more, and no list has said so yet. They may only have another id, under which the user wants them
+/// deleted too, so the deletion waits for a list that is young enough, and is over with it.
+#[tokio::test]
+async fn a_deletion_of_somebody_who_is_gone_waits_for_a_list() {
+    for kind in [Kind::Names, Kind::Items, Kind::Files] {
+        for elsewhere in [Step::Elsewhere(4, 0, 0), Step::Elsewhere(5, 0, 0)] {
+            let steps = [
+                Step::Elsewhere(0, 0, 3),
+                Step::Page(0, 3),
+                Step::User(4, 0, 1),
+                elsewhere,
+            ];
+            run([kind, Kind::Items], false, false, &steps).await;
+        }
+    }
+}
+
+/// The user renames somebody, changes the note, and deletes them once the new name has arrived. The note is refused and let go. Nobody else was
+/// there, so nobody is asked about a note that somebody changed. The random test found it, with the name that was there already.
+#[tokio::test]
+async fn a_field_an_earlier_change_did_not_touch_is_known() {
+    for name in [0, 5] {
+        let steps = [
+            Step::User(0, 0, 0),
+            Step::User(49, 0, name),
+            Step::Page(128, 0),
+            Step::User(0, 128, 9),
+            Step::Group(203, 56, 169),
+            Step::Ask(16, 149),
+            Step::User(51, 125, 199),
+            Step::User(22, 140, 247),
+            Step::Ask(56, 121),
+            Step::Ask(117, 250),
+            Step::Group(140, 240, 164),
+            Step::Ask(220, 21),
+            Step::User(136, 32, 7),
+        ];
+        run([Kind::Items, Kind::Items], false, false, &steps).await;
+    }
+}
+
+/// Somebody gets another id, and the user puts them into a new group before that is known here: they join once it is.
+#[tokio::test]
+async fn who_joins_a_group_under_an_old_id_is_in_it_at_the_end() {
+    let mut history = History {
+        world: World::new(&[Kind::Items, Kind::Names]).await,
+        held: None,
+        is_hidden: false,
+    };
+    for step in [
+        Step::User(127, 65, 239),
+        Step::Ask(230, 116),
+        Step::Elsewhere(59, 11, 61),
+        Step::Group(218, 6, 97),
+    ] {
+        history.step(step).await;
+    }
+    history.settle().await;
+    let there = &history.world.servers[0].there;
+    let one = there.people.values().next().unwrap();
+    assert_eq!(one.groups, there.boards.keys().cloned().collect());
+    assert_eq!(one.groups.len(), 1);
+    assert_eq!(history.world.screen().await, history.world.servers_screen());
+}
+
+/// The answer to making somebody is lost, a list shows them as somebody else, and the user changes the note of both. When the two are known to be one
+/// the notes contradict each other, and the user is asked.
+#[tokio::test]
+async fn two_changes_of_one_who_was_shown_twice_are_asked_about() {
+    let mut history = History {
+        world: World::new(&[Kind::Names, Kind::Items]).await,
+        held: None,
+        is_hidden: false,
+    };
+    for step in [
+        Step::User(0, 128, 1),
+        Step::Ask(0, 82),
+        Step::User(9, 128, 0),
+        Step::User(0, 0, 0),
+        Step::Page(128, 0),
+        Step::User(171, 187, 158),
+        Step::Ask(5, 28),
+        Step::Ask(4, 3),
+        Step::Ask(1, 130),
+    ] {
+        history.step(step).await;
+    }
+    history.world.work().await;
+    let waiting = history.world.store.waiting_items().await.unwrap();
+    assert!(
+        waiting.iter().any(|one| one.state == ItemState::Question),
+        "{waiting:?}"
+    );
+    let there = &history.world.servers[1].there.people;
+    let notes: Vec<_> = there.values().map(|one| one.notes.as_str()).collect();
+    assert_eq!(notes, ["a long note 158"], "nothing is written over");
+    history.settle().await;
+}
+
+/// A reading from the start goes on after the user's change was answered, and still says what was before it. They change the same once more, and
+/// nobody asks them about their own change.
+#[tokio::test]
+async fn a_later_change_is_not_in_the_way_of_an_answered_one() {
+    let steps = [
+        Step::User(192, 124, 61),
+        Step::Elsewhere(46, 53, 158),
+        Step::User(205, 43, 150),
+        Step::Ask(169, 61),
+        Step::Page(100, 68),
+        Step::Page(125, 34),
+        Step::Ask(231, 185),
+        Step::Page(28, 248),
+        Step::User(223, 120, 43),
+    ];
+    run([Kind::Names, Kind::Items], true, false, &steps).await;
+}
+
+/// The answer to making somebody is lost, a list shows them once more, and the user renames one of the two and deletes the other: that is asked
+/// about, as nobody saw both.
+#[tokio::test]
+async fn a_deletion_of_one_who_was_shown_twice_is_asked_about() {
+    let steps = [
+        Step::User(89, 37, 242),
+        Step::User(208, 83, 186),
+        Step::Group(11, 229, 13),
+        Step::Ask(33, 255),
+        Step::User(203, 71, 83),
+        Step::Ask(241, 235),
+        Step::Page(86, 74),
+        Step::User(121, 23, 63),
+        Step::Ask(8, 224),
+        Step::User(10, 123, 198),
+    ];
+    run([Kind::Files, Kind::Files], false, false, &steps).await;
 }
 
 /// So many histories.

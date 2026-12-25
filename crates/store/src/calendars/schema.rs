@@ -1,5 +1,17 @@
 //! The tables of calendars, for the migration that brings them.
 
+/// What was written in a form stays beside what was sent as long as that can be taken back, also over a new start; then it goes by itself.
+pub(crate) const SENT_DRAFTS: &str = "ALTER TABLE event_drafts ADD COLUMN sent_step INTEGER;
+    CREATE INDEX event_drafts_by_step ON event_drafts (sent_step) WHERE sent_step IS NOT NULL;
+    CREATE TRIGGER sent_draft_over AFTER UPDATE OF state ON item_changes WHEN new.state <> 'held'
+        BEGIN
+            DELETE FROM event_drafts WHERE sent_step = new.step;
+        END;
+    CREATE TRIGGER sent_draft_gone AFTER DELETE ON item_changes
+        BEGIN
+            DELETE FROM event_drafts WHERE sent_step = old.step;
+        END;";
+
 /// Calendars, their events and occurrences, what the user wants of them, and what only this computer keeps about them.
 ///
 /// What the server said is in `event_texts` and `event_left_out`, what the user wants in `item_changes`. The columns of
@@ -48,6 +60,7 @@
 /// - `change_kept` is what the user saw when they wished the change, `change_own` what earlier changes of their own made of it since
 ///   (`seen.rs`).
 /// - What a change is about cannot be deleted while it is there: only an account takes its changes along.
+/// - `event_drafts.sent_step`: it was sent with this step, and only waits for Undo ([`SENT_DRAFTS`]).
 /// - `event_drafts.is_change`: it was to change an event, also when that is gone. Without it, sending would invite everybody
 ///   anew.
 pub(crate) const SCHEMA: &str = "CREATE TABLE calendars (

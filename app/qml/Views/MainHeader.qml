@@ -15,6 +15,7 @@ FocusScope {
     // Whether the folder list shows, for the button's name.
     required property bool foldersShown
     required property var search
+    property string searchPlaceholder: "Search mail and people"
     // Whether there is a reading pane that can be hidden, and whether it shows.
     property bool hasReadingPane: true
     property bool readingShown: true
@@ -142,6 +143,7 @@ FocusScope {
         // Large text makes it no higher than its place.
         height: Math.min(implicitHeight, header.height - 2 * Theme.space4)
         search: header.search
+        placeholder: header.searchPlaceholder
         keys: Session.system === "macos" ? header.commands.keysOf("search") : header.commands.keysOf("search").replace("+", " ")
         resultsStart: header.resultsStart
         onResultsRequested: header.resultsRequested()

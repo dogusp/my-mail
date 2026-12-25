@@ -152,6 +152,11 @@ impl AddressBook {
         self.contacts.len()
     }
 
+    /// Whether there is one with this id.
+    pub(crate) fn has(&self, id: &str) -> bool {
+        self.contacts.contains_key(id)
+    }
+
     /// A property as it is at the server, one Graph never shows too.
     pub(crate) fn property(&self, id: &str, name: &str) -> Value {
         let contact = &self.contacts[id];

@@ -25,21 +25,20 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use url::Url;
 
-use super::card::card;
 use super::clock::{Clock, Now};
 use super::days::{self, Here, Item, Span};
 use super::view::{
-    AccountTrouble, Agenda, AgendaCommand, AgendaEvent, AsOf, Card, CardContent, EventDetails,
-    EventKey, Known, LinkText, RepeatPattern, Repeats, Trouble,
+    AccountTrouble, Agenda, AgendaCommand, AgendaEvent, EventDetails, EventKey, Known, LinkText,
+    RepeatPattern, Repeats, Trouble,
 };
 use super::{Input, Parts, join, map};
+use crate::Event;
 use crate::accounts::ParentWindow;
 use crate::accounts::tokens::Mailboxes;
 use crate::event::EventSink;
 use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
 use crate::reading::Desktop;
-use crate::{Event, Settings};
 
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
@@ -136,7 +135,6 @@ pub(super) struct Hub<M, D, C> {
     clients: Clients<M>,
     mailboxes: watch::Receiver<Mailboxes<M>>,
     network: watch::Receiver<Connectivity>,
-    settings: watch::Receiver<Settings>,
     desktop: Arc<D>,
     clock: C,
     events: EventSink,
@@ -150,7 +148,6 @@ pub(super) struct Hub<M, D, C> {
     shown: bool,
     open: Option<EventKey>,
     told_agenda: Option<Agenda>,
-    told_card: Option<Card>,
     told_details: Option<EventDetails>,
     told_minute: Option<i64>,
     seen: Now,
@@ -164,7 +161,6 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             clients: parts.clients,
             mailboxes: parts.mailboxes,
             network: parts.network,
-            settings: parts.settings,
             desktop: Arc::new(parts.desktop),
             clock: parts.clock,
             events: parts.events,
@@ -177,7 +173,6 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             shown: false,
             open: None,
             told_agenda: None,
-            told_card: None,
             told_details: None,
             told_minute: None,
             seen,
@@ -204,7 +199,6 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                 },
                 Ok(()) = self.mailboxes.changed() => self.follow_accounts().await,
                 Ok(()) = self.network.changed() => self.network_changed(),
-                Ok(()) = self.settings.changed() => {}
                 Some(done) = self.work.join_next(), if !self.work.is_empty() => {
                     if let Ok(done) = done {
                         self.done(done).await;
@@ -517,7 +511,6 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         match command {
             AgendaCommand::Query => {
                 self.told_agenda = None;
-                self.told_card = None;
                 self.told_details = None;
             }
             AgendaCommand::Show { shown } => {
@@ -672,28 +665,10 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             meetings_today: found.meetings_today,
             upcoming: found.upcoming,
         };
-        let (content, mut counted) = if shows && self.settings.borrow().next_meeting {
-            card(items, here)
-        } else {
-            (CardContent::Hidden, None)
-        };
-        let card = Card {
-            as_of: match known {
-                Known::AsOf { read_at, offline } if content != CardContent::Hidden => {
-                    Some(AsOf { read_at, offline })
-                }
-                _ => None,
-            },
-            content,
-        };
-        let mut change = days::next_change(items, counted.take(), here);
+        let mut change = days::next_change(items, None, here);
         if self.told_agenda.as_ref() != Some(&agenda) {
             self.emit(AgendaEvent::Agenda(agenda.clone()));
             self.told_agenda = Some(agenda);
-        }
-        if self.told_card.as_ref() != Some(&card) {
-            self.emit(AgendaEvent::Card(card.clone()));
-            self.told_card = Some(card);
         }
         if let Some(span) = self.tell_details(here) {
             change = change.min(days::next_change(&[], [span], here));

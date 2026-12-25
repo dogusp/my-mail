@@ -591,6 +591,16 @@ fn groups() {
     );
 }
 
+/// The name of a card is text; in a group some write it escaped too.
+#[test]
+fn a_member_is_known_by_a_name_with_a_comma() {
+    let person = card(r"UID:a\,b");
+    for member in ["urn:uuid:a,b", r"urn:uuid:a\,b", r"a\,b"] {
+        let group = card(&format!("X-ADDRESSBOOKSERVER-MEMBER:{member}"));
+        assert_eq!(group.members(), [Member::Card(person.uid())], "{member}");
+    }
+}
+
 #[test]
 fn something_to_show_is_always_found() {
     let shown = |lines: &str| card(lines).display_name();

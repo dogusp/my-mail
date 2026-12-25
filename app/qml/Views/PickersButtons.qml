@@ -20,6 +20,8 @@ Flow {
         id: act
 
         objectName: "pickerAct"
+        // Nothing to do yet: only the way out.
+        visible: text.length > 0
         size: Button.Small
         variant: Button.Primary
         text: foot.actionText
@@ -34,7 +36,7 @@ Flow {
         objectName: "pickerCancel"
         size: Button.Small
         text: "Cancel"
-        KeyNavigation.tab: act
+        KeyNavigation.tab: act.visible ? act : null
         onClicked: foot.cancelled()
     }
 }

@@ -1,9 +1,9 @@
-//! Keeps the index of the stored mail current: beside everything else, a piece at a time, whenever
+//! Keeps the index of the stored mail and of the events current: beside everything else, a piece at a time, whenever
 //! something was written, and tidies it when nothing is.
 
 use std::time::Duration;
 
-use my_mail_store::{Store, StoreError};
+use my_mail_store::{OpenedTexts, Store, StoreError};
 use tokio::sync::watch;
 
 /// How the indexer spends its time.
@@ -29,7 +29,7 @@ impl Default for Pace {
 }
 
 /// Runs until the store is closed.
-pub(super) async fn run(store: Store, pace: Pace) {
+pub(crate) async fn run(store: Store, pace: Pace) {
     let mut written = store.written();
     // Only at the start: what falls out later was never in it.
     let mut look_for_missing = true;
@@ -63,11 +63,23 @@ pub(super) async fn run(store: Store, pace: Pace) {
                 },
             }
         } else {
-            written.changed().await
+            let changed = written.changed().await;
+            // Where words of encrypted mail are in the index, those of what was deleted leave its file too, whether anything is indexed
+            // after it or not.
+            tidy = keeps_words(&store).await;
+            changed
         };
         if changed.is_err() {
             return;
         }
+    }
+}
+
+async fn keeps_words(store: &Store) -> bool {
+    match store.opened_texts().await {
+        Ok(state) => state != OpenedTexts::NotKept,
+        // It is no reason to do less.
+        Err(_) => true,
     }
 }
 
@@ -81,15 +93,19 @@ async fn catch_up(store: &Store, pace: Pace, missing: &mut bool) -> Result<bool,
         *missing = false;
     }
     let mut any = false;
-    while store.waiting_to_be_indexed().await? > 0 {
+    loop {
+        // Events have a queue of their own, and what is left of calendars that went away has none.
+        any |= store.waiting_to_be_indexed().await? > 0 || store.events_to_be_indexed().await? > 0;
+        if !store.index_waiting().await? {
+            return Ok(any);
+        }
         any = true;
-        store.index_waiting().await?;
         tokio::time::sleep(pace.between).await;
     }
-    Ok(any)
 }
 
-/// Tidies until there is nothing left to do, or something else is written; whether it is done.
+/// Tidies until there is nothing left to do, or something else is written; whether it is done. Where words of encrypted mail are in the index,
+/// it is done only when those of what was deleted are out of the database's log too, which has the pages from before.
 async fn tidy_up(
     store: &Store,
     pace: Pace,
@@ -98,7 +114,11 @@ async fn tidy_up(
     loop {
         let more = store.tidy_index().await?;
         if !more {
-            return Ok(true);
+            return if keeps_words(store).await {
+                store.empty_log().await
+            } else {
+                Ok(true)
+            };
         }
         written.mark_unchanged();
         tokio::time::sleep(pace.between).await;
@@ -176,6 +196,92 @@ mod tests {
             .execute_batch("ALTER TABLE away RENAME TO search_prints;")
             .unwrap();
         is_indexed(&store).await;
+        indexer.abort();
+    }
+
+    /// Whether the end of the word stands in a page of the index.
+    fn has_word(directory: &Path) -> bool {
+        let database = rusqlite::Connection::open(directory.join("mail.db")).unwrap();
+        database.busy_timeout(Duration::from_secs(10)).unwrap();
+        database
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM search_index_data WHERE instr(block, CAST('ebrafinch' AS BLOB)) > 0)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Whether the end of the word stands anywhere in the database's file or its log.
+    fn is_on_disk(directory: &Path) -> bool {
+        ["mail.db", "mail.db-wal"].iter().any(|name| {
+            let bytes = std::fs::read(directory.join(name)).unwrap_or_default();
+            bytes.windows(9).any(|here| here == b"ebrafinch")
+        })
+    }
+
+    /// FTS5 only marks what is deleted: where words of encrypted mail were, it is worked through although nothing is indexed after it. And the
+    /// log has the pages from before until it is emptied.
+    #[tokio::test]
+    async fn the_words_of_an_account_that_left_leave_the_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        store.keep_opened_texts().await.unwrap();
+        let account = add_account(&store, 1).await;
+        let inbox = add_folder(&store, account, "Inbox").await;
+        let indexer = tokio::spawn(run(store.clone(), QUICK));
+        write(&store, inbox, vec![mail("a", 0, "The zebrafinch")]).await;
+        is_indexed(&store).await;
+        // Long enough to be idle and tidy.
+        tokio::time::sleep(QUICK.idle * 5).await;
+        assert!(has_word(directory.path()));
+        store.remove_account(account).await.unwrap();
+        let mut waited = 0;
+        while has_word(directory.path()) {
+            waited += 1;
+            assert!(waited < 2_000, "the word stays");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut waited = 0;
+        while is_on_disk(directory.path()) {
+            waited += 1;
+            assert!(waited < 2_000, "the word stays in the log");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        indexer.abort();
+    }
+
+    /// Somebody else reads from the log just then: it is emptied when they are done, although nothing is written after that.
+    #[tokio::test]
+    async fn a_log_that_is_in_use_is_emptied_later() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        store.keep_opened_texts().await.unwrap();
+        let account = add_account(&store, 1).await;
+        let inbox = add_folder(&store, account, "Inbox").await;
+        write(&store, inbox, vec![mail("a", 0, "The zebrafinch")]).await;
+        while store.index_waiting().await.unwrap() {}
+        let other = rusqlite::Connection::open(directory.path().join("mail.db")).unwrap();
+        let reads = "BEGIN; SELECT count(*) FROM messages;";
+        other.execute_batch(reads).unwrap();
+        store.remove_account(account).await.unwrap();
+        let indexer = tokio::spawn(run(store.clone(), QUICK));
+        let mut waited = 0;
+        while store.tidy_index().await.unwrap() || store.waiting_to_be_indexed().await.unwrap() > 0
+        {
+            waited += 1;
+            assert!(waited < 2_000, "it is never tidy");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!store.empty_log().await.unwrap(), "it is in use");
+        assert!(is_on_disk(directory.path()));
+        other.execute_batch("COMMIT").unwrap();
+        let mut waited = 0;
+        while is_on_disk(directory.path()) {
+            waited += 1;
+            assert!(waited < 2_000, "the word stays in the log");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         indexer.abort();
     }
 }

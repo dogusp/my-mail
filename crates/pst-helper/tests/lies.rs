@@ -377,3 +377,15 @@ fn a_full_disk_is_not_the_fault_of_the_file() {
         read(&mut pst, 1).await.unwrap();
     });
 }
+
+#[test]
+fn an_item_that_is_said_to_be_a_message_is_none() {
+    within(20, || async {
+        let mut pst = liar("").await.unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let error = pst.write_item(MessageId::from_number(1), &mut out).await;
+        assert!(matches!(error, Err(Error::Stopped(_))), "{error:?}");
+        // The next question goes to another process.
+        read(&mut pst, 1).await.unwrap();
+    });
+}

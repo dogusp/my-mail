@@ -1,7 +1,8 @@
 import QtQml
 
 // A stand-in for the core's `SearchDates` (ARCHITECTURE §9.10) in the QML tests: the two days to search
-// between, on Tuesday 15 December 2026. Only days that are over, and today, can be chosen.
+// between, on Tuesday 15 December 2026. Only days that are over, and today, can be chosen; among the events
+// a year back and ahead.
 QtObject {
     id: times
 
@@ -19,6 +20,9 @@ QtObject {
 
     signal finished()
 
+    // For the search among the events.
+    property bool amongEvents: false
+    readonly property var until: amongEvents ? new Date(2027, 11, 15) : today
     property var first: null
     property var last: null
     property var calls: []
@@ -60,10 +64,10 @@ QtObject {
             const day = plus(first, at)
             cells.push({ date: iso(day), label: String(day.getDate()), spoken: spokenDay(day),
                          today: iso(day) === iso(today), outside: day.getMonth() !== month.getMonth(),
-                         available: day <= today })
+                         available: day <= until })
         }
         days = cells
-        canGoForward = new Date(month.getFullYear(), month.getMonth() + 1, 1) <= today
+        canGoForward = new Date(month.getFullYear(), month.getMonth() + 1, 1) <= until
     }
 
     function pick(day: var) {
@@ -79,6 +83,15 @@ QtObject {
 
     function open() {
         record("open")
+        amongEvents = false
+        begin()
+    }
+    function openForEvents() {
+        record("openForEvents")
+        amongEvents = true
+        begin()
+    }
+    function begin() {
         first = null
         last = null
         firstText = "From"
@@ -114,7 +127,7 @@ QtObject {
     }
     function moveDate(days: int) {
         const day = plus(parse(date), days)
-        pick(day > today ? today : day)
+        pick(day > until ? until : day)
     }
     function moveInWeek(toEnd: bool) {
         const day = parse(date)
@@ -125,7 +138,7 @@ QtObject {
         const day = parse(date)
         const end = new Date(day.getFullYear(), day.getMonth() + step + 1, 0).getDate()
         const moved = new Date(day.getFullYear(), day.getMonth() + step, Math.min(day.getDate(), end))
-        pick(moved > today ? today : moved)
+        pick(moved > until ? until : moved)
     }
     function takeDay() {
         record("takeDay")

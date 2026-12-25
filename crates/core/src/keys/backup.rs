@@ -292,12 +292,17 @@ mod tests {
             format!(".my-mail-{id}.part"),
             format!("{REST_BEGINS}notes{REST_ENDS}"),
             format!("{REST_BEGINS}{}{REST_ENDS}", id.replace('-', "")),
-            format!("{REST_BEGINS}{}{REST_ENDS}", id.to_uppercase()),
             format!("{rest}.bak"),
             "photos.part".to_owned(),
         ];
         for name in others.iter().chain([&rest]) {
             fs::write(place(name), "x").unwrap();
+        }
+        // my-mail writes the number in small letters only. Where names don't differ by them, this is the rest itself.
+        let in_capitals = format!("{REST_BEGINS}{}{REST_ENDS}", id.to_uppercase());
+        if !place(&in_capitals).exists() {
+            fs::write(place(&in_capitals), "x").unwrap();
+            others.push(in_capitals);
         }
         let named_so = format!("{REST_BEGINS}1{}{REST_ENDS}", &id[1..]);
         fs::create_dir(place(&named_so)).unwrap();

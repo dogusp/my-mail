@@ -4,7 +4,7 @@
 //! What it says is a sign to look and never the news. Nothing depends on it: the regular looks go on, and a server that says
 //! nothing, or a line that is missed, only costs time.
 //!
-//! **The Inbox is listened to, after each look at it.** A look that went well is also what ends the wait after an error, so
+//! **The Inbox is listened to, after each look at it**, or at the whole mailbox where that is read as one. A look that went well is also what ends the wait after an error, so
 //! nothing is tried here while the account is offline, paused, or waits for the user; there is no back-off of its own.
 
 use std::time::Duration;

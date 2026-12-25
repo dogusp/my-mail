@@ -15,6 +15,7 @@ Instantiator {
     property var tools: null
     property var compose: null
     property var partsOf: null
+    property var personCard: null
     required property Component htmlView
 
     signal signaturesRequested()
@@ -40,6 +41,7 @@ Instantiator {
         commands: windows.commands
         tools: windows.tools
         partsOf: windows.partsOf
+        personCard: windows.personCard
         htmlView: windows.htmlView
         visible: true
         onActiveChanged: {

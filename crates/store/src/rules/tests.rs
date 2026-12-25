@@ -172,7 +172,10 @@ impl Bench {
     fn arrives(&mut self, message: RemoteMessage) {
         let inbox = self.inbox;
         let internet = InternetId::new(&format!("<{}@example.com>", message.subject.as_str()));
-        self.page(inbox, vec![MessageChange::UpsertNamed(message, internet)]);
+        self.page(
+            inbox,
+            vec![MessageChange::UpsertNamed(message, internet.into())],
+        );
     }
 
     fn waiting(&mut self) -> Vec<String> {
@@ -701,6 +704,58 @@ fn at_google_a_rule_that_is_off_is_not_there() {
         (vec!["Boats".to_owned()], None)
     );
     assert_eq!(bench.db(|db| waiting(db, &account.to_string())), 0);
+}
+
+/// Google knows a label by its id: the filter says the same when the label gets another name, and the rule here says the new one.
+#[test]
+fn a_rule_at_google_calls_its_label_as_google_does() {
+    let mut bench = Bench::at("gmail");
+    let labelled = |id: &str, name: &str| {
+        let mut rule = there(id, "", "rowing", "travel");
+        let given = RuleAction::Categorise(vec![name.to_owned()]);
+        rule.rule.actions.insert(0, given);
+        // What it says is said by the label's id.
+        rule.said = "rowing to label 1".to_owned();
+        rule
+    };
+    let label = |bench: &mut Bench| match &bench.list()[0].rule.actions[..] {
+        [RuleAction::Categorise(names), RuleAction::MoveTo(_)] => names.clone(),
+        other => panic!("{other:?}"),
+    };
+    // One that was kept before the label had a name here.
+    let mut nameless = labelled("f1", "");
+    nameless.rule.actions.remove(0);
+    assert!(bench.listed(&[nameless]));
+    let id = bench.list()[0].id;
+    assert!(bench.listed(&[labelled("f1", "Boats")]));
+    assert_eq!(label(&mut bench), ["Boats"]);
+    assert!(bench.listed(&[labelled("f1", "Rowing")]));
+    assert_eq!(label(&mut bench), ["Rowing"]);
+    assert_eq!(bench.list()[0].id, id);
+    // The same in other letters is no news, and what is there already neither.
+    let version = bench.list()[0].version;
+    assert!(!bench.listed(&[labelled("f1", "ROWING")]));
+    // One that is gone has no name any more: ours stays, and it is told.
+    let mut gone = labelled("f1", "");
+    gone.rule.actions.remove(0);
+    gone.is_broken = true;
+    gone.is_folder_gone = true;
+    assert!(bench.listed(&[gone]));
+    assert_eq!(label(&mut bench), ["Rowing"]);
+    let kept = bench.list().remove(0);
+    assert_eq!(kept.problem, Some(RuleProblem::FolderGone));
+    assert_eq!(kept.version, version);
+
+    // What the user wants of it and Google has not heard of yet is not written over.
+    let mut bench = Bench::at("gmail");
+    bench.listed(&[labelled("f1", "Boats")]);
+    let (account, id) = (bench.account, bench.list()[0].id);
+    let mut wanted = bench.list()[0].rule.clone();
+    wanted.tests = words("ferry");
+    bench.db(|db| save(db, account, Some(id), true, wanted, at(NOW)));
+    bench.listed(&[labelled("f1", "Rowing")]);
+    assert_eq!(bench.list()[0].rule.tests, words("ferry"));
+    assert_eq!(label(&mut bench), ["Boats"]);
 }
 
 /// The server's answer to a deletion comes after the user took the wish back.

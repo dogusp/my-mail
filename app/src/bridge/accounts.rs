@@ -17,6 +17,8 @@ use my_mail_core::{AccountAction, AccountId, AccountSummary, Command, Event};
 
 use super::accounts_view::{Answered, Moves, Removal, Row, Step, apply, move_row, moved, plan};
 use super::hub;
+use super::import_text::stops_with_account;
+use super::mail_files::{being_saved, unfinished};
 use super::sign_in::send;
 use crate::context;
 use crate::dispatch::Delivery;
@@ -234,7 +236,11 @@ impl qobject::Accounts {
                 self.announcement(QString::from(&moved(account, *position, *count)));
             }
             Event::Removal(facts) => {
-                let answered = self.as_mut().rust_mut().removal.told(facts);
+                let stops = stops_with_account(
+                    &unfinished(facts.account.id),
+                    &being_saved(facts.account.id),
+                );
+                let answered = self.as_mut().rust_mut().removal.told(facts, &stops);
                 match answered {
                     Answered::Nothing => {}
                     Answered::Remove(account) => self.remove_account(account),

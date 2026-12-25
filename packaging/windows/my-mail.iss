@@ -14,6 +14,8 @@
 #define Site "https://github.com/dogusp/my-mail"
 ; What a link is opened by: a class of our own, which the list of default programs names.
 #define LinkClass "my-mail.Url.mailto"
+; The same for a message that is a file.
+#define FileClass "my-mail.File.eml"
 
 [Setup]
 AppId={#Id}
@@ -68,6 +70,12 @@ Root: HKCU; Subkey: "Software\{#Name}\Capabilities"; ValueType: string; ValueNam
 Root: HKCU; Subkey: "Software\{#Name}\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Mail and calendar"
 Root: HKCU; Subkey: "Software\{#Name}\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#Name}.exe,0"
 Root: HKCU; Subkey: "Software\{#Name}\Capabilities\UrlAssociations"; ValueType: string; ValueName: "mailto"; ValueData: "{#LinkClass}"
+; And for messages that are files: one of the programs under "Open with".
+Root: HKCU; Subkey: "Software\Classes\{#FileClass}"; ValueType: string; ValueData: "Mail message"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#FileClass}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#Name}.exe,0"
+Root: HKCU; Subkey: "Software\Classes\{#FileClass}\shell\open\command"; ValueType: string; ValueData: """{app}\{#Name}.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.eml\OpenWithProgids"; ValueType: string; ValueName: "{#FileClass}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\{#Name}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".eml"; ValueData: "{#FileClass}"
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#Name}"; ValueData: "Software\{#Name}\Capabilities"; Flags: uninsdeletevalue
 
 [Run]

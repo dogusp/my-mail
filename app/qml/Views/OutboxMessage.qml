@@ -17,7 +17,10 @@ Item {
     signal leaveRequested()
 
     function focusPane(reason: int) {
-        edit.forceActiveFocus(reason)
+        if (edit.visible)
+            edit.forceActiveFocus(reason)
+        else
+            remove.takeKeys(reason)
     }
 
     // Back to the list, as in the reading pane.
@@ -58,12 +61,15 @@ Item {
             id: edit
 
             objectName: "outboxEdit"
+            visible: root.outbox.canEdit
             iconName: "pencil"
             text: "Edit"
             shortcut: "Enter"
             onClicked: root.outbox.act("edit")
         }
         ToolbarButton {
+            id: remove
+
             objectName: "outboxDelete"
             iconName: "delete"
             text: "Delete"
@@ -275,6 +281,16 @@ Item {
                         radius: Theme.radiusProgress
                         value: root.outbox.progress
                         name: "Uploading"
+                    }
+
+                    UnlockForm {
+                        objectName: "outboxUnlock"
+                        visible: root.outbox.asksPassphrase
+                        width: Math.min(parent.width, Theme.scaled(Theme.keyDialogWidth))
+                        piece: root.outbox.passphrasePiece
+                        problem: root.outbox.passphraseProblem
+                        busy: root.outbox.unlocking
+                        onUnlockRequested: (passphrase, kept) => root.outbox.unlock(passphrase, kept)
                     }
 
                     Flow {

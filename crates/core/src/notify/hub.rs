@@ -2,17 +2,18 @@
 
 use std::time::Duration;
 
-use my_mail_model::{AccountId, FolderId, FolderRole, MailAction, MessageId, MessageSummary};
+use my_mail_model::{AccountId, Day, FolderId, FolderRole, MailAction, MessageId, MessageSummary};
 use my_mail_store::StoreError;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::decide::{Looking, deserves, still_new};
 use super::desk::{Button, Desk, Note, Reaction};
-use super::text::{self, News, Text};
+use super::text::{self, News, Text, Writes};
 use super::view::{Activation, NotifyCommand, NotifyEvent};
 use super::{Input, Parts};
-use crate::{Event, NotificationContent, agenda, calendar};
+use crate::calendar::{CalendarCommand, Key, Note as Reminder, RemindAct, Ringing, SnoozeBy};
+use crate::{Event, NotificationContent, ParentWindow, agenda, calendar, contacts};
 
 /// The most notifications of new mail kept in mind. Beyond it the oldest stay on the desktop until
 /// the user takes them away.
@@ -45,6 +46,11 @@ pub(super) struct Hub {
     unsent: u32,
     /// The notification about unsent mail.
     unsent_shown: Option<u64>,
+    /// The notifications of reminders, by their events.
+    reminders: Vec<(u64, Key, Day)>,
+    /// The one notification for all reminders that have none of their own.
+    more_shown: Option<u64>,
+    writes: Writes,
     keys: u64,
 }
 
@@ -61,12 +67,16 @@ impl Hub {
             shown: Vec::new(),
             unsent: 0,
             unsent_shown: None,
+            reminders: Vec::new(),
+            more_shown: None,
+            writes: Writes::default(),
             keys: 0,
         }
     }
 
     /// Runs until it is told to shut down, or nobody can tell it anything any more.
     pub(super) async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
+        let mut reminders = self.parts.reminders.take();
         loop {
             let (tell_at, look_at) = (self.tell_at.map(|(at, _)| at), self.look_at);
             tokio::select! {
@@ -88,6 +98,7 @@ impl Hub {
                     }
                     None => return,
                 },
+                Some(reminder) = next(&mut reminders) => self.remind(reminder).await,
                 reaction = self.desk.reaction() => self.react(reaction).await,
                 () = until(look_at), if look_at.is_some() => self.look().await,
                 () = until(tell_at), if tell_at.is_some() => self.tell().await,
@@ -105,6 +116,18 @@ impl Hub {
                 if active && let Some(calendar) = &self.parts.calendar {
                     let _ = calendar.send(calendar::Input::Looked);
                 }
+                if active && let Some(contacts) = &self.parts.contacts {
+                    let _ = contacts.send(contacts::Input::Looked);
+                }
+            }
+            NotifyCommand::Clock {
+                twelve_hours,
+                month_first,
+            } => {
+                self.writes = Writes {
+                    twelve_hours,
+                    month_first,
+                };
             }
             NotifyCommand::Unsent { count } => {
                 let grew = count > self.unsent;
@@ -127,6 +150,103 @@ impl Hub {
         if let Some(key) = self.unsent_shown.take() {
             self.desk.withdraw(key).await;
         }
+    }
+
+    // ----- Reminders -----
+
+    async fn remind(&mut self, reminder: Reminder) {
+        match reminder {
+            Reminder::Rings(event) => self.ring(*event).await,
+            Reminder::Over(key) => {
+                let shown = std::mem::take(&mut self.reminders);
+                for (note, about, day) in shown {
+                    if about == key {
+                        self.desk.withdraw(note).await;
+                    } else {
+                        self.reminders.push((note, about, day));
+                    }
+                }
+            }
+            Reminder::Fewer(count) => {
+                // The user may have put it away, or the desktop never showed it.
+                if let Some(key) = self.more_shown {
+                    let note = more_reminders(key, count, true);
+                    if !self.desk.show(&note).await {
+                        self.withdraw_more().await;
+                    }
+                }
+            }
+            Reminder::More(count) => {
+                self.withdraw_more().await;
+                if count > 0 {
+                    self.keys += 1;
+                    let note = more_reminders(self.keys, count, false);
+                    self.more_shown = self.desk.show(&note).await.then_some(note.key);
+                }
+            }
+        }
+    }
+
+    async fn withdraw_more(&mut self) {
+        if let Some(key) = self.more_shown.take() {
+            self.desk.withdraw(key).await;
+        }
+    }
+
+    /// Shows a reminder, whether the window is in front or not: whoever writes a mail in it looks at no card.
+    async fn ring(&mut self, event: Ringing) {
+        let content = self.parts.settings.borrow().notification_content;
+        let buttons: &'static [Button] = match (content, event.can_join) {
+            (NotificationContent::Everything, true) => {
+                &[Button::Join, Button::Snooze, Button::OpenEvent]
+            }
+            (NotificationContent::Everything, false) => &[Button::Snooze, Button::OpenEvent],
+            // As with mail: a button would say something of it.
+            _ => &[],
+        };
+        let text = text::reminder(&event, content, self.writes);
+        if let Some(note) = self.show(text, buttons, "x-my-mail.reminder").await {
+            self.reminders.push((note, event.key, event.day));
+        }
+    }
+
+    /// The user clicked a reminder or one of its buttons.
+    fn answered(
+        &self,
+        key: Key,
+        day: Day,
+        button: Button,
+        activation: Activation,
+    ) -> Option<NotifyEvent> {
+        let command = match button {
+            Button::Join => CalendarCommand::Join {
+                key,
+                window: ParentWindow::none(),
+            },
+            Button::Snooze => CalendarCommand::Remind {
+                key,
+                act: RemindAct::Snooze(SnoozeBy::FiveMinutes),
+            },
+            _ => {
+                return Some(NotifyEvent::OpenEvent {
+                    key,
+                    day,
+                    activation,
+                });
+            }
+        };
+        if let Some(calendar) = &self.parts.calendar {
+            let _ = calendar.send(calendar::Input::Command(command));
+        }
+        None
+    }
+
+    /// The user clicked the notification for the reminders that have none of their own.
+    fn opened(&self, activation: Activation) -> NotifyEvent {
+        if let Some(calendar) = &self.parts.calendar {
+            let _ = calendar.send(calendar::Input::Command(CalendarCommand::OpenMore));
+        }
+        NotifyEvent::OpenReminders { activation }
     }
 
     // ----- New mail -----
@@ -272,6 +392,7 @@ impl Hub {
             body: text.body,
             buttons,
             category,
+            is_quiet: false,
         };
         self.desk.show(&note).await.then_some(note.key)
     }
@@ -306,19 +427,31 @@ impl Hub {
         match reaction {
             Reaction::Restarted => {
                 self.shown.clear();
+                self.reminders.clear();
+                self.more_shown = None;
                 self.unsent_shown = None;
             }
             Reaction::Dismissed { key } => {
                 self.shown.retain(|shown| shown.key != key);
                 self.unsent_shown = self.unsent_shown.filter(|shown| *shown != key);
+                // They are still on the card.
+                self.reminders.retain(|(shown, ..)| *shown != key);
+                self.more_shown = self.more_shown.filter(|shown| *shown != key);
             }
             Reaction::Pressed { key, button, token } => {
                 let activation = Activation(token);
                 let event = if self.unsent_shown == Some(key) {
                     self.unsent_shown = None;
                     Some(NotifyEvent::ShowOutbox { activation })
+                } else if self.more_shown == Some(key) {
+                    self.more_shown = None;
+                    Some(self.opened(activation))
                 } else if let Some(at) = self.shown.iter().position(|shown| shown.key == key) {
                     pressed(&self.shown.remove(at), button, activation)
+                } else if let Some(at) = self.reminders.iter().position(|(shown, ..)| *shown == key)
+                {
+                    let (_, about, day) = self.reminders.remove(at);
+                    self.answered(about, day, button, activation)
                 } else {
                     None
                 };
@@ -334,10 +467,15 @@ impl Hub {
     /// Nothing answers the buttons once my-mail is gone.
     async fn clear(&mut self) {
         let shown = std::mem::take(&mut self.shown);
+        let reminders = std::mem::take(&mut self.reminders);
         let all = async {
             self.withdraw_unsent().await;
+            self.withdraw_more().await;
             for shown in shown {
                 self.desk.withdraw(shown.key).await;
+            }
+            for (note, ..) in reminders {
+                self.desk.withdraw(note).await;
             }
         };
         if tokio::time::timeout(CLEAR_TIMEOUT, all).await.is_err() {
@@ -396,8 +534,40 @@ fn pressed(shown: &Shown, button: Button, activation: Activation) -> Option<Noti
                 activation,
             })
         }
-        (Button::ShowOutbox, _) => None,
+        (
+            Button::ShowOutbox
+            | Button::Join
+            | Button::Snooze
+            | Button::OpenEvent
+            | Button::OpenReminders,
+            _,
+        ) => None,
     }
+}
+
+/// The one notification of the reminders that have none of their own. Its button says nothing of any event.
+fn more_reminders(key: u64, count: usize, is_quiet: bool) -> Note {
+    let text = text::more_reminders(count);
+    Note {
+        key,
+        title: text.title,
+        body: text.body,
+        buttons: &[Button::OpenReminders],
+        category: "x-my-mail.reminder",
+        is_quiet,
+    }
+}
+
+/// The next reminder. Waits for ever where there are none.
+async fn next(reminders: &mut Option<mpsc::UnboundedReceiver<Reminder>>) -> Option<Reminder> {
+    let Some(told) = reminders else {
+        return std::future::pending().await;
+    };
+    let reminder = told.recv().await;
+    if reminder.is_none() {
+        *reminders = None;
+    }
+    reminder
 }
 
 /// Waits until `time`; the caller asks only when there is one.

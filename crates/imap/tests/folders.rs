@@ -180,3 +180,27 @@ async fn a_folder_made_without_an_answer_is_unknown() {
     assert_eq!(error.kind(), ErrorKind::OutcomeUnknown);
     assert!(fake.state().folders.contains_key("New"));
 }
+
+#[tokio::test]
+async fn the_server_says_whether_the_top_is_in_the_inbox() {
+    for (namespace, is_inside) in [
+        (r#"(("" "/")) NIL NIL"#, false),
+        (r#"(("INBOX/" "/")) NIL (("" "/"))"#, true),
+        (r#"(("inbox." ".")) NIL NIL"#, true),
+        (r#"(("INBOX" NIL)) NIL NIL"#, false),
+        (r#"(("Mail/" "/")) NIL NIL"#, false),
+        (r#"(("INBOX/Mail/" "/")) NIL NIL"#, false),
+        ("NIL NIL NIL", false),
+    ] {
+        let fake = Fake::new(EVERYTHING);
+        namespace.clone_into(&mut fake.state().namespace);
+        let mut connection = fake.connect().await;
+        assert_eq!(
+            connection.is_top_in_inbox().await.unwrap(),
+            is_inside,
+            "{namespace}"
+        );
+    }
+    let mut connection = Fake::new("IMAP4rev1 AUTH=PLAIN").connect().await;
+    assert!(!connection.is_top_in_inbox().await.unwrap());
+}

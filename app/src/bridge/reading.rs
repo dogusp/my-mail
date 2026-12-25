@@ -3,7 +3,7 @@
 //! the rows Qt sees and changes them range by range, never all at once.
 
 use core::pin::Pin;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::hash::{BuildHasher as _, RandomState};
 use std::rc::Rc;
 use std::sync::Once;
@@ -16,22 +16,29 @@ use cxx_qt_lib::{
     QStringList, QVariant, QVector,
 };
 use my_mail_core::commands::CommandId;
+use my_mail_core::keys::KeysEvent;
 use my_mail_core::{
     ActionCommand, Command, Event, InvitationAnswer, MailAction, MailCommand, MailEvent, MarkRead,
-    MessageId, PaneId, ReadingCommand, ReadingTarget, Timestamp,
+    MessageId, PaneId, ReadingCommand, ReadingTarget, Timestamp, TypedPassword,
 };
 
 use super::acting;
+use super::calendar;
+use super::compose;
 use super::desktop::ffi::{copy_to_clipboard, follow_screen_reader, screen_reader_active};
 use super::desktop::parent_window;
 use super::hub;
 use super::meeting_proposal_view::Proposal;
+use super::people_keys_view::KeyHelp;
+use super::protection_text::{Button, FrameFace, NoticeFace, Protected};
 use super::reading_aloud::{ReadingAloud, Renewal, Wanted};
 use super::reading_part::qobject::{QAbstractListModel, ReadingPart, new_reading_part};
+use super::reading_text::is_a_file;
 use super::reading_view::{
     Edit, Effect, Face, Gist, PARTS, ReadingView, Row, Selection, edits, gist,
 };
 use super::sign_in::send;
+use super::values::{list, object, text as text_value};
 use super::when::Calendar;
 use crate::context;
 use crate::dispatch::Delivery;
@@ -81,6 +88,8 @@ pub mod qobject {
         #[qproperty(bool, unread, READ, NOTIFY)]
         #[qproperty(bool, flagged, READ, NOTIFY)]
         #[qproperty(bool, only_on_server, READ, NOTIFY)]
+        #[qproperty(QString, file_name, READ, CONSTANT)]
+        #[qproperty(QString, file_text, READ, CONSTANT)]
         #[qproperty(f64, zoom, READ, NOTIFY)]
         #[qproperty(QStringList, allowed_senders, READ, NOTIFY)]
         #[qproperty(bool, read_aloud, READ, NOTIFY)]
@@ -97,6 +106,25 @@ pub mod qobject {
         /// Turns a long conversation round: the oldest at the top, or the newest again.
         #[qinvokable]
         fn turn_round(self: Pin<&mut Reading>);
+
+        /// A button of what is said of a signature or of encryption (`protection`): of the message, or of one of its parts
+        /// (`part`, empty for the message).
+        #[qinvokable]
+        fn act_on_protection(self: Pin<&mut Reading>, row: i32, part: &QString, action: &QString);
+
+        /// Unlocks the key it asks for, for my-mail's whole run or as the setting has it. The words are wiped.
+        #[qinvokable]
+        fn unlock_key(
+            self: Pin<&mut Reading>,
+            row: i32,
+            part: &QString,
+            passphrase: &QString,
+            kept: bool,
+        );
+
+        /// Tries one of the keys a message may be for.
+        #[qinvokable]
+        fn try_key(self: Pin<&mut Reading>, row: i32, part: &QString, choice: i32);
 
         /// Asks for the body again.
         #[qinvokable]
@@ -117,6 +145,10 @@ pub mod qobject {
         /// Puts the address of a row of Details on the clipboard.
         #[qinvokable]
         fn copy_address(self: Pin<&mut Reading>, row: i32, person: i32);
+
+        /// The account of a message, for the small card of somebody in it.
+        #[qinvokable]
+        fn account_of(self: &Reading, row: i32) -> QString;
 
         /// Puts the technical text of an error on the clipboard.
         #[qinvokable]
@@ -146,9 +178,29 @@ pub mod qobject {
         #[qinvokable]
         fn propose_time(self: Pin<&mut Reading>, row: i32);
 
+        /// Sends the mail with the answer once more, which was not sent.
+        #[qinvokable]
+        fn send_answer_again(self: Pin<&mut Reading>, row: i32);
+
+        /// The answer of the user to `answerAsked`: the mail goes readable, or nothing is sent.
+        #[qinvokable]
+        fn settle_answer(self: Pin<&mut Reading>, goes: bool);
+
         /// Takes a cancelled meeting out of the calendar.
         #[qinvokable]
         fn remove_from_calendar(self: Pin<&mut Reading>, row: i32);
+
+        /// Does with the calendar what the card's own button says.
+        #[qinvokable]
+        fn take_into_calendar(self: Pin<&mut Reading>, row: i32);
+
+        /// Writes the answer into the calendar once more, which didn't take it.
+        #[qinvokable]
+        fn try_calendar_again(self: Pin<&mut Reading>, row: i32);
+
+        /// Shows the meeting where the calendar has it.
+        #[qinvokable]
+        fn show_in_calendar(self: Pin<&mut Reading>, row: i32);
 
         /// Opens a link of the message, or asks first.
         #[qinvokable]
@@ -178,6 +230,21 @@ pub mod qobject {
         /// Bring `row` on screen; -1: something else is shown, from its top.
         #[qsignal]
         fn reveal_requested(self: Pin<&mut Reading>, row: i32);
+
+        /// Something of the main window is wanted for a key: `settings`, `find` (for this person) or `bring-in`. Only the
+        /// reading pane's object says it, for the messages in windows of their own too.
+        #[qsignal]
+        fn key_help_requested(
+            self: Pin<&mut Reading>,
+            what: QString,
+            address: QString,
+            name: QString,
+        );
+
+        /// An answer to an invitation given here would go readable to people the user always encrypts to: `words` say so. It waits for
+        /// `settleAnswer`, which can ask about the next one at once.
+        #[qsignal]
+        fn answer_asked(self: Pin<&mut Reading>, words: QString);
 
         /// Words for screen readers.
         #[qsignal]
@@ -253,7 +320,7 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 26] = [
+const ROLES: [&str; 29] = [
     "moreText",
     "heading",
     "open",
@@ -275,6 +342,9 @@ const ROLES: [&str; 26] = [
     "errorReason",
     "errorDetails",
     "picturesMissing",
+    "picturesNever",
+    "protection",
+    "invitationsText",
     // The lists, in the order of `Row::parts`.
     "people",
     "invitation",
@@ -342,12 +412,17 @@ impl Held {
 
 thread_local! {
     /// What the next `Reading` is for: it is made without arguments, as QML makes the reading pane's.
-    static WINDOW: Cell<Option<(PaneId, MessageId)>> = const { Cell::new(None) };
+    static WINDOW: RefCell<Option<(PaneId, MessageId, Option<String>)>> = const { RefCell::new(None) };
 }
 
-/// The `Reading` of a window of its own, which shows this message and nothing else.
-pub(crate) fn window_reading(pane: PaneId, message: MessageId) -> UniquePtr<qobject::Reading> {
-    WINDOW.set(Some((pane, message)));
+/// The `Reading` of a window of its own, which shows this message and nothing else; `file` is the name of the file it is, when it
+/// is one.
+pub(crate) fn window_reading(
+    pane: PaneId,
+    message: MessageId,
+    file: Option<String>,
+) -> UniquePtr<qobject::Reading> {
+    WINDOW.set(Some((pane, message, file)));
     let reading = qobject::new_reading();
     WINDOW.set(None);
     reading
@@ -375,6 +450,9 @@ pub struct ReadingRust {
     unread: bool,
     flagged: bool,
     only_on_server: bool,
+    /// The name of the file it is, when it is one.
+    file_name: QString,
+    file_text: QString,
     zoom: f64,
     allowed_senders: QStringList,
     /// A screen reader runs.
@@ -404,7 +482,9 @@ fn chance() -> usize {
 
 impl Default for ReadingRust {
     fn default() -> Self {
-        let window = WINDOW.get();
+        let window = WINDOW.take();
+        let file = window.as_ref().and_then(|(.., file)| file.clone());
+        let window = window.map(|(pane, message, _)| (pane, message));
         let view = window.map_or_else(ReadingView::default, |(pane, message)| {
             ReadingView::of_window(pane, message)
         });
@@ -421,6 +501,8 @@ impl Default for ReadingRust {
             unread: false,
             flagged: false,
             only_on_server: false,
+            file_name: QString::from(file.as_deref().unwrap_or_default()),
+            file_text: QString::from(&file.as_deref().map_or_else(String::new, is_a_file)),
             zoom: zoom(),
             allowed_senders: QStringList::default(),
             read_aloud: screen_reader_active(),
@@ -460,7 +542,11 @@ impl cxx_qt::Initialize for qobject::Reading {
         context.dispatcher.attach(Box::new(move |event: &Event| {
             if !matches!(
                 event,
-                Event::Reading(_) | Event::FileChosen { .. } | Event::Mail(MailEvent::Sync(_))
+                Event::Reading(_)
+                    | Event::FileChosen { .. }
+                    | Event::Mail(MailEvent::Sync(_))
+                    | Event::Keys(KeysEvent::Done { .. } | KeysEvent::NotDone { .. })
+                    | Event::Keyring(_)
             ) {
                 return Delivery::Delivered;
             }
@@ -469,6 +555,8 @@ impl cxx_qt::Initialize for qobject::Reading {
                 reading.with(|view| match event {
                     Event::Reading(event) => view.apply(event),
                     Event::FileChosen { request, chosen } => view.chosen(request, chosen),
+                    Event::Keys(event) => view.keys_told(&event),
+                    Event::Keyring(state) => view.keyring_told(state),
                     Event::Mail(MailEvent::Sync(sync)) => {
                         view.synced(sync.account, &sync.status.activity);
                     }
@@ -502,12 +590,109 @@ fn mark_read(target: Option<&ReadingTarget>, message: MessageId) {
     }
 }
 
+/// Asks the main window, whichever window it was pressed in.
+pub(crate) fn key_help(what: &'static str, address: String, name: String) {
+    hub::reading(move |reading| {
+        let (address, name) = (QString::from(&address), QString::from(&name));
+        reading.key_help_requested(QString::from(what), address, name);
+    });
+}
+
 fn marks_read() -> bool {
     hub::settings().mark_read != MarkRead::Never
 }
 
 fn qt_index(index: usize) -> i32 {
     i32::try_from(index).unwrap_or(i32::MAX)
+}
+
+/// What is said of signatures and encryption, for QML. Every list is there always, so that what shows one keeps its place, and
+/// with it the keyboard, while the words change.
+fn protection(shown: &Protected) -> QVariant {
+    let marks = shown.marks.iter().map(|mark| {
+        object([
+            ("icon", text_value(mark.icon)),
+            ("tone", text_value(mark.tone.id())),
+            ("text", text_value(&mark.text)),
+            ("spoken", text_value(&mark.spoken)),
+        ])
+    });
+    let lines = shown.lines.iter().map(|line| {
+        object([
+            ("icon", text_value(line.icon)),
+            ("tone", text_value(line.tone.id())),
+            ("text", text_value(&line.text)),
+            ("actions", list(line.button.iter().map(action))),
+        ])
+    });
+    object([
+        ("marks", list(marks)),
+        ("title", text_value(&shown.title)),
+        ("lines", list(lines)),
+        ("foot", text_value(&shown.foot)),
+        ("links", list(shown.link.iter().map(action))),
+        ("otherSender", text_value(&shown.other_sender)),
+        ("notices", list(shown.notice.iter().map(notice))),
+        ("frames", list(shown.frames.iter().map(frame))),
+    ])
+}
+
+fn action(button: &Button) -> QVariant {
+    object([
+        ("action", text_value(button.act.id())),
+        ("text", text_value(&button.text)),
+        ("tip", text_value(&button.tip)),
+    ])
+}
+
+fn notice(shown: &NoticeFace) -> QVariant {
+    let choices = shown.choices.iter().map(|choice| {
+        object([
+            ("name", text_value(&choice.name)),
+            ("note", text_value(&choice.note)),
+            ("groups", text_value(&choice.groups)),
+        ])
+    });
+    object([
+        ("icon", text_value(shown.icon)),
+        ("tone", text_value(shown.tone.id())),
+        ("title", text_value(&shown.title)),
+        ("text", text_value(&shown.text)),
+        ("asks", QVariant::from(&shown.asks)),
+        ("busy", QVariant::from(&shown.is_busy)),
+        ("piece", text_value(&shown.piece)),
+        ("problem", text_value(&shown.problem)),
+        ("choices", list(choices)),
+        ("chosen", QVariant::from(&qt_index(shown.chosen))),
+        ("actions", list(shown.buttons.iter().map(action))),
+    ])
+}
+
+fn frame(shown: &FrameFace) -> QVariant {
+    let number = |value: usize| QVariant::from(&qt_index(value));
+    let quotes = shown.quotes.iter().map(|quote| {
+        object([
+            ("start", number(quote.start)),
+            ("length", number(quote.length)),
+            ("depth", QVariant::from(&i32::from(quote.depth))),
+        ])
+    });
+    let links = shown.links.iter().map(|link| {
+        object([
+            ("start", number(link.start)),
+            ("length", number(link.length)),
+            ("url", text_value(&link.link.target)),
+        ])
+    });
+    object([
+        ("part", text_value(&shown.part)),
+        ("heading", text_value(shown.heading)),
+        ("text", text_value(&shown.text)),
+        ("quotes", list(quotes)),
+        ("links", list(links)),
+        ("actions", list(shown.button.iter().map(action))),
+        ("notices", list(shown.notice.iter().map(notice))),
+    ])
 }
 
 impl qobject::Reading {
@@ -528,6 +713,13 @@ impl qobject::Reading {
     /// that whoever hears of it sees everything in place.
     fn show(mut self: Pin<&mut Self>) {
         let calendar = Calendar::system(Timestamp::now());
+        let accounts = acting::with(|acting| {
+            let accounts = acting.data.accounts().iter();
+            accounts
+                .map(|one| (acting.data.name(one.id).to_owned(), one.address.clone()))
+                .collect()
+        });
+        self.as_mut().rust_mut().view.set_accounts(accounts);
         let next = self.view.rows(&calendar);
         let before: Vec<Rc<Row>> = self.rows.iter().map(|held| Rc::clone(&held.row)).collect();
         for edit in edits(&before, &next) {
@@ -555,6 +747,7 @@ impl qobject::Reading {
                 pictures_missing = gist.pictures_missing,
                 answer = gist.answer,
                 files = gist.files,
+                marks = gist.marks,
                 "message shown"
             );
             self.as_mut().rust_mut().gist = gist;
@@ -574,8 +767,37 @@ impl qobject::Reading {
                 Effect::Gone => {}
                 Effect::Announce(text) => self.as_mut().announcement(QString::from(&text)),
                 Effect::Tell(notice) => hub::tell(notice),
+                Effect::AskAnswer(words) => self.as_mut().answer_asked(QString::from(&words)),
                 Effect::Copy(text) => copy_to_clipboard(&QString::from(&text)),
                 Effect::Collect(messages) => self.collect(messages),
+                Effect::BringIn => {
+                    key_help("bring-in", String::new(), String::new());
+                    hub::keys(super::keys::qobject::KeyPage::bring_in);
+                }
+                Effect::Key(help) => {
+                    if help != KeyHelp::AddFromFile {
+                        // The step stands in the main window, wherever it was asked for.
+                        key_help("key", String::new(), String::new());
+                    }
+                    hub::people_keys(move |people| people.help(help));
+                }
+                Effect::ShowPerson(address) => key_help("person", address, String::new()),
+                Effect::KeySettings => key_help("settings", String::new(), String::new()),
+                Effect::FindKey(address, name) => key_help("find", address, name),
+                Effect::SaveMessage(message, subject) => {
+                    hub::message_source(move |source| source.save(message, &subject));
+                }
+                Effect::ShowEvent(key, day) => calendar::show_event(key, Some(day)),
+                Effect::Write(account, to, subject) => {
+                    // What is no address anybody could answer to is left out, and the user writes one.
+                    let to = to
+                        .address
+                        .as_str()
+                        .parse()
+                        .ok()
+                        .map(|address| my_mail_core::Recipient::new(to.name.as_str(), address));
+                    compose::run(|desk| desk.write_to_one(account, to, subject, String::new()));
+                }
                 Effect::FetchAgain => hub::search(super::search::qobject::Search::fetch_again),
             }
         }
@@ -791,6 +1013,30 @@ impl qobject::Reading {
         self.with_row(row, ReadingView::try_again);
     }
 
+    fn act_on_protection(self: Pin<&mut Self>, row: i32, part: &QString, action: &QString) {
+        let (part, action) = (part.to_string(), action.to_string());
+        self.with_row(row, |view, row| view.act(row, &part, &action));
+    }
+
+    fn unlock_key(
+        self: Pin<&mut Self>,
+        row: i32,
+        part: &QString,
+        passphrase: &QString,
+        kept: bool,
+    ) {
+        let passphrase = TypedPassword::new(passphrase.to_string());
+        let part = part.to_string();
+        self.with_row(row, |view, row| view.unlock(row, &part, passphrase, kept));
+    }
+
+    fn try_key(self: Pin<&mut Self>, row: i32, part: &QString, choice: i32) {
+        let part = part.to_string();
+        if let Ok(choice) = usize::try_from(choice) {
+            self.with_row(row, |view, row| view.try_key(row, &part, choice));
+        }
+    }
+
     fn show_pictures(self: Pin<&mut Self>, row: i32) {
         self.with_row(row, ReadingView::show_pictures);
     }
@@ -807,6 +1053,14 @@ impl qobject::Reading {
         if let Ok(person) = usize::try_from(person) {
             self.with_row(row, |view, row| view.copy_address(row, person));
         }
+    }
+
+    fn account_of(&self, row: i32) -> QString {
+        let row = usize::try_from(row).ok();
+        let account = row.and_then(|row| self.view.account_of(row));
+        account.map_or_else(QString::default, |account| {
+            QString::from(&account.to_string())
+        })
     }
 
     fn copy_error_details(self: Pin<&mut Self>, row: i32) {
@@ -917,8 +1171,28 @@ impl qobject::Reading {
         self.with_row(row, |view, row| view.answer_invitation(row, &answer));
     }
 
+    fn send_answer_again(self: Pin<&mut Self>, row: i32) {
+        self.with_row(row, ReadingView::send_answer_again);
+    }
+
+    fn settle_answer(self: Pin<&mut Self>, goes: bool) {
+        self.with(|view| view.settle_answer(goes));
+    }
+
     fn remove_from_calendar(self: Pin<&mut Self>, row: i32) {
         self.with_row(row, ReadingView::remove_from_calendar);
+    }
+
+    fn take_into_calendar(self: Pin<&mut Self>, row: i32) {
+        self.with_row(row, ReadingView::take_into_calendar);
+    }
+
+    fn try_calendar_again(self: Pin<&mut Self>, row: i32) {
+        self.with_row(row, ReadingView::try_calendar_again);
+    }
+
+    fn show_in_calendar(self: Pin<&mut Self>, row: i32) {
+        self.with_row(row, ReadingView::show_in_calendar);
     }
 
     fn open_link(self: Pin<&mut Self>, row: i32, url: &QString) {
@@ -962,8 +1236,11 @@ impl qobject::Reading {
             18 => text(&row.error_reason),
             19 => text(&row.error_details),
             20 => text(row.pictures_missing),
+            21 => QVariant::from(&row.pictures_never),
+            22 => protection(&row.protection),
+            23 => text(&row.invitations_text),
             part => {
-                usize::try_from(part - 21).map_or_else(|_| QVariant::default(), |at| held.part(at))
+                usize::try_from(part - 24).map_or_else(|_| QVariant::default(), |at| held.part(at))
             }
         }
     }

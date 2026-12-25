@@ -10,7 +10,7 @@
 //! Linux follows the XDG Base Directory specification; Flatpak sets the variables to the sandbox's folders. On Windows
 //! nothing is in the part of the profile that follows the user to other computers: a database must not.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ours::{Kind, Ours};
 
@@ -80,6 +80,31 @@ pub fn settings() -> Option<PathBuf> {
 #[must_use]
 pub fn state() -> Option<PathBuf> {
     here::folder(Purpose::State, absolute)
+}
+
+/// Where the user keeps documents, for a first proposal of where to save something. Nothing of my-mail's own is kept there, and it need not be
+/// there: a sandbox does not see it.
+#[must_use]
+pub fn documents() -> Option<PathBuf> {
+    here::documents(absolute)
+}
+
+/// `path` as it is shown to people: "Documents / Mail 2026" for what is below their home folder, else the whole path.
+#[must_use]
+pub fn spoken(path: &Path) -> String {
+    spoken_from(path, here::home(absolute).as_deref())
+}
+
+fn spoken_from(path: &Path, home: Option<&Path>) -> String {
+    let below = home.and_then(|home| path.strip_prefix(home).ok());
+    let Some(below) = below
+        .or_else(|| here::outside(path))
+        .filter(|below| *below != Path::new(""))
+    else {
+        return path.to_string_lossy().into_owned();
+    };
+    let names: Vec<_> = below.iter().map(|name| name.to_string_lossy()).collect();
+    names.join(" / ")
 }
 
 /// What can go at any time.
@@ -212,6 +237,70 @@ mod tests {
         for folder in [data(), settings(), state(), cache()].into_iter().flatten() {
             assert!(folder.is_absolute());
             assert!(folder.components().any(|part| part.as_os_str() == NAME));
+        }
+    }
+
+    #[test]
+    fn documents_are_where_the_user_has_them() {
+        assert_eq!(
+            macos::documents(|name| (name == "HOME").then(|| "me".into())),
+            path(&["me", "Documents"])
+        );
+        assert_eq!(
+            windows::documents(|name| (name == "USERPROFILE").then(|| "me".into())),
+            path(&["me", "Documents"])
+        );
+        for documents in [macos::documents, windows::documents, xdg::documents] {
+            assert_eq!(documents(|_| None), None);
+        }
+    }
+
+    #[test]
+    fn a_linux_desktop_writes_down_where_they_are() {
+        let home = std::path::Path::new("/home/me");
+        let found = |text| xdg::documents_in(text, home);
+        let is = |folder: &str| Some(PathBuf::from(folder));
+        assert_eq!(
+            found(
+                "# comment\nXDG_MUSIC_DIR=\"$HOME/Musik\"\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n"
+            ),
+            is("/home/me/Dokumente")
+        );
+        assert_eq!(
+            found("  XDG_DOCUMENTS_DIR = \"/data/a \\\"b\\\"\"  "),
+            is("/data/a \"b\"")
+        );
+        // The home folder itself stands for "none".
+        assert_eq!(found("XDG_DOCUMENTS_DIR=\"$HOME/\""), None);
+        assert_eq!(found("XDG_DOCUMENTS_DIR=\"Documents\""), None);
+        assert_eq!(found("XDG_DOCUMENTS_DIR=$HOME/Documents"), None);
+        assert_eq!(found(""), None);
+    }
+
+    #[test]
+    fn a_place_is_told_from_the_home_folder() {
+        let home = std::path::absolute("me").unwrap();
+        let spoken = |path: &Path| spoken_from(path, Some(&home));
+        assert_eq!(
+            spoken(&home.join("Documents").join("Mail 2026")),
+            "Documents / Mail 2026"
+        );
+        // The home folder itself, and what is elsewhere.
+        assert_eq!(spoken(&home), home.to_string_lossy());
+        let other = std::path::absolute("other").unwrap();
+        assert_eq!(spoken(&other), other.to_string_lossy());
+        assert_eq!(spoken_from(&other, None), other.to_string_lossy());
+    }
+
+    #[test]
+    fn a_place_the_sandbox_lets_in_has_the_name_it_has_outside() {
+        let outside = |path: &'static str| xdg::outside(Path::new(path));
+        assert_eq!(
+            outside("/run/user/1000/doc/a1b2c3/Documents/Mail"),
+            Some(Path::new("Documents/Mail"))
+        );
+        for other in ["/run/user/1000/doc", "/run/media/me/stick", "/home/me/doc"] {
+            assert_eq!(outside(other), None, "{other}");
         }
     }
 }

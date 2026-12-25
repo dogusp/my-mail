@@ -9,7 +9,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    EventDraft, EventWish, NewItemKey, OccurrenceKey, RemoteId, Reply, Telling, Timestamp,
+    CameByMail, EmailAddress, EventDraft, EventWish, NewItemKey, OccurrenceKey, RemoteId, Reply,
+    TakenBy, Telling, Timestamp, WholeLosses,
 };
 
 /// Something to be written to a calendar. `Debug` shows none of the words in it.
@@ -53,6 +54,10 @@ pub enum EventWork {
         seen: EventSeen,
         /// To what.
         wish: Box<EventWish>,
+        /// What it may take from a series, as the user was shown it ([`WholeLosses`]). When something else would go by the time it is made,
+        /// nothing is written ([`EventOutcome::WouldLose`](crate::EventOutcome::WouldLose)).
+        #[serde(default, skip_serializing_if = "is_nothing")]
+        loses: Box<WholeLosses>,
     },
     /// Answer an invitation.
     Answer {
@@ -85,6 +90,34 @@ pub enum EventWork {
         /// The series, and the first occurrence that is to go.
         seen: EventSeen,
     },
+    /// Write down what a mail about a meeting says: an invitation with the user's answer, the organiser's change or cancellation, or
+    /// a guest's answer to the user's own meeting. **It is judged against the event as it is at the server when it is written**, so
+    /// it needs no kept text. Only for calendars whose events are files; where the server judges such mails itself it is refused.
+    Take {
+        /// The event it is about; `None` for a meeting the calendar doesn't have.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<EventSeen>,
+        /// What the file is called if it has to be made.
+        key: NewItemKey,
+        /// What came.
+        came: Box<CameByMail>,
+        /// The address the mail is from.
+        from: EmailAddress,
+        /// Whether the sender is proven.
+        is_checked: bool,
+        /// Whether the user pressed for it.
+        by: TakenBy,
+        /// What the user answers with it; `None` writes only what came. Another time in it is the mail's to say, not the calendar's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<Reply>,
+        /// How it is shown until the server has it, for a meeting the calendar doesn't have.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<Box<EventDraft>>,
+    },
+}
+
+fn is_nothing(losses: &WholeLosses) -> bool {
+    losses.is_empty()
 }
 
 impl EventWork {
@@ -93,11 +126,25 @@ impl EventWork {
     pub const fn seen(&self) -> Option<&EventSeen> {
         match self {
             Self::Create { .. } => None,
+            Self::Take { seen, .. } => seen.as_ref(),
             Self::Change { seen, .. }
             | Self::Answer { seen, .. }
             | Self::Delete { seen, .. }
             | Self::Cut { seen, .. }
             | Self::End { seen } => Some(seen),
         }
+    }
+
+    /// Whether it is something from a mail that my-mail takes without having asked the user. They hear nothing of it when it
+    /// can't be done: the mail is still there, and its card offers the button.
+    #[must_use]
+    pub const fn is_by_itself(&self) -> bool {
+        matches!(
+            self,
+            Self::Take {
+                by: TakenBy::Itself,
+                ..
+            }
+        )
     }
 }

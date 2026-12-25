@@ -10,15 +10,19 @@
 
 use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
 
-use my_mail_imap::{Flags, Keyword, MessageRecord, Part, PartKind, Structure, Uid, UidValidity};
+use my_mail_imap::{
+    Flags, GmailData, Keyword, MessageFlags, MessageRecord, Part, PartKind, Structure, Uid,
+    UidValidity,
+};
 use my_mail_mime::{MessageView, Mime};
 use my_mail_model::{
     CategoryName, Classification, FlagStatus, Importance, InternetId, MeetingMessage, MessagePatch,
-    Preview, References, RemoteMessage, ServerId, Subject, Timestamp,
+    MessageProtection, Place, Preview, References, RemoteMessage, ServerId, Subject, Timestamp,
 };
 
 use super::ids::message_id;
-use crate::reading::meeting_of;
+use super::labelled::Labelled;
+use crate::reading::{meeting_of, protection_of};
 use crate::sync::{Placed, Whereabouts};
 
 /// The date of a message nobody gives one for.
@@ -57,9 +61,39 @@ pub(super) fn flags_patch(flags: &Flags) -> MessagePatch {
     }
 }
 
-/// A number that is another one, but for a chance nobody meets, when anything of the flags my-mail shows is different.
-pub(super) fn flags_digest(state: &std::hash::RandomState, flags: &Flags) -> u64 {
+/// The same with where it is, in a mailbox whose labels are followed. When Gmail did not say the labels, nothing is said of them.
+pub(super) fn flags_news(
+    labelled: Option<&Labelled>,
+    folder: &ServerId,
+    found: &MessageFlags,
+) -> (MessagePatch, Option<Whereabouts>) {
+    let mut patch = flags_patch(&found.flags);
+    let Some(labelled) = labelled else {
+        return (patch, None);
+    };
+    let Some(marking) = labelled.read(folder, found.gmail.as_ref()) else {
+        patch.categories = None;
+        patch.draft = None;
+        return (patch, None);
+    };
+    patch.draft = Some(found.flags.draft || marking.places.contains(Place::Drafts));
+    patch.categories = Some(marking.categories);
+    (patch, Some(Whereabouts::Places(marking.places)))
+}
+
+/// A number that is another one, but for a chance nobody meets, when anything of the flags my-mail shows is different, or of the labels, where
+/// they are followed.
+pub(super) fn flags_digest(
+    state: &std::hash::RandomState,
+    flags: &Flags,
+    labels: Option<&GmailData>,
+) -> u64 {
     let mut hasher = state.build_hasher();
+    let mut labels = labels.and_then(|gmail| gmail.labels.clone());
+    if let Some(labels) = &mut labels {
+        labels.sort_unstable();
+    }
+    labels.hash(&mut hasher);
     (flags.seen, flags.flagged, flags.draft, flags.deleted).hash(&mut hasher);
     let mut words: Vec<String> = flags
         .keywords
@@ -138,6 +172,18 @@ fn meeting(record: &MessageRecord) -> Option<MeetingMessage> {
     meeting_of(parameter(&calendar.parameters, "method")?)
 }
 
+/// What the kind of the whole message says.
+fn protection(record: &MessageRecord) -> Option<MessageProtection> {
+    let root = record.structure.as_ref().ok()?.parts().first()?;
+    let kind = parameter(&root.parameters, "smime-type");
+    let kind = kind.and_then(|kind| std::str::from_utf8(kind).ok());
+    let media = match root.kind {
+        PartKind::Multipart => "multipart",
+        _ => root.media.as_str(),
+    };
+    protection_of(media, &root.subtype, kind)
+}
+
 /// A message as a list needs it. `preview` is empty for one whose first words come later.
 pub(super) fn placed(
     folder: &ServerId,
@@ -180,6 +226,7 @@ pub(super) fn placed(
             meeting: meeting(record),
             classification: Classification::Focused,
             size: record.size,
+            protection: protection(record),
         },
         place: Some(Whereabouts::Folder(folder.clone())),
         internet_id: view
@@ -188,6 +235,35 @@ pub(super) fn placed(
         // The one it answers is the last of the row, also when a program left it out there.
         references: References::new(&format!("{} {}", ids("references"), ids("in-reply-to"))),
     }
+}
+
+/// The same in a mailbox whose labels are followed; `None` when Gmail did not say them, as then nobody knows where the message is.
+pub(super) fn placed_by(
+    labelled: Option<&Labelled>,
+    folder: &ServerId,
+    validity: UidValidity,
+    record: &MessageRecord,
+    preview: Option<&Preview>,
+) -> Option<Placed> {
+    let mut placed = placed(folder, validity, record, preview);
+    let Some(labelled) = labelled else {
+        return Some(placed);
+    };
+    let gmail = record.gmail.as_ref();
+    let marking = labelled.read(folder, gmail)?;
+    let message = &mut placed.message;
+    if marking.places.contains(Place::Drafts) {
+        message.draft = true;
+        message.sent_at = None;
+    }
+    message.categories = marking.categories;
+    // As the API writes it.
+    let conversation = gmail
+        .and_then(|gmail| gmail.thread_id)
+        .and_then(|thread| format!("{thread:x}").parse().ok());
+    message.conversation = conversation.or(message.conversation.take());
+    placed.place = Some(Whereabouts::Places(marking.places));
+    Some(placed)
 }
 
 /// A message of which only the first words are new.

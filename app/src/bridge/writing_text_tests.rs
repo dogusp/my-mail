@@ -1,5 +1,5 @@
-use my_mail_core::writing::RecipientList;
-use my_mail_core::{AccountId, Timestamp};
+use my_mail_core::writing::{HiddenPeople, RecipientList};
+use my_mail_core::{AccountId, ClaimedAddress, DisplayName, Timestamp};
 
 use super::super::when::tests::calendar;
 use super::*;
@@ -20,27 +20,39 @@ fn how_a_draft_is_kept() {
         reason: ProblemReason::Storage,
         details: String::new(),
     };
-    let saved_with = |uploading| SaveState::Saved {
+    let saved_with = |uploading, held| SaveState::Saved {
         at: at(),
         uploading,
+        held,
     };
+    let saved_there = |held| SaveState::SavedThere { at: at(), held };
     let cases = [
         (SaveState::Nothing, "", ""),
         (SaveState::Saving, "saving", "Saving…"),
         (
-            saved_with(0),
+            saved_with(0, 0),
             "saved",
             "Draft saved 09:00 · also in Outlook on your phone",
         ),
         (
-            saved_with(1),
+            saved_with(1, 0),
             "saved",
             "Draft saved 09:00 · 1 file still uploading",
         ),
         (
-            saved_with(3),
+            saved_with(3, 1),
             "saved",
             "Draft saved 09:00 · 3 files still uploading",
+        ),
+        (
+            saved_with(0, 1),
+            "saved",
+            "Draft saved 09:00 · 1 file waits for your answer",
+        ),
+        (
+            saved_with(0, 2),
+            "saved",
+            "Draft saved 09:00 · 2 files wait for your answer",
         ),
         (
             SaveState::Local { at: at() },
@@ -51,6 +63,17 @@ fn how_a_draft_is_kept() {
             SaveState::Warning(problem.clone()),
             "warning",
             "Couldn't save the draft online · kept on this computer",
+        ),
+        (saved_there(0), "saved", "Draft saved 09:00"),
+        (
+            saved_there(1),
+            "saved",
+            "Draft saved 09:00 · 1 file waits for your answer",
+        ),
+        (
+            SaveState::Here { at: at() },
+            "local",
+            "Saved on this computer",
         ),
         (SaveState::Error(problem), "error", "Couldn't save"),
         (
@@ -107,11 +130,6 @@ fn what_stops_a_message_names_it() {
             "A file isn't in the message. Try it again, or send without it.".to_owned()
         )
     );
-    let no_way = "Couldn't send this message.";
-    assert_eq!(
-        stop(&SendBlocker::NoWay, nothing, &[]),
-        Stop::Said(no_way.to_owned())
-    );
     let not_kept = SendBlocker::NotKept(Problem {
         reason: ProblemReason::Storage,
         details: String::new(),
@@ -127,6 +145,7 @@ fn cards_say_how_a_file_does() {
             name: SafeFileName::new("plan.pdf"),
             size: 4 << 20,
             progress,
+            hidden: None,
         })
     };
     let ready = with(FileProgress::Ready);
@@ -169,6 +188,7 @@ fn files_that_come_and_fail_are_spoken() {
             name,
             size,
             progress,
+            hidden: None,
         };
         (id, card(&file))
     };
@@ -266,7 +286,7 @@ fn every_reason_has_words_on_all_three_places() {
             reason,
             files: Vec::new(),
         };
-        assert!(notice(&failed, "Work").starts_with("Couldn't send your message: "));
+        assert!(notice(&failed, "Work", MICROSOFT).starts_with("Couldn't send your message: "));
         let state = OutboxState::Failed {
             reason,
             files: vec![SafeFileName::new("plan.pdf")],
@@ -316,7 +336,7 @@ fn a_damaged_copy_is_named_and_has_to_be_attached_again() {
             reason,
             files: files.clone(),
         };
-        assert_eq!(notice(&failed, "Work"), toast);
+        assert_eq!(notice(&failed, "Work", MICROSOFT), toast);
         let state = OutboxState::Failed { reason, files };
         let shown = explained(&state, "Work", &calendar(NOW));
         assert_eq!(shown.text, card);
@@ -410,8 +430,16 @@ fn what_another_device_did_is_said_and_nothing_goes_twice() {
             vec!["again", "edit"]
         )
     );
+    assert_eq!(
+        of(OutboxState::GoneFromServer),
+        (
+            "This draft is no longer on the server".to_owned(),
+            vec!["again", "edit"]
+        )
+    );
     for (reason, state) in [
         (FailureReason::SentElsewhere, OutboxState::AlreadySent),
+        (FailureReason::GoneFromServer, OutboxState::GoneFromServer),
         (
             FailureReason::DeletedElsewhere,
             OutboxState::DeletedElsewhere,
@@ -460,6 +488,49 @@ fn refused_when_it_was_sent_again_it_can_be_taken_as_sent() {
     }
 }
 
+/// Whoever takes the mail is who refuses it.
+#[test]
+fn a_refusal_names_the_server_it_came_from() {
+    let server = AtServer {
+        place: "the mail server".to_owned(),
+        needs: String::new(),
+        keeps_copy: false,
+    };
+    for (reason, words) in [
+        (FailureReason::Refused, "refused it"),
+        (
+            FailureReason::TriedTooOften,
+            "didn't take it after many tries",
+        ),
+    ] {
+        let state = OutboxState::Failed {
+            reason,
+            files: Vec::new(),
+        };
+        let now = &calendar(NOW);
+        let failed = Notice::Failed {
+            draft: draft(),
+            subject: "Plan".to_owned(),
+            account: AccountId::random(),
+            reason,
+            files: Vec::new(),
+        };
+        assert_eq!(
+            notice(&failed, "Club", &server.place),
+            format!("Couldn't send “Plan”: the mail server {words}.")
+        );
+        let (_, row) = outbox_state_at(Some(&server), &state, "Club", now);
+        assert_eq!(row, format!("Couldn't send: the mail server {words}"));
+        let card = explained_at(Some(&server), &state, "Club", now);
+        let said = format!("The mail server {words}.");
+        assert!(card.text.starts_with(&said), "{}", card.text);
+        let (_, row) = outbox_state_at(None, &state, "Work", now);
+        assert_eq!(row, format!("Couldn't send: Microsoft {words}"));
+        let card = explained_at(None, &state, "Work", now);
+        assert!(card.text.starts_with(&format!("Microsoft {words}.")));
+    }
+}
+
 /// It is certain that it was sent, so nothing offers to send it.
 #[test]
 fn a_copy_that_is_missing_can_be_tried_again() {
@@ -505,4 +576,208 @@ fn the_status_bar_counts_both_kinds() {
     assert_eq!(waiting(1, 0), "1 message waiting to send");
     assert_eq!(waiting(1, 1), "1 needs you");
     assert_eq!(waiting(4, 2), "2 messages waiting to send · 2 need you");
+}
+
+/// What was to go out encrypted and can't yet says why everywhere, and never offers to send it readable.
+#[test]
+fn a_message_that_could_not_be_encrypted_says_why() {
+    for (reason, kind, actions) in [
+        (FailureReason::KeyringLocked, "sign-in", &["unlock"][..]),
+        (FailureReason::NoKeyring, "sign-in", &["again"]),
+        (FailureReason::KeyLocked, "sign-in", &[]),
+        (FailureReason::KeyUnusable, "failed", &["bring-in", "edit"]),
+        (FailureReason::KeyOver, "failed", &["edit", "settings"]),
+        (FailureReason::RecipientKey, "failed", &["edit", "again"]),
+        (FailureReason::NoEncryption, "failed", &["again", "edit"]),
+    ] {
+        let state = OutboxState::Failed {
+            reason,
+            files: Vec::new(),
+        };
+        let row = outbox_state(&state, "Work", &calendar(NOW));
+        assert_eq!(row.0, kind, "{reason:?}");
+        assert!(!row.1.contains("unexpected"), "{reason:?}");
+        let card = explained(&state, "Work", &calendar(NOW));
+        let offered: Vec<_> = card.actions.iter().map(|(action, _)| *action).collect();
+        assert_eq!(offered, actions, "{reason:?}");
+        assert!(!card.title.is_empty() && !card.text.is_empty());
+        assert!(!card.text.contains("unexpected"), "{reason:?}");
+        let failed = Notice::Failed {
+            draft: draft(),
+            subject: String::new(),
+            account: AccountId::random(),
+            reason,
+            files: Vec::new(),
+        };
+        assert!(
+            !notice(&failed, "Work", MICROSOFT).contains("unexpected"),
+            "{reason:?}"
+        );
+    }
+}
+
+fn naming(name: &str, count: u32, fate: HiddenFate) -> FileRow {
+    FileRow {
+        id: 1,
+        name: SafeFileName::new(name),
+        size: 48 << 10,
+        progress: FileProgress::Ready,
+        hidden: Some(HiddenPeople { count, fate }),
+    }
+}
+
+#[test]
+fn the_card_of_a_message_says_whether_it_names_people_in_bcc() {
+    let note = |count, fate| card(&naming("offer.eml", count, fate)).note;
+    assert_eq!(
+        note(2, HiddenFate::Asks),
+        "A message · 48 KB · names 2 people in Bcc"
+    );
+    assert_eq!(
+        note(1, HiddenFate::LeftIn),
+        "A message · 48 KB · names 1 person in Bcc"
+    );
+    assert_eq!(
+        note(2, HiddenFate::TakenOut),
+        "A message · 48 KB · without Bcc"
+    );
+    // Until the bar is answered it isn't on its way anywhere.
+    let held = card(&FileRow {
+        progress: FileProgress::Held,
+        ..naming("offer.eml", 2, HiddenFate::Asks)
+    });
+    assert_eq!(
+        (held.status, &*held.note),
+        ("ready", "A message · 48 KB · names 2 people in Bcc")
+    );
+    let short = card(&naming("offer.eml", 2, HiddenFate::TakenOut)).short_note;
+    assert_eq!(short, "48 KB · without Bcc");
+}
+
+#[test]
+fn the_question_about_people_in_bcc_has_its_words() {
+    use HiddenFate::{Asks, AsksSigned, LeftIn, TakenOut};
+
+    let sentence = |bar: &HiddenBar| {
+        let parts = [bar.lead, &bar.before, &bar.who, bar.after, bar.text];
+        let parts = parts.into_iter().filter(|part| !part.is_empty());
+        parts.collect::<Vec<_>>().join(" ")
+    };
+    let offer = |count, fate| naming("offer.eml", count, fate);
+    for (files, is_stopped, words, buttons) in [
+        (
+            vec![offer(2, Asks)],
+            false,
+            "offer.eml names 2 people in Bcc. Whoever gets this mail could read their addresses.",
+            ["Take them out", "Leave them in", ""],
+        ),
+        (
+            vec![offer(1, Asks)],
+            false,
+            "offer.eml names 1 person in Bcc. Whoever gets this mail could read the address.",
+            ["Take them out", "Leave them in", ""],
+        ),
+        (
+            vec![offer(2, Asks)],
+            true,
+            "Not sent yet. offer.eml still names 2 people in Bcc.",
+            ["Take them out and send", "Send as it is", ""],
+        ),
+        // The signed one is asked about after the others.
+        (
+            vec![offer(2, Asks), offer(5, Asks), offer(1, AsksSigned)],
+            false,
+            "2 files name people in Bcc. Whoever gets this mail could read their addresses.",
+            ["Take them out", "Leave them in", ""],
+        ),
+        (
+            vec![offer(2, Asks), offer(5, Asks)],
+            true,
+            "Not sent yet. 2 files still name people in Bcc.",
+            ["Take them out and send", "Send as they are", ""],
+        ),
+        (
+            vec![offer(2, AsksSigned), offer(1, LeftIn)],
+            false,
+            "offer.eml names 2 people in Bcc. It is signed, so they can't be taken out without breaking the signature.",
+            ["", "Leave them in", "Remove the file"],
+        ),
+        (
+            vec![offer(1, AsksSigned)],
+            true,
+            "Not sent yet. offer.eml still names 1 person in Bcc. It is signed, so the address can't be taken out without breaking the \
+             signature.",
+            ["", "Send as it is", "Remove the file"],
+        ),
+        (
+            vec![offer(1, AsksSigned), offer(1, AsksSigned)],
+            true,
+            "Not sent yet. 2 files still name people in Bcc. They are signed, so nobody can be taken out without breaking the signatures.",
+            ["", "Send as they are", "Remove the files"],
+        ),
+    ] {
+        let bar = hidden_bar(&files, is_stopped);
+        assert_eq!(sentence(&bar), words);
+        assert_eq!([bar.take, bar.leave, bar.remove], buttons, "{words}");
+    }
+    let answered = [offer(2, LeftIn), offer(2, TakenOut)];
+    assert_eq!(hidden_bar(&answered, true), HiddenBar::default());
+    assert_eq!(hidden_bar(&[], false), HiddenBar::default());
+}
+
+#[test]
+fn who_is_in_bcc_is_shown_with_the_address() {
+    let person = |name: &str, address: &str| Mailbox {
+        name: DisplayName::new(name),
+        address: ClaimedAddress::new(address),
+    };
+    let file = HiddenIn {
+        name: SafeFileName::new("offer.eml"),
+        people: vec![
+            person("Ben Ito", "ben@example.org"),
+            person("", "di@example.org"),
+            // The name of somebody else.
+            person("ceo@example.com", "eva@example.org"),
+            person("nobody can read this", ""),
+        ],
+    };
+    let (title, people) = hidden_people(&file);
+    assert_eq!(title, "In the Bcc of offer.eml");
+    let people: Vec<_> = people
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    assert_eq!(
+        people,
+        [
+            ("Ben Ito", "ben@example.org"),
+            ("di@example.org", ""),
+            ("eva@example.org", ""),
+            ("nobody can read this", ""),
+        ]
+    );
+}
+
+#[test]
+fn what_became_of_bcc_is_said() {
+    assert_eq!(
+        taken_out(1),
+        "Took Bcc out of the copy you send. The file on your computer is unchanged."
+    );
+    assert_eq!(
+        taken_out(2),
+        "Took Bcc out of the copies you send. The files on your computer are unchanged."
+    );
+    assert_eq!(
+        not_done(MailTask::TakeHiddenOut, ProblemReason::Storage),
+        "Couldn't take Bcc out: the disk may be full. The people are still in it."
+    );
+    assert_eq!(
+        not_done(MailTask::LeaveHiddenIn, ProblemReason::Storage),
+        "Couldn't keep your answer: the disk may be full. Please choose again."
+    );
+    assert_eq!(
+        not_done(MailTask::ShowHidden, ProblemReason::Storage),
+        "Couldn't show who is in Bcc: the disk may be full."
+    );
 }

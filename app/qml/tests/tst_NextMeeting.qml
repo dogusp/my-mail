@@ -181,4 +181,32 @@ TestCase {
         mouseClick(part(host, "reminderJoin"))
         compare(host.next.calls, ["join"])
     }
+
+    // Each reminder is said once, by the card that is seen.
+    function test_every_ringing_is_said_once() {
+        const host = make("soon")
+        const said = createTemporaryObject(spyComponent, testCase, { target: host.card, signalName: "said" })
+        host.next.show("reminder")
+        tryCompare(said, "count", 1)
+        compare(said.signalArguments[0][0], "Starts in 15 min, Weekly stand-up, 10:00–10:15 · Online")
+        // Its countdown goes on: nothing is said.
+        host.next.headline = "Starts in 14 min"
+        host.next.spokenName = "Starts in 14 min, Weekly stand-up"
+        wait(0)
+        compare(said.count, 1)
+        // Another one in its place.
+        host.next.show("reminder-room")
+        tryCompare(said, "count", 2)
+        // On a pane that isn't seen.
+        host.card.visible = false
+        host.next.show("reminder")
+        wait(0)
+        compare(said.count, 2)
+    }
+
+    Component {
+        id: spyComponent
+
+        SignalSpy {}
+    }
 }

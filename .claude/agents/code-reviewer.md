@@ -15,4 +15,5 @@ Read the diff (`git diff`, `git diff --cached`) and the code around it. Report, 
 bugs, broken invariants, missing error handling, missing tests, rule breaks from `CLAUDE.md`
 (logic in QML, inline colours, secrets, desktop-specific dependencies), unclear names, needless
 complexity. For each: file and line, what is wrong, a concrete failure scenario, the fix.
-Do not report style that `rustfmt` or `clippy` already enforce. Say plainly when the diff is fine.
+You review by reading and build nothing ("Write first, build once" in `CLAUDE.md`), so read also what a compiler would find:
+types, signatures, imports, missing match arms. Do not report style that `rustfmt` or `clippy` already enforce. Say plainly when the diff is fine.

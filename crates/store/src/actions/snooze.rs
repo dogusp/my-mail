@@ -446,6 +446,42 @@ pub(crate) fn next(db: Db<'_>) -> Result<Option<Timestamp>, StoreError> {
     Ok(next.flatten().map(Timestamp::from_unix_millis))
 }
 
+/// Wakes messages `ids` of `account` before their time, as [`wake`] does when it has come. Without an Inbox nothing is done.
+pub(crate) fn wake_all(
+    db: Db<'_>,
+    account: &str,
+    ids: &[i64],
+    now: Timestamp,
+    touched: &mut Touched,
+) -> Result<(), StoreError> {
+    let Some(inbox) = organise::with_role(db, account, FolderRole::Inbox)? else {
+        return Ok(());
+    };
+    let Some(&last) = ids.last() else {
+        return Ok(());
+    };
+    let step = steps::begin(db, &ActionKind::Woke)?;
+    for &id in ids {
+        bring_back(db, id, inbox, now.unix_millis(), step)?;
+        touched.message(db, id)?;
+    }
+    let woken = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+    steps::finish(db, step, woken, (woken == 1).then_some(last), &[], false)?;
+    Ok(())
+}
+
+/// Message `id` goes back into `inbox` in step `step`, unread and standing at `at`.
+fn bring_back(db: Db<'_>, id: i64, inbox: i64, at: i64, step: i64) -> Result<(), StoreError> {
+    let back = Value::Snooze {
+        until: None,
+        stands: Some(at),
+    };
+    overlay::change(db, id, &Value::place(inbox), step)?;
+    overlay::change(db, id, &Value::Read(false), step)?;
+    set(db, id, &back, step)?;
+    Ok(())
+}
+
 /// Brings back what is due at `now`: to the Inbox, unread, at the top as if it had just come in.
 pub(crate) fn wake(db: Db<'_>, now: Timestamp) -> Result<Touched, StoreError> {
     let mut touched = Touched::default();
@@ -491,13 +527,7 @@ pub(crate) fn wake(db: Db<'_>, now: Timestamp) -> Result<Touched, StoreError> {
         } else {
             *step.insert(steps::begin(db, &ActionKind::Woke)?)
         };
-        let back = Value::Snooze {
-            until: None,
-            stands: Some(until),
-        };
-        overlay::change(db, id, &Value::place(inbox), step)?;
-        overlay::change(db, id, &Value::Read(false), step)?;
-        set(db, id, &back, step)?;
+        bring_back(db, id, inbox, until, step)?;
         woken = woken.saturating_add(1);
         last = Some(id);
         touched.message(db, id)?;

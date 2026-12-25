@@ -10,7 +10,7 @@ use my_mail_ical::{
     Address, Answer, Attendee, AttendeeKind, CalendarTime, Class, MeetingService, Role, ShowAs,
     meeting_service,
 };
-use my_mail_model::Timestamp;
+use my_mail_model::{Timestamp, address_key};
 use serde_json::{Map, Value, json};
 
 use super::repeats::Repeats;
@@ -580,11 +580,11 @@ fn own_entry(raw: &Map<String, Value>) -> Option<&Value> {
     people.iter().find(|person| person["self"] == true)
 }
 
-/// The address an entry is known by.
+/// What the address of an entry is compared by ([`address_key`]).
 pub(crate) fn address_of(entry: &Value) -> Option<String> {
     let address = entry["email"].as_str()?.trim();
     let mailbox = Address::mailbox(address).email()?;
-    Some(mailbox.to_lowercase())
+    Some(address_key(&mailbox))
 }
 
 /// Everybody who can be read, and how many cannot.
@@ -645,6 +645,13 @@ impl EventRecord {
         !self.is_locked
             && self.special != Special::FromMail
             && (self.is_own() || self.guests.can_change)
+    }
+
+    /// How often its organiser changed it, as mails about it count (`SEQUENCE`).
+    #[must_use]
+    pub fn sequence(&self) -> u32 {
+        let said = self.raw.get("sequence").and_then(Value::as_u64);
+        said.and_then(|said| u32::try_from(said).ok()).unwrap_or(0)
     }
 
     /// The moments it begins and ends; `None` for whole days, which are days wherever one is.
@@ -1015,6 +1022,15 @@ pub(crate) mod tests {
             !shown.contains("review") && !shown.contains("example.com"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn the_organisers_number_is_read_and_is_zero_without_one() {
+        let number = |said: Value| event(&json!({"sequence": said})).sequence();
+        assert_eq!(number(json!(3)), 3);
+        for none in [Value::Null, json!("3"), json!(-1), json!(u64::MAX)] {
+            assert_eq!(number(none), 0);
+        }
     }
 
     #[test]

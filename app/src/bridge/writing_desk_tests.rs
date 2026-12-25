@@ -1,7 +1,11 @@
 use my_mail_core::writing::{
-    AccountSignatures, FailureReason, FileFault, FileProgress, MailTask, SignatureRow,
+    AboutMeeting, AccountSignatures, FailureReason, FileFault, FileProgress, HiddenFate,
+    HiddenPeople, MailTask, MeetingMailKind, SignatureRow,
 };
-use my_mail_core::{AccountKind, AccountSummary, Picture, SafeFileName};
+use my_mail_core::{
+    AccountKind, AccountSummary, ClaimedAddress, DisplayName, InvitationAnswer, Mailbox, Picture,
+    SafeFileName,
+};
 
 use super::super::mail_data::tests::account;
 use super::super::part_missing::SENTENCE;
@@ -44,6 +48,7 @@ fn file(id: i64, name: &str, progress: FileProgress) -> FileRow {
         name: SafeFileName::new(name),
         size: 1 << 20,
         progress,
+        hidden: None,
     }
 }
 
@@ -138,6 +143,7 @@ impl Bench {
             copying: Vec::new(),
             save: SaveState::Nothing,
             audience: None,
+            protection: WritingProtection::default(),
         }
     }
 
@@ -578,6 +584,160 @@ fn a_file_that_failed_can_be_removed_from_the_question() {
     assert_eq!(bench.face(id).ask_kind, "");
 }
 
+fn naming(id: i64, fate: HiddenFate) -> FileRow {
+    FileRow {
+        hidden: Some(HiddenPeople { count: 2, fate }),
+        ..file(id, "offer.eml", FileProgress::Ready)
+    }
+}
+
+/// A mail with these files.
+fn with_files(bench: &mut Bench, files: Vec<FileRow>) -> ComposeId {
+    let id = bench.new_mail();
+    let mut state = bench.state(id, DraftKind::New);
+    state.files = files;
+    bench.hear(WritingEvent::State(Box::new(state)));
+    bench.desk.take_effects();
+    id
+}
+
+#[test]
+fn people_in_the_bcc_of_a_file_are_asked_about_at_once() {
+    let mut bench = Bench::new();
+    let id = with_files(&mut bench, vec![naming(4, HiddenFate::Asks)]);
+    let bar = bench.face(id).hidden_bar;
+    assert_eq!((bar.lead, bar.take), ("", "Take them out"));
+    bench.desk.act_on_hidden(id, HiddenAct::Take);
+    let take = WritingCommand::TakeHiddenOut {
+        compose: id,
+        send: false,
+    };
+    assert_eq!(bench.sent(), [take]);
+    assert!(!bench.face(id).held, "writing goes on");
+    bench.desk.act_on_hidden(id, HiddenAct::Leave);
+    let leave = WritingCommand::LeaveHiddenIn {
+        compose: id,
+        send: false,
+    };
+    assert_eq!(bench.sent(), [leave]);
+
+    let mut state = bench.state(id, DraftKind::New);
+    state.files = vec![naming(5, HiddenFate::TakenOut)];
+    bench.hear(WritingEvent::State(Box::new(state)));
+    bench.hear(WritingEvent::HiddenTakenOut {
+        compose: id,
+        files: 1,
+    });
+    let told = bench.told();
+    assert!(!told.error && told.text.starts_with("Took Bcc out of the copy"));
+    assert_eq!(bench.face(id).hidden_bar, HiddenBar::default());
+    // The button of a bar that is gone does nothing.
+    for act in ["take", "leave", "remove", "show"] {
+        bench.desk.act_on_hidden(id, HiddenAct::of(act).unwrap());
+    }
+    assert_eq!(bench.sent(), []);
+    assert_eq!(HiddenAct::of("send"), None);
+}
+
+#[test]
+fn once_send_was_stopped_the_answer_sends_the_mail() {
+    let mut bench = Bench::new();
+    let id = with_files(&mut bench, vec![naming(4, HiddenFate::Asks)]);
+    let blocked = WritingEvent::Blocked {
+        compose: id,
+        blocker: SendBlocker::Hidden,
+    };
+    for (act, answer) in [
+        (
+            HiddenAct::Take,
+            WritingCommand::TakeHiddenOut {
+                compose: id,
+                send: true,
+            },
+        ),
+        (
+            HiddenAct::Leave,
+            WritingCommand::LeaveHiddenIn {
+                compose: id,
+                send: true,
+            },
+        ),
+    ] {
+        bench.desk.send_mail(id, false);
+        bench.desk.take_effects();
+        bench.hear(blocked.clone());
+        assert_eq!(
+            bench.desk.take_effects(),
+            [Effect::Signal(id, Signal::Hidden)],
+            "the bar gets the keyboard"
+        );
+        let face = bench.face(id);
+        assert_eq!((face.hidden_bar.lead, face.held), ("Not sent yet.", false));
+        assert_eq!(face.ask_kind, "", "it is asked in one place");
+        bench.desk.act_on_hidden(id, act);
+        assert_eq!(bench.sent(), [answer]);
+        assert!(bench.face(id).held, "it goes in a moment");
+    }
+    // It could not be done: the mail is there to be written on, and still asks.
+    bench.hear(WritingEvent::NotDone {
+        compose: id,
+        task: MailTask::LeaveHiddenIn,
+        problem: problem(ProblemReason::Storage),
+    });
+    let face = bench.face(id);
+    assert!(!face.held);
+    assert_eq!(face.ask_kind, "stopped");
+    assert_eq!(face.hidden_bar.leave, "Send as it is");
+    // Answered, a file that comes later is asked about as the first one was.
+    let mut state = bench.state(id, DraftKind::New);
+    state.files = vec![naming(4, HiddenFate::LeftIn)];
+    bench.hear(WritingEvent::State(Box::new(state.clone())));
+    state.files.push(naming(5, HiddenFate::Asks));
+    bench.hear(WritingEvent::State(Box::new(state)));
+    assert_eq!(bench.face(id).hidden_bar.lead, "");
+}
+
+#[test]
+fn signed_files_can_be_removed_from_the_bar() {
+    let mut bench = Bench::new();
+    let files = vec![
+        naming(4, HiddenFate::AsksSigned),
+        file(5, "plan.pdf", FileProgress::Ready),
+        naming(6, HiddenFate::AsksSigned),
+    ];
+    let id = with_files(&mut bench, files);
+    bench.desk.act_on_hidden(id, HiddenAct::Remove);
+    let remove = |file| WritingCommand::RemoveFile { compose: id, file };
+    assert_eq!(bench.sent(), [remove(4), remove(6)]);
+}
+
+#[test]
+fn who_is_in_bcc_is_shown_when_it_is_asked() {
+    let mut bench = Bench::new();
+    let id = with_files(&mut bench, vec![naming(4, HiddenFate::Asks)]);
+    bench.desk.act_on_hidden(id, HiddenAct::Show);
+    assert_eq!(bench.sent(), [WritingCommand::ShowHidden { compose: id }]);
+    let hidden = |files| WritingEvent::Hidden { compose: id, files };
+    let ben = Mailbox {
+        name: DisplayName::new("Ben Ito"),
+        address: ClaimedAddress::new("ben@example.org"),
+    };
+    bench.hear(hidden(vec![HiddenIn {
+        name: SafeFileName::new("offer.eml"),
+        people: vec![ben],
+    }]));
+    assert_eq!(
+        bench.desk.take_effects(),
+        [Effect::Signal(id, Signal::HiddenPeople)]
+    );
+    let people = vec![("Ben Ito".to_owned(), "ben@example.org".to_owned())];
+    let shown = HiddenNames(vec![("In the Bcc of offer.eml".to_owned(), people)]);
+    assert_eq!(bench.face(id).hidden_people, shown);
+    // They were answered meanwhile: there is nothing to open.
+    bench.hear(hidden(Vec::new()));
+    assert_eq!(bench.desk.take_effects(), []);
+}
+
 #[test]
 fn questions_are_answered_once() {
     let mut bench = Bench::new();
@@ -1000,6 +1160,34 @@ fn an_undone_answer_opens_where_it_was_written() {
 }
 
 #[test]
+fn a_message_that_was_held_back_when_my_mail_ended_opens_from_its_toast() {
+    let mut bench = Bench::new();
+    for (subject, text) in [
+        (
+            "Lunch",
+            "“Lunch” wasn't sent: my-mail was closed before it knew whether to encrypt it. It is in Drafts.",
+        ),
+        (
+            "  ",
+            "A message wasn't sent: my-mail was closed before it knew whether to encrypt it. It is in Drafts.",
+        ),
+    ] {
+        bench.hear(WritingEvent::Notice(Notice::HeldBack {
+            draft: draft(5),
+            subject: subject.to_owned(),
+        }));
+        let told = bench.told();
+        assert_eq!(told.text, text);
+        // It is said only once, so it does not go by itself.
+        assert!(told.held && !told.error && !told.undo && told.kind == "warning");
+        let Some(("Open", Offered::Write(WritingCommand::Open { start, .. }))) = told.offer else {
+            panic!("it opens");
+        };
+        assert_eq!(start, Start::Draft(draft(5)));
+    }
+}
+
+#[test]
 fn trouble_with_a_message_is_said_with_what_can_be_done() {
     let mut bench = Bench::new();
     bench.hear(WritingEvent::Notice(Notice::Failed {
@@ -1012,6 +1200,7 @@ fn trouble_with_a_message_is_said_with_what_can_be_done() {
     let told = bench.told();
     assert_eq!(told.text, "Couldn't send “Plan”: it is too large for Work.");
     assert!(told.error && matches!(told.offer, Some(("Open draft", _))));
+    assert_eq!(told.in_turn, Some(draft(5)), "it takes no undo away");
     bench.hear(WritingEvent::Notice(Notice::Unsure {
         draft: draft(5),
         subject: "Plan".to_owned(),
@@ -1062,6 +1251,130 @@ fn trouble_with_a_message_is_said_with_what_can_be_done() {
     bench.hear(WritingEvent::Notice(Notice::TooLate { draft: draft(5) }));
     assert_eq!(bench.told().text, "Too late: the message is on its way.");
     assert!(!bench.desk.coming.contains_key(&compose));
+}
+
+fn about(kind: MeetingMailKind, title: &str) -> AboutMeeting {
+    let person = |name, address| Mailbox {
+        name: DisplayName::new(name),
+        address: ClaimedAddress::new(address),
+    };
+    let mut to = vec![person("Priya Raman", "priya@example.com")];
+    if !matches!(kind, MeetingMailKind::Answer(_)) {
+        to.push(person("Sam Lee", "sam@example.net"));
+    }
+    AboutMeeting {
+        kind,
+        title: title.to_owned(),
+        to,
+    }
+}
+
+#[test]
+fn a_mail_about_a_meeting_counts_down_and_is_taken_back_without_a_window() {
+    let mut bench = Bench::new();
+    let answer = MeetingMailKind::Answer;
+    for (kind, words) in [
+        (
+            answer(InvitationAnswer::Accepted),
+            "Accepted “Q1 planning”. Priya Raman is told",
+        ),
+        (
+            answer(InvitationAnswer::Tentative),
+            "Maybe “Q1 planning”. Priya Raman is told",
+        ),
+        (
+            answer(InvitationAnswer::Declined),
+            "Declined “Q1 planning”. Priya Raman is told",
+        ),
+        (
+            MeetingMailKind::Invitation,
+            "Sending “Q1 planning” to 2 people",
+        ),
+        (MeetingMailKind::Change, "Telling 2 people about the change"),
+        (
+            MeetingMailKind::Cancellation,
+            "Cancelling “Q1 planning”: 2 people are told",
+        ),
+    ] {
+        let sending = |left| {
+            WritingEvent::Notice(Notice::MeetingSending {
+                draft: draft(5),
+                about: about(kind, "Q1 planning"),
+                left,
+            })
+        };
+        bench.hear(sending(10));
+        let told = bench.told();
+        assert_eq!(told.text, format!("{words} in 10 s"));
+        assert!(told.held && told.undo && told.starts);
+        assert_eq!(told.follows, Some(draft(5)));
+        let undo = Offered::Write(WritingCommand::TakeMeetingBack { draft: draft(5) });
+        assert_eq!(told.offer, Some(("Undo", undo)));
+        bench.hear(sending(0));
+        let told = bench.told();
+        assert_eq!(told.text, words);
+        assert!(told.held && told.offer.is_none() && !told.starts);
+        // Its card says that it was sent: the toast only goes.
+        bench.hear(WritingEvent::Notice(Notice::MeetingOver {
+            draft: draft(5),
+        }));
+        assert_eq!(bench.desk.take_effects(), [Effect::SendingOver(draft(5))]);
+    }
+    bench.hear(WritingEvent::Notice(Notice::MeetingWaits {
+        draft: draft(6),
+    }));
+    let told = bench.told();
+    assert_eq!(told.text, "Will send when you're back online");
+    assert_eq!((told.kind, told.undo, told.held), ("offline", true, false));
+}
+
+#[test]
+fn trouble_with_a_mail_about_a_meeting_leads_to_the_outbox() {
+    let mut bench = Bench::new();
+    let answer = MeetingMailKind::Answer(InvitationAnswer::Accepted);
+    let show = Some(("Show", Offered::Outbox(draft(5))));
+    for (kind, title, words) in [
+        (answer, "Q1 planning", "your answer “Q1 planning”"),
+        (answer, "", "your answer"),
+        (MeetingMailKind::Invitation, "Offsite", "“Offsite”"),
+    ] {
+        bench.hear(WritingEvent::Notice(Notice::MeetingFailed {
+            draft: draft(5),
+            about: about(kind, title),
+            account: bench.work.id,
+            reason: FailureReason::RecipientRefused,
+        }));
+        let told = bench.told();
+        let expected = format!("Couldn't send {words}: one of its addresses was refused.");
+        assert_eq!(told.text, expected);
+        assert!(told.error);
+        assert_eq!(told.in_turn, Some(draft(5)), "it takes no undo away");
+        assert_eq!(told.offer, show);
+    }
+    for (kind, title, words) in [
+        (answer, "Offsite", "your answer to “Offsite”"),
+        (answer, "", "your answer"),
+        (
+            MeetingMailKind::Invitation,
+            "Offsite",
+            "the invitation “Offsite”",
+        ),
+        (
+            MeetingMailKind::Change,
+            "Offsite",
+            "the change to “Offsite”",
+        ),
+        (MeetingMailKind::Cancellation, "Offsite", "“Offsite”"),
+    ] {
+        bench.hear(WritingEvent::Notice(Notice::MeetingUnsure {
+            draft: draft(5),
+            about: about(kind, title),
+        }));
+        let told = bench.told();
+        assert_eq!(told.text, format!("my-mail isn't sure {words} was sent."));
+        assert!(told.held && told.kind == "warning");
+        assert_eq!(told.offer, show);
+    }
 }
 
 #[test]
@@ -1193,6 +1506,23 @@ fn too_late_ends_only_the_opening_of_that_message() {
     bench.told();
     bench.hear(not_opened(ComposeId(taken)));
     assert_eq!(bench.told().text, said);
+}
+
+#[test]
+fn a_draft_of_another_program_that_is_encrypted_says_why_it_stays_closed() {
+    let mut bench = Bench::new();
+    bench.desk.go_on(message(3));
+    let (compose, _) = bench.opening();
+    bench.hear(WritingEvent::NotOpened {
+        compose,
+        problem: problem(ProblemReason::EncryptedElsewhere),
+    });
+    let told = bench.told();
+    assert!(told.error);
+    assert_eq!(
+        told.text,
+        "This draft was encrypted by another program, so my-mail can't open it for writing."
+    );
 }
 
 #[test]
@@ -1503,6 +1833,31 @@ fn a_mail_to_the_people_of_a_meeting_is_from_its_account() {
     assert_eq!((subject.as_str(), text.as_str()), ("Stand-up", ""));
     bench.arrives(bench.state(id, DraftKind::New));
     assert_eq!(bench.desk.windows(), [id]);
+}
+
+#[test]
+fn a_mail_to_one_person_can_begin_with_its_words() {
+    let mut bench = Bench::new();
+    let account = "0198c6de-0000-7000-8000-000000000001"
+        .parse()
+        .expect("an account's id");
+    let mara = Recipient::new("Mara", "mara@example.com".parse().expect("an address"));
+    bench.desk.write_to_one(
+        account,
+        Some(mara.clone()),
+        "Could you?".to_owned(),
+        "Hi Mara".to_owned(),
+    );
+    let (_, start) = bench.opening();
+    let filled = Start::Filled {
+        account: Some(account),
+        to: vec![mara],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "Could you?".to_owned(),
+        text: "Hi Mara".to_owned(),
+    };
+    assert_eq!(start, filled);
 }
 
 #[test]
@@ -1924,4 +2279,238 @@ fn what_was_pasted_as_words_is_said_where_it_is() {
     assert_eq!(missing_of(&bench, id), ["", SENTENCE]);
     bench.desk.pasted_in_part(id, Part::Signature);
     assert_eq!(missing_of(&bench, id), [SENTENCE; 2]);
+}
+
+// --- Encryption (DESIGN §3.40) ------------------------------------------------------------------
+
+/// The core says this of the mail's encryption.
+fn protects(bench: &mut Bench, id: ComposeId, protection: WritingProtection) {
+    let state = DraftState {
+        protection,
+        ..bench.state(id, DraftKind::New)
+    };
+    bench.hear(WritingEvent::State(Box::new(state)));
+}
+
+fn encrypted(bar: my_mail_core::writing::ProtectionBar) -> WritingProtection {
+    WritingProtection {
+        can: true,
+        wanted: MailProtection::Encrypted,
+        bar,
+        ..WritingProtection::default()
+    }
+}
+
+fn protection(bench: &Bench, id: ComposeId) -> protecting::Face {
+    bench.desk.protection(id, &calendar(NOW)).expect("a mail")
+}
+
+fn paul() -> Recipient {
+    let list = list("Paul Novak <paul.novak@example.com>");
+    let paul = list.recipients().next().cloned();
+    paul.expect("a person")
+}
+
+#[test]
+fn the_switch_moves_when_it_is_pressed() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    assert!(!protection(&bench, id).can);
+    let bar = my_mail_core::writing::ProtectionBar::Nothing;
+    let none = WritingProtection {
+        wanted: MailProtection::None,
+        ..encrypted(bar.clone())
+    };
+    protects(&mut bench, id, none.clone());
+    assert_eq!(protection(&bench, id).mode, "none");
+    bench.desk.protect(id, MailProtection::Encrypted);
+    assert_eq!(protection(&bench, id).mode, "encrypted");
+    let asked = WritingCommand::SetProtection {
+        compose: id,
+        protection: MailProtection::Encrypted,
+    };
+    assert_eq!(bench.sent(), [asked]);
+    // What the core said before it heard of it doesn't turn it back.
+    protects(&mut bench, id, none);
+    assert_eq!(protection(&bench, id).mode, "encrypted");
+    bench.desk.protect(id, MailProtection::Encrypted);
+    assert_eq!(bench.sent(), [], "it is on already");
+    protects(&mut bench, id, encrypted(bar));
+    assert_eq!(protection(&bench, id).mode, "encrypted");
+}
+
+#[test]
+fn every_button_of_the_bar_does_its_work() {
+    use my_mail_core::writing::ProtectionBar;
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    protects(
+        &mut bench,
+        id,
+        encrypted(ProtectionBar::Missing(vec![paul()])),
+    );
+    let help = |key: Option<&str>| {
+        Some(Help {
+            person: paul(),
+            key: key.map(str::to_owned),
+        })
+    };
+    assert_eq!(bench.desk.act(id, Act::Find), help(None));
+    let new = my_mail_core::writing::NewKey {
+        person: paul(),
+        key: "a1b2".to_owned(),
+    };
+    protects(
+        &mut bench,
+        id,
+        encrypted(ProtectionBar::AskFirst(vec![new])),
+    );
+    assert_eq!(bench.desk.act(id, Act::Compare), help(Some("a1b2")));
+    for act in [Act::Files, Act::Settings, Act::Encrypt] {
+        assert_eq!(bench.desk.act(id, act), None);
+    }
+    assert_eq!(bench.sent(), [], "nothing for the core");
+    let compose = id;
+    for (act, command) in [
+        (Act::RemoveQuote, WritingCommand::RemoveQuote { compose }),
+        (Act::KeepQuote, WritingCommand::KeepQuote { compose }),
+        (
+            Act::NewKeys,
+            // Those the bar shows, and no other.
+            WritingCommand::UseNewKeys {
+                compose,
+                keys: vec!["a1b2".to_owned()],
+            },
+        ),
+        (Act::DontOffer, WritingCommand::DontOffer { compose }),
+        (Act::Again, WritingCommand::TryProtectionAgain { compose }),
+        (
+            Act::UnlockKeyring,
+            WritingCommand::UnlockForWriting {
+                compose,
+                words: None,
+            },
+        ),
+        (Act::Readable, WritingCommand::SendReadable { compose }),
+    ] {
+        assert_eq!(bench.desk.act(id, act), None);
+        assert_eq!(bench.sent(), [command]);
+    }
+    assert_eq!(protection(&bench, id).mode, "none");
+    bench.desk.always_encrypt(id, true);
+    let always = WritingCommand::AlwaysEncrypt {
+        compose,
+        is_on: true,
+    };
+    assert_eq!(bench.sent(), [always]);
+
+    // Nothing is asked for a mail that is gone.
+    bench.closed(id, Closed::Nothing);
+    bench.desk.take_effects();
+    for act in Act::ALL {
+        assert_eq!(bench.desk.act(id, act), None);
+    }
+    bench.desk.always_encrypt(id, true);
+    assert_eq!(bench.sent(), []);
+    assert_eq!(bench.desk.protection(id, &calendar(NOW)), None);
+}
+
+#[test]
+fn send_that_stops_leads_to_the_bar() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.hear(WritingEvent::Blocked {
+        compose: id,
+        blocker: SendBlocker::Protection,
+    });
+    let effects = bench.desk.take_effects();
+    let to_the_bar =
+        |effect: &Effect| matches!(effect, Effect::Signal(which, Signal::Bar) if *which == id);
+    assert_eq!(effects.iter().filter(|one| to_the_bar(one)).count(), 1);
+    assert_eq!(bench.face(id).ask_kind, "");
+}
+
+#[test]
+fn a_passphrase_is_tried_once_at_a_time() {
+    use my_mail_core::writing::{OwnKeyTrouble, ProtectionBar};
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let key = my_mail_core::keys::OwnKeyId::from_bytes([1; 16]);
+    let ask = encrypted(ProtectionBar::OwnKey(OwnKeyTrouble::Ask(key)));
+    protects(&mut bench, id, ask.clone());
+    let before = protection(&bench, id).bar;
+    assert!(before.asks && !before.busy);
+    bench.desk.unlock(id, None);
+    bench.desk.unlock(id, None);
+    assert_eq!(bench.sent().len(), 1);
+    let waits = protection(&bench, id).bar;
+    assert!(waits.busy && waits.piece != before.piece);
+    // Other news of the mail don't end the waiting.
+    protects(&mut bench, id, ask);
+    assert!(protection(&bench, id).bar.busy);
+    let answer = |is_done| WritingEvent::Unlocked {
+        compose: id,
+        is_done,
+    };
+    bench.hear(answer(false));
+    let refused = protection(&bench, id).bar;
+    assert!(!refused.busy && !refused.problem.is_empty());
+    bench.desk.unlock(id, None);
+    bench.hear(answer(true));
+    let done = protection(&bench, id).bar;
+    assert!(!done.busy && done.problem.is_empty());
+}
+
+#[test]
+fn the_chips_say_who_can_read_it() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.desk.add(
+        id,
+        Field::To,
+        "Paul Novak <paul.novak@example.com>, nonsense",
+    );
+    let marks = |bench: &Bench| -> Vec<&str> {
+        let entries = bench.desk.entries(id, Field::To).expect("the field");
+        entries.iter().map(|(_, mark)| mark.icon()).collect()
+    };
+    assert_eq!(marks(&bench), ["", ""]);
+    let bar = my_mail_core::writing::ProtectionBar::Nothing;
+    let to = list("Paul Novak <paul.novak@example.com>, nonsense");
+    let state = DraftState {
+        to,
+        protection: WritingProtection {
+            people: vec![("paul.novak@example.com".to_owned(), false)],
+            ..encrypted(bar)
+        },
+        ..bench.state(id, DraftKind::New)
+    };
+    bench.hear(WritingEvent::State(Box::new(state)));
+    assert_eq!(marks(&bench), ["warning", ""]);
+}
+
+/// It is never taken to the server, so nothing promises that it will be.
+#[test]
+fn a_draft_that_is_encrypted_is_said_to_be_here_alone() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let says = |bench: &mut Bench, wanted| {
+        let state = DraftState {
+            save: SaveState::Local {
+                at: Timestamp::from_unix_millis(NOW),
+            },
+            protection: WritingProtection {
+                wanted,
+                ..encrypted(my_mail_core::writing::ProtectionBar::Nothing)
+            },
+            ..bench.state(id, DraftKind::New)
+        };
+        bench.hear(WritingEvent::State(Box::new(state)));
+        bench.face(id).save_text
+    };
+    assert!(says(&mut bench, MailProtection::None).contains("back online"));
+    assert_eq!(
+        says(&mut bench, MailProtection::Encrypted),
+        "Saved on this computer"
+    );
 }

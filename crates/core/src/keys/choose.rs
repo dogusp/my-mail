@@ -7,8 +7,6 @@
 //!    more keys that are compared or vouched for, then that of the account's own first key;
 //! 2. otherwise the way in which the fewest are missing, and those are named.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "writing uses it next"))]
-
 use my_mail_store::{KeyAddress, KeyKind, KeyRef};
 
 /// How far a key of somebody is known.
@@ -56,15 +54,15 @@ pub(crate) struct Person {
 
 /// The key for one person in one way.
 #[derive(Debug, PartialEq, Eq)]
-struct Pick<'a> {
-    key: &'a KeyRef,
-    is_known: bool,
+pub(crate) struct Pick<'a> {
+    pub(crate) key: &'a KeyRef,
+    pub(crate) is_known: bool,
     /// It took the place of one that was compared, and wasn't compared itself.
-    asks_first: bool,
+    pub(crate) asks_first: bool,
 }
 
 impl Person {
-    fn pick(&self, way: KeyKind) -> Option<Pick<'_>> {
+    pub(crate) fn pick(&self, way: KeyKind) -> Option<Pick<'_>> {
         let of_way = || self.keys.iter().filter(|one| one.key.kind() == way);
         let allowed = || of_way().filter(|one| one.is_allowed());
         let newest = |standing| {

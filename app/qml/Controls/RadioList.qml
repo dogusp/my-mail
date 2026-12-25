@@ -10,6 +10,8 @@ ChoiceGroup {
 
     // What explains each choice, in the same order.
     property list<string> notes
+    // Letters that people compare, after what explains it; none for most.
+    property list<string> codes
 
     spacing: 0
 
@@ -65,6 +67,17 @@ ChoiceGroup {
                 text: options.notes[option.index] ?? ""
                 Accessible.ignored: true
             }
+
+            Label {
+                objectName: "radioCode"
+                width: parent.width
+                visible: text.length > 0
+                textStyle: Label.Mono
+                tone: Label.Muted
+                enabled: options.enabled
+                text: options.codes[option.index] ?? ""
+                Accessible.ignored: true
+            }
         }
 
         FocusRing {
@@ -85,7 +98,7 @@ ChoiceGroup {
 
         Accessible.role: Accessible.RadioButton
         Accessible.name: modelData
-        Accessible.description: options.notes[index] ?? ""
+        Accessible.description: [options.notes[index], options.codes[index]].filter(part => part?.length > 0).join(", ")
         Accessible.checkable: true
         Accessible.checked: current
         Accessible.focusable: true

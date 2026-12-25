@@ -1,8 +1,8 @@
 import QtQuick
 import MyMail
 
-// "Propose a new time" on an invitation (DESIGN §3.13): the month and the time as for snoozing, what the
-// user's own calendar has then, the answer it goes with and a note. The meeting keeps its length. The core
+// "Propose a new time" for somebody else's meeting (DESIGN §3.13), on its invitation or in the calendar: the month and the time as for snoozing, what the
+// user's own calendar has then, the answer it goes with and a note. The meeting keeps its length, or the one it was dragged to. The core
 // (`MeetingProposal`) says what each day and time means and whether it can be proposed.
 //
 // A window of a message can be lower than this: it scrolls then.
@@ -10,12 +10,41 @@ PickerPopup {
     id: panel
 
     required property var proposal
+    // Where it stands: `calendar`, an event's own window by its name, or empty for a message.
+    property string owner
 
-    // Under `anchor`, or at the top of the window.
-    function show(anchor: Item, fromKeyboard: bool) {
+    readonly property KeyHold hold: KeyHold {}
+    // `Enter` dropped the meeting, which opened this, and it is still pressed.
+    property bool enterIsDown: false
+
+    // To be called once it is shown: the `Enter` that dropped the meeting is no answer to what just opened, however long it is held, nor is a
+    // second one right after it. Nobody has read anything by then, and the organiser would hear of it.
+    function waitForEnter(isDown: bool) {
+        enterIsDown = isDown
+        hold.last = Date.now()
+    }
+
+    // Everything that proposes goes through here.
+    function propose() {
+        const isTooEarly = enterIsDown || Date.now() - hold.last <= hold.gap
+        // Its release may have gone to another window: then the next one counts.
+        enterIsDown = false
+        if (isTooEarly)
+            hold.last = Date.now()
+        else
+            proposal.confirm()
+    }
+
+    // Under `anchor`, or at the top of the window; in `area` when `anchor` may go while it is open.
+    function show(anchor: Item, fromKeyboard: bool, area: Item) {
         noteField.text = proposal.note
         page.contentY = 0
-        openUnder(anchor, fromKeyboard)
+        enterIsDown = false
+        hold.last = 0
+        if (area)
+            openWithin(area, anchor, fromKeyboard)
+        else
+            openUnder(anchor, fromKeyboard)
     }
 
     objectName: "proposalPanel"
@@ -32,6 +61,11 @@ PickerPopup {
 
         function onFinished() {
             panel.close()
+        }
+        // There is one proposal: another place has it now.
+        function onOwnerChanged() {
+            if (panel.visible && panel.proposal.owner !== panel.owner)
+                panel.close()
         }
 
         // It comes a moment after the day or the time was chosen.
@@ -55,6 +89,13 @@ PickerPopup {
             width: page.width - 2 * x
             spacing: Theme.space12
 
+            Keys.onReleased: (event) => {
+                if (event.isAutoRepeat || !panel.enterIsDown || event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter)
+                    return
+                panel.enterIsDown = false
+                panel.hold.last = Date.now()
+            }
+
             PickersHeader {
                 width: parent.width
                 title: panel.name
@@ -67,7 +108,7 @@ PickerPopup {
                 objectName: "dates"
                 width: parent.width
                 dates: panel.proposal
-                onConfirmed: panel.proposal.confirm()
+                onConfirmed: panel.propose()
             }
 
             TimeChoice {
@@ -76,7 +117,7 @@ PickerPopup {
                 time: panel.proposal.time
                 problem: panel.proposal.timeProblem
                 onChosen: (time) => panel.proposal.setTime(time)
-                onAccepted: panel.proposal.confirm()
+                onAccepted: panel.propose()
             }
 
             // Its place stays while the calendar is asked, and when it cannot be read.
@@ -142,7 +183,7 @@ PickerPopup {
                 width: parent.width
                 label: "Note to the organiser (optional)"
                 onTextChanged: if (panel.engaged) panel.proposal.setNote(text)
-                onAccepted: panel.proposal.confirm()
+                onAccepted: panel.propose()
             }
 
             // Room for two lines, so that nothing moves while a time is chosen.
@@ -174,7 +215,7 @@ PickerPopup {
                     variant: Button.Primary
                     text: "Propose"
                     enabled: panel.proposal.ready
-                    onClicked: panel.proposal.confirm()
+                    onClicked: panel.propose()
                     Accessible.description: summary.text
                 }
             }

@@ -6,7 +6,7 @@
 mod common;
 
 use common::berlin;
-use my_mail_ical::{Calendar, CannotCut, InstanceId, Series, Window};
+use my_mail_ical::{Calendar, CalendarTime, CannotCut, InstanceId, Series, Window};
 
 /// The events are divided by a line with `--`.
 fn series(events: &str) -> Series {
@@ -728,6 +728,30 @@ fn the_first_of_all_later_ones_beside_a_rule_without_an_end() {
             assert_eq!(one, before);
         }
     }
+}
+
+/// A rule nobody here can read says of no time whether it is one of its own; it is left out for whoever can.
+#[test]
+fn a_time_is_left_out_of_a_rule_that_cannot_be_read() {
+    let time = CalendarTime::Zoned(
+        "2026-03-27T10:00".parse().unwrap(),
+        "Europe/Berlin".to_owned(),
+    );
+    let mut odd = series("DTSTART;TZID=Europe/Berlin:20260320T100000\nRRULE:FREQ=WEEKLY;BYDAY=XX");
+    let before = odd.clone();
+    assert!(!odd.leave_out(id("20260327T090000Z"), &berlin()));
+    assert_eq!(odd, before);
+    for _ in 0..2 {
+        assert!(odd.leave_out_time(&time));
+        let repeats = odd.master().unwrap().repeats();
+        assert_eq!(repeats.except, std::slice::from_ref(&time), "once");
+    }
+    assert!(odd.to_calendar().to_text().contains("BYDAY=XX"));
+    let mut alone =
+        series("RECURRENCE-ID:20260327T090000Z\nDTSTART:20260327T100000Z\nSUMMARY:Alone");
+    let before = alone.clone();
+    assert!(!alone.leave_out_time(&time));
+    assert_eq!(alone, before);
 }
 
 #[test]

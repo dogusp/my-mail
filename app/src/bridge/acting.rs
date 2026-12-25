@@ -9,8 +9,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
-use my_mail_core::commands::{CommandId, FolderFacts, Situation, takes_drop};
+use my_mail_core::commands::{
+    CommandId, FolderFacts, KeyPlace, Situation, takes_drop, takes_label,
+};
 use my_mail_core::palette::{Places, Recents, SettingPlace};
 use my_mail_core::{
     AccountId, AccountSummary, ActionEvent, Category, Event, FlagChange, FolderId, FolderRole,
@@ -57,6 +60,22 @@ pub(crate) struct OpenList {
     pub(crate) tabs: bool,
 }
 
+/// A message that is a file and has a window.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OpenFile {
+    pub(crate) message: MessageId,
+    pub(crate) path: PathBuf,
+    /// The file's name.
+    pub(crate) name: String,
+}
+
+impl std::fmt::Debug for OpenFile {
+    /// Without the names, which are the user's.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("OpenFile").field(&self.message).finish()
+    }
+}
+
 #[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)] // one flag per thing that is on screen or not
 pub(crate) struct Acting {
@@ -73,8 +92,12 @@ pub(crate) struct Acting {
     pub(crate) list: OpenList,
     /// The agenda stands in the place of the list: nothing in it is acted on.
     pub(crate) agenda: bool,
+    /// The contacts do, and some keys mean something else in them.
+    pub(crate) contacts: bool,
     /// The window of a single message is in front: its message is acted on.
     pub(crate) in_window: bool,
+    /// The messages that are files and have a window.
+    pub(crate) files: Vec<OpenFile>,
     /// What stands beside the folders when the agenda does not. The messages of the outbox have actions of
     /// their own, and over the results the list's tabs are not on screen.
     pub(crate) place: Place,
@@ -99,9 +122,10 @@ pub(crate) struct Acting {
     pub(crate) history: Option<HistoryStep>,
     /// A toast offers an undo of its own: an account that was removed.
     pub(crate) toast_undo: bool,
-    categories: HashMap<AccountId, Vec<Category>>,
     pub(crate) recents: Recents,
     pub(crate) settings: Vec<SettingPlace>,
+    /// Whose folders the rule editor lets one choose from.
+    pub(crate) chooses_for: Option<AccountId>,
     /// The rows of the folder pane.
     pub(crate) pane: Vec<PaneRow>,
     /// The first row of the list that is held, and what the quick actions ask of it and each after it.
@@ -138,13 +162,31 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut Acting) -> R) -> R {
     ACTING.with(|acting| f(&mut acting.borrow_mut()))
 }
 
+/// What can be done with a message that is a file, by its command. Copying it into a folder has the place of moving, whose
+/// name would not be true ([`super::commands_view::ready`]).
+fn for_files(id: CommandId) -> bool {
+    use CommandId as C;
+    matches!(
+        id,
+        C::Reply
+            | C::ReplyAll
+            | C::Forward
+            | C::SaveAs
+            | C::ViewSource
+            | C::NewMail
+            | C::Undo
+            | C::ZoomIn
+            | C::ZoomOut
+            | C::ZoomReset
+            | C::CommandPalette
+            | C::Shortcuts
+    )
+}
+
 impl Acting {
     /// Takes in an event of the core; false when it says nothing of this.
     pub(crate) fn apply(&mut self, event: &Event) -> bool {
         if self.data.apply(event) {
-            let accounts = self.data.accounts();
-            self.categories
-                .retain(|id, _| accounts.iter().any(|account| account.id == *id));
             return true;
         }
         let Event::Mail(MailEvent::Did(event)) = event else {
@@ -154,10 +196,6 @@ impl Acting {
             // An answer about what is not selected any more says nothing.
             ActionEvent::Selection { request, facts } if *request == self.request => {
                 self.facts.clone_from(facts);
-            }
-            ActionEvent::Categories(list) => {
-                self.categories
-                    .insert(list.account, list.categories.clone());
             }
             ActionEvent::History(history) => self.history.clone_from(&history.newest),
             _ => return false,
@@ -277,6 +315,13 @@ impl Acting {
                     .categories
                     .extend(add.iter().map(|name| (name.clone(), messages)));
             }
+            MailAction::MoveToLabel(label) => {
+                let messages = facts.messages;
+                facts
+                    .categories
+                    .retain(|(name, _)| name.key() != label.key());
+                facts.categories.push((label.clone(), messages));
+            }
             _ => {}
         }
     }
@@ -315,7 +360,7 @@ impl Acting {
     }
 
     pub(crate) fn categories(&self, account: AccountId) -> &[Category] {
-        self.categories.get(&account).map_or(&[], Vec::as_slice)
+        self.data.categories(account)
     }
 
     /// Whether a folder is Deleted Items or inside it.
@@ -372,16 +417,32 @@ impl Acting {
             can_undo: self.history.is_some() || self.toast_undo,
             signed_out: self.all_accounts(|account| self.data.needs_sign_in(account.id)),
             no_replies: self.all_accounts(|account| !account.kind.has_automatic_replies()),
-            no_reading_pane: self.agenda || self.one_pane,
+            no_shared_calendars: !self
+                .data
+                .accounts()
+                .iter()
+                .any(|account| account.kind.opens_shared_calendars()),
+            no_reading_pane: self.agenda || self.contacts || self.one_pane,
+            labels: self
+                .account(true)
+                .is_some_and(|account| self.data.has_labels(account)),
             ..Situation::default()
         };
-        let away = !self.in_window && (self.agenda || self.place == Place::Outbox);
+        let away = !self.in_window && (self.agenda || self.contacts || self.place == Place::Outbox);
         now.tabs = self.list.tabs && !away && self.place == Place::List && !self.in_window;
+        now.in_label = self.open_label().is_some() && !away;
         if away || self.choice.selection.is_none() {
             return now;
         }
         let place = self.facts.folder;
         now.selection.clone_from(&self.facts);
+        if self.file().is_some() {
+            // The core finds no such message in the accounts.
+            now.selection = SelectionFacts {
+                messages: 1,
+                ..SelectionFacts::default()
+            };
+        }
         let folder = place.and_then(|id| self.data.folder(id));
         now.selected_in = folder.map(|(_, folder)| folder.role);
         if self.in_window {
@@ -403,8 +464,18 @@ impl Acting {
         now
     }
 
+    /// The label whose own list the selected messages are looked at in.
+    pub(crate) fn open_label(&self) -> Option<&Category> {
+        match self.list.scope {
+            Some(ListScope::Label(id)) if self.place == Place::List && !self.in_window => {
+                self.data.label(id).map(|(_, label)| label)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether there are accounts, and `is` holds for each.
-    fn all_accounts(&self, is: impl Fn(&AccountSummary) -> bool) -> bool {
+    pub(crate) fn all_accounts(&self, is: impl Fn(&AccountSummary) -> bool) -> bool {
         let accounts = self.data.accounts();
         !accounts.is_empty() && accounts.iter().all(is)
     }
@@ -430,14 +501,37 @@ impl Acting {
         }
     }
 
+    /// The message acted on, when it is a file: it is in no account, so only a little can be done with it.
+    pub(crate) fn file(&self) -> Option<&OpenFile> {
+        let ReadingTarget::Message(message) = self.reading.as_ref()? else {
+            return None;
+        };
+        let mut files = self.files.iter();
+        files.find(|file| self.in_window && file.message == *message)
+    }
+
     /// Whether the interface has this command now. What has nowhere to go is not listed.
     pub(crate) fn offered(&self, id: CommandId) -> bool {
+        if self.file().is_some() {
+            return for_files(id);
+        }
         match id {
             // Messages of several accounts have no one Inbox to go to.
             CommandId::MoveToInbox => self.facts.account.is_some(),
             // A Mac has its menu bar in its place (DESIGN §3.46).
             CommandId::MainMenu => !crate::system::is_mac(),
             _ => true,
+        }
+    }
+
+    /// Whose own keys are heard: those of the calendar or of the contacts, while the main window shows them.
+    pub(crate) fn key_place(&self) -> Option<KeyPlace> {
+        if self.in_window {
+            None
+        } else if self.contacts {
+            Some(KeyPlace::Contacts)
+        } else {
+            self.agenda.then_some(KeyPlace::Calendar)
         }
     }
 
@@ -449,16 +543,23 @@ impl Acting {
             .map(|account| (account.id, self.data.name(account.id).to_owned()))
             .collect();
         let trees = accounts.filter_map(|account| self.data.tree(account.id));
-        Places::new(names, trees, self.settings.clone())
+        let mut places = Places::new(names, trees, self.settings.clone());
+        for account in self.data.accounts() {
+            if self.data.has_labels(account.id) {
+                places = places.with_labels(account.id, self.data.categories(account.id));
+            }
+        }
+        places
     }
 
     /// The account a new folder or category goes to: that of the selection, else that of the open
     /// folder, else the first.
     pub(crate) fn account(&self, of_selection: bool) -> Option<AccountId> {
         let selected = of_selection.then_some(self.facts.account).flatten();
-        let open = || match self.list.scope {
-            Some(ListScope::Folder(id)) => self.data.folder(id).map(|(account, _)| account),
-            _ => None,
+        let open = || {
+            self.list
+                .scope
+                .and_then(|scope| self.data.account_of(scope))
         };
         let first = || self.data.accounts().first().map(|account| account.id);
         selected.or_else(open).or_else(first)
@@ -492,9 +593,41 @@ impl Acting {
         self.pane.get(usize::try_from(row).ok()?)
     }
 
-    /// Whether the selected messages can be dropped on this row: a folder of their own account that
+    /// What dropping the selected messages on this row does, and the name of what it goes to.
+    pub(crate) fn takes(&self, row: i32) -> Option<(MailAction, &str)> {
+        if let Key::Label(id) = self.pane_row(row)?.key {
+            let (account, label) = self.data.label(id)?;
+            let takes = self.choice.selection.is_some()
+                && takes_label(&self.facts, &label.name, account, self.leaves_for_a_label());
+            return takes.then(|| {
+                let action = MailAction::MoveToLabel(label.name.clone());
+                (action, label.name.as_str())
+            });
+        }
+        let folder = self.takes_into(row)?;
+        let (_, row) = self.data.folder(folder)?;
+        Some((MailAction::MoveTo(folder), row.name.as_str()))
+    }
+
+    /// Whether some of the selected messages may be where a label takes them out of: an Inbox, Spam, the bin or Snoozed.
+    pub(crate) fn leaves_for_a_label(&self) -> bool {
+        let Some(folder) = self.facts.folder else {
+            return true;
+        };
+        let Some((account, row)) = self.data.folder(folder) else {
+            return true;
+        };
+        let snoozed = self.data.tree(account).and_then(|tree| tree.snoozed);
+        snoozed == Some(folder)
+            || matches!(
+                row.role,
+                FolderRole::Inbox | FolderRole::JunkEmail | FolderRole::DeletedItems
+            )
+    }
+
+    /// The folder of a row the selected messages can be dropped on: one of their own account that
     /// they are not all in already. Nothing is put in Snoozed by hand.
-    pub(crate) fn takes(&self, row: i32) -> Option<FolderId> {
+    fn takes_into(&self, row: i32) -> Option<FolderId> {
         let folder = self.pane_folder(row)?;
         let (account, _) = self.data.folder(folder)?;
         let snoozed = self.data.tree(account).and_then(|tree| tree.snoozed);
@@ -518,7 +651,8 @@ impl Acting {
 pub(crate) mod tests {
     use my_mail_core::{
         AccountCategories, AccountKind, AccountSummary, Activity, CategoryColour, CategoryName,
-        ConversationKey, FavouriteFolder, FolderName, FolderRow, ListId, MessageId, UndoHistory,
+        ConversationKey, FavouriteFolder, FolderName, FolderRow, LabelId, ListId, MessageId,
+        UndoHistory,
     };
 
     use my_mail_core::writing::DraftId;
@@ -526,7 +660,7 @@ pub(crate) mod tests {
     use my_mail_core::commands::availability;
 
     use super::super::mail_data::tests::{
-        account, activity, favourites, folder, folder_id, sync, tree,
+        account, activity, favourites, folder, folder_id, label, labels_of, sync, tree,
     };
     use super::*;
 
@@ -667,7 +801,7 @@ pub(crate) mod tests {
         choose(&mut acting, work.id, 1, 1);
         acting.facts.messages = 3;
         let key = ConversationKey {
-            folder: folder_id(1),
+            place: folder_id(1).into(),
             conversation: "c1".parse().unwrap(),
         };
         acting.reading = Some(ReadingTarget::Conversation(key));
@@ -701,6 +835,17 @@ pub(crate) mod tests {
         acting.agenda = false;
         acting.one_pane = true;
         assert!(acting.situation().no_reading_pane);
+    }
+
+    #[test]
+    fn a_colleague_s_calendar_needs_a_work_account_of_microsofts() {
+        let (mut acting, work, home) = acting();
+        assert!(!acting.situation().no_shared_calendars);
+        acting.apply(&Event::Accounts(vec![home]));
+        assert!(acting.situation().no_shared_calendars);
+        acting.apply(&Event::Accounts(vec![work]));
+        assert!(!acting.situation().no_shared_calendars);
+        assert!(Acting::default().situation().no_shared_calendars);
     }
 
     #[test]
@@ -748,6 +893,10 @@ pub(crate) mod tests {
         assert!(!now.tabs);
         assert!(now.folder.is_some(), "the folder is still open");
         acting.agenda = false;
+        acting.contacts = true;
+        assert_eq!(acting.situation().selection, SelectionFacts::default());
+        assert!(acting.situation().no_reading_pane);
+        acting.contacts = false;
         // Under the results of a search there are none either, but what is read is acted on.
         acting.place = Place::Results;
         assert!(!acting.situation().tabs);
@@ -911,10 +1060,14 @@ pub(crate) mod tests {
         assert_eq!(acting.categories(work.id), [] as [Category; 0]);
         let list = AccountCategories {
             account: work.id,
+            tags: my_mail_core::Tags::Categories,
             categories: vec![Category {
+                id: LabelId::from_raw(1).expect("an id"),
                 name: CategoryName::new("Travel").expect("a name"),
                 colour: CategoryColour::NONE,
                 messages: 2,
+                unread: 1,
+                shown: true,
             }],
         };
         assert!(acting.apply(&Event::Mail(MailEvent::Did(ActionEvent::Categories(list)))));
@@ -975,5 +1128,90 @@ pub(crate) mod tests {
         for row in [-1, 0, 12] {
             assert_eq!(acting.row_marks(row), RowMarks::default(), "{row}");
         }
+    }
+
+    /// Personal as Gmail, with the labels Travel (31) and Receipts (32); its Travel is open.
+    pub(crate) fn with_labels() -> (Acting, AccountSummary) {
+        let (mut acting, _, home) = acting();
+        let mut travel = label(31, "Travel", true);
+        travel.unread = 4;
+        acting.apply(&labels_of(
+            home.id,
+            vec![travel, label(32, "Receipts", false)],
+        ));
+        acting.list.scope = Some(ListScope::Label(label_id(31)));
+        let row = PaneRow {
+            key: Key::Label(label_id(31)),
+            account: Some(home.id),
+            expanded: false,
+            needs_sign_in: false,
+        };
+        acting.pane.push(row);
+        (acting, home)
+    }
+
+    pub(crate) fn label_id(id: i64) -> LabelId {
+        LabelId::from_raw(id).expect("a label's id")
+    }
+
+    #[test]
+    fn in_a_label_s_list_the_words_and_places_are_of_labels() {
+        let (mut acting, home) = with_labels();
+        choose(&mut acting, home.id, 21, 2);
+        assert_eq!(acting.account(false), Some(home.id));
+        assert_eq!(
+            acting.open_label().map(|one| one.name.as_str()),
+            Some("Travel")
+        );
+        let now = acting.situation();
+        assert!(now.in_label && now.labels);
+        assert_eq!(acting.places().pick_labels(None, None, "", 9).len(), 2);
+        // Under the agenda the list is not looked at.
+        acting.agenda = true;
+        assert!(!acting.situation().in_label);
+        acting.agenda = false;
+        // An account with categories offers none of them as a place.
+        let (work, _, _) = super::tests::acting();
+        assert!(!work.situation().labels);
+        assert_eq!(work.places().pick_labels(None, None, "", 9), []);
+    }
+
+    #[test]
+    fn a_label_takes_messages_that_it_would_change() {
+        let (mut acting, home) = with_labels();
+        let row = i32::try_from(acting.pane.len()).unwrap() - 1;
+        let takes = |acting: &Acting| {
+            acting
+                .takes(row)
+                .map(|(action, name)| (action, name.to_owned()))
+        };
+        assert_eq!(takes(&acting), None, "nothing is selected");
+        let travel = CategoryName::new("Travel").expect("a name");
+        let moved = (MailAction::MoveToLabel(travel.clone()), "Travel".to_owned());
+        // In the Inbox, with the label or without it.
+        choose(&mut acting, home.id, 21, 2);
+        assert_eq!(takes(&acting), Some(moved.clone()));
+        acting.did(&moved.0);
+        assert_eq!(acting.facts().categories, [(travel, 2)]);
+        // It takes them out of the bin, Spam and Snoozed too, whether they have it or not.
+        let mut told = acting.data.tree(home.id).expect("its folders").clone();
+        told.rows.push(folder(24, "Spam", FolderRole::JunkEmail, 0));
+        told.rows
+            .push(folder(25, "Snoozed", FolderRole::Regular, 0));
+        told.snoozed = Some(folder_id(25));
+        acting.apply(&Event::Mail(MailEvent::Folders(told)));
+        for place in [22, 24, 25] {
+            choose(&mut acting, home.id, place, 2);
+            acting.did(&moved.0);
+            assert_eq!(takes(&acting), Some(moved.clone()), "{place}");
+        }
+        // Elsewhere: only where one of them has not got it.
+        choose(&mut acting, home.id, 23, 3);
+        assert_eq!(takes(&acting), Some(moved));
+        acting.facts.categories = vec![(CategoryName::new("travel").expect("a name"), 3)];
+        assert_eq!(takes(&acting), None);
+        let work = acting.data.accounts()[0].id;
+        choose(&mut acting, work, 1, 4);
+        assert_eq!(takes(&acting), None, "another account's");
     }
 }

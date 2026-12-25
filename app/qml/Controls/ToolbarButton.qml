@@ -11,8 +11,13 @@ T.Button {
     property string iconName
     property string shortcut
 
+    // Without its words, where there is no room for them; they are its name all the same.
+    property bool showText: true
+    // A switch that is on: it stands on `selection`.
+    property bool on: false
+
     readonly property color inkColor: !enabled ? Theme.faint
-                                    : hovered || down || visualFocus ? Theme.text : Theme.textSoft
+                                    : on || hovered || down || visualFocus ? Theme.text : Theme.textSoft
 
     implicitWidth: implicitContentWidth + leftPadding + rightPadding
     implicitHeight: Theme.control
@@ -28,7 +33,7 @@ T.Button {
     font.weight: Theme.weightMedium
 
     contentItem: Item {
-        implicitWidth: label.x + label.implicitWidth
+        implicitWidth: control.showText ? label.x + label.implicitWidth : icon.width
         implicitHeight: label.implicitHeight
 
         Icon {
@@ -43,6 +48,7 @@ T.Button {
         Text {
             id: label
 
+            visible: control.showText
             x: icon.visible ? icon.width + control.spacing : 0
             anchors.verticalCenter: parent.verticalCenter
             width: Math.min(implicitWidth, parent.width - x)
@@ -69,8 +75,20 @@ T.Button {
         }
     }
 
-    Keys.onReturnPressed: (event) => { control.animateClick(); event.accepted = true }
-    Keys.onEnterPressed: (event) => { control.animateClick(); event.accepted = true }
+    // As in Button: while a key is held it presses once.
+    Keys.onReturnPressed: (event) => { if (!hold.repeats(event) && !control.down) control.animateClick(); event.accepted = true }
+    Keys.onEnterPressed: (event) => { if (!hold.repeats(event) && !control.down) control.animateClick(); event.accepted = true }
+    Keys.onSpacePressed: (event) => { event.accepted = hold.repeats(event) }
+    Keys.onReleased: (event) => { event.accepted = event.isAutoRepeat && event.key === Qt.Key_Space }
+
+    readonly property KeyHold hold: KeyHold {}
+
+    // Gives it the keyboard where the user didn't go there and it sends, deletes, answers or confirms: the second press of a quick pair
+    // does nothing (DESIGN §4.3).
+    function takeKeys(reason: int) {
+        hold.rest()
+        forceActiveFocus(reason)
+    }
 
     Accessible.role: Accessible.Button
     Accessible.name: text

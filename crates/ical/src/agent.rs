@@ -109,6 +109,22 @@ impl Calendar {
         }
     }
 
+    /// Says that the organiser hears by mail what the user does with the meeting, and not from the server (RFC 6638 3.2.2.2): the
+    /// invitation came by mail. Who else is invited is not the user's to tell.
+    pub fn answer_the_organizer_by_mail(&mut self) {
+        for event in self
+            .series
+            .iter_mut()
+            .flat_map(crate::series::Series::events_mut)
+        {
+            for property in event.component.properties_mut() {
+                if property.is("ORGANIZER") {
+                    property.set_parameter("SCHEDULE-AGENT", ScheduleAgent::Client.name());
+                }
+            }
+        }
+    }
+
     /// Leaves everybody to the server, also whom it was not to tell before: they are new to it, and it invites them.
     pub fn let_the_server_tell(&mut self) {
         self.set_schedule_agent(ScheduleAgent::Server);
@@ -169,6 +185,19 @@ mod tests {
         calendar.set_schedule_agent(ScheduleAgent::Nobody);
         assert!(event(&calendar).server_tells_the_invited());
         assert_eq!(event(&calendar).left_to_others().len(), 2);
+    }
+
+    #[test]
+    fn the_organiser_alone_can_be_answered_by_mail() {
+        let mut calendar = read("ATTENDEE;CN=Ben:mailto:ben@example.com\r\n");
+        calendar.answer_the_organizer_by_mail();
+        assert!(!event(&calendar).server_tells_the_organizer());
+        assert!(event(&calendar).server_tells_the_invited());
+        assert_eq!(event(&calendar).left_to_others(), []);
+        let once = calendar.to_text();
+        assert_eq!(once.matches("SCHEDULE-AGENT").count(), 1, "{once}");
+        calendar.answer_the_organizer_by_mail();
+        assert_eq!(calendar.to_text(), once);
     }
 
     #[test]

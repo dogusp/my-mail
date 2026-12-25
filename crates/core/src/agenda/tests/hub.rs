@@ -28,7 +28,7 @@ use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
 use crate::reading::Desktop;
 use crate::test_server::own_server;
-use crate::{Event, Events, Settings};
+use crate::{Event, Events};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_millis(250);
@@ -93,11 +93,18 @@ impl Mailbox for Tokens {
 
 /// A clock moved by hand. Moving it wakes whoever waits, like the real one.
 #[derive(Clone)]
-pub(crate) struct ManualClock(watch::Sender<(Now, TimeZone)>);
+pub(crate) struct ManualClock(
+    watch::Sender<(Now, TimeZone)>,
+    Arc<Mutex<Option<Meanwhile>>>,
+);
+
+/// What happens elsewhere while somebody looks at the clock; `true` once it is over.
+type Meanwhile = Box<dyn FnMut() -> bool + Send>;
 
 impl ManualClock {
     pub(crate) fn new(wall: Timestamp, zone: TimeZone) -> Self {
-        Self(watch::Sender::new((Now { wall, steady: 0 }, zone)))
+        let time = watch::Sender::new((Now { wall, steady: 0 }, zone));
+        Self(time, Arc::default())
     }
 
     /// Time goes by; asleep, only on the wall.
@@ -112,6 +119,11 @@ impl ManualClock {
 }
 
 impl ManualClock {
+    /// Has `meanwhile` run whenever somebody looks at the clock, before they see it, until it says that it is done.
+    pub(crate) fn meanwhile(&self, meanwhile: impl FnMut() -> bool + Send + 'static) {
+        *self.1.lock().unwrap() = Some(Box::new(meanwhile));
+    }
+
     /// The computer is somewhere else.
     pub(crate) fn travel(&self, zone: TimeZone) {
         self.0.send_modify(|(_, there)| *there = zone);
@@ -120,6 +132,11 @@ impl ManualClock {
 
 impl Clock for ManualClock {
     fn now(&self) -> Now {
+        let mut held = self.1.lock().unwrap();
+        if held.as_mut().is_some_and(|meanwhile| meanwhile()) {
+            *held = None;
+        }
+        drop(held);
         self.0.borrow().0
     }
 
@@ -137,9 +154,11 @@ impl Clock for ManualClock {
 
 /// Opens nothing, and notes what it was asked to.
 #[derive(Clone, Default)]
-struct FakeDesktop {
-    opened: Arc<Mutex<Vec<String>>>,
-    refuses: Arc<Mutex<bool>>,
+pub(crate) struct FakeDesktop {
+    pub(crate) opened: Arc<Mutex<Vec<String>>>,
+    pub(crate) refuses: Arc<Mutex<bool>>,
+    /// The files it was given to open, with what was in them.
+    pub(crate) files: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
 }
 
 impl Desktop for FakeDesktop {
@@ -159,11 +178,19 @@ impl Desktop for FakeDesktop {
 
     fn open_file(
         &self,
-        _: &std::path::Path,
-        _: std::fs::File,
+        path: &std::path::Path,
+        file: std::fs::File,
         _: ParentWindow,
     ) -> impl Future<Output = Result<(), BrowserError>> + Send {
-        std::future::ready(Err(BrowserError::Refused(2)))
+        let content = std::io::read_to_string(file).unwrap();
+        let mut files = self.files.lock().unwrap();
+        files.push((path.to_owned(), content));
+        let refuses = *self.refuses.lock().unwrap();
+        std::future::ready(if refuses {
+            Err(BrowserError::Refused(2))
+        } else {
+            Ok(())
+        })
     }
 }
 
@@ -239,7 +266,6 @@ struct Bench {
     store: Store,
     mailboxes: watch::Sender<Mailboxes<Tokens>>,
     network: watch::Sender<Connectivity>,
-    settings: watch::Sender<Settings>,
     clock: ManualClock,
     desktop: FakeDesktop,
     inputs: mpsc::UnboundedSender<Input>,
@@ -279,7 +305,6 @@ impl Bench {
         let clock = ManualClock::new(local(&berlin(), "2026-12-22T08:00"), berlin());
         let mailboxes = watch::Sender::new(boxes);
         let network = watch::Sender::new(connectivity);
-        let settings = watch::Sender::new(Settings::default());
         let desktop = FakeDesktop::default();
         let (tx, rx) = mpsc::unbounded_channel();
         let base = url::Url::parse(&format!("{}/v1.0", server.uri())).unwrap();
@@ -292,7 +317,6 @@ impl Bench {
             clients: Clients::new(graph, store.clone()),
             mailboxes: mailboxes.subscribe(),
             network: network.subscribe(),
-            settings: settings.subscribe(),
             desktop: desktop.clone(),
             clock: clock.clone(),
             events: EventSink::new(tx),
@@ -303,7 +327,6 @@ impl Bench {
             store,
             mailboxes,
             network,
-            settings,
             clock,
             desktop,
             inputs: opened.inputs,
@@ -359,16 +382,6 @@ impl Bench {
 
     async fn current(&mut self) -> Agenda {
         self.agenda(|agenda| agenda.known == Known::Current).await
-    }
-
-    async fn card(&mut self, wanted: impl Fn(&Card) -> bool) -> Card {
-        loop {
-            if let AgendaEvent::Card(card) = self.event().await
-                && wanted(&card)
-            {
-                return card;
-            }
-        }
     }
 
     async fn details(&mut self, wanted: impl Fn(&EventDetails) -> bool) -> EventDetails {
@@ -453,23 +466,8 @@ async fn it_is_read_kept_and_there_without_a_connection() {
         bench.event().await,
         AgendaEvent::Agenda(Agenda { known: Known::Loading, ref days, .. }) if days.is_empty()
     ));
-    assert!(matches!(
-        bench.event().await,
-        AgendaEvent::Card(Card {
-            content: CardContent::Hidden,
-            ..
-        })
-    ));
     let agenda = bench.current().await;
     assert_eq!(titles(&agenda), [row(0, "Stand-up"), row(1, "Tomorrow")]);
-    let card = bench.card(|_| true).await;
-    let CardContent::Meeting(next) = card.content else {
-        panic!("{card:?}");
-    };
-    assert_eq!(
-        (next.title.as_str(), next.countdown),
-        ("Stand-up", Countdown::StartsAt)
-    );
     // From yesterday's first moment to two weeks ahead, in the user's time zone.
     let asked = bench.server.received_requests().await.unwrap();
     let query: Vec<String> = asked[0]
@@ -489,12 +487,6 @@ async fn it_is_read_kept_and_there_without_a_connection() {
         offline: true,
     };
     assert_eq!((agenda.known, titles(&agenda).len()), (as_of, 2));
-    let card = bench.card(|_| true).await;
-    let said = AsOf {
-        read_at,
-        offline: true,
-    };
-    assert_eq!(card.as_of, Some(said));
     assert_eq!(bench.requests().await, 0);
     // The connection is back.
     bench.network.send_replace(Connectivity::Online);
@@ -570,13 +562,7 @@ async fn it_is_read_every_few_minutes_and_told_only_when_it_changed() {
 async fn time_goes_by_on_the_screen_without_a_request() {
     let mut bench = Bench::new(1, morning()).await;
     bench.asked(1).await;
-    // 09:18: twelve minutes to go. The readings in between say the same.
-    bench.clock.pass(78 * MINUTE, false);
-    let countdown = |wanted| move |card: &Card| matches!(&card.content, CardContent::Meeting(next) if next.countdown == wanted);
-    bench.card(countdown(Countdown::StartsIn(12))).await;
-    bench.clock.pass(MINUTE, false);
-    bench.card(countdown(Countdown::StartsIn(11))).await;
-    bench.clock.pass(11 * MINUTE, false);
+    bench.clock.pass(90 * MINUTE, false);
     let agenda = bench
         .agenda(|agenda| agenda.days[0].timed[0].phase == Phase::Now)
         .await;
@@ -584,7 +570,7 @@ async fn time_goes_by_on_the_screen_without_a_request() {
     assert_eq!(agenda.begun, 1);
     bench.clock.pass(30 * MINUTE, false);
     bench
-        .card(|card| card.content == CardContent::NothingElseToday)
+        .agenda(|agenda| agenda.days[0].timed[0].phase == Phase::Past)
         .await;
     // Midnight: tomorrow is today.
     bench.clock.pass(14 * 60 * MINUTE, false);
@@ -769,25 +755,6 @@ async fn an_account_that_leaves_is_not_read_to_the_end() {
     bench.stop().await;
 }
 
-#[tokio::test]
-async fn the_card_can_be_turned_off() {
-    let mut bench = Bench::new(1, morning()).await;
-    bench.current().await;
-    bench.settle().await;
-    let off = Settings {
-        next_meeting: false,
-        ..Settings::default()
-    };
-    bench.settings.send_replace(off);
-    let card = bench.card(|_| true).await;
-    assert_eq!(card.content, CardContent::Hidden);
-    bench.settings.send_replace(Settings::default());
-    bench
-        .card(|card| matches!(card.content, CardContent::Meeting(_)))
-        .await;
-    bench.stop().await;
-}
-
 fn series_of_stand_ups() -> (u16, Value) {
     let mut stand_up = event("Stand-up", "2026-12-22T09:30", "2026-12-22T10:00");
     stand_up["type"] = json!("occurrence");
@@ -941,10 +908,7 @@ fn without_mail_it_says_that_there_is_nothing() {
     let kinds: Vec<&str> = std::iter::from_fn(|| events.try_recv())
         .map(|event| event.kind())
         .collect();
-    assert_eq!(
-        kinds,
-        ["Agenda.Agenda", "Agenda.Card", "Agenda.DetailsGone"]
-    );
+    assert_eq!(kinds, ["Agenda.Agenda", "Agenda.DetailsGone"]);
 }
 
 /// What was asked before the network went away can still be answered. It is shown, and proves nothing about

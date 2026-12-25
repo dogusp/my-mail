@@ -56,7 +56,7 @@ impl std::fmt::Debug for PendingAnswer {
     }
 }
 
-fn column(answer: InvitationAnswer) -> i64 {
+pub(crate) fn column(answer: InvitationAnswer) -> i64 {
     match answer {
         InvitationAnswer::Accepted => 0,
         InvitationAnswer::Tentative => 1,
@@ -64,7 +64,7 @@ fn column(answer: InvitationAnswer) -> i64 {
     }
 }
 
-fn from_column(value: i64) -> Option<InvitationAnswer> {
+pub(crate) fn from_column(value: i64) -> Option<InvitationAnswer> {
     match value {
         0 => Some(InvitationAnswer::Accepted),
         1 => Some(InvitationAnswer::Tentative),

@@ -279,11 +279,11 @@ FocusScope {
             Accessible.name: pane.messages.signInText
         }
 
-        // --- Automatic replies, and links to addresses (DESIGN §3.23) ------------------------
+        // --- The keyring, automatic replies, keys, and links to addresses (DESIGN §3.23, §3.48) ---
         Loader {
             objectName: "listNotices"
             active: pane.notices !== null
-            visible: active && (pane.notices.repliesText.length > 0 || pane.notices.askMailLinks)
+            visible: (item as ListNotices)?.speaks ?? false
             Layout.fillWidth: true
             Layout.leftMargin: Theme.space12
             Layout.rightMargin: Theme.space12

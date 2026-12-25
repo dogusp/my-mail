@@ -41,9 +41,11 @@ async fn writing_child() {
         media_type: String::new(),
         size: copy.size(),
         content_id: None,
+        sealed_for: None,
         copy: Some(copy),
         server_id: None,
         origin: None,
+        hidden: None,
     };
     store.add_draft_file(id, file).await.unwrap().unwrap();
     store
@@ -104,7 +106,7 @@ async fn what_was_written_survives_a_crash() {
     let copies = || std::fs::read_dir(directory.join("drafts")).unwrap().count();
     assert_eq!(copies(), 2);
     store
-        .tidy_drafts(Timestamp::from_unix_millis(0))
+        .tidy_drafts(Timestamp::from_unix_millis(0), Vec::new())
         .await
         .unwrap();
     assert_eq!(copies(), 1, "only the one nobody has goes");

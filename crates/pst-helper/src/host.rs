@@ -12,10 +12,10 @@ use my_mail_pst::{Contents, FolderId, ItemKind, Loss, MessageError, MessageId, P
 use tokio::io::{AsyncSeek, AsyncSeekExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::time::Instant;
 
-use crate::check::{Content, Listing, Once, Survey, Task, Whole};
+use crate::check::{self, Content, Listing, Once, Survey, Task, Whole};
 use crate::error::{Cause, Error, Lie};
 use crate::pace::Pace;
-use crate::protocol::{Answer, MOST_ENTRIES, NotRead, Request};
+use crate::protocol::{Answer, MOST_ENTRIES, NotRead, NotWritten, Request};
 
 /// The name of the program, which stands beside my-mail in every package.
 const PROGRAM: &str = "my-mail-pst";
@@ -70,7 +70,7 @@ pub struct Item {
     pub date: Option<Timestamp>,
     /// How large it is, about; as the file says.
     pub size: Option<u64>,
-    /// What it is. Only [`ItemKind::Mail`] can be written.
+    /// What it is: [`PstFile::write_message`] writes mail, [`PstFile::write_item`] appointments and contacts.
     pub kind: ItemKind,
 }
 
@@ -94,6 +94,17 @@ pub struct Message {
     pub is_draft: bool,
     /// Whether it had no number (`Message-ID`) and got one.
     pub has_made_number: bool,
+    /// How many bytes it has.
+    pub size: u64,
+    /// What is missing.
+    pub losses: Vec<Loss>,
+}
+
+/// What became of an appointment or a contact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thing {
+    /// Which of the two it is.
+    pub kind: ItemKind,
     /// How many bytes it has.
     pub size: u64,
     /// What is missing.
@@ -291,6 +302,39 @@ impl PstFile {
     where
         O: AsyncWrite + AsyncSeek + Unpin,
     {
+        let task = Content::default;
+        self.write(&Request::Message(id), task, out).await.map(told)
+    }
+
+    /// Writes an appointment as iCalendar, or a contact or a list of contacts as vCard, to `out`, from where that is. What is
+    /// in the text is a stranger's: `crates/ical` reads it. The rest is as with [`write_message`](Self::write_message).
+    ///
+    /// # Errors
+    /// As with [`write_message`](Self::write_message); [`MessageError::NoItem`] for what is neither.
+    pub async fn write_item<O>(&mut self, id: MessageId, out: &mut O) -> Result<Thing, Error>
+    where
+        O: AsyncWrite + AsyncSeek + Unpin,
+    {
+        let task = check::Thing::default;
+        let (kind, whole) = self.write(&Request::Item(id), task, out).await?;
+        Ok(Thing {
+            kind,
+            size: whole.size,
+            losses: whole.losses,
+        })
+    }
+
+    /// Lets the process write something, once more in a new one if it may have died of what it did before.
+    async fn write<T, D, O>(
+        &mut self,
+        request: &Request,
+        task: impl Fn() -> T,
+        out: &mut O,
+    ) -> Result<D, Error>
+    where
+        T: Task<Done = Result<D, NotWritten>>,
+        O: AsyncWrite + AsyncSeek + Unpin,
+    {
         let start = out
             .stream_position()
             .await
@@ -298,8 +342,7 @@ impl PstFile {
         loop {
             let is_used = self.ready().await?;
             let mut into = Place { out, start };
-            let request = Request::Message(id);
-            let result = self.ask_into(&request, Content::default(), &mut into).await;
+            let result = self.ask_into(request, task(), &mut into).await;
             // It may have died of what it did before, and not of this message. Time is counted for each alone.
             let is_slow = matches!(
                 &result,
@@ -308,15 +351,13 @@ impl PstFile {
                 )))
             );
             if is_used && !is_slow && matches!(result, Err(Failure::Ended(_))) {
-                tracing::debug!("the message is asked for again in a new process");
+                tracing::debug!("it is asked for again in a new process");
                 rewind(out, start).await?;
                 continue;
             }
-            let whole = match self.settle(result)? {
-                Ok(whole) => whole,
-                Err(error) => return Err(MessageError::from(error).into()),
-            };
-            return Ok(told(whole));
+            return self
+                .settle(result)?
+                .map_err(|error| MessageError::from(error).into());
         }
     }
 

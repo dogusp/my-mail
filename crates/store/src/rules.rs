@@ -9,13 +9,13 @@
 //!   message that somebody moves into the Inbox again.
 //! - **Old mail is left alone**: a rule looks at what was received since it was made or switched on, by the server's times.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use my_mail_model::{
     AccountId, CategoryName, FlagStatus, Folder, FolderId, FolderName, FolderRole, Importance,
     MailAction, Mailbox, MeetingMessage, MessageId, Rule, RuleAction, RuleFolder, RuleId, RuleLock,
-    ServerId, Subject, Timestamp,
+    ServerId, Subject, Timestamp, rule_text,
 };
 use rusqlite::params;
 use sha2::{Digest, Sha256};
@@ -451,6 +451,13 @@ impl Row {
         RuleId::from_raw(self.id).ok_or_else(|| db.invalid("rules", "id"))
     }
 
+    /// The ids that were at the server before it was asked to make this one.
+    fn ids_before(&self) -> Vec<String> {
+        let ids = self.before.as_deref();
+        ids.and_then(|ids| serde_json::from_str(ids).ok())
+            .unwrap_or_default()
+    }
+
     fn wanted(&self, db: Db<'_>) -> Result<Rule<RuleFolder>, StoreError> {
         let mut rule = Rule::from_stored(&self.rule).map_err(|_| db.invalid("rules", "rule"))?;
         rule.name.clone_from(&self.name);
@@ -642,6 +649,99 @@ pub(crate) fn of_another_mailbox(
     Ok(())
 }
 
+/// Says every rule of `account` anew with `change`, which answers whether it changed one. A look at mail that is under way begins again.
+pub(crate) fn rewrite(
+    db: Db<'_>,
+    account: &str,
+    mut change: impl FnMut(&mut Rule<RuleFolder>) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    let rules = db.all(
+        "SELECT id, rule FROM rules WHERE account_id = ?1 ORDER BY id",
+        [account],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for (id, text) in rules {
+        let invalid = |_| db.invalid("rules", "rule");
+        let mut rule = Rule::<RuleFolder>::from_stored(&text).map_err(invalid)?;
+        if change(&mut rule)? {
+            db.run(
+                "UPDATE rules SET rule = ?2, version = version + 1 WHERE id = ?1",
+                params![id, rule.to_stored().map_err(invalid)?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// A message that had its turn with the rules.
+pub(crate) struct Had {
+    /// Its id at the server.
+    pub(crate) server_id: String,
+    /// When.
+    pub(crate) at: i64,
+    /// What it is known by where nobody can say its new id: see [`mark_by_content`].
+    pub(crate) by_content: Vec<u8>,
+}
+
+/// The messages of `account` that had their turn and could be taken for new mail.
+pub(crate) fn had_their_turn(db: Db<'_>, account: &str) -> Result<Vec<Had>, StoreError> {
+    let young = db.all(
+        "SELECT id, server_id FROM messages WHERE account_id = ?1 \
+         AND received_at >= (SELECT min(since) FROM rules WHERE account_id = ?1 AND at_server = 0)",
+        [account],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut had = Vec::new();
+    for (id, server_id) in young {
+        let Some((account, mark)) = mark_of(db, id)? else {
+            continue;
+        };
+        let marked: Option<i64> = db.first(
+            "SELECT marked_at FROM rule_marks WHERE account_id = ?1 AND mark = ?2",
+            params![account, mark],
+            |row| row.get(0),
+        )?;
+        if let Some(at) = marked
+            && let Some(by_content) = mark_by_content(db, id)?
+        {
+            had.push(Had {
+                server_id,
+                at,
+                by_content,
+            });
+        }
+    }
+    Ok(had)
+}
+
+/// The messages of `account` are known by other ids from now on: these had their turn, and when; and `elsewhere` are the marks
+/// of those whose new id nobody knows. No mark of before says anything any more.
+pub(crate) fn mark_anew(
+    db: Db<'_>,
+    account: &str,
+    had: impl Iterator<Item = (MessageId, i64)>,
+    elsewhere: impl Iterator<Item = (Vec<u8>, i64)>,
+) -> Result<(), StoreError> {
+    db.run("DELETE FROM rule_marks WHERE account_id = ?1", [account])?;
+    for (id, at) in had {
+        mark(db, id.raw(), at)?;
+    }
+    for (one, at) in elsewhere {
+        write_mark(db, account, &one, at)?;
+    }
+    Ok(())
+}
+
+/// Message `from` becomes one with `to`: if it waits for its turn, `to` does.
+pub(crate) fn hand_over(db: Db<'_>, from: i64, to: i64) -> Result<(), StoreError> {
+    db.run(
+        "INSERT INTO rule_mail (message_id, tries, retry_at) \
+         SELECT ?2, tries, retry_at FROM rule_mail WHERE message_id = ?1 ON CONFLICT DO NOTHING",
+        [from, to],
+    )?;
+    Ok(())
+}
+
 fn next_place(db: Db<'_>, account: &str, at_server: bool) -> Result<i64, StoreError> {
     let last = db.first(
         "SELECT coalesce(max(place), -1) FROM rules WHERE account_id = ?1 AND at_server = ?2",
@@ -661,9 +761,13 @@ fn save(
     now: Timestamp,
 ) -> Result<Option<RuleId>, StoreError> {
     let account = account.to_string();
-    let rule = rule.cleaned();
-    let text = rule.to_stored().map_err(|_| db.invalid("rules", "rule"))?;
+    let stored = |rule: &Rule<RuleFolder>| {
+        let text = rule.to_stored();
+        text.map_err(|_| db.invalid("rules", "rule"))
+    };
     let Some(id) = id else {
+        let rule = rule.cleaned();
+        let text = stored(&rule)?;
         if !db.exists("SELECT 1 FROM accounts WHERE id = ?1", [&account])? {
             return Ok(None);
         }
@@ -695,8 +799,11 @@ fn save(
     } else {
         None
     };
+    let there = old.wanted(db)?;
+    let rule = rule.cleaned_beside(Some(&there));
+    let text = stored(&rule)?;
     // A name alone is no change where the server's rules have none.
-    let is_like = old.wanted(db)?.is_like(&rule) && (!old.has_switch || old.name == rule.name);
+    let is_like = there.is_like(&rule) && (!old.has_switch || old.name == rule.name);
     db.run(
         "UPDATE rules SET at_server = ?2, place = coalesce(?3, place), name = ?4, rule = ?5, since = ?6, \
          version = version + 1, problem = NULL, held_until = NULL, \
@@ -1132,12 +1239,13 @@ pub(crate) fn listed(
                 .server
                 .as_ref()
                 .ok_or_else(|| db.invalid("rules", "server_id"))?;
-            let is_news = *said != rule.said
+            let says_else = *said != rule.said || is_named_anew(db, row, rule)?;
+            let is_news = says_else
                 || *said_on != rule.is_on
                 || row.is_broken != (rule.is_broken || rule.is_folder_gone);
-            // Its own words stay as long as the server says what it said.
+            // Its own words stay as long as the server says what it said, and calls its labels the same.
             if row.is_sent() && is_news {
-                take(db, row, rule, *said != rule.said)?;
+                take(db, row, rule, says_else)?;
                 db.run(
                     "UPDATE rules SET is_on = ?2, problem = NULL WHERE id = ?1",
                     params![row.id, rule.is_on],
@@ -1148,14 +1256,9 @@ pub(crate) fn listed(
         } else {
             let form = kept_form(db, &account, rule.rule.clone())?;
             // It may be the one whose creation nobody confirmed: that is found out by asking for it again.
-            let is_asked_for = asked_for.iter().any(|row| {
-                let before: Vec<String> = row
-                    .before
-                    .as_deref()
-                    .and_then(|ids| serde_json::from_str(ids).ok())
-                    .unwrap_or_default();
-                !before.contains(&rule.id)
-            });
+            let is_asked_for = asked_for
+                .iter()
+                .any(|row| !row.ids_before().contains(&rule.id));
             if is_asked_for {
                 continue;
             }
@@ -1203,6 +1306,25 @@ pub(crate) fn listed(
         }
     }
     Ok(changed)
+}
+
+/// Whether a filter gives a label whose name is not the one the rule here has for it: Google knows labels by their ids, and one that got
+/// another name makes no other filter. One that is gone has no name at Google any more, and keeps ours.
+fn is_named_anew(db: Db<'_>, row: &Row, there: &ServerRule) -> Result<bool, StoreError> {
+    if row.has_switch || there.lock.is_some() || there.is_broken || there.is_folder_gone {
+        return Ok(false);
+    }
+    let there = labels_of(&there.rule);
+    Ok(!there.is_empty() && there != labels_of(&row.wanted(db)?))
+}
+
+/// The labels a rule gives, as they are compared.
+fn labels_of<F>(rule: &Rule<F>) -> BTreeSet<String> {
+    let given = rule.actions.iter().filter_map(|action| match action {
+        RuleAction::Categorise(names) => Some(names),
+        _ => None,
+    });
+    given.flatten().map(|name| rule_text(name)).collect()
 }
 
 fn insert(
@@ -1311,13 +1433,44 @@ fn mark_of(db: Db<'_>, id: i64) -> Result<Option<(String, Vec<u8>)>, StoreError>
 
 fn mark(db: Db<'_>, id: i64, now: i64) -> Result<(), StoreError> {
     if let Some((account, mark)) = mark_of(db, id)? {
-        db.run(
-            "INSERT INTO rule_marks (account_id, mark, marked_at) VALUES (?1, ?2, ?3) \
-             ON CONFLICT DO UPDATE SET marked_at = excluded.marked_at",
-            params![account, mark, now],
-        )?;
+        write_mark(db, &account, &mark, now)?;
     }
     Ok(())
+}
+
+fn write_mark(db: Db<'_>, account: &str, mark: &[u8], at: i64) -> Result<(), StoreError> {
+    db.run(
+        "INSERT INTO rule_marks (account_id, mark, marked_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT DO UPDATE SET marked_at = excluded.marked_at",
+        params![account, mark, at],
+    )?;
+    Ok(())
+}
+
+/// What a message is known by both at a mail server and at Gmail: who wrote it, its subject, and the second it was received in. Their sizes differ,
+/// and Gmail's list need not say the `Message-ID`. Two mails that are alike in all of it are told apart by nothing here: the rules then leave the
+/// second alone, which can be put right by hand, and never do to one mail twice what can't.
+fn mark_by_content(db: Db<'_>, id: i64) -> Result<Option<Vec<u8>>, StoreError> {
+    let found = db.first(
+        "SELECT coalesce(from_address, ''), subject, coalesce(arrived_at, received_at) FROM messages WHERE id = ?1",
+        [id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    )?;
+    Ok(found.map(|(from, subject, received)| {
+        let second = received.div_euclid(1000).to_string();
+        let mut hash = Sha256::new();
+        for part in ["by content", &from.to_lowercase(), &subject, &second] {
+            hash.update(part.len().to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        hash.finalize().iter().copied().take(16).collect()
+    }))
 }
 
 /// Message `id` came into `folder` as a new row: it waits for the rules here, if there are some that are for it.
@@ -1338,8 +1491,8 @@ pub(crate) fn note_new(db: Db<'_>, folder: &Folder, id: MessageId) -> Result<(),
         return Ok(());
     };
     if db.exists(
-        "SELECT 1 FROM rule_marks WHERE account_id = ?1 AND mark = ?2",
-        params![account, mark],
+        "SELECT 1 FROM rule_marks WHERE account_id = ?1 AND mark IN (?2, ?3)",
+        params![account, mark, mark_by_content(db, id.raw())?],
     )? {
         return Ok(());
     }

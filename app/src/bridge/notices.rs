@@ -6,8 +6,9 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::commands::find;
+use my_mail_core::keys::KeysEvent;
 use my_mail_core::writing::WritingEvent;
-use my_mail_core::{AppCommand, Command, Event, MessageId, Timestamp};
+use my_mail_core::{AppCommand, Command, Event, MessageId, ReadingEvent, Timestamp};
 
 use super::compose;
 use super::desktop::ffi::copy_to_clipboard;
@@ -37,14 +38,28 @@ pub mod qobject {
         #[qml_element]
         #[qml_singleton]
         #[qproperty(bool, main_window, READ, NOTIFY)]
+        #[qproperty(QString, keyring_text, READ, NOTIFY)]
+        #[qproperty(QString, keyring_action, READ, NOTIFY)]
+        #[qproperty(bool, warns_of_question, READ, NOTIFY)]
         #[qproperty(QString, replies_text, READ, NOTIFY)]
         #[qproperty(QString, replies_action, READ, NOTIFY)]
+        #[qproperty(QString, key_text, READ, NOTIFY)]
+        #[qproperty(QString, key_action, READ, NOTIFY)]
+        #[qproperty(bool, key_can_wait, READ, NOTIFY)]
         #[qproperty(bool, ask_mail_links, READ, NOTIFY)]
         #[qproperty(QString, waiting_text, READ, NOTIFY)]
         #[qproperty(bool, teach_keys, READ, NOTIFY)]
         #[qproperty(QString, link_command, READ, CONSTANT)]
         #[qproperty(QVariant, taught_keys, READ, CONSTANT)]
         type Notices = super::NoticesRust;
+
+        /// The button of the bar about the keyring, and "Continue" on the card before macOS asks.
+        #[qinvokable]
+        fn act_on_keyring(self: Pin<&mut Notices>);
+
+        /// "Not now" on that card.
+        #[qinvokable]
+        fn leave_keyring(self: Pin<&mut Notices>);
 
         /// The words of the bar about automatic replies.
         #[qinvokable]
@@ -57,6 +72,14 @@ pub mod qobject {
         /// The question about mail links is answered, for good.
         #[qinvokable]
         fn answer_mail_links(self: Pin<&mut Notices>);
+
+        /// The button of the bar about a key.
+        #[qinvokable]
+        fn act_on_key(self: Pin<&mut Notices>);
+
+        /// "In a month".
+        #[qinvokable]
+        fn key_later(self: Pin<&mut Notices>);
 
         /// Copies the command that has the desktop open mail links here.
         #[qinvokable]
@@ -87,8 +110,14 @@ pub mod qobject {
 #[allow(clippy::struct_excessive_bools)] // one flag per property
 pub struct NoticesRust {
     main_window: bool,
+    keyring_text: QString,
+    keyring_action: QString,
+    warns_of_question: bool,
     replies_text: QString,
     replies_action: QString,
+    key_text: QString,
+    key_action: QString,
+    key_can_wait: bool,
     ask_mail_links: bool,
     waiting_text: QString,
     teach_keys: bool,
@@ -111,8 +140,14 @@ impl Default for NoticesRust {
         });
         Self {
             main_window: face.main_window.to_qt(),
+            keyring_text: face.keyring_text.to_qt(),
+            keyring_action: face.keyring_action.to_qt(),
+            warns_of_question: face.warns_of_question.to_qt(),
             replies_text: face.replies_text.to_qt(),
             replies_action: face.replies_action.to_qt(),
+            key_text: face.key_text.to_qt(),
+            key_action: face.key_action.to_qt(),
+            key_can_wait: face.key_can_wait.to_qt(),
             ask_mail_links: face.ask_mail_links.to_qt(),
             waiting_text: face.waiting_text.to_qt(),
             teach_keys: face.teach_keys.to_qt(),
@@ -127,6 +162,7 @@ impl Default for NoticesRust {
 impl cxx_qt::Initialize for qobject::Notices {
     fn initialize(self: Pin<&mut Self>) {
         let thread = self.qt_thread();
+        hub::attach_notices(thread.clone());
         let Some(context) = context::get() else {
             tracing::error!("Notices created without an application context; it stays empty");
             return;
@@ -135,8 +171,13 @@ impl cxx_qt::Initialize for qobject::Notices {
             if !matches!(
                 event,
                 Event::Accounts(_)
+                    | Event::Keyring(_)
                     | Event::Replies(_)
                     | Event::App(_)
+                    | Event::Keys(KeysEvent::Reminder(_))
+                    | Event::Reading(
+                        ReadingEvent::FromFile { .. } | ReadingEvent::NoMessage { .. }
+                    )
                     | Event::Writing(WritingEvent::Outbox(_))
             ) {
                 return Delivery::Delivered;
@@ -153,6 +194,11 @@ impl cxx_qt::Initialize for qobject::Notices {
 }
 
 impl qobject::Notices {
+    /// Something is said or asked there next.
+    pub(crate) fn show_main_window(self: Pin<&mut Self>) {
+        self.change(NoticesView::show_main_window);
+    }
+
     fn apply(mut self: Pin<&mut Self>, event: &Event) {
         if let Some(effects) = self.as_mut().rust_mut().view.apply(event) {
             self.run(effects);
@@ -169,18 +215,25 @@ impl qobject::Notices {
         let gist = |face: &Face| {
             (
                 face.main_window,
+                !face.keyring_text.is_empty(),
                 !face.replies_text.is_empty(),
                 !face.waiting_text.is_empty(),
             )
         };
         if gist(&self.face) != gist(&next) {
-            let (main_window, replies, link_waits) = gist(&next);
-            tracing::debug!(main_window, replies, link_waits, "reminders shown");
+            let (main_window, keyring, replies, link_waits) = gist(&next);
+            tracing::debug!(main_window, keyring, replies, link_waits, "reminders shown");
         }
         show_face!(self, next, {
             main_window => main_window_changed,
+            keyring_text => keyring_text_changed,
+            keyring_action => keyring_action_changed,
+            warns_of_question => warns_of_question_changed,
             replies_text => replies_text_changed,
             replies_action => replies_action_changed,
+            key_text => key_text_changed,
+            key_action => key_action_changed,
+            key_can_wait => key_can_wait_changed,
             ask_mail_links => ask_mail_links_changed,
             waiting_text => waiting_text_changed,
             teach_keys => teach_keys_changed,
@@ -194,6 +247,7 @@ impl qobject::Notices {
                     hub::replies(super::replies::qobject::Replies::show_on);
                     self.as_mut().replies_page_requested();
                 }
+                Effect::ShowKey(reminder) => hub::keys(move |keys| keys.act_on_reminder(reminder)),
                 Effect::Write(link, token) => {
                     allow_new_window(&token);
                     compose::run(|desk| desk.write_to(*link));
@@ -207,8 +261,20 @@ impl qobject::Notices {
                     compose::run(|desk| desk.open_again(drafts, at));
                 }
                 Effect::Messages(messages) => open_windows(messages),
+                Effect::File(file, token) => {
+                    allow_new_window(&token);
+                    hub::open_messages(move |windows| windows.open_file(file));
+                }
             }
         }
+    }
+
+    fn act_on_keyring(self: Pin<&mut Self>) {
+        self.change(NoticesView::act_on_keyring);
+    }
+
+    fn leave_keyring(self: Pin<&mut Self>) {
+        self.change(NoticesView::leave_keyring);
     }
 
     fn show_replies(self: Pin<&mut Self>) {
@@ -217,6 +283,14 @@ impl qobject::Notices {
 
     fn act_on_replies(self: Pin<&mut Self>) {
         self.change(|view| view.act());
+    }
+
+    fn act_on_key(self: Pin<&mut Self>) {
+        self.change(|view| view.act_on_key());
+    }
+
+    fn key_later(self: Pin<&mut Self>) {
+        self.change(NoticesView::key_later);
     }
 
     fn answer_mail_links(self: Pin<&mut Self>) {

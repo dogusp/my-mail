@@ -36,6 +36,10 @@ pub struct ShownCalendar {
     pub waits: bool,
     /// It is just being deleted.
     pub is_going: bool,
+    /// An event is on its way into it or out of it.
+    pub is_moving: bool,
+    /// The user chose it for new events.
+    pub is_for_new: bool,
 }
 
 impl std::fmt::Debug for ShownCalendar {
@@ -180,7 +184,7 @@ impl Store {
             .await
     }
 
-    /// Changes how a calendar looks on this computer.
+    /// Changes how a calendar looks on this computer, all of it at once.
     ///
     /// # Errors
     ///
@@ -404,6 +408,7 @@ pub(super) fn make(
             name: name.to_owned(),
             colour,
             is_main: false,
+            is_own: true,
             rights: CalendarRights {
                 see_details: true,
                 see_private: true,
@@ -480,9 +485,19 @@ pub(super) fn saved(db: Db<'_>, calendar: i64, record: &CalendarRecord) -> Resul
 }
 
 fn all(db: Db<'_>) -> Result<Vec<ShownCalendar>, StoreError> {
-    type Row = (i64, String, String, bool, Option<i64>, Option<u32>, bool);
+    type Row = (
+        i64,
+        String,
+        String,
+        bool,
+        Option<i64>,
+        Option<u32>,
+        bool,
+        bool,
+    );
     let rows: Vec<Row> = db.all(
-        "SELECT c.id, c.account_id, c.record, c.is_hidden, c.own_colour, c.own_shape, c.is_opened FROM calendars AS c \
+        "SELECT c.id, c.account_id, c.record, c.is_hidden, c.own_colour, c.own_shape, c.is_opened, c.for_new \
+         FROM calendars AS c \
          JOIN accounts AS a ON a.id = c.account_id WHERE c.gone_since IS NULL AND a.removal_pending = 0 \
          ORDER BY a.position, c.is_opened, c.position, c.id",
         [],
@@ -495,16 +510,18 @@ fn all(db: Db<'_>) -> Result<Vec<ShownCalendar>, StoreError> {
                 row.get(4)?,
                 row.get(5)?,
                 row.get(6)?,
+                row.get(7)?,
             ))
         },
     )?;
     rows.into_iter()
         .map(
-            |(id, account, record, is_hidden, colour, own_shape, is_opened)| {
+            |(id, account, record, is_hidden, colour, own_shape, is_opened, is_for_new)| {
                 let mut record = CalendarRecord::from_stored(&record)
                     .map_err(|_| db.invalid("calendars", "record"))?;
-                let (mut waits, mut is_going) = (false, false);
+                let (mut waits, mut is_going, mut is_moving) = (false, false, false);
                 for change in ChangeRow::of_calendar(db, id)? {
+                    is_moving |= super::managing::is_moving(&change);
                     let ItemCall::Calendar(CalendarCall { work, .. }) = &change.call else {
                         continue;
                     };
@@ -529,6 +546,8 @@ fn all(db: Db<'_>) -> Result<Vec<ShownCalendar>, StoreError> {
                     is_opened,
                     waits,
                     is_going,
+                    is_moving,
+                    is_for_new,
                 })
             },
         )

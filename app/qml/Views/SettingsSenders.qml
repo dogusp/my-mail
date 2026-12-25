@@ -177,7 +177,8 @@ SettingsPage {
         senderList.positionViewAtIndex(row, ListView.Contain)
         senderList.forceLayout()
         const item = senderList.itemAtIndex(row)
-        const button = item?.children.find(child => child.objectName === "removeSender" + row) as Item
-        button?.forceActiveFocus(Qt.TabFocusReason)
+        const button = item?.children.find(child => child.objectName === "removeSender" + row) as Button
+        // It would remove the next one: the second press of a quick pair does not.
+        button?.takeKeys(Qt.TabFocusReason)
     }
 }

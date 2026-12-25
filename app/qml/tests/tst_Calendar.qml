@@ -36,9 +36,11 @@ TestCase {
             property alias date: date
             property alias zones: zones
             property alias target: target
+            property alias meetingProposal: meetingProposal
             property alias question: question
             property alias quick: quick
             property alias search: search
+            property alias searchDates: searchDates
             property alias calendars: calendars
             property alias month: month
             property alias commands: commands
@@ -52,8 +54,9 @@ TestCase {
             Core.Agenda { id: agenda }
             Core.EventDetails { id: details }
             Core.CalendarDate { id: date }
-            Core.RepliesZones { id: zones }
+            Core.CalendarZones { id: zones }
             Core.CalendarTarget { id: target }
+            Core.MeetingProposal { id: meetingProposal }
             Core.CalendarQuestion { id: question }
             Core.QuickEvent { id: quick }
             Core.CalendarSearch { id: search }
@@ -74,7 +77,7 @@ TestCase {
                 nextMeeting: nextMeeting
                 onNewEventRequested: host.asked = host.asked.concat(["new"])
                 onSignInRequested: host.asked = host.asked.concat(["sign in"])
-                onDayChosen: host.asked = host.asked.concat(["day"])
+                onDayChosen: (byKeyboard) => host.asked = host.asked.concat([byKeyboard ? "day" : "day clicked"])
             }
             CalendarScreen {
                 id: screen
@@ -86,6 +89,7 @@ TestCase {
                 date: date
                 zones: zones
                 target: target
+                meetingProposal: meetingProposal
                 question: question
                 quick: quick
                 search: search
@@ -113,6 +117,10 @@ TestCase {
         Session.reset()
         failOnWarning(/TypeError|ReferenceError|Binding loop/)
     }
+    function cleanup() {
+        Session.system = "linux"
+    }
+
     function cleanupTestCase() {
         Session.reset()
     }
@@ -564,6 +572,51 @@ TestCase {
         }
     }
 
+    // A Mac has its own (§4.7), and those of the other systems do nothing there.
+    function test_a_mac_s_keys_go_to_the_core_data(): var {
+        const command = Qt.ControlModifier, option = Qt.AltModifier, control = Qt.MetaModifier
+        return [
+            { tag: "⌘T", key: Qt.Key_T, held: command, call: "goToday" },
+            { tag: "⌥⌘←", key: Qt.Key_Left, held: option | command, call: "go -1" },
+            { tag: "⌥⌘→", key: Qt.Key_Right, held: option | command, call: "go 1" },
+            { tag: "⌥⌘↑", key: Qt.Key_Up, held: option | command, call: "goBy week -1" },
+            { tag: "⌥⌘⇟", key: Qt.Key_PageDown, held: option | command, call: "goBy month 1" },
+            { tag: "⌥⌘5", key: Qt.Key_5, held: option | command, call: "showView agenda" },
+            { tag: "⌃]", key: Qt.Key_BracketRight, held: control, call: "move next-event" },
+            { tag: "⌃[", key: Qt.Key_BracketLeft, held: control, call: "move previous-event" },
+            { tag: "⌘←", key: Qt.Key_Left, held: command, call: "" },
+            { tag: "⌥↑", key: Qt.Key_Up, held: option, call: "" },
+            { tag: "⌘.", key: Qt.Key_Period, held: command, call: "" }
+        ]
+    }
+    function test_a_mac_s_keys_go_to_the_core(data: var) {
+        Session.system = "macos"
+        const host = make("fillWorkWeek")
+        grid(host)
+        host.calendar.calls = []
+        keyClick(data.key, data.held)
+        compare(host.calendar.calls, data.call.length > 0 ? [data.call] : [])
+    }
+
+    function test_a_mac_s_keys_change_an_event() {
+        Session.system = "macos"
+        const host = make("fillWorkWeek")
+        grid(host)
+        const row = rowOf(host, "Focus time", 4)
+        host.calendar.choose(row)
+        host.calendar.calls = []
+        keyClick(Qt.Key_Down, Qt.MetaModifier | Qt.AltModifier)
+        compare(host.calendar.calls, ["nudge later"])
+        keyClick(Qt.Key_Return)
+        compare(last(host), "drop")
+        // The key named "delete" there.
+        keyClick(Qt.Key_Backspace)
+        compare(last(host), "deleteChosen")
+        keyClick(Qt.Key_M, Qt.ControlModifier | Qt.ShiftModifier)
+        verify(host.calendar.calls.some(call => call.startsWith("moveToCalendar")), host.calendar.calls.join(", "))
+        compare(part(host, "calendarEarlier").toolTipText, "Earlier (Ctrl+Alt+Left)")
+    }
+
     function test_a_letter_begins_an_event() {
         const host = make("fillWorkWeek")
         grid(host)
@@ -826,9 +879,16 @@ TestCase {
         compare(host.calendar.calls.slice(-1), ["runMenu series-1"])
         tryCompare(which, "activeFocus", true)
         tryCompare(menu, "visible", false)
-        // One that is dismissed leaves the other.
+        // "Show what" leaves the bar until what it shows was read.
+        mouseClick(part(part(host, "calendarBar-split"), "action-what"))
+        compare(host.calendar.calls.slice(-1), ["barActed split what"])
+        compare(host.calendar.bars.length, 2)
+        // One that is dismissed leaves the other, which was heard already.
+        const bars = part(host, "calendarBar-split").parent
+        compare(Object.keys(bars.heard).sort(), ["often", "split"])
         mouseClick(part(part(host, "calendarBar-split"), "action-dismiss"))
         compare(host.calendar.calls.slice(-1), ["barActed split dismiss"])
+        compare(Object.keys(bars.heard), ["often"])
         compare(host.calendar.bars.length, 1)
     }
 
@@ -896,8 +956,9 @@ TestCase {
         mouseClick(part(host.pane, "smallMonthNext"))
         mouseClick(part(host.pane, "smallMonthPrevious"))
         compare(host.month.calls, ["choose 10", "goMonth 1", "goMonth -1"])
+        compare(host.asked, ["day", "day clicked"])
         compare(days.Accessible.name, "December 2026")
-        compare(part(host.pane, "smallMonthDay15").Accessible.name, "Tuesday 15 December, today")
+        compare(part(host.pane, "smallMonthDay15").Accessible.name, "Tuesday 15 December, today, week 51")
     }
 
     function test_the_small_month_shows_what_is_on_screen() {
@@ -911,6 +972,70 @@ TestCase {
             const today = part(part(host.pane, "smallMonthDay15"), "smallMonthNumber")
             verify(contrast(today.color, Theme.selection) >= 4.5)
         }
+    }
+
+    function test_the_pane_s_stops_with_the_tab_key() {
+        const host = whole("fillWorkWeek")
+        // The end of the pane keeps its place.
+        const foot = part(host.pane, "showCalendar")
+        verify(foot.current && !part(host.pane, "showMail").current)
+        verify(foot.mapToItem(host.pane, 0, foot.height).y > host.pane.height - Theme.space24)
+        const go = (names) => {
+            host.pane.focusStart(Qt.TabFocusReason)
+            verify(part(host.pane, "newEvent").activeFocus)
+            for (const name of names) {
+                keyClick(Qt.Key_Tab)
+                verify(part(host.pane, name).activeFocus, name)
+            }
+        }
+        go(["smallMonthPrevious", "smallMonthNext", "smallMonthDays", "calendarList", "showMail"])
+        // Without a calendar the list is no stop, and there is no new event.
+        host.calendars.clear()
+        go(["smallMonthPrevious", "smallMonthNext", "smallMonthDays", "showMail"])
+        host.pane.canAdd = false
+        verify(!part(host.pane, "newEvent").enabled)
+        host.pane.focusStart(Qt.TabFocusReason)
+        verify(part(host.pane, "smallMonthDays").activeFocus)
+    }
+
+    // An event that is let go beside the calendars goes back.
+    function test_the_small_month_takes_no_event() {
+        const host = whole("fillWorkWeek")
+        const old = boxOf(host, eventOf(host, "Workshop preparation", 2))
+        const month = boxOf(host, part(host.pane, "smallMonthDays"))
+        mousePress(host, old.x + 40, old.y + 12)
+        mouseMove(host, old.x + 20, old.y + 30)
+        mouseMove(host, month.x + 40, month.y + 40)
+        verify(host.calendar.dragging)
+        compare(host.pane.dropRow, -1)
+        mouseRelease(host, month.x + 40, month.y + 40)
+        verify(!host.calendar.dragging)
+        compare(host.calendar.calls[host.calendar.calls.length - 1], "putBack")
+        verify(!host.calendar.calls.some(call => call.startsWith("dropOnCalendar")))
+    }
+
+    // In a low window the month scrolls to what the keyboard is on, and the end of the pane stays.
+    function test_the_small_month_in_a_low_window() {
+        const host = whole("fillWorkWeek")
+        host.height = 330
+        waitForRendering(host)
+        const view = part(host.pane, "smallMonthView")
+        verify(view.height < view.contentHeight)
+        verify(part(host.pane, "showCalendar").mapToItem(host.pane, 0, 0).y > view.mapToItem(host.pane, 0, view.height).y)
+        const days = part(host.pane, "smallMonthDays")
+        days.forceActiveFocus(Qt.TabFocusReason)
+        const seen = () => {
+            const day = part(host.pane, "smallMonthDay" + host.month.cursor)
+            const top = day.mapToItem(view, 0, 0).y
+            return top >= -1 && top + day.height <= view.height + 1
+        }
+        for (let week = 0; week < 3; ++week) {
+            tryVerify(seen)
+            keyClick(Qt.Key_Down)
+        }
+        tryVerify(seen)
+        keyClick(Qt.Key_Backtab)
+        tryCompare(view, "contentY", 0)
     }
 
     function test_the_calendars_are_one_stop() {
@@ -978,6 +1103,140 @@ TestCase {
         compare(host.calendars.calls[host.calendars.calls.length - 1], "runMenu only")
     }
 
+    function test_a_new_calendar_is_named_in_its_row() {
+        const host = whole("fillWorkWeek")
+        host.pane.focusCalendars(Qt.TabFocusReason)
+        keyClick(Qt.Key_Menu)
+        const menu = part(host.pane, "calendarRowMenu")
+        tryCompare(menu, "opened", true)
+        compare(part(menu, "menu-new").text, "New calendar…")
+        keyClick(Qt.Key_Return)
+        const input = () => part(part(host.pane, "calendarRow1"), "renameInput")
+        tryVerify(() => input().activeFocus)
+        compare(input().text, "New calendar")
+        compare(input().selectedText, "New calendar")
+        compare(input().Accessible.name, "Calendar name")
+        for (const letter of "Rowing")
+            keyClick(letter)
+        keyClick(Qt.Key_Return)
+        tryCompare(part(part(host.pane, "calendarRow1"), "calendarName"), "text", "Rowing")
+        compare(host.calendars.calls[host.calendars.calls.length - 1], "acceptName Rowing")
+        tryCompare(part(host.pane, "calendarList"), "activeFocus", true)
+        // The calendar heard none of the letters.
+        compare(host.calendar.calls, [])
+    }
+
+    function test_a_colleague_s_calendar_is_asked_for_in_the_account_s_menu() {
+        const host = whole("fillWorkWeek")
+        const menu = part(host.pane, "calendarRowMenu")
+        host.pane.focusCalendars(Qt.TabFocusReason)
+        keyClick(Qt.Key_Menu)
+        tryCompare(menu, "opened", true)
+        compare(part(menu, "menu-shared").text, "Open a shared calendar…")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(menu, "visible", false)
+        compare(host.calendars.calls.slice(-1), ["runMenu shared, with the keyboard"])
+        mouseClick(part(part(host.pane, "calendarRow0"), "calendarRowBody"), 60, 10, Qt.RightButton)
+        tryCompare(menu, "opened", true)
+        mouseClick(part(menu, "menu-shared"))
+        tryCompare(menu, "visible", false)
+        compare(host.calendars.calls.slice(-1), ["runMenu shared"])
+    }
+
+    // Its sign says why, to the pointer and to the keyboard.
+    function test_a_calendar_that_is_closed_to_the_user() {
+        const host = whole("fillWorkWeek")
+        const row = part(host.pane, "calendarRow3")
+        const tip = part(row, "calendarClosedTip")
+        compare(part(row, "calendarClosed").glyph, "")
+        host.calendars.setProperty(3, "closed", "No access to this calendar any more")
+        compare(part(row, "calendarClosed").glyph, "warning")
+        verify(!tip.visible)
+        mouseMove(part(row, "calendarRowBody"), 60, 10)
+        tryCompare(tip, "visible", true)
+        compare(tip.text, "No access to this calendar any more")
+        mouseMove(host, 600, 500)
+        tryCompare(tip, "visible", false)
+        host.pane.focusCalendars(Qt.TabFocusReason)
+        for (let step = 0; step < 3; ++step)
+            keyClick(Qt.Key_Down)
+        tryCompare(tip, "visible", true)
+        keyClick(Qt.Key_Down)
+        tryCompare(tip, "visible", false)
+    }
+
+    // Calendars that come in take the place of the rows there were.
+    function test_a_name_stays_open_while_calendars_come_in() {
+        const host = whole("fillWorkWeek")
+        host.pane.focusCalendars(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_F2)
+        tryVerify(() => part(part(host.pane, "calendarRow2"), "renameInput").activeFocus)
+        const { name, shape, colour } = host.calendars.get(2)
+        host.calendars.remove(2)
+        host.calendars.insert(2, host.calendars.calendar(name, shape, colour))
+        tryVerify(() => findChild(part(host.pane, "calendarRow2"), "renameInput")?.activeFocus ?? false)
+        keyClick(Qt.Key_Escape)
+        tryCompare(part(host.pane, "calendarList"), "activeFocus", true)
+    }
+
+    function test_deleting_a_calendar_asks_first() {
+        const host = whole("fillWorkWeek")
+        const question = part(host.pane, "calendarDeleteQuestion")
+        const ask = () => {
+            host.pane.focusCalendars(Qt.TabFocusReason)
+            host.calendars.calls = []
+            host.calendars.ask()
+            tryCompare(question, "opened", true)
+            verify(part(question, "confirmCancel").activeFocus)
+        }
+        ask()
+        compare(part(question, "confirmTitle").text, "Delete “Team events”?")
+        compare(part(question, "confirmMessage").text, "Its 214 events are deleted too. This can't be undone.")
+        verify(part(question, "confirmDetails").text.startsWith("The next one is “Offsite”"))
+        const remark = part(question, "confirmRemark")
+        compare(remark.text, "If you share it with others, they lose it too.")
+        for (const dark of [true, false]) {
+            Session.dark = dark
+            compare(remark.color, Theme.muted)
+        }
+        compare(part(question, "confirmAct").text, "Delete calendar")
+        keyClick(Qt.Key_Escape)
+        tryCompare(question, "visible", false)
+        compare(host.calendars.calls, ["answer false"])
+        tryCompare(part(host.pane, "calendarList"), "activeFocus", true)
+        ask()
+        keyClick(Qt.Key_Return)
+        tryCompare(question, "visible", false)
+        compare(host.calendars.calls, ["answer false"])
+        ask()
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Return)
+        tryCompare(question, "visible", false)
+        compare(host.calendars.calls, ["answer true"])
+    }
+
+    // What isn't at the server yet has the sign of that, and what the server didn't take another one.
+    function test_the_signs_of_a_calendar_that_is_not_saved() {
+        const host = whole("fillWorkWeek")
+        const row = part(host.pane, "calendarRow2")
+        const has = () => [part(row, "calendarWaits").known, part(row, "calendarFailed").known]
+        compare(has(), [false, false])
+        host.calendars.setProperty(2, "waits", true)
+        compare(has(), [true, false])
+        compare(part(row, "calendarName").tone, Label.Muted)
+        host.calendars.setProperty(2, "waits", false)
+        host.calendars.setProperty(2, "failed", true)
+        compare(has(), [false, true])
+        for (const dark of [true, false]) {
+            Session.dark = dark
+            compare(part(row, "calendarFailed").color, Theme.negative)
+            verify(contrast(Theme.negative, Theme.window) >= 3)
+        }
+    }
+
     function test_an_account_that_waits_for_its_sign_in() {
         const host = whole("fillWorkWeek")
         const row = part(host.pane, "calendarRow5")
@@ -1043,6 +1302,125 @@ TestCase {
         tryCompare(panel, "visible", false)
     }
 
+    function test_the_key_opens_the_window_from_the_look() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const panel = look(host, "own", "Focus time", 4)
+        keyClick(Qt.Key_O, Qt.ControlModifier)
+        verify(host.details.calls.includes("act window"))
+        host.details.calls = []
+        part(panel, "lookClose").forceActiveFocus(Qt.TabFocusReason)
+        // Where it isn't offered the key does nothing.
+        host.details.foot = []
+        keyClick(Qt.Key_O, Qt.ControlModifier)
+        compare(host.details.calls, [])
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+    }
+
+    // The panel opens before the core has answered: the first button has the keys once it is there, unless they went elsewhere.
+    function test_the_look_gives_the_keys_to_a_button_that_comes_later() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        grid(host)
+        host.calendar.choose(rowOf(host, "Q1 planning", 3))
+        host.calendar.open(host.calendar.currentRow)
+        const panel = part(host, "calendarLook")
+        tryCompare(panel, "opened", true)
+        tryCompare(part(panel, "lookClose"), "activeFocus", true)
+        host.details.show("invitation")
+        tryCompare(part(panel, "action-accept"), "activeFocus", true)
+        part(panel, "action-decline").forceActiveFocus(Qt.TabFocusReason)
+        host.details.show("invitation")
+        verify(!part(panel, "action-accept").activeFocus)
+        host.details.finished()
+        tryCompare(panel, "visible", false)
+    }
+    // Enter opened the look, and its first button answers the organiser: a double Enter says nothing, also when the button comes later.
+    function test_a_second_enter_accepts_nothing_data(): var {
+        return [{ tag: "there at once", later: false }, { tag: "comes later", later: true }]
+    }
+    function test_a_second_enter_accepts_nothing(data: var) {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        grid(host)
+        if (!data.later)
+            host.details.show("invitation")
+        host.calendar.choose(rowOf(host, "Q1 planning", 3))
+        host.calendar.open(host.calendar.currentRow)
+        const panel = part(host, "calendarLook")
+        if (data.later) {
+            tryCompare(part(panel, "lookClose"), "activeFocus", true)
+            host.details.show("invitation")
+        }
+        const accept = part(panel, "action-accept")
+        tryCompare(accept, "activeFocus", true)
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Space)
+        wait(accept.hold.gap + 20)
+        verify(!host.details.calls.includes("act accept"))
+        verify(panel.visible)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => host.details.calls.includes("act accept"))
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+    }
+    // Delete was used last in the foot, and the next event is opened with a double Enter.
+    function test_a_second_enter_deletes_nothing_after_delete_was_used() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        let panel = look(host, "own", "Focus time", 4)
+        host.details.actions = []
+        const used = part(panel, "tool-delete")
+        used.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => host.details.calls.includes("act delete"))
+        host.details.finished()
+        tryCompare(panel, "visible", false)
+
+        panel = look(host, "own", "Focus time", 4)
+        compare(part(panel, "lookFoot").stopId, "delete", "Tab still goes to the one used last")
+        verify(part(panel, "tool-edit").visible)
+        host.details.calls = []
+        verify(!part(panel, "tool-delete").activeFocus)
+        verify(part(panel, "lookClose").activeFocus)
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Space)
+        tryCompare(panel, "visible", false)
+        verify(!host.details.calls.includes("act delete"))
+    }
+    // The foot's first button has the keys where there is nothing else: it waits for a press of its own.
+    function test_a_second_enter_edits_nothing() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        grid(host)
+        host.details.show("own")
+        host.calendar.choose(rowOf(host, "Focus time", 4))
+        host.calendar.open(host.calendar.currentRow)
+        const panel = part(host, "calendarLook")
+        const edit = part(panel, "tool-edit")
+        tryCompare(edit, "activeFocus", true)
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Space)
+        wait(edit.hold.gap + 20)
+        verify(!host.details.calls.some(call => call.startsWith("act")))
+        keyClick(Qt.Key_Return)
+        tryVerify(() => host.details.calls.includes("act edit"))
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+    }
+    function test_a_second_enter_deletes_nothing() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        grid(host)
+        host.details.show("own")
+        host.details.actions = []
+        host.details.foot = host.details.foot.filter(one => one.id === "delete")
+        compare(host.details.foot.length, 1)
+        host.calendar.choose(rowOf(host, "Focus time", 4))
+        host.calendar.open(host.calendar.currentRow)
+        const panel = part(host, "calendarLook")
+        tryCompare(panel, "opened", true)
+        tryCompare(part(panel, "lookClose"), "activeFocus", true)
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        verify(!host.details.calls.includes("act delete"))
+    }
+
     // --- The panels ---
 
     function test_a_date_is_typed() {
@@ -1099,6 +1477,193 @@ TestCase {
         tryCompare(panel, "visible", false)
         compare(host.target.calls, ["open", "choose Calendar"])
         tryCompare(part(host, "calendarHours"), "activeFocus", true)
+    }
+
+    function test_another_time_is_proposed_from_the_look() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const look = testCase.look(host, "invitation", "Q1 planning", 3)
+        part(look, "action-propose").clicked()
+        verify(host.details.calls.includes("act propose"))
+        // The look closes first, and then the panel stands at the event.
+        host.details.finished()
+        host.meetingProposal.startAt("calendar", -1, "")
+        const panel = part(host.screen, "calendarProposal")
+        tryCompare(panel, "opened", true)
+        tryCompare(look, "visible", false)
+        compare(panel.name, "Propose a new time")
+        compare(part(panel, "proposalSummary").text, "It is Thursday 17 December, 14:00–15:00 now")
+        verify(!host.screen.eventAsked)
+        tryVerify(() => part(panel, "dayGrid").activeFocus)
+        keyClick(Qt.Key_Right)
+        compare(part(panel, "proposalAvailability").text, "Conflicts with Platform stand-up")
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+        verify(!host.meetingProposal.calls.includes("confirm"))
+        tryCompare(part(host, "calendarHours"), "activeFocus", true)
+    }
+
+    function test_a_dropped_meeting_is_proposed_where_it_was_dropped() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        grid(host)
+        const panel = part(host.screen, "calendarProposal")
+        // A message has it, or the window of an event.
+        host.meetingProposal.startAt("", -1, "")
+        host.meetingProposal.startAt("event-2", -1, "")
+        verify(!panel.visible)
+        host.meetingProposal.startAt("calendar", rowOf(host, "Q1 planning", 3), "2026-12-18")
+        tryCompare(panel, "opened", true)
+        compare(part(panel, "proposalSummary").text, "Friday 18 December, 14:00–15:00")
+        // The pieces are made anew when it goes back to its place, and the panel stays.
+        host.calendar.fillWorkWeek()
+        waitForRendering(host)
+        verify(panel.visible)
+        tryVerify(() => part(panel, "dayGrid").activeFocus)
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        verify(host.meetingProposal.calls.includes("confirm"))
+        // While the calendar isn't on the screen nothing opens over what is.
+        host.screen.visible = false
+        host.meetingProposal.startAt("calendar", -1, "")
+        verify(!panel.visible)
+    }
+
+    // Something is dropped with `Enter`, which stays pressed, and the panel opens for it.
+    function droppedWithEnter(host: var): var {
+        grid(host)
+        const row = rowOf(host, "Focus time", 4)
+        host.calendar.choose(row)
+        host.calendar.nudge("later")
+        verify(host.calendar.dragging)
+        keyPress(Qt.Key_Return)
+        verify(host.calendar.calls.includes("drop"))
+        host.meetingProposal.startAt("calendar", row, "2026-12-18")
+        const panel = part(host.screen, "calendarProposal")
+        tryCompare(panel, "opened", true)
+        tryVerify(() => part(panel, "dayGrid").activeFocus)
+        verify(host.meetingProposal.ready)
+        return panel
+    }
+    function confirms(host: var): int {
+        return host.meetingProposal.calls.filter(call => call === "confirm").length
+    }
+
+    function test_the_enter_that_dropped_a_meeting_proposes_nothing() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const panel = droppedWithEnter(host)
+        // Held for long: an X server may pass its repeats off as presses.
+        wait(panel.hold.gap + 20)
+        keyPress(Qt.Key_Return)
+        keyRelease(Qt.Key_Return)
+        keyClick(Qt.Key_Return)
+        compare(confirms(host), 0)
+        verify(panel.visible)
+        // One that is pressed anew.
+        wait(panel.hold.gap + 20)
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        compare(confirms(host), 1)
+    }
+
+    // `Enter` dropped one's own meeting, and a question took its release. What the user proposes afterwards takes the first press.
+    function test_a_later_proposal_takes_the_first_enter_data(): var {
+        return [{ tag: "dragged with the pointer" }, { tag: "from the look" }, { tag: "from the page" }, { tag: "from the menu" }]
+    }
+    function test_a_later_proposal_takes_the_first_enter(data: var) {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        grid(host)
+        host.calendar.choose(rowOf(host, "Focus time", 4))
+        host.calendar.nudge("later")
+        keyPress(Qt.Key_Return)
+        verify(host.calendar.calls.includes("drop"))
+        testCase.forceActiveFocus()
+        keyRelease(Qt.Key_Return)
+        verify(host.screen.droppedByEnter && host.screen.enterIsDown)
+        switch (data.tag) {
+        case "dragged with the pointer": {
+            const old = boxOf(host, eventOf(host, "Workshop preparation", 2))
+            mousePress(host, old.x + 20, old.y + 12)
+            mouseMove(host, old.x + 20, old.y + 30)
+            mouseMove(host, old.x + 20, old.y + 60)
+            verify(host.calendar.dragging)
+            mouseRelease(host, old.x + 20, old.y + 60)
+            break
+        }
+        case "from the look": {
+            const panel = look(host, "invitation", "Q1 planning", 3)
+            mouseClick(part(panel, "action-propose"))
+            verify(host.details.calls.includes("act propose"))
+            host.details.finished()
+            tryCompare(panel, "visible", false)
+            break
+        }
+        case "from the page": {
+            results(host)
+            host.details.show("invitationInFull", true)
+            const page = part(host.screen, "agendaEvent")
+            tryCompare(page, "visible", true)
+            waitForRendering(host)
+            mouseClick(part(page, "tool-propose"))
+            verify(host.details.calls.includes("act propose"))
+            break
+        }
+        case "from the menu":
+            part(host.screen, "calendarEventMenu").chosen("propose")
+            verify(host.calendar.calls.includes("runMenu propose"))
+            break
+        }
+        verify(!host.screen.droppedByEnter && !host.screen.enterIsDown)
+        host.meetingProposal.startAt("calendar", -1, "2026-12-21")
+        const panel = part(host.screen, "calendarProposal")
+        tryCompare(panel, "opened", true)
+        tryVerify(() => part(panel, "dayGrid").activeFocus)
+        keyClick(Qt.Key_Return)
+        compare(confirms(host), 1)
+        tryCompare(panel, "visible", false)
+    }
+
+    function test_an_enter_right_after_the_drop_proposes_nothing() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const panel = droppedWithEnter(host)
+        wait(panel.hold.gap + 20)
+        keyRelease(Qt.Key_Return)
+        keyClick(Qt.Key_Return)
+        compare(confirms(host), 0)
+        // Nor does it by the other ways there are.
+        part(panel, "proposalConfirm").clicked()
+        part(panel, "proposalNote").accepted()
+        compare(confirms(host), 0)
+        wait(panel.hold.gap + 20)
+        keyClick(Qt.Key_Return)
+        compare(confirms(host), 1)
+        tryCompare(panel, "visible", false)
+        // Opened by its button afterwards, the first one counts.
+        host.meetingProposal.startAt("calendar", -1, "2026-12-21")
+        tryCompare(panel, "opened", true)
+        tryVerify(() => part(panel, "dayGrid").activeFocus)
+        keyClick(Qt.Key_Return)
+        compare(confirms(host), 1, "the stand-in counts anew")
+        tryCompare(panel, "visible", false)
+    }
+
+    function test_another_time_is_proposed_beside_the_results() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        results(host)
+        host.details.show("invitationInFull", true)
+        const page = part(host.screen, "agendaEvent")
+        tryCompare(page, "visible", true)
+        waitForRendering(host)
+        host.details.calls = []
+        mouseClick(part(page, "tool-propose"))
+        compare(host.details.calls, ["act propose"])
+        host.meetingProposal.startAt("calendar", -1, "")
+        const panel = part(host.screen, "calendarProposal")
+        tryCompare(panel, "opened", true)
+        verify(host.screen.eventAsked)
+        tryVerify(() => part(panel, "dayGrid").activeFocus)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        verify(host.meetingProposal.calls.includes("confirm"))
     }
 
     // --- Dragging, and its keys ---
@@ -1778,5 +2343,39 @@ TestCase {
         host.search.close()
         host.search.find()
         tryCompare(list, "visible", true)
+    }
+
+    // Another search has another list: the event of the one before goes.
+    function test_another_search_begins_with_its_list() {
+        const host = make("fillWorkWeek", { width: 500, height: 740 })
+        const list = results(host)
+        host.screen.focusBody(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        host.details.show("standUp", true)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => host.screen.canGoBack)
+        host.search.revealRequested(0)
+        verify(!host.screen.canGoBack)
+        verify(list.visible)
+    }
+
+    // The days ahead can be chosen too, unlike among mail.
+    function test_events_between_two_dates() {
+        const host = make("fillWorkWeek")
+        const list = results(host)
+        const menu = part(list, "filterMenu")
+        const panel = part(list, "calendarFilters").datesPanel
+        part(list, "filter-date").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(menu, "opened", true)
+        mouseClick(part(menu.contentItem, "betweenDates"))
+        tryCompare(panel, "opened", true)
+        compare(host.searchDates.calls, ["openForEvents"])
+        mouseClick(part(panel.contentItem, "day-2026-12-22"))
+        mouseClick(part(panel.contentItem, "day-2026-12-18"))
+        compare(host.searchDates.firstText, "From 18 Dec")
+        compare(host.searchDates.lastText, "To 22 Dec")
+        mouseClick(part(panel.contentItem, "pickerAct"))
+        tryCompare(panel, "visible", false)
     }
 }

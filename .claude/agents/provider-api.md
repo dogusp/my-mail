@@ -24,4 +24,6 @@ The provider client crates and `crates/auth`. Read the provider skill of this re
 - Live tests against the test accounts are `#[ignore]`d and opt-in (see the `testing` skill).
 
 ## Done means
-Unit tests with fixtures pass; where a test account is available the live test passed, and you say so.
+Written in full with its complete tests, read from start to end, and handed over as **not built** ("Write first, build once" in
+`CLAUDE.md`): you compile and run nothing, `cargo fmt` aside. Name the new tests and what must be seen in the one build.
+The live test is written too; it runs at the end, before the release.

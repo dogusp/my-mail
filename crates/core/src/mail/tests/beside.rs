@@ -8,7 +8,7 @@ use wiremock::{Mock, ResponseTemplate, matchers};
 use super::*;
 use crate::agenda::clock::SystemClock;
 use crate::calendar::places::Places;
-use crate::calendar::{CalendarCommand, Fits, Goal, Room, View, WorkHours, WorkWeek};
+use crate::calendar::{CalendarCommand, Fits, Goal, Room, View};
 use crate::settings::Settings;
 use crate::writing::{
     Closed, ComposeId, Field, Start, WritingCommand, WritingConfig, WritingEvent,
@@ -21,6 +21,7 @@ const COMPOSE: ComposeId = ComposeId(1);
 /// The calendars' hub, which is asked for this week.
 fn calendars_of(
     bench: &Bench,
+    settings: &watch::Sender<Settings>,
 ) -> (
     mpsc::UnboundedSender<crate::calendar::Input>,
     JoinHandle<()>,
@@ -31,11 +32,13 @@ fn calendars_of(
         clients: bench.clients.clone(),
         mailboxes: bench.mailboxes.subscribe(),
         places: Places::default(),
+        settings: settings.subscribe(),
         network: bench.network.subscribe(),
         config: my_mail_sync::CalendarConfig::default(),
-        week: WorkWeek::default(),
-        work: WorkHours::default(),
+        cache: None,
+        desktop: crate::agenda::tests::hub::FakeDesktop::default(),
         clock: SystemClock::new(),
+        protects: None,
         events: EventSink::new(tx),
     });
     let look = CalendarCommand::Show {
@@ -74,8 +77,15 @@ fn writes(
         settings: settings.subscribe(),
         notify: None,
         mail: bench.inputs.clone(),
+        reading: None,
+        from_files: crate::reading::FromFiles::default(),
+        copies: crate::reading::files::Copies::new(None),
         accounts: None,
         events: EventSink::new(tx),
+        protects: None,
+        opens: None,
+        key_news: None,
+        keys_say: None,
     });
     for command in [
         WritingCommand::Open {
@@ -121,7 +131,11 @@ async fn mail_goes_on(mut bench: Bench, asked: impl AsyncFn(&Bench) -> usize) {
     let list = bench.open_list(folder_view(inbox));
     let before = bench.ids(list).await.len();
 
-    let (calendar, calendars) = calendars_of(&bench);
+    let settings = watch::Sender::new(Settings {
+        undo_send: UndoWindow::Off,
+        ..Settings::default()
+    });
+    let (calendar, calendars) = calendars_of(&bench, &settings);
     let is_asked = async {
         while asked(&bench).await == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -143,10 +157,6 @@ async fn mail_goes_on(mut bench: Bench, asked: impl AsyncFn(&Bench) -> usize) {
     assert!(there.iter().any(|id| id == "m-new"));
 
     // And mail leaves.
-    let settings = watch::Sender::new(Settings {
-        undo_send: UndoWindow::Off,
-        ..Settings::default()
-    });
     let (writing, mut told, writer) = writes(&bench, account, &settings);
     let leaves = async {
         loop {

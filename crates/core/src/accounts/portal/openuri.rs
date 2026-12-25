@@ -45,6 +45,15 @@ trait OpenUri {
         fd: Fd<'_>,
         options: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<OwnedObjectPath>;
+
+    /// Shows the folder the file behind `fd` is in, or the folder behind `fd` itself.
+    #[zbus(name = "OpenDirectory")]
+    fn open_directory(
+        &self,
+        parent_window: &str,
+        fd: Fd<'_>,
+        options: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<OwnedObjectPath>;
 }
 
 #[zbus::proxy(
@@ -98,6 +107,9 @@ async fn connect(bus: &Bus) -> zbus::Result<zbus::Connection> {
 enum Target<'a> {
     Uri(&'a str),
     File(BorrowedFd<'a>),
+    /// The folder this file is in.
+    FolderOf(BorrowedFd<'a>),
+    Folder(BorrowedFd<'a>),
 }
 
 /// Opens `url` in the user's browser for `window` and waits for the portal's answer.
@@ -120,6 +132,30 @@ pub(crate) async fn open_file(
     open(bus, Target::File(file.as_fd()), window).await
 }
 
+/// Shows the folder `file`, open for reading, is in, and waits for the portal's answer.
+pub(crate) async fn open_folder_of(
+    bus: &Bus,
+    _path: &Path,
+    file: &File,
+    window: &ParentWindow,
+) -> Result<(), BrowserError> {
+    open(bus, Target::FolderOf(file.as_fd()), window).await
+}
+
+/// Shows the folder at `path` in the user's file manager, and waits for the portal's answer.
+pub(crate) async fn open_folder(
+    bus: &Bus,
+    path: &Path,
+    window: &ParentWindow,
+) -> Result<(), BrowserError> {
+    // 2: as when the portal can't.
+    let folder = File::open(path).map_err(|_| BrowserError::Refused(2))?;
+    if !folder.metadata().is_ok_and(|about| about.is_dir()) {
+        return Err(BrowserError::Refused(2));
+    }
+    open(bus, Target::Folder(folder.as_fd()), window).await
+}
+
 async fn open(bus: &Bus, target: Target<'_>, window: &ParentWindow) -> Result<(), BrowserError> {
     let asking = Asking::start(bus).await?;
     let portal = OpenUriProxy::new(&asking.connection).await?;
@@ -129,6 +165,16 @@ async fn open(bus: &Bus, target: Target<'_>, window: &ParentWindow) -> Result<()
         Target::File(file) => {
             portal
                 .open_file(window.as_str(), Fd::from(file), options)
+                .await?
+        }
+        Target::FolderOf(file) => {
+            portal
+                .open_directory(window.as_str(), Fd::from(file), options)
+                .await?
+        }
+        Target::Folder(folder) => {
+            portal
+                .open_directory(window.as_str(), Fd::from(folder), options)
                 .await?
         }
     };
@@ -193,7 +239,7 @@ impl Asking {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read as _, Seek as _, Write as _};
     use std::sync::{Arc, Mutex};
 
@@ -204,30 +250,50 @@ mod tests {
 
     /// A fake portal for files, which reads what it is given and answers with `code`; an old one
     /// makes up its own request path.
-    struct FakeFiles {
+    pub(crate) struct FakeFiles {
         code: u32,
         old: bool,
-        read: Arc<Mutex<Vec<(String, String)>>>,
+        read: Read,
     }
 
-    #[zbus::interface(name = "org.freedesktop.portal.OpenURI")]
+    /// What was asked for: `file` or `folder`, for which window, and what is in the file.
+    pub(crate) type Read = Arc<Mutex<Vec<(&'static str, String, String)>>>;
+
     impl FakeFiles {
-        // zbus hands D-Bus arguments over by value.
-        #[allow(clippy::needless_pass_by_value)]
-        #[zbus(name = "OpenFile")]
-        fn open_file(
+        /// One on `bus`, for as long as the connection is kept.
+        pub(crate) async fn serve(
+            bus: &PrivateBus,
+            code: u32,
+            old: bool,
+        ) -> (zbus::Connection, Read) {
+            let read = Read::default();
+            let portal = Self {
+                code,
+                old,
+                read: Arc::clone(&read),
+            };
+            let serving = zbus::connection::Builder::address(bus.address.as_str())
+                .name("org.freedesktop.portal.Desktop")
+                .serve_at("/org/freedesktop/portal/desktop", portal)
+                .build()
+                .await
+                .unwrap();
+            (serving, read)
+        }
+
+        fn take(
             &self,
-            parent_window: String,
-            fd: OwnedFd,
-            options: HashMap<String, OwnedVariant>,
-            #[zbus(header)] header: zbus::message::Header<'_>,
-            #[zbus(connection)] connection: &zbus::Connection,
+            (what, parent_window, fd): (&'static str, String, OwnedFd),
+            options: &HashMap<String, OwnedVariant>,
+            header: &zbus::message::Header<'_>,
+            connection: &zbus::Connection,
         ) -> OwnedObjectPath {
             assert!(!options.contains_key("writable"), "to read only");
-            let mut text = String::new();
+            let mut bytes = Vec::new();
             let mut file = std::fs::File::from(std::os::fd::OwnedFd::from(fd));
-            file.read_to_string(&mut text).unwrap();
-            self.read.lock().unwrap().push((parent_window, text));
+            file.read_to_end(&mut bytes).unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            self.read.lock().unwrap().push((what, parent_window, text));
             let sender = header.sender().unwrap().to_string();
             let token = options.get("handle_token").unwrap().clone();
             let path = if self.old {
@@ -251,37 +317,126 @@ mod tests {
         }
     }
 
+    #[zbus::interface(name = "org.freedesktop.portal.OpenURI")]
+    impl FakeFiles {
+        // zbus hands D-Bus arguments over by value.
+        #[allow(clippy::needless_pass_by_value)]
+        #[zbus(name = "OpenFile")]
+        fn open_file(
+            &self,
+            parent_window: String,
+            fd: OwnedFd,
+            options: HashMap<String, OwnedVariant>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] connection: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            self.take(("file", parent_window, fd), &options, &header, connection)
+        }
+
+        #[allow(clippy::needless_pass_by_value)]
+        #[zbus(name = "OpenDirectory")]
+        fn open_directory(
+            &self,
+            parent_window: String,
+            fd: OwnedFd,
+            options: HashMap<String, OwnedVariant>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] connection: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            self.take(("folder", parent_window, fd), &options, &header, connection)
+        }
+    }
+
     #[tokio::test]
-    async fn a_file_is_handed_over_as_a_descriptor() {
+    async fn a_file_or_its_folder_is_handed_over_as_a_descriptor() {
         for (code, old) in [(0, false), (0, true), (1, false), (2, false)] {
             let bus = PrivateBus::start();
-            let read = Arc::default();
-            let portal = FakeFiles {
-                code,
-                old,
-                read: Arc::clone(&read),
-            };
-            let _serving = zbus::connection::Builder::address(bus.address.as_str())
-                .name("org.freedesktop.portal.Desktop")
-                .serve_at("/org/freedesktop/portal/desktop", portal)
-                .build()
-                .await
-                .unwrap();
+            let (_serving, read) = FakeFiles::serve(&bus, code, old).await;
             let mut file = tempfile::tempfile().unwrap();
             file.write_all(b"content").unwrap();
-            file.rewind().unwrap();
             let bus = Bus::Address(bus.address.clone());
-            let answer = open_file(&bus, Path::new("unused"), &file, &ParentWindow::none()).await;
-            match answer {
-                Ok(()) => assert_eq!(code, 0),
-                Err(BrowserError::Refused(refused)) => assert_eq!(refused, code),
-                Err(other) => panic!("{other:?}"),
+            for what in ["file", "folder"] {
+                file.rewind().unwrap();
+                let (path, window) = (Path::new("unused"), ParentWindow::none());
+                let answer = if what == "file" {
+                    open_file(&bus, path, &file, &window).await
+                } else {
+                    open_folder_of(&bus, path, &file, &window).await
+                };
+                match answer {
+                    Ok(()) => assert_eq!(code, 0),
+                    Err(BrowserError::Refused(refused)) => assert_eq!(refused, code),
+                    Err(other) => panic!("{other:?}"),
+                }
+                let asked = std::mem::take(&mut *read.lock().unwrap());
+                assert_eq!(asked, [(what, String::new(), "content".to_owned())]);
             }
-            assert_eq!(
-                *read.lock().unwrap(),
-                [(String::new(), "content".to_owned())]
-            );
         }
+    }
+
+    /// A fake portal for folders, which notes the one it is given.
+    struct FakeFolders(Arc<Mutex<Vec<String>>>);
+
+    #[zbus::interface(name = "org.freedesktop.portal.OpenURI")]
+    impl FakeFolders {
+        // zbus hands D-Bus arguments over by value.
+        #[allow(clippy::needless_pass_by_value)]
+        #[zbus(name = "OpenDirectory")]
+        fn open_directory(
+            &self,
+            parent_window: String,
+            fd: OwnedFd,
+            options: HashMap<String, OwnedVariant>,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] connection: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            assert_eq!(parent_window, "");
+            let folder = std::fs::File::from(std::os::fd::OwnedFd::from(fd));
+            let here = std::os::fd::AsRawFd::as_raw_fd(&folder);
+            let path = std::fs::read_link(format!("/proc/self/fd/{here}")).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            self.0.lock().unwrap().push(name);
+            let sender = header.sender().unwrap().to_string();
+            let token = String::try_from(options.get("handle_token").unwrap().clone()).unwrap();
+            let path = request_path(&sender, &token);
+            let (connection, answered) = (connection.clone(), path.clone());
+            tokio::spawn(async move {
+                let body = (0u32, HashMap::<String, OwnedVariant>::new());
+                let interface = "org.freedesktop.portal.Request";
+                let to = Some(sender.as_str());
+                let said =
+                    connection.emit_signal(to, answered.as_str(), interface, "Response", &body);
+                said.await.unwrap();
+            });
+            OwnedObjectPath::try_from(path).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_shown_and_nothing_else() {
+        let bus = PrivateBus::start();
+        let shown = Arc::default();
+        let _serving = zbus::connection::Builder::address(bus.address.as_str())
+            .name("org.freedesktop.portal.Desktop")
+            .serve_at(
+                "/org/freedesktop/portal/desktop",
+                FakeFolders(Arc::clone(&shown)),
+            )
+            .build()
+            .await
+            .unwrap();
+        let place = tempfile::tempdir().unwrap();
+        let folder = place.path().join("Personal");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(place.path().join("file"), "text").unwrap();
+        let bus = Bus::Address(bus.address.clone());
+        let window = ParentWindow::none();
+        open_folder(&bus, &folder, &window).await.unwrap();
+        for other in ["file", "gone"] {
+            let refused = open_folder(&bus, &place.path().join(other), &window).await;
+            assert!(matches!(refused, Err(BrowserError::Refused(2))), "{other}");
+        }
+        assert_eq!(*shown.lock().unwrap(), ["Personal"]);
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! The agenda from what the core says: its rows, its pages, the chosen row and what is brought on
 //! screen. The day is Thursday 17 December 2026, 10:00.
 
+use my_mail_core::calendar::{Card, CardMeeting, Key};
 use my_mail_core::{
-    AccountId, AccountKind, AccountTrouble, CalendarAnswer, Card, CardMeeting, LinkText,
-    MeetingService, Place, Upcoming,
+    AccountId, AccountKind, AccountTrouble, CalendarAnswer, LinkText, MeetingService, Place,
+    Upcoming,
 };
 use proptest::prelude::*;
 
@@ -131,6 +132,12 @@ impl Run {
     fn event(&mut self, event: AgendaEvent) {
         self.with(|view, calendar| {
             view.apply(&Event::Agenda(event), calendar);
+        });
+    }
+
+    fn calendar_says(&mut self, event: CalendarEvent) {
+        self.with(|view, calendar| {
+            view.apply(&Event::Calendar(event), calendar);
         });
     }
 
@@ -540,6 +547,24 @@ fn a_link_that_did_not_open_can_be_copied() {
     assert_eq!(run.did(), [Effect::Tell(notice)]);
 }
 
+#[test]
+fn a_meeting_without_a_link_says_where_to_look() {
+    let mut run = Run::new(week());
+    run.did();
+    run.calendar_says(CalendarEvent::LinkFailed {
+        key: Key::Draft(1),
+        link: None,
+    });
+    let notice = Notice {
+        text: "This meeting has no link that my-mail knows. Open the event to see its text."
+            .to_owned(),
+        offer: None,
+        error: true,
+        undoable: false,
+    };
+    assert_eq!(run.did(), [Effect::Tell(notice)]);
+}
+
 fn page(known: Known, troubles: &[(AccountId, Trouble)]) -> Agenda {
     Agenda {
         known,
@@ -697,31 +722,33 @@ fn the_status_bar_says_what_today_holds() {
         Some("Today · 3 meetings, next at 12:00")
     );
     let card = |countdown| {
-        AgendaEvent::Card(Card {
+        CalendarEvent::Card(Card {
             content: CardContent::Meeting(CardMeeting {
-                id: id("Stand-up"),
+                id: Key::Draft(1),
                 title: "Stand-up".to_owned(),
                 start: at(10 * MINUTE),
                 end: at(40 * MINUTE),
                 countdown,
                 place: Place::default(),
+                is_online: false,
+                joins: false,
                 overlaps: None,
             }),
             as_of: None,
         })
     };
-    run.event(card(Countdown::StartsIn(10)));
+    run.calendar_says(card(Countdown::StartsIn(10)));
     assert_eq!(
         text(&run).as_deref(),
         Some("Today · 3 meetings, next in 10 min")
     );
     // It goes on: the one after it is next.
-    run.event(card(Countdown::EndsIn(30)));
+    run.calendar_says(card(Countdown::EndsIn(30)));
     assert_eq!(
         text(&run).as_deref(),
         Some("Today · 3 meetings, next at 12:00")
     );
-    run.event(AgendaEvent::Card(Card {
+    run.calendar_says(CalendarEvent::Card(Card {
         content: CardContent::Hidden,
         as_of: None,
     }));

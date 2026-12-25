@@ -4,14 +4,16 @@
 //! - **the hub** ([`hub`]), one task that holds the one search there is and drops what comes too late
 //!   for it;
 //! - **the server's side** ([`server`]): whom to ask what, and the answers as results;
-//! - **the indexer** ([`indexer`]): the index of the stored mail, kept current beside everything else;
+//! - **encrypted mail** ([`inside`]): whether it is found by its text, which the user says;
+//! - **the indexer** ([`indexer`]): the index of the stored mail and of the events, kept current beside everything else;
 //! - **the filters** ([`filters`]) and **the marks** ([`marks`]): what the interface asks of a text,
 //!   without the hub;
 //! - **the values** the interface sends and receives ([`view`]).
 
 mod filters;
 mod hub;
-mod indexer;
+pub(crate) mod indexer;
+mod inside;
 mod marks;
 mod server;
 mod view;
@@ -28,8 +30,8 @@ pub use filters::{
 };
 pub use marks::{SearchMarks, utf16_marks};
 pub use view::{
-    Choices, ChoicesOf, MAX_ROWS, ResultKey, ResultRow, SearchCommand, SearchEvent, SearchId,
-    SearchRequest, SearchResults, ServerMessage, ServerSearch,
+    Choices, ChoicesOf, InsideEncrypted, MAX_ROWS, ResultKey, ResultRow, SearchCommand,
+    SearchEvent, SearchId, SearchRequest, SearchResults, ServerMessage, ServerSearch,
 };
 
 use crate::accounts::tokens::Mailboxes;
@@ -134,6 +136,9 @@ pub(crate) fn answer_without_mail(command: &SearchCommand, events: &EventSink) {
         SearchCommand::QueryRecents
         | SearchCommand::ForgetRecent(_)
         | SearchCommand::ClearRecents => SearchEvent::Recents(Vec::new()),
+        SearchCommand::QueryInsideEncrypted | SearchCommand::FindInsideEncrypted(_) => {
+            SearchEvent::InsideEncrypted(InsideEncrypted::Off)
+        }
         SearchCommand::SearchServer { .. } | SearchCommand::Close { .. } => return,
     };
     events.emit(Event::Search(answer));

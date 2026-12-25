@@ -4,13 +4,22 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use my_mail_compose::{
     AnswerKind, FailureReason, Field, Recipient, RecipientEntry, RecipientList, SignatureId,
 };
-use my_mail_model::{AccountId, DraftId, MessageId, SafeFileName, Timestamp};
+use my_mail_confine::Secret;
+use my_mail_model::{
+    AccountId, DraftId, EmailAddress, Mailbox, MessageId, SafeFileName, Timestamp,
+};
 use my_mail_pictures::Picture;
 
+use my_mail_store::{HiddenPeople, InvitationAnswer};
+use secrecy::ExposeSecret as _;
+
+use crate::accounts::TypedPassword;
+use crate::keys::{KeyOver, OwnKeyId};
 use crate::reading::Problem;
 
 /// One opening of a mail to write. The interface takes a new number each time, so what is said of an
@@ -141,6 +150,54 @@ pub enum WritingCommand {
         /// The mail.
         compose: ComposeId,
     },
+    /// How it is to go out: a decision of the user's. [`MailProtection::Encrypted`] signs too.
+    SetProtection {
+        /// The mail.
+        compose: ComposeId,
+        /// How.
+        protection: MailProtection,
+    },
+    /// "Send without encryption": the only thing that has a mail go readable that was to be encrypted.
+    SendReadable {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// "Don't encrypt this message": it isn't offered for this mail any more.
+    DontOffer {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// Marks everybody it goes to as "Always encrypt", or no longer.
+    AlwaysEncrypt {
+        /// The mail.
+        compose: ComposeId,
+        /// Whether they are.
+        is_on: bool,
+    },
+    /// "Keep it": the quote of a message that nobody signed stays.
+    KeepQuote {
+        /// The mail.
+        compose: ComposeId,
+    },
+    /// "Encrypt with it anyway": the keys nobody compared are used for this mail.
+    UseNewKeys {
+        /// The mail.
+        compose: ComposeId,
+        /// Those the bar named ([`NewKey::key`]). Another one that came since is not agreed to.
+        keys: Vec<String>,
+    },
+    /// Has our own key opened. Without words the system is asked for its credential store.
+    UnlockForWriting {
+        /// The mail.
+        compose: ComposeId,
+        /// The passphrase that was typed.
+        words: Option<TypedPassphrase>,
+    },
+    /// Looks once more whether it can be encrypted, and saves it.
+    TryProtectionAgain {
+        /// The mail.
+        compose: ComposeId,
+    },
     /// Adds what was typed or pasted into a field: any number of addresses.
     AddRecipients {
         /// The mail.
@@ -196,6 +253,25 @@ pub enum WritingCommand {
         /// The file.
         file: i64,
     },
+    /// Take the people out of the Bcc of the attached messages that are asked about ([`FileRow::hidden`]), but for signed ones.
+    TakeHiddenOut {
+        /// The mail.
+        compose: ComposeId,
+        /// Send it after that.
+        send: bool,
+    },
+    /// Leave them in: in those that aren't signed, or in the signed ones when there are no others.
+    LeaveHiddenIn {
+        /// The mail.
+        compose: ComposeId,
+        /// Send it after that.
+        send: bool,
+    },
+    /// Say who they are; answered with [`WritingEvent::Hidden`].
+    ShowHidden {
+        /// The mail.
+        compose: ComposeId,
+    },
     /// Upload a file again that could not be.
     TryFileAgain {
         /// The mail.
@@ -248,6 +324,15 @@ pub enum WritingCommand {
         /// What was typed.
         text: String,
     },
+    /// Whom to invite, or to name anywhere outside a mail. Answered with [`WritingEvent::PeopleFound`].
+    FindPeople {
+        /// The caller's number for it.
+        request: u64,
+        /// What was typed.
+        text: String,
+        /// Who is there already.
+        there: Vec<EmailAddress>,
+    },
 
     /// Ask for the outbox; answered with [`WritingEvent::Outbox`].
     QueryOutbox,
@@ -264,6 +349,12 @@ pub enum WritingCommand {
         draft: DraftId,
         /// The opening to show it in.
         compose: ComposeId,
+    },
+    /// "Undo" on a mail about a meeting: it is taken out of the outbox for good, and [`Notice::MeetingOver`] follows. When it is on its way
+    /// already [`Notice::TooLate`] is the only answer.
+    TakeMeetingBack {
+        /// The mail.
+        draft: DraftId,
     },
     /// Keep the draft as it is here, and delete what another device made of it
     /// ([`Notice::ChangedElsewhere`]). Answered with [`WritingEvent::Answered`] when it is done.
@@ -292,6 +383,14 @@ pub enum WritingCommand {
         /// The message.
         draft: DraftId,
     },
+    /// Opens our own key for a message that waits for it ([`FailureReason::KeyringLocked`], [`FailureReason::KeyLocked`]). Without words
+    /// the system is asked for its credential store. [`WritingEvent::UnlockedToSend`] answers, and the message goes by itself.
+    UnlockToSend {
+        /// The message.
+        draft: DraftId,
+        /// The passphrase that was typed.
+        words: Option<TypedPassphrase>,
+    },
     /// Send it without its files: all of them while they are uploaded ([`OutboxState::Files`]); after a failure
     /// the ones [`OutboxState::Failed`] names, or all of them when it names none. They are taken off the draft at
     /// the server first; when that cannot be done nothing is sent and it fails. [`Notice::TooLate`] when it is on
@@ -315,6 +414,9 @@ pub enum WritingCommand {
         /// The draft.
         draft: DraftId,
     },
+
+    /// Whoever shows every [`Notice`] hears them from now on. Said once, when it is there: what was to be said before that comes then.
+    Listen,
 
     /// Ask for the signatures; answered with [`WritingEvent::Signatures`].
     QuerySignatures,
@@ -375,6 +477,14 @@ impl WritingCommand {
             Self::SetAccount { .. } => "SetAccount",
             Self::SetSignature { .. } => "SetSignature",
             Self::RemoveQuote { .. } => "RemoveQuote",
+            Self::SetProtection { .. } => "SetProtection",
+            Self::SendReadable { .. } => "SendReadable",
+            Self::DontOffer { .. } => "DontOffer",
+            Self::KeepQuote { .. } => "KeepQuote",
+            Self::AlwaysEncrypt { .. } => "AlwaysEncrypt",
+            Self::UseNewKeys { .. } => "UseNewKeys",
+            Self::UnlockForWriting { .. } => "UnlockForWriting",
+            Self::TryProtectionAgain { .. } => "TryProtectionAgain",
             Self::AddRecipients { .. } => "AddRecipients",
             Self::RemoveRecipient { .. } => "RemoveRecipient",
             Self::ReplyToSenderOnly { .. } => "ReplyToSenderOnly",
@@ -383,23 +493,30 @@ impl WritingCommand {
             Self::PictureAsFile { .. } => "PictureAsFile",
             Self::RemoveFile { .. } => "RemoveFile",
             Self::TryFileAgain { .. } => "TryFileAgain",
+            Self::TakeHiddenOut { .. } => "TakeHiddenOut",
+            Self::LeaveHiddenIn { .. } => "LeaveHiddenIn",
+            Self::ShowHidden { .. } => "ShowHidden",
             Self::Send { .. } => "Send",
             Self::Save { .. } => "Save",
             Self::Discard { .. } => "Discard",
             Self::UndoDiscard { .. } => "UndoDiscard",
             Self::Close { .. } => "Close",
             Self::Suggest { .. } => "Suggest",
+            Self::FindPeople { .. } => "FindPeople",
             Self::QueryOutbox => "QueryOutbox",
             Self::QueryOutboxText { .. } => "QueryOutboxText",
             Self::TakeBack { .. } => "TakeBack",
+            Self::TakeMeetingBack { .. } => "TakeMeetingBack",
             Self::DropOtherVersion { .. } => "DropOtherVersion",
             Self::Look { .. } => "Look",
             Self::SendAgain { .. } => "SendAgain",
             Self::WasSent { .. } => "WasSent",
             Self::CopyAgain { .. } => "CopyAgain",
+            Self::UnlockToSend { .. } => "UnlockToSend",
             Self::SendWithoutFiles { .. } => "SendWithoutFiles",
             Self::DeleteUnsent { .. } => "DeleteUnsent",
             Self::DiscardDraft { .. } => "DiscardDraft",
+            Self::Listen => "Listen",
             Self::QuerySignatures => "QuerySignatures",
             Self::AddSignature { .. } => "AddSignature",
             Self::RenameSignature { .. } => "RenameSignature",
@@ -542,6 +659,13 @@ pub enum WritingEvent {
         /// The people.
         people: Vec<Suggestion>,
     },
+    /// Answers [`WritingCommand::FindPeople`]: at most six, the best first.
+    PeopleFound {
+        /// The number it was asked with.
+        request: u64,
+        /// The people.
+        people: Vec<Suggestion>,
+    },
     /// What waits to go out, those that need the user first; whenever it changed.
     Outbox(Vec<OutboxMessage>),
     /// Answers [`WritingCommand::QueryOutboxText`].
@@ -589,6 +713,34 @@ pub enum WritingEvent {
         /// Whether it is so.
         result: Result<(), Problem>,
     },
+    /// [`WritingCommand::UnlockForWriting`] is over.
+    Unlocked {
+        /// The mail.
+        compose: ComposeId,
+        /// Whether the key is open. Otherwise the passphrase was another one, or the system did not open its credential store.
+        is_done: bool,
+    },
+    /// [`WritingCommand::UnlockToSend`] is over.
+    UnlockedToSend {
+        /// The message.
+        draft: DraftId,
+        /// Whether the key is open, as in [`Self::Unlocked`].
+        is_done: bool,
+    },
+    /// The people in the Bcc of its attached messages are not in the copies any more.
+    HiddenTakenOut {
+        /// The mail.
+        compose: ComposeId,
+        /// Of how many of them.
+        files: usize,
+    },
+    /// Who is in the Bcc of the attached messages that are asked about.
+    Hidden {
+        /// The mail.
+        compose: ComposeId,
+        /// The messages, in their order.
+        files: Vec<HiddenIn>,
+    },
     /// Something in a mail that is open could not be done; it is as before.
     NotDone {
         /// The mail.
@@ -612,6 +764,8 @@ pub enum OutboxTask {
     WasSent,
     /// [`WritingCommand::SendAgain`].
     SendAgain,
+    /// [`WritingCommand::TakeMeetingBack`], only when it failed: the mail goes all the same.
+    TakeMeetingBack,
     /// [`WritingCommand::CopyAgain`].
     CopyAgain,
     /// [`WritingCommand::SendWithoutFiles`].
@@ -639,6 +793,32 @@ pub enum MailTask {
     RemoveFile,
     /// [`WritingCommand::TryFileAgain`].
     TryFileAgain,
+    /// [`WritingCommand::AlwaysEncrypt`]: some of them, or all, are marked as they were.
+    AlwaysEncrypt,
+    /// [`WritingCommand::TakeHiddenOut`]: they are still in, and it is still asked about them.
+    TakeHiddenOut,
+    /// [`WritingCommand::LeaveHiddenIn`]: it is still asked about them.
+    LeaveHiddenIn,
+    /// [`WritingCommand::ShowHidden`].
+    ShowHidden,
+}
+
+/// Whom an attached message names in its Bcc.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HiddenIn {
+    /// The name of the file.
+    pub name: SafeFileName,
+    /// The people.
+    pub people: Vec<Mailbox>,
+}
+
+impl fmt::Debug for HiddenIn {
+    /// Without who they are.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HiddenIn")
+            .field("people", &self.people.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl WritingEvent {
@@ -648,6 +828,8 @@ impl WritingEvent {
         match self {
             Self::Opened(_) => "Writing.Opened",
             Self::NotOpened { .. } => "Writing.NotOpened",
+            Self::Unlocked { .. } => "Writing.Unlocked",
+            Self::UnlockedToSend { .. } => "Writing.UnlockedToSend",
             Self::Raise { .. } => "Writing.Raise",
             Self::SignatureReplaced { .. } => "Writing.SignatureReplaced",
             Self::State(_) => "Writing.State",
@@ -662,6 +844,7 @@ impl WritingEvent {
             Self::DraftDiscarded { .. } => "Writing.DraftDiscarded",
             Self::DraftNotDiscarded { .. } => "Writing.DraftNotDiscarded",
             Self::Suggestions { .. } => "Writing.Suggestions",
+            Self::PeopleFound { .. } => "Writing.PeopleFound",
             Self::Outbox(_) => "Writing.Outbox",
             Self::OutboxText { .. } => "Writing.OutboxText",
             Self::Notice(_) => "Writing.Notice",
@@ -671,6 +854,8 @@ impl WritingEvent {
             Self::SignaturePictureRefused { .. } => "Writing.SignaturePictureRefused",
             Self::Answered { .. } => "Writing.Answered",
             Self::NotDone { .. } => "Writing.NotDone",
+            Self::HiddenTakenOut { .. } => "Writing.HiddenTakenOut",
+            Self::Hidden { .. } => "Writing.Hidden",
         }
     }
 }
@@ -793,6 +978,180 @@ pub struct DraftState {
     pub save: SaveState,
     /// An answer to everybody that goes to so many people that it is said: how many.
     pub audience: Option<usize>,
+    /// Whether it is signed and encrypted, and what there is to say of that.
+    pub protection: WritingProtection,
+}
+
+/// A passphrase the user typed while writing. It is wiped with the last of its owners.
+#[derive(Debug, Clone)]
+pub struct TypedPassphrase {
+    words: Arc<Secret>,
+    until_the_end: bool,
+}
+
+impl TypedPassphrase {
+    /// `until_the_end`: whether the key stays open until my-mail closes.
+    #[must_use]
+    pub fn new(words: TypedPassword, until_the_end: bool) -> Self {
+        let words = Secret::from(words.into_secret().expose_secret().as_bytes());
+        Self {
+            words: Arc::new(words),
+            until_the_end,
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Secret, bool) {
+        let words = Arc::try_unwrap(self.words);
+        (
+            words.unwrap_or_else(|shared| Secret::from(&**shared)),
+            self.until_the_end,
+        )
+    }
+}
+
+impl PartialEq for TypedPassphrase {
+    /// Whether it is the same one, and not only the same words.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.words, &other.words) && self.until_the_end == other.until_the_end
+    }
+}
+
+impl Eq for TypedPassphrase {}
+
+/// How a mail is to go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MailProtection {
+    /// As it is written, for everybody on the way.
+    #[default]
+    None,
+    /// Signed, and readable by everybody.
+    Signed,
+    /// Signed and encrypted.
+    Encrypted,
+}
+
+/// What there is to say of the encryption of a mail that is written.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct WritingProtection {
+    /// Whether the account has a key. Without one nothing about encryption is shown.
+    pub can: bool,
+    /// How it is to go out.
+    pub wanted: MailProtection,
+    /// What is said under the tools.
+    pub bar: ProtectionBar,
+    /// Each address it goes to, and whether whoever has it can read it encrypted. Empty while that isn't known, or it isn't encrypted.
+    pub people: Vec<(String, bool)>,
+    /// Whether everybody is marked "Always encrypt".
+    pub always: bool,
+    /// What stands above the quote of an encrypted message.
+    pub quote: QuoteNotice,
+}
+
+/// What is said of the quote in an answer to an encrypted message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuoteNotice {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// Nobody signed it, and the answer shows its text to whoever sent it.
+    IsItFrom,
+    /// It was left out, as it isn't certain who wrote it.
+    LeftOutUncertain,
+    /// It was left out, as the account has no key and the answer goes out readable.
+    LeftOutNoKey,
+    /// It was left out, as it could not be opened.
+    LeftOutClosed,
+}
+
+impl fmt::Debug for WritingProtection {
+    /// Without who it goes to.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritingProtection")
+            .field("can", &self.can)
+            .field("wanted", &self.wanted)
+            .field("people", &self.people.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the bar says. The names are of [`Recipient`]s of the mail.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum ProtectionBar {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// It is encrypted, and everybody can read it.
+    Everybody {
+        /// Those in To and Cc.
+        readers: Vec<Recipient>,
+        /// Those in Bcc, who get a separate copy each.
+        separate: Vec<Recipient>,
+        /// Whether the subject can be read on the way.
+        is_subject_readable: bool,
+    },
+    /// It isn't encrypted, and could be.
+    Offer(Vec<Recipient>),
+    /// It quotes an encrypted message, and isn't encrypted. Send stops.
+    AnswerGoesReadable,
+    /// These have no key. Send stops.
+    Missing(Vec<Recipient>),
+    /// These have a new key that nobody compared. Send stops.
+    AskFirst(Vec<NewKey>),
+    /// Some have only certificates and others only keys. With an empty side it is the account that has the other. Send stops.
+    NoCommonWay {
+        /// Those with a certificate.
+        certificate: Vec<Recipient>,
+        /// Those with a key.
+        key: Vec<Recipient>,
+    },
+    /// Our own key can't be used now. Send stops.
+    OwnKey(OwnKeyTrouble),
+    /// Encryption doesn't work on this computer. Send stops.
+    NotHere,
+    /// It is larger than what is encrypted. Send stops.
+    TooLarge,
+    /// The newest changes could not be saved encrypted, and are not saved readable. Send stops.
+    NotSaved,
+    /// A version that isn't encrypted is still at the server.
+    ReadableStillThere,
+}
+
+/// A key that nobody compared, in the place of one that was.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewKey {
+    /// Whose it is said to be.
+    pub person: Recipient,
+    /// What it is called ([`crate::writing::key_name`]).
+    pub key: String,
+}
+
+impl fmt::Debug for NewKey {
+    /// Without either: by its name everybody can find out whose it is.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NewKey")
+    }
+}
+
+/// Why our own key can't be used for a mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnKeyTrouble {
+    /// The account has none (any more).
+    None,
+    /// The system's credential store is locked.
+    StoreLocked,
+    /// There is none.
+    NoStore,
+    /// The user keeps the passphrase of this key.
+    Ask(OwnKeyId),
+    /// Its passphrase is gone, or it is damaged.
+    Broken,
+    /// It ended or was withdrawn.
+    Over {
+        /// How.
+        over: KeyOver,
+        /// Whether it is a certificate.
+        is_certificate: bool,
+    },
 }
 
 impl fmt::Debug for DraftState {
@@ -831,6 +1190,21 @@ pub enum SaveState {
         at: Timestamp,
         /// How many files are still on their way.
         uploading: usize,
+        /// How many stay on this computer until the user has answered ([`FileProgress::Held`]).
+        held: usize,
+    },
+    /// On this computer and at the account's server, which is not Microsoft's. What was written since then is on this computer, and goes
+    /// there a little later.
+    SavedThere {
+        /// When it was saved there.
+        at: Timestamp,
+        /// How many files stay on this computer until the user has answered ([`FileProgress::Held`]).
+        held: usize,
+    },
+    /// On this computer. It goes to the server later: when the window is closed, or when that takes drafts.
+    Here {
+        /// When.
+        at: Timestamp,
     },
     /// On this computer: there is no connection.
     Local {
@@ -856,6 +1230,8 @@ pub struct FileRow {
     pub size: u64,
     /// How it stands.
     pub progress: FileProgress,
+    /// It is a message that names people in Bcc, or did.
+    pub hidden: Option<HiddenPeople>,
 }
 
 impl fmt::Debug for FileRow {
@@ -881,6 +1257,9 @@ pub enum FileProgress {
     },
     /// With Microsoft.
     Ready,
+    /// It names people in Bcc ([`FileRow::hidden`]) and stays on this computer until the user has said what becomes of them. It goes on by itself
+    /// after that.
+    Held,
     /// It could not be uploaded; [`WritingCommand::TryFileAgain`].
     Failed(FileFault),
     /// Too large; it does not go with the mail.
@@ -933,10 +1312,12 @@ pub enum SendBlocker {
         /// The file.
         file: i64,
     },
+    /// An attached message names people in Bcc, and the user hasn't said what becomes of them ([`FileRow::hidden`]).
+    Hidden,
     /// The text is too long.
     TooLong,
-    /// my-mail has no way yet to send from this account.
-    NoWay,
+    /// It can't go out as it is to be protected; the [bar](ProtectionBar) says why.
+    Protection,
     /// It cannot be written down on this computer, and nothing is sent that is not.
     NotKept(Problem),
     /// Another device sent this draft, which became known only after Send was pressed: nobody gets it twice unasked. What is written here is
@@ -1011,6 +1392,8 @@ pub struct OutboxMessage {
     pub queued_at: Timestamp,
     /// Where it is.
     pub state: OutboxState,
+    /// It is a mail about a meeting, which nobody wrote: it can't be opened, and is here only when it needs the user.
+    pub is_about_meeting: bool,
 }
 
 impl OutboxState {
@@ -1037,6 +1420,7 @@ impl OutboxMessage {
                 | OutboxState::SignIn
                 | OutboxState::AlreadySent
                 | OutboxState::DeletedElsewhere
+                | OutboxState::GoneFromServer
                 | OutboxState::CopyMissing
         )
     }
@@ -1090,8 +1474,8 @@ pub enum OutboxState {
     SignIn,
     /// It was not sent. Needs the user.
     Failed {
-        /// Why. [`FailureReason::SentElsewhere`] and [`FailureReason::DeletedElsewhere`] are states of
-        /// their own below.
+        /// Why. [`FailureReason::SentElsewhere`], [`FailureReason::DeletedElsewhere`] and [`FailureReason::GoneFromServer`] are states
+        /// of their own below.
         reason: FailureReason,
         /// With [`FailureReason::FileDamaged`] the damaged ones, as far as they are known. Else those that are not with Microsoft, or that the user did not want to go along any more: what
         /// [`WritingCommand::SendWithoutFiles`] leaves out.
@@ -1112,9 +1496,43 @@ pub enum OutboxState {
     /// [`WritingCommand::SendAgain`] sends it all the same, [`WritingCommand::TakeBack`] and
     /// [`WritingCommand::DeleteUnsent`] are the other two ways.
     DeletedElsewhere,
+    /// Its draft is no longer on the server, and nobody can say whether it was sent or deleted on another device. Needs the user, with the
+    /// same ways as [`Self::DeletedElsewhere`].
+    GoneFromServer,
     /// It was sent, but the server did not take the copy for Sent: the only one is here. Needs the user:
     /// [`WritingCommand::CopyAgain`] tries it again, and [`WritingCommand::DeleteUnsent`] deletes it.
     CopyMissing,
+}
+
+/// What a mail about a meeting says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MeetingMailKind {
+    /// The user's answer to an invitation.
+    Answer(InvitationAnswer),
+    /// The user invites.
+    Invitation,
+    /// The user changed their meeting.
+    Change,
+    /// The user called it off, or uninvited somebody.
+    Cancellation,
+}
+
+/// What is said of a mail about a meeting. `Debug` shows no words and no people.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AboutMeeting {
+    /// What it says.
+    pub kind: MeetingMailKind,
+    /// The title of the meeting; may be empty.
+    pub title: String,
+    /// Whom it tells, by the names the meeting has for them.
+    pub to: Vec<Mailbox>,
+}
+
+impl fmt::Debug for AboutMeeting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} to {}", self.kind, self.to.len())
+    }
 }
 
 /// Something to say in a toast. Those of a `draft` replace what was said of it before.
@@ -1174,6 +1592,43 @@ pub enum Notice {
         draft: DraftId,
         /// Its subject.
         subject: String,
+    },
+    /// "Declined “Q1 planning”. Priya Raman is told in 7 s", with Undo ([`WritingCommand::TakeMeetingBack`]).
+    MeetingSending {
+        /// The mail.
+        draft: DraftId,
+        /// What it is about.
+        about: AboutMeeting,
+        /// The seconds left; 0 when it is on its way.
+        left: u64,
+    },
+    /// The same as [`Self::WaitsForConnection`] for a mail about a meeting.
+    MeetingWaits {
+        /// The mail.
+        draft: DraftId,
+    },
+    /// Nothing more follows about a mail about a meeting: it was sent, taken back or deleted.
+    MeetingOver {
+        /// The mail.
+        draft: DraftId,
+    },
+    /// "Couldn't send your answer “Q1 planning”: …": a mail about a meeting was not sent, and waits in the Outbox.
+    MeetingFailed {
+        /// The mail.
+        draft: DraftId,
+        /// What it is about.
+        about: AboutMeeting,
+        /// Its account.
+        account: AccountId,
+        /// Why.
+        reason: FailureReason,
+    },
+    /// "my-mail isn't sure your answer to “Q1 planning” was sent." The Outbox asks what to do.
+    MeetingUnsure {
+        /// The mail.
+        draft: DraftId,
+        /// What it is about.
+        about: AboutMeeting,
     },
     /// "“…” was already sent from another device.": see [`OutboxState::AlreadySent`].
     AlreadySent {
@@ -1239,9 +1694,41 @@ pub enum Notice {
         /// Why.
         problem: Problem,
     },
+    /// "“…” wasn't sent: my-mail was closed before it knew whether to encrypt it.": said once, at the start after that.
+    HeldBack {
+        /// The draft it is again.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+    },
 }
 
 impl Notice {
+    /// The countdown to Undo at its end, while the mail is still to leave.
+    pub(super) fn at_the_end(&self) -> Option<Self> {
+        match self {
+            Self::Sending {
+                draft,
+                subject,
+                left: 1..,
+            } => Some(Self::Sending {
+                draft: *draft,
+                subject: subject.clone(),
+                left: 0,
+            }),
+            Self::MeetingSending {
+                draft,
+                about,
+                left: 1..,
+            } => Some(Self::MeetingSending {
+                draft: *draft,
+                about: about.clone(),
+                left: 0,
+            }),
+            _ => None,
+        }
+    }
+
     /// Whether it says that another device sent what may be on its way here, too.
     pub(super) const fn says_it_was_sent(&self) -> bool {
         matches!(
@@ -1265,6 +1752,18 @@ impl fmt::Debug for Notice {
             Self::SentChanged { draft, .. } => write!(f, "SentChanged({draft})"),
             Self::Failed { draft, reason, .. } => write!(f, "Failed({draft}, {reason:?})"),
             Self::Unsure { draft, .. } => write!(f, "Unsure({draft})"),
+            Self::MeetingSending { draft, about, left } => {
+                write!(f, "MeetingSending({draft}, {about:?}, {left} s)")
+            }
+            Self::MeetingWaits { draft } => write!(f, "MeetingWaits({draft})"),
+            Self::MeetingOver { draft } => write!(f, "MeetingOver({draft})"),
+            Self::MeetingFailed {
+                draft,
+                about,
+                reason,
+                ..
+            } => write!(f, "MeetingFailed({draft}, {about:?}, {reason:?})"),
+            Self::MeetingUnsure { draft, about } => write!(f, "MeetingUnsure({draft}, {about:?})"),
             Self::AlreadySent { draft, .. } => write!(f, "AlreadySent({draft})"),
             Self::DeletedElsewhere { draft, .. } => write!(f, "DeletedElsewhere({draft})"),
             Self::TooLate { draft } => write!(f, "TooLate({draft})"),
@@ -1272,6 +1771,7 @@ impl fmt::Debug for Notice {
             Self::OtherKept { draft, .. } => write!(f, "OtherKept({draft})"),
             Self::CopyKept { was_sent, .. } => write!(f, "CopyKept(was_sent: {was_sent})"),
             Self::OtherNotDeleted { draft, .. } => write!(f, "OtherNotDeleted({draft})"),
+            Self::HeldBack { draft, .. } => write!(f, "HeldBack({draft})"),
         }
     }
 }

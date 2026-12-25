@@ -3,8 +3,8 @@
 
 use my_mail_core::{
     AccountSummary, AddingState, CheckFailure, CheckStep, CheckSteps, ClientProblem, Encryption,
-    FieldProblems, GoogleProblem, HelpStep, LeftOut, LocalProblem, Losses, PasswordCard, Provider,
-    ServerFields, ServerName, ServerProblem, ServerTrouble, Timestamp,
+    FieldProblems, GoogleProblem, HelpStep, Leaving, LeftOut, LocalProblem, Losses, PasswordCard,
+    Provider, ServerFields, ServerName, ServerProblem, ServerTrouble, Timestamp,
 };
 
 use super::accounts_view::name_of;
@@ -41,6 +41,7 @@ pub(crate) mod action {
     pub(crate) const COPY: &str = "copy";
     pub(crate) const CONTINUE: &str = "continue";
     pub(crate) const CHANGE_ANYWAY: &str = "change-anyway";
+    pub(crate) const SET_UP_ANYWAY: &str = "set-up-anyway";
     pub(crate) const GO_TO_ACCOUNT: &str = "go-to-account";
     pub(crate) const ANOTHER: &str = "another";
     pub(crate) const ADD_AGAIN: &str = "add-again";
@@ -334,12 +335,7 @@ pub(crate) fn card(
         AddingState::OwnClient { problem, account, .. } => own_client(*problem, account.is_some()),
         AddingState::ClientReady { client_id, account } => client_ready(client_id, account.as_ref()),
         AddingState::AtGoogle { url, browser_failed } => at_google(url, *browser_failed),
-        AddingState::LookingAtGmail => Card {
-            busy: "Asking Gmail for your mailbox…".to_owned(),
-            ..Card::new("busy", "Add an account")
-                .buttons([(action::CANCEL, "Cancel")])
-                .plain()
-        },
+        AddingState::LookingAtGmail => looking_at_gmail(around.is_here),
         AddingState::Google(problem) => google_problem(problem, around.is_here),
         AddingState::Password(card) => password(card, around.refused || around.outgoing_refused),
         AddingState::NotFound {
@@ -397,6 +393,7 @@ pub(crate) fn card(
                 ])
         }
         AddingState::WouldLose { account, losses } => would_lose(account, losses),
+        AddingState::OthersLeave(leaving) => others_leave(leaving),
         AddingState::NoCertificates { details } => no_certificates(details),
         AddingState::Local { problem, details } => local(*problem, details),
         AddingState::Idle
@@ -488,6 +485,16 @@ fn how_gmail() -> Card {
                  take a few more steps.",
             )
             .buttons([(action::CONTINUE, "Continue"), (action::CANCEL, "Cancel")])
+    }
+}
+
+fn looking_at_gmail(is_here: bool) -> Card {
+    let title = if is_here { "" } else { "Add an account" };
+    Card {
+        busy: "Asking Gmail for your mailbox…".to_owned(),
+        ..Card::new("busy", title)
+            .buttons([(action::CANCEL, "Cancel")])
+            .plain()
     }
 }
 
@@ -757,12 +764,28 @@ fn google_problem(problem: &GoogleProblem, is_here: bool) -> Card {
                 .note("Nothing was changed.")
                 .buttons([(action::GOOGLE, "Try again"), (action::CANCEL, "Cancel")])
         }
+        GoogleProblem::NotYet => not_yet(
+            "A mail is still on its way, or a change hasn't reached Gmail yet. my-mail changes nothing until that is done.",
+        ),
+        GoogleProblem::NotYetAt(server) => not_yet(format!(
+            "A change to your calendar or contacts hasn't reached {} yet. my-mail changes nothing until that is done.",
+            whole(server)
+        )),
         GoogleProblem::Other { details } => Card::new("failed", "Couldn't sign in")
             .sign("negative")
             .text("Google's sign-in service didn't answer as expected. Trying again usually helps.")
             .details(details)
             .buttons([(action::TRY_AGAIN, "Try again"), (action::CANCEL, "Cancel")]),
     }
+}
+
+/// The account keeps its app password for now, and `text` says what it waits for.
+fn not_yet(text: impl Into<String>) -> Card {
+    Card::new("not-yet", "Not just yet")
+        .sign("info")
+        .text(text)
+        .note("Nothing was changed. Your app password is still used.")
+        .buttons([(action::TRY_AGAIN, "Try again"), (action::CANCEL, "Cancel")])
 }
 
 /// "Google didn't allow everything", after the account was added.
@@ -1452,6 +1475,74 @@ fn counted(count: u32, one: &str, many: &str) -> Option<String> {
         1 => Some(format!("1 {one}")),
         count => Some(format!("{count} {many}")),
     }
+}
+
+/// What "Set it up…" asks before an account gives up its own servers for the calendar and contacts (DESIGN §3.35).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Question {
+    pub(crate) title: &'static str,
+    pub(crate) text: String,
+    /// The words of the button that does it; empty when nothing is asked.
+    pub(crate) act: &'static str,
+}
+
+/// The question about these servers. There is none where nothing leaves.
+pub(crate) fn about_leaving(leaving: &Leaving) -> Question {
+    let (calendars, contacts) = (
+        leaving.calendars.as_ref().map(whole),
+        leaving.contacts.as_ref().map(whole),
+    );
+    // Whose they are, and where nothing is deleted.
+    let (whose, at) = match (&calendars, &contacts) {
+        (Some(at), Some(other)) if at == other => (
+            format!("This account's calendars and contacts come from {at}."),
+            at.clone(),
+        ),
+        (Some(at), Some(other)) => (
+            format!("This account's calendars come from {at}, and its contacts from {other}."),
+            format!("{at} and {other}"),
+        ),
+        (Some(at), None) => (
+            format!("This account's calendars come from {at}."),
+            at.clone(),
+        ),
+        (None, Some(at)) => (
+            format!("This account's contacts come from {at}."),
+            at.clone(),
+        ),
+        (None, None) => return Question::default(),
+    };
+    let stars = counted(
+        leaving.stars,
+        "star that is only on this computer goes with them.",
+        "stars that are only on this computer go with them.",
+    );
+    let stars = stars.map_or_else(String::new, |stars| format!(" {stars}"));
+    Question {
+        title: if calendars.is_some() {
+            "Your other calendars leave my-mail"
+        } else {
+            "Your other contacts leave my-mail"
+        },
+        text: format!(
+            "{whose} With your own Google client they come from Google. Nothing is deleted at {at}, but my-mail doesn't show it in this \
+             account any more.{stars}"
+        ),
+        act: "Set it up anyway…",
+    }
+}
+
+/// The same question where the servers came after the first one was answered. The safe answer has the keyboard.
+fn others_leave(leaving: &Leaving) -> Card {
+    let question = about_leaving(leaving);
+    Card::new("others-leave", question.title)
+        .sign("warning")
+        .text(question.text)
+        .buttons([
+            (action::CANCEL, "Cancel"),
+            (action::SET_UP_ANYWAY, question.act),
+        ])
+        .plain()
 }
 
 fn would_lose(account: &AccountSummary, losses: &Losses) -> Card {

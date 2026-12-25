@@ -78,6 +78,7 @@ enum Input {
     Refresh,
     Changes,
     Wrote(&'static [FolderRole]),
+    Filled(Vec<ServerId>),
 }
 
 impl Engine {
@@ -125,6 +126,12 @@ impl Engine {
     /// list of changes can lag behind. Many writes in a row do not make as many requests.
     pub fn wrote(&self, roles: &'static [FolderRole]) {
         self.tell(Input::Wrote(roles));
+    }
+
+    /// Old mail was brought into these folders, past this engine, and some of them may be new: they and the list of folders are looked
+    /// at now. A wait after a failure still holds.
+    pub fn filled(&self, folders: Vec<ServerId>) {
+        self.tell(Input::Filled(folders));
     }
 
     fn tell(&self, input: Input) {
@@ -290,6 +297,9 @@ impl<T: AccessTokens> Desk<T> {
         let Some(outcome) = outcome else {
             return false;
         };
+        // What a mailbox is read by can turn out with its folders: at Gmail over IMAP the user can hide some of those that are needed.
+        self.agenda
+            .read_by(worker.mailbox.capabilities().sync_scope);
         self.agenda.finished(&job, outcome, Now::read());
         if asks.swap(false, Ordering::SeqCst) {
             self.agenda.asks();
@@ -331,6 +341,9 @@ impl<T: AccessTokens> Desk<T> {
             Heard::Input(Input::Refresh) => self.agenda.refresh(),
             Heard::Input(Input::Changes) => self.agenda.changed(),
             Heard::Input(Input::Wrote(roles)) => self.agenda.wrote(roles, Now::read()),
+            Heard::Input(Input::Filled(folders)) => {
+                self.agenda.heard(folders, true, Now::read());
+            }
             Heard::Network(network) => {
                 self.mailbox.network_changed();
                 self.agenda.network(*network, Now::read());
@@ -414,7 +427,7 @@ impl<T: AccessTokens> Worker<T> {
     /// What an earlier run left: the folders and their roles.
     async fn restore(&mut self) -> Result<Vec<crate::agenda::Listed>, StepError> {
         self.roles = Roles::stored(&self.store.folders(self.account).await?);
-        self.learn_paths().await?;
+        self.learn_folders().await?;
         let folders = folders::list(&self.store, self.account, |_| false).await?;
         self.listed = folders.iter().map(|folder| folder.id).collect();
         Ok(folders)
@@ -449,7 +462,7 @@ impl<T: AccessTokens> Worker<T> {
         )
         .await;
         let round = self.counted(Of::Folders, round)?;
-        self.learn_paths().await?;
+        self.learn_folders().await?;
         let RoundRead::Stored(applied) = round else {
             return Ok(Outcome::Restarted);
         };
@@ -631,7 +644,13 @@ impl<T: AccessTokens> Worker<T> {
             in_full_pass: applied.in_full_pass,
             completed: applied.completed_full_pass,
         });
-        self.page_done(Of::Mailbox, added, next).await
+        let done = self.page_done(Of::Mailbox, added, next).await?;
+        if matches!(done, Outcome::Page { more: false, .. }) {
+            // Whoever listens there hears of the whole mailbox.
+            let inbox = self.roles.folder(FolderRole::Inbox).cloned();
+            self.looked.send_replace(inbox);
+        }
+        Ok(done)
     }
 
     fn trying(&self, of: Of) -> Trying {
@@ -734,8 +753,9 @@ impl<T: AccessTokens> Worker<T> {
             return Ok(Outcome::NothingToSend(next));
         };
         let mut folders = false;
+        let is_check = matches!(work, Work::Check(_));
         let (touched, ended): (Touched, Option<StepError>) = match work {
-            Work::Ask(ids) => (self.ask(ids).await?, None),
+            Work::Ask(ids) | Work::Check(ids) => (self.ask(ids, is_check).await?, None),
             Work::Messages(work) => {
                 let sent = self.mailbox.act(work).await?;
                 self.storing.store(true, Ordering::SeqCst);
@@ -800,11 +820,12 @@ impl<T: AccessTokens> Worker<T> {
         self.tell(Notice::Sent(touched));
         match ended {
             Some(error) => Err(error),
+            None if is_check => Ok(Outcome::Checked),
             None => Ok(Outcome::Sent { folders }),
         }
     }
 
-    async fn ask(&mut self, ids: Vec<ServerId>) -> Result<Touched, StepError> {
+    async fn ask(&mut self, ids: Vec<ServerId>, is_check: bool) -> Result<Touched, StepError> {
         let mut facts = self.store.mail_facts(self.account, ids.clone()).await?;
         let asked = ids
             .into_iter()
@@ -813,7 +834,11 @@ impl<T: AccessTokens> Worker<T> {
                 (id, facts)
             })
             .collect();
-        let answers = self.mailbox.ask(asked).await?;
+        let answers = if is_check {
+            self.mailbox.check(asked).await?
+        } else {
+            self.mailbox.ask(asked).await?
+        };
         self.storing.store(true, Ordering::SeqCst);
         let mut touched = Touched::default();
         for (id, answer) in answers {
@@ -883,12 +908,15 @@ impl<T: AccessTokens> Worker<T> {
         let now = Timestamp::now();
         let touched = self.store.folder_sent(folder, result, now).await?;
         self.store.set_folder_addresses(account, paths).await?;
-        self.learn_paths().await?;
+        self.learn_folders().await?;
         Ok(touched)
     }
 
-    /// Tells the client where the folders are, as the store has it.
-    async fn learn_paths(&self) -> Result<(), StepError> {
+    /// Tells the client where the folders are, and which of them are ours, as the store has it.
+    async fn learn_folders(&self) -> Result<(), StepError> {
+        let stored = self.store.folders(self.account).await?;
+        let snoozed = self.store.own_snoozed_folder(self.account).await?;
+        self.mailbox.learn_folders(&stored, snoozed.as_ref());
         if let Some(paths) = self.mailbox.paths() {
             paths.renew(self.store.folder_addresses(self.account).await?);
         }

@@ -14,6 +14,7 @@ use crate::{Command, Event};
 
 fn ours() -> Command {
     Command::StartSignIn {
+        attempt: crate::SignInAttempt::default(),
         target: SignInTarget::Ours,
         window: ParentWindow::none(),
     }
@@ -21,6 +22,7 @@ fn ours() -> Command {
 
 fn again(account: &AccountSummary) -> Command {
     Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: account.id,
         window: ParentWindow::none(),
     }
@@ -137,6 +139,7 @@ async fn a_refresh_of_a_replaced_account_cannot_overwrite_its_replacement() {
     remove(&mut bench, &account, 0).await;
     let gate = bench.vault.hold(Op::Delete);
     bench.send(Command::StartSignIn {
+        attempt: crate::SignInAttempt::default(),
         target: SignInTarget::Organisation {
             client_id: super::support::OTHER_CLIENT.to_owned(),
             tenant: super::support::TENANT.to_owned(),
@@ -268,7 +271,10 @@ async fn adding_back_while_a_removal_is_finished_and_fails_replaces_the_hidden_r
                 assert_eq!(report.account.id, old.id);
                 problem = true;
             }
-            Event::SignIn(SignInState::SignedIn { account }) => signed_in = Some(account),
+            Event::SignIn {
+                state: SignInState::SignedIn { account },
+                ..
+            } => signed_in = Some(account),
             Event::Accounts(_) | Event::Status(_) => {}
             other => panic!("unexpected {other:?}"),
         }

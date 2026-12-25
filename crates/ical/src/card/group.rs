@@ -39,7 +39,8 @@ impl Member {
                 .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
         };
         if is(URN) || !value.contains(':') {
-            Self::Card(identity(value))
+            // The name in a card is text, and some write it here as they do there.
+            Self::Card(identity(&property.as_text()))
         } else if is("mailto:") {
             Self::Mailbox(value[7..].to_owned())
         } else {

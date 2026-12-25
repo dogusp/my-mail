@@ -22,6 +22,29 @@ use super::{FORM, remote_id};
 const PORTION: usize = 200;
 /// How long a listing says how a collection is now. Rounds of all of them follow one another.
 const FRESH: Duration = Duration::from_secs(60);
+/// What a card says that is shown, or is about the card itself.
+pub(super) const SHOWN: [&str; 20] = [
+    "VERSION",
+    "PRODID",
+    "UID",
+    "REV",
+    "KIND",
+    "FN",
+    "N",
+    "NICKNAME",
+    "ORG",
+    "TITLE",
+    "EMAIL",
+    "TEL",
+    "ADR",
+    "URL",
+    "IMPP",
+    "BDAY",
+    "NOTE",
+    "CATEGORIES",
+    "X-ABLABEL",
+    "X-ABADR",
+];
 const FILE: &str = "contact file";
 
 /// A server, and what is asked of it once.
@@ -67,6 +90,19 @@ pub(super) fn read_kept<F: File>(kept: &Kept, id: &RemoteId) -> Result<Item<F>, 
     let href = file.href.parse().map_err(|_| ContactRefusal::Kept)?;
     Item::of_stored(href, file.version, file.listed, &file.text, file.is_whole)
         .map_err(|_| ContactRefusal::Kept)
+}
+
+/// Whether a card in a file says something else than what is shown; `None` when it is no such file, or not all of it.
+pub(super) fn holds_more(kept: &Kept) -> Option<bool> {
+    let file: KeptFile = stored::read(FILE, FORM, kept.as_str()).ok()?;
+    let cards = my_mail_ical::Contact::read_all(file.text.as_bytes()).ok()?;
+    let says_more = cards.iter().any(|card| {
+        let properties = card.component().properties();
+        properties
+            .iter()
+            .any(|one| !SHOWN.iter().any(|name| one.is(name)))
+    });
+    (says_more || file.is_whole).then_some(says_more)
 }
 
 /// Whether what was kept says that it was made from this version by a change of ours alone.
@@ -412,4 +448,18 @@ impl Server {
         }
         Err(DavError::BadAnswer(BadAnswer::Incomplete).into())
     }
+}
+
+/// What is kept of a file with this text.
+#[cfg(test)]
+pub(super) fn kept_text(text: &str, is_whole: bool) -> Kept {
+    let file = KeptFile {
+        href: "/book/ann.vcf".to_owned(),
+        version: None,
+        listed: None,
+        text: text.to_owned(),
+        is_whole,
+        made_from: None,
+    };
+    Kept::new(stored::write(FILE, FORM, &file).unwrap())
 }

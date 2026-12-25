@@ -21,6 +21,8 @@
 /// - `contact_groups`: one with an id of its own belongs to an address book, one that is a name on its people to the whole account.
 /// - `item_change_links`: whom a change is about beside its own contact and group. `what`: 0 joins, 1 leaves, 2 is in it.
 /// - `contact_deletions`: deleted by us a short while ago. A list that lags behind still has them.
+/// - `group_members_sought` (added later by [`SOUGHT`]): somebody was to join or leave a group and wasn't there under the id that was named. They may have another one,
+///   which a list says later (`now_id`): then it is asked for again.
 /// - `contact_accounts`: what the user said about an account's contacts, where that is not the default.
 /// - `messages_by_sender` and `recipients_by_address` are for what there was with somebody lately.
 /// - What a change is about cannot be deleted while it is there: only an account takes its changes along.
@@ -176,3 +178,14 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE contact_places (
     CREATE TRIGGER contacts_deleted AFTER DELETE ON contacts BEGIN
         DELETE FROM contact_index WHERE rowid = old.id;
     END;";
+
+/// Somebody was to join or leave a group and wasn't there under the id that was named. They may have another one, which a list says later
+/// (`now_id`): then it is asked for again.
+pub(crate) const SOUGHT: &str = "CREATE TABLE group_members_sought (
+        group_id  INTEGER NOT NULL REFERENCES contact_groups(id) ON DELETE CASCADE,
+        remote_id TEXT    NOT NULL,
+        joins     INTEGER NOT NULL CHECK (joins IN (0, 1)),
+        now_id    TEXT,
+        at        INTEGER NOT NULL,
+        PRIMARY KEY (group_id, remote_id)
+    ) STRICT, WITHOUT ROWID;";

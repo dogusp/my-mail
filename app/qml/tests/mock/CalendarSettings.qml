@@ -1,6 +1,6 @@
 import QtQml
 
-// A stand-in for the core's `CalendarSettings` in the QML tests.
+// A stand-in for the core's `CalendarSettings` (ARCHITECTURE §9.14) in the QML tests.
 QtObject {
     id: settings
 
@@ -11,6 +11,7 @@ QtObject {
     property string fromText: "08:00"
     property string untilText: "17:00"
     property string hoursProblem
+    property string mailboxText
     property bool weekNumbers: true
     property string zoneText: "None"
     property list<string> calendars: ["Work · Calendar", "Work · Team events", "Personal · Calendar"]
@@ -22,6 +23,8 @@ QtObject {
     property var calls: []
 
     function record(call: string) { calls = calls.concat([call]) }
+    function open() { record("open") }
+    function close() { record("close") }
     function setWeekStart(index: int) {
         record("setWeekStart " + index)
         weekStart = index

@@ -118,7 +118,10 @@ impl ImapMailbox {
         let is_only_one = first.is_some() && records.len() == 1 && !others;
         Ok(match first {
             Some(record) if is_only_one && has_its_size(record, sent) => {
-                SentLook::Copy(message_id(folder, validity, record.uid))
+                let id = message_id(folder, validity, record.uid);
+                self.held(&mut connection, id)
+                    .await?
+                    .map_or(SentLook::Somewhere, SentLook::Copy)
             }
             Some(_) => SentLook::Somewhere,
             None if records.is_empty() && !others => SentLook::Nothing,
@@ -138,14 +141,25 @@ impl ImapMailbox {
         sent: &SentMessage<'_>,
         ours: &ServerId,
     ) -> Result<Option<ServerId>, ProviderError> {
-        let (validity, records, others) = {
+        let (records, others) = {
             let place = self.place(folder)?;
             let mut connection = self.connection_for(&place.name).await?;
             let validity = validity_of(&mut connection, &place.name).await?;
             let since = newest_in(&mut connection, &place.name, validity).await?;
-            named(&mut connection, &place.name, sent.internet_id, since).await?
+            let (validity, records, others) =
+                named(&mut connection, &place.name, sent.internet_id, since).await?;
+            // No more than two are of use.
+            let mut held = Vec::with_capacity(2);
+            for record in records.into_iter().take(3) {
+                let id = message_id(folder, validity, record.uid);
+                let Some(id) = self.held(&mut connection, id).await? else {
+                    return Ok(None);
+                };
+                held.push((id, record));
+            }
+            (held, others)
         };
-        let is_ours = |record: &MessageRecord| message_id(folder, validity, record.uid) == *ours;
+        let is_ours = |(id, _): &(ServerId, MessageRecord)| id == ours;
         let (ours, theirs) = match records.as_slice() {
             // The guard is asked for each order.
             [one, other] | [other, one] if !others && is_ours(one) && !is_ours(other) => {
@@ -154,10 +168,10 @@ impl ImapMailbox {
             _ => return Ok(None),
         };
         // Both say when it was written, and each has a size that a copy of it can have.
-        let own = |record: &MessageRecord| {
+        let own = |(id, record): &(ServerId, MessageRecord)| {
             let fits = is_dated(record, sent) && has_its_size(record, sent);
             record.size.filter(|_| fits).map(|size| OwnCopy {
-                server_id: message_id(folder, validity, record.uid),
+                server_id: id.clone(),
                 internet_id: sent.internet_id.clone(),
                 size,
             })

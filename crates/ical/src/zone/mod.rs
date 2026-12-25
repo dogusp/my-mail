@@ -11,6 +11,9 @@
 //! 4. Otherwise nobody knows ([`ZoneSource::Unknown`]), and the time is read as if it had no zone, on the
 //!    user's own clock.
 //!
+//! **A name is compared as text.** Where a zone is described its name is escaped (`TZID:Mine\, here`), and beside a time it is in quotes
+//! (`TZID="Mine, here"`): both are one name. Some programs escape it in both places, which means the same.
+//!
 //! **What clocks skip and repeat**: a time that is skipped in spring is as much later as is skipped, one that comes
 //! twice in autumn is the first (RFC 5545 3.3.5).
 
@@ -28,6 +31,7 @@ use jiff::tz::{Offset, TimeZone};
 use my_mail_model::iana_zone;
 
 use crate::content::{Component, Property};
+use crate::text::unescape;
 use crate::time::CalendarTime;
 
 pub(crate) use write::{day_code, definition};
@@ -58,7 +62,7 @@ pub fn zone_named(name: &str) -> Option<TimeZone> {
     by_database(name).or_else(|| by_offset(name))
 }
 
-fn by_database(name: &str) -> Option<TimeZone> {
+pub(crate) fn by_database(name: &str) -> Option<TimeZone> {
     // No zone has a longer name, with a path or without one.
     let name = name.trim().trim_matches('"');
     if name.is_empty() || name.len() > 200 {
@@ -142,6 +146,7 @@ const MAX_STEPS: u32 = 1_000_000;
 /// The time zones of a file.
 #[derive(Clone)]
 pub struct Zones {
+    /// By their names as text.
     described: HashMap<String, Described>,
     /// What is left of [`MAX_STEPS`].
     steps: Arc<AtomicU32>,
@@ -179,18 +184,52 @@ impl Zones {
     pub(crate) fn take_from(components: &mut Vec<Component>) -> Self {
         let mut described = HashMap::new();
         for component in components.extract_if(.., |component| component.is("VTIMEZONE")) {
-            let Some(name) = component.value("TZID").map(str::to_owned) else {
+            let name = component.text("TZID").unwrap_or_default();
+            let name = name.trim();
+            if name.is_empty() {
                 continue;
-            };
-            described.entry(name).or_insert_with(|| Described {
-                component,
-                made: OnceLock::new(),
-            });
+            }
+            described
+                .entry(name.to_owned())
+                .or_insert_with(|| Described {
+                    component,
+                    made: OnceLock::new(),
+                });
         }
         Self {
             described,
             ..Self::default()
         }
+    }
+
+    /// What the file says of the zone called `name`, as it stands beside a time, and the name as text.
+    fn described(&self, name: &str) -> Option<(&str, &Described)> {
+        let name = name.trim();
+        let entry = self.described.get_key_value(name);
+        let entry = entry.or_else(|| self.described.get_key_value(unescape(name).trim()));
+        entry.map(|(name, described)| (name.as_str(), described))
+    }
+
+    /// How the file describes the zone called `name`, if it does.
+    pub(crate) fn description(&self, name: &str) -> Option<&Component> {
+        self.described(name).map(|(_, zone)| &zone.component)
+    }
+
+    /// Takes in a description under `name`, unless there is one.
+    pub(crate) fn describe(&mut self, name: &str, component: &Component) {
+        self.described.entry(name.to_owned()).or_insert_with(|| {
+            let mut component = component.clone();
+            component.set(Property::text("TZID", name));
+            Described {
+                component,
+                made: OnceLock::new(),
+            }
+        });
+    }
+
+    /// The name as text of the zone that is meant by `name` beside a time.
+    pub(crate) fn name_of<'a>(&'a self, name: &'a str) -> &'a str {
+        self.described(name).map_or(name.trim(), |(name, _)| name)
     }
 
     /// Runs `clean` over what the file says of each. It must leave how the clocks go.
@@ -223,7 +262,7 @@ impl Zones {
                         number += 1;
                     };
                     let mut zone = zone.clone();
-                    zone.component.set(Property::raw("TZID", &new));
+                    zone.component.set(Property::text("TZID", &new));
                     renamed.insert(name.clone(), new.clone());
                     all.described.insert(new, zone);
                 }
@@ -247,8 +286,8 @@ impl Zones {
 
     /// The zone that counts although the file describes one of this name: by the name, or by the place it says it is.
     fn known(described: &Described, name: &str) -> Option<TimeZone> {
-        let location = described.component.value("X-LIC-LOCATION");
-        by_database(name).or_else(|| location.and_then(by_database))
+        let location = || described.component.text("X-LIC-LOCATION");
+        by_database(name).or_else(|| by_database(&location()?))
     }
 
     /// Whether the file's own rules say another moment for `time` than the zone its name means. The name counts; but
@@ -258,9 +297,8 @@ impl Zones {
         let CalendarTime::Zoned(at, name) = time else {
             return false;
         };
-        let described = self.described.get(name.trim());
-        described
-            .and_then(|described| Some((Self::known(described, name)?, self.made(described)?)))
+        self.described(name)
+            .and_then(|(_, described)| Some((Self::known(described, name)?, self.made(described)?)))
             .is_some_and(|(known, said)| {
                 known.to_timestamp(*at).ok() != said.to_timestamp(*at).ok()
             })
@@ -269,11 +307,10 @@ impl Zones {
     /// The zone a file means by `name`, and how it was found. `own` is the user's, for one nobody knows.
     #[must_use]
     pub fn find(&self, name: &str, own: &TimeZone) -> (TimeZone, ZoneSource) {
-        let described = self.described.get(name.trim());
         if let Some(zone) = by_database(name) {
             return (zone, ZoneSource::Name);
         }
-        if let Some(described) = described {
+        if let Some((name, described)) = self.described(name) {
             if let Some(zone) = Self::known(described, name) {
                 return (zone, ZoneSource::Name);
             }
@@ -311,7 +348,7 @@ impl Zones {
     /// two say something different within two years, the file's rules are not passed on: they are not what is
     /// counted with here.
     pub(crate) fn definition(&self, name: &str, since: Date) -> Option<Component> {
-        let Some(described) = self.described.get(name.trim()) else {
+        let Some((_, described)) = self.described(name) else {
             return definition(name, since);
         };
         let is_false = Self::known(described, name)
@@ -323,13 +360,13 @@ impl Zones {
                     .any(|at| known.to_timestamp(at).ok() != said.to_timestamp(at).ok())
             });
         if is_false {
-            let location = described.component.value("X-LIC-LOCATION");
-            let right = [Some(name), location]
+            let location = described.component.text("X-LIC-LOCATION");
+            let right = [Some(name), location.as_deref()]
                 .into_iter()
                 .flatten()
                 .find_map(|known| definition(known, since));
             if let Some(mut right) = right {
-                right.set(Property::raw("TZID", name));
+                right.set(Property::text("TZID", name));
                 return Some(right);
             }
         }

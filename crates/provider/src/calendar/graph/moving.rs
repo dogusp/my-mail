@@ -34,7 +34,7 @@ const LONGEST_PLACE: usize = 511;
 
 /// What of an event has no word here, by Microsoft's names. Every field is named once: one that comes to the record has to
 /// find its place here before this compiles.
-fn other(record: &Record) -> Vec<String> {
+pub(super) fn other(record: &Record) -> Vec<String> {
     let Record {
         event,
         importance,
@@ -109,7 +109,7 @@ fn other(record: &Record) -> Vec<String> {
     .collect()
 }
 
-fn lengths(record: &Record) -> [(EventField, usize, usize); 2] {
+pub(super) fn lengths(record: &Record) -> [(EventField, usize, usize); 2] {
     let length = |text: &str| text.chars().count();
     [
         (

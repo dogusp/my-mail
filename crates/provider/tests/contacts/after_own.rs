@@ -238,7 +238,7 @@ async fn a_field_the_user_never_saw_is_asked_about() {
         done(try_to(&world, &id, &seen, None).await);
         seen.unseen = ContactField::ALL.to_vec();
         // It is gone, so there is nothing to ask about.
-        done(try_to(&world, &id, &seen, None).await);
+        world.is_deleted_already(try_to(&world, &id, &seen, None).await, &id);
         let outcome = try_to(&world, &id, &seen, Some(named("Lina"))).await;
         assert!(matches!(outcome, ContactOutcome::Gone), "{outcome:?}");
     }

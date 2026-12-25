@@ -53,7 +53,7 @@ mod sealed {
                     .others
                     .iter()
                     .find_map(|other| other.property("UID"))
-                    .map(|uid| uid.value().to_owned())
+                    .map(my_mail_ical::Property::as_text)
                     .unwrap_or_default(),
             }
         }
@@ -243,6 +243,20 @@ pub struct Item<F> {
     pub(crate) version: Option<String>,
     pub(crate) listed: Option<String>,
     pub(crate) is_whole: bool,
+}
+
+impl<F> Item<F> {
+    /// The same file at another address, where it is by now. Which version is there is not known: it is compared before anything is
+    /// written.
+    #[must_use]
+    pub fn at(self, href: Href) -> Self {
+        Self {
+            href,
+            version: None,
+            listed: None,
+            ..self
+        }
+    }
 }
 
 impl<F> fmt::Debug for Item<F> {
@@ -445,6 +459,18 @@ mod tests {
              END:VCALENDAR\r\n"
         );
         Calendar::read(text.as_bytes()).unwrap()
+    }
+
+    /// Names are text, of an event and of anything else in a calendar.
+    #[test]
+    fn a_task_is_known_by_its_name_as_text() {
+        for kind in ["VEVENT", "VTODO"] {
+            let text = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:{kind}\r\nUID:a\\,b\r\nEND:{kind}\r\nEND:VCALENDAR\r\n"
+            );
+            let file = Calendar::read(text.as_bytes()).unwrap();
+            assert_eq!(uid(&file), "a,b", "{kind}");
+        }
     }
 
     #[test]

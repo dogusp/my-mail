@@ -14,6 +14,9 @@
 //! - `keep`: drafts, and the copy of what was sent;
 //! - `moving`: moves by copying that were begun, and what is written down of them;
 //! - `putting`: old mail from an import;
+//! - `labelled`: a Gmail account whose labels are followed: which folders and labels there are, and what those of a message say;
+//! - `relabel`: the user's changes of messages there;
+//! - `gmail_ids`: what everything is called by the Gmail API;
 //! - `ids` and `credentials`: the ids of folders and messages; whatever the account signs in with.
 //!
 //! **Nothing is concluded from what is missing** unless the server's list is as long as its folder: `crates/imap` proves
@@ -23,11 +26,14 @@
 //! never stored leaves the memory of a later state behind, and it is recognised by its cursor and thrown away.
 
 mod act;
+mod at_gmail;
 mod credentials;
 mod cursor;
 mod folders;
+mod gmail_ids;
 mod ids;
 mod keep;
+mod labelled;
 mod map;
 mod moving;
 mod news;
@@ -36,6 +42,7 @@ mod pages;
 mod preview;
 mod putting;
 pub(crate) mod reading;
+mod relabel;
 mod renumbered;
 mod search;
 mod sent;
@@ -48,7 +55,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use my_mail_imap::{
     Connection, Feature, FolderRef, ImapClient, ImapError, Lease, MailboxName, UidSet, UidValidity,
 };
-use my_mail_model::{Capabilities, ServerId, Tags};
+use my_mail_model::{Capabilities, ServerId, SyncScope, Tags};
 
 use crate::error::ProviderError;
 use crate::paths::FolderPaths;
@@ -57,6 +64,7 @@ use crate::sync::{NewsError, Placed};
 pub use act::Identity;
 pub use credentials::AnyCredentials;
 pub use folders::ListedFolders;
+pub use gmail_ids::AtGmail;
 pub use keep::{Kept, KeptDraft, OldDraft, OwnCopy, OwnLook, OwnMessage, StillThere};
 pub use moving::{MoveLog, MoveLogUnavailable, Waiting};
 pub(crate) use search::SearchRest;
@@ -64,6 +72,7 @@ pub use sent::{FolderPosition, SentLook, SentMessage};
 
 use folders::Listed;
 use ids::MessageAt;
+use labelled::Labelled;
 use moving::{Log, Moving};
 use pages::Memory;
 
@@ -92,6 +101,14 @@ struct Known {
     failed_at: Option<ServerId>,
     /// Messages of a command for several at which the server failed: each goes alone from then on, which shows whose fault it was.
     alone: HashSet<ServerId>,
+    /// Gmail's own folders, once they were asked for.
+    at_gmail: Option<at_gmail::Folders>,
+    /// The labels, while the account is followed by them and since they were last listed.
+    labelled: Option<Arc<Labelled>>,
+    /// Our label for snoozed messages, as the store has noted it.
+    snoozed: Option<ServerId>,
+    /// The folders there were before one for snoozed messages was asked for, when no answer to that came.
+    before_snoozed: Option<HashSet<MailboxName>>,
 }
 
 impl fmt::Debug for ImapMailbox {
@@ -129,6 +146,10 @@ impl ImapMailbox {
                 asked: HashSet::new(),
                 failed_at: None,
                 alone: HashSet::new(),
+                at_gmail: None,
+                labelled: None,
+                snoozed: None,
+                before_snoozed: None,
             })),
         }
     }
@@ -178,6 +199,10 @@ impl ImapMailbox {
         let mut known = self.known();
         known.can.delete_forever = connection.can(Feature::UidPlus);
         known.can.push = connection.can(Feature::Idle);
+        if known.can.sync_scope == SyncScope::Mailbox {
+            // The labels are what a message is tagged with, whatever a folder keeps beside them.
+            return;
+        }
         // Only an open folder says whether it keeps keywords.
         if let Some(open) = connection.open_folder().filter(|open| !open.read_only) {
             if open.permanent_flags.any_keyword {
@@ -216,6 +241,8 @@ impl ImapMailbox {
         };
         let place = self.place(&at.folder)?;
         let mut connection = self.connection_for(&place.name).await?;
+        let labelled = self.labelled(&mut connection).await?;
+        let labelled = labelled.as_deref();
         let folder = FolderRef {
             name: &place.name,
             validity: at.validity,
@@ -232,7 +259,10 @@ impl ImapMailbox {
             return Ok(None);
         }
         let previews = preview::of(&mut connection, folder, std::slice::from_ref(&record)).await?;
-        let placed = map::placed(&at.folder, folder.validity, &record, previews.get(&at.uid));
+        let words = previews.get(&at.uid);
+        let placed = map::placed_by(labelled, &at.folder, folder.validity, &record, words);
+        // Without its labels nobody can say where it is.
+        let placed = placed.ok_or_else(|| NewsError::Item(ImapError::Incomplete.into()))?;
         Ok(Some(placed))
     }
 }

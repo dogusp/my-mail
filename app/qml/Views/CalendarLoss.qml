@@ -4,17 +4,20 @@ import QtQuick
 import MyMail
 
 // Something that goes by a change (DESIGN §3.29, "This one and all later ones"): an icon, what it is, and a row for each day or
-// person. Three of them show, "Show all 14" the rest. A screen reader hears the line as one.
+// person. Three of them show, "Show all 14" the rest. A screen reader hears the line as one. After a series was cut the days lead to
+// their meetings, a line can have a button of its own, and what is said before it and all after it stands over it (`above`).
 Item {
     id: line
 
     // `{ icon, warning, title, words, code, days: [{ day, words, muted }], people: [{ initials, name, answer, words }], more, spoken,
-    // opens }`
+    // opens, act, above }`
     required property var loss
     property bool open: false
 
     // A press on a day, where that leads to its meeting (`opens`).
     signal opened(int day)
+    // Its button (`act`).
+    signal acted()
 
     readonly property var days: loss.days ?? []
     readonly property var people: loss.people ?? []
@@ -23,9 +26,26 @@ Item {
         return open || (loss.more ?? "").length === 0 ? all : all.slice(0, 3)
     }
 
-    implicitHeight: column.height + 2 * Theme.space10
+    readonly property real begins: heading.visible ? heading.y + heading.height + Theme.space10 : 0
 
+    implicitHeight: begins + column.height + 2 * Theme.space10
+
+    Label {
+        id: heading
+
+        objectName: "lossAbove"
+        visible: text.length > 0
+        y: Theme.space10
+        width: parent.width
+        textStyle: Label.Base
+        tone: Label.Soft
+        text: line.loss.above ?? ""
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
     Rectangle {
+        y: line.begins
         width: parent.width
         height: Theme.borderWidth
         color: Theme.border
@@ -33,7 +53,7 @@ Item {
     Icon {
         id: picture
 
-        y: Theme.space10 + Math.round((Theme.textBaseLine - height) / 2)
+        y: line.begins + Theme.space10 + Math.round((Theme.textBaseLine - height) / 2)
         glyph: line.loss.icon
         color: line.loss.warning ? Theme.warning : Theme.muted
     }
@@ -42,7 +62,7 @@ Item {
         id: column
 
         x: picture.width + Theme.space10
-        y: Theme.space10
+        y: line.begins + Theme.space10
         width: parent.width - x
         spacing: Theme.space2
 
@@ -55,7 +75,7 @@ Item {
             text: line.loss.title
             wrapMode: Text.Wrap
             Accessible.role: Accessible.StaticText
-            Accessible.name: line.loss.spoken ?? [text, line.loss.words ?? ""].concat(line.days.map(one => one.day + ": " + one.words),
+            Accessible.name: line.loss.spoken ?? [text, line.loss.words ?? ""].concat(line.days.map(one => [one.day, one.words].filter(part => part.length > 0).join(": ")),
                              line.people.map(one => one.name + ", " + one.answer)).filter(one => one.length > 0).join(". ")
         }
         AnyScriptLabel {
@@ -104,9 +124,11 @@ Item {
                 LinkButton {
                     id: link
 
+                    objectName: "lossDayLink" + day.index
                     visible: line.loss.opens ?? false
                     small: true
                     text: day.modelData.day
+                    Accessible.description: day.modelData.words
                     onClicked: line.opened(day.index)
                 }
                 AnyScriptLabel {
@@ -168,6 +190,13 @@ Item {
             small: true
             text: line.loss.more ?? ""
             onClicked: line.open = true
+        }
+        Button {
+            objectName: "lossAct"
+            visible: text.length > 0
+            size: Button.Compact
+            text: line.loss.act ?? ""
+            onClicked: line.acted()
         }
     }
 }

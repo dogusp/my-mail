@@ -36,7 +36,7 @@ Rectangle {
         x: Theme.space14
         y: Theme.space12 + Math.round(((card.title.length > 0 ? Theme.textLgLine : Theme.paragraphLine) - height) / 2)
         glyph: card.notice.icon ?? ""
-        color: card.notice.icon === "warning" ? Theme.warning : Theme.muted
+        color: card.notice.icon === "warning" ? Theme.warning : card.notice.icon === "error" ? Theme.negative : Theme.muted
     }
     Column {
         id: column

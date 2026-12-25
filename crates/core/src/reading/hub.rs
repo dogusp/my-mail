@@ -14,14 +14,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use my_mail_compose::MailLink;
 use my_mail_graph::{EventId, GraphClient, TimeSpan};
-use my_mail_model::{AccountId, ClaimedAddress, MessageId, ServerId, Timestamp};
+use my_mail_model::{AccountId, ClaimedAddress, DraftId, MessageId, ServerId, Timestamp};
 use my_mail_provider::Client;
 use my_mail_sanitize::{ChosenLink, Link, RemoteContent};
 use my_mail_store::{
-    AttachmentKind, BlockedSender, ConversationPart, InvitationAnswer, KeptBody, MessageToRead,
-    PendingAnswer, Store,
+    AttachmentKind, AttachmentRecord, BlockedSender, ConversationPart, InvitationAnswer, KeptBody,
+    MessageToRead, OwnKeyId, PendingAnswer, Store,
 };
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
@@ -29,15 +30,19 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::answers::{self, Outcome};
-use super::files::{self, Copies, Place, Wanted, is_program};
+use super::calendars::Calendars;
+use super::files::{self, Copies, Place, Wanted, is_program, opened};
+use super::from_file::{self, FileMail, FromFiles, is_from_file};
 use super::load::{self, End, Job, Known, Locks, Reader, Told, files_of};
+use super::mailed::{Mailed, NotGiven, Pressed};
 use super::meeting::{self, Meeting};
 use super::source;
 use super::thread;
+use super::to_calendar::ToCalendar;
 use super::view::{
-    AnswerProgress, Availability, BodyState, FileId, FileKind, FileProblem, FileState,
-    MessageSource, PaneId, Problem, ProblemReason, ReadMessage, ReadingCommand, ReadingEvent,
-    ReadingTarget, Shown,
+    AnswerProgress, AttachedFile, Availability, BodyState, FileId, FileKind, FileProblem,
+    FileState, MessageSource, PaneId, Problem, ProblemReason, ReadMessage, ReadingCommand,
+    ReadingEvent, ReadingTarget, Shown,
 };
 use super::{Desktop, Input, MAX_AHEAD, Parts, ReadingConfig, log, save_all_failed, sender};
 use crate::accounts::ParentWindow;
@@ -45,12 +50,15 @@ use crate::accounts::portal::BrowserError;
 use crate::accounts::tokens::Mailboxes;
 use crate::app::AppEvent;
 use crate::event::EventSink;
-use crate::mail::Mailbox;
+use crate::export::names;
 use crate::mail::clients::Clients;
+use crate::mail::{self, Mailbox};
+use crate::protection::{self, Again, FrameState, Opened, Opens, ProtectionView, Trying};
+use crate::writing::{self, OrderState};
 use crate::{Event, MarkRead, Settings, StoreError};
 
 /// How soon what is shown is read again after news: news comes in bursts.
-const SOON: Duration = Duration::from_millis(100);
+pub(super) const SOON: Duration = Duration::from_millis(100);
 
 /// How often old copies of attachments are cleaned up.
 const TIDY_EVERY: Duration = Duration::from_hours(6);
@@ -65,22 +73,28 @@ const LONGEST_PAUSE: Duration = Duration::from_mins(5);
 const BETWEEN_QUESTIONS: Duration = Duration::from_secs(2);
 
 /// A message of the pane.
-struct Entry {
-    read: MessageToRead,
+pub(super) struct Entry {
+    pub(super) read: MessageToRead,
     open: bool,
     /// The user asked for its pictures in this showing.
     pictures_once: bool,
     /// The number of its latest reading.
-    number: u64,
+    pub(super) number: u64,
     reading: Option<AbortHandle>,
     /// Why its latest reading failed.
     failed: Option<Problem>,
     /// The body that is shown.
-    known: Option<Known>,
+    pub(super) known: Option<Known>,
     links: Vec<Link>,
     shown_at: Option<Instant>,
     /// It was told to have been seen.
     seen: bool,
+    /// What was told of its signatures and its encryption.
+    protection: ProtectionView,
+    /// The key the user chose for it.
+    trying: Option<Trying>,
+    /// The encrypted texts in it that the user wants to see.
+    wanted: Vec<String>,
 }
 
 impl Entry {
@@ -96,6 +110,9 @@ impl Entry {
             links: Vec::new(),
             shown_at: None,
             seen: false,
+            protection: ProtectionView::default(),
+            trying: None,
+            wanted: Vec::new(),
         }
     }
 
@@ -131,13 +148,13 @@ impl Entry {
 }
 
 /// What is open, in the pane or in a window.
-struct Showing {
+pub(super) struct Showing {
     pane: PaneId,
     /// In a window of its own.
     window: bool,
     target: ReadingTarget,
     /// The messages in view, newest first.
-    entries: Vec<Entry>,
+    pub(super) entries: Vec<Entry>,
     /// All the messages it has, newest first.
     parts: Vec<ConversationPart>,
     /// Those in view.
@@ -182,9 +199,13 @@ struct Download {
 }
 
 /// An invitation the hub knows of.
-struct Card {
-    meeting: Meeting,
-    availability: Availability,
+pub(super) struct Card {
+    pub(super) meeting: Meeting,
+    pub(super) availability: Availability,
+    /// The user's answers, where they go by mail.
+    pub(super) mailed: Option<Mailed>,
+    /// What the calendar has to do with it, where my-mail judges it.
+    pub(super) calendar: Option<ToCalendar>,
 }
 
 /// An answer on its way.
@@ -198,55 +219,85 @@ struct Answering {
 }
 
 /// What a task has to say.
-enum Report {
+pub(super) enum Report {
     Progress(FileId, u64, u64, u64),
     File(FileId, u64, Result<FileState, FileProblem>, Option<PathBuf>),
     Answered(AccountId, ServerId, Outcome),
     Removed(MessageId, Result<(), Problem>),
+    Mailed(MessageId, Result<(), NotGiven>),
+    /// What a card's own button did is stored for the calendar, or not.
+    ToCalendar(MessageId, Result<(), Problem>),
     LinkFailed(PaneId, MessageId, String),
     Ahead(MessageId, End),
     MessageSaved(MessageId, Result<PathBuf, FileProblem>),
+    DragOut(u64, Result<Vec<PathBuf>, FileProblem>),
     Source(u64, Result<MessageSource, Problem>),
+    Taken(PathBuf, Option<String>, std::io::Result<Box<FileMail>>),
 }
 
 pub(super) struct Hub<M, D> {
     config: ReadingConfig,
-    store: Store,
+    pub(super) store: Store,
     clients: Clients<M>,
     mailboxes: watch::Receiver<Mailboxes<M>>,
-    network: watch::Receiver<Connectivity>,
+    pub(super) network: watch::Receiver<Connectivity>,
     settings: watch::Receiver<Settings>,
     desktop: Arc<D>,
     waited_for: watch::Sender<bool>,
     events: EventSink,
-    accounts: BTreeMap<AccountId, M>,
+    pub(super) accounts: BTreeMap<AccountId, M>,
     /// Everything that was started.
-    tasks: JoinSet<()>,
-    told: mpsc::UnboundedSender<(MessageId, u64, Told)>,
+    pub(super) tasks: JoinSet<()>,
+    pub(super) told: mpsc::UnboundedSender<(MessageId, u64, Told)>,
     readings: mpsc::UnboundedReceiver<(MessageId, u64, Told)>,
-    report: mpsc::UnboundedSender<Report>,
+    pub(super) report: mpsc::UnboundedSender<Report>,
     reports: mpsc::UnboundedReceiver<Report>,
     locks: Locks,
+    protection: Option<Arc<dyn Opens>>,
+    key_news: Option<watch::Receiver<u64>>,
+    /// Hears that a list shows something else now.
+    lists: Option<mpsc::UnboundedSender<mail::Input>>,
+    from_files: FromFiles,
+    /// Where the invitations that my-mail judges are looked up and written.
+    pub(super) calendars: Option<Calendars<M>>,
     last_number: u64,
     /// The pane's and the windows', each with its own number.
-    showings: Vec<Showing>,
+    pub(super) showings: Vec<Showing>,
     refresh_at: Option<Instant>,
+    /// When the invitations in view are judged once more.
+    pub(super) judge_at: Option<Instant>,
     retry_at: Option<Instant>,
     ahead: VecDeque<MessageId>,
     fetching_ahead: Option<(MessageId, AbortHandle)>,
     copies: Copies,
     opened: HashMap<FileId, (AccountId, PathBuf)>,
     downloads: HashMap<FileId, Download>,
+    /// The messages that are dragged, while they are fetched.
+    dragged: Option<(u64, AbortHandle)>,
+    /// Their files, until they are let go.
+    dragging_files: Vec<(AccountId, PathBuf)>,
+    /// The files another program was given.
+    dragged_files: Vec<(AccountId, PathBuf)>,
+    /// The accounts of the messages that are dragged, one for each file.
+    dragged_from: Vec<AccountId>,
     /// The source that is waited for.
     source: Option<(u64, AbortHandle)>,
-    cards: HashMap<MessageId, Card>,
+    pub(super) cards: HashMap<MessageId, Card>,
+    /// Those that were judged and not told yet.
+    pub(super) judged: Vec<MessageId>,
+    /// Sends the answers that go by mail.
+    pub(super) writer: Option<mpsc::UnboundedSender<writing::Input>>,
+    /// How those do.
+    pub(super) orders: HashMap<DraftId, OrderState>,
+    /// The messages whose answer is being made.
+    pub(super) pressing: HashSet<MessageId>,
     /// The interface wants to know whose pictures always load.
     tells_senders: bool,
     /// Who can be allowed again, by [`ClaimedAddress::key`].
     blocked: HashMap<String, BlockedSender>,
     answering: Vec<Answering>,
     /// How answers that are over ended, when that has to be shown.
-    ended: HashMap<MessageId, AnswerProgress>,
+    pub(super) ended: HashMap<MessageId, AnswerProgress>,
     tidy_at: Instant,
 }
 
@@ -272,16 +323,30 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             report,
             reports,
             locks: parts.locks,
+            protection: parts.protection,
+            key_news: parts.key_news,
+            lists: None,
+            from_files: parts.from_files,
             last_number: 0,
             showings: Vec::new(),
             refresh_at: None,
+            judge_at: None,
+            calendars: parts.calendars,
             retry_at: None,
             ahead: VecDeque::new(),
             fetching_ahead: None,
             opened: HashMap::new(),
+            dragged: None,
+            dragging_files: Vec::new(),
+            dragged_files: Vec::new(),
+            dragged_from: Vec::new(),
             downloads: HashMap::new(),
             source: None,
             cards: HashMap::new(),
+            judged: Vec::new(),
+            writer: None,
+            orders: HashMap::new(),
+            pressing: HashSet::new(),
             tells_senders: false,
             blocked: HashMap::new(),
             answering: Vec::new(),
@@ -305,6 +370,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 input = inputs.recv() => match input {
                     Some(Input::Command(command)) => self.command(command).await,
                     Some(Input::Changed) => self.refresh_soon(),
+                    Some(Input::Lists(lists)) => self.lists = Some(lists),
+                    Some(Input::Writer(writer)) => self.writer = Some(writer),
+                    Some(Input::Order(news)) => self.order_told(news).await,
+                    Some(Input::Calendars) => self.calendars_changed(),
                     Some(Input::Shutdown(reply)) => {
                         self.stop().await;
                         let _ = reply.send(());
@@ -319,8 +388,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 Ok(()) = self.network.changed() => self.network_changed(),
                 // When a message counts as read follows it.
                 Ok(()) = self.settings.changed() => {}
+                () = changed(&mut self.key_news) => self.keys_changed(),
                 Some((message, number, told)) = self.readings.recv() => {
                     self.told(message, number, told);
+                    self.tell_judged().await;
                 }
                 Some(report) = self.reports.recv() => self.reported(report).await,
                 Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => {
@@ -333,7 +404,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         }
     }
 
-    fn emit(&self, event: ReadingEvent) {
+    pub(super) fn emit(&self, event: ReadingEvent) {
         self.events.emit(Event::Reading(event));
     }
 
@@ -377,6 +448,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let answers = self.answering.iter().filter(|answer| !answer.sending);
         seen.chain(answers.map(|answer| answer.next))
             .chain(self.refresh_at)
+            .chain(self.judge_at)
             .chain(self.retry_at)
             .fold(self.tidy_at, Instant::min)
     }
@@ -386,6 +458,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         if self.refresh_at.is_some_and(|at| at <= now) {
             self.refresh_at = None;
             self.refresh().await;
+        }
+        if self.judge_at.is_some_and(|at| at <= now) {
+            self.judge_at = None;
+            self.judge_again().await;
         }
         if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;
@@ -441,6 +517,19 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             download.account != account
         });
         let mut copies = Vec::new();
+        for files in [&mut self.dragging_files, &mut self.dragged_files] {
+            files.retain(|(owner, copy)| {
+                if *owner == account {
+                    copies.push(copy.clone());
+                }
+                *owner != account
+            });
+        }
+        if self.dragged_from.contains(&account)
+            && let Some((_, work)) = self.dragged.take()
+        {
+            work.abort();
+        }
         self.opened.retain(|_, (owner, copy)| {
             if *owner == account {
                 copies.push(copy.clone());
@@ -472,6 +561,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         if network == Connectivity::Online {
             self.read_failed_again(Problem::passes);
             self.hurry_answers();
+            // What nobody could be asked about can be asked now.
+            self.calendars_changed();
         }
     }
 
@@ -503,6 +594,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 self.close(pane);
                 self.fetch_ahead();
             }
+            ReadingCommand::TakeFile { path, activation } => self.take_file(path, activation),
             ReadingCommand::ShowMore { pane, position } => self.show_more(pane, position).await,
             ReadingCommand::SetOpen {
                 pane,
@@ -517,26 +609,26 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             ReadingCommand::AlwaysShowPictures { pane, message } => {
                 self.always_show_pictures(pane, message).await;
             }
+            ReadingCommand::TryKey {
+                pane,
+                message,
+                part,
+                key,
+            } => self.try_key(pane, message, part, key),
+            ReadingCommand::OpenPart {
+                pane,
+                message,
+                part,
+            } => self.open_part(pane, message, part),
+            ReadingCommand::LookUp { pane, message } => self.look_up(pane, message),
             ReadingCommand::BlockPictures { account, sender } => {
-                let blocked = self.store.block_pictures(account, sender.clone());
-                if let Err(error) = blocked.await {
-                    log(&error, "whose pictures load could not be kept");
-                }
-                self.pictures_changed(&sender).await;
+                self.block_pictures(account, sender).await;
             }
             ReadingCommand::QueryAllowedSenders => {
                 self.tells_senders = true;
                 self.tell_senders().await;
             }
-            ReadingCommand::BlockSender { address } => {
-                match self.store.block_everywhere(address.clone()).await {
-                    Ok(blocked) => {
-                        self.blocked.insert(address.key(), blocked);
-                    }
-                    Err(error) => log(&error, "whose pictures load could not be kept"),
-                }
-                self.pictures_changed(&address).await;
-            }
+            ReadingCommand::BlockSender { address } => self.block_sender(address).await,
             ReadingCommand::UndoBlockSender { address } => {
                 if let Some(blocked) = self.blocked.remove(&address.key())
                     && let Err(error) = self.store.allow_again(blocked).await
@@ -562,27 +654,60 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 self.save_all(message, folder).await;
             }
             ReadingCommand::SaveMessage { message, to } => self.save_message(message, to).await,
+            ReadingCommand::DragOut { request, messages } => self.drag_out(request, messages).await,
+            ReadingCommand::EndDragOut { taken } => self.end_drag_out(taken).await,
             ReadingCommand::QuerySource { request, message } => {
                 self.query_source(request, message).await;
             }
             ReadingCommand::CloseSource => self.close_source(),
             ReadingCommand::CancelAttachment { file } => self.cancel_file(file),
-            ReadingCommand::AnswerInvitation {
-                message,
-                answer,
-                propose,
-                comment,
-            } => self.answer(message, answer, propose, comment).await,
+            command @ (ReadingCommand::AnswerInvitation { .. }
+            | ReadingCommand::AnswerReadably { .. }) => {
+                if let Some((message, pressed)) = Pressed::of(command) {
+                    self.answer(message, pressed).await;
+                }
+            }
             ReadingCommand::UndoAnswer { message } => self.undo_answer(message).await,
             ReadingCommand::RemoveFromCalendar { message } => {
                 self.remove_from_calendar(message).await;
             }
+            ReadingCommand::TakeIntoCalendar { message } => self.take_into_calendar(message),
+            ReadingCommand::TryCalendarAgain { message } => self.try_calendar_again(message).await,
             ReadingCommand::QueryCalendar {
                 request,
                 message,
                 from,
                 until,
             } => self.query_calendar(request, message, from, until).await,
+        }
+    }
+
+    async fn block_pictures(&mut self, account: AccountId, sender: ClaimedAddress) {
+        let blocked = self.store.block_pictures(account, sender.clone());
+        if let Err(error) = blocked.await {
+            log(&error, "whose pictures load could not be kept");
+        }
+        self.pictures_changed(&sender).await;
+    }
+
+    async fn block_sender(&mut self, address: ClaimedAddress) {
+        match self.store.block_everywhere(address.clone()).await {
+            Ok(blocked) => {
+                self.blocked.insert(address.key(), blocked);
+            }
+            Err(error) => log(&error, "whose pictures load could not be kept"),
+        }
+        self.pictures_changed(&address).await;
+    }
+
+    /// Opens a protected part that waits to be asked for.
+    fn open_part(&mut self, pane: PaneId, message: MessageId, part: String) {
+        if let Some(entry) = self.entry(pane, message)
+            && entry.protection.asks_for(&part)
+            && !entry.wanted.contains(&part)
+        {
+            entry.wanted.push(part);
+            self.start_reading(pane, message, false);
         }
     }
 
@@ -649,14 +774,16 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         if self.showings.is_empty() {
             self.retry_at = None;
             self.refresh_at = None;
+            self.judge_at = None;
         }
     }
 
-    /// Drops what is known of a message's invitation, unless it is still in view.
+    /// Drops what is known of a message's invitation, and a message that is a file, unless it is still in view.
     fn forget(&mut self, message: MessageId) {
         if !self.shows(message) {
             self.cards.remove(&message);
             self.ended.remove(&message);
+            self.from_files.remove(message);
         }
     }
 
@@ -713,6 +840,16 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     async fn parts(&self, target: &ReadingTarget) -> Result<Vec<ConversationPart>, StoreError> {
         match target {
             ReadingTarget::Conversation(key) => self.store.conversation_to_read(key.clone()).await,
+            ReadingTarget::Message(id) if is_from_file(*id) => {
+                let part = self.from_files.get(*id).map(|mail| ConversationPart {
+                    id: *id,
+                    received_at: mail.read.message.received_at,
+                    read: true,
+                    kept: true,
+                    from: mail.read.message.from.clone(),
+                });
+                Ok(part.into_iter().collect())
+            }
             ReadingTarget::Message(id) => {
                 let read = self.store.message_to_read(*id).await?;
                 let part = read.map(|read| ConversationPart {
@@ -735,6 +872,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     ) -> Result<Vec<MessageToRead>, StoreError> {
         let mut reads = Vec::with_capacity(seen.len());
         for part in parts.iter().filter(|part| seen.contains(&part.id)) {
+            if let Some(mail) = self.from_files.get(part.id) {
+                reads.push(mail.to_read());
+                continue;
+            }
             if let Some(read) = self.store.message_to_read(part.id).await?
                 && self.accounts.contains_key(&read.message.account)
             {
@@ -907,7 +1048,24 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             } else {
                 RemoteContent::Block
             },
+            trying: entry.trying.clone(),
+            wanted: entry.wanted.clone(),
         };
+        if let Some(mail) = self.from_files.get(message) {
+            let told = self.told.clone();
+            let reading = self.tasks.spawn(from_file::show(
+                mail,
+                job,
+                self.protection.clone(),
+                move |what| {
+                    let _ = told.send((message, number, what));
+                },
+            ));
+            if let Some(entry) = self.entry(pane, message) {
+                entry.reading = Some(reading);
+            }
+            return;
+        }
         let account = job.message.message.account;
         let mailbox = self.accounts.get(&account).cloned();
         let mailbox = mailbox.ok_or_else(Problem::no_account);
@@ -921,7 +1079,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     client,
                     mailbox,
                     locks: self.locks.clone(),
+                    protection: self.protection.clone(),
+                    lists: self.lists.clone(),
                     hub: Some(self.told.clone()),
+                    calendars: self.calendars.clone(),
                     number,
                     pictures_patience: self.config.pictures_patience,
                 };
@@ -955,6 +1116,22 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             return;
         };
         match told {
+            Told::Protection(protection) => {
+                if entry.protection != protection {
+                    entry.protection = protection.clone();
+                    self.emit(ReadingEvent::Protection {
+                        pane,
+                        message,
+                        protection: Box::new(protection),
+                    });
+                }
+            }
+            Told::Reopen => self.start_reading(pane, message, false),
+            Told::Subject(subject) => {
+                entry.read.message.subject = subject;
+                entry.read.message.hides_subject = true;
+                self.tell_shown(pane);
+            }
             Told::Body(body) => {
                 match &body {
                     BodyState::Html(html) => entry.links.clone_from(&html.message.report().links),
@@ -963,8 +1140,11 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     }
                     _ => {}
                 }
-                if matches!(body, BodyState::Html(_) | BodyState::Text(_))
-                    && entry.open
+                // One that stays closed counts as read too.
+                if matches!(
+                    body,
+                    BodyState::Html(_) | BodyState::Text(_) | BodyState::Closed
+                ) && entry.open
                     && entry.shown_at.is_none()
                 {
                     entry.shown_at = Some(Instant::now());
@@ -987,9 +1167,15 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     Card {
                         meeting,
                         availability,
+                        mailed: None,
+                        calendar: None,
                     },
                 );
                 self.tell_card(message);
+            }
+            Told::ByMail(meeting, key, side) => {
+                let account = entry.read.message.account;
+                self.judged_by_mail((account, message), meeting, key, *side);
             }
             Told::Several(count) => self.emit(ReadingEvent::SeveralInvitations {
                 pane,
@@ -1012,6 +1198,83 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         if problem.reason == ProblemReason::Offline && self.retry_at.is_none() {
             self.retry_at = Some(Instant::now() + self.config.retry_after);
         }
+    }
+
+    // ----- Signed and encrypted messages -----
+
+    /// Something about a key was written: what is said of the open messages may be another thing now, and one that is closed may
+    /// open.
+    fn keys_changed(&mut self) {
+        let mut concerned = Vec::new();
+        for showing in &self.showings {
+            for entry in &showing.entries {
+                let opened = entry.known.as_ref().and_then(|known| known.opened.clone());
+                concerned
+                    .extend(opened.map(|opened| (entry.read.message.id, entry.number, opened)));
+            }
+        }
+        for (message, number, opened) in concerned {
+            self.say_again(message, number, opened, false);
+        }
+    }
+
+    /// Says anew what is so of a message, with `asks` after asking the authorities of its certificates.
+    fn say_again(&mut self, message: MessageId, number: u64, opened: Arc<Opened>, asks: bool) {
+        let Some(opens) = self.protection.clone() else {
+            return;
+        };
+        let told = self.told.clone();
+        self.tasks.spawn(async move {
+            let is_answered = !asks || opens.look_up(&opened).await;
+            let told_now = match opens.say_again(&opened).await {
+                Again::Said(mut view) => {
+                    view.details.is_look_up_failed = !is_answered;
+                    Told::Protection(*view)
+                }
+                Again::Reopen => Told::Reopen,
+            };
+            // The hub ends its tasks before itself.
+            let _ = told.send((message, number, told_now));
+        });
+    }
+
+    fn look_up(&mut self, pane: PaneId, message: MessageId) {
+        let Some(entry) = self.entry(pane, message) else {
+            return;
+        };
+        let opened = entry.known.as_ref().and_then(|known| known.opened.clone());
+        let number = entry.number;
+        if let Some(opened) = opened {
+            self.say_again(message, number, opened, true);
+        }
+    }
+
+    fn try_key(&mut self, pane: PaneId, message: MessageId, part: String, key: OwnKeyId) {
+        let Some(entry) = self.entry(pane, message) else {
+            return;
+        };
+        let Some((choices, tried)) = entry.protection.choices_of(&part) else {
+            return;
+        };
+        if !choices.iter().any(|choice| choice.key == key) {
+            return;
+        }
+        entry.trying = Some(Trying {
+            part,
+            key,
+            choices: choices.to_vec(),
+            tried: tried.to_vec(),
+        });
+        self.start_reading(pane, message, false);
+    }
+
+    /// What was opened of a message that is in view.
+    fn opened_of(&self, message: MessageId) -> Option<Arc<Opened>> {
+        self.showings
+            .iter()
+            .flat_map(|showing| &showing.entries)
+            .filter(|entry| entry.read.message.id == message)
+            .find_map(|entry| entry.known.as_ref()?.opened.clone())
     }
 
     // ----- Fetching ahead -----
@@ -1045,6 +1308,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let (store, report) = (self.store.clone(), self.report.clone());
         let accounts = self.accounts.clone();
         let (clients, locks) = (self.clients.clone(), self.locks.clone());
+        let calendars = self.calendars.clone();
         let work = self.tasks.spawn(async move {
             let end = async {
                 let read = store.message_to_read(id).await.ok().flatten()?;
@@ -1059,17 +1323,15 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     client,
                     mailbox,
                     locks,
+                    protection: None,
+                    lists: None,
                     hub: None,
+                    calendars,
                     number: 0,
                     // Nobody is waiting for the page.
                     pictures_patience: Duration::ZERO,
                 };
-                let job = Job {
-                    message: read,
-                    known: None,
-                    remote: RemoteContent::Block,
-                };
-                Some(reader.read(job).await)
+                Some(reader.read(Job::ahead(read)).await)
             };
             let end = end.await.unwrap_or(End::Gone);
             let _ = report.send(Report::Ahead(id, end));
@@ -1169,14 +1431,33 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             tracing::warn!("a link that is neither to the web nor to an address was refused");
             return;
         }
-        let Some(chosen) = ChosenLink::find(&entry.links, url) else {
+        // One that came out of a protected part, which nobody may have signed.
+        let mut framed = entry
+            .protection
+            .frames
+            .iter()
+            .filter_map(|frame| match &frame.state {
+                FrameState::Text(text) => Some(text.links.iter().map(|link| link.link.clone())),
+                FrameState::Asks | FrameState::Closed(_) => None,
+            });
+        let framed: Vec<_> = framed.by_ref().flatten().collect();
+        let is_own = ChosenLink::find(&entry.links, url).filter(|chosen| chosen.is_known);
+        let is_framed = is_own.is_none() && !framed.is_empty();
+        let links = if is_framed { &framed } else { &entry.links };
+        let Some(chosen) = ChosenLink::find(links, url) else {
             tracing::warn!("a link with an unreadable address was refused");
             return;
         };
         // What opens and what the question shows is the address the sanitiser checked, and never
         // another spelling of it.
         let url = chosen.target;
-        if !confirmed && (!chosen.is_known || chosen.claims.is_some()) {
+        // Somebody can have written a link into a message that nobody signed inside, so each says first where it goes.
+        let asks_always = entry
+            .known
+            .as_ref()
+            .and_then(|known| known.opened.as_ref())
+            .is_some_and(|opened| opened.rules.has_full_links);
+        if !confirmed && (is_framed || asks_always || !chosen.is_known || chosen.claims.is_some()) {
             self.emit(ReadingEvent::LinkQuestion {
                 pane,
                 message,
@@ -1237,6 +1518,19 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
 
     /// The body of a message, shown or not.
     async fn body_of(&self, message: MessageId) -> Option<Arc<KeptBody>> {
+        self.known_body(message, Known::shown).await
+    }
+
+    /// The same as the server has it, whatever was signed or encrypted in it.
+    pub(super) async fn outer_body_of(&self, message: MessageId) -> Option<Arc<KeptBody>> {
+        self.known_body(message, |known| &known.body).await
+    }
+
+    async fn known_body(
+        &self,
+        message: MessageId,
+        of: fn(&Known) -> &Arc<KeptBody>,
+    ) -> Option<Arc<KeptBody>> {
         let known = self
             .showings
             .iter()
@@ -1244,7 +1538,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             .filter(|entry| entry.read.message.id == message)
             .find_map(|entry| entry.known.as_ref());
         if let Some(known) = known {
-            return Some(Arc::clone(&known.body));
+            return Some(Arc::clone(of(known)));
         }
         match self.store.body(message).await {
             Ok(body) => body.map(|(body, _)| Arc::new(body)),
@@ -1276,8 +1570,15 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         };
         // The pictures shown inside the text are not files the user sees. Which they are is known
         // by who refers to them; one that is not a picture was listed.
-        let inside = load::inside(&self.store, message, Arc::clone(&body)).await;
-        for file in files_of(message, &body, &inside) {
+        let opened = self.opened_of(message);
+        let inside = match self.from_files.get(message) {
+            Some(mail) => from_file::inside(&mail, Arc::clone(&body), opened.as_ref()).await,
+            None => load::inside(&self.store, message, Arc::clone(&body), opened.as_ref()).await,
+        };
+        let framed = opened.iter().flat_map(|opened| opened.frame_files());
+        let framed: Vec<AttachedFile> = framed.cloned().collect();
+        let files = files_of(message, &body, &inside, false).into_iter();
+        for file in files.chain(framed) {
             if file.kind != FileKind::CloudLink {
                 let place = Place::In(folder.clone(), file.name);
                 self.start_file(file.id, Purpose::Save(place)).await;
@@ -1299,13 +1600,17 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     async fn try_start_file(&mut self, file: &FileId, purpose: Purpose) -> Result<(), FileProblem> {
         let missing = || FileProblem::Fetch(Problem::not_found());
         let body = self.body_of(file.message).await.ok_or_else(missing)?;
-        let record = body
-            .attachments
-            .iter()
-            .find(|record| record.server_id == file.attachment)
-            .cloned()
-            .ok_or_else(missing)?;
-        let (account, message) = self.place_of(file.message).await.ok_or_else(missing)?;
+        let unsealed = self.opened_of(file.message);
+        let unsealed = unsealed.filter(|opened| opened.has(&file.attachment));
+        let record = record_of(file, unsealed.as_deref(), &body).ok_or_else(missing)?;
+        let from_file = self.from_files.get(file.message);
+        let (account, message) = match &from_file {
+            Some(mail) => (
+                mail.read.message.account,
+                mail.read.message.server_id.clone(),
+            ),
+            None => self.place_of(file.message).await.ok_or_else(missing)?,
+        };
         let opens = matches!(purpose, Purpose::Open(_));
         if record.kind == AttachmentKind::Link && !opens {
             return Err(FileProblem::NothingToSave);
@@ -1313,7 +1618,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         if opens && is_program(&record.file_name) {
             return Err(FileProblem::Program);
         }
-        let client = self.client(account).map_err(FileProblem::Fetch)?;
+        let client = match &from_file {
+            Some(_) => None,
+            None => Some(self.client(account).map_err(FileProblem::Fetch)?),
+        };
         let number = self.number();
         let store = self.store.clone();
         let mut wanted = Wanted {
@@ -1333,10 +1641,13 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 let _ = report.send(Report::Progress(file_id.clone(), number, received, total));
             };
             let mut copy = None;
-            // Kept ahead, it opens without a connection.
-            match store.part(file_id.message, record.server_id).await {
-                Ok(kept) => wanted.kept = kept,
-                Err(error) => log(&error, "a kept attachment could not be read"),
+            let is_inside = unsealed.is_some();
+            let from = (unsealed, from_file);
+            wanted.kept = content_here(from, &store, file_id.message, record.server_id).await;
+            if is_inside && wanted.kept.is_none() {
+                // No server has it as a file.
+                let _ = report.send(Report::File(file_id.clone(), number, Err(missing()), None));
+                return;
             }
             let done = match purpose {
                 Purpose::Open(window) if is_link => match web_link {
@@ -1350,7 +1661,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     };
                     let had = match had {
                         Some(had) => Ok(had),
-                        None => match copies.fetch(&client, &wanted, &name, progress).await {
+                        None => match copies
+                            .fetch(client.as_ref(), &wanted, &name, progress)
+                            .await
+                        {
                             Ok(path) => files::open_copy(path.clone())
                                 .await
                                 .map(|file| (path, file))
@@ -1367,7 +1681,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                         Err(problem) => Err(problem),
                     }
                 }
-                Purpose::Save(place) => files::save(&client, &wanted, place, progress)
+                Purpose::Save(place) => files::save(client.as_ref(), &wanted, place, progress)
                     .await
                     .map(FileState::Saved),
             };
@@ -1403,7 +1717,15 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     }
 
     async fn save_message(&mut self, message: MessageId, to: PathBuf) {
-        let (client, id) = match self.whole(message).await {
+        let from_file = self.from_files.get(message);
+        let found = match &from_file {
+            Some(mail) => Ok((None, mail.read.message.server_id.clone())),
+            None => self
+                .whole(message)
+                .await
+                .map(|(client, id)| (Some(client), id)),
+        };
+        let (client, id) = match found {
             Ok(found) => found,
             Err(problem) => {
                 let result = Err(FileProblem::Fetch(problem));
@@ -1417,16 +1739,97 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 message: id,
                 attachment: None,
                 size: 0,
-                kept: None,
+                kept: from_file.map(|mail| mail.bytes().to_vec()),
             };
-            let saved = files::save(&client, &wanted, Place::At(to), |_, _| {}).await;
+            let saved = files::save(client.as_ref(), &wanted, Place::At(to), |_, _| {}).await;
             let _ = report.send(Report::MessageSaved(message, saved));
         });
+    }
+
+    async fn drag_out(&mut self, request: u64, messages: Vec<MessageId>) {
+        self.end_drag_out(false).await;
+        let mut wanted = Vec::with_capacity(messages.len());
+        let mut taken = HashSet::new();
+        self.dragged_from.clear();
+        for message in messages {
+            match self.dragged_message(message, &mut taken).await {
+                Ok((account, one)) => {
+                    self.dragged_from.push(account);
+                    wanted.push(one);
+                }
+                Err(problem) => {
+                    let result = Err(FileProblem::Fetch(problem));
+                    self.emit(ReadingEvent::DragOut { request, result });
+                    return;
+                }
+            }
+        }
+        let (report, copies) = (self.report.clone(), self.copies.clone());
+        let work = self.tasks.spawn(async move {
+            let fetched = copies.fetch_messages(wanted).await;
+            let _ = report.send(Report::DragOut(request, fetched));
+        });
+        self.dragged = Some((request, work));
+    }
+
+    /// Where a dragged message is fetched from, and its file's name: one that is not in `taken` yet.
+    async fn dragged_message(
+        &self,
+        message: MessageId,
+        taken: &mut HashSet<String>,
+    ) -> Result<(AccountId, (Option<Client<M>>, Wanted, String)), Problem> {
+        let found = match self.store.message(message).await {
+            Ok(found) => found.ok_or_else(Problem::not_found)?,
+            Err(error) => {
+                log(&error, "a message could not be read");
+                return Err(Problem::not_found());
+            }
+        };
+        let client = self.client(found.account)?;
+        let stem = names::message(
+            found.received_at,
+            found.from.as_ref().map(my_mail_model::Mailbox::label),
+            found.subject_outside(),
+            &TimeZone::system(),
+            // The names are as in a folder that is saved; how long the path of this one is matters to nobody.
+            0,
+        );
+        // Of one name there are no more than all of them.
+        let most = u32::try_from(taken.len() + 1).unwrap_or(u32::MAX);
+        let name = (1..=most)
+            .map(|number| names::numbered(&stem, number, ".eml"))
+            .find(|name| taken.insert(names::key(name)))
+            .unwrap_or_default();
+        let wanted = Wanted {
+            message: found.server_id,
+            attachment: None,
+            size: 0,
+            kept: None,
+        };
+        Ok((found.account, (Some(client), wanted, name)))
+    }
+
+    async fn end_drag_out(&mut self, taken: bool) {
+        if let Some((_, work)) = self.dragged.take() {
+            work.abort();
+        }
+        let files = std::mem::take(&mut self.dragging_files);
+        if taken {
+            self.dragged_files.extend(files);
+        } else {
+            let files = files.into_iter().map(|(_, copy)| copy).collect();
+            self.copies.forget(files).await;
+        }
     }
 
     async fn query_source(&mut self, request: u64, message: MessageId) {
         // Only the last one asked for is waited for.
         self.close_source();
+        if let Some(mail) = self.from_files.get(message) {
+            let result = Ok(source::of(mail.bytes()));
+            self.emit(ReadingEvent::Source { request, result });
+            return;
+        }
         let (client, id) = match self.whole(message).await {
             Ok(found) => found,
             Err(problem) => {
@@ -1441,6 +1844,32 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             let _ = report.send(Report::Source(request, read));
         });
         self.source = Some((request, work));
+    }
+
+    /// Reads a message that is a file. One that is open already is as it was read.
+    fn take_file(&mut self, path: PathBuf, activation: Option<String>) {
+        if let Some(mail) = self.from_files.at(&path) {
+            self.tell_from_file(&mail, activation);
+            return;
+        }
+        let report = self.report.clone();
+        self.tasks.spawn(async move {
+            let from = path.clone();
+            let read = tokio::task::spawn_blocking(move || FileMail::open(&from).map(Box::new));
+            let read = read
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::other("the reading was stopped")));
+            let _ = report.send(Report::Taken(path, activation, read));
+        });
+    }
+
+    fn tell_from_file(&self, mail: &FileMail, activation: Option<String>) {
+        self.emit(ReadingEvent::FromFile {
+            message: mail.id(),
+            path: mail.path.clone(),
+            name: mail.name.clone(),
+            activation,
+        });
     }
 
     fn close_source(&mut self) {
@@ -1497,6 +1926,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     self.emit(ReadingEvent::RemoveFromCalendarFailed { message, problem });
                 }
             },
+            Report::Mailed(message, queued) => self.mailed(message, queued).await,
+            Report::ToCalendar(message, stored) => self.stored_for_calendar(message, stored).await,
             Report::LinkFailed(pane, message, url) => {
                 if self.is_open(pane) {
                     self.emit(ReadingEvent::LinkFailed { pane, message, url });
@@ -1504,6 +1935,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             }
             Report::MessageSaved(message, result) => {
                 self.emit(ReadingEvent::MessageSaved { message, result });
+            }
+            Report::DragOut(request, result) => {
+                self.dragged_out(request, result).await;
             }
             Report::Source(request, result) => {
                 if self
@@ -1514,6 +1948,21 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     self.emit(ReadingEvent::Source { request, result });
                 }
             }
+            Report::Taken(path, activation, read) => match read {
+                Ok(mail) => {
+                    // Asked for twice, it is read twice and there once.
+                    let mail = self.from_files.at(&path).unwrap_or_else(|| {
+                        let mail = Arc::from(mail);
+                        self.from_files.add(Arc::clone(&mail));
+                        mail
+                    });
+                    self.tell_from_file(&mail, activation);
+                }
+                Err(error) => {
+                    tracing::info!(kind = %error.kind(), "a file is not shown as a message");
+                    self.emit(ReadingEvent::NoMessage { path, activation });
+                }
+            },
             Report::Ahead(id, end) => {
                 if self
                     .fetching_ahead
@@ -1531,6 +1980,20 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         }
     }
 
+    /// The files of the messages that are dragged are there, or one could not be had.
+    async fn dragged_out(&mut self, request: u64, result: Result<Vec<PathBuf>, FileProblem>) {
+        let is_waited_for = self
+            .dragged
+            .take_if(|(waited_for, _)| *waited_for == request);
+        if is_waited_for.is_some() {
+            let files = result.iter().flatten().cloned();
+            self.dragging_files = self.dragged_from.iter().copied().zip(files).collect();
+            self.emit(ReadingEvent::DragOut { request, result });
+        } else {
+            self.copies.forget(result.unwrap_or_default()).await;
+        }
+    }
+
     // ----- Invitations -----
 
     /// The invitation of a message, from what is shown or what is kept.
@@ -1544,6 +2007,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 Card {
                     meeting,
                     availability,
+                    mailed: None,
+                    calendar: None,
                 },
             );
         }
@@ -1559,10 +2024,19 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         }
     }
 
-    fn tell_card(&self, message: MessageId) {
+    pub(super) fn tell_card(&self, message: MessageId) {
         let Some(card) = self.cards.get(&message) else {
             return;
         };
+        let is_over = card.meeting.is_over(Timestamp::now());
+        if let Some(mut invitation) = self.mailed_card(message, card) {
+            invitation.can_propose &= !is_over;
+            self.emit(ReadingEvent::Invitation {
+                message,
+                invitation: Box::new(invitation),
+            });
+            return;
+        }
         let event = card.meeting.event.as_deref();
         let on_its_way = self.answering.iter().find(|answer| {
             answer.pending.message == message || Some(answer.pending.event.as_str()) == event
@@ -1582,28 +2056,34 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 .unwrap_or(AnswerProgress::None),
         };
         let pending = on_its_way.map(|answer| &answer.pending);
-        let invitation = card
+        let mut invitation = card
             .meeting
             .card(progress, pending, card.availability.clone());
+        invitation.can_propose &= !is_over;
         self.emit(ReadingEvent::Invitation {
             message,
             invitation: Box::new(invitation),
         });
     }
 
-    async fn answer(
-        &mut self,
-        message: MessageId,
-        answer: InvitationAnswer,
-        propose: Option<(Timestamp, Timestamp)>,
-        comment: String,
-    ) {
+    async fn answer(&mut self, message: MessageId, pressed: Pressed) {
         let Some((account, _)) = self.place_of(message).await else {
             return;
         };
         let Some(card) = self.card(message).await else {
             return;
         };
+        if card.mailed.is_some() {
+            self.answer_by_mail(message, pressed).await;
+            return;
+        }
+        // The calendar's server tells the organiser, and no mail of ours goes.
+        let Pressed {
+            answer,
+            propose,
+            comment,
+            agreed: _,
+        } = pressed;
         let event = card.meeting.event.as_deref();
         let event = event.and_then(|event| event.parse::<ServerId>().ok());
         let (Some(event), true) = (event, card.meeting.can_answer()) else {
@@ -1664,6 +2144,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     }
 
     async fn undo_answer(&mut self, message: MessageId) {
+        if self.undo_take(message).await {
+            return;
+        }
         let waiting = |answer: &Answering| {
             answer.pending.message == message
                 && !answer.sending
@@ -1839,6 +2322,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         let Some((account, _)) = self.place_of(message).await else {
             return;
         };
+        if self.remove_from_own_calendar(message) {
+            return;
+        }
         let Some(card) = self.card(message).await else {
             return;
         };
@@ -1870,6 +2356,16 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         from: Timestamp,
         until: Timestamp,
     ) {
+        if let Some((calendars, but)) = self.calendars_for(message) {
+            let events = self.events.clone();
+            self.tasks.spawn(async move {
+                let busy = calendars.beside((from, until), but).await;
+                // Not known is not free.
+                let busy = busy.and_then(|busy| busy.ok_or_else(Problem::not_found));
+                events.emit(Event::Reading(ReadingEvent::Calendar { request, busy }));
+            });
+            return;
+        }
         let place = self.place_of(message).await;
         let client = place
             .ok_or_else(Problem::not_found)
@@ -1907,15 +2403,48 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         }
         self.send_answers(Instant::now());
         let last = Instant::now() + self.config.quit_patience;
-        while self.answering.iter().any(|answer| answer.sending) {
+        // One that goes by mail has to reach the outbox, which keeps it.
+        while !self.pressing.is_empty() || self.answering.iter().any(|answer| answer.sending) {
             match tokio::time::timeout_at(last, self.reports.recv()).await {
-                Ok(Some(report @ Report::Answered(..))) => self.reported(report).await,
+                Ok(Some(
+                    report @ (Report::Answered(..) | Report::Mailed(..) | Report::ToCalendar(..)),
+                )) => self.reported(report).await,
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => break,
             }
         }
         self.tasks.shutdown().await;
+        // What came encrypted doesn't stay readable on the disk because it was looked at.
+        let copies = self.opened.drain();
+        let copies = copies.filter(|(file, _)| protection::is_inside(&file.attachment));
+        let copies = copies.map(|(_, (_, copy))| copy).collect();
+        self.copies.forget(copies).await;
     }
+}
+
+/// Waits for news of the keys, for ever where there are none.
+async fn changed(news: &mut Option<watch::Receiver<u64>>) {
+    if let Some(news) = news
+        && news.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// What is known of a file: of one that came out of the message, or of one the server gives.
+fn record_of(
+    file: &FileId,
+    unsealed: Option<&Opened>,
+    body: &KeptBody,
+) -> Option<AttachmentRecord> {
+    let Some(opened) = unsealed else {
+        let mut records = body.attachments.iter();
+        return records
+            .find(|record| record.server_id == file.attachment)
+            .cloned();
+    };
+    opened.record(&file.attachment)
 }
 
 impl Entry {
@@ -1938,14 +2467,26 @@ async fn take_out<M: Mailbox>(client: &GraphClient<M>, event: &EventId) -> Resul
     removed.map_err(|error| Problem::from_graph(&error))
 }
 
-fn opened(result: Result<(), BrowserError>) -> Result<FileState, FileProblem> {
-    match result {
-        Ok(()) => Ok(FileState::Opened),
-        // The user closed the question which application to use.
-        Err(BrowserError::Refused(1)) => Ok(FileState::Cancelled),
+/// The content of an attachment that is on this computer: in what was opened of a protected message, in the file that the message is, or
+/// kept ahead, so that it opens without a connection.
+async fn content_here(
+    (opened, from_file): (Option<Arc<Opened>>, Option<Arc<FileMail>>),
+    store: &Store,
+    message: MessageId,
+    part: ServerId,
+) -> Option<Vec<u8>> {
+    if let Some(opened) = opened {
+        return load::inside_file(&opened, &part).await;
+    }
+    if let Some(mail) = from_file {
+        let read = tokio::task::spawn_blocking(move || mail.file(&part)).await;
+        return read.ok().flatten();
+    }
+    match store.part(message, part).await {
+        Ok(kept) => kept,
         Err(error) => {
-            tracing::warn!(kind = error.kind(), "an attachment could not be opened");
-            Err(FileProblem::NoApplication)
+            log(&error, "a kept attachment could not be read");
+            None
         }
     }
 }

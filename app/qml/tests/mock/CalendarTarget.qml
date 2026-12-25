@@ -7,6 +7,8 @@ ListModel {
     property int markedRow: -1
     property string markedText
     property string emptyText
+    // The event's window it was asked for in; empty for the calendar.
+    property string owner
     property var calls: []
 
     signal finished()

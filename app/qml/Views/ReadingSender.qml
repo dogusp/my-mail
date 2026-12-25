@@ -5,7 +5,8 @@ import MyMail
 // Who a message is from (DESIGN §3.1, the reading header): the avatar, the name with the address
 // beside it, and "to you · Today 08:05" below. The address is never cut: too long for the line, it
 // goes under the name and wraps, because a name alone can say anything. Pressing it opens and
-// closes the details. `card` is the smaller form inside a conversation.
+// closes the details. `card` is the smaller form inside a conversation. With `opensPerson` a press asks for the
+// small card (§3.38), and the details have an arrow of their own at the end of the row.
 T.Button {
     id: sender
 
@@ -16,6 +17,11 @@ T.Button {
     required property bool unread
     required property bool detailsOpen
     property bool card: false
+    property bool opensPerson: false
+    // Under which the small card stands.
+    readonly property alias place: words
+
+    signal detailsRequested()
 
     readonly property string bracketed: address.length > 0 ? "<" + address + ">" : ""
 
@@ -44,6 +50,7 @@ T.Button {
             anchors.left: avatar.right
             anchors.leftMargin: sender.card ? Theme.space10 : Theme.space12
             anchors.right: parent.right
+            anchors.rightMargin: arrow.visible ? arrow.width + Theme.space8 : 0
             anchors.verticalCenter: parent.verticalCenter
             implicitHeight: summaryText.y + summaryText.height
             height: implicitHeight
@@ -89,6 +96,21 @@ T.Button {
         }
     }
 
+    IconButton {
+        id: arrow
+
+        objectName: "senderDetailsArrow"
+        visible: sender.opensPerson
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        iconName: sender.detailsOpen ? "chevron-down" : "chevron-right"
+        iconSize: Theme.iconSm
+        text: sender.detailsOpen ? "Hide details" : "Show details"
+        onClicked: sender.detailsRequested()
+        Accessible.expandable: true
+        Accessible.expanded: sender.detailsOpen
+    }
+
     background: Item {
         Rectangle {
             objectName: "stateOverlay"
@@ -110,9 +132,9 @@ T.Button {
 
     Accessible.role: Accessible.Button
     Accessible.name: [senderName, address, summary].filter(part => part.length > 0).join(", ")
-    Accessible.description: detailsOpen ? "Hide details" : "Show details"
-    Accessible.expandable: true
-    Accessible.expanded: detailsOpen
+    Accessible.description: opensPerson ? "" : detailsOpen ? "Hide details" : "Show details"
+    Accessible.expandable: !opensPerson
+    Accessible.expanded: !opensPerson && detailsOpen
     Accessible.focusable: true
     Accessible.onPressAction: sender.click()
 }

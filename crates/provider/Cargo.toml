@@ -47,7 +47,8 @@ serde_json.workspace = true
 # Whether the rest of a file belongs to what was written of it.
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+# `fs`: the files that go with an event.
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
@@ -63,6 +64,8 @@ hmac = { version = "0.13.0", default-features = false }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }
+# The copies of files that go with events.
+tempfile.workspace = true
 url.workspace = true
 wiremock.workspace = true
 

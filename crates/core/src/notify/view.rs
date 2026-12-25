@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use my_mail_model::{AccountId, MailAction, MessageId};
+use my_mail_model::{AccountId, Day, MailAction, MessageId};
+
+use crate::calendar::Key;
 
 /// What the interface tells the notifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +15,13 @@ pub enum NotifyCommand {
     WindowActive {
         /// Whether it is the active window.
         active: bool,
+    },
+    /// How the desktop writes times and days. Until it is said, "10:00" and "18 December".
+    Clock {
+        /// "2:00 PM" rather than "14:00".
+        twelve_hours: bool,
+        /// "December 18" rather than "18 December".
+        month_first: bool,
     },
     /// How many messages could not be sent and wait in the Outbox. When it grows while the window is
     /// not in front, a notification says so; at 0 it goes away.
@@ -51,6 +60,21 @@ pub enum NotifyEvent {
         /// The message.
         message: MessageId,
     },
+    /// Show this event in the calendar.
+    OpenEvent {
+        /// Which.
+        key: Key,
+        /// The day it starts on.
+        day: Day,
+        /// For bringing the window to the front.
+        activation: Activation,
+    },
+    /// Show the reminders the notification told the number of. They come with
+    /// [`CalendarEvent::MoreReminders`](crate::calendar::CalendarEvent::MoreReminders).
+    OpenReminders {
+        /// For bringing the window to the front.
+        activation: Activation,
+    },
     /// Show the Outbox.
     ShowOutbox {
         /// For bringing the window to the front.
@@ -66,6 +90,8 @@ impl NotifyEvent {
             Self::OpenMessage { .. } => "Notify.OpenMessage",
             Self::OpenInbox { .. } => "Notify.OpenInbox",
             Self::Act { .. } => "Notify.Act",
+            Self::OpenEvent { .. } => "Notify.OpenEvent",
+            Self::OpenReminders { .. } => "Notify.OpenReminders",
             Self::ShowOutbox { .. } => "Notify.ShowOutbox",
         }
     }

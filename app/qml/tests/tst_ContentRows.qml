@@ -30,7 +30,7 @@ TestCase {
             width: 400
             index: 0; loaded: true; section: ""; sectionStart: false; child: false; unread: true; selected: true
             sender: "Priya Raman"; initials: "PR"; time: "09:58"; subject: "Quarterly plan"; preview: "The numbers"
-            draft: true; hereText: "On this computer"; conversationCount: 3; expanded: false; importance: true
+            draft: true; hereText: "On this computer"; locked: false; sealed: false; conversationCount: 3; expanded: false; importance: true
             invitation: true; attachments: true; flagged: true; spokenName: "Priya"; checked: false
             category: "Travel"; categoryColour: "blue"; categoryOthers: 2; dueText: "Due today"; overdue: true
             moreText: "Show 29 more"; moreCurrent: true; listFocused: true; focusShown: true
@@ -47,7 +47,7 @@ TestCase {
             index: 0; kind: "message"; loaded: true; heading: ""; sender: "Priya Raman"; senderMarks: "0+5"
             initials: "PR"; address: ""; addressMarks: ""; action: ""; when: "Mon · Inbox"; subject: "Quarterly plan"
             subjectMarks: "10+4"; preview: "The plan"; previewMarks: "4+4"; unread: true; selected: true; draft: true
-            hereText: "On this computer"; conversationCount: 3; importance: true; invitation: true; attachments: true
+            hereText: "On this computer"; locked: false; sealed: false; conversationCount: 3; importance: true; invitation: true; attachments: true
             flagged: true; spokenName: "Priya"; focusShown: true
         }
     }
@@ -60,7 +60,7 @@ TestCase {
             index: 0; kind: "person"; loaded: true; heading: ""; sender: "Priya Raman"; senderMarks: "0+5"
             initials: "PR"; address: "priya@example.com"; addressMarks: "0+5"; action: "Mail from Priya"; when: ""
             subject: ""; subjectMarks: ""; preview: ""; previewMarks: ""; unread: false; selected: true; draft: false
-            hereText: ""; conversationCount: 0; importance: false; invitation: false; attachments: false
+            hereText: ""; locked: false; sealed: false; conversationCount: 0; importance: false; invitation: false; attachments: false
             flagged: false; spokenName: "Priya"; focusShown: true
         }
     }

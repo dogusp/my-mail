@@ -567,6 +567,7 @@ where
             is_main: true,
             is_hidden: false,
             is_seen: self.is_open,
+            is_apart: false,
             is_whole: place.synced_at.is_none() || place.cursor.is_none(),
             synced_at: place.synced_at,
         });
@@ -915,9 +916,10 @@ where
                 self.store.item_change_failed(id, problem.clone()).await?;
                 Ok(Some(ItemEnd::Failed))
             }
+            // Only a refusal of the first try is one, and that was made here.
             Ending::Question(problem) => {
                 let problem = (*problem).to_owned();
-                self.store.item_change_question(id, problem).await?;
+                self.store.item_change_not_sent(id, problem).await?;
                 Ok(Some(ItemEnd::Question))
             }
             Ending::Again {

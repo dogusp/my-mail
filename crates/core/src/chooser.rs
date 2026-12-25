@@ -29,8 +29,19 @@ pub enum FileChoice {
         /// Only pictures, for the text.
         pictures: bool,
     },
+    /// One file with a key or certificate.
+    Key {
+        /// Our own, with its private half; otherwise somebody else's.
+        own: bool,
+    },
     /// The one file Google gives for the user's own client.
     GoogleClient,
+    /// Files with old mail, any number of them.
+    OldMail,
+    /// A folder with old mail in it. No system lets files and folders be chosen in one window.
+    OldMailFolder,
+    /// A folder mail is saved in as files.
+    MailFolder,
 }
 
 impl fmt::Debug for FileChoice {
@@ -40,7 +51,11 @@ impl fmt::Debug for FileChoice {
             Self::SaveAs(_) => "SaveAs",
             Self::SaveIn => "SaveIn",
             Self::Open { .. } => "Open",
+            Self::Key { .. } => "Key",
             Self::GoogleClient => "GoogleClient",
+            Self::OldMail => "OldMail",
+            Self::OldMailFolder => "OldMailFolder",
+            Self::MailFolder => "MailFolder",
         })
     }
 }
@@ -50,7 +65,7 @@ impl fmt::Debug for FileChoice {
 pub enum Chosen {
     /// The user chose this.
     Path(PathBuf),
-    /// The user chose these, to be attached; at least one.
+    /// The user chose these; at least one.
     Files(Vec<PathBuf>),
     /// The user chose nothing.
     Cancelled,
@@ -70,6 +85,9 @@ impl fmt::Debug for Chosen {
     }
 }
 
+/// The endings files with old mail have. Those of Thunderbird have none, so the others can be chosen too.
+const OLD_MAIL: [&str; 3] = ["pst", "mbox", "eml"];
+
 /// What stands over the chooser.
 fn title(choice: &FileChoice) -> &'static str {
     match choice {
@@ -77,7 +95,20 @@ fn title(choice: &FileChoice) -> &'static str {
         FileChoice::SaveIn => "Save all files in",
         FileChoice::Open { pictures: true } => "Insert pictures",
         FileChoice::Open { pictures: false } => "Attach files",
+        FileChoice::Key { own: true } => "Bring in a key",
+        FileChoice::Key { own: false } => "Add from a file",
         FileChoice::GoogleClient => "Choose the file from Google",
+        FileChoice::OldMail | FileChoice::OldMailFolder => "Bring in mail",
+        FileChoice::MailFolder => "Save as files",
+    }
+}
+
+/// The endings of files with keys (DESIGN §3.40, §3.41).
+const fn endings(own: bool) -> [&'static str; 4] {
+    if own {
+        ["asc", "gpg", "p12", "pfx"]
+    } else {
+        ["asc", "gpg", "cer", "pem"]
     }
 }
 
@@ -92,7 +123,9 @@ mod tests {
             "SaveAs"
         );
         assert_eq!(format!("{:?}", FileChoice::SaveIn), "SaveIn");
+        assert_eq!(format!("{:?}", FileChoice::MailFolder), "MailFolder");
         assert_eq!(format!("{:?}", FileChoice::Open { pictures: true }), "Open");
+        assert_eq!(format!("{:?}", FileChoice::Key { own: true }), "Key");
         assert_eq!(format!("{:?}", Chosen::Path("/secret".into())), "Path");
         assert_eq!(
             format!("{:?}", Chosen::Files(vec!["/secret".into()])),

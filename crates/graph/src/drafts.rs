@@ -60,6 +60,10 @@ const LONGEST_LOOK: Duration = Duration::from_secs(15);
 const WHOLE_READS: u32 = 3;
 /// How often a draft whose creation got no answer is looked up.
 const KEY_LOOKUPS: u32 = 3;
+/// The largest message [`GraphClient::create_whole`] is given: a request may have 4 MB (Microsoft's "Overview of the send mail process"),
+/// and base64 makes four bytes of three.
+pub const LARGEST_WHOLE: usize = 3 * 1024 * 1024 - 4096;
+
 /// The named property a draft's key is kept in: a string in a property set of our own.
 const KEY_PROPERTY: &str = "String {eb844b37-5fbd-4be0-bef1-afb9789eebe5} Name my-mail-draft-key";
 /// The longest `internetMessageId` kept (RFC 5322 lines have at most 998 characters).
@@ -271,6 +275,45 @@ impl<T: AccessTokens> GraphClient<T> {
             })
     }
 
+    /// Creates a draft from a whole message, just as it is to travel (`POST /me/messages` with MIME content,
+    /// <https://learn.microsoft.com/graph/api/user-post-messages>): what is encrypted or signed goes no other way. It gives the id the
+    /// message keeps when it is sent.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GraphError`]. [`GraphError::OutcomeUnknown`]: ask [`GraphClient::find_whole`] before it is created again.
+    pub async fn create_whole(&self, message: &[u8]) -> Result<MessageId, GraphError> {
+        if message.len() > LARGEST_WHOLE {
+            return Err(GraphError::AttachmentTooLarge {
+                size: message.len() as u64,
+                limit: LARGEST_WHOLE as u64,
+            });
+        }
+        let call = Call::post(self.me(["messages"]), Repeat::Never)
+            .prefer(IMMUTABLE_IDS)
+            .mime(message);
+        self.answer(&call, message_id).await
+    }
+
+    /// The message with this `Message-ID`, given without its brackets, wherever it is now: a draft, or sent.
+    ///
+    /// # Errors
+    ///
+    /// Any [`GraphError`].
+    pub async fn find_whole(&self, internet_id: &str) -> Result<Option<MessageId>, GraphError> {
+        let mut url = self.me(["messages"]);
+        let quoted = internet_id.replace('\'', "''");
+        url.query_pairs_mut()
+            .append_pair("$select", "id")
+            .append_pair("$filter", &format!("internetMessageId eq '<{quoted}>'"));
+        let ask = |url| Call::get(url).prefer(IMMUTABLE_IDS);
+        let (found, _) = self.first_items(url, 1, ask).await?;
+        let found = found.first().map(|item| message_id(item));
+        found
+            .transpose()
+            .map_err(|problem| unexpected(200, problem))
+    }
+
     /// Creates the draft of an answer to a message, or of forwarding it: with the recipients, the
     /// subject, the quoted original and (forwarding) the attachments Exchange gives it.
     ///
@@ -342,6 +385,18 @@ impl<T: AccessTokens> GraphClient<T> {
             .prefer(IMMUTABLE_IDS)
             .prefer(MINIMAL)
             .json(&json!({ "destinationId": WellKnownFolder::DeletedItems.graph_name() }));
+        self.gone(&call).await
+    }
+
+    /// Deletes a draft for good: nobody finds it in Deleted Items. For what must not stay there readable. One that is gone already is no
+    /// error. Ask [`GraphClient::send_state`] right before, as for [`GraphClient::discard_draft`].
+    ///
+    /// # Errors
+    ///
+    /// Any [`GraphError`] but "not found". It is asked for once; look again before asking again.
+    pub async fn erase_draft(&self, id: &MessageId) -> Result<(), GraphError> {
+        let url = self.me(["messages", id.as_str(), "permanentDelete"]);
+        let call = Call::post(url, Repeat::Checked).prefer(IMMUTABLE_IDS);
         self.gone(&call).await
     }
 
@@ -468,6 +523,12 @@ fn may_be_done(error: &GraphError) -> bool {
             | GraphError::Decode(_)
             | GraphError::UnexpectedResponse { .. }
     )
+}
+
+fn message_id(message: &Value) -> Result<MessageId, &'static str> {
+    let id = message.get("id").and_then(Value::as_str);
+    id.and_then(MessageId::from_stored)
+        .ok_or("a message without an id")
 }
 
 /// `$select` of a [`SavedDraft`].

@@ -11,9 +11,11 @@
 //!   `-plain`. It is only asked which of the messages it found have those letters, and the texts of these are read and looked at here.
 //!   What stands over a message is looked at here in each.
 //! - Servers search one folder at a time. Of every folder the newest messages are taken, then of all of them the newest, and the next
-//!   page goes on in each folder where that ended. When a server is slow, a page ends after some time, with folders left for the next.
+//!   page goes on in each folder where that ended. Where the labels of a Gmail account are followed ([`super::labelled`]), these are the three that hold every
+//!   message once, and a folder of a label is All Mail with one condition more. When a server is slow, a page ends after some time, with folders left for the next.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::ToSpan as _;
@@ -22,12 +24,13 @@ use my_mail_imap::{
     Condition, Connection, FolderRef, ImapError, MailboxName, MessageRecord, Query, Term, Uid,
     UidSet, UidValidity,
 };
-use my_mail_model::{Day, Mailbox, ServerId, Timestamp};
+use my_mail_model::{Day, Mailbox, Place as Label, ServerId, Timestamp};
 use my_mail_search::{self as search, Filter, Headers, State, Text};
 use tokio::time::Instant;
 
+use super::labelled::{Holder, Labelled, Target};
 use super::reading::file_names;
-use super::{ImapMailbox, folders, ids, map, preview, validity_of};
+use super::{ImapMailbox, NAME, folders, ids, map, preview, validity_of};
 use crate::error::ProviderError;
 use crate::reading::{Found, Rest, Search, SearchOn};
 use crate::sync::Placed;
@@ -71,6 +74,33 @@ struct Place {
     name: MailboxName,
     /// It goes on below this message; `None` from the newest on.
     below: Option<(UidValidity, Uid)>,
+    /// The labels its messages have to have, and those they must not.
+    labels: Vec<(Label, bool)>,
+}
+
+impl Place {
+    fn holder(holder: &Holder, labels: Vec<(Label, bool)>) -> Self {
+        Self {
+            token: holder.token.clone(),
+            name: holder.name.clone(),
+            below: None,
+            labels,
+        }
+    }
+
+    /// Where the messages are that a folder shows; `None` for one that is not there.
+    fn labelled(labelled: &Labelled, folder: &ServerId) -> Option<Self> {
+        let Target(place) = labelled.target(folder)?;
+        let labels = match place {
+            None => [Label::Inbox, Label::Sent, Label::Drafts, Label::Snoozed]
+                .map(|place| (place, false))
+                .to_vec(),
+            // They are folders.
+            Some(Label::Spam | Label::Bin) => Vec::new(),
+            Some(place) => vec![(place, true)],
+        };
+        Some(Self::holder(labelled.holder_of(place)?, labels))
+    }
 }
 
 /// The folders a search has not finished.
@@ -466,12 +496,19 @@ impl ImapMailbox {
         if asked.is_nothing() {
             return Ok(Found::default());
         }
+        let labelled = self.labelled_now().await?;
         let mut connection;
         let mut is_cut = false;
         let mut places = match after {
             Some(SearchOn(Rest::Imap(rest))) => {
                 connection = self.connection().await?;
                 rest.places.clone()
+            }
+            _ if let Some((labelled, token)) = labelled.as_deref().zip(folder) => {
+                let place = Place::labelled(labelled, token);
+                let place = place.ok_or(ProviderError::Gone(NAME))?;
+                connection = self.connection_for(&place.name).await?;
+                vec![place]
             }
             _ if let Some(token) = folder => {
                 let name = self.place(token)?.name;
@@ -480,7 +517,15 @@ impl ImapMailbox {
                     token: token.clone(),
                     name,
                     below: None,
+                    labels: Vec::new(),
                 }]
+            }
+            _ if let Some(labelled) = &labelled => {
+                connection = self.connection().await?;
+                let holders = labelled.holders().iter();
+                holders
+                    .map(|holder| Place::holder(holder, Vec::new()))
+                    .collect()
             }
             _ => {
                 connection = self.connection().await?;
@@ -494,6 +539,12 @@ impl ImapMailbox {
         } else {
             OF_A_FOLDER
         };
+        let looking = Looking {
+            search,
+            asked: &asked,
+            labelled,
+            most,
+        };
         let mut found: Vec<InFolder> = Vec::new();
         let mut refused = None;
         let started = Instant::now();
@@ -503,7 +554,7 @@ impl ImapMailbox {
                 break;
             }
             looked_in += 1;
-            match in_folder(&mut connection, place, &search, &asked, most).await {
+            match in_folder(&mut connection, place, &looking).await {
                 Ok(more) => found.push(more),
                 Err(error) if folder.is_none() && is_the_folders(&error) => {
                     tracing::debug!(%error, "a folder could not be searched");
@@ -530,7 +581,7 @@ impl ImapMailbox {
             dates.push(date);
         }
         let dates: Option<Vec<Timestamp>> = dates.into_iter().collect();
-        let messages = given(&mut connection, &found).await?;
+        let messages = given(&mut connection, looking.labelled.as_deref(), &found).await?;
         Ok(Found {
             messages,
             is_cut,
@@ -555,6 +606,7 @@ impl ImapMailbox {
                 token: self.paths.token(&path)?,
                 name: folder.name,
                 below: None,
+                labels: Vec::new(),
             })
         });
         let places: Vec<Place> = places.collect();
@@ -584,6 +636,7 @@ fn take_newest(found: &mut [InFolder]) {
 /// The messages that are given, with their first words, those sent last first.
 async fn given(
     connection: &mut Connection,
+    labelled: Option<&Labelled>,
     found: &[InFolder],
 ) -> Result<Vec<Placed>, ProviderError> {
     let mut messages = Vec::new();
@@ -599,23 +652,38 @@ async fn given(
             .map(|(record, _)| record.clone())
             .collect();
         let words = preview::of(connection, at, &records).await?;
-        messages.extend(records.iter().map(|record| {
+        messages.extend(records.iter().filter_map(|record| {
             let words = words.get(&record.uid);
-            map::placed(&folder.place.token, folder.validity, record, words)
+            let token = &folder.place.token;
+            map::placed_by(labelled, token, folder.validity, record, words)
         }));
     }
     messages.sort_by_key(|placed| std::cmp::Reverse(when(placed)));
     Ok(messages)
 }
 
-/// The newest messages of a folder that are as asked for, at most `most`, from where the page before ended.
+/// What is looked for in every folder.
+struct Looking<'a> {
+    search: Search<'a>,
+    asked: &'a Asked,
+    labelled: Option<Arc<Labelled>>,
+    /// How many messages of a folder.
+    most: usize,
+}
+
+/// The newest messages of a folder that are as asked for, at most so many, from where the page before ended.
 async fn in_folder(
     connection: &mut Connection,
     place: &Place,
-    search: &Search<'_>,
-    asked: &Asked,
-    most: usize,
+    looking: &Looking<'_>,
 ) -> Result<InFolder, ImapError> {
+    let Looking {
+        search,
+        asked,
+        labelled,
+        most,
+    } = looking;
+    let (labelled, most) = (labelled.as_deref(), *most);
     let validity = validity_of(connection, &place.name).await?;
     let mut result = InFolder {
         place: place.clone(),
@@ -626,6 +694,16 @@ async fn in_folder(
         is_cut: false,
     };
     let mut conditions = asked.conditions.clone();
+    for (label, has) in &place.labels {
+        let label = labelled.and_then(|labelled| labelled.label_of(*label));
+        match label.map(Term::Label) {
+            Some(label) if *has => conditions.push(Condition::Is(label)),
+            Some(label) => conditions.push(Condition::Not(label)),
+            // No message has a label that is not there.
+            None if *has => return Ok(result),
+            None => {}
+        }
+    }
     if let Some((before, below)) = place.below {
         if before != validity {
             // The messages have other numbers now: where it ended cannot be told.
@@ -662,7 +740,12 @@ async fn in_folder(
             result.is_cut |= !batch.unreadable.is_empty();
             let mut found = Vec::new();
             for record in batch.found {
-                let placed = map::placed(&place.token, validity, &record, None);
+                let placed = map::placed_by(labelled, &place.token, validity, &record, None);
+                let Some(placed) = placed else {
+                    // Without its labels nobody can say where it is.
+                    result.is_cut = true;
+                    continue;
+                };
                 if !record.flags.deleted && asked.admits(search, &record, &placed) {
                     found.push((record, placed));
                 }

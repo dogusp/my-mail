@@ -10,4 +10,6 @@ QtObject {
     required property var files
     // What is said over the text (§9.13); null where nothing is.
     property var notes: null
+    // Whether it is encrypted, and what is said about that (§9.13); null where nothing is.
+    property var protection: null
 }

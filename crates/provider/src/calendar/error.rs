@@ -35,6 +35,9 @@ pub enum Refusal {
     /// An answer from somebody who is not invited by name.
     #[error("the user is not invited to this by name")]
     NotInvited,
+    /// The time that was to be proposed is over by now. The answer is not given without it.
+    #[error("the time that was to be proposed is over")]
+    ProposalPassed,
     /// It was not read whole; writing it would lose the rest.
     #[error("this could not be read whole and cannot be changed")]
     NotReadWhole,
@@ -47,6 +50,18 @@ pub enum Refusal {
     /// The account has no such thing.
     #[error("the account does not offer this")]
     NotOffered,
+    /// my-mail's copy of a file that was to go with it is gone, or is not what the user chose any more.
+    #[error("the copy of a file that was to be attached is damaged or gone")]
+    FileGone,
+    /// A file that was to go with it is larger than the server takes.
+    #[error("a file is larger than the server takes")]
+    TooLarge,
+    /// There is no room for a file that was to go with it.
+    #[error("there is no room for a file")]
+    QuotaExceeded,
+    /// The server does not take one of the files.
+    #[error("the server does not take one of the files")]
+    FileRefused,
     /// Whose calendar it is does not share this, or not any more.
     #[error("this is not shared")]
     NotShared,
@@ -70,6 +85,13 @@ pub enum CalendarError {
     /// Something that takes several calls stopped in the middle, as others changed the same meanwhile.
     #[error("what was made is changed by others all the time")]
     Unsettled,
+    /// Something was refused in the middle, and what is there since could not be looked at or taken back.
+    #[error("what became of it could not be looked at")]
+    NotSeen,
+    /// Microsoft refused the last step after people had been invited, and what was made for it is deleted again: they got an invitation and a
+    /// cancellation. Making the same call again would send them both once more.
+    #[error(transparent)]
+    TakenBack(GraphError),
     /// The calendar is not there.
     #[error("the calendar is not there")]
     NoCalendar,
@@ -97,10 +119,10 @@ impl CalendarError {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Graph(error) => error.kind().into(),
+            Self::Graph(error) | Self::TakenBack(error) => error.kind().into(),
             Self::Google(error) => error.kind().into(),
             Self::Dav(error) => of_dav(error),
-            Self::Unsettled => ErrorKind::OutcomeUnknown,
+            Self::Unsettled | Self::NotSeen => ErrorKind::OutcomeUnknown,
             Self::NoCalendar => ErrorKind::NotFound,
             Self::Refused(Refusal::Unsupported(_) | Refusal::NotOffered) => ErrorKind::Unsupported,
             Self::Refused(
@@ -109,6 +131,8 @@ impl CalendarError {
                 | Refusal::MainCalendar
                 | Refusal::NotShared,
             ) => ErrorKind::AccessDenied,
+            Self::Refused(Refusal::TooLarge) => ErrorKind::TooLarge,
+            Self::Refused(Refusal::QuotaExceeded) => ErrorKind::QuotaExceeded,
             Self::Refused(_) => ErrorKind::Other,
         }
     }
@@ -127,7 +151,7 @@ impl CalendarError {
     #[must_use]
     pub fn underlying_kind(&self) -> ErrorKind {
         match (self, self.google()) {
-            (Self::Graph(error), _) => error.underlying().kind().into(),
+            (Self::Graph(error) | Self::TakenBack(error), _) => error.underlying().kind().into(),
             (_, Some(error)) => error.kind().into(),
             _ => self.kind(),
         }
@@ -138,7 +162,7 @@ impl CalendarError {
     /// underneath.
     #[must_use]
     pub fn is_about_the_call(&self) -> bool {
-        matches!(self, Self::Unsettled)
+        matches!(self, Self::Unsettled | Self::NotSeen)
             || (!self.is_without_token() && is_about_the_call(self.underlying_kind()))
     }
 
@@ -179,10 +203,14 @@ impl CalendarError {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Graph(error) => error.retry_after(),
+            Self::Graph(error) | Self::TakenBack(error) => error.retry_after(),
             Self::Google(error) => error.retry_after(),
             Self::Dav(DavError::Busy { retry_after }) => *retry_after,
-            Self::Dav(_) | Self::Unsettled | Self::NoCalendar | Self::Refused(_) => None,
+            Self::Dav(_)
+            | Self::Unsettled
+            | Self::NotSeen
+            | Self::NoCalendar
+            | Self::Refused(_) => None,
         }
     }
 
@@ -296,7 +324,21 @@ mod tests {
         ] {
             assert_eq!(CalendarError::from(error).is_about_the_call(), is_about_it);
         }
-        assert!(CalendarError::Unsettled.is_about_the_call());
+        for error in [CalendarError::Unsettled, CalendarError::NotSeen] {
+            assert!(error.is_about_the_call());
+            assert_eq!(error.kind(), ErrorKind::OutcomeUnknown);
+        }
+    }
+
+    #[test]
+    fn what_was_taken_back_says_why() {
+        let error = CalendarError::TakenBack(GraphError::InvalidInput("no such thing"));
+        let plain = CalendarError::from(GraphError::InvalidInput("no such thing"));
+        assert_eq!(error.kind(), plain.kind());
+        assert_eq!(error.underlying_kind(), plain.underlying_kind());
+        assert_eq!(error.to_string(), plain.to_string());
+        assert!(error.is_about_the_call());
+        assert_eq!((error.refusal(), error.retry_after()), (None, None));
     }
 
     #[test]

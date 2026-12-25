@@ -11,6 +11,9 @@
 //!   ([`KeyStore::say_key_is_good`], [`KeyStore::say_of_peer_key`]).
 //! - Keys come with every signed mail, from whoever sends one. How many are kept says [`limits`].
 
+use std::collections::HashSet;
+use std::sync::{MutexGuard, PoisonError};
+
 use my_mail_model::Timestamp;
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 use rusqlite::{Row, params};
@@ -18,7 +21,7 @@ use rusqlite::{Row, params};
 use super::file::{self, unreadable};
 use super::limits::{self, Kept};
 use super::records::{self, Doubt, Pair, RECORD, Seen, Sum};
-use super::{KeyAddress, KeyKind, KeyName, KeyRef, KeyStore, Old, check_sum, join, split};
+use super::{KeyAddress, KeyKind, KeyName, KeyRef, KeyStore, Old, Refused, check_sum, join, split};
 use crate::StoreError;
 use crate::db::Db;
 
@@ -228,6 +231,26 @@ pub struct PeerRecord {
     pub found: KeyWord,
     /// When, if the user said something.
     pub found_at: Option<Timestamp>,
+}
+
+/// That a key is here, without what is in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerKeyMark {
+    /// Which it is.
+    pub key: KeyRef,
+    /// Another number after each change.
+    pub revision: i64,
+    /// If it was taken back.
+    pub withdrawal: Option<KeyWithdrawal>,
+}
+
+/// What was here of somebody, before it was [removed](KeyStore::remove_peer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedPeer {
+    /// The keys.
+    pub keys: Vec<PeerKey>,
+    /// What was seen of them with the address, and what the user said.
+    pub records: Vec<PeerRecord>,
 }
 
 fn time(millis: i64) -> Timestamp {
@@ -683,15 +706,21 @@ pub(super) fn forget_records(db: Db<'_>, key: &KeyRef) -> Result<(), StoreError>
     )? {
         return Ok(());
     }
+    forget(db, key, None)
+}
+
+/// The same for one address, or for all.
+fn forget(db: Db<'_>, key: &KeyRef, address: Option<&KeyAddress>) -> Result<(), StoreError> {
     db.run(
-        "DELETE FROM peer_records WHERE kind = ?1 AND name = ?2 AND said = 0",
-        params![key.kind, key.name],
+        "DELETE FROM peer_records WHERE kind = ?1 AND name = ?2 AND (?3 IS NULL OR address = ?3) AND said = 0",
+        params![key.kind, key.name, address],
     )?;
     let said = db.all(
         &format!(
-            "SELECT {RECORD} FROM peer_records WHERE kind = ?1 AND name = ?2 AND found <> 'other'"
+            "SELECT {RECORD} FROM peer_records WHERE kind = ?1 AND name = ?2 \
+             AND (?3 IS NULL OR address = ?3) AND found <> 'other'"
         ),
-        params![key.kind, key.name],
+        params![key.kind, key.name, address],
         |row| Ok(file::passed_over("peer_records", records::read_record(row))),
     )?;
     for (pair, word, seen) in said.into_iter().flatten() {
@@ -712,7 +741,67 @@ pub(super) fn forget_records(db: Db<'_>, key: &KeyRef) -> Result<(), StoreError>
     Ok(())
 }
 
+fn remove_peer(db: Db<'_>, address: &KeyAddress) -> Result<RemovedPeer, StoreError> {
+    let which = "(kind, name) IN (SELECT kind, name FROM peer_records WHERE address = ?1 AND source <> 'unknown')";
+    let removed = RemovedPeer {
+        keys: keys(db, which, [address])?,
+        records: records(db, Some(address))?,
+    };
+    if removed.keys.is_empty() {
+        return Err(StoreError::KeyNotFound);
+    }
+    for PeerKey { key, .. } in &removed.keys {
+        // It may be somebody else's too, or his at another address.
+        db.run(
+            "DELETE FROM peer_keys WHERE kind = ?1 AND name = ?2 AND certificate = ?3 AND NOT EXISTS \
+             (SELECT 1 FROM peer_records AS r WHERE r.kind = ?1 AND r.name = ?2 AND r.address <> ?4 AND r.source <> 'unknown')",
+            params![key.kind, key.name, key.certificate, address],
+        )?;
+        forget(db, key, Some(address))?;
+    }
+    Ok(removed)
+}
+
 impl KeyStore {
+    /// Every key of others that is here, without what is in it.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`KeyStore::own_keys`].
+    pub async fn peer_key_marks(&self) -> Result<Vec<PeerKeyMark>, StoreError> {
+        self.step(|db| {
+            let rows = db.all(
+                "SELECT kind, name, certificate, revision FROM peer_keys ORDER BY id",
+                [],
+                |row| {
+                    let read = || Ok((KeyRef::read(row, 0)?, row.get(3)?));
+                    Ok(file::passed_over("peer_keys", read()))
+                },
+            )?;
+            let marks = rows.into_iter().flatten().map(|(key, revision)| {
+                Ok(PeerKeyMark {
+                    withdrawal: withdrawal(db, &key)?,
+                    key,
+                    revision,
+                })
+            });
+            marks.collect()
+        })
+        .await
+    }
+
+    /// Removes every key of the person with this address, in one step, and gives back what was here. A key that was seen with another
+    /// address too stays for that one. As with [`KeyStore::remove_peer_key`] it is kept that a key was taken back, and that it is
+    /// **not** somebody's.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::KeyNotFound`] if there is none, and the write errors of [`Store::add_account`](crate::Store::add_account).
+    pub async fn remove_peer(&self, address: KeyAddress) -> Result<RemovedPeer, StoreError> {
+        self.key_step(Old::GoesNow, move |db| remove_peer(db, &address))
+            .await
+    }
+
     /// Writes somebody's key, new or put together with what was here, and that it was seen with these addresses. Gives its new
     /// revision, or says that there is [no room](Kept::NoRoom) for another key that only came with mail: then nothing was written.
     ///
@@ -811,10 +900,24 @@ impl KeyStore {
         &self,
         address: Option<KeyAddress>,
     ) -> Result<Vec<PeerRecord>, StoreError> {
-        self.step(move |db| records(db, address.as_ref())).await
+        let mut all = self.step(move |db| records(db, address.as_ref())).await?;
+        let refused = self.refused();
+        for one in &mut all {
+            if refused.contains(&(one.address.clone(), one.kind, one.name.clone())) {
+                (one.found, one.found_at) = (KeyWord::Other, None);
+            }
+        }
+        Ok(all)
+    }
+
+    fn refused(&self) -> MutexGuard<'_, HashSet<Refused>> {
+        // Every change is one call, so a panic leaves it whole.
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What the user found when comparing. Only for what the user said. Whatever was in doubt about the two is settled by it.
+    ///
+    /// **When "they don't" can't be written, the key counts as refused all the same**, until this program ends or it is said anew.
     ///
     /// # Errors
     ///
@@ -827,7 +930,8 @@ impl KeyStore {
         found: KeyWord,
         at: Timestamp,
     ) -> Result<(), StoreError> {
-        self.key_step(Old::MayWait, move |db| {
+        let pair = (address.clone(), key.kind, key.name.clone());
+        let said = self.key_step(Old::MayWait, move |db| {
             let known = record(db, &address, &key)?
                 .filter(|known| known.is_in_doubt || !is_forgotten(&known.word, &known.seen))
                 .ok_or(StoreError::KeyNotFound)?;
@@ -843,8 +947,19 @@ impl KeyStore {
             records::settle_doubts(db, &records::subject_of_word(&pair))?;
             records::write_record(db, &pair, &(word, known.seen))?;
             file::touch(db)
-        })
-        .await
+        });
+        let said = said.await;
+        match &said {
+            Ok(()) => {
+                self.refused().remove(&pair);
+            }
+            Err(StoreError::KeyNotFound) => {}
+            Err(_) if found == KeyWord::Other => {
+                self.refused().insert(pair);
+            }
+            Err(_) => {}
+        }
+        said
     }
 
     /// Removes somebody's key, and with its last certificate what was seen of it. Two things stay: that it was taken back, and

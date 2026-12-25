@@ -14,7 +14,10 @@
 use std::fmt;
 use std::io::Write;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use my_mail_compose::Recipient;
+use my_mail_model::address_key;
 
 use super::field::{self, Word};
 use super::{Field, Named, Outgoing, Protected, WriteError, output, write_fields};
@@ -23,6 +26,8 @@ use super::{Field, Named, Outgoing, Protected, WriteError, output, write_fields}
 const AROUND: usize = 3;
 /// That of a signed body inside of an encrypted one.
 const AROUND_SIGNED: usize = 4;
+/// How much of a draft's note is in one line.
+const NOTE_LINE: usize = 60;
 /// The subject in place of a hidden one (`hcp_baseline`).
 const HIDDEN: &str = "[...]";
 
@@ -67,6 +72,8 @@ pub enum Readers {
     OwnDraft {
         /// The header by which it is found again on the server.
         mark: Option<[u8; 16]>,
+        /// What the draft itself can't say to whoever writes on. It stands only inside, as base64.
+        note: Option<Vec<u8>>,
     },
 }
 
@@ -150,7 +157,7 @@ impl Outgoing {
             cc: &self.cc,
             bcc: None,
         };
-        let mut mark = None;
+        let (mut mark, mut note) = (None, None);
         let mut is_subject_hidden = false;
         let (inside, outside) = match &options.cover {
             Cover::Signed { with_bcc } => {
@@ -174,8 +181,12 @@ impl Outgoing {
                         };
                         (Named { bcc, ..everybody }, alone)
                     }
-                    Readers::OwnDraft { mark: own } => {
+                    Readers::OwnDraft {
+                        mark: own,
+                        note: its,
+                    } => {
                         mark = own.as_ref();
+                        note = its.as_deref();
                         let with = |bcc| Named {
                             bcc: Some(bcc),
                             ..everybody
@@ -195,6 +206,17 @@ impl Outgoing {
         let outside = fields(outside, if is_subject_hidden { HIDDEN } else { subject })?;
         let mut inside = fields(inside, subject)?;
         let is_encrypted = matches!(options.cover, Cover::Encrypted { .. });
+        if let Some(note) = note.filter(|_| is_encrypted) {
+            let note = STANDARD.encode(note);
+            // Folded at its spaces. Whoever reads it leaves them out.
+            let lines = note.as_bytes().chunks(NOTE_LINE);
+            inside.push(Field {
+                name: "X-My-Mail-Note",
+                words: lines
+                    .map(|line| Word::plain(&String::from_utf8_lossy(line)))
+                    .collect(),
+            });
+        }
         if is_encrypted {
             inside.extend(outside.iter().map(|one| Field {
                 name: "HP-Outer",
@@ -214,12 +236,7 @@ impl Outgoing {
         let Some(key) = key else {
             return Ok(None);
         };
-        let own = self.from.address().as_str();
-        let is_own = key.address.eq_ignore_ascii_case(own)
-            || key
-                .address
-                .eq_ignore_ascii_case(&field::address(&self.from, false)?);
-        if !is_own {
+        if address_key(&key.address) != address_key(self.from.address().as_str()) {
             return Err(WriteError::KeyOfAnother);
         }
         Ok(Some(Field {

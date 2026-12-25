@@ -226,3 +226,65 @@ fn what_cannot_be_written_is_said() {
         assert!(matches!(error, Err(Error::Message(MessageError::TooLarge))));
     });
 }
+
+#[test]
+fn appointments_and_contacts_come_out_too() {
+    use maker::outlook::{Repetition, contact, series, with_names};
+    within(60, || async {
+        let mut mara = contact("Mara", "Weber", "mara@example.com");
+        // An address file has no place for the room somebody sits in.
+        mara.props.insert(0x3a19, text("Room 5"));
+        let mut broken = series("Broken", &Repetition::weekly());
+        // Nothing says when it is.
+        broken.props.retain(|id, _| *id < 0x8000);
+        let made = File::new(Layout::Unicode, Coding::Permute).folders([
+            Folder::new(0x500, "Calendar")
+                .class("IPF.Appointment")
+                .messages([series("Weekly", &Repetition::weekly()), broken]),
+            Folder::new(0x501, "Contacts")
+                .class("IPF.Contact")
+                .messages([mara, mail("Offer")]),
+        ]);
+        let bytes = with_names(made).make().bytes;
+        let mut alone = Pst::open(Cursor::new(&bytes), my_mail_pst::Options::default()).unwrap();
+        let mut pst = PstFile::open(file(&bytes), options(READER)).await.unwrap();
+        let (mut kinds, mut lost) = (Vec::new(), 0);
+        for folder in pst.contents().await.unwrap().folders {
+            let listed = pst.list(folder.id, None).await.unwrap();
+            for item in listed.items {
+                let mut expected = Vec::new();
+                let told = alone.write_item(item.id, &mut expected);
+                let mut out = Cursor::new(Vec::new());
+                let written = pst.write_item(item.id, &mut out).await;
+                match (told, written) {
+                    (Ok(told), Ok(written)) => {
+                        assert_eq!((written.kind, written.size), (told.kind, told.size));
+                        assert_eq!((written.kind, &written.losses), (item.kind, &told.losses));
+                        assert!(expected == out.into_inner());
+                        kinds.push(Some(written.kind));
+                        lost += written.losses.len();
+                    }
+                    (
+                        Err(MessageError::NoItem(_)),
+                        Err(Error::Message(MessageError::NoItem(kind))),
+                    ) => {
+                        assert_eq!(kind, ItemKind::Mail);
+                        kinds.push(Some(kind));
+                    }
+                    (
+                        Err(MessageError::Damaged(_)),
+                        Err(Error::Message(MessageError::Damaged(_))),
+                    ) => kinds.push(None),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        let expected = [
+            Some(ItemKind::Calendar),
+            None,
+            Some(ItemKind::Contact),
+            Some(ItemKind::Mail),
+        ];
+        assert_eq!((kinds, lost), (expected.to_vec(), 1));
+    });
+}

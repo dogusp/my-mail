@@ -9,6 +9,8 @@ PickerPopup {
     id: panel
 
     required property var repeat
+    // The month of the last day.
+    required property var untilDay
     readonly property real labelWidth: Theme.scaled(Theme.composeLabelInline * 2)
 
     function show(anchor: Item, fromKeyboard: bool) {
@@ -120,7 +122,7 @@ PickerPopup {
                         const id = panel.repeat.untils[index].id
                         panel.repeat.setEnds(id)
                         if (id === "on") {
-                            panel.repeat.dates.open()
+                            panel.untilDay.open()
                             dayPanel.openUnder(until, until.visualFocus)
                         }
                     }
@@ -134,8 +136,8 @@ PickerPopup {
                     minimumValue: 1
                     maximumValue: panel.repeat.mostTimes
                     stepSize: 1
-                    lessText: "Once less"
-                    moreText: "Once more"
+                    lessText: "Once less often"
+                    moreText: "Once more often"
                     canLess: value > minimumValue
                     canMore: value < maximumValue
                     onStepped: (step) => panel.repeat.setTimes(panel.repeat.times + step)
@@ -184,12 +186,12 @@ PickerPopup {
         contentItem: DatePicker {
             id: month
 
-            dates: panel.repeat.dates
-            onConfirmed: panel.repeat.dates.takeDay()
+            dates: panel.untilDay
+            onConfirmed: panel.untilDay.takeDay()
         }
 
         Connections {
-            target: panel.repeat.dates
+            target: panel.untilDay
 
             function onFinished() {
                 dayPanel.close()

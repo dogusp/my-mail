@@ -612,7 +612,7 @@ async fn another_account_takes_the_mail_with_its_files_and_leaves_nothing() {
     bench
         .until("only the new one is left", async || {
             let mails = bench.graph.mails();
-            mails.len() == 2 && mails[0].is_deleted && mails[1].files.len() == 1
+            mails.len() == 2 && mails[0].is_gone && mails[1].files.len() == 1
         })
         .await;
     assert_eq!(bench.graph.mails()[1].files[0].bytes, b"aaa");
@@ -1166,6 +1166,39 @@ async fn people_of_the_users_mail_are_suggested() {
         suggested(&mut bench, "pri").await.is_empty(),
         "she is there already"
     );
+    bench.stop().await;
+}
+
+/// An event has no draft of a mail behind it.
+#[tokio::test]
+async fn people_are_found_without_a_mail() {
+    let mut bench = Bench::new().await;
+    bench.received("r", "<p>x</p>", &[], |_| {}).await;
+    let mut numbers = 0;
+    let mut found = async |bench: &mut Bench, text: &str, there: &[&str]| {
+        numbers += 1;
+        let asked = numbers;
+        bench.send(WritingCommand::FindPeople {
+            request: asked,
+            text: text.to_owned(),
+            there: there.iter().map(|one| one.parse().unwrap()).collect(),
+        });
+        bench
+            .find(|event| match event {
+                WritingEvent::PeopleFound { request, people } if *request == asked => {
+                    Some(people.clone())
+                }
+                _ => None,
+            })
+            .await
+    };
+    let people = found(&mut bench, "pri", &[]).await;
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].person.label(), "Priya Raman");
+    assert_eq!(people[0].name_marks, [(0, 3)]);
+    let there = found(&mut bench, "pri", &["PRIYA@example.com"]).await;
+    assert!(there.is_empty(), "she is there already");
+    assert!(found(&mut bench, "nobody", &[]).await.is_empty());
     bench.stop().await;
 }
 

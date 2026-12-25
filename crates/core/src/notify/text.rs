@@ -4,9 +4,11 @@
 //! when they are read from the server; what a notification server would read as markup is escaped by
 //! [`super::server`], which knows whether it reads any.
 
-use my_mail_model::{AccountId, MessageId};
+use my_mail_model::{AccountId, Day, MessageId};
 
 use crate::NotificationContent;
+use crate::agenda::Countdown;
+use crate::calendar::Ringing;
 
 /// The most characters of a message's first line.
 const FIRST_LINE: usize = 160;
@@ -143,6 +145,123 @@ pub(super) fn unsent(count: u32) -> Text {
     }
 }
 
+/// What is said of the reminders that are left when more came at once than are told of one by one. It says nothing of any of them, and is
+/// the same whatever notifications may show.
+pub(super) fn more_reminders(count: usize) -> Text {
+    Text {
+        title: if count == 1 {
+            "1 more reminder".to_owned()
+        } else {
+            format!("{count} more reminders")
+        },
+        body: String::new(),
+    }
+}
+
+/// How the desktop writes times and days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Writes {
+    pub(super) twelve_hours: bool,
+    pub(super) month_first: bool,
+}
+
+impl Writes {
+    fn time(self, minute: u16) -> String {
+        let (hour, minute) = (minute / 60 % 24, minute % 60);
+        if !self.twelve_hours {
+            return format!("{hour:02}:{minute:02}");
+        }
+        let half = if hour < 12 { "AM" } else { "PM" };
+        let hour = if hour % 12 == 0 { 12 } else { hour % 12 };
+        format!("{hour}:{minute:02} {half}")
+    }
+
+    fn day(self, day: Day) -> String {
+        const MONTHS: [&str; 12] = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        let (_, month, date) = day.date();
+        let month = MONTHS.get(usize::from(month).saturating_sub(1)).copied();
+        let month = month.unwrap_or_default();
+        if self.month_first {
+            format!("{month} {date}")
+        } else {
+            format!("{date} {month}")
+        }
+    }
+}
+
+/// What is said of an event the user is reminded of. Whoever wants nobody to read a subject on their screen wants the same of a title: then
+/// it only says that something is to come.
+pub(super) fn reminder(event: &Ringing, content: NotificationContent, writes: Writes) -> Text {
+    if content != NotificationContent::Everything {
+        let title = match event.countdown {
+            Some(Countdown::StartsIn(1)) => "An event starts in 1 minute".to_owned(),
+            Some(Countdown::StartsIn(minutes)) => format!("An event starts in {minutes} minutes"),
+            Some(Countdown::EndsIn(_) | Countdown::EndsAt | Countdown::Over) => {
+                "An event has started".to_owned()
+            }
+            Some(Countdown::StartsAt) | None => "Reminder of an event".to_owned(),
+        };
+        return Text {
+            title,
+            body: "Open my-mail to see it".to_owned(),
+        };
+    }
+    let title = if event.title.is_empty() {
+        "(No title)".to_owned()
+    } else {
+        event.title.clone()
+    };
+    let day = match event.days_ahead {
+        ..=0 => None,
+        1 => Some("Tomorrow".to_owned()),
+        _ => Some(writes.day(event.day)),
+    };
+    let has_begun = matches!(
+        event.countdown,
+        Some(Countdown::EndsIn(_) | Countdown::EndsAt | Countdown::Over)
+    );
+    let time = match event.minutes {
+        None => "All day".to_owned(),
+        Some((_, until)) if has_begun => format!("Now, until {}", writes.time(until)),
+        Some((from, until)) if from == until => writes.time(from),
+        Some((from, until)) => format!("{}–{}", writes.time(from), writes.time(until)),
+    };
+    let when = match (day, event.minutes) {
+        (None, _) => time,
+        (Some(day), None) => format!("{day} · {time}"),
+        (Some(day), Some(_)) => format!("{day} {time}"),
+    };
+    let soon = match event.countdown {
+        Some(Countdown::StartsIn(minutes)) => Some(format!("in {minutes} min")),
+        _ => None,
+    };
+    let is_online = event.is_online || event.place.online.is_some();
+    let place = match (event.place.room.as_str(), is_online) {
+        ("", false) => None,
+        ("", true) => Some("Online".to_owned()),
+        (room, false) => Some(room.to_owned()),
+        (room, true) => Some(format!("{room} and online")),
+    };
+    let parts: Vec<String> = [Some(when), soon, place].into_iter().flatten().collect();
+    Text {
+        title,
+        body: parts.join(" · "),
+    }
+}
+
 /// The same text for a server that reads markup in it.
 #[cfg(any(not(any(windows, target_os = "macos")), test))] // Only that server reads markup.
 pub(super) fn escape_markup(text: &str) -> String {
@@ -163,6 +282,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::agenda::Place;
+    use crate::calendar::Key;
 
     fn accounts() -> [(AccountId, String); 2] {
         [
@@ -270,6 +391,100 @@ mod tests {
         assert_eq!(unsent(1).title, "A message couldn't be sent");
         assert_eq!(unsent(1).body, "It is safe in the Outbox.");
         assert_eq!(unsent(3).title, "3 messages couldn't be sent");
+    }
+
+    #[test]
+    fn how_many_reminders_are_left() {
+        for (count, title) in [(1, "1 more reminder"), (5, "5 more reminders")] {
+            let text = more_reminders(count);
+            assert_eq!((text.title.as_str(), text.body.as_str()), (title, ""));
+        }
+    }
+
+    fn stand_up(countdown: Option<Countdown>) -> Ringing {
+        Ringing {
+            key: Key::Draft(1),
+            title: "Platform stand-up".to_owned(),
+            place: Place::default(),
+            is_online: true,
+            can_join: true,
+            day: Day::new(2026, 12, 18).unwrap(),
+            days_ahead: 0,
+            minutes: Some((600, 615)),
+            countdown,
+        }
+    }
+
+    #[test]
+    fn a_reminder_says_when_and_where() {
+        let says = |event: &Ringing| {
+            let text = reminder(event, NotificationContent::Everything, Writes::default());
+            assert_eq!(text.title, "Platform stand-up");
+            text.body
+        };
+        let soon = stand_up(Some(Countdown::StartsIn(15)));
+        assert_eq!(says(&soon), "10:00–10:15 · in 15 min · Online");
+        let mut room = stand_up(Some(Countdown::StartsAt));
+        "Room 4".clone_into(&mut room.place.room);
+        assert_eq!(says(&room), "10:00–10:15 · Room 4 and online");
+        (room.is_online, room.days_ahead) = (false, 1);
+        assert_eq!(says(&room), "Tomorrow 10:00–10:15 · Room 4");
+        room.place.room.clear();
+        (room.days_ahead, room.minutes) = (7, Some((600, 600)));
+        assert_eq!(says(&room), "18 December 10:00");
+        let begun = stand_up(Some(Countdown::EndsIn(9)));
+        assert_eq!(says(&begun), "Now, until 10:15 · Online");
+        let mut whole = stand_up(None);
+        (whole.is_online, whole.minutes) = (false, None);
+        assert_eq!(says(&whole), "All day");
+        whole.days_ahead = 1;
+        assert_eq!(says(&whole), "Tomorrow · All day");
+        whole.title.clear();
+        let text = reminder(&whole, NotificationContent::Everything, Writes::default());
+        assert_eq!(text.title, "(No title)");
+        assert!(!format!("{soon:?}").contains("stand-up"));
+    }
+
+    #[test]
+    fn a_reminder_is_written_as_the_desktop_writes() {
+        let american = Writes {
+            twelve_hours: true,
+            month_first: true,
+        };
+        let mut event = stand_up(Some(Countdown::StartsAt));
+        (event.days_ahead, event.is_online) = (7, false);
+        for (minutes, body) in [
+            ((600, 615), "December 18 10:00 AM–10:15 AM"),
+            ((0, 720), "December 18 12:00 AM–12:00 PM"),
+            ((780, 0), "December 18 1:00 PM–12:00 AM"),
+        ] {
+            event.minutes = Some(minutes);
+            let text = reminder(&event, NotificationContent::Everything, american);
+            assert_eq!(text.body, body);
+        }
+    }
+
+    #[test]
+    fn a_shared_screen_shows_no_title() {
+        for content in [
+            NotificationContent::SenderOnly,
+            NotificationContent::NewMailOnly,
+        ] {
+            for (countdown, title) in [
+                (
+                    Some(Countdown::StartsIn(15)),
+                    "An event starts in 15 minutes",
+                ),
+                (Some(Countdown::StartsIn(1)), "An event starts in 1 minute"),
+                (Some(Countdown::StartsAt), "Reminder of an event"),
+                (Some(Countdown::EndsAt), "An event has started"),
+                (None, "Reminder of an event"),
+            ] {
+                let text = reminder(&stand_up(countdown), content, Writes::default());
+                assert_eq!(text.title, title);
+                assert_eq!(text.body, "Open my-mail to see it");
+            }
+        }
     }
 
     proptest! {

@@ -1,13 +1,15 @@
 //! What the message list shows: which messages, filtered and sorted how, grouped or not
 //! (DESIGN §3.1, "Message list"). The store answers a [`ListView`] in windows of rows.
 
-use crate::{Classification, ConversationId, FolderId};
+use crate::{Classification, ConversationId, FolderId, LabelId};
 
 /// Where the list's messages come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ListScope {
     /// One folder.
     Folder(FolderId),
+    /// One label of an account (or category of its list): the messages that have it, in any folder but the bin and Spam, as at Gmail.
+    Label(LabelId),
     /// The favourite "All inboxes": the Inbox of every account that is not being removed.
     AllInboxes,
     /// The favourite "Flagged": every flagged message of every account that is not being
@@ -61,12 +63,40 @@ pub enum Grouping {
     Messages,
 }
 
-/// A conversation as a list shows it: its messages in one folder. It names the conversation
+/// What a list shows a conversation of: in a folder only its messages there, under a label those that have it, whichever folder each is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ConversationPlace {
+    /// Its messages in this folder.
+    Folder(FolderId),
+    /// Its messages with this label.
+    Label(LabelId),
+}
+
+impl From<FolderId> for ConversationPlace {
+    fn from(folder: FolderId) -> Self {
+        Self::Folder(folder)
+    }
+}
+
+impl ListScope {
+    /// Where the conversation of a row of this list is whose message is in `folder`.
+    #[must_use]
+    pub const fn place(self, folder: FolderId) -> ConversationPlace {
+        match self {
+            Self::Label(label) => ConversationPlace::Label(label),
+            Self::Folder(_) | Self::AllInboxes | Self::Flagged | Self::Drafts => {
+                ConversationPlace::Folder(folder)
+            }
+        }
+    }
+}
+
+/// A conversation as a list shows it: its messages in one folder, or with one label. It names the conversation
 /// however its messages come and go, while the message its row shows is always the newest one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ConversationKey {
-    /// The folder the messages are in.
-    pub folder: FolderId,
+    /// Which of its messages.
+    pub place: ConversationPlace,
     /// The conversation.
     pub conversation: ConversationId,
 }
@@ -112,7 +142,10 @@ impl ListView {
     pub fn groups_conversations(&self) -> bool {
         self.grouping == Grouping::Conversations
             && self.sort == SortBy::Date
-            && matches!(self.scope, ListScope::Folder(_) | ListScope::AllInboxes)
+            && matches!(
+                self.scope,
+                ListScope::Folder(_) | ListScope::Label(_) | ListScope::AllInboxes
+            )
     }
 }
 

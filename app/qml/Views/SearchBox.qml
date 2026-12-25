@@ -9,6 +9,7 @@ import MyMail
 // last key, or at once with Enter; what it means is decided there.
 //
 // Keys: Down goes to the results; Esc closes the search and gives the keyboard back (`backRequested`); in the
+// company's directory Enter asks it (`search.asks`, `search.ask`); in the
 // recent searches Up and Down move the mark, Enter searches again and Delete removes one. The focus
 // stays in the field all the while.
 FocusScope {
@@ -47,6 +48,12 @@ FocusScope {
         debounce.stop()
         if (field.text !== search.text)
             search.setText(field.text)
+    }
+
+    // Another place has another search: the field says what that one looks for.
+    onSearchChanged: {
+        debounce.stop()
+        field.text = search.text
     }
 
     function close() {
@@ -142,7 +149,10 @@ FocusScope {
                 if (box.search.active)
                     box.resultsRequested()
             }
-            else if (enter && (debounce.running || field.text !== box.search.text))
+            else if (enter && (box.search.asks ?? false)) {
+                box.send()
+                box.search.ask(field.text)
+            } else if (enter && (debounce.running || field.text !== box.search.text))
                 box.send()
             else if (enter && box.search.active)
                 box.resultsRequested()

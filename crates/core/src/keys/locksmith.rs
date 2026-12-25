@@ -18,28 +18,38 @@
 //! what is looked at must not wait behind a draft.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use my_mail_auth::Ask;
 use my_mail_cms_envelope::{Identity, Purposes};
 use my_mail_confine::Secret;
+use my_mail_key_lookup::{KeyLookup, Offer, Over, Place, Problem, Publication, Search, offers};
 use my_mail_layers::{Own, OwnKeys, OwnPgpKey, Unlock, Unlocked};
-use my_mail_seal::facts::{Address, PgpKey};
+use my_mail_model::DisplayName;
+use my_mail_seal::facts::{Address, PgpKey, WhyWithdrawn};
 use my_mail_seal::own::{
     BACKUP_WORDS, KeyFile, OwnKey as MadeKey, Stored, new_passphrase, usual_end,
 };
 use my_mail_seal::pgp::{Fingerprint, PublicKeys, Refused, SecretKey, Subkey};
 use my_mail_seal::protocol::{LeftOut as NotTaken, Locked, Why};
+use my_mail_seal::verdict::{Sender, Verdict};
 use my_mail_seal::{Error, Seals};
 use my_mail_store::{
-    AskPassphrase, KeyAddress, KeyEntryId, KeyForm, KeyKind, KeyName, KeyPart, KeyRef, KeyStore,
-    OwnKeyId, StoreError,
+    AskPassphrase, CompanyId, KeyAddress, KeyEntryId, KeyForm, KeyKind, KeyName, KeyPart, KeyRef,
+    KeyStore, OwnKeyId, StoreError,
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
+use my_mail_trust::{Judge, Kept as Looked, Roots};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
 use super::entries::{Entries, NoStore};
-use super::workshop::{Fault, Forged, InFile, KeyFacts, LeftOut, Taken, Workshop};
+use super::workshop::{
+    Authority, Fault, Forged, Found, FoundKey, InFile, KeyFacts, KeyOver, KeyPlace, LeftOut,
+    PlaceTrouble, PublicFacts, Taken, Whose, Workshop,
+};
 use crate::accounts::ports::Vault;
 
 /// "After 15 minutes".
@@ -205,7 +215,7 @@ impl<V: Vault, W: Workshop> Locksmith<V, W> {
     }
 
     /// The helper, once there is room for one more.
-    pub(super) async fn bench(&self, whose: For) -> Bench<'_, W> {
+    pub(crate) async fn bench(&self, whose: For) -> Bench<'_, W> {
         let line = match whose {
             For::Eyes => &self.eyes,
             For::Later => &self.later,
@@ -334,7 +344,6 @@ impl<V: Vault, W: Workshop> Locksmith<V, W> {
 }
 
 /// For reading.
-#[cfg_attr(not(test), expect(dead_code, reason = "reading uses it next"))]
 impl<V: Vault, W: Workshop> Locksmith<V, W> {
     /// What our own keys are, for a [`Reader`](my_mail_layers::Reader). Damaged ones and those with another kind of name aren't in it.
     pub(crate) async fn own_keys(&self) -> Result<OwnKeys, StoreError> {
@@ -369,10 +378,11 @@ impl<V: Vault, W: Workshop> Locksmith<V, W> {
         Opener {
             smith: self,
             why: Mutex::new(None),
+            given: Mutex::new(None),
         }
     }
 
-    async fn unlocked(&self, own: &Own) -> Result<Locked, NoKey> {
+    async fn unlocked(&self, own: &Own) -> Result<(KeyRef, Locked), NoKey> {
         let wanted = match own {
             Own::Pgp(name) => KeyName::new(name.bytes()).map(KeyRef::openpgp),
             Own::Smime(certificate) => certificate_ref(certificate),
@@ -388,12 +398,11 @@ impl<V: Vault, W: Workshop> Locksmith<V, W> {
             key: stored.form.sealed.into(),
             passphrase,
         };
-        Ok(locked)
+        Ok((key.key, locked))
     }
 }
 
 /// Why a message's key wasn't given out.
-#[cfg_attr(not(test), expect(dead_code, reason = "reading uses it next"))]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NoKey {
     #[error(transparent)]
@@ -406,26 +415,33 @@ pub(crate) enum NoKey {
 
 /// Gives the private keys for opening one message, and remembers why it didn't: [`Unlocked`] can't say whether a store is locked or
 /// has nothing, and the user is told which.
-#[cfg_attr(not(test), expect(dead_code, reason = "reading uses it next"))]
 pub(crate) struct Opener<'a, V, W> {
     smith: &'a Locksmith<V, W>,
     why: Mutex<Option<NoKey>>,
+    given: Mutex<Option<KeyRef>>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "reading uses it next"))]
 impl<V, W> Opener<'_, V, W> {
-    /// Why the last key wasn't given, if it was asked for in vain.
-    pub(crate) fn why(self) -> Option<NoKey> {
-        self.why
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Why the last key wasn't given, if it was asked for in vain. It says so once.
+    pub(crate) fn why(&self) -> Option<NoKey> {
+        let mut why = self.why.lock().unwrap_or_else(PoisonError::into_inner);
+        why.take()
+    }
+
+    /// The key that was given last.
+    pub(crate) fn given(&self) -> Option<KeyRef> {
+        let given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        given.clone()
     }
 }
 
 impl<V: Vault, W: Workshop> Unlock for Opener<'_, V, W> {
     async fn unlock(&self, key: &Own) -> Unlocked {
         match self.smith.unlocked(key).await {
-            Ok(locked) => Unlocked::Key(locked),
+            Ok((which, locked)) => {
+                *self.given.lock().unwrap_or_else(PoisonError::into_inner) = Some(which);
+                Unlocked::Key(locked)
+            }
             Err(why) => {
                 let unlocked = match why {
                     NoKey::Passphrase(NoPassphrase::Ask) => Unlocked::Ask,
@@ -439,7 +455,7 @@ impl<V: Vault, W: Workshop> Unlock for Opener<'_, V, W> {
 }
 
 /// The helper with a place in the line.
-pub(super) struct Bench<'a, W> {
+pub(crate) struct Bench<'a, W> {
     work: &'a W,
     _place: Option<SemaphorePermit<'a>>,
 }
@@ -464,7 +480,7 @@ pub(crate) fn fingerprint(name: &KeyName) -> Option<Fingerprint> {
     four.or_else(|_| bytes.try_into().map(Fingerprint::V6)).ok()
 }
 
-fn subkey(part: &KeyPart) -> Option<Subkey> {
+pub(crate) fn subkey(part: &KeyPart) -> Option<Subkey> {
     Some(Subkey {
         name: fingerprint(&part.name)?,
         algorithm: part.algorithm,
@@ -503,16 +519,77 @@ pub(super) fn read_file(file: &Secret) -> Result<Vec<InFile>, Fault> {
 }
 
 /// The program `my-mail-seal`, installed with my-mail.
-pub(crate) struct Helper(Seals);
+pub(crate) struct Helper {
+    seals: Seals,
+    /// The way to the servers for keys, made when it is first needed.
+    lookup: OnceCell<KeyLookup>,
+    /// Who is trusted to vouch for others, for the companies the user trusts himself.
+    roots: Mutex<Option<Trusting>>,
+}
+
+/// The certificates of the user's own companies, and whoever is trusted with them.
+type Trusting = (Vec<Vec<u8>>, Arc<Roots>);
 
 impl Helper {
+    fn with(seals: Seals) -> Self {
+        Self {
+            seals,
+            lookup: OnceCell::new(),
+            roots: Mutex::default(),
+        }
+    }
+
+    /// Whoever is trusted for mail, with these companies of the user's own. Read again only when they are others.
+    pub(crate) async fn roots(&self, companies: Vec<Vec<u8>>) -> Arc<Roots> {
+        let known = |companies: &[Vec<u8>]| {
+            let roots = self.roots.lock().unwrap_or_else(PoisonError::into_inner);
+            let known = roots.as_ref().filter(|(of, _)| of == companies);
+            known.map(|(_, roots)| Arc::clone(roots))
+        };
+        if let Some(roots) = known(&companies) {
+            return roots;
+        }
+        let roots = Arc::new(Roots::load(companies.clone()).await);
+        *self.roots.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((companies, Arc::clone(&roots)));
+        roots
+    }
+
+    /// Makes the way to the servers: it reads the system's certificates, so not on a thread of the runtime.
+    async fn lookup(&self) -> Result<&KeyLookup, Fault> {
+        let make = async || {
+            let made = tokio::task::spawn_blocking(KeyLookup::new).await;
+            match made {
+                Ok(Ok(lookup)) => Ok(lookup),
+                Ok(Err(error)) => Err(Fault::NotHere(error.to_string())),
+                Err(_) => Err(Fault::Broken),
+            }
+        };
+        self.lookup.get_or_try_init(make).await
+    }
+
+    /// What judges certificates and opens messages, with what is known now.
+    pub(crate) fn judge<'a>(&'a self, roots: &'a Roots, kept: &'a Looked, now: i64) -> Judge<'a> {
+        Judge {
+            seals: &self.seals,
+            roots,
+            kept,
+            now,
+        }
+    }
+
+    /// The helper itself, for encrypting and signing.
+    pub(crate) const fn seals(&self) -> &Seals {
+        &self.seals
+    }
+
     pub(crate) fn installed() -> Self {
-        Self(Seals::installed())
+        Self::with(Seals::installed())
     }
 
     #[cfg(all(test, feature = "real-helper"))]
     pub(crate) fn at(program: &str) -> Self {
-        Self(Seals::at(program))
+        Self::with(Seals::at(program))
     }
 }
 
@@ -567,7 +644,11 @@ fn facts_of_pgp(key: &PgpKey, missing: &[Subkey]) -> KeyFacts {
     KeyFacts {
         kind: KeyKind::OpenPgp,
         fingerprint: key.name.to_string(),
-        names: key.names.clone(),
+        names: key
+            .names
+            .iter()
+            .map(|name| DisplayName::new(name))
+            .collect(),
         addresses: addresses.collect(),
         issuer: None,
         made: key.made,
@@ -581,7 +662,14 @@ fn facts_of_pgp(key: &PgpKey, missing: &[Subkey]) -> KeyFacts {
     }
 }
 
-fn facts_of_certificate(certificate: &[u8], now: SystemTime) -> Result<KeyFacts, Fault> {
+/// Whether this is the number of a kind and nothing else: it is shown, and it comes out of a file.
+pub(crate) fn is_kind(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text.bytes().all(|one| one.is_ascii_digit() || one == b'.')
+}
+
+pub(crate) fn facts_of_certificate(certificate: &[u8], now: SystemTime) -> Result<KeyFacts, Fault> {
     let identity = Identity::of_certificate(certificate).map_err(|_| Fault::BadFile)?;
     let purposes = Purposes::of_certificate(certificate).map_err(|_| Fault::BadFile)?;
     let now = seconds(now);
@@ -591,8 +679,8 @@ fn facts_of_certificate(certificate: &[u8], now: SystemTime) -> Result<KeyFacts,
         kind: KeyKind::Smime,
         fingerprint: String::new(),
         addresses: addresses.collect(),
-        issuer: Some(identity.issuer),
-        names: vec![identity.name],
+        issuer: Some(DisplayName::new(&identity.issuer)),
+        names: vec![DisplayName::new(&identity.name)],
         made: identity.from,
         until: Some(identity.until),
         said: Some(identity.from),
@@ -642,6 +730,14 @@ fn locked(form: &KeyForm, passphrase: &Secret) -> Locked {
 }
 
 /// That the words for a backup are long enough. The helper refuses short ones too, in words that could mean anything.
+/// Whether a passphrase that is chosen is good enough.
+pub(super) fn look_at_words(words: &str, names: &[String]) -> Result<(), Fault> {
+    if words.chars().count() < BACKUP_WORDS {
+        return Err(Fault::TooShort);
+    }
+    my_mail_seal::passphrase::check(words, names).map_err(Fault::Easy)
+}
+
 fn check_words(words: &Secret) -> Result<(), Fault> {
     let text = std::str::from_utf8(words).unwrap_or_default();
     if text.chars().count() < BACKUP_WORDS {
@@ -653,7 +749,7 @@ fn check_words(words: &Secret) -> Result<(), Fault> {
 impl Workshop for Helper {
     async fn probe(&self) -> Result<(), Fault> {
         // It starts, is locked in, and has nothing to look at.
-        self.0
+        self.seals
             .look_at(&PublicKeys::default(), SystemTime::now())
             .await?;
         Ok(())
@@ -667,7 +763,10 @@ impl Workshop for Helper {
         now: SystemTime,
     ) -> Result<Forged, Fault> {
         let until = usual_end(now);
-        let made = self.0.make_pgp(name, address, passphrase, until, now).await;
+        let made = self
+            .seals
+            .make_pgp(name, address, passphrase, until, now)
+            .await;
         forged(&made?)
     }
 
@@ -680,7 +779,7 @@ impl Workshop for Helper {
     ) -> Result<Taken, Fault> {
         match item {
             InFile::Pgp(key) => {
-                let made = match self.0.take_pgp(key, words, passphrase, now).await {
+                let made = match self.seals.take_pgp(key, words, passphrase, now).await {
                     Err(Error::Cannot(Why::Unusable)) => {
                         return Err(Fault::Unusable(key.kinds()));
                     }
@@ -693,7 +792,7 @@ impl Workshop for Helper {
                 })
             }
             InFile::Smime(file) => {
-                let taken = match self.0.take_smime(file, words, passphrase).await {
+                let taken = match self.seals.take_smime(file, words, passphrase).await {
                     Err(Error::Cannot(Why::NoKey)) => return Err(Fault::OnlyPublic),
                     taken => taken?,
                 };
@@ -712,8 +811,8 @@ impl Workshop for Helper {
                 }
                 let left_out = taken.left_out.into_iter().map(|one| match one {
                     NotTaken::NoCertificate => LeftOut::NoCertificate,
-                    NotTaken::Kind(kind) => LeftOut::Kind(kind),
-                    NotTaken::Damaged => LeftOut::Damaged,
+                    NotTaken::Kind(kind) if is_kind(&kind) => LeftOut::Kind(kind),
+                    NotTaken::Kind(_) | NotTaken::Damaged => LeftOut::Damaged,
                 });
                 Ok(Taken {
                     keys,
@@ -733,7 +832,7 @@ impl Workshop for Helper {
             return facts_of_certificate(&form.public, now);
         }
         let public = PublicKeys::read(&form.public).map_err(|_| Fault::BadFile)?;
-        let looked = self.0.look_at(&public, now).await?.into_iter().next();
+        let looked = self.seals.look_at(&public, now).await?.into_iter().next();
         let key = looked.flatten().ok_or(Fault::BadFile)?;
         let missing = form.parts.iter().filter(|part| part.is_missing);
         let missing: Vec<_> = missing.filter_map(subkey).collect();
@@ -756,10 +855,10 @@ impl Workshop for Helper {
     ) -> Result<KeyFacts, Fault> {
         let own = locked(form, passphrase);
         if kind == KeyKind::Smime {
-            self.0.try_smime(own, &form.public).await?;
+            self.seals.try_smime(own, &form.public).await?;
             return facts_of_certificate(&form.public, now);
         }
-        let looked = self.0.look_at_own(own, now).await?;
+        let looked = self.seals.look_at_own(own, now).await?;
         Ok(facts_of_pgp(&looked.key, &looked.missing))
     }
 
@@ -773,14 +872,18 @@ impl Workshop for Helper {
     ) -> Result<KeyForm, Fault> {
         if kind == KeyKind::Smime {
             let own = locked(form, passphrase);
-            let sealed = self.0.lock_smime(own, &form.public, new).await?.to_vec();
+            let sealed = self
+                .seals
+                .lock_smime(own, &form.public, new)
+                .await?
+                .to_vec();
             return Ok(KeyForm {
                 sealed,
                 ..form.clone()
             });
         }
         let row = Row::read(form)?;
-        let made = self.0.lock_pgp(row.with(passphrase), new, now).await?;
+        let made = self.seals.lock_pgp(row.with(passphrase), new, now).await?;
         Ok(forged(&made)?.form)
     }
 
@@ -792,7 +895,7 @@ impl Workshop for Helper {
     ) -> Result<Forged, Fault> {
         let row = Row::read(form)?;
         let own = row.with(passphrase);
-        forged(&self.0.renew_pgp(own, usual_end(now), now).await?)
+        forged(&self.seals.renew_pgp(own, usual_end(now), now).await?)
     }
 
     async fn back_up(
@@ -806,11 +909,14 @@ impl Workshop for Helper {
         check_words(words)?;
         if kind == KeyKind::Smime {
             let (own, above) = (locked(form, passphrase), form.above.clone());
-            let file = self.0.back_up_smime(own, &form.public, above, words);
+            let file = self.seals.back_up_smime(own, &form.public, above, words);
             return Ok(file.await?);
         }
         let row = Row::read(form)?;
-        Ok(self.0.back_up_pgp(row.with(passphrase), words, now).await?)
+        Ok(self
+            .seals
+            .back_up_pgp(row.with(passphrase), words, now)
+            .await?)
     }
 
     async fn check_backup(
@@ -822,12 +928,364 @@ impl Workshop for Helper {
         now: SystemTime,
     ) -> Result<(), Fault> {
         if kind == KeyKind::Smime {
-            let checked = self.0.check_backup_smime(file, words, &form.public);
+            let checked = self.seals.check_backup_smime(file, words, &form.public);
             return Ok(checked.await?);
         }
         let row = Row::read(form)?;
         // It is compared with the public half; the passphrase in here isn't the one it is opened with.
         let own = row.with(words);
-        Ok(self.0.check_backup_pgp(file, words, own, now).await?)
+        Ok(self.seals.check_backup_pgp(file, words, own, now).await?)
     }
+
+    async fn find(&self, address: &str, now: SystemTime) -> Result<Found, Fault> {
+        let lookup = self.lookup().await?;
+        let search = lookup.find(&self.seals, address, now).await?;
+        Ok(found(search, None, now))
+    }
+
+    async fn read_public(
+        &self,
+        file: &[u8],
+        address: &str,
+        now: SystemTime,
+    ) -> Result<Found, Fault> {
+        let read = Address::read(address).ok_or(Fault::BadFile)?;
+        if let Ok(keys) = PublicKeys::read(file) {
+            // The place is the file, whatever is said here.
+            let search = offers(&self.seals, &keys, &read, Place::Mail, now).await?;
+            return Ok(found(search, Some(KeyPlace::File), now));
+        }
+        certificates_for(file, &read, now)
+    }
+
+    async fn whose(&self, file: &[u8], now: SystemTime) -> Result<Whose, Fault> {
+        if let Ok(keys) = PublicKeys::read(file) {
+            let looked = self.seals.look_at(&keys, now).await?;
+            let addresses = looked.iter().flatten().flat_map(|key| &key.addresses);
+            let mut people: Vec<_> = addresses.filter_map(|one| key_address(one)).collect();
+            people.sort();
+            people.dedup();
+            return Ok(Whose {
+                people,
+                ..Whose::default()
+            });
+        }
+        whose_certificates(file, now)
+    }
+
+    async fn look_at_all(
+        &self,
+        keys: &[(KeyKind, &[u8])],
+        now: SystemTime,
+    ) -> Result<Vec<Option<PublicFacts>>, Fault> {
+        let read = |(kind, public): &(KeyKind, &[u8])| match kind {
+            KeyKind::OpenPgp => PublicKeys::read(public).ok(),
+            KeyKind::Smime => None,
+        };
+        let read: Vec<Option<PublicKeys>> = keys.iter().map(read).collect();
+        // One each, or what comes back couldn't be told apart.
+        let is_one = |keys: &&PublicKeys| keys.all().len() == 1;
+        let all = PublicKeys::together(read.iter().flatten().filter(is_one));
+        let looked = if all.all().is_empty() {
+            Vec::new()
+        } else {
+            self.seals.look_at(&all, now).await?
+        };
+        let mut looked = looked.into_iter();
+        let facts = keys.iter().zip(&read).map(|((kind, public), read)| {
+            if *kind == KeyKind::Smime {
+                return public_facts_of_certificate(public, now);
+            }
+            read.as_ref().filter(is_one)?;
+            let key = looked.next().flatten()?;
+            Some(public_facts_of_pgp(&key, now))
+        });
+        Ok(facts.collect())
+    }
+
+    async fn voucher(
+        &self,
+        certificate: &[u8],
+        above: &[Vec<u8>],
+        companies: Vec<Vec<u8>>,
+        address: &str,
+        now: SystemTime,
+    ) -> Result<Option<DisplayName>, Fault> {
+        let Some(address) = Address::read(address) else {
+            return Ok(None);
+        };
+        let judge = Judge {
+            seals: &self.seals,
+            roots: &*self.roots(companies).await,
+            kept: &Looked::default(),
+            now: seconds(now),
+        };
+        let judged = judge.reader(certificate, above).await?;
+        // Without anything the user said of it: whoever is trusted says it, or nobody.
+        let verdict = judged.verdict(&[], &Sender::new(address, None));
+        let is_vouched = matches!(verdict, Verdict::InOrder(_) | Verdict::NotChecked(_));
+        Ok(is_vouched.then(|| DisplayName::new(&judged.issuer())))
+    }
+
+    fn public_file(&self, kind: KeyKind, public: &[u8]) -> Result<Vec<u8>, Fault> {
+        match kind {
+            KeyKind::OpenPgp => {
+                let keys = PublicKeys::read(public).map_err(|_| Fault::BadFile)?;
+                Ok(keys.to_text())
+            }
+            KeyKind::Smime => Ok(pem(public)),
+        }
+    }
+
+    fn merged(&self, kind: KeyKind, here: &[u8], found: &[u8]) -> Result<Vec<u8>, Fault> {
+        if kind == KeyKind::Smime {
+            // A certificate is what it is.
+            return Ok(found.to_vec());
+        }
+        let read = |bytes| PublicKeys::read(bytes).map_err(|_| Fault::BadFile);
+        let whole = read(here)?.merged(&read(found)?).ok_or(Fault::TooLarge)?;
+        Ok(whole.all().concat())
+    }
+
+    async fn publish(
+        &self,
+        form: &KeyForm,
+        address: &str,
+        now: SystemTime,
+    ) -> Result<Result<bool, PlaceTrouble>, Fault> {
+        let public = PublicKeys::read(&form.public).map_err(|_| Fault::BadFile)?;
+        let looked = self.seals.look_at(&public, now).await?;
+        let Some(own) = looked.into_iter().flatten().next() else {
+            return Err(Fault::BadFile);
+        };
+        let lookup = self.lookup().await?;
+        let told = lookup.publish(address, &public, &own).await;
+        Ok(told
+            .map(|told| told == Publication::Asked)
+            .map_err(trouble_of))
+    }
+}
+
+/// Letters and digits as people compare them.
+pub(super) fn digits(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let two = |byte: &u8| [byte >> 4, byte & 15].map(|half| char::from(DIGITS[usize::from(half)]));
+    bytes.iter().flat_map(two).collect()
+}
+
+/// A certificate as a text, in lines of 64 (RFC 7468).
+pub(super) fn pem(certificate: &[u8]) -> Vec<u8> {
+    let text = STANDARD.encode(certificate);
+    let mut file = String::from("-----BEGIN CERTIFICATE-----\n");
+    for (at, letter) in text.chars().enumerate() {
+        if at > 0 && at % 64 == 0 {
+            file.push('\n');
+        }
+        file.push(letter);
+    }
+    file.push_str("\n-----END CERTIFICATE-----\n");
+    file.into_bytes()
+}
+
+/// Whom a certificate names. Only made safe to show.
+pub(super) fn name_of(certificate: &[u8]) -> DisplayName {
+    let identity = Identity::of_certificate(certificate);
+    DisplayName::new(&identity.map_or_else(|_| String::new(), |one| one.name))
+}
+
+/// The last second a certificate is valid.
+pub(super) fn end_of(certificate: &[u8]) -> Option<i64> {
+    let identity = Identity::of_certificate(certificate).ok()?;
+    Some(identity.until)
+}
+
+/// The name in front of the address, in a name of a key: `Mara Vogel <mara@example.org>`. `None` if it has no address.
+pub(super) fn name_and_address(name: &str) -> Option<(DisplayName, KeyAddress)> {
+    let (before, address) = match name.trim().strip_suffix('>') {
+        Some(name) => name.rsplit_once('<')?,
+        None => ("", name),
+    };
+    let before = before.trim();
+    let quoted = before
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'));
+    let name = DisplayName::new(quoted.unwrap_or(before));
+    Some((name, key_address(address.trim())?))
+}
+
+fn public_facts_of_pgp(key: &PgpKey, now: SystemTime) -> PublicFacts {
+    let names = key.names.iter().filter_map(|name| name_and_address(name));
+    PublicFacts {
+        names: names.collect(),
+        until: key.encrypts_until,
+        over: my_mail_key_lookup::over(key, now).map(over_of),
+    }
+}
+
+/// Why nothing can be encrypted for this certificate, from what it says itself.
+fn over_of_certificate(facts: &KeyFacts, now: SystemTime) -> Option<KeyOver> {
+    match facts.until {
+        _ if facts.encrypts => None,
+        Some(until) if until < seconds(now) => Some(KeyOver::Ended(until)),
+        _ => Some(KeyOver::NotForMail),
+    }
+}
+
+fn public_facts_of_certificate(certificate: &[u8], now: SystemTime) -> Option<PublicFacts> {
+    let facts = facts_of_certificate(certificate, now).ok()?;
+    let name = facts.names.first().cloned();
+    let name = name.unwrap_or_else(|| DisplayName::new(""));
+    Some(PublicFacts {
+        over: over_of_certificate(&facts, now),
+        until: facts.until,
+        names: facts
+            .addresses
+            .into_iter()
+            .map(|one| (name.clone(), one))
+            .collect(),
+    })
+}
+
+/// Whom the certificates of a file are for, and those of them that can vouch for others.
+pub(super) fn whose_certificates(file: &[u8], now: SystemTime) -> Result<Whose, Fault> {
+    let all = my_mail_trust::certificates(file);
+    if all.is_empty() {
+        return Err(Fault::BadFile);
+    }
+    let read = |one: &Vec<u8>| {
+        let identity = Identity::of_certificate(one).ok()?;
+        Some((identity, Purposes::of_certificate(one).ok()?))
+    };
+    let read: Vec<_> = all.iter().map(read).collect();
+    let (mut people, mut authorities) = (Vec::new(), Vec::new());
+    for (certificate, one) in all.iter().zip(&read) {
+        let Some((identity, purposes)) = one else {
+            continue;
+        };
+        if !purposes.vouches_for_others() {
+            let addresses = identity.addresses.iter();
+            people.extend(addresses.filter_map(|one| key_address(one)));
+            continue;
+        }
+        // Whoever made it vouches for it, and is asked about instead.
+        let made_it = |other: &(Identity, Purposes)| {
+            other.1.vouches_for_others()
+                && other.0.name == identity.issuer
+                && other.0.key != identity.key
+        };
+        if read.iter().flatten().any(made_it) {
+            continue;
+        }
+        let id: CompanyId = Sha256::digest(certificate).into();
+        let is_over = identity.until < seconds(now);
+        authorities.push(Authority {
+            id,
+            certificate: certificate.clone(),
+            name: DisplayName::new(&identity.name),
+            groups: digits(&id),
+            over: is_over.then_some(KeyOver::Ended(identity.until)),
+        });
+    }
+    people.sort();
+    people.dedup();
+    Ok(Whose {
+        people,
+        authorities,
+        are_certificates: true,
+    })
+}
+
+fn over_of(over: Over) -> KeyOver {
+    match over {
+        Over::Withdrawn(taken) => KeyOver::Withdrawn {
+            when: taken.when,
+            is_retired: taken.why == WhyWithdrawn::Retired,
+            is_unchecked: taken.why == WhyWithdrawn::Unchecked,
+        },
+        Over::Ended(at) => KeyOver::Ended(at),
+        Over::NotForMail => KeyOver::NotForMail,
+    }
+}
+
+fn trouble_of(problem: Problem) -> PlaceTrouble {
+    match problem {
+        Problem::NoAnswer => PlaceTrouble::NoAnswer,
+        Problem::Busy => PlaceTrouble::Busy,
+        // Also what a later version of the crate names: an answer nobody can use.
+        _ => PlaceTrouble::Unexpected,
+    }
+}
+
+/// What was found, in the words of the core. `from` is where all of it is from, if it didn't come from the servers.
+fn found(search: Search, from: Option<KeyPlace>, now: SystemTime) -> Found {
+    let place = |place| {
+        from.unwrap_or(match place {
+            Place::PublicList => KeyPlace::PublicList,
+            _ => KeyPlace::Domain,
+        })
+    };
+    let one = |offer: Offer| {
+        let over = offer.over(now).map(over_of);
+        Some(FoundKey {
+            key: KeyRef::openpgp(KeyName::new(offer.key.name.bytes())?),
+            public: offer.public.all().concat(),
+            above: Vec::new(),
+            place: place(offer.place),
+            until: offer.key.encrypts_until,
+            over,
+        })
+    };
+    let all = |offers: Vec<Offer>| offers.into_iter().filter_map(one).collect();
+    let silent = search.problems.iter();
+    Found {
+        silent: silent
+            .map(|(at, why)| (place(*at), trouble_of(*why)))
+            .collect(),
+        offers: all(search.offers),
+        over: all(search.over),
+        unclear: all(search.unclear),
+    }
+}
+
+/// The certificates of a file that name this address. Whether anybody vouches for them is asked when they are used.
+fn certificates_for(file: &[u8], address: &Address, now: SystemTime) -> Result<Found, Fault> {
+    let all = my_mail_trust::certificates(file);
+    if all.is_empty() {
+        return Err(Fault::BadFile);
+    }
+    let mut found = Found::default();
+    for certificate in &all {
+        let Ok(facts) = facts_of_certificate(certificate, now) else {
+            continue;
+        };
+        let wanted = key_address(&address.to_string());
+        let (Some(key), true) = (
+            certificate_ref(certificate),
+            facts
+                .addresses
+                .iter()
+                .any(|one| Some(one) == wanted.as_ref()),
+        ) else {
+            continue;
+        };
+        let over = over_of_certificate(&facts, now);
+        let one = FoundKey {
+            key,
+            public: certificate.clone(),
+            above: all
+                .iter()
+                .filter(|other| *other != certificate)
+                .cloned()
+                .collect(),
+            place: KeyPlace::File,
+            until: facts.until,
+            over,
+        };
+        if over.is_none() {
+            found.offers.push(one);
+        } else {
+            found.over.push(one);
+        }
+    }
+    Ok(found)
 }

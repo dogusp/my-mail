@@ -106,13 +106,6 @@ impl<M: Mailbox> Clients<M> {
 
     /// The mail server of an account at Microsoft, for the old mail that is brought in; `None` without the permission for it. It is made anew at
     /// every call and is in no list: an import, its look and its removal take one for their time and drop it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the import, which is merged after this, is its caller"
-        )
-    )]
     pub(crate) async fn imap_beside_graph(
         mailbox: &M,
         address: &EmailAddress,

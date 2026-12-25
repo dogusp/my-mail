@@ -5,10 +5,11 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use my_mail_core::{AgendaCommand, AgendaEvent, Command, Event, Timestamp};
+use my_mail_core::calendar::{CalendarCommand, CalendarEvent};
+use my_mail_core::{Command, Event, Timestamp};
 
 use super::agenda::qobject::Agenda;
-use super::calendar::qobject::CalendarView;
+use super::calendar::{self, qobject::CalendarView};
 use super::desktop::parent_window;
 use super::hub;
 use super::next_meeting_view::{CardView, Face};
@@ -38,9 +39,10 @@ pub mod qobject {
         #[qproperty(QString, overlap, READ, NOTIFY)]
         #[qproperty(QString, age_text, READ, NOTIFY)]
         #[qproperty(QString, spoken_name, READ, NOTIFY)]
+        #[qproperty(i32, ring, READ, NOTIFY)]
         type NextMeeting = super::NextMeetingRust;
 
-        /// Shows the agenda with the card's meeting chosen.
+        /// Shows the card's meeting, or what the reminder is of, in the calendar.
         #[qinvokable]
         fn open(self: &NextMeeting);
 
@@ -67,6 +69,7 @@ pub struct NextMeetingRust {
     overlap: QString,
     age_text: QString,
     spoken_name: QString,
+    ring: i32,
     face: Face,
     view: CardView,
 }
@@ -84,6 +87,7 @@ impl Default for NextMeetingRust {
             overlap: QString::default(),
             age_text: QString::default(),
             spoken_name: QString::default(),
+            ring: 0,
             face,
             view,
         }
@@ -99,20 +103,29 @@ impl cxx_qt::Initialize for qobject::NextMeeting {
             return;
         };
         context.dispatcher.attach(Box::new(move |event: &Event| {
-            let Event::Agenda(AgendaEvent::Card(card)) = event else {
-                return Delivery::Delivered;
+            let shown = match event {
+                Event::Calendar(CalendarEvent::Card(card)) => {
+                    let card = card.clone();
+                    thread.queue(move |mut next| {
+                        next.as_mut().rust_mut().view.told(card);
+                        next.show();
+                    })
+                }
+                Event::Calendar(CalendarEvent::Reminder(reminder)) => {
+                    let reminder = reminder.clone();
+                    thread.queue(move |mut next| {
+                        next.as_mut().rust_mut().view.told_reminder(reminder);
+                        next.show();
+                    })
+                }
+                _ => return Delivery::Delivered,
             };
-            let card = card.clone();
-            let shown = thread.queue(move |mut next| {
-                next.as_mut().rust_mut().view.told(card);
-                next.show();
-            });
             match shown {
                 Ok(()) => Delivery::Delivered,
                 Err(_) => Delivery::Gone,
             }
         }));
-        send(Command::Agenda(AgendaCommand::Query));
+        send(Command::Calendar(CalendarCommand::TellAhead));
     }
 }
 
@@ -143,6 +156,10 @@ impl qobject::NextMeeting {
         text!(age_text, age_text_changed);
         text!(spoken_name, spoken_name_changed);
         text!(state, state_changed);
+        if before.ring != next.ring {
+            self.as_mut().rust_mut().ring = next.ring;
+            self.as_mut().ring_changed();
+        }
         tracing::debug!(
             state = next.state,
             joinable = next.joinable,
@@ -158,12 +175,9 @@ impl qobject::NextMeeting {
     }
 
     fn open(&self) {
-        match self.view.event().cloned() {
-            Some(event) => {
-                hub::calendar_view(CalendarView::show_agenda);
-                hub::agenda(move |agenda| agenda.open_at(&event));
-                hub::run_command("show-calendar");
-            }
+        let now = Timestamp::now();
+        match self.view.event(now, &Calendar::system(now)) {
+            Some((key, day)) => calendar::show_event(key, day),
             None => self.open_today(),
         }
     }
@@ -176,7 +190,7 @@ impl qobject::NextMeeting {
 
     fn join(&self) {
         if let Some(command) = self.view.join(parent_window()) {
-            send(Command::Agenda(command));
+            send(Command::Calendar(command));
         }
     }
 }

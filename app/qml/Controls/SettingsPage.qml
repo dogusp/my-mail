@@ -15,6 +15,8 @@ ScrollPage {
     // The header has the way back instead (one pane at a time, §3.44).
     property bool backAbove: false
     property alias titleSide: titleSlot.data
+    // The page shows its title itself.
+    property bool ownTitle: false
     default property alias content: rows.data
     property alias spacing: rows.spacing
     // What is left of the height under the content, for a page that fills it.
@@ -96,6 +98,7 @@ ScrollPage {
         }
 
         Item {
+            visible: !page.ownTitle
             width: parent.width
             implicitHeight: stacked ? heading.implicitHeight + Theme.space8 + titleSlot.height
                                     : Math.max(heading.implicitHeight, titleSlot.height)

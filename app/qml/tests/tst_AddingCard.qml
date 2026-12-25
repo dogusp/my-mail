@@ -248,6 +248,9 @@ TestCase {
             row("at google", "button-cancel", ["Cancel"],
                 ["Didn't see a page? Open it again", "Copy the link to use another browser"], ["addingBusy"], false),
             row("browser failed", "button-google-page", ["Try the browser again", "Cancel"], [], ["addingCopyBox", "addingBusy"], true),
+            row("others leave", "button-cancel", ["Cancel", "Set it up anyway…"], [], [], false),
+            row("not yet", "button-try-again", ["Try again", "Cancel"], [], ["addingNote"], true),
+            row("not yet at the server", "button-try-again", ["Try again", "Cancel"], [], ["addingNote"], true),
             row("needs admin", "button-copy", ["Copy message", "Try again"], [], ["addingMessage"], true),
             row("known provider", "passwordField", ["Add account", "Cancel"], ["Change the servers"],
                 ["passwordField", "fieldHint", "addingNote"], true),
@@ -797,6 +800,46 @@ TestCase {
         keyClick(Qt.Key_Return)
         tryCompare(asked, "count", 1)
         compare(h.account.calls[1], "press folders")
+    }
+
+    // The five steps begin at once, or after the question about the account's own servers.
+    function test_ones_own_client_from_the_page() {
+        const h = createTemporaryObject(pageHarness, testCase)
+        h.account.open("a1")
+        h.account.appPassword(false)
+        waitForRendering(h)
+        asked.signalName = "cardRequested"
+        asked.target = h.page
+        asked.clear()
+        const setUp = findChild(h.page, "noticeButton")
+        compare(setUp.text, "Set it up…")
+        mouseClick(setUp)
+        compare(asked.count, 1)
+        compare(h.account.calls, ["open a1", "press own-client"])
+
+        h.account.appPassword(true)
+        const question = findChild(h.page, "leavingQuestion")
+        const cancel = findChild(question.contentItem, "confirmCancel")
+        const act = findChild(question.contentItem, "confirmAct")
+        setUp.forceActiveFocus(Qt.TabFocusReason)
+        for (const leave of [Qt.Key_Return, Qt.Key_Escape]) {
+            keyClick(Qt.Key_Return)
+            tryVerify(() => question.opened && cancel.activeFocus)
+            compare(findChild(question.contentItem, "confirmTitle").text, h.account.question.title)
+            compare(findChild(question.contentItem, "confirmMessage").text, h.account.question.text)
+            compare(act.text, "Set it up anyway…")
+            keyClick(leave)
+            tryVerify(() => !question.visible && setUp.activeFocus)
+        }
+        compare(asked.count, 1, "nothing began")
+        keyClick(Qt.Key_Return)
+        tryVerify(() => question.opened && cancel.activeFocus)
+        keyClick(Qt.Key_Tab)
+        verify(act.activeFocus)
+        keyClick(Qt.Key_Return)
+        tryCompare(asked, "count", 2)
+        compare(asked.signalArguments[1][1], h.account.notice.title)
+        compare(h.account.calls, ["open a1", "press own-client", "press own-client-anyway"])
     }
 
     // --- "Which folder is which?" -------------------------------------------------------------------

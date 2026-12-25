@@ -200,6 +200,7 @@ fn remote(summary: &MessageSummary) -> RemoteMessage {
         meeting: None,
         classification: Classification::Focused,
         size: None,
+        protection: None,
     }
 }
 
@@ -1737,6 +1738,22 @@ fn mail_from_somebody_takes_the_place_of_the_words() {
     assert_eq!(face.filters_set, ["from", "unread"]);
     assert_eq!(face.filter_texts[0], "From Mara Lindqvist");
     assert!(!face.text.starts_with("mara "));
+}
+
+#[test]
+fn a_name_is_found_however_its_address_is_written() {
+    let mut run = Run::new();
+    run.type_text("mara");
+    let mut results = run.results(1);
+    results.people = vec![person("Mara Lindqvist", "mara@m\u{fc}nchen.example")];
+    run.search(SearchEvent::Results(results));
+    run.rows(0, 0..1, u32::MAX);
+    run.with(|view, calendar| view.mail_from(0, calendar));
+    assert_eq!(run.face().filter_texts[0], "From Mara Lindqvist");
+    run.type_text("from:Mara@xn--mnchen-3ya.example");
+    assert_eq!(run.face().filter_texts[0], "From Mara Lindqvist");
+    run.type_text("from:mara@munchen.example");
+    assert_eq!(run.face().filter_texts[0], "From mara@munchen.example");
 }
 
 #[test]

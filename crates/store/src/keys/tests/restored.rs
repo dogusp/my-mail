@@ -2,7 +2,7 @@
 //! nothing to do with each other; with a stop after every step.
 
 use super::computers::is_in_use;
-use super::damage::{How, damage, kept, person, stopped_after, withdrawal};
+use super::damage::{How, damage, delete_all_damaged, kept, person, stopped_after, withdrawal};
 use super::joined::now;
 use super::others::new_peer;
 use super::rows::{FIRST, asked, id, spoil};
@@ -1118,7 +1118,7 @@ async fn at_a_removal_a_copy_that_can_not_be_read_is_asked_about() {
         assert!(world.look(FIRST.key).await.is_some());
         assert!(has(&put_aside(&world).await, &FIRST.text()));
     }
-    world.store.delete_damaged_files().await.unwrap();
+    delete_all_damaged(&world.store).await;
     world.store.remove_own_key(key).await.unwrap();
     assert!(!world.is_in_a_file(&FIRST.text()));
     world.die().await;

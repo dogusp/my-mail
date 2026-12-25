@@ -145,7 +145,8 @@ impl NotSeen {
                 | ErrorKind::Cancelled => Verdict::Passes,
                 _ => Verdict::Refused,
             },
-            Self::Store(_) | Self::NoMailbox => Verdict::Passes,
+            // Gmail keeps its own copies: nothing is put there, so the first two say nothing of one.
+            Self::Gmail(_) | Self::Sealed(_) | Self::Store(_) | Self::NoMailbox => Verdict::Passes,
         }
     }
 }
@@ -288,6 +289,11 @@ impl<M: Mailbox> Hub<M> {
         let Some(behind) = self.behind(one.made_of.account) else {
             return;
         };
+        if self.copy_after(id) == CopyState::None {
+            // The account was somewhere else, or nowhere, when this was sent. Gmail keeps its own copy of whatever leaves there, and of
+            // the others nobody could say more.
+            return self.write_copy(id, &one, nothing_to_do(), None, now).await;
+        }
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };

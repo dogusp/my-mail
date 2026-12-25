@@ -421,6 +421,28 @@ fn the_purposes_of_a_certificate_are_read_or_refused() {
     }
 }
 
+#[test]
+fn only_who_says_so_vouches_for_others() {
+    use my_mail_cms_envelope::Purposes;
+    let read = |usage: &[u8], constraints: &[u8]| {
+        let certificate = MARA.with_usage_and(usage, constraints);
+        Purposes::of_certificate(&certificate).map(Purposes::vouches_for_others)
+    };
+    let makes = [3, 2, 1, 0x06];
+    let yes = [0x30, 3, 1, 1, 0xff];
+    assert_eq!(read(&makes, &yes), Ok(true));
+    // With how many may be between it and a person.
+    assert_eq!(read(&makes, &[0x30, 6, 1, 1, 0xff, 2, 1, 0]), Ok(true));
+    // Its key isn't for that, or it says no, or nothing.
+    assert_eq!(read(&[3, 2, 5, 0xa0], &yes), Ok(false));
+    for no in [&[][..], &[0x30, 0], &[0x30, 3, 1, 1, 0]] {
+        assert_eq!(read(&makes, no), Ok(false));
+    }
+    for wrong in [&[4, 0][..], &[0x30, 4, 1, 2, 0xff, 0xff], &[0x30, 2, 1, 0]] {
+        assert_eq!(read(&makes, wrong), Err(Refused::Damaged));
+    }
+}
+
 proptest! {
     #[test]
     fn altered_messages_are_refused_or_read_and_never_more(

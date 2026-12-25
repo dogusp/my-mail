@@ -3,9 +3,9 @@
 
 use my_mail_dav::Kind;
 use my_mail_model::{
-    AccountId, CategoryName, CutPart, EventField, EventWish, Kept, MoveCall, MoveMails,
-    MoveOutcome, MovePlan, MoveStart, Moved, NewItemKey, OccurrenceKey, Privacy, RemoteId, ShowAs,
-    Telling, Told,
+    AccountId, CategoryName, CutPart, EventField, EventWish, Invitations, Kept, MoveCall,
+    MoveMails, MoveOutcome, MovePlan, MoveStart, Moved, NewItemKey, OccurrenceKey, Privacy,
+    RemoteId, ShowAs, Telling, Told,
 };
 use my_mail_provider::ErrorKind;
 use my_mail_provider::calendar::{Attempt, CalendarError, Refusal};
@@ -132,6 +132,7 @@ impl Pair {
             to: self.to.clone(),
             key: NewItemKey::random(at("2027-03-01T08:00:00Z")),
             telling,
+            called_off: None,
             at: at("2027-03-01T09:00:00Z"),
         }
     }
@@ -378,6 +379,58 @@ async fn people_are_told_of_a_meeting_made_anew_and_what_differs_is_asked_about(
         } else {
             assert_ne!(moved.told_here, Told::Nobody, "{name}");
             assert_ne!(moved.told_there, Told::Nobody, "{name}");
+        }
+    }
+}
+
+/// The invitation goes by what holds for one account, the cancellation by what holds for the other.
+#[tokio::test]
+async fn each_server_tells_what_its_own_account_wants() {
+    for (from, into) in Pair::ways() {
+        if into.is_none() {
+            continue;
+        }
+        for invites in [true, false] {
+            let mut pair = Pair::of(from, into).await;
+            let name = pair.name();
+            pair.here.put_review(true);
+            pair.here.read().await;
+            let plan = pair.plan("Design review").await;
+            let of = |is_told| {
+                if is_told {
+                    Telling::People
+                } else {
+                    Telling::Nobody
+                }
+            };
+            let call = MoveCall {
+                called_off: Some(of(!invites)),
+                ..pair.call("Design review", of(invites))
+            };
+            let silent = if invites { &pair.here } else { pair.target() };
+            let can = silent.client.abilities().await.unwrap();
+            let before = pair.told();
+            let ended = pair.run(&call, &plan).await;
+            if can.invitations == Invitations::ByServer && !can.telling_is_a_choice {
+                // This one always writes to people: that is said before anything is done.
+                let error = ended.unwrap_err();
+                let is_asked = matches!(error.refusal(), Some(Refusal::WouldTell));
+                assert!(is_asked, "{name}: {error:?}");
+                assert_eq!(pair.told(), before, "{name}");
+                continue;
+            }
+            let Ok(MoveOutcome::Done(moved)) = ended else {
+                panic!("{name}: {ended:?}");
+            };
+            let (heard, silent) = if invites {
+                (&moved.told_there, &moved.told_here)
+            } else {
+                (&moved.told_here, &moved.told_there)
+            };
+            assert_eq!(*silent, Told::Nobody, "{name}");
+            assert_ne!(*heard, Told::Nobody, "{name}");
+            let by_server = usize::from(matches!(heard, Told::ByServer { .. }));
+            assert_eq!(pair.told() - before, by_server, "{name}");
         }
     }
 }
@@ -834,5 +887,50 @@ async fn a_series_of_whole_days_goes_as_one() {
         pair.moved("Bins", Telling::Nobody).await;
         let (here, there) = pair.agendas().await;
         assert_eq!((here, there), (Vec::new(), before), "{name}");
+    }
+}
+
+/// An account is to be silent for good, and the user said yes to a server that can't keep quiet: it writes, and every other one stays silent.
+#[tokio::test]
+async fn a_yes_to_a_server_that_cannot_keep_quiet_is_none_to_any_other() {
+    for (from, into) in Pair::ways() {
+        if into.is_none() {
+            continue;
+        }
+        for is_here in [true, false] {
+            let mut pair = Pair::of(from, into).await;
+            let name = pair.name();
+            pair.here.put_review(true);
+            pair.here.read().await;
+            let plan = pair.plan("Design review").await;
+            let (there, here) = if is_here {
+                (Telling::People, Telling::ByServerOnly)
+            } else {
+                (Telling::ByServerOnly, Telling::People)
+            };
+            let call = MoveCall {
+                called_off: Some(here),
+                ..pair.call("Design review", there)
+            };
+            let silent = if is_here { &pair.here } else { pair.target() };
+            let can = silent.client.abilities().await.unwrap();
+            let always_tells = can.invitations == Invitations::ByServer && !can.telling_is_a_choice;
+            let before = pair.told();
+            let ended = pair.run(&call, &plan).await;
+            let Ok(MoveOutcome::Done(moved)) = ended else {
+                panic!("{name}: {ended:?}");
+            };
+            let (silent, heard) = if is_here {
+                (&moved.told_here, &moved.told_there)
+            } else {
+                (&moved.told_there, &moved.told_here)
+            };
+            assert_ne!(*heard, Told::Nobody, "{name}");
+            let by_server = |told: &Told| matches!(told, Told::ByServer { .. });
+            assert_eq!(by_server(silent), always_tells, "{name}: {silent:?}");
+            assert_eq!(*silent == Told::Nobody, !always_tells, "{name}");
+            let mails = [silent, heard].into_iter().filter(|told| by_server(told));
+            assert_eq!(pair.told() - before, mails.count(), "{name}");
+        }
     }
 }

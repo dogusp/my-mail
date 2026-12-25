@@ -68,6 +68,9 @@ impl Organiser<'_> {
     /// Who is new gets an invitation, who is gone hears that alone, and the others get a mail only when something else than the
     /// people is different. A meeting that `after` calls off is [called off](Self::called_off).
     ///
+    /// Without an organiser an event is nobody's meeting: when `before` was one, everybody is new, and when `after` is one, everybody who
+    /// was invited is uninvited.
+    ///
     /// `after` is what is saved, with a new version ([`Event::touch`]) and, for a new time, everybody asked again
     /// ([`Event::ask_again`]). Uninviting somebody needs a new version too: they get one, and could not be invited again with an
     /// older one.
@@ -81,6 +84,18 @@ impl Organiser<'_> {
         after: &Series,
         message: &str,
     ) -> Result<Mails, MeetingMailError> {
+        let before = before.filter(|series| {
+            series
+                .master()
+                .is_none_or(|master| master.organizer().is_some())
+        });
+        if let Some(before) = before
+            && after
+                .master()
+                .is_some_and(|master| master.organizer().is_none())
+        {
+            return self.nobody_any_more(before, message);
+        }
         let master = self.master(after)?;
         let mut mails = Mails::default();
         let Some(before) = before else {
@@ -142,6 +157,18 @@ impl Organiser<'_> {
                 self.tell_change(&mut mails, (before, after), Some(id), message, stayed)?;
             }
             self.invite(&mut mails, after, Some(id), message, first)?;
+        }
+        Ok(mails)
+    }
+
+    /// The mails after everybody was taken out of the meeting `before`, which the user keeps for themselves.
+    fn nobody_any_more(&self, before: &Series, message: &str) -> Result<Mails, MeetingMailError> {
+        let mut mails = Mails::default();
+        let of_all = self.guests(self.master(before)?);
+        self.uninvite(&mut mails, before, None, message, of_all.clone())?;
+        for id in self.changes(before)? {
+            let people = without(self.guests(&self.occurrence(before, id)?), &of_all);
+            self.uninvite(&mut mails, before, Some(id), message, people)?;
         }
         Ok(mails)
     }

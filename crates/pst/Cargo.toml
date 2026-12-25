@@ -12,6 +12,10 @@ publish.workspace = true
 my-mail-model.workspace = true
 # Recipients and message ids, as the writer of messages takes them.
 my-mail-compose.workspace = true
+# It writes appointments and contacts.
+my-mail-ical.workspace = true
+# Days and times of appointments. No zones of the system: the process that reads a file cannot open them. In the tree already.
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 # It writes the message, and it knows the charsets.
 my-mail-mime.workspace = true
 # The text of a message that has only HTML, for programs that show no HTML.

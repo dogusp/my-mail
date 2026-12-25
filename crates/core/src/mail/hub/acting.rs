@@ -5,20 +5,21 @@
 //! only passes on: it names the lists, keeps the one open question, and tells what changed right
 //! away, without the pause that gathers what the sync finds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use my_mail_model::{
-    AccountId, ConfirmFolderError, ConfirmedFolders, FolderId, FolderRole, MailAction, ServerId,
-    StepId, Timestamp,
+    AccountId, ConfirmFolderError, ConfirmedFolders, FolderId, FolderRole, LabelId, MailAction,
+    MessageId, ServerId, StepId, Timestamp,
 };
-use my_mail_store::{Acted, Chosen, Deletion, StoreError, Touched};
+use my_mail_store::{Acted, Chosen, Deletion, StepFailure, StoreError, Touched};
 use tokio::time::Instant;
 
 use super::super::Mailbox;
 use super::super::actions::{
     AccountCategories, ActionCommand, ActionEvent, ActionUndone, CategoryProblem, FolderProblem,
-    NamedFolder, Question, QuestionId, Selection, SelectionFacts, UndoHistory, WaitingChanges,
+    MOST_DRAGGED, NamedFolder, Question, QuestionId, Selection, SelectionFacts, UndoHistory,
+    WaitingChanges,
 };
 use super::super::view::MailEvent;
 use super::{Hub, unreadable};
@@ -38,7 +39,11 @@ pub(super) struct Acting {
     /// What was told last.
     waiting: Option<WaitingChanges>,
     history: Option<UndoHistory>,
-    categories: std::collections::BTreeMap<AccountId, AccountCategories>,
+    /// Somebody shows what failed. The core runs before the interface is there.
+    is_heard: bool,
+    /// What was said in this run to have failed, and the user has not seen yet.
+    failures: BTreeMap<StepId, StepFailure>,
+    categories: BTreeMap<AccountId, AccountCategories>,
 }
 
 impl Acting {
@@ -110,6 +115,10 @@ impl<M: Mailbox> Hub<M> {
                 let facts = self.describe(selection).await;
                 self.did(ActionEvent::Selection { request, facts });
             }
+            ActionCommand::NameMessages { request, selection } => {
+                let messages = self.name_messages(selection).await;
+                self.did(ActionEvent::MessagesNamed { request, messages });
+            }
             ActionCommand::NameFolders {
                 request,
                 account,
@@ -127,6 +136,22 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
             ActionCommand::Undo { step } => self.undo(step).await,
+            ActionCommand::Listen => {
+                self.acting.is_heard = true;
+                self.stale.steps = true;
+                self.tell_at = Some(Instant::now());
+            }
+            ActionCommand::Seen { failure } => {
+                match self.store.failure_was_told(failure).await {
+                    Ok(()) => {
+                        self.acting.failures.remove(&failure);
+                    }
+                    // It is said once more after the next start, and not before.
+                    Err(error) => {
+                        tracing::warn!(%error, "it could not be written down that the user was told");
+                    }
+                }
+            }
             ActionCommand::TryAgain { failure } => {
                 let acted = self.store.try_again(failure).await;
                 self.acted(acted);
@@ -158,18 +183,7 @@ impl<M: Mailbox> Hub<M> {
     /// The commands about folders and categories themselves.
     async fn organise(&mut self, command: ActionCommand) {
         match command {
-            ActionCommand::DeleteFolder { folder } => {
-                match self.store.delete_folder(folder).await {
-                    Ok(Ok(acted)) => self.acted(Ok(acted)),
-                    // The menus offer it for no such folder: it went, or got its role, a moment ago,
-                    // and the pane says so.
-                    Ok(Err(problem)) => {
-                        tracing::debug!(%problem, "a folder was not deleted");
-                        self.after(&Touched::default());
-                    }
-                    Err(error) => self.not_done(&error),
-                }
-            }
+            ActionCommand::DeleteFolder { folder } => self.delete_folder(folder).await,
             ActionCommand::CreateFolder {
                 request,
                 account,
@@ -240,15 +254,21 @@ impl<M: Mailbox> Hub<M> {
                     .await;
                 self.category_changed(account, changed);
             }
+            ActionCommand::ShowLabels { account, labels } => {
+                self.show_labels(account, labels).await;
+            }
             ActionCommand::DeleteCategory { account, name } => {
                 let changed = self.store.change_category(account, name, None).await;
                 self.category_changed(account, changed);
             }
             // `act` did these.
             ActionCommand::DescribeSelection { .. }
+            | ActionCommand::NameMessages { .. }
             | ActionCommand::NameFolders { .. }
             | ActionCommand::Act { .. }
             | ActionCommand::Undo { .. }
+            | ActionCommand::Listen
+            | ActionCommand::Seen { .. }
             | ActionCommand::TryAgain { .. }
             | ActionCommand::Answer { .. }
             | ActionCommand::AlwaysForSender { .. }
@@ -256,6 +276,28 @@ impl<M: Mailbox> Hub<M> {
             | ActionCommand::MarkAccountRead { .. }
             | ActionCommand::EmptyFolder { .. } => {}
         }
+    }
+
+    async fn delete_folder(&mut self, folder: FolderId) {
+        match self.store.delete_folder(folder).await {
+            Ok(Ok(acted)) => self.acted(Ok(acted)),
+            // The menus offer it for no such folder: it went, or got its role, a moment ago,
+            // and the pane says so.
+            Ok(Err(problem)) => {
+                tracing::debug!(%problem, "a folder was not deleted");
+                self.after(&Touched::default());
+            }
+            Err(error) => self.not_done(&error),
+        }
+    }
+
+    /// The labels the folder pane shows; the list of them is told again in any case.
+    async fn show_labels(&mut self, account: AccountId, labels: Vec<(LabelId, bool)>) {
+        if let Err(error) = self.store.show_labels(account, labels).await {
+            self.not_done(&error);
+        }
+        self.stale.categories.insert(account);
+        self.schedule();
     }
 
     async fn describe(&self, selection: Selection) -> SelectionFacts {
@@ -267,6 +309,19 @@ impl<M: Mailbox> Hub<M> {
             Err(error) => {
                 unreadable(&error);
                 SelectionFacts::default()
+            }
+        }
+    }
+
+    async fn name_messages(&self, selection: Selection) -> Vec<MessageId> {
+        let Some(chosen) = self.chosen(selection) else {
+            return Vec::new();
+        };
+        match self.store.name_chosen(chosen, MOST_DRAGGED).await {
+            Ok(messages) => messages.unwrap_or_default(),
+            Err(error) => {
+                unreadable(&error);
+                Vec::new()
             }
         }
     }
@@ -290,6 +345,7 @@ impl<M: Mailbox> Hub<M> {
                     self.did(ActionEvent::Undone(ActionUndone {
                         kind: undone.kind,
                         messages: undone.messages,
+                        account: undone.account,
                         back_in: undone.back_in,
                     }));
                 }
@@ -450,6 +506,7 @@ impl<M: Mailbox> Hub<M> {
         // The list is told again whatever came of it: what the user sees is then what there is.
         self.acting.categories.remove(&account);
         self.stale.categories.insert(account);
+        self.labels_changed();
         match changed {
             Ok(Ok(acted)) => self.acted(Ok(acted)),
             Ok(Err(problem)) => {
@@ -557,10 +614,15 @@ impl<M: Mailbox> Hub<M> {
             if !self.running.contains_key(&account) {
                 continue;
             }
-            match self.store.categories(account).await {
-                Ok(categories) => {
+            let read_now = async {
+                let tags = self.store.capabilities(account).await?.tags;
+                Ok((tags, self.store.categories(account).await?))
+            };
+            match read_now.await {
+                Ok((tags, categories)) => {
                     let now = AccountCategories {
                         account,
+                        tags,
                         categories,
                     };
                     if self.acting.categories.get(&account) != Some(&now) {
@@ -582,8 +644,15 @@ impl<M: Mailbox> Hub<M> {
     }
 
     async fn tell_steps(&mut self) -> Result<(), StoreError> {
-        for failure in self.store.take_failures().await? {
-            self.did(ActionEvent::Failed(failure.into()));
+        // Also before anybody listens: what a rule could not do is noted with the rule by this.
+        let failures = self.store.failures().await?;
+        let is_heard = self.acting.is_heard;
+        for failure in failures.into_iter().filter(|_| is_heard) {
+            // It stays among them until the user has seen it, and may have failed once more since.
+            let said = self.acting.failures.insert(failure.step, failure.clone());
+            if said.as_ref() != Some(&failure) {
+                self.did(ActionEvent::Failed(failure.into()));
+            }
         }
         let waiting = WaitingChanges {
             changes: self.store.waiting_steps().await?,

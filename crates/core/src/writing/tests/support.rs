@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use my_mail_auth::AccessToken;
+use my_mail_gmail::GmailConfig;
 use my_mail_graph::{
     AccessTokens, GraphConfig, GraphEndpoint, RetryPolicy, TokenProblem, TokenUnavailable,
 };
@@ -30,8 +31,11 @@ use tokio::task::JoinHandle;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
 use super::super::*;
+use super::locks::Locks;
 use crate::accounts::tokens::Reached;
 use crate::mail::At;
+use crate::reading::FromFiles;
+use crate::reading::files::Copies;
 use crate::test_server::own_server;
 use crate::{Event, Events};
 
@@ -74,6 +78,8 @@ pub(super) struct Mail {
     pub(super) key: Option<String>,
     /// Its `Message-ID` without the brackets, at a server where a message is known by it.
     pub(super) internet_id: Option<String>,
+    /// The message as it was given, when it was given whole. At a mail server every one is.
+    pub(super) raw: Option<Vec<u8>>,
     /// Whose mailbox it is in, by [`Tokens::of`]: nobody else finds it there. 0 is everybody's.
     pub(super) owner: u8,
     pub(super) modified: u64,
@@ -134,7 +140,7 @@ fn kind_of(method: &str, rest: &[&str]) -> Option<&'static str> {
     Some(match (method, rest) {
         ("PATCH", []) => "text",
         ("POST", ["send"]) => "send",
-        ("POST", ["move"]) => "move",
+        ("POST", ["move" | "permanentDelete"]) => "move",
         ("POST" | "DELETE", ["attachments", ..]) => "files",
         _ => return None,
     })
@@ -147,12 +153,15 @@ pub(super) struct Record {
     pub(super) went: Vec<(bool, Mail)>,
     /// Texts and names of files that were changed in the gap that cannot be closed ([`Unseen`]).
     pub(super) excused: Vec<String>,
-    /// The messages my-mail moved to Deleted Items.
+    /// The messages my-mail threw away: into Deleted Items, or for good.
     pub(super) moved: Vec<String>,
     /// The words of the [`Act`]s that were done. `Sent` and `Deleted` have none in the message.
     pub(super) acts: Vec<(Act, String)>,
     /// The sendings that were neither accepted nor turned away.
     pub(super) unanswered: usize,
+    /// The drafts of sendings that had no answer and were never done, as they were then, once another device changed or deleted them:
+    /// only the user can say that another one goes. Told by Gmail alone, where a draft keeps its number.
+    pub(super) orphaned: Vec<Mail>,
 }
 
 /// What another device does to a message.
@@ -231,15 +240,17 @@ fn addresses(list: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Whether `line` has `what` in it; a `*` in that is anything.
+/// Whether `line` has `what` in it; a `*` in that is anything, and `|` stands between one thing and another.
 fn has(line: &str, what: &str) -> bool {
-    let mut rest = line;
-    what.split('*').all(|part| match rest.split_once(part) {
-        Some((_, after)) => {
-            rest = after;
-            true
-        }
-        None => false,
+    what.split('|').any(|what| {
+        let mut rest = line;
+        what.split('*').all(|part| match rest.split_once(part) {
+            Some((_, after)) => {
+                rest = after;
+                true
+            }
+            None => false,
+        })
     })
 }
 
@@ -267,6 +278,69 @@ impl Attached {
 }
 
 impl Mail {
+    /// A draft that was made of a whole message. The provider reads in its header to whom it goes.
+    fn whole(raw: Vec<u8>) -> Self {
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let header = text.split("\r\n\r\n").next().unwrap().replace("\r\n ", " ");
+        let field = |name: &str| {
+            let mut lines = header.lines();
+            let value = lines.find_map(|line| line.strip_prefix(name));
+            value.map(str::to_owned).unwrap_or_default()
+        };
+        let list = |name| {
+            let all = field(name);
+            let all = all.split(',').map(|one| {
+                let one = one.rsplit('<').next().unwrap();
+                one.trim_matches(['<', '>', ' ']).to_owned()
+            });
+            all.filter(|one| !one.is_empty()).collect()
+        };
+        Self {
+            subject: field("Subject: "),
+            to: list("To: "),
+            cc: list("Cc: "),
+            bcc: list("Bcc: "),
+            internet_id: Some(field("Message-ID: ").trim_matches(['<', '>']).to_owned()),
+            html: text,
+            is_draft: true,
+            raw: Some(raw),
+            ..Self::default()
+        }
+    }
+
+    /// Exchange shows nothing of a message that is encrypted, but a file with what is closed.
+    fn as_it_is_shown(mut self) -> Self {
+        if self.html.contains("multipart/encrypted") {
+            self.html.clear();
+            self.files = vec![Attached {
+                id: "closed".to_owned(),
+                name: "encrypted.asc".to_owned(),
+                ..Attached::default()
+            }];
+        }
+        self
+    }
+
+    /// All of it. One that was not laid here whole is one of another program, which has a file alone.
+    fn source(&self) -> Option<Vec<u8>> {
+        if self.raw.is_some() {
+            return self.raw.clone();
+        }
+        let [file] = self.files.as_slice() else {
+            return None;
+        };
+        let text = format!(
+            "From: <priya@example.com>\r\nSubject: {}\r\nMessage-ID: <{}@example.org>\r\nMIME-Version: 1.0\r\n\
+             Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name={}\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            self.subject,
+            self.id,
+            file.name,
+            BASE64_STANDARD.encode(&file.bytes)
+        );
+        Some(text.into_bytes())
+    }
+
     fn is_seen_by(&self, owner: u8) -> bool {
         self.owner == 0 || owner == 0 || self.owner == owner
     }
@@ -398,6 +472,20 @@ impl Served {
             return error(404, "ErrorItemNotFound");
         };
         match (method, rest) {
+            ("POST", []) if body.is_null() => {
+                // The message whole, as it was sealed.
+                let raw = BASE64_STANDARD.decode(&request.body).unwrap();
+                let id = self.next("m");
+                let mail = Mail {
+                    id: id.clone(),
+                    owner: owner_of(request),
+                    modified: self.last,
+                    ..Mail::whole(raw).as_it_is_shown()
+                };
+                let json = mail.json();
+                self.mails.insert(id, mail);
+                ResponseTemplate::new(201).set_body_json(json)
+            }
             ("POST", []) => {
                 let id = self.next("m");
                 let mut mail = Mail {
@@ -421,7 +509,11 @@ impl Served {
                     .mails
                     .values()
                     .filter(|mail| mail.is_seen_by(owner_of(request)))
-                    .filter(|mail| mail.key.as_ref().is_some_and(|key| query.contains(key)))
+                    .filter(|mail| {
+                        let names = [&mail.key, &mail.internet_id];
+                        names.into_iter().flatten().any(|name| query.contains(name))
+                    })
+                    .filter(|mail| !mail.is_gone)
                     .map(Mail::json)
                     .collect();
                 ok(json!({"value": found}))
@@ -620,7 +712,7 @@ impl Served {
 
     /// Does what was asked for around a request like this one.
     fn act_around(&mut self, line: &str, is_after: bool, body: &Value) {
-        let is_now = |one: &Meanwhile| one.is_after == is_after && line.contains(one.what);
+        let is_now = |one: &Meanwhile| one.is_after == is_after && has(line, one.what);
         let Some(at) = self.acts.iter().position(is_now) else {
             return;
         };
@@ -648,6 +740,10 @@ impl Served {
         let mail = self.mails.get_mut(id).unwrap();
         match (method, rest) {
             ("GET", []) => ok(mail.json()),
+            ("GET", ["$value"]) => match mail.source() {
+                Some(raw) => ResponseTemplate::new(200).set_body_raw(raw, "text/plain"),
+                None => error(405, "Synthetic"),
+            },
             ("PATCH", []) => {
                 mail.write(body);
                 mail.modified = last;
@@ -662,6 +758,11 @@ impl Served {
                 self.record.went.push((true, sent.clone()));
                 self.sent.push(sent);
                 ResponseTemplate::new(202)
+            }
+            ("POST", ["permanentDelete"]) => {
+                mail.is_gone = true;
+                self.record.moved.push(id.to_owned());
+                ResponseTemplate::new(204)
             }
             ("POST", ["move"]) => {
                 mail.is_deleted = true;
@@ -757,7 +858,7 @@ impl Respond for Graph {
         served.arrive(number, &address);
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
         served.act_around(&line, false, &body);
-        if let Some((_, change)) = served.meanwhile.take_if(|(what, _)| line.contains(&*what)) {
+        if let Some((_, change)) = served.meanwhile.take_if(|(what, _)| has(&line, what)) {
             served.mails.values_mut().for_each(change);
         }
         let at_number = served
@@ -771,7 +872,7 @@ impl Respond for Graph {
             None => {
                 let answer = served.answer(&method, &path, request, &address);
                 match &served.slow {
-                    Some((what, wait)) if line.contains(what) => answer.set_delay(*wait),
+                    Some((what, wait)) if has(&line, what) => answer.set_delay(*wait),
                     _ => answer,
                 }
             }
@@ -803,7 +904,7 @@ impl Respond for Graph {
         if fault.is_some() {
             served.note_vain(&line, fault);
         }
-        if let Some((_, change)) = served.afterwards.take_if(|(what, _)| line.contains(&*what)) {
+        if let Some((_, change)) = served.afterwards.take_if(|(what, _)| has(&line, what)) {
             served.mails.values_mut().for_each(change);
         }
         served.act_around(&line, true, &body);
@@ -998,8 +1099,8 @@ pub(super) struct Tokens {
     owner: u8,
     /// Where the account is, if not at Microsoft.
     server: Option<Arc<MailServerAt>>,
-    /// Or whether it is behind the Gmail API.
-    pub(super) is_at_gmail: bool,
+    /// Or behind the Gmail API: its address, and what signs in there.
+    gmail: Option<(GmailConfig, AnyTokens)>,
 }
 
 /// A mail server, and what `crates/sync` would tell its client of the folders there.
@@ -1152,6 +1253,16 @@ impl Tokens {
         self
     }
 
+    /// Those of an account behind the Gmail API.
+    pub(super) fn at_gmail(
+        mut self,
+        config: GmailConfig,
+        tokens: impl FnOnce(Self) -> AnyTokens,
+    ) -> Self {
+        self.gmail = Some((config, tokens(self.clone())));
+        self
+    }
+
     pub(super) fn problem(&self, problem: Option<TokenProblem>) {
         *self.problem.lock().unwrap() = problem;
     }
@@ -1207,17 +1318,6 @@ impl AccessTokens for Tokens {
     }
 }
 
-/// For an account that nothing may be asked of.
-struct NotAsked;
-
-impl my_mail_gmail::AccessTokens for NotAsked {
-    async fn access_token(&self) -> Result<AccessToken, my_mail_gmail::TokenUnavailable> {
-        panic!("nothing of it goes to a server");
-    }
-
-    async fn reject(&self, _: &AccessToken) {}
-}
-
 impl Mailbox for Tokens {
     fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.problem, &other.problem)
@@ -1228,8 +1328,8 @@ impl Mailbox for Tokens {
     }
 
     fn at(&self) -> At {
-        if self.is_at_gmail {
-            return At::Gmail(Box::default(), AnyTokens::new(NotAsked));
+        if let Some((config, tokens)) = &self.gmail {
+            return At::Gmail(Box::new(config.clone()), tokens.clone());
         }
         self.server.as_ref().map_or(At::Microsoft, |server| {
             At::Server(Box::new(server.reached.clone()), server.credentials.clone())
@@ -1318,6 +1418,8 @@ pub(super) enum Refusal {
     Begin,
     /// That there are parcels.
     Seal,
+    /// Where one lies at its provider.
+    Lay,
     /// That the end of one may leave.
     Mark,
     /// What came of it.
@@ -1348,6 +1450,7 @@ impl Refusal {
                  WHEN NEW.state LIKE 'sending%' AND OLD.state NOT LIKE 'sending%'"
             }
             Self::Seal => "INSERT ON parcels",
+            Self::Lay => "UPDATE OF remote ON parcels WHEN NEW.marked_at IS NULL",
             Self::Mark => {
                 "UPDATE OF marked_at ON parcels \
                  WHEN OLD.marked_at IS NULL AND NEW.marked_at IS NOT NULL AND NEW.state = OLD.state"
@@ -1374,6 +1477,12 @@ pub(super) struct Bench {
     pub(super) settings: watch::Sender<Settings>,
     /// What the mail hub is told.
     pub(super) mail: mpsc::UnboundedReceiver<crate::mail::Input>,
+    /// What the reading hub is told: how the answers to invitations go.
+    pub(super) reading: mpsc::UnboundedReceiver<crate::reading::Input>,
+    /// The messages that are files and open.
+    pub(super) from_files: FromFiles,
+    /// What my-mail puts where other programs can take it.
+    pub(super) copies: Copies,
     /// What the accounts are told.
     pub(super) accounts: mpsc::UnboundedReceiver<crate::accounts::manager::Input>,
     tell: Told,
@@ -1381,6 +1490,8 @@ pub(super) struct Bench {
     pub(super) events: Events,
     hub: JoinHandle<()>,
     pub(super) config: WritingConfig,
+    /// Our keys and everybody else's.
+    pub(super) locks: Arc<Locks>,
     composes: u64,
     /// Everything that was told and not asked for by a test.
     pub(super) heard: Vec<WritingEvent>,
@@ -1393,11 +1504,13 @@ fn quick() -> WritingConfig {
     WritingConfig {
         save_after: Duration::from_millis(20),
         save_at_least: Duration::from_millis(200),
+        save_there_every: Duration::from_millis(40),
         text_patience: Duration::from_millis(500),
         retry_after: Duration::from_millis(100),
         pauses: [Duration::from_millis(50); 4],
         reached_pauses: [Duration::from_millis(50); 6],
         undo_discard: Duration::from_millis(300),
+        key_patience: Duration::from_secs(20),
         send_patience: Duration::from_millis(100),
         late_patience: Duration::from_millis(400),
         look_holds: my_mail_graph::CHECK_HOLDS,
@@ -1468,12 +1581,20 @@ impl Bench {
         let config = quick();
         let follow = (&mailboxes, &network, &settings);
         let (tell_mail, mail) = mpsc::unbounded_channel();
+        let (tell_reading, reading) = mpsc::unbounded_channel();
+        let from_files = FromFiles::default();
+        let copies = Copies::new(Some(dir.path().join("cache")));
         let (tell_accounts, accounts) = mpsc::unbounded_channel();
         let tell = Told {
             mail: tell_mail,
+            reading: tell_reading,
             accounts: tell_accounts,
+            from_files: from_files.clone(),
+            copies: copies.clone(),
         };
-        let (inputs, events, hub) = start(&config, &store, &server, follow, &tell, true);
+        let locks = Arc::<Locks>::default();
+        let (inputs, events, hub) = start(&config, &store, &server, follow, &tell, true, &locks);
+        inputs.send(Input::Command(WritingCommand::Listen)).unwrap();
         Self {
             graph,
             server,
@@ -1482,12 +1603,16 @@ impl Bench {
             network,
             settings,
             mail,
+            reading,
+            from_files,
+            copies,
             accounts,
             tell,
             inputs,
             events,
             hub,
             config,
+            locks,
             composes: 0,
             heard: Vec::new(),
             is_unsynced: false,
@@ -1495,8 +1620,14 @@ impl Bench {
         }
     }
 
-    /// Starts another hub over the same store.
+    /// Starts another hub over the same store, and the interface is there.
     pub(super) fn start(&mut self) {
+        self.start_unheard();
+        self.send(WritingCommand::Listen);
+    }
+
+    /// The same before the interface is there.
+    pub(super) fn start_unheard(&mut self) {
         let follow = (&self.mailboxes, &self.network, &self.settings);
         let (inputs, events, hub) = start(
             &self.config,
@@ -1505,6 +1636,7 @@ impl Bench {
             follow,
             &self.tell,
             !self.is_unsynced,
+            &self.locks,
         );
         (self.inputs, self.events, self.hub) = (inputs, events, hub);
     }
@@ -1967,6 +2099,7 @@ impl Bench {
             meeting: None,
             classification: Classification::Focused,
             size: None,
+            protection: None,
         };
         change(&mut message);
         let page = MessagePage {
@@ -2008,7 +2141,10 @@ fn learn_folders(clients: &Clients<Tokens>, account: AccountId, tokens: &Tokens)
 /// Where the hub tells the others.
 struct Told {
     mail: mpsc::UnboundedSender<crate::mail::Input>,
+    reading: mpsc::UnboundedSender<crate::reading::Input>,
     accounts: mpsc::UnboundedSender<crate::accounts::manager::Input>,
+    from_files: FromFiles,
+    copies: Copies,
 }
 
 type Running = (mpsc::UnboundedSender<Input>, Events, JoinHandle<()>);
@@ -2024,6 +2160,7 @@ fn start(
     ),
     tell: &Told,
     is_synced: bool,
+    locks: &Arc<Locks>,
 ) -> Running {
     let (tx, rx) = mpsc::unbounded_channel();
     let clients = Clients::new(graph_at(server), store.clone());
@@ -2039,8 +2176,15 @@ fn start(
         settings: settings.subscribe(),
         notify: None,
         mail: tell.mail.clone(),
+        reading: Some(tell.reading.clone()),
         accounts: Some(tell.accounts.downgrade()),
+        from_files: tell.from_files.clone(),
+        copies: tell.copies.clone(),
         events: EventSink::new(tx),
+        protects: Some(locks.clone()),
+        opens: Some(locks.clone()),
+        key_news: Some(locks.news.subscribe()),
+        keys_say: Some(locks.say()),
     });
     (opened.inputs, Events::new(rx), tokio::spawn(opened.run))
 }

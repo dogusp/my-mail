@@ -22,14 +22,17 @@
 //! conversation is in the same folder and matches the same filter, which the conversation index
 //! answers with one seek. Counts, participants and marks are read for the rows of a window only.
 //! A message without a conversation id is a conversation of its own.
+//!
+//! **A label's list** has the messages with the label from every folder, and a conversation in it is all of them, whichever folder each is in.
+//! By date it walks the index of the labels; by sender or subject, and to count its conversations, it sorts what the label has.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 
 use my_mail_model::{
-    CONVERSATION_PARTICIPANTS, ClaimedAddress, ConversationId, ConversationKey,
-    ConversationSummary, DisplayName, Folder, FolderId, FolderRole, Grouping, ListFilter,
+    CONVERSATION_PARTICIPANTS, ClaimedAddress, ConversationId, ConversationKey, ConversationPlace,
+    ConversationSummary, DisplayName, Folder, FolderId, FolderRole, Grouping, LabelId, ListFilter,
     ListScope, ListView, Mailbox, MessageId, MessageSummary, SortBy,
 };
 use rusqlite::types::Value;
@@ -39,7 +42,7 @@ use crate::StoreError;
 use crate::db::Db;
 use crate::draft_rows::ROWS_HERE;
 use crate::messages::{self, classification_to_column};
-use crate::{folders, sync};
+use crate::{folders, labels, sync};
 
 /// The most rows one window holds.
 pub const MAX_WINDOW: usize = 1000;
@@ -294,8 +297,9 @@ impl Order {
         }
     }
 
-    /// The condition on `m` for "comes after `key` in this order", with its values.
-    fn after(self, key: &RowKey, values: &mut Vec<Value>) -> String {
+    /// The condition on `m` for "comes after `key` in this order", with its values. `row` is the date and the id of a message, as the
+    /// query reads them.
+    fn after(self, key: &RowKey, row: &str, values: &mut Vec<Value>) -> String {
         let later = if self.date_descending { "<" } else { ">" };
         let value = match &key.value {
             SortValue::None => None,
@@ -311,11 +315,11 @@ impl Order {
             values.extend([value.clone(), value, key.received_at.into(), key.id.into()]);
             format!(
                 "{column} {beyond}= ? AND ({column} {beyond} ? OR \
-                 (m.received_at, m.id) {later} (?, ?))"
+                 ({row}) {later} (?, ?))"
             )
         } else {
             values.extend([key.received_at.into(), key.id.into()]);
-            format!("(m.received_at, m.id) {later} (?, ?)")
+            format!("({row}) {later} (?, ?)")
         }
     }
 }
@@ -327,8 +331,42 @@ enum Arm<'a> {
     Folder(FolderId, Sorted),
     /// One conversation in a folder.
     Conversation(FolderId, Sorted, &'a ConversationId),
+    /// The messages with a label.
+    Label(LabelId),
+    /// Those of one conversation.
+    Labelled(LabelId, &'a ConversationId),
     /// Every flagged message (the Flagged favourite).
     Flagged,
+}
+
+impl Arm<'_> {
+    /// What it reads from, and the date and the id of a message there. The messages of a label are walked in the order of their dates, along
+    /// the index of the labels.
+    fn source(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Label(_) => (
+                "message_categories AS x CROSS JOIN messages AS m ON m.id = x.message_id",
+                "x.received_at",
+                "x.message_id",
+            ),
+            _ => ("messages AS m", "m.received_at", "m.id"),
+        }
+    }
+}
+
+/// The folders whose messages a list over all folders has: what is in the bin or is junk is not in it.
+const KEPT_FOLDERS: &str = "SELECT f.id FROM folders AS f JOIN accounts AS a ON a.id = f.account_id \
+     WHERE a.removal_pending = 0 AND f.role NOT IN ('deleted_items', 'junk_email')";
+
+/// The conditions for the message `alias` to be listed under `label`. The id is a number of ours, so it stands in the text.
+fn has_label(label: LabelId, alias: &str) -> String {
+    let of = |column| format!("(SELECT {column} FROM labels WHERE id = {label})");
+    format!(
+        "{alias}.folder_id IN ({KEPT_FOLDERS} AND f.account_id = {}) AND EXISTS (SELECT 1 \
+         FROM message_categories AS y WHERE y.message_id = {alias}.id AND y.name_key = {})",
+        of("account_id"),
+        of("name_key")
+    )
 }
 
 /// Whether a folder's account sorts its mail into Focused and Other. All mail of one that does not
@@ -419,11 +457,15 @@ fn arms(
             .into_iter()
             .map(|(folder, sorted)| Arm::Folder(folder, sorted))
             .collect(),
+        ListScope::Label(label) => {
+            labels::require(Db::new(connection, path), label)?;
+            vec![Arm::Label(label)]
+        }
         ListScope::Flagged => vec![Arm::Flagged],
     };
     arms.retain(|arm| match arm {
         Arm::Folder(_, sorted) | Arm::Conversation(_, sorted, _) => sorted.has(view),
-        Arm::Flagged => true,
+        Arm::Label(_) | Arm::Labelled(..) | Arm::Flagged => true,
     });
     Ok(arms)
 }
@@ -459,7 +501,7 @@ fn selection(view: &ListView, alias: &str) -> String {
         ListFilter::HasFiles => terms.push(format!("{alias}.has_attachments = 1")),
         ListFilter::ToMe => terms.push(format!(
             "EXISTS (SELECT 1 FROM recipients AS r WHERE r.message_id = {alias}.id AND \
-             r.address_key IN (SELECT x.address_key FROM account_addresses AS x \
+             address_key(r.address_key) IN (SELECT address_key(x.address_key) FROM account_addresses AS x \
              WHERE x.account_id = {alias}.account_id))"
         )),
     }
@@ -475,7 +517,7 @@ fn selection(view: &ListView, alias: &str) -> String {
 fn arm_conditions(arm: Arm<'_>, view: &ListView, grouped: bool, values: &mut Vec<Value>) -> String {
     let sorted = match arm {
         Arm::Folder(_, sorted) | Arm::Conversation(_, sorted, _) => sorted,
-        Arm::Flagged => Sorted::Yes,
+        Arm::Label(_) | Arm::Labelled(..) | Arm::Flagged => Sorted::Yes,
     };
     let view = &sorted.view(view);
     let source = match arm {
@@ -492,17 +534,29 @@ fn arm_conditions(arm: Arm<'_>, view: &ListView, grouped: bool, values: &mut Vec
         }
         // The unary `+` keeps SQLite from looking the folders up in an index, so it walks the
         // flagged messages' own index in its order instead of sorting what the folders hold.
-        Arm::Flagged => "m.flag = 1 AND +m.folder_id IN (SELECT f.id FROM folders AS f \
-             JOIN accounts AS a ON a.id = f.account_id WHERE a.removal_pending = 0 \
-             AND f.role NOT IN ('deleted_items', 'junk_email'))"
-            .to_owned(),
+        Arm::Flagged => format!("m.flag = 1 AND +m.folder_id IN ({KEPT_FOLDERS})"),
+        // The same for a label, whose messages are walked by their dates too.
+        Arm::Label(label) => format!(
+            "x.account_id = (SELECT account_id FROM labels WHERE id = {label}) \
+             AND x.name_key = (SELECT name_key FROM labels WHERE id = {label}) \
+             AND +m.folder_id IN ({KEPT_FOLDERS})"
+        ),
+        Arm::Labelled(label, conversation) => {
+            values.push(Value::Text(conversation.as_str().to_owned()));
+            format!("m.conversation_id = ? AND {}", has_label(label, "m"))
+        }
     };
     let mut conditions = source + &selection(view, "m");
     if grouped {
-        conditions.push_str(
-            " AND NOT EXISTS (SELECT 1 FROM messages AS n WHERE n.folder_id = m.folder_id \
+        let place = match arm {
+            Arm::Label(label) | Arm::Labelled(label, _) => has_label(label, "n"),
+            _ => "n.folder_id = m.folder_id".to_owned(),
+        };
+        let _ = write!(
+            conditions,
+            " AND NOT EXISTS (SELECT 1 FROM messages AS n WHERE {place} \
              AND n.conversation_id = m.conversation_id \
-             AND (n.received_at, n.id) > (m.received_at, m.id)",
+             AND (n.received_at, n.id) > (m.received_at, m.id)"
         );
         conditions.push_str(&selection(view, "n"));
         conditions.push(')');
@@ -529,14 +583,16 @@ fn window_query(
     let selects: Vec<String> = arms
         .iter()
         .map(|&arm| {
+            let (from, received_at, id) = arm.source();
             let mut conditions = arm_conditions(arm, view, grouped, &mut values);
             if let Some(key) = key {
                 conditions.push_str(" AND ");
-                conditions.push_str(&order.after(key, &mut values));
+                let row = format!("{received_at}, {id}");
+                conditions.push_str(&order.after(key, &row, &mut values));
             }
             format!(
-                "SELECT m.id AS id, m.received_at AS received_at{sort_value} \
-                 FROM messages AS m WHERE {conditions}"
+                "SELECT {id} AS id, {received_at} AS received_at{sort_value} \
+                 FROM {from} WHERE {conditions}"
             )
         })
         .collect();
@@ -557,24 +613,23 @@ fn count_query(arms: &[Arm<'_>], view: &ListView) -> (String, Vec<Value>) {
     let mut values = Vec::new();
     let mut parts = Vec::new();
     for &arm in arms {
+        let (from, ..) = arm.source();
         let conditions = arm_conditions(arm, view, false, &mut values);
         if grouped {
             // One row per conversation id, and one per message without one. `SELECT DISTINCT`
             // walks the conversation index in order; `count(DISTINCT …)` would sort the ids in
             // a temporary B-tree first.
             parts.push(format!(
-                "(SELECT count(*) FROM (SELECT DISTINCT m.conversation_id FROM messages AS m \
+                "(SELECT count(*) FROM (SELECT DISTINCT m.conversation_id FROM {from} \
                  WHERE {conditions} AND m.conversation_id IS NOT NULL))"
             ));
             let conditions = arm_conditions(arm, view, false, &mut values);
             parts.push(format!(
-                "(SELECT count(*) FROM messages AS m WHERE {conditions} \
+                "(SELECT count(*) FROM {from} WHERE {conditions} \
                  AND m.conversation_id IS NULL)"
             ));
         } else {
-            parts.push(format!(
-                "(SELECT count(*) FROM messages AS m WHERE {conditions})"
-            ));
+            parts.push(format!("(SELECT count(*) FROM {from} WHERE {conditions})"));
         }
     }
     (format!("SELECT {}", parts.join(" + ")), values)
@@ -588,8 +643,9 @@ pub(crate) fn choose_all(db: Db<'_>, view: &ListView, up_to: i64) -> Result<(), 
         values.push(up_to.into());
         db.run(
             &format!(
-                "INSERT OR IGNORE INTO chosen SELECT m.id FROM messages AS m \
-                 WHERE {conditions} AND m.id <= ?"
+                "INSERT OR IGNORE INTO chosen SELECT m.id FROM {} \
+                 WHERE {conditions} AND m.id <= ?",
+                arm.source().0
             ),
             params_from_iter(values),
         )?;
@@ -598,7 +654,7 @@ pub(crate) fn choose_all(db: Db<'_>, view: &ListView, up_to: i64) -> Result<(), 
 }
 
 /// The messages the row of `view` stands for whose message is `row`, up to the id `up_to`: in a
-/// list of conversations, those of its conversation in its folder that the list holds. None when
+/// list of conversations, those of its conversation in its folder (or with the label) that the list holds. None when
 /// the message has left the list's folders.
 pub(crate) fn behind_row(
     db: Db<'_>,
@@ -619,8 +675,8 @@ pub(crate) fn behind_row(
         .iter()
         .find_map(|arm| match arm {
             Arm::Folder(id, sorted) => (*id == folder).then_some(*sorted),
-            Arm::Flagged => Some(Sorted::Yes),
-            Arm::Conversation(..) => None,
+            Arm::Label(_) | Arm::Flagged => Some(Sorted::Yes),
+            Arm::Conversation(..) | Arm::Labelled(..) => None,
         });
     let Some(sorted) = listed else {
         return Ok(Vec::new());
@@ -632,7 +688,10 @@ pub(crate) fn behind_row(
             .parse()
             .map_err(|_| db.invalid("messages", "conversation_id"))?;
         let mut values = Vec::new();
-        let arm = Arm::Conversation(folder, sorted, &conversation);
+        let arm = match view.scope {
+            ListScope::Label(label) => Arm::Labelled(label, &conversation),
+            _ => Arm::Conversation(folder, sorted, &conversation),
+        };
         let conditions = arm_conditions(arm, view, false, &mut values);
         values.push(up_to.into());
         let others = db.all(
@@ -645,7 +704,7 @@ pub(crate) fn behind_row(
     Ok(ids)
 }
 
-/// The folders the messages of `scope` are in.
+/// The folders `scope` stands for, whole; none where a message is in the list for something else than its folder.
 pub(crate) fn folders_of(db: Db<'_>, scope: ListScope) -> Result<Vec<i64>, StoreError> {
     Ok(arms(db.connection, db.path, &ListView::new(scope))?
         .iter()
@@ -830,17 +889,22 @@ pub(crate) fn conversation_window(
     check_window(view.sort, start, limit)?;
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let transaction = connection.transaction().map_err(sqlite)?;
-    let listed = arms(&transaction, path, view)?
+    let id = &conversation.conversation;
+    let arm = arms(&transaction, path, view)?
         .iter()
-        .find_map(|arm| match arm {
-            Arm::Folder(folder, sorted) => (*folder == conversation.folder).then_some(*sorted),
+        .find_map(|arm| match (*arm, conversation.place) {
+            (Arm::Folder(listed, sorted), ConversationPlace::Folder(folder)) => {
+                (listed == folder).then_some(Arm::Conversation(folder, sorted, id))
+            }
+            (Arm::Label(listed), ConversationPlace::Label(label)) => {
+                (listed == label).then_some(Arm::Labelled(label, id))
+            }
             _ => None,
         })
         .filter(|_| view.groups_conversations());
-    let Some(sorted) = listed else {
+    let Some(arm) = arm else {
         return Ok(ConversationWindow::default());
     };
-    let arm = Arm::Conversation(conversation.folder, sorted, &conversation.conversation);
     let messages = ListView {
         grouping: Grouping::Messages,
         ..*view
@@ -874,7 +938,7 @@ fn is_own(
     connection
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM account_addresses \
-             WHERE account_id = ?1 AND address_key = ?2)",
+             WHERE account_id = ?1 AND address_key(address_key) = ?2)",
         )
         .and_then(|mut statement| {
             statement.query_row((message.account.to_string(), from.address.key()), |row| {
@@ -884,11 +948,12 @@ fn is_own(
         .map_err(|error| StoreError::from_sqlite(path, error))
 }
 
-/// The conversations `messages` are in now, each once. Messages that are gone, or in none, add
-/// nothing.
+/// The conversations `messages` are in now, as `scope` shows them, each once. Messages that are gone, or in none, add
+/// nothing. Under a label also those of messages that don't have it: they may have had it a moment ago.
 pub(crate) fn conversations_of(
     connection: &Connection,
     path: &Path,
+    scope: ListScope,
     messages: &[MessageId],
 ) -> Result<Vec<ConversationKey>, StoreError> {
     let sqlite = |error| StoreError::from_sqlite(path, error);
@@ -912,8 +977,9 @@ pub(crate) fn conversations_of(
         let Some((folder, conversation)) = row else {
             continue;
         };
+        let folder = FolderId::from_raw(folder).ok_or_else(|| invalid("folder_id"))?;
         found.insert(ConversationKey {
-            folder: FolderId::from_raw(folder).ok_or_else(|| invalid("folder_id"))?,
+            place: scope.place(folder),
             conversation: conversation
                 .parse()
                 .map_err(|_| invalid("conversation_id"))?,
@@ -922,7 +988,7 @@ pub(crate) fn conversations_of(
     Ok(found.into_iter().collect())
 }
 
-/// What the messages of `head`'s conversation in its folder that `view` selects add to its row.
+/// What the messages of `head`'s conversation in its folder, or with the label of `view`, that `view` selects add to its row.
 fn conversation(
     connection: &Connection,
     path: &Path,
@@ -941,14 +1007,18 @@ fn conversation(
         });
     };
     let selection = selection(view, "n");
+    let place = match view.scope {
+        ListScope::Label(label) => has_label(label, "n"),
+        _ => format!("n.folder_id = {}", head.folder),
+    };
     let (count, unread, flagged, attachments, high): (i64, i64, i64, i64, i64) = connection
         .prepare_cached(&format!(
             "SELECT count(*), coalesce(sum(n.is_read = 0), 0), coalesce(max(n.flag = 1), 0), \
              coalesce(max(n.has_attachments), 0), coalesce(max(n.importance = 2), 0) \
-             FROM messages AS n WHERE n.folder_id = ?1 AND n.conversation_id = ?2{selection}"
+             FROM messages AS n WHERE {place} AND n.conversation_id = ?1{selection}"
         ))
         .map_err(sqlite)?
-        .query_row((head.folder.raw(), conversation.as_str()), |row| {
+        .query_row([conversation.as_str()], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -961,20 +1031,17 @@ fn conversation(
     let mut statement = connection
         .prepare_cached(&format!(
             "SELECT n.from_name, n.from_address FROM messages AS n \
-             WHERE n.folder_id = ?1 AND n.conversation_id = ?2 AND n.from_address IS NOT NULL\
-             {selection} ORDER BY n.received_at DESC, n.id DESC LIMIT ?3"
+             WHERE {place} AND n.conversation_id = ?1 AND n.from_address IS NOT NULL\
+             {selection} ORDER BY n.received_at DESC, n.id DESC LIMIT ?2"
         ))
         .map_err(sqlite)?;
     let senders = statement
-        .query_map(
-            (head.folder.raw(), conversation.as_str(), PARTICIPANT_SCAN),
-            |row| {
-                Ok(Mailbox {
-                    name: DisplayName::new(&row.get::<_, String>(0)?),
-                    address: ClaimedAddress::new(&row.get::<_, String>(1)?),
-                })
-            },
-        )
+        .query_map((conversation.as_str(), PARTICIPANT_SCAN), |row| {
+            Ok(Mailbox {
+                name: DisplayName::new(&row.get::<_, String>(0)?),
+                address: ClaimedAddress::new(&row.get::<_, String>(1)?),
+            })
+        })
         .map_err(sqlite)?;
     let mut seen = HashSet::new();
     let mut participants = Vec::new();
@@ -1137,7 +1204,12 @@ pub(crate) mod plans {
         view: &ListView,
         conversation: &ConversationKey,
     ) -> Vec<String> {
-        let arm = Arm::Conversation(conversation.folder, Sorted::Yes, &conversation.conversation);
+        let arm = match conversation.place {
+            ConversationPlace::Folder(folder) => {
+                Arm::Conversation(folder, Sorted::Yes, &conversation.conversation)
+            }
+            ConversationPlace::Label(label) => Arm::Labelled(label, &conversation.conversation),
+        };
         let order = Order::of(view);
         let view = ListView {
             grouping: Grouping::Messages,
@@ -1219,7 +1291,20 @@ mod tests {
                 );
             }
             folders.extend(ids);
+            connection
+                .execute(
+                    "INSERT INTO categories (account_id, name_key, name, wanted) VALUES (?1, 'green', 'Green', 1)",
+                    [account.id.to_string()],
+                )
+                .unwrap();
         }
+        connection
+            .execute(
+                "INSERT INTO message_categories (message_id, position, name, name_key, account_id, received_at) \
+                 SELECT id, 0, 'Green', 'green', account_id, received_at FROM messages WHERE id % 2 = 0",
+                [],
+            )
+            .unwrap();
         (connection, folders)
     }
 
@@ -1227,6 +1312,7 @@ mod tests {
         let mut views = Vec::new();
         for scope in [
             ListScope::Folder(folder),
+            ListScope::Label(LabelId::from_raw(1).unwrap()),
             ListScope::AllInboxes,
             ListScope::Drafts,
             ListScope::Flagged,
@@ -1278,8 +1364,10 @@ mod tests {
         let mut checked = 0;
         for view in every_view(folders[0]) {
             // The Flagged favourite is sorted by date along its own index; sorted otherwise it is
-            // as small as the user's flagged messages, and sorting it costs nothing.
-            if view.scope == ListScope::Flagged && view.sort != SortBy::Date {
+            // as small as the user's flagged messages, and sorting it costs nothing. A label is the same.
+            if matches!(view.scope, ListScope::Flagged | ListScope::Label(_))
+                && view.sort != SortBy::Date
+            {
                 continue;
             }
             for start in starts(view.sort) {
@@ -1291,18 +1379,19 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, (3 * 5 * 3 * 3 * 2 * 2 + 5 * 3 * 2 * 2) * 4);
+        assert_eq!(checked, (3 * 5 * 3 * 3 * 2 * 2 + 2 * 5 * 3 * 2 * 2) * 4);
     }
 
     #[test]
     fn a_conversation_is_read_along_its_own_index() {
         let (connection, folders) = planned();
         let conversation = ConversationKey {
-            folder: folders[0],
+            place: folders[0].into(),
             conversation: "c1".parse().unwrap(),
         };
         for view in every_view(folders[0]) {
-            if !view.groups_conversations() {
+            // That of a label is gathered from every folder, by the same index, and sorted.
+            if !view.groups_conversations() || matches!(view.scope, ListScope::Label(_)) {
                 continue;
             }
             let plan = plans::conversation_plan(&connection, &view, &conversation).join("\n");
@@ -1407,7 +1496,9 @@ mod tests {
         let (connection, folders) = planned();
         for view in every_view(folders[0]) {
             let plan = plans::count_plan(&connection, &view);
-            if view.filter == ListFilter::All {
+            // The conversations of a label are in no index: they are gathered from its messages.
+            let gathers = matches!(view.scope, ListScope::Label(_)) && view.groups_conversations();
+            if view.filter == ListFilter::All && !gathers {
                 assert!(
                     !plan.iter().any(|line| line.contains("TEMP B-TREE")),
                     "{view:?}: {plan:#?}"
@@ -1461,25 +1552,25 @@ mod tests {
         let mut values = Vec::new();
         let date = plans::key(SortBy::Date, "", 5, 9);
         assert_eq!(
-            order(SortBy::Date, false).after(&date, &mut values),
+            order(SortBy::Date, false).after(&date, "m.received_at, m.id", &mut values),
             "(m.received_at, m.id) < (?, ?)"
         );
         assert_eq!(values, [Value::Integer(5), Value::Integer(9)]);
         values.clear();
         assert_eq!(
-            order(SortBy::Date, true).after(&date, &mut values),
+            order(SortBy::Date, true).after(&date, "m.received_at, m.id", &mut values),
             "(m.received_at, m.id) > (?, ?)"
         );
         values.clear();
         let from = plans::key(SortBy::From, "mara", 5, 9);
         assert_eq!(
-            order(SortBy::From, false).after(&from, &mut values),
+            order(SortBy::From, false).after(&from, "m.received_at, m.id", &mut values),
             "m.correspondent_key >= ? AND (m.correspondent_key > ? OR (m.received_at, m.id) < (?, ?))"
         );
         assert_eq!(values.len(), 4);
         values.clear();
         assert_eq!(
-            order(SortBy::From, true).after(&from, &mut values),
+            order(SortBy::From, true).after(&from, "m.received_at, m.id", &mut values),
             "m.correspondent_key <= ? AND (m.correspondent_key < ? OR (m.received_at, m.id) > (?, ?))"
         );
     }

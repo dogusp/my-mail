@@ -2,13 +2,14 @@
 
 use my_mail_dav::Kind;
 use my_mail_model::{
-    CalendarCall, CalendarOutcome, CalendarRecord, CalendarWork, NewItemKey, RemoteId, Rgb,
+    CalendarCall, CalendarOutcome, CalendarRecord, CalendarWork, Day, EventTime, NewItemKey,
+    RemoteId, Rgb, Telling,
 };
 use my_mail_provider::ErrorKind;
 use my_mail_provider::calendar::{Attempt, CalendarError, Refusal};
 use serde_json::json;
 
-use crate::world::{Fake, Mishap, World, at};
+use crate::world::{Fake, Mishap, World, at, done, titled};
 
 /// Outlook's teal, which all of them can say.
 const TEAL: Rgb = Rgb([0x03, 0x83, 0x87]);
@@ -215,6 +216,9 @@ async fn those_of_others_are_not_touched() {
         let one = all.iter().find(|one| one.calendar.id == theirs).unwrap();
         let rights = one.calendar.rights;
         assert!(!rights.rename && !rights.remove, "{}", world.name);
+        assert!(!one.calendar.is_own, "{}", world.name);
+        let mine = all.iter().find(|one| one.calendar.id == world.calendar);
+        assert!(mine.unwrap().calendar.is_own, "{}", world.name);
         let delete = |calendar: &RemoteId| CalendarWork::Delete {
             calendar: calendar.clone(),
         };
@@ -332,4 +336,111 @@ async fn with_a_calendar_nobody_can_read_google_is_not_asked_twice() {
     let outcome = world.client.write_calendar(&call, Attempt::Again).await;
     assert_eq!(outcome.unwrap_err().kind(), ErrorKind::OutcomeUnknown);
     assert_eq!(fake.calendar_ids().len(), before);
+}
+
+/// Whatever is in it counts, in any year: only an empty calendar may go without a question.
+#[tokio::test]
+async fn whether_anything_is_in_a_calendar_is_known() {
+    for mut world in World::all().await {
+        let work = create(&world, "Club").await;
+        let made = saved(act(&world, work).await.unwrap()).calendar;
+        assert!(
+            !world.client.has_events(&made.id).await.unwrap(),
+            "{}",
+            world.name
+        );
+        let day = |day| Day::new(2061, 5, day).unwrap();
+        let time = EventTime::AllDay {
+            first: day(2),
+            until: day(3),
+        };
+        world.calendar = made.id.clone();
+        done(
+            world
+                .create(time, titled("Far away"), Telling::Nobody)
+                .await
+                .unwrap(),
+        );
+        assert!(
+            world.client.has_events(&made.id).await.unwrap(),
+            "{}",
+            world.name
+        );
+        // One that is gone is not an empty one.
+        let gone = act(
+            &world,
+            CalendarWork::Delete {
+                calendar: made.id.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(gone, Ok(CalendarOutcome::Gone)));
+        let error = world.client.has_events(&made.id).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{}", world.name);
+    }
+}
+
+/// A server gives the user every right to its copy of a calendar they subscribed to, and whoever shares one can let others do everything
+/// in it. Neither is the user's own.
+#[tokio::test]
+async fn whose_a_calendar_is_does_not_follow_from_the_rights() {
+    for schedules in [true, false] {
+        let world = World::dav(schedules).await;
+        let Fake::Dav(fake) = &world.fake else {
+            panic!("no server of one's own");
+        };
+        for name in ["feed", "ben", "mine", "unsaid"] {
+            fake.add_collection(Kind::Calendars, name, name);
+        }
+        fake.subscribe("feed");
+        fake.set_owner("ben", "ben@example.org");
+        // May write in it, and give it another name.
+        fake.set_privileges("ben", &["read", "write"]);
+        fake.set_owner("mine", "ann@example.org");
+        fake.set_owner("work", "ann@example.org");
+        let all = list(&world).await;
+        let own = |name: &str| {
+            let one = all.iter().find(|one| one.calendar.name == name).unwrap();
+            assert!(one.calendar.rights.rename, "{name}");
+            one.calendar.is_own
+        };
+        assert!(!own("feed") && !own("ben"), "{}", world.name);
+        assert!(own("mine") && own("unsaid"), "{}", world.name);
+        // Also when it is the only one that takes events.
+        for name in ["work", "mine", "unsaid", "feed"] {
+            fake.remove_collection(name);
+        }
+        if !schedules {
+            let all = list(&world).await;
+            assert!(all[0].calendar.is_main && !all[0].calendar.is_own);
+        }
+    }
+}
+
+/// A server can know the user under two addresses and write the other one to their calendar. Where it puts their invitations is theirs all
+/// the same; that it is the only one they can write in says nothing.
+#[tokio::test]
+async fn the_calendar_invitations_land_in_is_the_users_own_whoever_owns_it() {
+    let world = World::dav(true).await;
+    let Fake::Dav(fake) = &world.fake else {
+        panic!("no server of one's own");
+    };
+    fake.set_owner("work", "ann.other@example.org");
+    fake.add_collection(Kind::Calendars, "ben", "ben");
+    fake.set_owner("ben", "ben@example.org");
+    for is_said in [true, false] {
+        fake.set_main("work", is_said);
+        let all = list(&world).await;
+        let one = |is_ben: bool| {
+            let mut all = all.iter().map(|one| &one.calendar);
+            all.find(|one| (one.name == "ben") == is_ben).unwrap()
+        };
+        assert_eq!((one(false).is_main, one(false).is_own), (is_said, is_said));
+        assert!(!one(true).is_main && !one(true).is_own);
+    }
+    // Not said, and the only one that takes events.
+    fake.remove_collection("ben");
+    let all = list(&world).await;
+    assert_eq!(all.len(), 1);
+    assert!(all[0].calendar.is_main && !all[0].calendar.is_own);
 }

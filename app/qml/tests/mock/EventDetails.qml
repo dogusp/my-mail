@@ -5,6 +5,8 @@ import QtQml
 QtObject {
     id: details
 
+    // Which window it belongs to; empty for the quick look.
+    property string windowId
     property string state: "none"
     property string title
     property bool struck: false
@@ -37,6 +39,7 @@ QtObject {
     function act(id: string) { record("act " + id) }
     function openFile(index: int) { record("openFile " + index) }
     function saveFile(index: int) { record("saveFile " + index) }
+    function retryFile(index: int) { record("retryFile " + index) }
     function openMenu(id: string) {
         record("openMenu " + id)
         const line = (command, text, group, changes) => Object.assign({
@@ -81,6 +84,9 @@ QtObject {
         state = "event"
         replaced()
     }
+    function file(name: string, note: string, status: string, progress: var): var {
+        return { name: name, note: note, status: status, progress: progress ?? 0 }
+    }
     function person(name: string, answer: string, changes: var): var {
         const words = { organiser: "Organiser", accepted: "Accepted", tentative: "Maybe", declined: "Declined", none: "No answer yet" }
         return Object.assign({
@@ -116,6 +122,12 @@ QtObject {
                    { id: "decline", text: "Decline", kind: "secondary" }, { id: "propose", text: "Propose a time", kind: "link" }]
         foot = [{ id: "reply", text: "Reply", icon: "reply", kind: "words" }, windowIcon, moreIcon]
     }
+    // The same in its own window or on its page, where proposing stands in the bar.
+    function invitationInFull() {
+        invitation()
+        actions = actions.filter(one => one.id !== "propose")
+        foot = [foot[0], { id: "propose", text: "Propose a new time", icon: "calendar", kind: "words" }, moreIcon]
+    }
     function own() {
         title = "Focus time"
         categories = [{ name: "Project", colour: "purple" }]
@@ -148,7 +160,7 @@ QtObject {
                  { icon: "warning", text: "Overlaps with Supplier call", tone: "warning" }]
         actions = [{ id: "join", text: "Join", icon: "video", kind: "primary" }, { id: "copy-link", text: "Copy the link", kind: "secondary" }]
         description = "We look at the new pages together and decide what goes into the release.\n\nPlease have a look at the drawings before we meet."
-        files = [{ name: "drawings.pdf", note: "2.4 MB" }, { name: "notes from last time.docx", note: "38 KB" }]
+        files = [file("drawings.pdf", "2.4 MB", "ready"), file("notes from last time.docx", "38 KB", "ready")]
         peopleText = "You invited 5 people · 2 accepted"
         people = [person("Mara Lindqvist", "accepted"), person("Jonas Weber", "accepted"), person("Lena Fischer", "tentative"),
                   person("Sam Lee", "declined", { words: "“On holiday that week.”", spokenName: "Sam Lee, Declined. On holiday that week." }),

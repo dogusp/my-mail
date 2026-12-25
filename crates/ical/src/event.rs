@@ -521,6 +521,16 @@ impl Event {
         self.component.remove("STYLED-DESCRIPTION");
     }
 
+    /// Says as HTML what [`Event::set_description`] said as text, for the programs that read it (Outlook's `X-ALT-DESC`).
+    pub fn set_html(&mut self, html: &str) {
+        self.component.remove("X-ALT-DESC");
+        self.component.remove("STYLED-DESCRIPTION");
+        if !html.trim().is_empty() {
+            let property = Property::text("X-ALT-DESC", html).with("FMTTYPE", "text/html");
+            self.component.push(property);
+        }
+    }
+
     /// Says where it is. What a map knew of the old place goes.
     pub fn set_location(&mut self, text: &str) {
         self.set_text("LOCATION", text);

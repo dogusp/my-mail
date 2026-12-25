@@ -82,7 +82,7 @@ impl References {
     }
 
     /// Each of them.
-    pub fn iter(&self) -> impl Iterator<Item = &InternetId> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &InternetId> {
         self.0.iter()
     }
 

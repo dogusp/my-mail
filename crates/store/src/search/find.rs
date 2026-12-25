@@ -7,19 +7,20 @@ use my_mail_model::{
     MessageId, MessageSummary, RemoteMessage, ServerId, Timestamp,
 };
 use my_mail_search::{
-    Calendar, Field, Filter, Highlighter, LocalQuery, Places, Query, Snippet, Term,
+    Calendar, Field, Filter, Highlighter, Hit, LocalQuery, Places, Query, Snippet, Term,
 };
 use rusqlite::params;
 use tokio::task::JoinSet;
 
 use super::fill::{plain, problem};
+use super::weigh::best;
 use crate::bodies::begin;
 use crate::contents::Hash;
 use crate::db::Db;
 use crate::list::thrown_away;
 use crate::messages::Written;
 use crate::sync::Scope;
-use crate::{Store, StoreError, accounts, folders, messages, sync};
+use crate::{Store, StoreError, accounts, folders, messages, opened_texts, sync};
 
 /// The most messages one search finds. Nobody reads that far, and what is said of the number
 /// ("more than 10,000") is as good as the exact one.
@@ -84,8 +85,16 @@ pub struct FolderOfResults {
     pub messages: u32,
 }
 
-/// A found message and where its text is.
-type Located = (FoundMessage, Option<(Hash, bool)>);
+/// A found message and its text.
+type Located = (FoundMessage, Option<Within>);
+
+/// Where the text of a message is.
+enum Within {
+    /// In this file, and whether that is HTML.
+    Kept(Hash, bool),
+    /// What was inside of an encrypted one ([`crate::OpenedTexts`]).
+    Opened(String),
+}
 
 impl Store {
     /// Finds messages, at most `limit` and never more than [`MAX_FOUND`]. Accounts whose removal is
@@ -101,10 +110,14 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<MessageId>, StoreError> {
         self.reader()
-            .read(move |connection, path| {
+            .read_beside(move |connection, path, beside| {
                 let db = Db::new(connection, path);
                 let query = local(db, &search)?;
-                find(db, &query, order, limit.min(MAX_FOUND))
+                let limit = limit.min(MAX_FOUND);
+                match order {
+                    SearchOrder::Newest => find(db, &query, limit),
+                    SearchOrder::Best => shown(db, limit, |asked| best(db, &query, asked, beside)),
+                }
             })
             .await
     }
@@ -143,7 +156,13 @@ impl Store {
         let mut found = Vec::with_capacity(located.len());
         for (at, (message, text)) in located.into_iter().enumerate() {
             found.push(message);
-            if let Some((hash, is_html)) = text {
+            if let Some(Within::Opened(text)) = &text {
+                let marks = marks.clone();
+                let text = text.clone();
+                reading.spawn_blocking(move || {
+                    Some((at, marks.snippet(Field::Body, &text, SNIPPET_CHARS)?))
+                });
+            } else if let Some(Within::Kept(hash, is_html)) = text {
                 let (contents, marks) = (std::sync::Arc::clone(self.contents()), marks.clone());
                 reading.spawn_blocking(move || {
                     let content = match contents.read(hash) {
@@ -198,7 +217,7 @@ impl Store {
         self.reader()
             .read(move |connection, path| {
                 let db = Db::new(connection, path);
-                let ids = find(db, &local(db, &search)?, SearchOrder::Newest, PEOPLE_FROM)?;
+                let ids = find(db, &local(db, &search)?, PEOPLE_FROM)?;
                 let mut tally = Tally::default();
                 for id in ids {
                     tally.add_senders(db, id, &|_| true)?;
@@ -221,7 +240,7 @@ impl Store {
         self.reader()
             .read(move |connection, path| {
                 let db = Db::new(connection, path);
-                let ids = find(db, &local(db, &search)?, SearchOrder::Newest, MAX_FOUND)?;
+                let ids = find(db, &local(db, &search)?, MAX_FOUND)?;
                 let mut counts: HashMap<i64, u32> = HashMap::new();
                 for id in ids {
                     let folder = db.first(
@@ -363,21 +382,24 @@ fn local(db: Db<'_>, search: &MailQuery) -> Result<LocalQuery, StoreError> {
     Ok(LocalQuery::new(&search.query, &places, &search.calendar))
 }
 
-fn find(
+/// The newest messages that match.
+fn find(db: Db<'_>, query: &LocalQuery, limit: u32) -> Result<Vec<MessageId>, StoreError> {
+    shown(db, limit, |asked| {
+        my_mail_search::search(db.connection, query, None, asked)
+            .map_err(|error| problem(db.path, error))
+    })
+}
+
+/// The first `limit` of what `found` finds that are shown; it is told how many to look for.
+fn shown(
     db: Db<'_>,
-    query: &LocalQuery,
-    order: SearchOrder,
     limit: u32,
+    found: impl FnOnce(u32) -> Result<Vec<Hit>, StoreError>,
 ) -> Result<Vec<MessageId>, StoreError> {
     // The index still has the drafts the user threw away, for that can be undone. They are few.
     let hidden = thrown_away(db)?;
     let asked = limit.saturating_add(u32::try_from(hidden.len()).unwrap_or(u32::MAX));
-    let hits = match order {
-        SearchOrder::Newest => my_mail_search::search(db.connection, query, None, asked),
-        SearchOrder::Best => my_mail_search::search_best(db.connection, query, asked),
-    };
-    let hits = hits.map_err(|error| problem(db.path, error))?;
-    Ok(hits
+    Ok(found(asked)?
         .into_iter()
         .map(|hit| hit.message)
         .filter(|id| !hidden.contains(id))
@@ -417,11 +439,17 @@ fn locate(
             .matches(Field::Body, message.preview.as_str())
             .is_empty()
     {
-        text = db.first(
-            "SELECT content, kind FROM message_bodies WHERE message_id = ?1",
-            [id.raw()],
-            |row| Ok((Hash(row.get(0)?), row.get::<_, i64>(1)? != 0)),
-        )?;
+        text = match opened_texts::text_of(db, id.raw())? {
+            Some(opened) => Some(Within::Opened(opened)),
+            None => db.first(
+                "SELECT content, kind FROM message_bodies WHERE message_id = ?1",
+                [id.raw()],
+                |row| {
+                    let is_html = row.get::<_, i64>(1)? != 0;
+                    Ok(Within::Kept(Hash(row.get(0)?), is_html))
+                },
+            )?,
+        };
     }
     let found = FoundMessage {
         folder: FolderName::new(&name),
@@ -473,7 +501,7 @@ fn people(db: Db<'_>, search: &MailQuery, limit: usize) -> Result<Vec<FoundPerso
             query: Query::parse(&nothing.with(&filter)),
             calendar: search.calendar.clone(),
         };
-        for id in find(db, &local(db, &query)?, SearchOrder::Newest, PEOPLE_FROM)? {
+        for id in find(db, &local(db, &query)?, PEOPLE_FROM)? {
             if matches!(filter, Filter::From(_)) {
                 tally.add_senders(db, id, &is_meant)?;
             } else {
@@ -550,9 +578,11 @@ impl Tally {
 
     /// Those with the most mail, without the user.
     fn first(mut self, db: Db<'_>, limit: usize) -> Result<Vec<FoundPerson>, StoreError> {
-        let own: Vec<String> = db.all("SELECT address_key FROM account_addresses", [], |row| {
-            row.get(0)
-        })?;
+        let own: Vec<String> = db.all(
+            "SELECT address_key(address_key) FROM account_addresses",
+            [],
+            |row| row.get(0),
+        )?;
         self.people
             .retain(|person| !own.contains(&person.mailbox.address.key()));
         // The sort is stable: among equals, the one of the newest mail.

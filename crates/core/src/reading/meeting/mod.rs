@@ -7,17 +7,18 @@
 use jiff::civil;
 use jiff::tz::TimeZone;
 use my_mail_graph::TimeSpan;
-use my_mail_model::{Day, Timestamp};
+use my_mail_model::{Clock, Day, EventDraft, EventTime, EventWish, LocalTime, Mailbox, Timestamp};
 use my_mail_store::{InvitationAnswer, PendingAnswer};
 use serde::{Deserialize, Serialize};
 
 use super::view::{
-    AnswerProgress, Availability, Invitation, InvitationNote, InvitationState, InvitationTime,
+    AnswerByMail, AnswerProgress, Availability, Invitation, InvitationNote, InvitationState,
+    InvitationTime,
 };
 
 pub(super) mod by_mail;
 mod graph;
-mod reply;
+pub(super) mod reply;
 
 pub(super) use graph::{answer_of, availability, calendar};
 
@@ -54,6 +55,8 @@ pub(super) struct Meeting {
 /// What was found out about an invitation that came by mail.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct FromMail {
+    /// Whoever holds the meeting, whom an answer goes to.
+    organiser: Option<Mailbox>,
     /// What the card says besides.
     notes: Vec<InvitationNote>,
 }
@@ -67,6 +70,8 @@ enum State {
     Own,
     /// Somebody's answer to the user's own meeting, with another time.
     Proposal,
+    /// Somebody's plain answer to it.
+    Guest,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +187,15 @@ impl Meeting {
         self.state == State::Open && self.asks_answer && self.event.is_some()
     }
 
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Whoever holds the meeting, by a mail that says so.
+    pub(super) fn organiser(&self) -> Option<Mailbox> {
+        self.from_mail.as_ref()?.organiser.clone()
+    }
+
     pub(super) fn is_cancelled(&self) -> bool {
         self.state == State::Cancelled
     }
@@ -189,6 +203,11 @@ impl Meeting {
     /// Whether another time can be proposed with an answer.
     pub(super) fn takes_proposals(&self) -> bool {
         self.can_answer() && self.takes_proposals
+    }
+
+    /// Whether it is over, so that another time is no use any more.
+    pub(super) fn is_over(&self, now: Timestamp) -> bool {
+        matches!(self.time, Some(Time::Timed { end, .. }) if moment(end) <= now)
     }
 
     /// The span to look at in the calendar: none for a meeting that is over or does not take place.
@@ -217,6 +236,36 @@ impl Meeting {
         };
         let (answer, proposed) =
             pending.map_or_else(kept, |pending| (Some(pending.answer), pending.propose));
+        self.shown(progress, (answer, proposed), availability)
+    }
+
+    /// The card of an invitation that is answered by mail, with the answer that was `given`.
+    pub(super) fn mailed_card(
+        &self,
+        progress: AnswerProgress,
+        given: Option<(InvitationAnswer, Option<(Timestamp, Timestamp)>)>,
+        availability: Availability,
+        by_mail: AnswerByMail,
+    ) -> Invitation {
+        let is_asked =
+            self.state == State::Open && self.asks_answer && progress != AnswerProgress::Sending;
+        let (answer, proposed) = given.map_or((self.answer(), None), |(answer, proposed)| {
+            (Some(answer), proposed)
+        });
+        Invitation {
+            can_answer: is_asked,
+            can_propose: is_asked && self.takes_proposals,
+            by_mail: Some(by_mail),
+            ..self.shown(progress, (answer, proposed), availability)
+        }
+    }
+
+    fn shown(
+        &self,
+        progress: AnswerProgress,
+        (answer, proposed): (Option<InvitationAnswer>, Option<(Timestamp, Timestamp)>),
+        availability: Availability,
+    ) -> Invitation {
         Invitation {
             state: match self.state {
                 State::Open => InvitationState::Open,
@@ -227,6 +276,7 @@ impl Meeting {
                 State::NotInCalendar => InvitationState::NotInCalendar,
                 State::Own => InvitationState::Own,
                 State::Proposal => InvitationState::Proposal,
+                State::Guest => InvitationState::Guest,
             },
             title: self.title.clone(),
             time: self.time.and_then(Time::shown),
@@ -244,7 +294,39 @@ impl Meeting {
                 .as_ref()
                 .map(|mail| mail.notes.clone())
                 .unwrap_or_default(),
+            by_mail: None,
+            calendar: None,
         }
+    }
+
+    /// From when until when it is, for whoever looks what else is then: nothing for a meeting that is over or does not take place.
+    pub(super) fn times(&self, now: Timestamp) -> Option<(Timestamp, Timestamp)> {
+        self.span(now).map(|span| (span.start(), span.end()))
+    }
+
+    /// How the calendar shows it until its server has it.
+    pub(super) fn draft(&self) -> Option<EventDraft> {
+        let time = match self.time? {
+            Time::Timed { start, end } => {
+                let at = |millis| Some((LocalTime::in_utc(moment(millis))?, Clock::Utc));
+                EventTime::Timed {
+                    start: at(start)?,
+                    end: at(end)?,
+                }
+            }
+            Time::Days { first, until } => EventTime::AllDay {
+                first: Day::from_epoch_days(first)?,
+                until: Day::from_epoch_days(until.max(first.saturating_add(1)))?,
+            },
+        };
+        Some(EventDraft {
+            time,
+            says: EventWish {
+                title: Some(self.title.clone()),
+                place: Some(self.location.clone()).filter(|place| !place.is_empty()),
+                ..EventWish::default()
+            },
+        })
     }
 }
 
@@ -343,6 +425,52 @@ mod tests {
         assert!(card(&open).can_answer && !card(&open).can_propose);
         open.asks_answer = false;
         assert!(!card(&open).can_answer);
+    }
+
+    #[test]
+    fn a_meeting_is_over_when_it_ends() {
+        let timed = meeting(State::Open, TIMED);
+        assert!(!timed.is_over(moment(1999)));
+        assert!(timed.is_over(moment(2000)));
+    }
+
+    #[test]
+    fn answered_by_mail_it_asks_without_an_event_in_a_calendar() {
+        let mut mail = meeting(State::Open, TIMED);
+        mail.event = None;
+        let by_mail = || AnswerByMail {
+            to: None,
+            from: None,
+            draft: None,
+        };
+        let shown = |mail: &Meeting, progress, given| {
+            mail.mailed_card(progress, given, Availability::Unknown, by_mail())
+        };
+        let open = shown(&mail, AnswerProgress::None, None);
+        assert!(open.can_answer && open.can_propose && open.answer.is_none());
+        let other = Some((moment(5000), moment(6000)));
+        let given = Some((InvitationAnswer::Declined, other));
+        let answered = shown(&mail, AnswerProgress::None, given);
+        // A mail takes nothing out of a calendar, and the user may think again.
+        assert_eq!(answered.state, InvitationState::Open);
+        assert_eq!(answered.answer, Some(InvitationAnswer::Declined));
+        assert_eq!(answered.proposed, other);
+        assert!(answered.can_answer);
+        let sending = shown(&mail, AnswerProgress::Sending, given);
+        assert!(!sending.can_answer && !sending.can_propose);
+        mail.takes_proposals = false;
+        assert!(!shown(&mail, AnswerProgress::None, None).can_propose);
+        mail.asks_answer = false;
+        assert!(!shown(&mail, AnswerProgress::None, None).can_answer);
+        for state in [
+            State::Cancelled,
+            State::OutOfDate,
+            State::Own,
+            State::Proposal,
+        ] {
+            let card = shown(&meeting(state, TIMED), AnswerProgress::None, None);
+            assert!(!card.can_answer && !card.can_propose);
+        }
     }
 
     #[test]

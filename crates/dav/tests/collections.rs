@@ -97,6 +97,32 @@ async fn rights_are_the_servers_word() {
     assert!(rights.read && !rights.add && !rights.change && !rights.delete && !rights.rename);
 }
 
+/// Some tests of the crates above start hundreds of them: what one has open goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fake_server_leaves_nothing_open() {
+    let fake = FakeDav::start(Manner::default()).await;
+    let network = fake.network();
+    let port = network.ports[&443];
+    let another = fake.clone();
+    drop(fake);
+    let dav = another.client(Kind::Calendars).await;
+    assert!(dav.homes().await.is_ok(), "a clone keeps it");
+    drop((dav, another));
+    // The tasks end when it is their turn.
+    let is_closed = async {
+        let pause = || tokio::time::sleep(Duration::from_millis(10));
+        let web = ("127.0.0.1", port);
+        while tokio::net::TcpStream::connect(web).await.is_ok() {
+            pause().await;
+        }
+        while tokio::net::UdpSocket::bind(network.dns).await.is_err() {
+            pause().await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(20), is_closed).await;
+    assert!(waited.is_ok(), "both ports are closed");
+}
+
 /// The address the user has can be one calendar's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_calendar_by_its_own_address() {

@@ -8,15 +8,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use my_mail_auth::AccessToken;
+use my_mail_google::fake::FakeGoogle;
 use my_mail_graph::{
     AccessTokens, GraphConfig, GraphEndpoint, RetryPolicy, TokenProblem, TokenUnavailable,
 };
 use my_mail_model::{
-    AccountId, AppRegistration, ClaimedAddress, Classification, ConversationKey, DeltaCursor,
-    DisplayName, FlagStatus, FolderId, FolderName, FolderRole, IdentityKey, Importance,
-    Mailbox as Person, MeetingMessage, NewAccount, Preview, RemoteFolder, RemoteMessage, Subject,
-    Timestamp,
+    AccountId, AppRegistration, ClaimedAddress, Classification, ConversationKey, DavServer,
+    DeltaCursor, DisplayName, FlagStatus, FolderId, FolderName, FolderRole, IdentityKey,
+    Importance, Mailbox as Person, MeetingMessage, NewAccount, Preview, RemoteFolder,
+    RemoteMessage, Subject, Timestamp,
 };
+use my_mail_provider::gmail::AnyTokens;
 use my_mail_sanitize::RemoteContent;
 use my_mail_store::{
     FolderChange, FolderPage, InvitationAnswer, MessageChange, MessagePage, PendingAnswer,
@@ -26,7 +28,10 @@ use tokio::task::JoinHandle;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
 use super::*;
+use crate::calendar;
+use crate::calendar::clients::{CalendarsAt, NoCalendars};
 use crate::mail::At;
+use crate::protection::OnlyMarks;
 use crate::search::tests::Spot;
 use crate::test_files::{assert_no_program, is_read_only};
 use crate::test_server::own_server;
@@ -41,6 +46,9 @@ const PNG: &[u8] = &[
 // ----- The mailbox -----
 
 mod by_mail;
+mod from_file;
+mod in_calendar;
+mod protected;
 
 /// What the fake Graph answers, by method and the path after `/v1.0/me`. Everything else is a 404.
 #[derive(Default)]
@@ -159,6 +167,10 @@ pub(crate) struct Tokens {
     refused: Arc<Mutex<u32>>,
     /// The mail server the mail is at; Microsoft without one.
     server: Option<Spot>,
+    /// The calendars' server; Microsoft without one.
+    dav: Option<my_mail_dav::Dav>,
+    /// They are at Google.
+    google: Option<Arc<FakeGoogle>>,
 }
 
 impl Tokens {
@@ -195,6 +207,20 @@ impl Mailbox for Tokens {
 
     fn at(&self) -> At {
         self.server.as_ref().map_or(At::Microsoft, Spot::at)
+    }
+
+    fn calendars_at(
+        &self,
+        _server: Option<&DavServer>,
+    ) -> impl Future<Output = Result<CalendarsAt, NoCalendars>> + Send {
+        std::future::ready(Ok(match (&self.dav, &self.google) {
+            (Some(client), _) => CalendarsAt::Server(Box::new(client.clone())),
+            (None, Some(fake)) => CalendarsAt::Google(
+                Box::new(fake.calendar_config()),
+                AnyTokens::new(fake.tokens()),
+            ),
+            (None, None) => CalendarsAt::Microsoft,
+        }))
     }
 }
 
@@ -260,6 +286,13 @@ struct Bench {
     panes: u64,
     clock: i64,
     config: ReadingConfig,
+    /// What looks at signed and encrypted messages, if there is anything.
+    opens: Option<Arc<protected::FakeOpens>>,
+    /// Where the changes of the calendars go, if there are any.
+    calendar: Option<mpsc::UnboundedSender<calendar::Input>>,
+    /// Who is marked "Always encrypt", as the calendars hear it.
+    marks: Option<Arc<OnlyMarks>>,
+    key_news: watch::Sender<u64>,
     dir: tempfile::TempDir,
 }
 
@@ -292,15 +325,23 @@ impl Bench {
     }
 
     async fn with(change: impl FnOnce(&mut ReadingConfig)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data")).await.unwrap();
+        let first = add_account(&store, 1).await;
+        Self::over((dir, store, first), change).await
+    }
+
+    /// With this account in this store.
+    async fn over(
+        (dir, store, first): (tempfile::TempDir, Store, AccountId),
+        change: impl FnOnce(&mut ReadingConfig),
+    ) -> Self {
         let fake = Fake::default();
         let server = own_server().await;
         Mock::given(matchers::any())
             .respond_with(fake.clone())
             .mount(&server)
             .await;
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("data")).await.unwrap();
-        let first = add_account(&store, 1).await;
         let inbox = add_folder(&store, first, "inbox", FolderRole::Inbox).await;
         let mut config = quick(dir.path());
         change(&mut config);
@@ -310,6 +351,7 @@ impl Bench {
         let settings = watch::Sender::new(Settings::default());
         let locks = Locks::default();
         let follow = (&mailboxes, &network, &settings);
+        let key_news = watch::Sender::default();
         let clients = Clients::new(graph(&server), store.clone());
         let (inputs, events, hub) = start(
             &config,
@@ -317,7 +359,8 @@ impl Bench {
             &clients,
             follow,
             desk.clone(),
-            locks.clone(),
+            (locks.clone(), None, None),
+            (None, &key_news),
         );
         Self {
             fake,
@@ -336,6 +379,10 @@ impl Bench {
             panes: 0,
             clock: Timestamp::now().unix_millis() - 1_000_000,
             config,
+            opens: None,
+            calendar: None,
+            marks: None,
+            key_news,
             dir,
         }
     }
@@ -354,7 +401,12 @@ impl Bench {
             &self.clients,
             (&self.mailboxes, &self.network, &self.settings),
             self.desk.clone(),
-            self.locks.clone(),
+            (
+                self.locks.clone(),
+                self.calendar.clone(),
+                self.marks.clone(),
+            ),
+            (self.opens.clone(), &self.key_news),
         );
         (self.inputs, self.events, self.hub) = (inputs, events, hub);
     }
@@ -535,7 +587,12 @@ fn start(
         &watch::Sender<Settings>,
     ),
     desktop: Desk,
-    locks: Locks,
+    (locks, calendar, marks): (
+        Locks,
+        Option<mpsc::UnboundedSender<calendar::Input>>,
+        Option<Arc<OnlyMarks>>,
+    ),
+    (opens, key_news): (Option<Arc<protected::FakeOpens>>, &watch::Sender<u64>),
 ) -> Running {
     let (tx, rx) = mpsc::unbounded_channel();
     let opened = super::open(Parts {
@@ -548,6 +605,19 @@ fn start(
         desktop,
         waited_for: watch::Sender::default(),
         locks,
+        protection: opens.map(|opens| opens as _),
+        key_news: Some(key_news.subscribe()),
+        from_files: FromFiles::default(),
+        calendars: calendar.map(|hub| {
+            let protects = marks.map(|marks| marks as _);
+            Calendars::new(
+                store.clone(),
+                clients.clone(),
+                hub,
+                settings.subscribe(),
+                protects,
+            )
+        }),
         events: EventSink::new(tx),
     });
     (opened.inputs, Events::new(rx), tokio::spawn(opened.run))
@@ -622,6 +692,7 @@ pub(crate) fn remote(id: &str, received: i64) -> RemoteMessage {
         meeting: None,
         classification: Classification::Focused,
         size: None,
+        protection: None,
     }
 }
 
@@ -994,7 +1065,7 @@ async fn a_conversation_opens_its_newest_and_its_unread() {
     }
     let conversation = "talk".parse().unwrap();
     let key = ConversationKey {
-        folder: bench.inbox,
+        place: bench.inbox.into(),
         conversation,
     };
     let pane = bench.open_target(ReadingTarget::Conversation(key));
@@ -1045,7 +1116,7 @@ async fn talk(bench: &mut Bench, count: usize) -> (ReadingTarget, Vec<MessageId>
         ids.push(bench.message(&name, change).await);
     }
     let key = ConversationKey {
-        folder: bench.inbox,
+        place: bench.inbox.into(),
         conversation: "long".parse().unwrap(),
     };
     (ReadingTarget::Conversation(key), ids)
@@ -1374,7 +1445,12 @@ async fn what_is_opened_while_it_is_kept_is_fetched_once() {
         let client = clients.mailbox(account, &tokens).unwrap();
         let what = my_mail_store::ToFetch::Body(id);
         Box::pin(ahead::fetch(
-            &store, &client, &tokens, account, &locks, &what,
+            &store,
+            &client,
+            &tokens,
+            account,
+            (&locks, None),
+            &what,
         ))
         .await
     });
@@ -1477,7 +1553,14 @@ async fn a_picture_the_reader_waits_for_is_not_fetched_with_the_files() {
     let client = bench.clients.mailbox(account, &tokens).unwrap();
     let what = my_mail_store::ToFetch::Files(id, vec!["a1".parse().unwrap()]);
     let (store, locks) = (&bench.store, &bench.locks);
-    let kept = Box::pin(ahead::fetch(store, &client, &tokens, account, locks, &what));
+    let kept = Box::pin(ahead::fetch(
+        store,
+        &client,
+        &tokens,
+        account,
+        (locks, None),
+        &what,
+    ));
     let kept = kept.await;
     assert_eq!(kept, ahead::Ahead::Done);
     assert!(bench.html(id).await.parts.contains_key("logo@x"));
@@ -1508,7 +1591,12 @@ async fn a_large_file_on_its_way_does_not_hold_the_pictures() {
     let keeping = tokio::spawn(async move {
         let what = my_mail_store::ToFetch::Files(id, vec!["a2".parse().unwrap()]);
         Box::pin(ahead::fetch(
-            &store, &client, &tokens, account, &locks, &what,
+            &store,
+            &client,
+            &tokens,
+            account,
+            (&locks, None),
+            &what,
         ))
         .await
     });
@@ -1940,6 +2028,11 @@ async fn links_to_the_cloud_open_the_message_on_the_web() {
         "contentType": null, "size": 100, "isInline": false,
     });
     let id = with_files(&mut bench, &json!([link])).await;
+    // The name is the sender's. Where it leads is said beside it.
+    let (body, _) = bench.store.body(id).await.unwrap().unwrap();
+    let files = load::files_of(id, &body, &std::collections::HashSet::new(), false);
+    let hosts: Vec<_> = files.iter().map(|file| file.link_host.as_deref()).collect();
+    assert_eq!(hosts, [Some("outlook.example.com")]);
     bench.send(open_file(id, "a"));
     assert_eq!(bench.file().await, FileState::Opened);
     let links = bench.desk.links.lock().unwrap().clone();
@@ -2321,6 +2414,26 @@ async fn another_time_is_proposed_only_where_it_can_be() {
     assert_eq!(bench.store.pending_answers().await.unwrap(), Vec::new());
 }
 
+/// It can still be answered: the organiser may want to know who was there.
+#[tokio::test]
+async fn a_meeting_that_is_over_has_no_other_time() {
+    let mut bench = Bench::new().await;
+    let mut over = event("notResponded");
+    for (name, hour) in [("start", 13), ("end", 14)] {
+        let time = format!("2020-12-17T{hour}:00:00.0000000");
+        over[name] = json!({"dateTime": time, "timeZone": "UTC"});
+    }
+    invite(&bench.fake, &over);
+    let id = bench
+        .message("m", |message| {
+            message.meeting = Some(MeetingMessage::Request);
+        })
+        .await;
+    bench.open(id);
+    let card = bench.card(|_| true).await;
+    assert!(card.can_answer && !card.can_propose);
+}
+
 #[tokio::test]
 async fn an_account_of_a_person_proposes_no_other_time() {
     let mut bench = Bench::new().await;
@@ -2523,6 +2636,7 @@ async fn an_answer_that_was_on_the_wire_in_a_crash_is_asked_for_first() {
         (&bench.mailboxes, &bench.network, &bench.settings),
         bench.desk.clone(),
         bench.locks.clone(),
+        (None, &bench.key_news),
     );
     (bench.inputs, bench.events, bench.hub) = (inputs, events, hub);
     assert_eq!(bench.find(is_sent).await, InvitationAnswer::Accepted);

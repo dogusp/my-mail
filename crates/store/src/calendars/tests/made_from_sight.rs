@@ -1,0 +1,122 @@
+//! What the hub asks the store before and while it stores what the user does with an event they look at.
+
+use my_mail_model::{EventOutcome, EventWork, Kept, PlaceName, Telling};
+
+use super::super::*;
+use super::cases::{act, ask, change, delete, end, only, shown};
+use super::reviewed::{accept, page, put, read, said};
+use super::world::{Kind, World, moment};
+use crate::NewItemChange;
+
+async fn lunch() -> (World, my_mail_model::EventId) {
+    let world = World::new(Kind::Apart).await;
+    put(&world, page(vec![said("lunch", Some("1"), |_| {})], "1")).await;
+    let event = shown(&world, "lunch").await.event;
+    (world, event)
+}
+
+fn kept(version: &str) -> Kept {
+    Kept::new(version.to_owned())
+}
+
+fn made(world: &mut World, work: EventWork, version: &str) -> NewItemChange {
+    NewItemChange {
+        account: world.account,
+        call: world.event_call(0, work),
+        kept: Some(kept(version)),
+    }
+}
+
+/// The server did an earlier change of the user's while they looked: theirs goes with what is known by now, and nobody is asked.
+#[tokio::test]
+async fn an_own_change_that_ends_meanwhile_is_no_change_of_somebody_else() {
+    let (mut world, event) = lunch().await;
+    act(&mut world, 0, event, change("lunch", "dinner")).await;
+    let sight = world.store.event_sight(event).await.unwrap().unwrap();
+    let first = only(&world).await.id;
+    ask(&world, first).await;
+    let news = said("lunch", Some("2"), |event| {
+        event.title = my_mail_model::Subject::new("dinner");
+    });
+    let done = EventOutcome::Done(my_mail_model::EventSaved {
+        news: vec![news],
+        told: my_mail_model::Told::Nobody,
+        is_as_wished: true,
+    });
+    end(&world, first, ItemOutcome::Event(done)).await;
+    let later = made(&mut world, delete("lunch"), "1");
+    let added = world.store.add_seen_change(later, event, sight, None).await;
+    assert!(matches!(added.unwrap(), ItemsAdded::Step(_)));
+    let waiting = only(&world).await.id;
+    assert_eq!(ask(&world, waiting).await.kept, Some(kept("2")));
+}
+
+/// Somebody else wrote to it: nothing is stored.
+#[tokio::test]
+async fn what_somebody_else_wrote_since_they_looked_stops_it() {
+    let (mut world, event) = lunch().await;
+    let sight = world.store.event_sight(event).await.unwrap().unwrap();
+    let news = said("lunch", Some("2"), |event| {
+        event.place = PlaceName::new("roof");
+    });
+    read(&world, news).await;
+    let later = made(&mut world, delete("lunch"), "1");
+    let added = world.store.add_seen_change(later, event, sight, None).await;
+    assert_eq!(added.unwrap(), ItemsAdded::Changed);
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+}
+
+/// A question for which nothing was sent leaves no trace of mail to guests; whoever may have got one is named beforehand, and nothing is
+/// stored by looking.
+#[tokio::test]
+async fn only_mail_that_can_have_left_is_named_before() {
+    let (mut world, _) = lunch().await;
+    let telling = |world: &mut World| {
+        let mut change = made(world, accept("lunch"), "1");
+        if let ItemCall::Event(call) = &mut change.call {
+            call.telling = Telling::People;
+        }
+        change
+    };
+    let first = telling(&mut world);
+    let nobody = ToldGuests::default();
+    assert_eq!(
+        world.store.told_before(first.clone()).await.unwrap(),
+        nobody
+    );
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+    world
+        .store
+        .add_item_changes(vec![first], None)
+        .await
+        .unwrap();
+    let waiting = only(&world).await.id;
+    ask(&world, waiting).await;
+    let asks = world.store.item_change_not_sent(waiting, "who".to_owned());
+    asks.await.unwrap();
+    let one = only(&world).await;
+    assert_eq!((one.told, one.told_before), (nobody, nobody));
+    // Its place is taken by another one in one step, which is something new to the server.
+    let other = telling(&mut world);
+    let exchanged = world.store.exchange_item_change(waiting, other).await;
+    assert!(matches!(exchanged.unwrap(), Some(ItemsAdded::Step(_))));
+    let second = only(&world).await.id;
+    assert_ne!(second, waiting);
+    assert_eq!(
+        world.store.item_kept(second).await.unwrap(),
+        Some(kept("1"))
+    );
+    assert_eq!(world.store.item_kept(waiting).await.unwrap(), None);
+    // One that is on its way, or over, keeps its place.
+    let third = telling(&mut world);
+    for id in [second, waiting] {
+        let exchanged = world.store.exchange_item_change(id, third.clone()).await;
+        assert_eq!(exchanged.unwrap(), None);
+    }
+    assert_eq!(only(&world).await.id, second);
+    assert_eq!(ask(&world, second).await.last_at, None);
+    let again = world
+        .store
+        .item_change_again(second, moment(1), None, false);
+    again.await.unwrap();
+}

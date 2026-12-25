@@ -41,6 +41,7 @@ async fn windows() -> (Vec<WindowId>, Vec<CalendarId>) {
             name: name.to_owned(),
             colour: None,
             is_main: name == "one",
+            is_own: true,
             rights: CalendarRights::default(),
         },
         keeps_colour: false,
@@ -84,6 +85,7 @@ fn listed(window: WindowId, calendar: CalendarId) -> Listed {
         is_main: true,
         is_hidden: false,
         is_seen: false,
+        is_apart: false,
         is_whole: false,
         synced_at: None,
     }
@@ -399,6 +401,78 @@ async fn one_calendar_that_fails_keeps_nobody_waiting() {
     day.plan.refresh();
     assert!(day.settle().contains(&shown));
     assert_eq!(day.activity(), Activity::UpToDate);
+}
+
+/// What is wrong with a colleague's calendar is not the account's trouble, and it says nothing about how current the rest is.
+#[tokio::test]
+async fn a_colleagues_calendar_that_fails_is_nothing_about_the_account() {
+    let mut day = Day::settled().await;
+    let before = Timestamp::from_unix_millis(5);
+    let theirs = Listed {
+        is_apart: true,
+        is_hidden: false,
+        synced_at: Some(before),
+        ..day.all()[0]
+    };
+    let mut all = day.all();
+    all[0] = theirs;
+    let apart = Job::Page(all[0].window);
+    day.plan.refresh();
+    day.does(Job::Windows, Done::Windows(all.clone()));
+    let mut is_refused = false;
+    while let Turn::Do(job) = day.plan.next(day.now) {
+        let done = match job {
+            Job::Windows => Done::Windows(all.clone()),
+            Job::List => Done::List(all.clone()),
+            Job::Changes => Done::NothingToAsk(None, 0),
+            Job::Event => Done::NothingToRead(None),
+            Job::Page(_) if job == apart => {
+                is_refused = true;
+                Done::Failed(one(ProblemKind::AccessDenied))
+            }
+            Job::Page(_) => Done::Page { has_more: false },
+        };
+        day.does(job, done);
+    }
+    assert!(is_refused);
+    let status = day.plan.status(day.now);
+    assert_eq!(status.activity, Activity::UpToDate);
+    assert_eq!(status.synced_at, Some(day.now.wall));
+    // It is tried again by itself.
+    day.passes(MINUTE);
+    let mut jobs = Vec::new();
+    while let Turn::Do(job) = day.plan.next(day.now) {
+        jobs.push(job);
+        let done = match job {
+            Job::Windows => Done::Windows(all.clone()),
+            Job::List => Done::List(all.clone()),
+            Job::Changes => Done::NothingToAsk(None, 0),
+            Job::Event => Done::NothingToRead(None),
+            Job::Page(_) => Done::Page { has_more: false },
+        };
+        day.does(job, done);
+    }
+    assert!(jobs.contains(&apart), "{jobs:?}");
+
+    // At a start, what was read of it long ago doesn't make the rest as old.
+    let mut plan = Plan::new(CalendarConfig::default());
+    let own = Listed {
+        synced_at: Some(day.now.wall),
+        ..all[1]
+    };
+    plan.started(Job::Windows, day.now);
+    plan.finished(Job::Windows, Done::Windows(vec![theirs, own]), day.now);
+    assert_eq!(plan.status(day.now).synced_at, Some(day.now.wall));
+    // Nor is it the time of what was read so far.
+    let mut plan = Plan::new(CalendarConfig::default());
+    let own = Listed {
+        synced_at: None,
+        ..own
+    };
+    plan.started(Job::Windows, day.now);
+    plan.finished(Job::Windows, Done::Windows(vec![theirs, own]), day.now);
+    let status = plan.status(day.now);
+    assert_eq!((status.synced_at, status.read_at), (None, None));
 }
 
 /// The list has to say that a calendar is gone.

@@ -5,7 +5,7 @@
 //! messages, stay the same.
 //!
 //! **Categories are keywords on messages.** There is no list of them at the server, and no colours: the list is my-mail's own,
-//! and every change of it is done as soon as it is asked for.
+//! and every change of it is done as soon as it is asked for. At Gmail they are its labels ([`super::labelled`]), and its folders are its own.
 
 use my_mail_imap::{Connection, Feature, ImapError, MailboxName, ServerFolder};
 use my_mail_model::{CategoryColour, FailureReason, FolderName, ServerId};
@@ -61,6 +61,17 @@ impl ImapMailbox {
     ///
     /// Any [`ProviderError`] that is no refusal of this change.
     pub async fn change_folder(&self, work: &FolderWork) -> Result<FolderSent, ProviderError> {
+        if self.is_labelled() {
+            return self.change_place(work).await;
+        }
+        self.change_any_folder(work).await
+    }
+
+    /// The same for a folder as the server has it, which at Gmail is a label: an import makes those.
+    pub(super) async fn change_any_folder(
+        &self,
+        work: &FolderWork,
+    ) -> Result<FolderSent, ProviderError> {
         let mut connection = self.connection().await?;
         let folders = connection.folders().await?;
         match &work.task {
@@ -114,7 +125,11 @@ impl ImapMailbox {
         if splits {
             return Ok(result(FolderResult::Refused(FailureReason::Refused, None)));
         }
-        let new = match connection.new_folder_name(parent, name.as_str()).await {
+        let new = match parent {
+            Some(_) => connection.new_folder_name(parent, name.as_str()).await,
+            None => folders::name_at_top(connection, folders, name.as_str()).await,
+        };
+        let new = match new {
             Ok(new) => new,
             Err(error) => return trouble(error),
         };
@@ -163,7 +178,8 @@ impl ImapMailbox {
                 },
             };
         }
-        self.described_one(folders, connection.can(Feature::Gmail), name)
+        let below_inbox = folders::is_inbox_the_top(connection, &folders).await?;
+        self.described_one(folders, (connection.can(Feature::Gmail), below_inbox), name)
     }
 
     async fn rename(
@@ -189,8 +205,7 @@ impl ImapMailbox {
             (None, _) => MailboxName::new(leaf).ok(),
         };
         let to = if change.parent == Some(&NewParent::Top) {
-            // Some servers have the top inside the inbox.
-            match connection.new_folder_name(None, leaf).await {
+            match folders::name_at_top(connection, &folders, leaf).await {
                 Ok(name) => Some(name),
                 Err(ImapError::InvalidInput(_)) => None,
                 Err(error) => return trouble(error),
@@ -340,12 +355,18 @@ impl ImapMailbox {
         }
     }
 
-    /// Does one change of the list of categories, which is my-mail's own.
+    /// Does one change of the list of categories, which is my-mail's own, but for the labels of a Gmail account.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Other`](crate::ErrorKind::Other) for a name that makes no id.
-    pub fn change_category(&self, work: &CategoryWork) -> Result<CategorySent, ProviderError> {
+    /// Any [`ProviderError`] that is no refusal of this change, and only about labels.
+    pub async fn change_category(
+        &self,
+        work: &CategoryWork,
+    ) -> Result<CategorySent, ProviderError> {
+        if self.is_labelled() {
+            return self.change_label(work).await;
+        }
         let now = |colour| {
             let id = category_id(work)?;
             Some(CategoryResult::Now(RemoteCategory {

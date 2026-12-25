@@ -126,6 +126,11 @@ pub(super) trait SystemStore: Sized + Send + Sync {
     /// Whether the user has to unlock it first, or to make one.
     fn is_locked(&self) -> impl Future<Output = Result<bool, CredentialStoreError>> + Send;
 
+    /// Whether it is open and all the same asks the user before this my-mail may read what an earlier version wrote. Only macOS does.
+    fn asks_about_new_version(&self) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
+
     /// Unlocks it if it is locked, and makes one where there is none, which asks the user.
     fn unlock(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
 

@@ -20,6 +20,8 @@ OwnWindow {
     // The answer that is written in it, and what makes the ComposeParts of a draft (§9.7).
     property string replyDraft
     property var partsOf: null
+    // Who somebody in it is (§9.15); null where names open nothing.
+    property var personCard: null
 
     readonly property alias pane: readingPane
     // The core has let it go: the window may close.
@@ -130,6 +132,9 @@ OwnWindow {
             onLeaveRequested: window.closeRequested()
             onProposeRequested: (row, button, byKeyboard) =>
                 (overlay.item as ActionsHost)?.openProposal(window.reading, row, button, byKeyboard)
+            opensPeople: window.personCard !== null
+            onPersonRequested: (row, address, name, place, asker, byKeyboard) =>
+                (cardLoader.item as ContactCard)?.showFor(address, name, window.reading.accountOf(row), place, asker, byKeyboard)
         }
 
         WindowTitle {
@@ -187,6 +192,15 @@ OwnWindow {
         }
     }
 
+    Loader {
+        id: cardLoader
+
+        active: window.personCard !== null
+        sourceComponent: ContactCard {
+            card: window.personCard
+        }
+    }
+
     WindowResizeBand {
         anchors.fill: parent
         hostWindow: window
@@ -195,7 +209,7 @@ OwnWindow {
 
     CommandShortcuts {
         commands: window.commands
-        listening: window.active && !((overlay.item as ActionsHost)?.capturing ?? false)
+        listening: window.active && !((overlay.item as ActionsHost)?.capturing ?? false) && !readingPane.engaged
     }
 
     Shortcut {

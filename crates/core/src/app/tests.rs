@@ -148,6 +148,25 @@ async fn a_link_starts_the_writing_window_alone() {
 }
 
 #[tokio::test]
+async fn a_file_starts_with_its_window_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("offer 2014.eml");
+    let link = crate::file_link(path.as_os_str()).unwrap();
+    for (accounts, only_writing) in [(1, true), (0, false)] {
+        let mut bench = Bench::start(dir.path(), Some(&link), accounts).await;
+        assert_eq!(bench.ready().await.only_writing, only_writing);
+        let of = |activation| AppEvent::OpenFile {
+            path: path.clone(),
+            activation,
+        };
+        assert_eq!(bench.event().await, of(None));
+        bench.arrive(Some(&link), Some("token"));
+        assert_eq!(bench.event().await, of(Some("token".to_owned())));
+        bench.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn a_link_that_cannot_be_read_opens_the_main_window() {
     let dir = tempfile::tempdir().unwrap();
     let mut bench = Bench::start(dir.path(), Some("mailto:nobody"), 1).await;
@@ -426,12 +445,23 @@ async fn an_old_version_says_so_once_a_month() {
         (ago(4), None),
     ] {
         let mut bench = start(released).await;
+        // Nobody shows it yet, so it is neither said nor noted.
+        bench.quiet().await;
+        bench.send(AppCommand::TellAge);
         if let Some(months) = told {
             assert_eq!(bench.event().await, AppEvent::Old { months });
         }
         bench.quiet().await;
         bench.stop().await;
     }
+    // my-mail ended before anybody could show it: the next run says it.
+    let mut bench = start(ago(5)).await;
+    bench.quiet().await;
+    bench.stop().await;
+    let mut bench = start(ago(5)).await;
+    bench.send(AppCommand::TellAge);
+    assert_eq!(bench.event().await, AppEvent::Old { months: 5 });
+    bench.stop().await;
 }
 
 #[test]

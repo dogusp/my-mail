@@ -47,6 +47,8 @@ pub(crate) fn key(person: usize) -> IdentityKey {
 pub(crate) enum Answer {
     /// Tokens for the person [`Desk::person`] names.
     Tokens,
+    /// The same, and the user allowed the contacts.
+    Contacts,
     /// AADSTS65001: an administrator has to approve the app (Microsoft's recorded answer).
     Consent,
 }
@@ -122,6 +124,15 @@ pub(crate) async fn platform(
             let form: HashMap<String, String> = url::form_urlencoded::parse(&request.body)
                 .into_owned()
                 .collect();
+            // Contacts and colleagues' calendars are asked for only when they are used, and then stay allowed.
+            let mut further = String::new();
+            for name in ["Contacts.ReadWrite", "Calendars.ReadWrite.Shared"] {
+                let asked = form.get("scope").is_some_and(|asked| asked.contains(name));
+                if asked || (answer == Answer::Contacts && name == "Contacts.ReadWrite") {
+                    further.push_str(" https://graph.microsoft.com/");
+                    further.push_str(name);
+                }
+            }
             let mut serial = serial.lock().unwrap();
             *serial += 1;
             let who = &PEOPLE[person.load(Ordering::SeqCst)];
@@ -146,7 +157,9 @@ pub(crate) async fn platform(
                 .set_body_string(
                     json!({
                         "token_type": "Bearer",
-                        "scope": "openid profile email https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/User.Read",
+                        "scope": format!(
+                            "openid profile email https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/User.Read{further}"
+                        ),
                         "expires_in": 3599,
                         "access_token": format!("FAKE-ACCESS-TOKEN-{serial}"),
                         "refresh_token": format!("FAKE-REFRESH-TOKEN-{serial}"),

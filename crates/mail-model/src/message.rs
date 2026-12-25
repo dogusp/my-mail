@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use crate::address::address_key;
 use crate::text::clean_line;
 use crate::{
     AccountId, CategoryName, ConversationId, DisplayName, DraftId, EmailAddress, FlagDates,
@@ -168,12 +169,10 @@ impl Subject {
 }
 
 impl ClaimedAddress {
-    /// The address in the form recipients are compared in ("To me"): ASCII letters in lower case,
-    /// everything else as written. Mail servers treat addresses without regard to case; only
-    /// ASCII is folded, so the same key can be computed by SQLite's `lower()`.
+    /// The address in the form it is compared in ([`address_key`]).
     #[must_use]
     pub fn key(&self) -> String {
-        self.0.to_ascii_lowercase()
+        address_key(&self.0)
     }
 
     /// The address checked against the address grammar, or `None` when it is not deliverable.
@@ -268,6 +267,22 @@ pub enum MeetingMessage {
     Notice,
 }
 
+/// What of a message is signed or encrypted.
+///
+/// From the list it is what the server says about its parts, which is only a sign. Once somebody read its bytes, it is what
+/// they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MessageProtection {
+    /// Nothing.
+    None,
+    /// It is signed, and everybody on the way can read it.
+    Signed,
+    /// All of it is encrypted.
+    Encrypted,
+    /// A part of it is encrypted.
+    Partly,
+}
+
 /// A message as a server describes it for the list, before my-mail has filed it.
 ///
 /// The recipients are kept in full up to [`MAX_RECIPIENTS`] of each kind (the "To me" filter
@@ -314,6 +329,8 @@ pub struct RemoteMessage {
     pub classification: Classification,
     /// Its size in bytes, when the server says.
     pub size: Option<u64>,
+    /// What of it is signed or encrypted, when the server says.
+    pub protection: Option<MessageProtection>,
 }
 
 /// A change to a message my-mail already holds, as a server reports it: only the fields it sent.
@@ -396,6 +413,7 @@ impl MessagePatch {
 /// It carries what a row needs: the first [`SUMMARY_RECIPIENTS`] To recipients and how many there
 /// are, but no Cc recipients (the reading pane loads every recipient with the message itself).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub struct MessageSummary {
     /// my-mail's own id for it.
     pub id: MessageId,
@@ -444,6 +462,11 @@ pub struct MessageSummary {
     pub classification: Classification,
     /// Its size in bytes, when the server said.
     pub size: Option<u64>,
+    /// What of it is signed or encrypted, as far as anybody knows.
+    pub protection: Option<MessageProtection>,
+    /// Whether its subject stands only inside of what is encrypted: [`subject`](Self::subject) is then known only because it was opened
+    /// here, and goes nowhere where others can read it ([`subject_outside`](Self::subject_outside)).
+    pub hides_subject: bool,
     /// In the Snoozed folder, when it comes back.
     pub snoozed_until: Option<Timestamp>,
     /// When it came back from there: it stands in the list as if it had come in then.
@@ -458,7 +481,21 @@ impl RemoteMessage {
     }
 }
 
+/// What stands in place of a subject that is hidden inside, where others can read it.
+pub const HIDDEN_SUBJECT: &str = "Encrypted message";
+
 impl MessageSummary {
+    /// Its subject for what isn't encrypted and may leave this computer: the name of a file, or a mail that is about it. Of one that
+    /// hides its subject it is [`HIDDEN_SUBJECT`].
+    #[must_use]
+    pub fn subject_outside(&self) -> &str {
+        if self.hides_subject {
+            HIDDEN_SUBJECT
+        } else {
+            self.subject.as_str()
+        }
+    }
+
     /// The draft it stands for while only this computer has that: the list says so, and it is opened and
     /// thrown away as the draft, never as a message.
     #[must_use]
@@ -580,6 +617,8 @@ mod tests {
             size: Some(10),
             snoozed_until: None,
             woken_at: None,
+            protection: None,
+            hides_subject: false,
         };
         let shown = format!("{summary:#?}");
         assert!(!shown.contains("Private"), "{shown}");
@@ -640,7 +679,18 @@ mod tests {
             size: None,
             snoozed_until: None,
             woken_at: None,
+            protection: None,
+            hides_subject: false,
         }
+    }
+
+    #[test]
+    fn a_hidden_subject_stays_inside() {
+        let mut summary = summary_stub();
+        summary.subject = Subject::new("Board minutes");
+        assert_eq!(summary.subject_outside(), "Board minutes");
+        summary.hides_subject = true;
+        assert_eq!(summary.subject_outside(), "Encrypted message");
     }
 
     #[test]
@@ -711,8 +761,16 @@ mod tests {
         };
         assert_eq!(bare.label(), "Ünïcode@Example.com");
         assert_eq!(bare.sort_key(), "ünïcode@example.com");
-        // Only ASCII is folded in the comparison key.
-        assert_eq!(bare.address.key(), "Ünïcode@example.com");
+        assert_eq!(bare.address.key(), "ünïcode@example.com");
+        let sent = ClaimedAddress::new("mara@xn--mnchen-3ya.example");
+        assert_eq!(
+            ClaimedAddress::new("Mara@MÜNCHEN.example").key(),
+            sent.key()
+        );
+        assert_ne!(
+            ClaimedAddress::new("mara@munchen.example").key(),
+            sent.key()
+        );
         assert_eq!(Mailbox::default().label(), "");
     }
 
@@ -784,6 +842,7 @@ mod tests {
             meeting: None,
             classification: Classification::Focused,
             size: Some(10),
+            protection: None,
         }
     }
 

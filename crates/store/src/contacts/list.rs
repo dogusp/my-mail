@@ -61,8 +61,21 @@ pub struct ContactRow {
     pub address: String,
     /// It is a favourite, at a server or on this computer.
     pub is_favourite: bool,
+    /// The star, or one of them, is kept on this computer alone.
+    pub is_star_here: bool,
     /// Whether the server has it as it is shown.
     pub waits: Waits,
+}
+
+/// One of somebody's contacts, and the groups it is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactStands {
+    /// Which.
+    pub contact: ContactId,
+    /// Its account.
+    pub account: AccountId,
+    /// Its groups.
+    pub groups: Vec<ContactGroupId>,
 }
 
 impl std::fmt::Debug for ContactRow {
@@ -252,6 +265,23 @@ impl Store {
             .await
     }
 
+    /// Where these people stand, in their order: all contacts of each, with their groups. Nothing for one that is not there any more.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn contacts_stand(
+        &self,
+        people: Vec<ContactId>,
+    ) -> Result<Vec<Vec<ContactStands>>, StoreError> {
+        self.views()
+            .read(move |connection, path| {
+                let db = Db::new(connection, path);
+                people.iter().map(|one| stands(db, one.raw())).collect()
+            })
+            .await
+    }
+
     /// A group with all who are in it. `None` when it is not there any more.
     ///
     /// # Errors
@@ -301,6 +331,21 @@ impl Store {
         }
     }
 
+    /// What the server says of a contact, without what the user changed in it and what still waits. `None` for one no server has, or that
+    /// is not there any more.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn contact_at_server(
+        &self,
+        contact: ContactId,
+    ) -> Result<Option<ContactRecord>, StoreError> {
+        self.views()
+            .read(move |connection, path| rows::text(Db::new(connection, path), contact.raw()))
+            .await
+    }
+
     /// One contact as a row, also one that is not to be seen any more while something still waits for it: it says what it was called.
     ///
     /// # Errors
@@ -346,6 +391,18 @@ impl Store {
                 params![contact.raw(), is_favourite],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// How many stars of `account` only this computer keeps: they go when its contacts do.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn stars_here(&self, account: AccountId) -> Result<u32, StoreError> {
+        self.call(move |connection, path| {
+            super::stars_here(Db::new(connection, path), &account.to_string())
         })
         .await
     }
@@ -486,18 +543,41 @@ fn letters(
     Ok(letters)
 }
 
-const ROW: &str =
-    "SELECT id, name, job, company, address, is_favourite OR is_star_here, waits FROM contacts";
+fn stands(db: Db<'_>, contact: i64) -> Result<Vec<ContactStands>, StoreError> {
+    let all: Vec<(i64, String)> = db.all(
+        "SELECT id, account_id FROM contacts WHERE person > 0 AND person = (SELECT person FROM contacts WHERE id = ?1) ORDER BY id",
+        [contact],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let one = |(id, account): (i64, String)| {
+        let groups: Vec<i64> = db.all(
+            "SELECT group_id FROM group_members WHERE contact_id = ?1 ORDER BY group_id",
+            [id],
+            |row| row.get(0),
+        )?;
+        let groups = groups.into_iter().map(|group| rows::group_id(db, group));
+        Ok(ContactStands {
+            contact: rows::contact_id(db, id)?,
+            account: account
+                .parse()
+                .map_err(|_| db.invalid("contacts", "account_id"))?,
+            groups: groups.collect::<Result<_, StoreError>>()?,
+        })
+    };
+    all.into_iter().map(one).collect()
+}
+
+const ROW: &str = "SELECT id, name, job, company, address, is_favourite OR is_star_here, is_star_here, waits FROM contacts";
 
 /// The parts of a row as they are read.
-type Parts = (i64, [String; 4], bool, i64);
+type Parts = (i64, [String; 4], [bool; 2], i64);
 
 fn parts(row: &rusqlite::Row<'_>) -> rusqlite::Result<Parts> {
     Ok((
         row.get(0)?,
         [row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?],
-        row.get(5)?,
-        row.get(6)?,
+        [row.get(5)?, row.get(6)?],
+        row.get(7)?,
     ))
 }
 
@@ -521,7 +601,8 @@ pub(super) fn person_row(db: Db<'_>, person: i64) -> Result<Option<ContactRow>, 
 
 fn as_row(db: Db<'_>, all: Vec<Parts>) -> Result<ContactRow, StoreError> {
     let first = all.first().map_or(0, |one| one.0);
-    let is_favourite = all.iter().any(|one| one.2);
+    let is_favourite = all.iter().any(|one| one.2[0]);
+    let is_star_here = all.iter().any(|one| one.2[1]);
     let shown = all.iter().map(|one| one.3).max().unwrap_or(0);
     let mut texts = <[String; 4]>::default();
     for (_, says, _, _) in all {
@@ -539,6 +620,7 @@ fn as_row(db: Db<'_>, all: Vec<Parts>) -> Result<ContactRow, StoreError> {
         company,
         address,
         is_favourite,
+        is_star_here,
         waits: waits(db, shown)?,
     })
 }
@@ -701,12 +783,16 @@ fn open(db: Db<'_>, contact: i64) -> Result<Vec<OpenContact>, StoreError> {
 }
 
 fn with(db: Db<'_>, address: &str) -> Result<Option<ContactRow>, StoreError> {
-    let person: Option<i64> = db.first(
-        "SELECT c.person FROM contact_addresses AS a JOIN contacts AS c ON c.id = a.contact_id \
-         WHERE a.address_key = ?1 AND c.person > 0 ORDER BY c.person LIMIT 1",
-        [rows::address_key(address)],
-        |row| row.get(0),
-    )?;
+    let mut person: Option<i64> = None;
+    for key in crate::address::written(&rows::address_key(address)) {
+        let found = db.first(
+            "SELECT c.person FROM contact_addresses AS a JOIN contacts AS c ON c.id = a.contact_id \
+             WHERE a.address_key = ?1 AND c.person > 0 ORDER BY c.person LIMIT 1",
+            [key],
+            |row| row.get(0),
+        )?;
+        person = [person, found].into_iter().flatten().min();
+    }
     match person {
         Some(person) => person_row(db, person),
         None => Ok(None),
@@ -718,7 +804,7 @@ fn to_read(db: Db<'_>, now: Timestamp, most: u32) -> Result<Vec<ContactToRead>, 
         "SELECT c.id, c.account_id, p.remote_id, c.remote_id FROM contacts AS c JOIN contact_places AS p ON p.id = c.place_id \
          JOIN accounts AS a ON a.id = c.account_id \
          WHERE c.to_read = 1 AND p.gone_since IS NULL AND a.removal_pending = 0 \
-           AND (c.ours_at IS NULL OR c.ours_at < ?1) ORDER BY c.id LIMIT ?2",
+           AND (c.written_at IS NULL OR c.ours_at IS NULL OR c.ours_at < ?1) ORDER BY c.id LIMIT ?2",
         params![now.unix_millis() - LAG, most],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;

@@ -18,8 +18,8 @@ use cxx_qt_lib::QString;
 use my_mail_core::commands::CommandId;
 use my_mail_core::writing::DraftId;
 use my_mail_core::{
-    AccountId, ActionCommand, AppCommand, Command, Day, FolderId, ListScope, MessageId,
-    ReadingTarget, SearchCommand, SelectionFacts, SettingChange, Settings,
+    AccountId, ActionCommand, AppCommand, Command, Day, FolderId, LabelId, ListScope, MessageId,
+    ReadingTarget, SearchCommand, SelectionFacts, SettingChange, Settings, SignInAttempt,
 };
 
 use super::account_page::qobject::AccountPage;
@@ -32,37 +32,73 @@ use super::agenda_details::qobject::AgendaDetails;
 use super::beside_card::qobject::BesideCard;
 use super::calendar::qobject::CalendarView;
 use super::calendar_day::qobject::CalendarDay;
+use super::calendar_question::qobject::CalendarQuestion;
+use super::calendar_search::qobject::CalendarSearch;
+use super::calendar_settings::qobject::CalendarSettings;
+use super::calendar_target::qobject::CalendarTarget;
+use super::calendars::qobject::Calendars;
 use super::category_picker::qobject::CategoryPicker;
 use super::command_palette::qobject::CommandPalette;
 use super::commands::{perform, qobject::Commands};
 use super::commands_view::{Naming, ready};
 use super::compose::{qobject::Compose, run};
+use super::contact_details::qobject::ContactDetails;
+use super::contact_form::qobject::ContactForm;
+use super::contact_groups::qobject::ContactGroups;
+use super::contact_twins::qobject::ContactTwins;
+use super::contacts::qobject::Contacts;
+use super::contacts_pane::qobject::ContactsPane;
 use super::draft::qobject::Draft;
 use super::draft_files::qobject::DraftFiles;
 use super::draft_notes::qobject::DraftNotes;
+use super::draft_protection::qobject::DraftProtection;
+use super::event_details::qobject::EventDetails;
+use super::event_draft::qobject::EventDraft;
+use super::event_draft_files::qobject::EventDraftFiles;
+use super::event_forms::qobject::EventForms;
+use super::event_free_times::qobject::FreeTimes;
+use super::event_guests::qobject::EventGuests;
+use super::event_repeat::qobject::EventRepeat;
+use super::event_suggestions::qobject::EventSuggestions;
+use super::event_windows::qobject::EventWindows;
+use super::event_words::qobject::EventWords;
 use super::folder_picker::qobject::FolderPicker;
 use super::folder_roles::qobject::FolderRoles;
 use super::folders::qobject::Folders;
+use super::group_people::qobject::GroupPeople;
+use super::keys::qobject::KeyPage;
+use super::mail_data::MailData;
+use super::mail_files::qobject::{MailFiles, MailFilesList};
 use super::mail_page::Missing;
+use super::mail_saving::qobject::MailSaving;
 use super::mail_status::qobject::MailStatus;
 use super::main_view::qobject::MainView;
 use super::meeting_proposal::qobject::MeetingProposal;
+use super::meeting_reminder::qobject::MeetingReminder;
 use super::message_source::qobject::MessageSource;
 use super::messages::qobject::Messages;
 use super::next_meeting::qobject::NextMeeting;
+use super::notices::qobject::Notices;
 use super::notifications::qobject::Notifications;
 use super::open_messages::qobject::OpenMessages;
 use super::outbox::qobject::Outbox;
+use super::people_keys::qobject::PeopleKeys;
 use super::preferences::qobject::Preferences;
+use super::quick_event::qobject::QuickEvent;
 use super::reading::qobject::Reading;
 use super::reading_room::{Place, Room};
 use super::reading_view::{Notice, Offer, Selection};
 use super::recipients::qobject::Recipients;
+use super::reminders::qobject::Reminders;
 use super::replies::qobject::Replies;
+use super::rule_editor::qobject::RuleEditor;
+use super::rules::qobject::Rules;
 use super::search::qobject::Search;
 use super::session::qobject::Session;
-use super::sign_in::send;
+use super::shared_calendar::qobject::SharedCalendar;
+use super::sign_in::{qobject::SignIn, send};
 use super::sign_in_view::Start;
+use super::small_month::qobject::SmallMonth;
 use super::spelling::qobject::Spelling;
 use super::suggestions::qobject::Suggestions;
 use super::toasts::qobject::Toasts;
@@ -75,6 +111,8 @@ use crate::context;
 pub(crate) struct Shared {
     /// How the last sign-in was started; `None` before any.
     last_start: Option<Start>,
+    /// Its number.
+    attempt: SignInAttempt,
     /// A removed account may still come back: its toast shows, or its Undo waits for the core.
     removal_pending: bool,
     /// A sign-in started while the accounts were on screen runs: they stay on screen until it is
@@ -87,7 +125,8 @@ pub(crate) struct Shared {
 impl Shared {
     /// A sign-in starts now: remember it for "Try again". One started over the accounts keeps
     /// them on screen until it is over; true when that changed what the window must show.
-    pub(crate) fn started(&mut self, start: Start) -> bool {
+    pub(crate) fn started(&mut self, attempt: SignInAttempt, start: Start) -> bool {
+        self.attempt = attempt;
         self.last_start = Some(start);
         let hold = self.sign_in_over_accounts || self.accounts_on_screen;
         std::mem::replace(&mut self.sign_in_over_accounts, hold) != hold
@@ -96,6 +135,17 @@ impl Shared {
     /// What "Try again" starts: the last sign-in, or my-mail's own registration before any.
     pub(crate) fn try_again(&self) -> Start {
         self.last_start.clone().unwrap_or(Start::Ours)
+    }
+
+    /// The number of the last sign-in: whatever is stopped now is that one.
+    pub(crate) fn attempt(&self) -> SignInAttempt {
+        self.attempt
+    }
+
+    /// Whether the core speaks of the last sign-in. What it said of one before that may still be on its way: the answer to
+    /// "Cancel" of a card that was closed would end the sign-in that was started after it.
+    pub(crate) fn is_latest(&self, attempt: SignInAttempt) -> bool {
+        self.attempt == attempt
     }
 
     /// The sign-in on screen is over (`SignIn.finished`). True when the window may show
@@ -173,7 +223,10 @@ struct Hub {
     room: Room,
     /// The two days the search is between, for `SearchDates`.
     search_dates: Option<(Day, Day)>,
+    /// The same for a search among the events.
+    event_dates: Option<(Day, Day)>,
     sessions: Vec<CxxQtThread<Session>>,
+    sign_ins: Vec<CxxQtThread<SignIn>>,
     folders: Vec<CxxQtThread<Folders>>,
     messages: Vec<CxxQtThread<Messages>>,
     statuses: Vec<CxxQtThread<MailStatus>>,
@@ -184,6 +237,7 @@ struct Hub {
     window_readings: Vec<CxxQtThread<Reading>>,
     open_messages: Vec<CxxQtThread<OpenMessages>>,
     draft_notes: Vec<CxxQtThread<DraftNotes>>,
+    draft_protections: Vec<CxxQtThread<DraftProtection>>,
     /// The message of the window in front, when that is one of those.
     front: Option<MessageId>,
     /// What the main window does when it comes to the front, and since when that waits.
@@ -197,11 +251,33 @@ struct Hub {
     agendas: Vec<CxxQtThread<Agenda>>,
     calendar_views: Vec<CxxQtThread<CalendarView>>,
     calendar_days: Vec<CxxQtThread<CalendarDay>>,
+    calendar_questions: Vec<CxxQtThread<CalendarQuestion>>,
+    calendar_settings: Vec<CxxQtThread<CalendarSettings>>,
+    calendar_targets: Vec<CxxQtThread<CalendarTarget>>,
+    calendar_searches: Vec<CxxQtThread<CalendarSearch>>,
+    calendars: Vec<CxxQtThread<Calendars>>,
+    shared_calendars: Vec<CxxQtThread<SharedCalendar>>,
+    event_details: Vec<CxxQtThread<EventDetails>>,
+    event_windows: Vec<CxxQtThread<EventWindows>>,
+    quick_events: Vec<CxxQtThread<QuickEvent>>,
+    event_forms: Vec<CxxQtThread<EventForms>>,
+    event_drafts: Vec<CxxQtThread<EventDraft>>,
+    event_draft_files: Vec<CxxQtThread<EventDraftFiles>>,
+    event_guests: Vec<CxxQtThread<EventGuests>>,
+    free_times: Vec<CxxQtThread<FreeTimes>>,
+    event_suggestions: Vec<CxxQtThread<EventSuggestions>>,
+    event_repeats: Vec<CxxQtThread<EventRepeat>>,
+    event_words: Vec<CxxQtThread<EventWords>>,
     agenda_details: Vec<CxxQtThread<AgendaDetails>>,
     next_meetings: Vec<CxxQtThread<NextMeeting>>,
+    meeting_reminders: Vec<CxxQtThread<MeetingReminder>>,
+    missed_reminders: Vec<CxxQtThread<Reminders>>,
+    small_months: Vec<CxxQtThread<SmallMonth>>,
     notifications: Vec<CxxQtThread<Notifications>>,
     preferences: Vec<CxxQtThread<Preferences>>,
     replies: Vec<CxxQtThread<Replies>>,
+    keys: Vec<CxxQtThread<KeyPage>>,
+    people_keys: Vec<CxxQtThread<PeopleKeys>>,
     searches: Vec<CxxQtThread<Search>>,
     actions: Vec<CxxQtThread<Actions>>,
     folder_pickers: Vec<CxxQtThread<FolderPicker>>,
@@ -211,6 +287,10 @@ struct Hub {
     beside_cards: Vec<CxxQtThread<BesideCard>>,
     add_accounts: Vec<CxxQtThread<AddAccount>>,
     folder_roles: Vec<CxxQtThread<FolderRoles>>,
+    mail_files: Vec<CxxQtThread<MailFiles>>,
+    mail_files_lists: Vec<CxxQtThread<MailFilesList>>,
+    mail_savings: Vec<CxxQtThread<MailSaving>>,
+    notices: Vec<CxxQtThread<Notices>>,
     meeting_proposals: Vec<CxxQtThread<MeetingProposal>>,
     command_palettes: Vec<CxxQtThread<CommandPalette>>,
     composes: Vec<CxxQtThread<Compose>>,
@@ -221,6 +301,17 @@ struct Hub {
     outboxes: Vec<CxxQtThread<Outbox>>,
     writings: Vec<CxxQtThread<Writing>>,
     spellings: Vec<CxxQtThread<Spelling>>,
+    contacts: Vec<CxxQtThread<Contacts>>,
+    contacts_panes: Vec<CxxQtThread<ContactsPane>>,
+    contact_details: Vec<CxxQtThread<ContactDetails>>,
+    contact_forms: Vec<CxxQtThread<ContactForm>>,
+    contact_groups: Vec<CxxQtThread<ContactGroups>>,
+    group_people: Vec<CxxQtThread<GroupPeople>>,
+    contact_twins: Vec<CxxQtThread<ContactTwins>>,
+    /// The names the contacts' objects showed last.
+    account_names: MailData,
+    rules: Vec<CxxQtThread<Rules>>,
+    rule_editors: Vec<CxxQtThread<RuleEditor>>,
 }
 
 thread_local! {
@@ -387,12 +478,109 @@ pub(crate) fn attach_calendar_day(thread: CxxQtThread<CalendarDay>) {
     with(|hub| hub.calendar_days.push(thread));
 }
 
+pub(crate) fn attach_calendar_question(thread: CxxQtThread<CalendarQuestion>) {
+    with(|hub| hub.calendar_questions.push(thread));
+}
+
+pub(crate) fn attach_calendar_settings(thread: CxxQtThread<CalendarSettings>) {
+    with(|hub| hub.calendar_settings.push(thread));
+}
+
+pub(crate) fn attach_calendar_search(thread: CxxQtThread<CalendarSearch>) {
+    with(|hub| hub.calendar_searches.push(thread));
+}
+
+pub(crate) fn attach_calendar_target(thread: CxxQtThread<CalendarTarget>) {
+    with(|hub| hub.calendar_targets.push(thread));
+}
+
+pub(crate) fn attach_calendars(thread: CxxQtThread<Calendars>) {
+    with(|hub| hub.calendars.push(thread));
+}
+
+pub(crate) fn attach_shared_calendar(thread: CxxQtThread<SharedCalendar>) {
+    with(|hub| hub.shared_calendars.push(thread));
+}
+
+/// Calls `SharedCalendar` after the current call.
+pub(crate) fn shared_calendar(
+    call: impl FnOnce(Pin<&mut SharedCalendar>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.shared_calendars, call);
+}
+
+pub(crate) fn attach_sign_in(thread: CxxQtThread<SignIn>) {
+    with(|hub| hub.sign_ins.push(thread));
+}
+
+/// Calls `SignIn` after the current call.
+pub(crate) fn sign_in(call: impl FnOnce(Pin<&mut SignIn>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.sign_ins, call);
+}
+
+pub(crate) fn attach_event_details(thread: CxxQtThread<EventDetails>) {
+    with(|hub| hub.event_details.push(thread));
+}
+
+pub(crate) fn attach_event_windows(thread: CxxQtThread<EventWindows>) {
+    with(|hub| hub.event_windows.push(thread));
+}
+
+pub(crate) fn attach_quick_event(thread: CxxQtThread<QuickEvent>) {
+    with(|hub| hub.quick_events.push(thread));
+}
+
+pub(crate) fn attach_event_forms(thread: CxxQtThread<EventForms>) {
+    with(|hub| hub.event_forms.push(thread));
+}
+
+pub(crate) fn attach_event_draft(thread: CxxQtThread<EventDraft>) {
+    with(|hub| hub.event_drafts.push(thread));
+}
+
+/// Registers an `EventDraftFiles`.
+pub(crate) fn attach_event_draft_files(thread: CxxQtThread<EventDraftFiles>) {
+    with(|hub| hub.event_draft_files.push(thread));
+}
+
+pub(crate) fn attach_event_guests(thread: CxxQtThread<EventGuests>) {
+    with(|hub| hub.event_guests.push(thread));
+}
+
+pub(crate) fn attach_free_times(thread: CxxQtThread<FreeTimes>) {
+    with(|hub| hub.free_times.push(thread));
+}
+
+pub(crate) fn attach_event_suggestions(thread: CxxQtThread<EventSuggestions>) {
+    with(|hub| hub.event_suggestions.push(thread));
+}
+
+pub(crate) fn attach_event_repeat(thread: CxxQtThread<EventRepeat>) {
+    with(|hub| hub.event_repeats.push(thread));
+}
+
+pub(crate) fn attach_event_words(thread: CxxQtThread<EventWords>) {
+    with(|hub| hub.event_words.push(thread));
+}
+
 pub(crate) fn attach_agenda_details(thread: CxxQtThread<AgendaDetails>) {
     with(|hub| hub.agenda_details.push(thread));
 }
 
 pub(crate) fn attach_next_meeting(thread: CxxQtThread<NextMeeting>) {
     with(|hub| hub.next_meetings.push(thread));
+}
+
+pub(crate) fn attach_meeting_reminder(thread: CxxQtThread<MeetingReminder>) {
+    with(|hub| hub.meeting_reminders.push(thread));
+}
+
+pub(crate) fn attach_reminders(thread: CxxQtThread<Reminders>) {
+    with(|hub| hub.missed_reminders.push(thread));
+}
+
+pub(crate) fn attach_small_month(thread: CxxQtThread<SmallMonth>) {
+    with(|hub| hub.small_months.push(thread));
 }
 
 pub(crate) fn attach_notifications(thread: CxxQtThread<Notifications>) {
@@ -410,6 +598,24 @@ pub(crate) fn attach_replies(thread: CxxQtThread<Replies>) {
 /// Queues `call` to `Replies`.
 pub(crate) fn replies(call: impl FnOnce(Pin<&mut Replies>) + Clone + Send + 'static) {
     post(|hub| &mut hub.replies, call);
+}
+
+pub(crate) fn attach_keys(thread: CxxQtThread<KeyPage>) {
+    with(|hub| hub.keys.push(thread));
+}
+
+/// Queues `call` to `KeyPage`.
+pub(crate) fn keys(call: impl FnOnce(Pin<&mut KeyPage>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.keys, call);
+}
+
+pub(crate) fn attach_people_keys(thread: CxxQtThread<PeopleKeys>) {
+    with(|hub| hub.people_keys.push(thread));
+}
+
+/// Queues `call` to `PeopleKeys`.
+pub(crate) fn people_keys(call: impl FnOnce(Pin<&mut PeopleKeys>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.people_keys, call);
 }
 
 pub(crate) fn attach_search(thread: CxxQtThread<Search>) {
@@ -447,6 +653,22 @@ pub(crate) fn attach_add_account(thread: CxxQtThread<AddAccount>) {
 
 pub(crate) fn attach_folder_roles(thread: CxxQtThread<FolderRoles>) {
     with(|hub| hub.folder_roles.push(thread));
+}
+
+pub(crate) fn attach_mail_files(thread: CxxQtThread<MailFiles>) {
+    with(|hub| hub.mail_files.push(thread));
+}
+
+pub(crate) fn attach_mail_files_list(thread: CxxQtThread<MailFilesList>) {
+    with(|hub| hub.mail_files_lists.push(thread));
+}
+
+pub(crate) fn attach_mail_saving(thread: CxxQtThread<MailSaving>) {
+    with(|hub| hub.mail_savings.push(thread));
+}
+
+pub(crate) fn attach_notices(thread: CxxQtThread<Notices>) {
+    with(|hub| hub.notices.push(thread));
 }
 
 pub(crate) fn attach_folder_picker(thread: CxxQtThread<FolderPicker>) {
@@ -498,6 +720,24 @@ pub(crate) fn attach_spelling(thread: CxxQtThread<Spelling>) {
     with(|hub| hub.spellings.push(thread));
 }
 
+pub(crate) fn attach_rules(thread: CxxQtThread<Rules>) {
+    with(|hub| hub.rules.push(thread));
+}
+
+/// Calls `Rules` after the current call.
+pub(crate) fn rules(call: impl FnOnce(Pin<&mut Rules>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.rules, call);
+}
+
+pub(crate) fn attach_rule_editor(thread: CxxQtThread<RuleEditor>) {
+    with(|hub| hub.rule_editors.push(thread));
+}
+
+/// Calls `RuleEditor` after the current call.
+pub(crate) fn rule_editor(call: impl FnOnce(Pin<&mut RuleEditor>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.rule_editors, call);
+}
+
 /// Calls `Compose` after the current call.
 pub(crate) fn compose(call: impl FnOnce(Pin<&mut Compose>) + Clone + Send + 'static) {
     post(|hub| &mut hub.composes, call);
@@ -512,10 +752,22 @@ pub(crate) fn attach_draft_notes(thread: CxxQtThread<DraftNotes>) {
     with(|hub| hub.draft_notes.push(thread));
 }
 
+pub(crate) fn attach_draft_protection(thread: CxxQtThread<DraftProtection>) {
+    with(|hub| hub.draft_protections.push(thread));
+}
+
+/// Calls every `DraftProtection` after the current call.
+pub(crate) fn draft_protections(
+    call: impl FnOnce(Pin<&mut DraftProtection>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.draft_protections, call);
+}
+
 /// What is written changed (`writing_desk`): the objects of the drafts show it.
 pub(crate) fn writing_changed() {
     drafts(Draft::refresh);
     post(|hub| &mut hub.draft_notes, DraftNotes::refresh);
+    draft_protections(DraftProtection::refresh);
     post(|hub| &mut hub.recipients, Recipients::refresh);
     post(|hub| &mut hub.suggestions, Suggestions::refresh);
     post(|hub| &mut hub.draft_files, DraftFiles::refresh);
@@ -622,6 +874,28 @@ pub(crate) fn folder_roles(call: impl FnOnce(Pin<&mut FolderRoles>) + Clone + Se
     post(|hub| &mut hub.folder_roles, call);
 }
 
+/// Calls `MailFiles` after the current call.
+pub(crate) fn mail_files(call: impl FnOnce(Pin<&mut MailFiles>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.mail_files, call);
+}
+
+/// The same for its lists.
+pub(crate) fn mail_files_lists(
+    call: impl FnOnce(Pin<&mut MailFilesList>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.mail_files_lists, call);
+}
+
+/// Calls `MailSaving` after the current call.
+pub(crate) fn mail_savings(call: impl FnOnce(Pin<&mut MailSaving>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.mail_savings, call);
+}
+
+/// Calls `Notices` after the current call.
+pub(crate) fn notices(call: impl FnOnce(Pin<&mut Notices>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.notices, call);
+}
+
 /// Calls `MessageSource` after the current call.
 pub(crate) fn message_source(call: impl FnOnce(Pin<&mut MessageSource>) + Clone + Send + 'static) {
     post(|hub| &mut hub.message_sources, call);
@@ -639,11 +913,87 @@ pub(crate) fn category_picker(
     post(|hub| &mut hub.category_pickers, call);
 }
 
+pub(crate) fn attach_contacts(thread: CxxQtThread<Contacts>) {
+    with(|hub| hub.contacts.push(thread));
+}
+
+/// Calls `Contacts` after the current call.
+pub(crate) fn contacts(call: impl FnOnce(Pin<&mut Contacts>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.contacts, call);
+}
+
+pub(crate) fn attach_contacts_pane(thread: CxxQtThread<ContactsPane>) {
+    with(|hub| hub.contacts_panes.push(thread));
+}
+
+/// Calls `ContactsPane` after the current call.
+pub(crate) fn contacts_pane(call: impl FnOnce(Pin<&mut ContactsPane>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.contacts_panes, call);
+}
+
+pub(crate) fn attach_contact_details(thread: CxxQtThread<ContactDetails>) {
+    with(|hub| hub.contact_details.push(thread));
+}
+
+/// Calls `ContactDetails` after the current call.
+pub(crate) fn contact_details(
+    call: impl FnOnce(Pin<&mut ContactDetails>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.contact_details, call);
+}
+
+pub(crate) fn attach_contact_form(thread: CxxQtThread<ContactForm>) {
+    with(|hub| hub.contact_forms.push(thread));
+}
+
+/// Calls `ContactForm` after the current call.
+pub(crate) fn contact_form(call: impl FnOnce(Pin<&mut ContactForm>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.contact_forms, call);
+}
+
+pub(crate) fn attach_contact_groups(thread: CxxQtThread<ContactGroups>) {
+    with(|hub| hub.contact_groups.push(thread));
+}
+
+/// Calls `ContactGroups` after the current call.
+pub(crate) fn contact_groups(call: impl FnOnce(Pin<&mut ContactGroups>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.contact_groups, call);
+}
+
+pub(crate) fn attach_group_people(thread: CxxQtThread<GroupPeople>) {
+    with(|hub| hub.group_people.push(thread));
+}
+
+/// Calls `GroupPeople` after the current call.
+pub(crate) fn group_people(call: impl FnOnce(Pin<&mut GroupPeople>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.group_people, call);
+}
+
+pub(crate) fn attach_contact_twins(thread: CxxQtThread<ContactTwins>) {
+    with(|hub| hub.contact_twins.push(thread));
+}
+
+/// Calls `ContactTwins` after the current call.
+pub(crate) fn contact_twins(call: impl FnOnce(Pin<&mut ContactTwins>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.contact_twins, call);
+}
+
 /// What the actions go by changed (`acting`): what shows it is written again.
 pub(crate) fn acting_changed() {
     commands(Commands::refresh);
     actions(Actions::refresh);
     category_picker(CategoryPicker::refresh);
+    rule_editor(RuleEditor::refresh);
+    // The accounts' names stand on every page of the contacts.
+    let names = acting::with(|acting| acting.data.names());
+    if with(|hub| std::mem::replace(&mut hub.account_names, names.clone()) != names) {
+        contacts(Contacts::refresh);
+        contacts_pane(ContactsPane::refresh);
+        contact_details(ContactDetails::refresh);
+        contact_form(ContactForm::refresh);
+        contact_groups(ContactGroups::refresh);
+        contact_twins(ContactTwins::refresh);
+    }
 }
 
 /// A folder's name is typed, in its row of the folder pane.
@@ -654,6 +1004,12 @@ pub(crate) fn name_folder(naming: Naming) {
 /// Opens a folder from the picker, the palette or a menu, and the mail when the agenda is shown.
 pub(crate) fn go_to_folder(folder: FolderId) {
     folders(move |folders| folders.show_folder(folder));
+    request(CommandId::ShowMail.id());
+}
+
+/// Opens a label's list, and shows its row when it has one.
+pub(crate) fn go_to_label(label: LabelId) {
+    folders(move |folders| folders.show_label(label));
     request(CommandId::ShowMail.id());
 }
 
@@ -673,12 +1029,33 @@ pub(crate) fn undo_toast() {
     post(|hub| &mut hub.toasts, Toasts::act);
 }
 
+/// The toast says something that nobody may miss, in its turn; `seen` is sent once the user is done with it.
+pub(crate) fn tell_in_turn(notice: Notice, seen: Option<Command>) {
+    post(
+        |hub| &mut hub.toasts,
+        move |toasts| toasts.tell_in_turn(notice, seen),
+    );
+}
+
 /// The toast says something, and has a second button before its first.
 pub(crate) fn tell_with(notice: Notice, second: Option<(&'static str, Offer)>) {
     post(
         |hub| &mut hub.toasts,
         move |toasts| toasts.tell_with(notice, second),
     );
+}
+
+/// The toast says how far something is, which may just `begin`.
+pub(crate) fn tell_progress(notice: Notice, begins: bool) {
+    post(
+        |hub| &mut hub.toasts,
+        move |toasts| toasts.tell_progress(notice, begins),
+    );
+}
+
+/// It is over, and nothing is said about it.
+pub(crate) fn progress_over() {
+    post(|hub| &mut hub.toasts, Toasts::progress_over);
 }
 
 /// Calls `Agenda` after the current call.
@@ -696,6 +1073,86 @@ pub(crate) fn calendar_day(call: impl FnOnce(Pin<&mut CalendarDay>) + Clone + Se
     post(|hub| &mut hub.calendar_days, call);
 }
 
+/// Calls `CalendarQuestion` after the current call.
+pub(crate) fn calendar_question(
+    call: impl FnOnce(Pin<&mut CalendarQuestion>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.calendar_questions, call);
+}
+
+/// Calls `CalendarTarget` after the current call.
+pub(crate) fn calendar_target(
+    call: impl FnOnce(Pin<&mut CalendarTarget>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.calendar_targets, call);
+}
+
+/// Calls `CalendarSearch` after the current call.
+pub(crate) fn calendar_search(
+    call: impl FnOnce(Pin<&mut CalendarSearch>) + Clone + Send + 'static,
+) {
+    post(|hub| &mut hub.calendar_searches, call);
+}
+
+/// Calls `Calendars` after the current call.
+pub(crate) fn calendars(call: impl FnOnce(Pin<&mut Calendars>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.calendars, call);
+}
+
+/// Calls every `EventDetails` after the current call: that of the quick look and those of the windows.
+pub(crate) fn event_details(call: impl FnOnce(Pin<&mut EventDetails>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.event_details, call);
+}
+
+/// Calls `EventWindows` after the current call.
+pub(crate) fn event_windows(call: impl FnOnce(Pin<&mut EventWindows>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.event_windows, call);
+}
+
+/// Calls `QuickEvent` after the current call.
+pub(crate) fn quick_event(call: impl FnOnce(Pin<&mut QuickEvent>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.quick_events, call);
+}
+
+/// Calls `EventForms` after the current call.
+pub(crate) fn event_forms(call: impl FnOnce(Pin<&mut EventForms>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.event_forms, call);
+}
+
+/// Calls every `EventDraft` after the current call.
+pub(crate) fn event_drafts(call: impl FnOnce(Pin<&mut EventDraft>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.event_drafts, call);
+}
+
+/// Calls every `EventWords` after the current call.
+pub(crate) fn event_words(call: impl FnOnce(Pin<&mut EventWords>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.event_words, call);
+}
+
+/// What stands in the forms of events changed (`event_desk`): their objects show it.
+pub(crate) fn event_written() {
+    event_drafts(EventDraft::refresh);
+    event_words(EventWords::refresh);
+    post(|hub| &mut hub.event_draft_files, EventDraftFiles::refresh);
+    post(|hub| &mut hub.event_guests, EventGuests::refresh);
+    post(|hub| &mut hub.event_repeats, EventRepeat::refresh);
+    post(|hub| &mut hub.free_times, FreeTimes::refresh);
+    post(|hub| &mut hub.event_suggestions, EventSuggestions::refresh);
+}
+
+/// The toast of a change in the calendar that can be taken back; `starts` for its first words.
+pub(crate) fn tell_step(step: i64, notice: Notice, starts: bool) {
+    post(
+        |hub| &mut hub.toasts,
+        move |toasts| toasts.tell_step(step, notice, starts),
+    );
+}
+
+/// That change can't be taken back any more, or was.
+pub(crate) fn step_over(step: i64) {
+    post(|hub| &mut hub.toasts, move |toasts| toasts.step_over(step));
+}
+
 /// Calls `AgendaDetails` after the current call.
 pub(crate) fn agenda_details(call: impl FnOnce(Pin<&mut AgendaDetails>) + Clone + Send + 'static) {
     post(|hub| &mut hub.agenda_details, call);
@@ -706,12 +1163,18 @@ pub(crate) fn notifications(call: impl FnOnce(Pin<&mut Notifications>) + Clone +
     post(|hub| &mut hub.notifications, call);
 }
 
-/// The next minute: the agenda, its details and the card write their times again.
+/// The next minute: the agenda, its details, what was found among the events, the small month, the card and the reminders write their times again.
 pub(crate) fn agenda_minute() {
     agenda(Agenda::minute);
     agenda_details(AgendaDetails::minute);
     calendar_view(CalendarView::minute);
+    event_details(EventDetails::minute);
+    calendar_search(CalendarSearch::minute);
+    post(|hub| &mut hub.small_months, SmallMonth::minute);
     post(|hub| &mut hub.next_meetings, NextMeeting::minute);
+    post(|hub| &mut hub.meeting_reminders, MeetingReminder::minute);
+    post(|hub| &mut hub.missed_reminders, Reminders::minute);
+    notifications(Notifications::minute);
 }
 
 /// Runs a command as its key does, after the current call.
@@ -832,6 +1295,7 @@ fn tell_room(room: &Room) {
     acting::with(|acting| {
         acting.place = room.place();
         acting.agenda = room.agenda();
+        acting.contacts = room.contacts();
         acting.in_place = !room.beside();
         acting.one_pane = room.one_pane();
     });
@@ -1022,8 +1486,12 @@ pub(crate) fn open_message(message: MessageId) {
     });
 }
 
-/// The next message of what stands in the list's place, or the one before.
+/// The next message of what stands in the list's place, or the one before; the next person among the contacts.
 pub(crate) fn step(step: isize) {
+    if room().contacts() {
+        contacts(move |contacts| contacts.step(step));
+        return;
+    }
     match room().place() {
         Place::Results => search(move |search| search.step(step)),
         Place::Outbox => post(|hub| &mut hub.outboxes, move |outbox| outbox.step(step)),
@@ -1053,6 +1521,11 @@ pub(crate) fn set_agenda_shown(shown: bool) {
     change_room(|room| room.set_agenda(shown));
 }
 
+/// The contacts came to stand in the list's place, or left it.
+pub(crate) fn set_contacts_shown(shown: bool) {
+    change_room(|room| room.set_contacts(shown));
+}
+
 /// The days the search is between, for "Between two dates…".
 pub(crate) fn set_search_dates(dates: Option<(Day, Day)>) {
     with(|hub| hub.search_dates = dates);
@@ -1060,6 +1533,15 @@ pub(crate) fn set_search_dates(dates: Option<(Day, Day)>) {
 
 pub(crate) fn search_dates() -> Option<(Day, Day)> {
     with(|hub| hub.search_dates)
+}
+
+/// The two days a search among the events is between, or none.
+pub(crate) fn set_event_dates(dates: Option<(Day, Day)>) {
+    with(|hub| hub.event_dates = dates);
+}
+
+pub(crate) fn event_dates() -> Option<(Day, Day)> {
+    with(|hub| hub.event_dates)
 }
 
 /// The list opened last.
@@ -1104,10 +1586,15 @@ fn tell_settings() {
     post(|hub| &mut hub.sessions, Session::refresh_settings);
     post(|hub| &mut hub.main_views, MainView::refresh);
     messages(Messages::refresh_settings);
+    contacts(Contacts::refresh);
     reading(Reading::refresh_settings);
     post(|hub| &mut hub.window_readings, Reading::refresh_settings);
     notifications(Notifications::refresh_settings);
     post(|hub| &mut hub.preferences, Preferences::refresh_settings);
+    post(
+        |hub| &mut hub.calendar_settings,
+        CalendarSettings::refresh_settings,
+    );
     post(|hub| &mut hub.writings, Writing::refresh_settings);
     post(|hub| &mut hub.spellings, Spelling::refresh_settings);
 }
@@ -1168,6 +1655,7 @@ mod tests {
             SettingChange::BodyZoom(125),
             SettingChange::Notifications(false),
             SettingChange::NextMeeting(false),
+            SettingChange::Reminders(false),
             SettingChange::NotificationContent(my_mail_core::NotificationContent::SenderOnly),
             SettingChange::Accent(my_mail_core::AccentPreference::Colour(
                 my_mail_core::AccentColour::Graphite,
@@ -1190,7 +1678,7 @@ mod tests {
     }
 
     fn command(start: &Start) -> Command {
-        start.command(ParentWindow::default())
+        start.command(SignInAttempt::next(), ParentWindow::default())
     }
 
     #[test]
@@ -1203,7 +1691,7 @@ mod tests {
         // Sign in again → the wrong account (state 11) → Try again.
         let account = summary();
         let mut shared = Shared::default();
-        shared.started(Start::Again(account.clone()));
+        shared.started(SignInAttempt::next(), Start::Again(account.clone()));
         let again = shared.try_again();
         assert_eq!(again, Start::Again(account.clone()));
         assert!(matches!(
@@ -1211,7 +1699,7 @@ mod tests {
             Command::SignInAgain { account: id, .. } if id == account.id
         ));
         // Trying again remembers it again.
-        shared.started(again);
+        shared.started(SignInAttempt::next(), again);
         assert_eq!(shared.try_again(), Start::Again(account));
     }
 
@@ -1220,9 +1708,9 @@ mod tests {
         let mut shared = Shared::default();
         let theirs = organisation("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "example.org")
             .expect("a checked registration");
-        shared.started(theirs.clone());
+        shared.started(SignInAttempt::next(), theirs.clone());
         assert_eq!(shared.try_again(), theirs);
-        shared.started(Start::Ours);
+        shared.started(SignInAttempt::next(), Start::Ours);
         assert_eq!(shared.try_again(), Start::Ours);
         assert!(matches!(
             command(&shared.try_again()),
@@ -1234,17 +1722,34 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_sign_in_is_spoken_of() {
+        let (first, second) = (SignInAttempt::next(), SignInAttempt::next());
+        let mut shared = Shared::default();
+        shared.started(first, Start::Ours);
+        assert!(shared.is_latest(first));
+        shared.sign_in_over();
+        assert!(shared.is_latest(first), "until there is another");
+        shared.started(second, Start::Again(summary()));
+        // The answer to closing the first one's card comes now.
+        assert!(!shared.is_latest(first) && shared.is_latest(second));
+        assert_eq!(shared.attempt(), second, "\"Cancel\" is for this one");
+    }
+
+    #[test]
     fn a_sign_in_started_over_the_accounts_keeps_them_until_it_is_over() {
         let mut shared = Shared::default();
         shared.shown(true);
-        assert!(shared.started(Start::Ours), "the window is told");
+        assert!(
+            shared.started(SignInAttempt::next(), Start::Ours),
+            "the window is told"
+        );
         assert!(shared.holds_accounts());
         // The last account's toast ends meanwhile: the accounts stay.
         assert!(shared.set_removal_pending(true));
         assert!(shared.set_removal_pending(false));
         assert!(shared.holds_accounts());
         // Try again while it runs changes nothing.
-        assert!(!shared.started(shared.try_again()));
+        assert!(!shared.started(SignInAttempt::next(), shared.try_again()));
         assert!(shared.sign_in_over());
         assert!(!shared.holds_accounts());
         assert!(!shared.sign_in_over(), "once");
@@ -1254,7 +1759,7 @@ mod tests {
     fn a_sign_in_from_first_start_holds_nothing() {
         let mut shared = Shared::default();
         shared.shown(false);
-        assert!(!shared.started(Start::Ours));
+        assert!(!shared.started(SignInAttempt::next(), Start::Ours));
         assert!(!shared.holds_accounts());
         assert!(!shared.sign_in_over());
     }

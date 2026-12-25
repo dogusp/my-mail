@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use my_mail_model::{AccountId, MessageId, Rule, RuleFolder, RuleId, RuleLock, StepId};
+use my_mail_model::{
+    AccountId, MessageId, Rule, RuleFolder, RuleId, RuleLock, RulePerson, StepId, Subject,
+};
 use my_mail_provider::RulesAt;
 use my_mail_store::RuleProblem;
 
@@ -37,6 +39,13 @@ pub enum RulesCommand {
         request: u64,
         /// As it is now.
         rule: Rule<RuleFolder>,
+    },
+    /// "Always do this with such mail…": what a rule for mail like this one can look for. Answered with [`RulesEvent::Like`].
+    Like {
+        /// Comes back with the answer.
+        request: u64,
+        /// The message.
+        message: MessageId,
     },
     /// Keep it.
     Save {
@@ -177,6 +186,45 @@ pub struct RulesPage {
     pub is_forbidden: bool,
 }
 
+/// A message a rule would fit, as "Show them" lists it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RuleFound {
+    /// Who it says it is from: the name, or the address without one; empty without either.
+    pub from: String,
+    /// Its subject.
+    pub subject: Subject,
+}
+
+impl RuleFound {
+    /// How many are listed.
+    pub const SHOWN: usize = 4;
+}
+
+impl fmt::Debug for RuleFound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RuleFound(<redacted>)")
+    }
+}
+
+/// What a rule for mail like a message can look for.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RuleLike {
+    /// Whose message it is.
+    pub account: AccountId,
+    /// Who it says it is from.
+    pub from: Option<RulePerson>,
+    /// A word of its subject that says what it is about, in small letters.
+    pub word: Option<String>,
+}
+
+impl fmt::Debug for RuleLike {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuleLike")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What became of the rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -196,8 +244,17 @@ pub enum RulesEvent {
         request: u64,
         /// The messages it fits, the newest first.
         messages: Vec<MessageId>,
+        /// What the first [`RuleFound::SHOWN`] of them are.
+        first: Vec<RuleFound>,
         /// How many nobody can tell, as their text is not on this computer.
         unread: u32,
+    },
+    /// The answer to [`RulesCommand::Like`]; `None` when the message is gone.
+    Like {
+        /// The command's.
+        request: u64,
+        /// What it has.
+        like: Option<Box<RuleLike>>,
     },
     /// Nothing was done: the user has to be told first that changing rules outside Outlook can delete others. After
     /// [`RulesCommand::ConfirmWarning`] the command is sent again.
@@ -278,6 +335,7 @@ impl RulesEvent {
             Self::Page(_) => "RulesPage",
             Self::Checked { .. } => "RuleChecked",
             Self::Found { .. } => "RuleFound",
+            Self::Like { .. } => "RuleLike",
             Self::Warn { .. } => "RulesWarn",
             Self::Forbidden { .. } => "RulesForbidden",
             Self::NotSaved { .. } => "RuleNotSaved",

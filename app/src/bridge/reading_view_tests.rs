@@ -1,9 +1,11 @@
+use my_mail_core::writing::DraftId;
 use my_mail_core::{
-    AttachedFile, Availability, BusyTime, ConversationId, ConversationKey, Day, FileProblem,
-    FlagStatus, HtmlBody, InvitationTime, Link, Problem, ProblemReason, Quote, RemoteContent,
-    ServerId, TextBody, TextLink, Timestamp,
+    AnswerByMail, AttachedFile, Availability, BusyTime, CalendarOffer, CalendarProgress,
+    CalendarTrouble, ConversationId, ConversationKey, Day, EventThere, FileProblem, FlagStatus,
+    GuestAnswer, HtmlBody, InvitationCalendar, InvitationNote, InvitationTime, Link, Problem,
+    ProblemReason, Quote, RemoteContent, ServerId, TextBody, TextLink, Timestamp,
 };
-use my_mail_model::{ClaimedAddress, SafeFileName, Subject};
+use my_mail_model::{ClaimedAddress, DisplayName, SafeFileName, Subject};
 use my_mail_sanitize::{Policy, sanitize};
 use std::sync::Arc;
 
@@ -27,7 +29,7 @@ fn one(raw: i64) -> Selection {
 fn talk() -> Selection {
     Selection {
         target: Some(ReadingTarget::Conversation(ConversationKey {
-            folder: folder_id(1),
+            place: folder_id(1).into(),
             conversation: "talk".parse::<ConversationId>().expect("an id"),
         })),
         ahead: Vec::new(),
@@ -661,6 +663,7 @@ fn every_reason_has_words() {
         ProblemReason::NotSecure,
         ProblemReason::MailboxUnavailable,
         ProblemReason::Storage,
+        ProblemReason::EncryptedElsewhere,
         ProblemReason::Unexpected,
     ];
     let words: HashSet<&str> = reasons.into_iter().map(words::reason).collect();
@@ -1218,6 +1221,8 @@ fn file(raw: i64, name: &str, size: u64, kind: FileKind) -> AttachedFile {
         name: SafeFileName::new(name),
         size,
         kind,
+        is_encrypted: false,
+        link_host: None,
     }
 }
 
@@ -1226,7 +1231,10 @@ fn with_files() -> Run {
     let files = vec![
         file(1, "plan.pdf", 212 << 10, FileKind::File),
         file(1, "install.sh", 2_600, FileKind::Program),
-        file(1, "shared.docx", 0, FileKind::CloudLink),
+        AttachedFile {
+            link_host: Some("outlook.example.com".to_owned()),
+            ..file(1, "shared.docx", 0, FileKind::CloudLink)
+        },
     ];
     run.files(1, files, None);
     run
@@ -1257,9 +1265,14 @@ fn files_say_what_can_be_done_with_them() {
     let expected = [
         ("212 KB", "ready"),
         ("3 KB · my-mail doesn't open programs", "program"),
-        ("Link to a file", "link"),
+        ("Link to a file · opens outlook.example.com", "link"),
     ];
     assert_eq!(notes(&run), expected.map(|(a, b)| (a.into(), b.into())));
+    // Nobody knows where it leads.
+    let mut run = Run::reading(read(1));
+    let link = file(1, "shared.docx", 0, FileKind::CloudLink);
+    run.files(1, vec![link], None);
+    assert_eq!(notes(&run), [("Link to a file".into(), "link".into())]);
 }
 
 #[test]
@@ -1468,6 +1481,7 @@ fn the_log_is_told_states_and_nothing_that_was_written() {
             pictures_missing: String::new(),
             answer: "declined".to_owned(),
             files: "ready,program,link".to_owned(),
+            marks: String::new(),
         }
     );
 }
@@ -1528,6 +1542,8 @@ fn meeting() -> Invitation {
         progress: AnswerProgress::None,
         availability: Availability::Free,
         notes: Vec::new(),
+        by_mail: None,
+        calendar: None,
     }
 }
 
@@ -1570,6 +1586,9 @@ fn an_invitation_shows_its_card() {
             "Thu",
             "free",
             "You are free then",
+            "",
+            "",
+            "",
             "",
             "",
         ]
@@ -1661,6 +1680,980 @@ fn an_invitation_shows_its_card() {
         invite(&mut run, 1, change);
         assert_eq!(card(&run, role), words.into());
     }
+}
+
+/// The lines of a card with these notes: what the calendar has, the kind of the doubt, and its words.
+fn lines(change: Invitation) -> [Cell; 3] {
+    let mut run = Run::reading(read(1));
+    invite(&mut run, 1, change);
+    ["differences", "doubt", "doubtText"].map(|role| card(&run, role))
+}
+
+fn mailbox(name: &str, address: &str) -> Mailbox {
+    Mailbox {
+        name: DisplayName::new(name),
+        address: ClaimedAddress::new(address),
+    }
+}
+
+/// The time the calendar has where the mail says another: an hour earlier.
+fn earlier() -> Option<InvitationTime> {
+    let at = |minutes: i64| Timestamp::from_unix_millis(NOW + minutes * 60_000);
+    Some(InvitationTime::Timed {
+        start: at(180),
+        end: at(240),
+    })
+}
+
+fn in_calendar(title: Option<&str>, location: Option<&str>) -> InvitationNote {
+    InvitationNote::InCalendar {
+        title: title.map(Subject::new),
+        location: location.map(str::to_owned),
+        repeats_otherwise: true,
+    }
+}
+
+const THERE: &str = "Thursday 17 December, 13:00–14:00";
+const OTHERWISE: &str = "In your calendar it repeats in another way.";
+
+#[test]
+#[allow(clippy::too_many_lines)] // One list of cards.
+fn a_change_nobody_can_check_says_so_quietly() {
+    let uncertain = |is_there| InvitationNote::SenderUncertain {
+        organiser: Some(mailbox("Priya Raman", "priya@example.com")),
+        is_there,
+    };
+    let cancelled = InvitationState::Cancelled { in_calendar: false };
+    let instead = format!("instead of {THERE}");
+    let both = format!("{instead}\nRoom 4 instead of Room 2\n{OTHERWISE}");
+    let title = format!("Q1 planning instead of Q1 plans\nRoom 4 instead of Room 2\n{OTHERWISE}");
+    let holds = format!("In your calendar: {THERE}");
+    for (change, differences, rest) in [
+        (
+            Invitation {
+                instead_of: earlier(),
+                notes: vec![uncertain(true)],
+                ..meeting()
+            },
+            instead.as_str(),
+            ", so your calendar changes only when you answer.",
+        ),
+        // Without the buttons it can't say so.
+        (
+            Invitation {
+                instead_of: earlier(),
+                can_answer: false,
+                notes: vec![in_calendar(None, Some("Room 2")), uncertain(true)],
+                ..meeting()
+            },
+            both.as_str(),
+            ". Your calendar was not changed.",
+        ),
+        (
+            Invitation {
+                notes: vec![
+                    in_calendar(Some("Q1 plans"), Some("Room\n2")),
+                    uncertain(true),
+                ],
+                ..meeting()
+            },
+            title.as_str(),
+            ", so your calendar still has Room 2.",
+        ),
+        // The calendar has no place.
+        (
+            Invitation {
+                notes: vec![in_calendar(None, Some("")), uncertain(true)],
+                ..meeting()
+            },
+            OTHERWISE,
+            ". Your calendar was not changed.",
+        ),
+        (
+            Invitation {
+                state: cancelled,
+                can_answer: false,
+                instead_of: earlier(),
+                notes: vec![uncertain(true)],
+                ..meeting()
+            },
+            holds.as_str(),
+            ", so it is still in your calendar.",
+        ),
+        // Nobody looked into the calendar: nothing is said of it.
+        (
+            Invitation {
+                state: cancelled,
+                can_answer: false,
+                notes: vec![uncertain(false)],
+                ..meeting()
+            },
+            "",
+            ".",
+        ),
+    ] {
+        let words = format!("my-mail can't tell whether this really came from Priya{rest}");
+        let expected: [Cell; 3] = [differences.into(), "info".into(), words.into()];
+        assert_eq!(lines(change), expected);
+    }
+    // Nobody is named as the organiser.
+    let unnamed = InvitationNote::SenderUncertain {
+        organiser: None,
+        is_there: false,
+    };
+    let [_, _, words] = lines(Invitation {
+        notes: vec![unnamed],
+        ..meeting()
+    });
+    assert_eq!(
+        words,
+        "my-mail can't tell whether this really came from the organiser.".into()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One list of cards.
+fn a_change_from_somebody_else_than_the_organiser_is_a_warning() {
+    let priya = || Some(mailbox("Priya Raman", "priya@example.com"));
+    let other = |person, is_cancellation, is_there| InvitationNote::FromSomebodyElse {
+        person,
+        from: Some(mailbox("Priya Raman", "sam.lee@example.net")),
+        is_cancellation,
+        is_there,
+    };
+    let failed = |person, is_there| InvitationNote::SenderFailed { person, is_there };
+    let holds = format!("In your calendar: {THERE}");
+    let open = |instead_of, note| Invitation {
+        can_answer: false,
+        can_propose: false,
+        instead_of,
+        notes: vec![note],
+        ..meeting()
+    };
+    let proposal = |note| Invitation {
+        state: InvitationState::Proposal,
+        answer: Some(InvitationAnswer::Tentative),
+        ..open(earlier(), note)
+    };
+    let organises =
+        "Priya Raman organises this meeting, but this mail came from sam.lee@example.net.";
+    for (change, differences, words) in [
+        (
+            open(earlier(), other(priya(), false, true)),
+            holds.as_str(),
+            format!("{organises} Your calendar was not changed. If in doubt, ask Priya."),
+        ),
+        (
+            open(None, other(priya(), true, true)),
+            "",
+            format!("{organises} The meeting is still in your calendar. If in doubt, ask Priya."),
+        ),
+        // Nobody looked into the calendar.
+        (
+            open(None, other(priya(), true, false)),
+            "",
+            format!("{organises} If in doubt, ask Priya."),
+        ),
+        (
+            open(None, other(None, true, true)),
+            "",
+            "This mail came from sam.lee@example.net. The meeting is still in your calendar."
+                .to_owned(),
+        ),
+        // A name that shows an address of its own is not repeated.
+        (
+            open(
+                None,
+                other(
+                    Some(mailbox("boss@example.com", "priya@example.com")),
+                    true,
+                    false,
+                ),
+            ),
+            "",
+            "priya@example.com organises this meeting, but this mail came from sam.lee@example.net. \
+             If in doubt, ask priya@example.com."
+                .to_owned(),
+        ),
+        // Somebody's answer to the user's own meeting: its own words say the time.
+        (
+            proposal(other(priya(), false, true)),
+            "",
+            "This is an answer for Priya Raman, but it came from sam.lee@example.net. Your guest list was not changed. \
+             If in doubt, ask Priya."
+                .to_owned(),
+        ),
+        (
+            open(earlier(), failed(priya(), true)),
+            holds.as_str(),
+            "This may not be from Priya: the sender of this mail didn't pass the check. Your calendar was not changed. \
+             If in doubt, ask Priya, by phone and not by answering."
+                .to_owned(),
+        ),
+        (
+            open(None, failed(priya(), true)),
+            "",
+            "This may not be from Priya: the sender of this mail didn't pass the check. The meeting is still in your calendar. \
+             If in doubt, ask Priya, by phone and not by answering."
+                .to_owned(),
+        ),
+        (
+            open(None, failed(priya(), false)),
+            "",
+            "This may not be from Priya: the sender of this mail didn't pass the check. \
+             If in doubt, ask Priya, by phone and not by answering."
+                .to_owned(),
+        ),
+        (
+            open(None, failed(None, false)),
+            "",
+            "The sender of this mail didn't pass the check.".to_owned(),
+        ),
+        (
+            proposal(failed(priya(), true)),
+            "",
+            "This may not be from Priya: the sender of this mail didn't pass the check. Your guest list was not changed. \
+             If in doubt, ask Priya, by phone and not by answering."
+                .to_owned(),
+        ),
+    ] {
+        let expected: [Cell; 3] = [differences.into(), "warning".into(), words.into()];
+        assert_eq!(lines(change), expected);
+    }
+}
+
+/// An invitation at a mail server, whose answer goes by mail; `draft` is that mail in the outbox.
+fn by_mail(draft: Option<i64>, progress: AnswerProgress) -> Invitation {
+    Invitation {
+        progress,
+        by_mail: Some(AnswerByMail {
+            to: Some(mailbox("Priya Raman", "priya@example.com")),
+            from: Some("club@example.org".parse().expect("an address")),
+            draft: draft.and_then(DraftId::from_raw),
+        }),
+        ..meeting()
+    }
+}
+
+#[test]
+fn what_speaks_of_an_answer_by_mail_is_said_quietly() {
+    let mailed = || by_mail(None, AnswerProgress::None);
+    let other = |title, organiser| InvitationNote::OtherMeetingThere {
+        title: Subject::new(title),
+        organiser,
+    };
+    let sam = || Some(mailbox("Sam Lee", "sam.lee@example.net"));
+    let nobody = |mut invitation: Invitation| {
+        if let Some(by_mail) = &mut invitation.by_mail {
+            by_mail.to = None;
+        }
+        invitation
+    };
+    let (unreachable, unnamed) = (
+        InvitationNote::OrganiserUnreachable,
+        InvitationNote::NotNamed,
+    );
+    for (invitation, notes, words) in [
+        (
+            mailed(),
+            vec![other("Winter party", sam())],
+            "Your calendar already has “Winter party” from sam.lee@example.net under the same number, so this one can't be \
+             added beside it. Your answer goes to Priya by mail.",
+        ),
+        (
+            meeting(),
+            vec![other("", None)],
+            "Your calendar already has “(No title)” under the same number, so this one can't be added beside it.",
+        ),
+        (
+            mailed(),
+            vec![unnamed.clone()],
+            "You aren't on the guest list. Your answer goes out as club@example.org.",
+        ),
+        (
+            nobody(mailed()),
+            vec![unreachable, unnamed],
+            "The organiser left no mail address, so nobody can get an answer. You aren't on the guest list.",
+        ),
+    ] {
+        let shown = lines(Invitation {
+            notes,
+            ..invitation
+        });
+        assert_eq!(shown, ["", "info", words].map(Cell::from));
+    }
+    // What speaks against the sender stands alone, wherever it is among the notes.
+    let failed = InvitationNote::SenderFailed {
+        person: None,
+        is_there: false,
+    };
+    let [_, kind, words] = lines(Invitation {
+        notes: vec![InvitationNote::NotNamed, failed],
+        ..mailed()
+    });
+    assert_eq!(kind, "warning".into());
+    assert_eq!(
+        words,
+        "The sender of this mail didn't pass the check.".into()
+    );
+}
+
+#[test]
+fn a_card_says_how_the_mail_with_the_answer_goes() {
+    let mut run = Run::reading(read(1));
+    let given = |progress| Invitation {
+        answer: Some(InvitationAnswer::Accepted),
+        ..by_mail(Some(5), progress)
+    };
+    let waits = || AnswerProgress::Waiting {
+        until: Timestamp::from_unix_millis(NOW),
+        delayed: true,
+    };
+    let failed = || AnswerProgress::Failed(problem(ProblemReason::Unexpected));
+    let shown = |run: &Run| (card(run, "answerText"), card(run, "canSendAgain"));
+    let text = |words: &str, again| (Cell::from(words), Cell::Flag(again));
+    // Nothing here is a toast: the mail has its own.
+    assert_eq!(invite(&mut run, 1, given(waits())), Vec::new());
+    assert_eq!(
+        shown(&run),
+        text("You accepted", false),
+        "there is a connection"
+    );
+    run.view
+        .synced(account(), &Activity::Offline { retry_at: None });
+    run.settle();
+    let later = "You accepted. Priya is told when you're back online.";
+    assert_eq!(shown(&run), text(later, false));
+    for progress in [
+        AnswerProgress::Sending,
+        AnswerProgress::Unknown,
+        AnswerProgress::None,
+    ] {
+        assert_eq!(invite(&mut run, 1, given(progress)), Vec::new());
+        assert_eq!(shown(&run), text("You accepted", false));
+    }
+    assert_eq!(invite(&mut run, 1, given(failed())), Vec::new());
+    let not_told = "You accepted, but Priya wasn't told: the mail couldn't be sent.";
+    assert_eq!(shown(&run), text(not_told, true));
+    run.view.send_answer_again(0);
+    let again = WritingCommand::SendAgain {
+        draft: DraftId::from_raw(5).expect("an id"),
+    };
+    assert_eq!(run.settle(), [Effect::Send(Command::Writing(again))]);
+    let mut proposed = given(failed());
+    proposed.answer = Some(InvitationAnswer::Tentative);
+    proposed.proposed = Some(friday());
+    proposed.by_mail.as_mut().expect("by mail").to = None;
+    invite(&mut run, 1, proposed);
+    assert_eq!(
+        card(&run, "answerText"),
+        "You said maybe and proposed Friday 18 December, 14:00–15:00, but the organiser wasn't told: the mail couldn't be sent."
+            .into()
+    );
+    // It is on its way by now, or was never a mail.
+    for other in [given(AnswerProgress::Sending), meeting()] {
+        invite(&mut run, 1, other);
+        run.view.send_answer_again(0);
+        run.view.send_answer_again(7);
+        assert_eq!(run.settle(), Vec::new());
+    }
+}
+
+#[test]
+fn an_answer_by_mail_has_the_toast_of_its_mail_and_no_other() {
+    let mut run = Run::reading(read(1));
+    invite(&mut run, 1, by_mail(None, AnswerProgress::None));
+    run.view.answer_invitation(0, "accepted");
+    let asked = |answer, propose, comment: &str| {
+        Effect::Send(Command::Reading(ReadingCommand::AnswerInvitation {
+            message: id(1),
+            answer,
+            propose,
+            comment: comment.to_owned(),
+        }))
+    };
+    assert_eq!(run.settle(), [asked(InvitationAnswer::Accepted, None, "")]);
+    assert_eq!(card(&run, "answerText"), "You accepted".into());
+    assert!(run.view.to_propose(0).expect("a time").by_mail);
+    run.view.propose(Proposal {
+        by_mail: true,
+        ..proposal(InvitationAnswer::Declined)
+    });
+    assert_eq!(
+        run.settle(),
+        [asked(InvitationAnswer::Declined, Some(friday()), "Friday?")]
+    );
+    // It never became a mail, so nothing else says it.
+    let failed = |draft| {
+        let why = AnswerProgress::Failed(problem(ProblemReason::Storage));
+        by_mail(draft, why)
+    };
+    let effects = invite(&mut run, 1, failed(None));
+    let [notice] = notices(&effects)[..] else {
+        panic!("one toast");
+    };
+    assert!(
+        notice
+            .text
+            .starts_with("Couldn't send your answer “Q1 planning”.")
+    );
+    // As a mail that was not sent it is told of with the other mails.
+    run.view.answer_invitation(0, "accepted");
+    run.settle();
+    assert_eq!(invite(&mut run, 1, failed(Some(5))), Vec::new());
+    assert!(run.view.answered.is_empty());
+}
+
+/// The same with what is said of the user's calendar, which has the meeting.
+fn beside(change: InvitationCalendar) -> Invitation {
+    let event = EventThere {
+        id: my_mail_core::calendar::EventId::from_raw(3).expect("an id"),
+        occurrence: None,
+        day: Day::new(2026, 12, 17).expect("a day"),
+    };
+    Invitation {
+        calendar: Some(InvitationCalendar {
+            event: Some(event),
+            ..change
+        }),
+        ..by_mail(None, AnswerProgress::None)
+    }
+}
+
+fn from_lena(is_on_list: bool) -> Invitation {
+    let guest = GuestAnswer {
+        person: mailbox("Lena Fischer", "lena@example.com"),
+        answer: InvitationAnswer::Declined,
+        note: "I'm travelling.".to_owned(),
+        is_on_list,
+    };
+    Invitation {
+        state: InvitationState::Guest,
+        can_answer: false,
+        answer: Some(InvitationAnswer::Declined),
+        ..beside(InvitationCalendar {
+            guest: Some(guest),
+            offer: (!is_on_list).then_some(CalendarOffer::GuestList),
+            ..InvitationCalendar::default()
+        })
+    }
+}
+
+/// The values of these roles.
+fn values<const N: usize>(run: &Run, roles: [&str; N]) -> [Cell; N] {
+    roles.map(|role| card(run, role))
+}
+
+#[test]
+fn a_change_that_leaves_the_answer_is_brought_in_with_one_press() {
+    let mut run = Run::reading(read(1));
+    let uncertain = InvitationNote::SenderUncertain {
+        organiser: Some(mailbox("Priya Raman", "priya@example.com")),
+        is_there: true,
+    };
+    let change = |progress| Invitation {
+        can_answer: false,
+        answer: Some(InvitationAnswer::Accepted),
+        notes: vec![uncertain.clone()],
+        ..beside(InvitationCalendar {
+            offer: Some(CalendarOffer::Update),
+            stays: Some(InvitationAnswer::Accepted),
+            progress,
+            ..InvitationCalendar::default()
+        })
+    };
+    invite(&mut run, 1, change(CalendarProgress::None));
+    let roles = ["stays", "offer", "answerText", "calendarFailed", "show"];
+    let expected = [
+        "You accepted, and that stays",
+        "Update my calendar",
+        "",
+        "",
+        "",
+    ];
+    assert_eq!(values(&run, roles), expected.map(Cell::from));
+    let take = ReadingCommand::TakeIntoCalendar { message: id(1) };
+    run.view.take_into_calendar(0);
+    // Nobody gets a mail and nothing can be undone, so there is no toast.
+    assert_eq!(run.settle(), [Effect::Send(Command::Reading(take.clone()))]);
+    for progress in [CalendarProgress::Saving, CalendarProgress::Waiting] {
+        assert_eq!(invite(&mut run, 1, change(progress)), Vec::new());
+        run.view.take_into_calendar(0);
+        assert_eq!(run.settle(), Vec::new(), "it is at work");
+    }
+    let failed = CalendarProgress::Failed(problem(ProblemReason::Storage));
+    assert_eq!(invite(&mut run, 1, change(failed)), Vec::new());
+    assert_eq!(
+        card(&run, "calendarFailed"),
+        "Couldn't save “Q1 planning”.".into()
+    );
+    run.view.take_into_calendar(0);
+    assert_eq!(run.commands(), [take]);
+    // The calendar has it now, and the answer can be changed again.
+    let done = Invitation {
+        answer: Some(InvitationAnswer::Accepted),
+        ..beside(InvitationCalendar {
+            is_up_to_date: true,
+            takes_answer: true,
+            ..InvitationCalendar::default()
+        })
+    };
+    invite(&mut run, 1, done);
+    let roles = ["calendarDone", "answerText", "stays", "offer"];
+    let expected = ["Your calendar is up to date", "You accepted", "", ""];
+    assert_eq!(values(&run, roles), expected.map(Cell::from));
+    run.view.take_into_calendar(0);
+    run.view.take_into_calendar(9);
+    run.view.try_calendar_again(0);
+    run.view.show_in_calendar(0);
+    assert_eq!(run.settle(), Vec::new());
+}
+
+#[test]
+fn a_guests_answer_is_added_by_hand_and_can_be_undone() {
+    let mut run = Run::reading(read(1));
+    invite(&mut run, 1, from_lena(false));
+    let hint = "my-mail can't tell for certain that this came from Lena, so you add it to the guest list yourself.";
+    let expected = [
+        ("guest", "declined"),
+        ("guestText", "Lena declined: “I'm travelling.”"),
+        ("offer", "Add to the guest list"),
+        ("doubt", "info"),
+        ("doubtText", hint),
+        // Theirs, and not the user's own.
+        ("answer", ""),
+        ("answerText", ""),
+        ("calendarDone", ""),
+        ("show", ""),
+    ];
+    assert_eq!(
+        values(&run, expected.map(|(role, _)| role)),
+        expected.map(|(_, words)| Cell::from(words))
+    );
+    run.view.take_into_calendar(0);
+    let take = ReadingCommand::TakeIntoCalendar { message: id(1) };
+    // It is told once it can be taken back, and once.
+    assert_eq!(run.settle(), [Effect::Send(Command::Reading(take))]);
+    let mut held = from_lena(false);
+    if let Some(calendar) = &mut held.calendar {
+        (calendar.progress, calendar.can_undo) = (CalendarProgress::Waiting, true);
+    }
+    let effects = invite(&mut run, 1, held.clone());
+    let [notice] = notices(&effects)[..] else {
+        panic!("one toast");
+    };
+    assert_eq!(notice.text, "Lena is on your guest list as declined");
+    let undo = Command::Reading(ReadingCommand::UndoAnswer { message: id(1) });
+    assert_eq!(notice.offer, Some(("Undo", Offer::Send(undo))));
+    assert_eq!(invite(&mut run, 1, held), Vec::new());
+    assert_eq!(invite(&mut run, 1, from_lena(true)), Vec::new());
+    let roles = ["calendarDone", "show", "offer", "doubt"];
+    let expected = ["On your guest list", "Show in calendar", "", ""];
+    assert_eq!(values(&run, roles), expected.map(Cell::from));
+    run.view.show_in_calendar(0);
+    let effects = run.settle();
+    let [Effect::ShowEvent(Key::Stored { occurrence, .. }, day)] = &effects[..] else {
+        panic!("the calendar opens");
+    };
+    assert_eq!((*occurrence, Some(*day)), (None, Day::new(2026, 12, 17)));
+}
+
+#[test]
+fn a_guests_answer_from_another_address_is_only_looked_at() {
+    let sam = InvitationNote::FromSomebodyElse {
+        person: Some(mailbox("Lena Fischer", "lena@example.com")),
+        from: Some(mailbox("Sam Lee", "sam.lee@example.net")),
+        is_cancellation: false,
+        is_there: true,
+    };
+    let doubted = |state| Invitation {
+        state,
+        can_answer: false,
+        notes: vec![sam.clone()],
+        ..beside(InvitationCalendar::default())
+    };
+    let mut run = Run::reading(read(1));
+    invite(&mut run, 1, doubted(InvitationState::Guest));
+    let words = "This is an answer for Lena Fischer, but it came from sam.lee@example.net. Your guest list was not changed. \
+                 If in doubt, ask Lena.";
+    let roles = ["doubt", "doubtText", "show", "offer", "guestText"];
+    let expected = ["warning", words, "Show in calendar", "", ""];
+    assert_eq!(values(&run, roles), expected.map(Cell::from));
+    // With another time there is nothing to press.
+    invite(&mut run, 1, doubted(InvitationState::Proposal));
+    assert_eq!(card(&run, "show"), "".into());
+    // The user's own calendar, beside a change by a stranger.
+    invite(&mut run, 1, doubted(InvitationState::Open));
+    assert_eq!(card(&run, "show"), "Show in calendar".into());
+    // The calendar was not looked into.
+    let mut unknown = doubted(InvitationState::Open);
+    unknown.calendar = None;
+    invite(&mut run, 1, unknown);
+    assert_eq!(card(&run, "show"), "".into());
+    run.view.show_in_calendar(0);
+    assert_eq!(run.settle(), Vec::new());
+    let other = InvitationNote::OtherMeetingThere {
+        title: Subject::new("Winter party"),
+        organiser: None,
+    };
+    let beside_it = Invitation {
+        notes: vec![other],
+        ..beside(InvitationCalendar::default())
+    };
+    invite(&mut run, 1, beside_it);
+    assert_eq!(card(&run, "show"), "Show the other one".into());
+}
+
+#[test]
+fn the_buttons_come_once_it_is_known_what_is_there() {
+    let looking = Invitation {
+        can_answer: false,
+        calendar: Some(InvitationCalendar {
+            is_looking: true,
+            ..InvitationCalendar::default()
+        }),
+        ..by_mail(None, AnswerProgress::None)
+    };
+    let words =
+        "my-mail is still looking whether this is in your calendar. The buttons come right after.";
+    assert_eq!(lines(looking), ["", "info", words].map(Cell::from));
+}
+
+#[test]
+fn an_answer_that_goes_into_the_calendar_is_told_once_it_is_held() {
+    let mut run = Run::reading(read(1));
+    let takes = |change| {
+        beside(InvitationCalendar {
+            takes_answer: true,
+            ..change
+        })
+    };
+    invite(&mut run, 1, takes(InvitationCalendar::default()));
+    run.view.answer_invitation(0, "tentative");
+    assert!(notices(&run.settle()).is_empty(), "not stored yet");
+    let held = Invitation {
+        answer: Some(InvitationAnswer::Tentative),
+        ..takes(InvitationCalendar {
+            can_undo: true,
+            ..InvitationCalendar::default()
+        })
+    };
+    let effects = invite(&mut run, 1, held.clone());
+    let [notice] = notices(&effects)[..] else {
+        panic!("one toast");
+    };
+    assert_eq!(notice.text, "You said maybe “Q1 planning”");
+    assert!(notice.undoable && !notice.error);
+    // Without time to undo the card says it alone; and what is only a mail has the toast of its mail.
+    run.view.answer_invitation(0, "accepted");
+    run.settle();
+    assert_eq!(
+        invite(&mut run, 1, takes(InvitationCalendar::default())),
+        Vec::new()
+    );
+    let mut nowhere = takes(InvitationCalendar::default());
+    if let Some(calendar) = &mut nowhere.calendar {
+        calendar.event = None;
+    }
+    invite(&mut run, 1, nowhere);
+    run.view.answer_invitation(0, "declined");
+    assert!(notices(&run.settle()).is_empty());
+    assert_eq!(invite(&mut run, 1, held), Vec::new(), "it was a mail");
+    // The same with another time.
+    run.view.propose(Proposal {
+        by_mail: true,
+        ..proposal(InvitationAnswer::Tentative)
+    });
+    assert!(notices(&run.settle()).is_empty());
+    let again = takes(InvitationCalendar {
+        can_undo: true,
+        ..InvitationCalendar::default()
+    });
+    let effects = invite(&mut run, 1, again);
+    let texts: Vec<_> = notices(&effects).iter().map(|one| &one.text).collect();
+    assert_eq!(texts, ["Proposed a new time for “Q1 planning”"]);
+}
+
+#[test]
+fn several_invitations_are_said_to_be_among_the_files() {
+    let mut run = Run::reading(read(1));
+    let sentence = "3 invitations came in this mail. They are below, as files.";
+    assert_eq!(run.held[0].invitations_text, "");
+    assert!(!aloud(&run).contains("invitations"));
+    let several = |pane, count| ReadingEvent::SeveralInvitations {
+        pane,
+        message: id(1),
+        count,
+    };
+    // Of a showing that is not on screen any more.
+    run.tell(several(PaneId(99), 5));
+    assert_eq!(run.held[0].invitations_text, "");
+    let pane = run.pane();
+    run.tell(several(pane, 3));
+    assert_eq!(run.held[0].invitations_text, sentence);
+    assert_eq!(run.held[0].parts[1], Vec::<Vec<Cell>>::new());
+    assert!(aloud(&run).contains(sentence));
+}
+
+#[test]
+fn what_went_wrong_with_an_answer_is_said_in_its_place() {
+    let mut run = Run::reading(read(1));
+    let trouble = |trouble| Invitation {
+        answer: Some(InvitationAnswer::Accepted),
+        ..beside(InvitationCalendar {
+            trouble: Some(trouble),
+            takes_answer: true,
+            ..InvitationCalendar::default()
+        })
+    };
+    invite(&mut run, 1, trouble(CalendarTrouble::NotTaken));
+    let not_taken = "Priya gets your answer, but your calendar didn't take it.";
+    assert_eq!(card(&run, "answerText"), not_taken.into());
+    assert_eq!(card(&run, "canTryCalendar"), Cell::Flag(true));
+    assert_eq!(card(&run, "calendarRefused"), Cell::Flag(true));
+    run.view.try_calendar_again(0);
+    let again = ReadingCommand::TryCalendarAgain { message: id(1) };
+    assert_eq!(run.commands(), [again]);
+    // The mail wasn't sent either, which comes first.
+    let mut neither = trouble(CalendarTrouble::NotTaken);
+    neither.progress = AnswerProgress::Failed(problem(ProblemReason::Unexpected));
+    if let Some(by_mail) = &mut neither.by_mail {
+        by_mail.draft = DraftId::from_raw(5);
+    }
+    invite(&mut run, 1, neither);
+    assert_eq!(card(&run, "canTryCalendar"), Cell::Flag(false));
+    assert_eq!(card(&run, "canSendAgain"), Cell::Flag(true));
+    run.view.try_calendar_again(0);
+    assert_eq!(run.settle(), Vec::new());
+    let other_time = Invitation {
+        answer: None,
+        ..trouble(CalendarTrouble::OtherTime)
+    };
+    invite(&mut run, 1, other_time);
+    let words =
+        "The time changed before your answer went out, so it wasn't sent. Please answer again.";
+    let roles = ["timeChanged", "answerText"];
+    assert_eq!(values(&run, roles), [words, ""].map(Cell::from));
+    assert_eq!(card(&run, "canAnswer"), Cell::Flag(true));
+    // What was deleted has no other time.
+    let gone = Invitation {
+        answer: None,
+        ..trouble(CalendarTrouble::Gone)
+    };
+    invite(&mut run, 1, gone);
+    let words = "This meeting isn't in your calendar any more, so your answer wasn't sent. Please answer again.";
+    assert_eq!(values(&run, roles), [words, ""].map(Cell::from));
+    // The server would tell Priya a second time.
+    invite(&mut run, 1, trouble(CalendarTrouble::NotTakenForGood));
+    assert_eq!(values(&run, roles), ["", not_taken].map(Cell::from));
+    let flags = ["canTryCalendar", "calendarRefused"].map(|role| card(&run, role));
+    assert_eq!(flags, [false, true].map(Cell::Flag));
+    run.view.try_calendar_again(0);
+    assert_eq!(run.settle(), Vec::new());
+}
+
+/// Somebody the user always encrypts to.
+fn always(name: &str, address: &str) -> Marked {
+    Marked {
+        people: vec![who(name, address)],
+        is_certain: true,
+    }
+}
+
+fn answer_asks(raw: i64, answer: InvitationAnswer, marked: Marked) -> ReadingEvent {
+    ReadingEvent::AnswerAsks {
+        message: id(raw),
+        answer,
+        propose: None,
+        comment: String::new(),
+        marked,
+    }
+}
+
+const ALWAYS_PRIYA: &str =
+    "You always encrypt to Priya Raman, but mails about meetings can't be encrypted.";
+
+#[test]
+fn an_answer_that_would_go_readable_waits_for_a_yes_of_its_own() {
+    let priya = || always("Priya Raman", "priya@example.org");
+    for goes in [true, false] {
+        let mut run = Run::reading(read(1));
+        invite(&mut run, 1, by_mail(None, AnswerProgress::None));
+        run.view.propose(Proposal {
+            by_mail: true,
+            ..proposal(InvitationAnswer::Declined)
+        });
+        run.settle();
+        let asks = ReadingEvent::AnswerAsks {
+            message: id(1),
+            answer: InvitationAnswer::Declined,
+            propose: Some(friday()),
+            comment: "Friday?".to_owned(),
+            marked: priya(),
+        };
+        assert_eq!(
+            run.tell(asks.clone()),
+            [Effect::AskAnswer(ALWAYS_PRIYA.to_owned())]
+        );
+        // The core says that nothing was sent.
+        invite(&mut run, 1, by_mail(None, AnswerProgress::None));
+        assert!(run.view.answered.is_empty());
+        assert_eq!(card(&run, "answer"), "".into());
+        run.view.settle_answer(goes);
+        let effects = run.settle();
+        if !goes {
+            assert_eq!(effects, [], "nothing is sent");
+            assert_eq!(card(&run, "answer"), "".into());
+            // Nothing is left that could be answered once more.
+            run.view.settle_answer(true);
+            assert_eq!(run.settle(), []);
+            continue;
+        }
+        assert_eq!(
+            effects,
+            [Effect::Send(Command::Reading(
+                ReadingCommand::AnswerReadably {
+                    message: id(1),
+                    answer: InvitationAnswer::Declined,
+                    propose: Some(friday()),
+                    comment: "Friday?".to_owned(),
+                    agreed: priya(),
+                }
+            ))]
+        );
+        assert_eq!(card(&run, "answer"), "declined".into());
+        // Somebody else was marked meanwhile: the yes was not for them.
+        assert_eq!(run.tell(asks), [Effect::AskAnswer(ALWAYS_PRIYA.to_owned())]);
+        run.view.settle_answer(true);
+        run.settle();
+        // It never became a mail: that is said as for every answer.
+        let failed = AnswerProgress::Failed(problem(ProblemReason::Storage));
+        let effects = invite(&mut run, 1, by_mail(None, failed));
+        assert_eq!(notices(&effects).len(), 1);
+    }
+}
+
+#[test]
+fn an_answer_is_asked_about_where_it_was_given() {
+    let accepted = || {
+        answer_asks(
+            1,
+            InvitationAnswer::Accepted,
+            always("Priya Raman", "priya@example.org"),
+        )
+    };
+    // A window of its own gave it, not this view.
+    let mut run = Run::reading(read(1));
+    invite(&mut run, 1, by_mail(None, AnswerProgress::None));
+    assert_eq!(run.tell(accepted()), []);
+    run.view.settle_answer(true);
+    assert_eq!(run.settle(), []);
+    // The user has answered something else since.
+    run.view.answer_invitation(0, "accepted");
+    run.view.answer_invitation(0, "declined");
+    run.settle();
+    assert_eq!(run.tell(accepted()), []);
+    // It is on its way: a later question is about another one.
+    run.view.answer_invitation(0, "accepted");
+    run.settle();
+    run.tell(ReadingEvent::AnswerSent {
+        message: id(1),
+        answer: InvitationAnswer::Accepted,
+    });
+    assert_eq!(run.tell(accepted()), []);
+
+    // The window asks about its own.
+    let mut view = ReadingView::of_window(PaneId(1 << 40), id(1));
+    view.apply(ReadingEvent::Shown(showing(PaneId(1 << 40), vec![read(1)])));
+    view.apply(ReadingEvent::Invitation {
+        message: id(1),
+        invitation: Box::new(by_mail(None, AnswerProgress::None)),
+    });
+    view.answer_invitation(0, "accepted");
+    view.take_effects();
+    view.apply(accepted());
+    assert_eq!(
+        view.take_effects(),
+        [Effect::AskAnswer(ALWAYS_PRIYA.to_owned())]
+    );
+}
+
+/// The toast of an answer that goes into the calendar waits for the yes, too.
+#[test]
+fn an_answer_that_goes_into_the_calendar_is_told_after_the_yes() {
+    let takes = |can_undo| Invitation {
+        answer: can_undo.then_some(InvitationAnswer::Accepted),
+        ..beside(InvitationCalendar {
+            takes_answer: true,
+            can_undo,
+            ..InvitationCalendar::default()
+        })
+    };
+    for goes in [true, false] {
+        let mut run = Run::reading(read(1));
+        invite(&mut run, 1, takes(false));
+        run.view.answer_invitation(0, "accepted");
+        run.settle();
+        let marked = always("Priya Raman", "priya@example.org");
+        run.tell(answer_asks(1, InvitationAnswer::Accepted, marked));
+        assert!(
+            run.view.to_tell.is_empty(),
+            "another change can be held meanwhile"
+        );
+        invite(&mut run, 1, takes(false));
+        run.view.settle_answer(goes);
+        run.settle();
+        let effects = invite(&mut run, 1, takes(true));
+        let told: Vec<_> = notices(&effects)
+            .iter()
+            .map(|one| one.text.as_str())
+            .collect();
+        let wanted: &[&str] = if goes {
+            &["You accepted “Q1 planning”"]
+        } else {
+            &[]
+        };
+        assert_eq!(told, wanted);
+    }
+}
+
+#[test]
+fn questions_about_two_answers_come_one_after_the_other() {
+    let mut run = Run::reading(read(1));
+    invite(&mut run, 1, by_mail(None, AnswerProgress::None));
+    run.view.answer_invitation(0, "accepted");
+    run.view.select(one(2));
+    run.shown(vec![read(2)]);
+    invite(&mut run, 2, by_mail(None, AnswerProgress::None));
+    run.view.answer_invitation(0, "declined");
+    run.settle();
+    let first = answer_asks(
+        1,
+        InvitationAnswer::Accepted,
+        always("Priya Raman", "priya@example.org"),
+    );
+    let second = answer_asks(
+        2,
+        InvitationAnswer::Declined,
+        always("Mateo Silva", "mateo@example.org"),
+    );
+    assert_eq!(
+        run.tell(first),
+        [Effect::AskAnswer(ALWAYS_PRIYA.to_owned())]
+    );
+    assert_eq!(run.tell(second), [], "it waits");
+    run.view.settle_answer(false);
+    let words = "You always encrypt to Mateo Silva, but mails about meetings can't be encrypted.";
+    assert_eq!(run.settle(), [Effect::AskAnswer(words.to_owned())]);
+    run.view.settle_answer(true);
+    let commands = run.commands();
+    assert!(
+        matches!(
+            &commands[..],
+            [ReadingCommand::AnswerReadably { message, .. }] if *message == id(2)
+        ),
+        "{commands:?}"
+    );
 }
 
 #[test]
@@ -1776,6 +2769,7 @@ fn proposal(answer: InvitationAnswer) -> Proposal {
         start,
         end,
         note: "Friday?".to_owned(),
+        by_mail: false,
     }
 }
 
@@ -1792,6 +2786,7 @@ fn a_proposal_is_an_answer_with_another_time() {
         message,
         start,
         end,
+        by_mail: false,
     };
     assert_eq!(run.view.to_propose(0), Some(about));
     assert_eq!(run.view.to_propose(1), None);
@@ -2263,4 +3258,397 @@ fn a_body_of_any_length_is_read_as_far_as_there_is_room() {
         "{}",
         text.len()
     );
+}
+
+// ----- What is signed or encrypted -----
+
+use my_mail_core::keys::{KeyTrouble, KeysWork, OwnKeyId};
+use my_mail_core::protection::{EncryptionMark, KeyChoice, ProtectedFrame};
+
+const KEY: OwnKeyId = OwnKeyId::from_bytes([7; 16]);
+
+fn sealed(notice: ProtectionNotice) -> ProtectionView {
+    ProtectionView {
+        encryption: Some(EncryptionMark::Whole),
+        notice: Some(notice),
+        is_closed: true,
+        ..ProtectionView::default()
+    }
+}
+
+fn locked() -> ProtectionNotice {
+    ProtectionNotice::Unlock {
+        key: KEY,
+        is_wrong: false,
+    }
+}
+
+impl Run {
+    fn protected(&mut self, raw: i64, protection: ProtectionView) -> Vec<Effect> {
+        let pane = self.pane();
+        self.tell(ReadingEvent::Protection {
+            pane,
+            message: id(raw),
+            protection: Box::new(protection),
+        })
+    }
+
+    /// A message that stays closed behind this notice.
+    fn closed(notice: ProtectionNotice) -> Self {
+        let mut run = Self::reading(read(1));
+        run.protected(1, sealed(notice));
+        run.body(1, BodyState::Closed);
+        run
+    }
+
+    fn act(&mut self, part: &str, act: Act) -> Vec<Effect> {
+        self.view.act(0, part, act.id());
+        self.settle()
+    }
+
+    fn unlock(&mut self, part: &str) -> Vec<Effect> {
+        let words = TypedPassword::new("words".to_owned());
+        self.view.unlock(0, part, words, true);
+        self.settle()
+    }
+
+    fn notice(&self) -> &NoticeFace {
+        self.held[0].protection.notice.as_ref().expect("a notice")
+    }
+}
+
+/// The number of the one thing the keys were asked to do.
+fn task(effects: &[Effect]) -> KeysTask {
+    match effects {
+        [
+            Effect::Send(Command::Keys(
+                task,
+                KeysCommand::Unlock {
+                    key, until_closed, ..
+                },
+            )),
+        ] => {
+            assert_eq!((*key, *until_closed), (KEY, true));
+            *task
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn opened_again(effects: &[Effect]) -> bool {
+    let again = ReadingCommand::TryAgain {
+        pane: PaneId(1),
+        message: id(1),
+    };
+    effects == [Effect::Send(Command::Reading(again))]
+}
+
+#[test]
+fn what_is_protected_belongs_to_its_message_and_showing() {
+    let mut run = Run::reading(read(1));
+    assert_eq!(run.held[0].protection, Protected::default());
+    run.protected(2, sealed(locked()));
+    run.view.apply(ReadingEvent::Protection {
+        pane: PaneId(0),
+        message: id(1),
+        protection: Box::new(sealed(locked())),
+    });
+    run.settle();
+    assert_eq!(run.held[0].protection, Protected::default());
+    run.protected(1, sealed(locked()));
+    run.body(1, BodyState::Closed);
+    assert_eq!(run.held[0].body_state, "closed");
+    assert!(run.notice().asks);
+}
+
+#[test]
+fn a_passphrase_that_is_right_opens_the_message() {
+    let mut run = Run::closed(locked());
+    let task = task(&run.unlock(""));
+    assert!(run.notice().is_busy);
+    // Once is enough while it is tried.
+    assert_eq!(run.unlock(""), Vec::new());
+    // What the keys do for somebody else is not this.
+    let done = |task| KeysEvent::Done {
+        task,
+        done: KeysDone::Unlocked(KEY),
+    };
+    run.view.keys_told(&done(KeysTask::next()));
+    assert_eq!(run.settle(), Vec::new());
+    assert!(run.notice().is_busy);
+    run.view.keys_told(&done(task));
+    assert!(opened_again(&run.settle()));
+    assert!(!run.notice().is_busy);
+}
+
+#[test]
+fn a_passphrase_that_is_wrong_is_said_at_the_field() {
+    let mut run = Run::closed(locked());
+    let mut pieces = vec![run.notice().piece.clone()];
+    let first = task(&run.unlock(""));
+    pieces.push(run.notice().piece.clone());
+    let no = |task, why| KeysEvent::NotDone {
+        task,
+        what: KeysWork::Unlock(KEY),
+        why,
+    };
+    run.view.keys_told(&no(first, KeyTrouble::WrongPassphrase));
+    assert_eq!(run.settle(), Vec::new());
+    assert_eq!(
+        run.notice().problem,
+        "That isn't the passphrase of this key."
+    );
+    assert!(!run.notice().is_busy);
+    pieces.push(run.notice().piece.clone());
+    // Another try clears it.
+    let second = task(&run.unlock(""));
+    assert_ne!(first, second);
+    assert_eq!(run.notice().problem, "");
+    // Each is good for one try, and the field empties itself by this.
+    let pieces: Vec<_> = pieces
+        .into_iter()
+        .chain([run.notice().piece.clone()])
+        .collect();
+    assert_ne!(pieces[0], pieces[1]);
+    assert_eq!(
+        pieces[1], pieces[2],
+        "it stays while the passphrase is typed again"
+    );
+    assert_ne!(pieces[2], pieces[3]);
+    // The answer to the first one comes too late to count.
+    run.view.keys_told(&no(first, KeyTrouble::WrongPassphrase));
+    run.settle();
+    assert!(run.notice().is_busy);
+}
+
+#[test]
+fn an_unlocked_key_opens_nothing_when_another_message_is_shown() {
+    let mut run = Run::closed(locked());
+    let task = task(&run.unlock(""));
+    run.view.select(one(2));
+    run.shown(vec![read(2)]);
+    run.view.keys_told(&KeysEvent::Done {
+        task,
+        done: KeysDone::Unlocked(KEY),
+    });
+    assert_eq!(run.settle(), Vec::new());
+}
+
+#[test]
+fn a_passphrase_goes_only_where_it_is_asked_for() {
+    let mut run = Run::closed(ProtectionNotice::NoKey);
+    assert_eq!(run.unlock(""), Vec::new());
+    let mut run = Run::closed(locked());
+    assert_eq!(run.unlock("2"), Vec::new());
+    run.view
+        .unlock(4, "", TypedPassword::new("words".to_owned()), false);
+    assert_eq!(run.settle(), Vec::new());
+}
+
+#[test]
+fn what_waits_for_the_keyring_opens_by_itself_once() {
+    let mut run = Run::closed(ProtectionNotice::KeyringLocked);
+    assert_eq!(
+        run.act("", Act::UnlockKeyring),
+        [Effect::Send(Command::UnlockKeyring)]
+    );
+    run.view.keyring_told(KeyringState::StillLocked);
+    assert_eq!(run.settle(), Vec::new());
+    assert!(run.notice().text.starts_with("Still locked."));
+    run.view.keyring_told(KeyringState::Open);
+    assert!(opened_again(&run.settle()));
+    // It is open now: nothing waits any more.
+    run.protected(1, ProtectionView::default());
+    run.view.keyring_told(KeyringState::Open);
+    assert_eq!(run.settle(), Vec::new());
+
+    let mut run = Run::closed(ProtectionNotice::NoKey);
+    run.view.keyring_told(KeyringState::Open);
+    assert_eq!(run.settle(), Vec::new());
+}
+
+/// Which key a message is signed with goes along with the question about it.
+#[test]
+fn the_buttons_about_a_key() {
+    let mut run = Run::closed(ProtectionNotice::NotTheirKey);
+    assert_eq!(run.act("", Act::Compare), Vec::new(), "no key is at hand");
+    assert_eq!(
+        run.act("", Act::AddKey),
+        [Effect::Key(KeyHelp::AddFromFile)]
+    );
+    let address = read(1).message.from.expect("a sender").address;
+    assert_eq!(
+        run.act("", Act::ShowPerson),
+        [Effect::ShowPerson(address.as_str().to_owned())]
+    );
+    let mut view = ProtectionView {
+        notice: Some(ProtectionNotice::NotTheirKey),
+        ..ProtectionView::default()
+    };
+    view.details.signer = Some(my_mail_core::protection::Signer {
+        key: my_mail_store::KeyRef::smime(b"key", b"certificate"),
+        fingerprint: "AB".repeat(32),
+        name: String::new(),
+        addresses: vec![address.as_str().to_owned()],
+        issuer: String::new(),
+        until: None,
+    });
+    let key = signed_key(&view, &read(1)).expect("a key");
+    run.protected(1, view);
+    assert_eq!(
+        run.act("", Act::Compare),
+        [Effect::Key(KeyHelp::Compare(key.clone()))]
+    );
+    assert_eq!(run.act("", Act::ShowKey), [Effect::Key(KeyHelp::Show(key))]);
+}
+
+#[test]
+fn the_buttons_of_a_notice() {
+    let mut run = Run::closed(ProtectionNotice::NoKey);
+    assert_eq!(run.act("", Act::BringIn), [Effect::BringIn]);
+    assert_eq!(run.act("", Act::Settings), [Effect::KeySettings]);
+    assert_eq!(run.act("", Act::Explain), Vec::new());
+    assert!(opened_again(&run.act("", Act::TryAgain)));
+    let from = read(1).message.from.expect("a sender");
+    let subject = read(1).message.subject.as_str().to_owned();
+    let address = from.address.as_str().to_owned();
+    assert_eq!(
+        run.act("", Act::FindKey),
+        [Effect::FindKey(address, from.name.as_str().to_owned())]
+    );
+    assert_eq!(
+        run.act("", Act::Save),
+        [Effect::SaveMessage(id(1), subject.clone())]
+    );
+    assert_eq!(
+        run.act("", Act::AskAgain),
+        [Effect::Write(account(), from, format!("Re: {subject}"))]
+    );
+    // Its subject was hidden inside, and is known here because it was open once.
+    let mut told = read(1);
+    told.message.hides_subject = true;
+    let mut other = Run::reading(told.clone());
+    other.protected(1, sealed(ProtectionNotice::NoKey));
+    other.body(1, BodyState::Closed);
+    let hidden = "Encrypted message".to_owned();
+    assert_eq!(
+        other.act("", Act::Save),
+        [Effect::SaveMessage(id(1), hidden)]
+    );
+    let who = told.message.from.expect("a sender");
+    assert_eq!(
+        other.act("", Act::AskAgain),
+        [Effect::Write(
+            account(),
+            who,
+            "Re: Encrypted message".to_owned()
+        )]
+    );
+    let moved = run.act("", Act::Junk);
+    let [Effect::Send(Command::Mail(MailCommand::Do(ActionCommand::Act { selection, action })))] =
+        &moved[..]
+    else {
+        panic!("not the move to Junk: {moved:?}");
+    };
+    assert_eq!(*selection, my_mail_core::Selection::Messages(vec![id(1)]));
+    assert_eq!(*action, MailAction::Junk);
+    run.view.act(0, "", "open-anyway");
+    run.view.act(9, "", "junk");
+    assert_eq!(run.settle(), Vec::new());
+}
+
+#[test]
+fn a_mail_that_asks_again_has_one_re() {
+    assert_eq!(answer_subject("Minutes"), "Re: Minutes");
+    assert_eq!(answer_subject("RE: Minutes"), "RE: Minutes");
+    assert_eq!(answer_subject(" \n"), "");
+    assert_eq!(answer_subject("ré"), "Re: ré");
+}
+
+#[test]
+fn later_holds_until_there_is_something_else_to_say() {
+    let mut run = Run::reading(read(1));
+    let first = |notice| ProtectionView {
+        notice: Some(notice),
+        ..ProtectionView::default()
+    };
+    run.protected(1, first(ProtectionNotice::FirstKey));
+    run.act("", Act::Later);
+    assert_eq!(run.held[0].protection.notice, None);
+    run.protected(1, first(ProtectionNotice::FirstKey));
+    assert_eq!(run.held[0].protection.notice, None);
+    run.protected(1, first(ProtectionNotice::NotTheirKey));
+    assert_eq!(run.notice().title, "This isn't Priya's key");
+}
+
+#[test]
+fn one_key_is_tried_at_a_time_and_only_one_that_was_offered() {
+    let choice = |number| KeyChoice {
+        key: OwnKeyId::from_bytes([number; 16]),
+        address: None,
+        is_used: true,
+        made: None,
+        until: None,
+        fingerprint: String::new(),
+    };
+    let mut run = Run::closed(ProtectionNotice::WhichKey {
+        choices: vec![choice(1), choice(2)],
+        tried: Vec::new(),
+    });
+    run.view.try_key(0, "", 1);
+    let tried = run.commands();
+    let [ReadingCommand::TryKey { part, key, .. }] = &tried[..] else {
+        panic!("not a key to try: {tried:?}");
+    };
+    assert_eq!((part.as_str(), *key), ("", OwnKeyId::from_bytes([2; 16])));
+    run.view.try_key(0, "", 2);
+    run.view.try_key(0, "3", 0);
+    assert!(run.commands().is_empty());
+}
+
+#[test]
+fn the_files_of_a_protected_part_stand_among_the_others() {
+    let mut run = with_files();
+    let inside = AttachedFile {
+        is_encrypted: true,
+        ..file(1, "codes.txt", 48 << 10, FileKind::File)
+    };
+    run.protected(
+        1,
+        ProtectionView {
+            encryption: Some(EncryptionMark::Partly),
+            frames: vec![ProtectedFrame {
+                part: "2".to_owned(),
+                is_signed: false,
+                state: FrameState::Closed(locked()),
+                files: vec![inside.clone()],
+            }],
+            ..ProtectionView::default()
+        },
+    );
+    assert_eq!(text(&run.held[0].parts[2][3][0]), "codes.txt");
+    assert_eq!(text(&run.held[0].parts[2][3][1]), "48 KB · encrypted too");
+    run.view.open_attachment(0, 3, ParentWindow::none());
+    let opened = run.commands();
+    let [ReadingCommand::OpenAttachment { file, .. }] = &opened[..] else {
+        panic!("not opened: {opened:?}");
+    };
+    assert_eq!(*file, inside.id);
+
+    // The passphrase its frame asks for is shown there.
+    task(&run.unlock("2"));
+    let frame = &run.held[0].protection.frames[0];
+    assert!(frame.notice.as_ref().is_some_and(|notice| notice.is_busy));
+    let opening = run.act("2", Act::OpenPart);
+    assert!(matches!(
+        opening.as_slice(),
+        [Effect::Send(Command::Reading(ReadingCommand::OpenPart { part, .. }))] if part == "2"
+    ));
+}
+
+#[test]
+fn pictures_never_load_in_an_encrypted_message() {
+    let mut run = Run::reading(read(1));
+    run.body(1, html("<p>Hi</p>", RemotePictures::Never));
+    assert!(run.held[0].pictures_never && !run.held[0].pictures_blocked);
 }

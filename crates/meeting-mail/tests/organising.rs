@@ -351,6 +351,33 @@ fn a_guest_can_be_taken_off_one_day() {
     );
 }
 
+/// An event the user had for themselves becomes a meeting, and one with nobody left in it is none any more.
+#[test]
+fn a_meeting_begins_and_ends_with_its_people() {
+    let mut alone = weekly();
+    let which = day(&alone, "20261224");
+    let mut held = alone.clone();
+    invite(held.change(which, &berlin()).unwrap(), SAM, "Sam Lee");
+    let master = alone.master_mut().unwrap();
+    master.set_attendees(&[]);
+    master.set_organizer(None);
+    assert_eq!(
+        sent(&changed(&alone, &held)),
+        [
+            ("Invitation: Q1 planning".to_owned(), vec![JONAS, LENA]),
+            ("Invitation: Q1 planning".to_owned(), vec![SAM]),
+        ]
+    );
+    let ended = changed(&held, &alone);
+    let of = |who| ("No longer invited: Q1 planning".to_owned(), vec![who]);
+    assert_eq!(sent(&ended), [of(JONAS), of(LENA), of(SAM)]);
+    assert!(ended.mails.iter().all(|mail| mail.method == Method::Cancel));
+    assert!(ended.mails[2].text.contains("When: Thursday 24 December"));
+    // Neither before nor after: nobody holds it.
+    let error = as_alex(|alex| alex.changed(Some(&alone), &alone, ""));
+    assert_eq!(error, Err(MeetingMailError::NotTheOrganiser));
+}
+
 #[test]
 fn whoever_was_uninvited_can_be_invited_again() {
     let before = meeting();

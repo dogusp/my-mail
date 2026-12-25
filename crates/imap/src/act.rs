@@ -15,10 +15,14 @@
 use std::collections::VecDeque;
 
 use crate::capability::Feature;
+use crate::command::Command;
 use crate::connection::{Connection, FolderRef, Incoming, cut_at, keep_nothing};
 use crate::error::ImapError;
+use crate::gmail::GmailLabel;
 use crate::mutf7::MailboxName;
-use crate::response::{Code, Flags, Keyword, Status, StatusLine, Untagged};
+use crate::response::{
+    Code, FetchedMessage, Flags, GmailData, Keyword, Status, StatusLine, Untagged,
+};
 use crate::scan::{FlagBatch, MAX_SET, MessageFlags};
 use crate::uids::{Uid, UidList, UidSet, UidValidity};
 
@@ -123,6 +127,35 @@ struct Accepted {
     was_there: bool,
 }
 
+/// What a message has to show after a change, and whether it is to have it or not.
+#[derive(Clone, Copy)]
+pub(crate) enum Proof<'a> {
+    /// These flags, as the protocol writes them.
+    Flags(&'a str, bool),
+    /// These labels, at Gmail.
+    Labels(&'a [GmailLabel], bool),
+}
+
+impl Proof<'_> {
+    fn is_shown(self, flags: Option<&Flags>, gmail: Option<&GmailData>) -> bool {
+        match self {
+            Self::Flags(words, set) => flags.is_some_and(|flags| shows(flags, words, set)),
+            Self::Labels(labels, set) => {
+                gmail.and_then(|gmail| gmail.shows(labels, set)) == Some(true)
+            }
+        }
+    }
+
+    /// The message that shows it, if this one does.
+    fn of(self, message: &FetchedMessage) -> Option<Uid> {
+        let is_shown = self.is_shown(message.flags.as_ref(), message.gmail.as_ref());
+        message.uid.filter(|_| is_shown)
+    }
+}
+
+/// Adds what comes after the UIDs of a command.
+type Words<'a> = &'a (dyn Fn(Command) -> Result<Command, ImapError> + Sync);
+
 impl Connection {
     /// Sets flags on messages, or takes them away. Other flags stay as they are.
     ///
@@ -183,8 +216,9 @@ impl Connection {
         // Not `.SILENT`: that the server shows a message with its new flags is what proves the change.
         let what = if set { "+FLAGS" } else { "-FLAGS" };
         let words = format!("{what} ({flags})");
-        let proof = Some((flags, set));
-        self.in_portions(validity, uids, "UID STORE", &words, proof)
+        let write = |command: Command| Ok(command.word(&words));
+        let proof = Some(Proof::Flags(flags, set));
+        self.in_portions(validity, uids, "UID STORE", &write, proof)
             .await
     }
 
@@ -200,14 +234,14 @@ impl Connection {
         self.present(uids).await
     }
 
-    /// Notes what became of messages after an `OK`: those that were shown with their new flags are done, and the flags of the rest
-    /// are looked at. Whether that could be found out of all.
+    /// Notes what became of messages after an `OK`: those that were shown as they are to be are done, and the rest
+    /// is looked at. Whether that could be found out of all.
     async fn prove(
         &mut self,
         validity: Option<UidValidity>,
         portion: &UidSet,
         shown: Vec<Uid>,
-        (words, set): (&str, bool),
+        proof: Proof<'_>,
         acted: &mut Acted,
     ) -> bool {
         let shown = shown.into_iter().collect::<UidSet>().intersection(portion);
@@ -227,7 +261,7 @@ impl Connection {
         let (done, undone): (Vec<_>, Vec<_>) = batch
             .found
             .iter()
-            .partition(|found| shows(&found.flags, words, set));
+            .partition(|found| proof.is_shown(Some(&found.flags), found.gmail.as_ref()));
         let uids = |found: Vec<&MessageFlags>| found.iter().map(|one| one.uid).collect();
         acted.done = acted.done.union(&uids(done));
         acted.undone = acted.undone.union(&uids(undone));
@@ -256,14 +290,15 @@ impl Connection {
     }
 
     /// Runs a command that changes messages, portion by portion, and stops at the first failure.
-    /// `validity` is the generation the UIDs belong to. `proof` is, for a change of flags, what the messages have to show then.
-    async fn in_portions(
+    /// `validity` is the generation the UIDs belong to. `words` is what comes after the UIDs, and `proof`, for
+    /// a change of flags or labels, what the messages have to show then.
+    pub(crate) async fn in_portions(
         &mut self,
         validity: Option<UidValidity>,
         uids: &UidSet,
         name: &'static str,
-        words: &str,
-        proof: Option<(&str, bool)>,
+        words: Words<'_>,
+        proof: Option<Proof<'_>>,
     ) -> Acted {
         let mut acted = Acted::default();
         let slow = self.timeouts().slow;
@@ -276,18 +311,21 @@ impl Connection {
                 acted.error = Some(error);
                 break;
             }
-            let mut command = self.command(name).uids(&portion);
-            if !words.is_empty() {
-                command = command.word(words);
-            }
+            let command = match words(self.command(name).uids(&portion)) {
+                Ok(command) => command,
+                Err(error) => {
+                    acted.left = portion;
+                    acted.error = Some(error);
+                    break;
+                }
+            };
             // Every message may be told about.
             let command = command.expecting(5_000, 0);
             let mut shown = Vec::new();
             let result = self
                 .run(command, None, slow, &mut |incoming| {
                     if let Incoming::Data(Untagged::Fetch(message)) = &incoming
-                        && let (Some(uid), Some(flags)) = (message.uid, &message.flags)
-                        && proof.is_some_and(|(words, set)| shows(flags, words, set))
+                        && let Some(uid) = proof.and_then(|proof| proof.of(message))
                     {
                         shown.push(uid);
                     }
@@ -418,7 +456,7 @@ impl Connection {
         // Marked means gone from the folder already; taking them away is only tidier.
         let expunged = if self.can(Feature::UidPlus) && !marked.done.is_empty() && self.is_usable()
         {
-            self.in_portions(validity, &marked.done, "UID EXPUNGE", "", None)
+            self.in_portions(validity, &marked.done, "UID EXPUNGE", &Ok, None)
                 .await
                 .error
         } else {
@@ -444,7 +482,7 @@ impl Connection {
         let mut marked = self.store(validity, uids, "\\Deleted", true).await;
         if self.can(Feature::UidPlus) && !marked.done.is_empty() && self.is_usable() {
             let expunged = self
-                .in_portions(validity, &marked.done, "UID EXPUNGE", "", None)
+                .in_portions(validity, &marked.done, "UID EXPUNGE", &Ok, None)
                 .await;
             marked.error = marked.error.or(expunged.error);
         }
@@ -722,7 +760,7 @@ impl Connection {
             return Ok(marked);
         }
         let mut deleted = self
-            .in_portions(validity, &marked.done, "UID EXPUNGE", "", None)
+            .in_portions(validity, &marked.done, "UID EXPUNGE", &Ok, None)
             .await;
         // Not removed, and yet not as they were.
         deleted.marked = std::mem::take(&mut deleted.left);

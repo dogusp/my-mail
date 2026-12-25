@@ -6,7 +6,7 @@ import MyMail
 
 // A row of the people a mail goes to (DESIGN §3.2): the label, a chip for each, and the field for
 // more, with suggestions under it. The core takes what is typed apart (`recipients`) and knows whom
-// to suggest (`suggestions`).
+// to suggest (`suggestions`; null where nobody is).
 //
 // The field is one Tab stop. Enter, Tab, comma and semicolon make a chip of what is typed; Up and Down
 // choose a suggestion, Enter and Tab take it, Esc closes them. Backspace or Left at the beginning goes
@@ -27,6 +27,11 @@ FocusScope {
     property alias trailing: trailingRow.data
     // Something here has to be put right; the words are under the row.
     property string problem
+    // Why nothing can be changed here, for screen readers; whoever uses the field shows it under the row.
+    property string note
+
+    // The menu of a group's chip is wanted.
+    signal menuRequested(int row, Item chip, bool byKeyboard)
 
     readonly property alias input: inputField
     readonly property bool used: inputField.activeFocus || chipFocused
@@ -46,13 +51,22 @@ FocusScope {
     }
 
     function commit() {
-        suggestions.clear()
+        suggestions?.clear()
         if (inputField.text.trim().length > 0)
             recipients.commit(inputField.text)
         inputField.clear()
     }
 
     function accept(row: int) {
+        const kind = completion.kindOf(row)
+        if (kind === "searching" || kind === "nobody")
+            return
+        // The company's directory is asked for what stands in the field, and answers in this list.
+        if (kind === "ask-directory") {
+            completion.goTo(row)
+            suggestions.accept(row)
+            return
+        }
         // What was typed stands for the person now.
         inputField.clear()
         suggestions.accept(row)
@@ -181,7 +195,12 @@ FocusScope {
             delegate: RecipientChip {
                 id: chip
 
+                // Not in every list of people.
+                required property var model
+                group: model.isGroup ?? false
+                onMenuRequested: (byKeyboard) => field.menuRequested(index, chip, byKeyboard)
                 objectName: field.fieldName + "Chip" + index
+                fixed: field.readOnly
                 maximumWidth: list.width
                 width: implicitWidth
                 // A chip that came a moment before its window closes is measured when the field has gone.
@@ -197,7 +216,7 @@ FocusScope {
                         field.focusChip(0)
                     else if (event.key === Qt.Key_End)
                         field.focusChip(chips.count)
-                    else if (event.text.length > 0 && event.text >= " " && event.key !== Qt.Key_Delete
+                    else if (!field.readOnly && event.text.length > 0 && event.text >= " " && event.key !== Qt.Key_Delete
                              && event.key !== Qt.Key_Backspace && event.key !== Qt.Key_Return
                              && event.key !== Qt.Key_Enter
                              && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier))) {
@@ -266,8 +285,8 @@ FocusScope {
                 const rest = field.recipients.typed(text)
                 if (rest !== text)
                     text = rest
-                field.suggestions.search(field.fieldName, text)
-                completion.marked = 0
+                field.suggestions?.search(field.fieldName, text)
+                completion.restart()
             }
             onActiveFocusChanged: {
                 // What was typed is somebody to write to, also when the user goes on elsewhere.
@@ -279,10 +298,13 @@ FocusScope {
                 const plain = (event.modifiers & ~Qt.KeypadModifier) === 0
                 const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
                 event.accepted = true
-                if (plain && completion.visible && (enter || event.key === Qt.Key_Tab))
+                if (plain && completion.takes && (enter || event.key === Qt.Key_Tab))
                     field.accept(completion.marked)
+                else if (plain && enter && completion.waits)
+                    // The answer is on its way: what was typed stays until it is here.
+                    return
                 else if (plain && completion.visible && event.key === Qt.Key_Down)
-                    completion.mark(completion.marked + 1)
+                    completion.mark(completion.takes ? completion.marked + 1 : completion.marked)
                 else if (plain && completion.visible && event.key === Qt.Key_Up)
                     completion.mark(completion.marked - 1)
                 else if (plain && completion.visible && event.key === Qt.Key_Escape)
@@ -305,6 +327,7 @@ FocusScope {
             Accessible.role: Accessible.EditableText
             Accessible.name: field.label
             Accessible.description: field.problem.length > 0 ? field.problem
+                                  : field.note.length > 0 ? field.note
                                   : chips.count === 1 ? field.chipAt(0)?.spokenName ?? ""
                                   : chips.count > 1 ? chips.count + " people" : ""
         }

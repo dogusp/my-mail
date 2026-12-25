@@ -25,6 +25,7 @@ TestCase {
             property alias commands: commands
             property alias actions: actions
             property alias compose: compose
+            property alias personCard: personCard
             property var made: []
 
             function open(windowId: string, kind: string): var {
@@ -59,6 +60,7 @@ TestCase {
             Core.MessageSource { id: messageSource }
             Component { id: page; Item {} }
 
+            Core.PersonCard { id: personCard }
             Core.OpenMessages { id: rows }
             MessageWindows {
                 id: windows
@@ -76,6 +78,7 @@ TestCase {
                     made.to.fill(["Tom Becker"])
                     return made
                 }
+                personCard: personCard
                 htmlView: page
             }
         }
@@ -100,6 +103,39 @@ TestCase {
         compare(findChild(window.contentItem, "windowTitle").text, window.reading.subject)
         verify(window.pane.hasMessage)
         verify(window.pane.activeFocus, "the arrows scroll at once")
+    }
+
+    // What is asked about an answer that was given in a window is asked there.
+    function test_a_question_about_an_answer_stands_in_its_window() {
+        const h = make()
+        const other = shown(h.open("a", "text"))
+        const window = shown(h.open("b", "invitation"))
+        window.reading.answerAsked("You always encrypt to Mateo Silva, but mails about meetings can't be encrypted.")
+        const question = findChild(window.pane, "answerQuestion")
+        tryVerify(() => question.opened)
+        compare(question.parent.Window.window, window)
+        verify(!findChild(other.pane, "answerQuestion").visible)
+        findChild(question.contentItem, "confirmCancel").clicked()
+        tryVerify(() => !question.visible)
+        compare(window.reading.calls.filter(call => call.startsWith("settleAnswer")), ["settleAnswer false"])
+        compare(other.reading.calls.filter(call => call.startsWith("settleAnswer")), [])
+    }
+
+    // Each window has a card of its own, and the core's one speaks to all of them.
+    function test_a_name_opens_the_small_card_in_its_own_window() {
+        const h = make()
+        const first = shown(h.open("a", "message"))
+        const second = shown(h.open("b", "message"))
+
+        const sender = findChild(second.contentItem, "senderRow")
+        sender.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => findChild(second.T.Overlay.overlay, "cardName")?.visible ?? false)
+        verify(!(findChild(first.T.Overlay.overlay, "cardName")?.visible ?? false))
+        compare(h.personCard.calls[0].split(" ")[2], "7", "with the message's account")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => sender.activeFocus)
+        compare(h.personCard.calls.slice(-1), ["close"])
     }
 
     // In the lowest window the panel scrolls: everything in it is reached with the keyboard.
@@ -246,6 +282,19 @@ TestCase {
     }
 
     // What was done with its message stays over it when another window is in front.
+    function test_a_file_is_copied_into_a_folder() {
+        const host = make()
+        const window = shown(host.open("3", "plain"))
+        window.reading.fileName = "offer.eml"
+        host.commands.requested("copy-to-folder")
+        const picker = findChild(window.contentItem, "folderPicker") ?? findChild(window, "folderPicker")
+        tryVerify(() => picker.opened)
+        compare(picker.parent.objectName, "copyToFolder")
+        compare(picker.picker.calls[0], "open copy")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !picker.visible)
+    }
+
     function test_what_was_done_stays_with_its_message() {
         const h = make()
         const nothing = { labels: false, junk: false, flag: "", snooze: "", categories: [] }

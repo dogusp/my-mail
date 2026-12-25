@@ -13,7 +13,7 @@ use crate::providers::tests::{mailbox, some_servers};
 use crate::testing::path;
 
 /// The tables of an account that stay.
-const STAYS: [&str; 60] = [
+const STAYS: [&str; 82] = [
     "account_addresses",
     "account_capabilities",
     "account_dav_hosts",
@@ -30,11 +30,31 @@ const STAYS: [&str; 60] = [
     "drafts",
     "drafts_to_list",
     "entries_to_remove",
+    // Stopped: what came in, and what could not.
+    "export_files",
+    "export_items",
+    "export_losses",
+    "export_shelves",
+    "exports",
+    "import_folders",
+    "import_items",
+    "import_losses",
+    "import_made",
+    "import_shelves",
+    "import_targets",
+    "import_there",
+    "import_things",
+    "imports",
+    // What the user said to somebody by mail, whatever mailbox it came to; those on their way stay in the outbox.
+    "meeting_replies",
+    // On its way into a calendar, which stays.
+    "meeting_takes",
     "offline_months",
     "outbox",
     "parcel_ids",
     "parcels",
     "picture_senders",
+    "recent_event_searches",
     "recent_searches",
     // Those that run here; the ones of the old server go.
     "rule_steps",
@@ -42,6 +62,8 @@ const STAYS: [&str; 60] = [
     "signature_choices",
     "signatures",
     "sync_passes",
+    // Only Microsoft and Google say it.
+    "work_times",
     // The calendars are on a server of their own.
     "calendars",
     "calendar_windows",
@@ -54,8 +76,10 @@ const STAYS: [&str; 60] = [
     "change_own",
     "change_kept",
     "event_drafts",
+    "event_files",
     "reminder_marks",
     "item_notices",
+    "notice_mails",
     "event_index",
     "event_index_config",
     "event_index_data",
@@ -70,6 +94,7 @@ const STAYS: [&str; 60] = [
     "contact_groups",
     "contact_group_says",
     "group_members",
+    "group_members_sought",
     "contacts_apart",
     "contact_deletions",
     "item_change_links",
@@ -78,6 +103,8 @@ const STAYS: [&str; 60] = [
     "contact_index_data",
     "contact_index_docsize",
     "contact_index_idx",
+    // Whether it is on is for all accounts.
+    "opened_text_rule",
 ];
 
 /// Those that keep how to free space, not what is there.
@@ -110,6 +137,10 @@ fn counts(connection: &Connection) -> BTreeMap<String, i64> {
 #[test]
 fn every_table_is_emptied_or_named_as_one_that_stays() {
     let connection = crate::migration_tests::filled(crate::schema::MIGRATIONS.len());
+    // The last change of the index emptied them, and the reader hasn't been at work yet.
+    connection
+        .execute_batch("INSERT OR IGNORE INTO search_prints SELECT id, zeroblob(32) FROM messages;")
+        .unwrap();
     let before = counts(&connection);
     let accounts: Vec<String> = connection
         .prepare("SELECT id FROM accounts")

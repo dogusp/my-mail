@@ -7,8 +7,10 @@
 
 mod asking;
 mod cut;
+mod files;
 mod managing;
 mod moving;
+mod saving;
 mod shared;
 
 use jiff::tz::TimeZone;
@@ -24,16 +26,19 @@ use my_mail_model::{
     EventDraft, EventField, EventKind, EventNews, EventOutcome, EventRecord, EventSaved, EventSeen,
     EventTime, EventWish, EventWork, Invitations, Invited, Kept, MeetingService, OccurrenceKey,
     Online, PlaceName, Privacy, Reminder, ReminderAt, Reminders, RemoteCalendar, RemoteId, Reply,
-    Rgb, ShortMonths, ShowAs, StoredEvent, Subject, Telling, Timestamp, Told,
+    Rgb, ShortMonths, ShowAs, StoredEvent, Subject, Telling, Timestamp, Told, WholeLosses,
 };
 use serde::{Deserialize, Serialize};
 
 use super::error::{CalendarError, Refusal};
+use super::files::Carried;
 use super::{
     Attempt, CalendarList, CalendarRound, Cursor, Span, aside, check_rule, remote_id, rules, times,
     words,
 };
 use crate::error::ErrorKind;
+
+pub(super) use saving::Reading;
 
 pub(super) const HABITS: CalendarHabits = CalendarHabits {
     counted_by: CountedBy::Server,
@@ -132,6 +137,10 @@ impl<M> Microsoft<M> {
             account,
             own,
         }
+    }
+
+    pub(super) const fn client(&self) -> &GraphClient<M> {
+        &self.client
     }
 
     pub(super) fn abilities(&self) -> CalendarAbilities {
@@ -236,25 +245,31 @@ impl<M: AccessTokens> Microsoft<M> {
         })
     }
 
+    pub(super) async fn has_events(&self, calendar: &RemoteId) -> Result<bool, CalendarError> {
+        Ok(self.client.has_events(&place(calendar)?).await?)
+    }
+
     pub(super) async fn write(
         &self,
         call: &EventCall,
         from: Option<&Kept>,
         attempt: Attempt,
+        files: &[Carried],
     ) -> Result<EventOutcome, CalendarError> {
         let at = place(&call.calendar)?;
         if let EventWork::Create { key, draft } = &call.work {
             let transaction = TransactionId::from_stored(&key.id())
                 .ok_or(Refusal::Invalid("no key of a new event"))?;
             return self
-                .create(&at, draft, &transaction, call.telling, attempt)
+                .create(&at, draft, &transaction, call.telling, attempt, files)
                 .await;
         }
         let from = from.ok_or(Refusal::Kept)?;
         match &call.work {
             EventWork::Cut { seen, wish, key } => {
                 // It takes many calls; the others need not carry them.
-                return Box::pin(self.cut(&at, from, seen, wish, key, call.telling, attempt)).await;
+                let cut = self.cut(&at, from, seen, wish, key, call.telling, attempt, files);
+                return Box::pin(cut).await;
             }
             EventWork::End { seen } => {
                 // It takes many calls; the others need not carry them.
@@ -275,11 +290,14 @@ impl<M: AccessTokens> Microsoft<M> {
             return Ok(EventOutcome::ChangedElsewhere(self.news(&record)));
         }
         match &call.work {
-            EventWork::Create { .. } | EventWork::Cut { .. } | EventWork::End { .. } => {
-                Err(Refusal::Kept.into())
-            }
-            EventWork::Change { wish, .. } => {
-                self.change(&at, &record, wish, call.telling, attempt).await
+            EventWork::Create { .. }
+            | EventWork::Cut { .. }
+            | EventWork::End { .. }
+            | EventWork::Take { .. } => Err(Refusal::Kept.into()),
+            EventWork::Change { wish, loses, .. } => {
+                let what = (&**wish, &**loses);
+                self.change(&at, &record, what, call.telling, attempt, files)
+                    .await
             }
             EventWork::Answer { reply, .. } => {
                 self.answer(&at, &record, reply, call.telling, attempt)
@@ -369,6 +387,19 @@ impl<M: AccessTokens> Microsoft<M> {
                 Err(Refusal::Kept.into())
             };
         }
+        match self.occurrence_of(place, &record.event.id, key).await? {
+            Some(one) => self.whole(place, one).await,
+            None => Ok(None),
+        }
+    }
+
+    /// One occurrence of a series, as a list has it: without its description. `None` when the series has none like it.
+    async fn occurrence_of(
+        &self,
+        place: &CalendarPlace,
+        of: &EventId,
+        key: OccurrenceKey,
+    ) -> Result<Option<Record>, CalendarError> {
         let day = match key {
             OccurrenceKey::Day(day) => day,
             OccurrenceKey::Utc(at) | OccurrenceKey::Floating(at) => at.day(),
@@ -377,7 +408,6 @@ impl<M: AccessTokens> Microsoft<M> {
         let around = |days: i64| Timestamp::from_unix_millis(midnight + days * DAY);
         let span = TimeSpan::new(around(-1), around(2))
             .ok_or(Refusal::Invalid("an occurrence beyond every calendar"))?;
-        let of = &record.event.id;
         let found = self.client.meetings_of_series(place, of, span).await;
         let found = match found {
             Err(error) if ErrorKind::from(error.kind()) == ErrorKind::NotFound => return Ok(None),
@@ -386,14 +416,14 @@ impl<M: AccessTokens> Microsoft<M> {
         let has_unreadable = found.unreadable > 0;
         let is_it = |one: &Record| key_of(one) == Some(key);
         if let Some(one) = found.events.into_iter().find(is_it) {
-            return self.whole(place, one).await;
+            return Ok(Some(one));
         }
         // It was moved somewhere else.
         let Some(exceptions) = self.client.series_exceptions(place, of).await? else {
             return Ok(None);
         };
         match exceptions.changed.into_iter().find(is_it) {
-            Some(one) => self.whole(place, one).await,
+            Some(one) => Ok(Some(one)),
             // It can be one of those: that it is not there is not known.
             None if has_unreadable => Err(Refusal::NotReadWhole.into()),
             None => Ok(None),
@@ -416,6 +446,7 @@ impl<M: AccessTokens> Microsoft<M> {
         transaction: &TransactionId,
         telling: Telling,
         attempt: Attempt,
+        files: &[Carried],
     ) -> Result<EventOutcome, CalendarError> {
         let mut says = draft.says.clone();
         says.time = Some(draft.time.clone());
@@ -424,6 +455,11 @@ impl<M: AccessTokens> Microsoft<M> {
         let has_people = !new.people.is_empty();
         if has_people && !telling.is_wanted() {
             return Err(Refusal::WouldTell.into());
+        }
+        if !files.is_empty() {
+            let what = (&new, &changes);
+            let made = self.create_with_files(place, what, transaction, files, attempt);
+            return Box::pin(made).await;
         }
         let there = match attempt {
             Attempt::First => None,
@@ -445,9 +481,10 @@ impl<M: AccessTokens> Microsoft<M> {
         &self,
         place: &CalendarPlace,
         known: &Record,
-        wish: &EventWish,
+        (wish, agreed): (&EventWish, &WholeLosses),
         telling: Telling,
         attempt: Attempt,
+        files: &[Carried],
     ) -> Result<EventOutcome, CalendarError> {
         let is_own_part = wish.is_own_part();
         if !known.is_own() && !is_own_part {
@@ -466,6 +503,11 @@ impl<M: AccessTokens> Microsoft<M> {
         if is_heard_of && !telling.is_wanted() {
             return Err(Refusal::WouldTell.into());
         }
+        if let Some(wished) = &wish.files {
+            let what = (wished, files, agreed);
+            let changed = self.change_with_files(place, known, changes, what, is_heard_of, attempt);
+            return Box::pin(changed).await;
+        }
         if attempt == Attempt::Again
             && let my_mail_graph::Settled::Done(now) = self
                 .client
@@ -477,6 +519,12 @@ impl<M: AccessTokens> Microsoft<M> {
         if changes.is_empty() {
             // Everything that was wished is so already.
             return Ok(self.done(known, Told::Nobody, true));
+        }
+        if known.event.kind == my_mail_graph::EventKind::Series
+            && (changes.time.is_some() || changes.rule.is_some())
+            && let Some(news) = Box::pin(self.unseen_losses(place, known, agreed)).await?
+        {
+            return Ok(EventOutcome::WouldLose(news));
         }
         Ok(
             match self.client.change_event(place, known, &changes).await? {
@@ -511,7 +559,7 @@ impl<M: AccessTokens> Microsoft<M> {
         if has_words && !telling.is_wanted() {
             return Err(Refusal::WouldTell.into());
         }
-        if reply.proposes.is_some() && !known.event.asks.allows_proposals {
+        if reply.proposes.is_some() && !known.event.takes_proposals() {
             return Err(Refusal::Unsupported(EventField::Proposal).into());
         }
         let tell_organizer =
@@ -546,6 +594,11 @@ impl<M: AccessTokens> Microsoft<M> {
         }
         if known.was_changed_in(&now) {
             return Ok(EventOutcome::ChangedElsewhere(self.news(&now)));
+        }
+        // It may have waited long for a connection.
+        let is_over = |(from, _)| from <= Timestamp::now();
+        if reply.proposes.is_some_and(is_over) {
+            return Err(Refusal::ProposalPassed.into());
         }
         let propose = reply
             .proposes
@@ -896,6 +949,8 @@ fn calendar(said: &my_mail_graph::Calendar) -> Option<CalendarRecord> {
             name: said.name.clone(),
             colour: said.exact_color.map(Rgb).or_else(|| colour(said.color)),
             is_main: said.is_main,
+            // One that is subscribed to can't be edited.
+            is_own: said.is_main || (rights.edit && !said.is_shared),
             rights: CalendarRights {
                 see_details: true,
                 see_private: rights.see_private,
@@ -1014,7 +1069,7 @@ fn event(record: &Record, own: &TimeZone) -> Option<EventRecord> {
         unread_people: record.unread_people,
         answer: (!is_own).then(|| answer(said.response)),
         wants_answer: !is_own && said.asks.response_requested,
-        takes_proposals: !is_own && said.asks.allows_proposals,
+        takes_proposals: !is_own && said.takes_proposals(),
         show_as: show_as(said.show_as),
         privacy: privacy(record.sensitivity),
         categories: record
@@ -1060,4 +1115,25 @@ fn invited(
 #[must_use]
 pub fn colleague(address: &EmailAddress) -> Option<RemoteId> {
     remote_id(&format!("{COLLEAGUE}{address}"))
+}
+
+/// Whose calendar one is that was opened by a colleague's address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Colleague {
+    /// Their address, as it was opened by.
+    pub who: EmailAddress,
+    /// It has the times they are busy, and none of their events.
+    pub only_busy: bool,
+}
+
+/// Whose calendar this is. `None` for every one that was not opened by an address.
+#[must_use]
+pub fn whose(calendar: &RemoteId) -> Option<Colleague> {
+    let text = calendar.as_str();
+    let (address, only_busy) = match text.strip_prefix(COLLEAGUE) {
+        Some(address) => (address, false),
+        None => (text.strip_prefix(BUSY)?, true),
+    };
+    let who = address.parse().ok()?;
+    Some(Colleague { who, only_busy })
 }

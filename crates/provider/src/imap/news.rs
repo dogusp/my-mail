@@ -21,8 +21,16 @@ impl ImapMailbox {
         folder: &ServerId,
         stop: impl Future<Output = ()> + Send,
     ) -> Result<Option<Heard>, ProviderError> {
-        let place = self.place(folder)?;
-        let known = self.known().folders.get(folder).map(|known| known.validity);
+        // Where labels are followed, whatever changes changes in All Mail.
+        let labelled = self.labelled_now().await?;
+        let all = labelled.as_ref().and_then(|all| all.holder_of(None));
+        let watched = all.map_or(folder, |all| &all.token);
+        let place = self.place(watched)?;
+        let known = self
+            .known()
+            .folders
+            .get(watched)
+            .map(|known| known.validity);
         let validity = match known {
             Some(validity) => validity,
             None => validity_of(&mut *self.connection_for(&place.name).await?, &place.name).await?,
@@ -39,7 +47,7 @@ impl ImapMailbox {
             folders.push(folder.clone());
         }
         let mut list = hints.folders_changed || hints.everything;
-        for name in hints.folders.keys() {
+        for name in hints.folders.keys().filter(|name| **name != place.name) {
             match self.token_of(name) {
                 Some(token) if !folders.contains(&token) => folders.push(token),
                 Some(_) => {}

@@ -1066,6 +1066,29 @@ TestCase {
         verify(!here.visible && subject.width > before)
     }
 
+    // Signed or encrypted (DESIGN §3.39): a lock among the marks; one that hides its subject says so in our own words.
+    function test_a_protected_message() {
+        const host = make()
+        const messages = host.messages
+        const shown = row(host, 0)
+        const lock = findChild(shown, "lockMark")
+        verify(!lock.visible)
+        messages.setProperty(0, "locked", true)
+        verify(lock.visible)
+        compare(lock.width, Theme.iconRow)
+        const preview = findChild(shown, "rowPreview")
+        const usual = preview.color
+        messages.set(0, { subject: "Encrypted message", preview: "Open it to read it", sealed: true })
+        compare(findChild(shown, "rowSubject").text, "Encrypted message")
+        compare(preview.text, "Open it to read it")
+        verify(Qt.colorEqual(preview.color, Theme.textSoft))
+        messages.selectRow(0)
+        verify(Qt.colorEqual(preview.color, shown.secondary))
+        messages.set(0, { sealed: false })
+        shown.windowActive = false
+        verify(Qt.colorEqual(preview.color, shown.secondary) || Qt.colorEqual(preview.color, usual))
+    }
+
     function test_a_draft_of_this_computer_opens_at_once() {
         const host = make()
         host.messages.setProperty(2, "hereText", "On this computer")

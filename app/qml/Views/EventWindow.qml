@@ -1,22 +1,32 @@
 import QtQuick
 import MyMail
 
-// An event in its own window (DESIGN §3.28): what it is at the left, the people and its settings at the right. It has `EventDetails`
-// and a question of its own, so nothing in it follows the calendar behind it.
-//
-// Nothing in the app opens it yet: it waits for the core's details of one event.
+// An event in its own window (DESIGN §3.28): what it is at the left, the people and its settings at the right. It has an `EventDetails`
+// of its own, and its questions are asked here, so nothing in it follows the calendar behind it.
 CalendarWindow {
     id: window
 
+    // Which window it is: only what is asked for in it is asked and chosen here.
+    property string owner
     required property var details
     required property var question
-    // Whom to copy the answers, `CalendarTarget`: "Move to a calendar…".
+    // The calendars it can go to, `CalendarTarget`: "Move to a calendar…".
     required property var target
+    // Another time for somebody else's meeting, `MeetingProposal`.
+    required property var meetingProposal
 
     readonly property alias page: shownPage
+    // Its keys are off under a menu or a question.
+    readonly property bool listens: !menu.engaged && !picker.engaged && !ask.engaged && !proposalPanel.engaged
+
+    // my-mail quits: nothing is asked.
+    function closeForQuit() {
+        released = true
+        close()
+    }
 
     objectName: "eventWindow"
-    title: details.title
+    title: details.title.length > 0 ? details.title : "Event"
     width: Theme.messageWindowWidth
     height: Theme.messageWindowHeight
     minimumWidth: Theme.messageWindowMinWidth
@@ -47,11 +57,23 @@ CalendarWindow {
     CalendarPicker {
         id: picker
 
+        objectName: "eventWindowPicker"
         picker: window.target
+        owner: window.owner
+    }
+    PickersProposal {
+        id: proposalPanel
+
+        objectName: "eventWindowProposal"
+        proposal: window.meetingProposal
+        owner: window.owner
     }
     // "Which ones do you want to change?" opens at the button that asked.
     CalendarAsk {
+        id: ask
+
         question: window.question
+        owner: window.owner
         anchorItem: shownPage.lastButton
     }
 
@@ -61,10 +83,29 @@ CalendarWindow {
         function onTargetRequested() {
             picker.show(shownPage.lastButton ?? shownPage, shownPage.lastByKeyboard)
         }
+        // The user took the event away.
+        function onFinished() {
+            window.closeRequested()
+        }
+    }
+
+    Connections {
+        target: window.meetingProposal
+
+        function onRequested() {
+            if (window.meetingProposal.owner === window.owner)
+                proposalPanel.show(shownPage.lastButton ?? shownPage, shownPage.lastByKeyboard, shownPage)
+        }
     }
 
     Shortcut {
-        sequence: "Ctrl+Shift+V"
+        sequence: Session.placeKey("calendar", "move-to-calendar")
+        enabled: window.listens
         onActivated: window.details.moveToCalendar()
+    }
+    Shortcut {
+        sequence: Session.placeKey("calendar", "delete")
+        enabled: window.listens && window.details.foot.some(one => one.id === "delete")
+        onActivated: window.details.act("delete")
     }
 }

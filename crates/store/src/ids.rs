@@ -22,7 +22,7 @@ use crate::actions::value::Value;
 use crate::actions::{deletions, overlay, snooze};
 use crate::db::Db;
 use crate::messages::{At, AtServer};
-use crate::{Store, StoreError, Touched, folders, messages, writing};
+use crate::{Store, StoreError, Touched, bodies, folders, messages, writing};
 
 /// Migration 20.
 ///
@@ -321,15 +321,30 @@ pub(crate) fn rename(
 }
 
 /// What the row that goes had, to be written to the one that stays.
-struct Later {
+pub(crate) struct Later {
     word: AtServer,
     sync_mark: i64,
     internet_id: Option<String>,
     snoozed: Option<Value>,
 }
 
+impl Later {
+    /// Where it stood in a list by date, when not where it was received.
+    pub(crate) fn stands(&self) -> Option<i64> {
+        match self.snoozed {
+            Some(Value::Snooze { stands, .. }) => stands,
+            _ => None,
+        }
+    }
+}
+
 /// Reads everything of row `theirs` that counts, hands what the user did to it over to `ours`, and deletes it.
-fn take_in(db: Db<'_>, ours: i64, theirs: i64, touched: &mut Touched) -> Result<Later, StoreError> {
+pub(crate) fn take_in(
+    db: Db<'_>,
+    ours: i64,
+    theirs: i64,
+    touched: &mut Touched,
+) -> Result<Later, StoreError> {
     let gone = || db.invalid("messages", "id");
     let word = messages::as_the_server_has_it(db, theirs)?.ok_or_else(gone)?;
     let (sync_mark, internet_id) = db
@@ -341,7 +356,13 @@ fn take_in(db: Db<'_>, ours: i64, theirs: i64, touched: &mut Touched) -> Result<
         .ok_or_else(gone)?;
     let snoozed = snooze::kept(db, theirs)?;
     overlay::hand_over(db, theirs, ours)?;
-    for table in ["step_changes", "meeting_answers", "draft_answers"] {
+    bodies::hand_over(db, theirs, ours)?;
+    for table in [
+        "step_changes",
+        "meeting_answers",
+        "draft_answers",
+        "message_refs",
+    ] {
         // One step that changed both did the same to them.
         db.run(
             &format!("UPDATE OR IGNORE {table} SET message_id = ?1 WHERE message_id = ?2"),
@@ -405,10 +426,13 @@ fn put_on(db: Db<'_>, account: &str, ours: i64, later: &Later) -> Result<(), Sto
         }
         overlay::left_its_folder(db, ours)?;
     }
-    if let Some(Value::Snooze {
-        stands: Some(stands),
-        ..
-    }) = later.snoozed
+    keep_stand(db, ours, later.stands())?;
+    snooze::ends_with_the_other(db, ours)
+}
+
+/// Message `ours` stands where the other row of it stood, when it has no such place of its own.
+pub(crate) fn keep_stand(db: Db<'_>, ours: i64, stands: Option<i64>) -> Result<(), StoreError> {
+    if let Some(stands) = stands
         && let Some(Value::Snooze {
             until,
             stands: None,
@@ -416,11 +440,16 @@ fn put_on(db: Db<'_>, account: &str, ours: i64, later: &Later) -> Result<(), Sto
     {
         snooze::write(db, ours, until, Some(stands))?;
     }
-    snooze::ends_with_the_other(db, ours)
+    Ok(())
 }
 
 /// Every place that keeps a message's id, but its own row's number.
-fn everywhere(db: Db<'_>, account: &str, old: &str, new: &str) -> Result<(), StoreError> {
+pub(crate) fn everywhere(
+    db: Db<'_>,
+    account: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), StoreError> {
     let ids = [account, old, new];
     db.run(
         "UPDATE messages SET server_id = ?3, named_after = (SELECT max(id) FROM messages) WHERE account_id = ?1 AND server_id = ?2 \
@@ -463,7 +492,7 @@ fn everywhere(db: Db<'_>, account: &str, old: &str, new: &str) -> Result<(), Sto
 
 /// Message `id` waits to be deleted for good under the id it has now: the user said yes to it under its other id. It goes, when
 /// it is where the user saw it; otherwise it stays, and the step says why.
-fn deleted_meanwhile(
+pub(crate) fn deleted_meanwhile(
     db: Db<'_>,
     account: &str,
     server_id: &str,

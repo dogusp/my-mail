@@ -33,7 +33,7 @@ use my_mail_seal::{Error, Seals};
 pub use list::Publication;
 #[cfg(feature = "test-endpoints")]
 pub use net::TestNetwork;
-pub use offer::{Offer, Over, Place, Search, offers};
+pub use offer::{Offer, Over, Place, Search, offers, over};
 pub use web::NoWebClient;
 
 use net::Net;

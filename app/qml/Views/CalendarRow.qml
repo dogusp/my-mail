@@ -21,6 +21,10 @@ Item {
     required property bool needsSignIn
     // Its deleting or its new name hasn't reached the server.
     required property bool waits
+    // The server didn't take that.
+    required property bool failed
+    // Why it can't be read any more; empty while it can.
+    required property string closed
     required property string spokenName
 
     property bool cursor: false
@@ -160,6 +164,20 @@ Item {
                 color: Theme.muted
             }
             Icon {
+                objectName: "calendarFailed"
+                anchors.verticalCenter: parent.verticalCenter
+                glyph: row.failed ? "error" : ""
+                size: Theme.iconSm
+                color: Theme.negative
+            }
+            Icon {
+                objectName: "calendarClosed"
+                anchors.verticalCenter: parent.verticalCenter
+                glyph: row.closed.length > 0 ? "warning" : ""
+                size: Theme.iconSm
+                color: Theme.warning
+            }
+            Icon {
                 objectName: "calendarLock"
                 anchors.verticalCenter: parent.verticalCenter
                 glyph: row.readOnly ? "lock" : ""
@@ -185,6 +203,11 @@ Item {
             }
         }
 
+        ToolTip {
+            objectName: "calendarClosedTip"
+            text: row.closed
+            visible: row.closed.length > 0 && (hover.hovered || row.focusShown)
+        }
         FocusRing {
             shown: row.focusShown && !row.naming
             inside: true

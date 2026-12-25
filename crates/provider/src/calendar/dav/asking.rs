@@ -1,6 +1,6 @@
 //! What is asked of a server by itself: one file, and others' busy times.
 
-use my_mail_dav::{BadAnswer, DavError, Entry, Href};
+use my_mail_dav::{BadAnswer, Collection, DavError, Entry, Href, Item};
 use my_mail_ical::{Address, Calendar};
 use my_mail_model::{EmailAddress, EventNews, NewItemKey, RemoteId, ShowAs, Timestamp};
 
@@ -48,6 +48,34 @@ impl CalDav {
             return Ok(id.map(EventNews::Unreadable).into_iter().collect());
         }
         // The server did not give it, and says that it is there, or not whether it is.
+        Err(DavError::BadAnswer(BadAnswer::Incomplete).into())
+    }
+
+    /// The file an event is in; `None` when it is gone.
+    pub(super) async fn file_at(
+        &self,
+        id: &str,
+        at: &Collection,
+    ) -> Result<Option<Item<Calendar>>, CalendarError> {
+        let file = id.split('#').next().unwrap_or_default();
+        let entry = Entry {
+            href: href(file)?,
+            listed: None,
+        };
+        let now = jiff::Timestamp::now();
+        let mut found = self
+            .client
+            .fetch::<Calendar>(at, &[entry], &[], now)
+            .await?;
+        if let Some(item) = found.items.pop() {
+            return Ok(Some(item));
+        }
+        if !found.gone.is_empty() {
+            return Ok(None);
+        }
+        if !found.unreadable.is_empty() {
+            return Err(Refusal::NotReadWhole.into());
+        }
         Err(DavError::BadAnswer(BadAnswer::Incomplete).into())
     }
 

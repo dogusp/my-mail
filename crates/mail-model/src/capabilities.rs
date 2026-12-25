@@ -38,7 +38,7 @@ impl MailAccess {
 pub enum SyncScope {
     /// One folder.
     Folder,
-    /// The whole mailbox.
+    /// The whole mailbox: Gmail's, by its API, and by IMAP once the server has shown all that is needed to follow its labels.
     Mailbox,
 }
 
@@ -153,7 +153,7 @@ impl Capabilities {
         contacts: true,
     };
 
-    /// The least a mail server does. What it announces beyond this (keywords, `UIDPLUS`, `IDLE`) is added once it was
+    /// The least a mail server does. What it announces beyond this (keywords, `UIDPLUS`, `IDLE`, Gmail's labels) is added once it was
     /// asked, and so are a calendar and contacts that were found beside it.
     pub const IMAP: Self = Self {
         sync_scope: SyncScope::Folder,

@@ -36,9 +36,5 @@ fuzz_target!(|text: &str| {
     let address = ClaimedAddress::new(text);
     one_clean_line(address.as_str(), MAX_CLAIMED_ADDRESS_CHARS);
     let compared = address.key();
-    assert_eq!(compared, compared.to_ascii_lowercase());
-    assert_eq!(compared.len(), address.as_str().len());
-    if let Some(parsed) = address.parsed() {
-        assert_eq!(ClaimedAddress::from(&parsed).key(), parsed.as_str().to_ascii_lowercase());
-    }
+    assert_eq!(my_mail_model::address_key(&compared), compared);
 });

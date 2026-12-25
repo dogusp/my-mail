@@ -12,8 +12,8 @@ use my_mail_search::{Calendar, Highlighter, Query, Weekday};
 use super::*;
 use crate::testing::{in_conversation, person, remote_folder, remote_message};
 use crate::{
-    AttachmentKind, AttachmentRecord, BodyKind, FolderChange, FolderPage, KeptBody, MessageChange,
-    MessagePage, NewDraft, ServerCopy, Store,
+    AttachmentKind, AttachmentRecord, BodyKind, FolderChange, FolderPage, Keeping, KeptBody,
+    MessageChange, MessagePage, NewDraft, OpenedTexts, ServerCopy, Store, StoreError,
 };
 
 /// 1 December 2026, 00:00 UTC, in seconds; the messages come a minute after each other.
@@ -623,34 +623,63 @@ async fn a_message_from_the_server_is_kept_where_the_server_has_it() {
 async fn the_last_searches_are_kept_and_forgotten() {
     let bench = Bench::new().await;
     let store = &bench.store;
-    assert_eq!(store.recent_searches().await.unwrap(), [] as [String; 0]);
+    assert_eq!(
+        store.recent_searches(Searched::Mail).await.unwrap(),
+        [] as [String; 0]
+    );
     for n in 0..10 {
-        store.remember_search(format!("search {n}")).await.unwrap();
+        store
+            .remember_search(Searched::Mail, format!("search {n}"))
+            .await
+            .unwrap();
     }
-    let all = store.recent_searches().await.unwrap();
+    let all = store.recent_searches(Searched::Mail).await.unwrap();
     assert_eq!(all.len(), MAX_RECENT);
     assert_eq!(all[0], "search 9");
     assert_eq!(all[7], "search 2");
     let all = store
-        .remember_search("  Search   5 ".to_owned())
+        .remember_search(Searched::Mail, "  Search   5 ".to_owned())
         .await
         .unwrap();
     assert_eq!(all[0], "Search 5");
     assert_eq!(all.len(), MAX_RECENT);
     assert!(!all.contains(&"search 5".to_owned()));
     // Nothing, and what was pasted.
-    assert_eq!(store.remember_search("  ".to_owned()).await.unwrap(), all);
-    assert_eq!(store.remember_search("x".repeat(257)).await.unwrap(), all);
+    assert_eq!(
+        store
+            .remember_search(Searched::Mail, "  ".to_owned())
+            .await
+            .unwrap(),
+        all
+    );
+    assert_eq!(
+        store
+            .remember_search(Searched::Mail, "x".repeat(257))
+            .await
+            .unwrap(),
+        all
+    );
+    // What was looked for among the events is another list.
+    let events = store.remember_search(Searched::Events, "planning".to_owned());
+    assert_eq!(events.await.unwrap(), ["planning"]);
+    assert_eq!(store.recent_searches(Searched::Mail).await.unwrap(), all);
     let left = store
-        .forget_searches(Some("Search 5".to_owned()))
+        .forget_searches(Searched::Mail, Some("Search 5".to_owned()))
         .await
         .unwrap();
     assert_eq!(left.len(), MAX_RECENT - 1);
     assert_eq!(
-        store.forget_searches(None).await.unwrap(),
+        store.forget_searches(Searched::Mail, None).await.unwrap(),
         [] as [String; 0]
     );
-    assert_eq!(store.recent_searches().await.unwrap(), [] as [String; 0]);
+    assert_eq!(
+        store.recent_searches(Searched::Mail).await.unwrap(),
+        [] as [String; 0]
+    );
+    let events = store.recent_searches(Searched::Events).await.unwrap();
+    assert_eq!(events, ["planning"]);
+    let left = store.forget_searches(Searched::Events, None).await.unwrap();
+    assert_eq!(left, [] as [String; 0]);
 }
 
 /// Mail an earlier my-mail stored is indexed after the update.
@@ -739,4 +768,311 @@ async fn a_draft_that_was_thrown_away_is_not_found() {
     }
     bench.store.drop_draft(draft, false).await.unwrap();
     assert_eq!(bench.found("harvest").await, [written, kept]);
+}
+
+// ----- "Find encrypted mail by its text" -----
+
+/// A word that no other term of the index begins like, and its end: FTS5 writes only the end of a term that begins like the one before.
+const INSIDE: &str = "zebrafinch";
+const INSIDE_END: &[u8] = b"ebrafinch";
+const KEY: [u8; 3] = [1, 2, 3];
+
+impl Bench {
+    /// An encrypted message, as it is kept while nobody has opened it.
+    async fn seal(&self, id: MessageId, source: &[u8]) {
+        let revision = self.store.message_to_read(id).await;
+        let revision = revision.unwrap().unwrap().revision;
+        let body = Arc::new(body(BodyKind::Text, ""));
+        let kept = self
+            .store
+            .keep_protected_body(id, revision, body, Arc::new(source.to_vec()));
+        assert_eq!(kept.await.unwrap(), Keeping::Kept);
+    }
+
+    async fn sealed(&self, name: &str, minute: i64) -> MessageId {
+        let id = self.write(mail(name, minute, "Offer")).await;
+        self.seal(id, name.as_bytes()).await;
+        id
+    }
+
+    /// Opens it: whether its text is kept.
+    async fn open(&self, id: MessageId, key: Option<&[u8]>) -> bool {
+        let text = format!("What stands before. The {INSIDE} sings.");
+        let key = key.map(<[u8]>::to_vec);
+        self.store.keep_opened_text(id, key, text).await.unwrap()
+    }
+
+    /// Whether the word, or its end, stands anywhere in the database or its log.
+    fn has_words(&self) -> bool {
+        ["mail.db", "mail.db-wal"].iter().any(|name| {
+            let bytes = std::fs::read(self.directory.path().join(name)).unwrap_or_default();
+            bytes
+                .windows(INSIDE_END.len())
+                .any(|here| here == INSIDE_END)
+        })
+    }
+
+    async fn texts(&self) -> i64 {
+        self.number("SELECT count(*) FROM opened_texts").await
+    }
+
+    async fn tidy(&self) {
+        while self.store.tidy_index().await.unwrap() {}
+    }
+}
+
+#[tokio::test]
+async fn nothing_of_an_opened_message_is_kept_unless_the_user_wants_it() {
+    let bench = Bench::new().await;
+    let a = bench.sealed("a", 0).await;
+    assert_eq!(
+        bench.store.opened_texts().await.unwrap(),
+        OpenedTexts::NotKept
+    );
+    assert!(!bench.open(a, Some(&KEY)).await);
+    bench.index().await;
+    assert_eq!(bench.found(INSIDE).await, []);
+    assert_eq!(bench.found("offer").await, [a]);
+    assert_eq!(bench.texts().await, 0);
+    assert!(!bench.has_words());
+    // Switched off as it is, there is nothing to do.
+    bench.store.forget_opened_texts().await.unwrap();
+}
+
+#[tokio::test]
+async fn opened_messages_are_found_by_their_words_until_it_is_switched_off() {
+    let bench = Bench::new().await;
+    let a = bench.sealed("a", 0).await;
+    let b = bench.sealed("b", 1).await;
+    bench.open(a, Some(&KEY)).await;
+    bench.store.keep_opened_texts().await.unwrap();
+    assert_eq!(bench.store.opened_texts().await.unwrap(), OpenedTexts::Kept);
+    bench.index().await;
+    // What was opened before isn't found.
+    assert_eq!(bench.found(INSIDE).await, []);
+    assert!(bench.open(b, Some(&KEY)).await);
+    bench.index().await;
+    assert_eq!(bench.found(INSIDE).await, [b]);
+    let marks = Highlighter::new(&Query::parse(INSIDE));
+    let shown = bench.store.found_messages(vec![b], marks).await.unwrap();
+    let snippet = shown[0].snippet.as_ref().unwrap();
+    assert_eq!(&snippet.text[snippet.matches[0].clone()], INSIDE);
+    // The same text again is no news.
+    assert!(bench.open(b, Some(&KEY)).await);
+    assert_eq!(bench.waiting().await, 0);
+    assert!(bench.has_words(), "or the end of this test proves nothing");
+
+    bench.store.forget_opened_texts().await.unwrap();
+    assert_eq!(
+        bench.store.opened_texts().await.unwrap(),
+        OpenedTexts::NotKept
+    );
+    assert_eq!(bench.texts().await, 0);
+    assert!(!bench.has_words());
+    assert_eq!(bench.found(INSIDE).await, []);
+    let marks = Highlighter::new(&Query::parse(INSIDE));
+    let shown = bench.store.found_messages(vec![b], marks).await.unwrap();
+    assert_eq!(shown[0].snippet, None);
+    bench.index().await;
+    assert_eq!(bench.found("offer").await, [b, a]);
+    assert_eq!(bench.found(INSIDE).await, []);
+    assert!(!bench.has_words());
+    assert!(!bench.open(b, Some(&KEY)).await);
+}
+
+#[tokio::test]
+async fn words_go_with_the_key_that_opened_them() {
+    let bench = Bench::new().await;
+    bench.store.keep_opened_texts().await.unwrap();
+    let a = bench.sealed("a", 0).await;
+    let b = bench.sealed("b", 1).await;
+    let c = bench.sealed("c", 2).await;
+    bench.open(a, Some(&KEY)).await;
+    bench.open(b, Some(&[9])).await;
+    // Nobody knows which keys opened this one.
+    bench.open(c, None).await;
+    bench.index().await;
+    assert_eq!(bench.found(INSIDE).await, [c, b, a]);
+    let forget = |key: &[u8]| bench.store.forget_opened_texts_of(key.to_vec());
+    forget(&KEY).await.unwrap();
+    // At once, before anything is indexed again.
+    assert_eq!(bench.found(INSIDE).await, [b]);
+    bench.index().await;
+    assert_eq!(bench.found(INSIDE).await, [b]);
+    assert_eq!(bench.found("offer").await, [c, b, a]);
+    forget(&[9]).await.unwrap();
+    bench.index().await;
+    bench.tidy().await;
+    assert_eq!(bench.texts().await, 0);
+    bench
+        .store
+        .call(|connection, _| {
+            assert!(crate::sealed_drafts::wipe(connection));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(!bench.has_words());
+    // It is still wanted for the other keys.
+    assert_eq!(bench.store.opened_texts().await.unwrap(), OpenedTexts::Kept);
+}
+
+#[tokio::test]
+async fn words_go_with_the_account_and_the_body() {
+    let bench = Bench::new().await;
+    bench.store.keep_opened_texts().await.unwrap();
+    let a = bench.sealed("a", 0).await;
+    bench.open(a, Some(&KEY)).await;
+    // The same message is written again: its words stay.
+    bench.seal(a, b"a").await;
+    bench.index().await;
+    assert_eq!(bench.found(INSIDE).await, [a]);
+    // Another one in its place, which nobody has opened.
+    bench.seal(a, b"changed").await;
+    bench.index().await;
+    assert_eq!(bench.texts().await, 0);
+    assert_eq!(bench.found(INSIDE).await, []);
+
+    bench.open(a, Some(&KEY)).await;
+    bench.index().await;
+    assert_eq!(bench.found(INSIDE).await, [a]);
+    bench.store.remove_account(bench.account).await.unwrap();
+    assert_eq!(bench.texts().await, 0);
+    bench.tidy().await;
+    bench
+        .store
+        .call(|connection, _| {
+            assert!(crate::sealed_drafts::wipe(connection));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(!bench.has_words());
+}
+
+#[tokio::test]
+async fn a_message_without_a_body_keeps_no_words() {
+    let bench = Bench::new().await;
+    bench.store.keep_opened_texts().await.unwrap();
+    let a = bench.write(mail("a", 0, "Offer")).await;
+    assert!(!bench.open(a, Some(&KEY)).await);
+    let gone = MessageId::from_raw(999).unwrap();
+    assert!(!bench.open(gone, Some(&KEY)).await);
+    assert_eq!(bench.texts().await, 0);
+}
+
+#[tokio::test]
+async fn two_rows_of_one_message_keep_its_words() {
+    let bench = Bench::new().await;
+    bench.store.keep_opened_texts().await.unwrap();
+    let a = bench.sealed("a", 0).await;
+    bench.open(a, Some(&KEY)).await;
+    let b = bench.write(mail("b", 1, "Offer")).await;
+    bench
+        .store
+        .call(move |connection, path| {
+            crate::bodies::hand_over(crate::db::Db::new(connection, path), a.raw(), b.raw())
+        })
+        .await
+        .unwrap();
+    bench.index().await;
+    assert_eq!(bench.found(INSIDE).await, [b, a]);
+    let of_the_key = "SELECT count(*) FROM opened_texts WHERE key_name = x'010203'";
+    assert_eq!(bench.number(of_the_key).await, 2);
+}
+
+#[tokio::test]
+async fn what_was_cut_off_while_words_were_deleted_goes_on() {
+    let bench = Bench::new().await;
+    let a = bench.sealed("a", 0).await;
+    bench.store.keep_opened_texts().await.unwrap();
+    bench.open(a, Some(&KEY)).await;
+    bench.index().await;
+    // As my-mail was closed after the first step.
+    bench
+        .sql("UPDATE opened_text_rule SET state = 'leaving'; DELETE FROM opened_texts;")
+        .await;
+    let Bench {
+        store,
+        directory,
+        account,
+        inbox,
+    } = bench;
+    store.close().await.unwrap();
+    let bench = Bench {
+        store: Store::open(directory.path()).await.unwrap(),
+        directory,
+        account,
+        inbox,
+    };
+    let state = bench.store.opened_texts().await.unwrap();
+    assert_eq!(state, OpenedTexts::Leaving);
+    assert!(!bench.open(a, Some(&KEY)).await, "nothing new comes in");
+    bench.index().await;
+    bench.store.forget_opened_texts().await.unwrap();
+    let state = bench.store.opened_texts().await.unwrap();
+    assert_eq!(state, OpenedTexts::NotKept);
+    assert!(!bench.has_words());
+
+    // Wanted again before it was over, it is kept again.
+    bench.store.keep_opened_texts().await.unwrap();
+    bench
+        .sql("UPDATE opened_text_rule SET state = 'leaving'")
+        .await;
+    bench.store.keep_opened_texts().await.unwrap();
+    assert_eq!(bench.store.opened_texts().await.unwrap(), OpenedTexts::Kept);
+    assert!(bench.open(a, Some(&KEY)).await);
+}
+
+/// Somebody reads from the log all the while: the words are in it, so it isn't over.
+#[tokio::test]
+async fn while_the_log_cant_be_emptied_it_is_not_off() {
+    let bench = Bench::new().await;
+    let a = bench.sealed("a", 0).await;
+    bench.store.keep_opened_texts().await.unwrap();
+    bench.open(a, Some(&KEY)).await;
+    bench.index().await;
+    let other = rusqlite::Connection::open(bench.directory.path().join("mail.db")).unwrap();
+    other
+        .execute_batch("BEGIN; SELECT count(*) FROM messages;")
+        .unwrap();
+    let error = bench.store.forget_opened_texts().await.unwrap_err();
+    assert!(matches!(error, StoreError::Busy { .. }), "{error:?}");
+    assert!(!bench.store.empty_log().await.unwrap());
+    assert!(bench.has_words());
+    let state = bench.store.opened_texts().await.unwrap();
+    assert_eq!(state, OpenedTexts::Leaving);
+    // They are not found any more, whatever is in the file.
+    assert_eq!(bench.found(INSIDE).await, []);
+
+    other.execute_batch("COMMIT").unwrap();
+    bench.store.forget_opened_texts().await.unwrap();
+    let state = bench.store.opened_texts().await.unwrap();
+    assert_eq!(state, OpenedTexts::NotKept);
+    assert!(!bench.has_words());
+}
+
+#[tokio::test]
+async fn words_that_cant_be_deleted_are_not_said_to_be_gone() {
+    let bench = Bench::new().await;
+    let a = bench.sealed("a", 0).await;
+    bench.store.keep_opened_texts().await.unwrap();
+    bench.open(a, Some(&KEY)).await;
+    bench.index().await;
+    bench
+        .sql("CREATE TRIGGER held BEFORE DELETE ON opened_texts BEGIN SELECT RAISE(ABORT, 'held'); END")
+        .await;
+    assert!(bench.store.forget_opened_texts().await.is_err());
+    assert!(
+        bench
+            .store
+            .forget_opened_texts_of(KEY.to_vec())
+            .await
+            .is_err()
+    );
+    assert_eq!(bench.store.opened_texts().await.unwrap(), OpenedTexts::Kept);
+    assert_eq!(bench.found(INSIDE).await, [a]);
+    bench.sql("DROP TRIGGER held").await;
+    bench.store.forget_opened_texts().await.unwrap();
+    assert!(!bench.has_words());
 }

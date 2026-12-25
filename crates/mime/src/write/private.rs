@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, BufReader, Read};
 
 /// The fields that are left out.
-const PRIVATE: [&str; 3] = ["bcc", "resent-bcc", "x-my-mail-draft"];
+const PRIVATE: [&str; 4] = ["bcc", "resent-bcc", "x-my-mail-draft", "x-my-mail-note"];
 /// How much of a line is looked at in one piece. The name of a field is at its start.
 const PIECE: u64 = 8 * 1024;
 
@@ -131,7 +131,7 @@ mod tests {
     fn private_fields_are_left_out() {
         assert_eq!(
             read(
-                "Bcc: a@x,\r\n\tb@x\r\nTo: c\r\n d\r\nBCC : e\r\nX-My-Mail-Draft: 1\r\nResent-Bcc: f\r\nX: y\r\n\r\nBcc: text\r\n"
+                "Bcc: a@x,\r\n\tb@x\r\nTo: c\r\n d\r\nBCC : e\r\nX-My-Mail-Draft: 1\r\nX-My-Mail-Note: e30=\r\n e30=\r\nResent-Bcc: f\r\nX: y\r\n\r\nBcc: text\r\n"
             ),
             "To: c\r\n d\r\nX: y\r\n\r\nBcc: text\r\n"
         );

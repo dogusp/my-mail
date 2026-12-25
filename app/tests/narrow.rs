@@ -176,7 +176,7 @@ fn look_through_the_settings(desk: &Desk, app: &mut App, size: &str) {
 }
 
 /// How many pages the settings have so far.
-const PAGES: usize = 8;
+const PAGES: usize = 12;
 
 /// Tab until the keyboard is on `item`.
 fn tab_to(app: &mut App, item: &str) {

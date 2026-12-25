@@ -43,6 +43,10 @@ QtObject {
         record("signInAgain " + accountId)
         state = "waiting"
     }
+    function allowImport(accountId: string, what: string) {
+        record("allowImport " + accountId + " " + what)
+        state = "waiting"
+    }
     function startWith(client: string, tenant: string) {
         record("startWith " + client + " " + tenant)
         state = "waiting"

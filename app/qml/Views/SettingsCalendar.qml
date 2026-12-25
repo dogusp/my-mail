@@ -4,7 +4,7 @@ import QtQuick
 import MyMail
 
 // Settings → Calendar (DESIGN §3.31): the week, the hours, a second time zone and what a new event begins with. Everything applies
-// at once; the core (`CalendarSettings`) keeps it and knows what the desktop and the mailbox say.
+// at once; the core (`CalendarSettings`, ARCHITECTURE §9.14) keeps it and knows what the desktop and the mailbox say.
 SettingsPage {
     id: page
 
@@ -13,6 +13,9 @@ SettingsPage {
     required property var zones
 
     title: "Calendar"
+
+    Component.onCompleted: settings.open()
+    Component.onDestruction: settings.close()
 
     component Choice: DropDown {
         small: true
@@ -84,6 +87,7 @@ SettingsPage {
             settingId: "working-hours"
             name: "Working hours"
             note: "The lighter part of the day; suggested times stay inside."
+                  + (page.settings.mailboxText.length > 0 ? "\n" + page.settings.mailboxText : "")
             warning: page.settings.hoursProblem
 
             Row {

@@ -492,7 +492,7 @@ fn status(phase: Phase, accounts: usize) -> Event {
 
 fn state(events: &mut Events) -> SignInState {
     match next(events) {
-        Event::SignIn(state) => state,
+        Event::SignIn { state, .. } => state,
         other => panic!("expected a sign-in state, got {other:?}"),
     }
 }
@@ -512,6 +512,7 @@ fn start(desk: &Desk, count: usize) -> (Core, Events, Vec<AccountSummary>) {
 fn add(core: &Core, events: &mut Events) -> AccountSummary {
     core.commands()
         .send(Command::StartSignIn {
+            attempt: my_mail_core::SignInAttempt::default(),
             target: SignInTarget::Ours,
             window: ParentWindow::x11(0x1234),
         })
@@ -651,6 +652,7 @@ fn a_browser_that_does_not_open_offers_the_link_and_tries_again() {
     let (core, mut events, _) = start(&desk, 0);
     core.commands()
         .send(Command::StartSignIn {
+            attempt: my_mail_core::SignInAttempt::default(),
             target: SignInTarget::Ours,
             window: ParentWindow::none(),
         })
@@ -672,8 +674,11 @@ fn a_browser_that_does_not_open_offers_the_link_and_tries_again() {
     let mut seen = Vec::new();
     loop {
         match next(&mut events) {
-            Event::SignIn(SignInState::SignedIn { .. }) => break,
-            Event::SignIn(state) => seen.push(state),
+            Event::SignIn {
+                state: SignInState::SignedIn { .. },
+                ..
+            } => break,
+            Event::SignIn { state, .. } => seen.push(state),
             Event::Accounts(_) | Event::Status(_) => {}
             other => panic!("unexpected {other:?}"),
         }
@@ -689,6 +694,7 @@ fn without_aportal_the_link_is_offered() {
     let (core, mut events, _) = start(&desk, 0);
     core.commands()
         .send(Command::StartSignIn {
+            attempt: my_mail_core::SignInAttempt::default(),
             target: SignInTarget::Ours,
             window: ParentWindow::none(),
         })
@@ -697,7 +703,11 @@ fn without_aportal_the_link_is_offered() {
         panic!("not waiting");
     };
     assert_eq!(state(&mut events), SignInState::BrowserNotOpened { url });
-    core.commands().send(Command::CancelSignIn).unwrap();
+    core.commands()
+        .send(Command::CancelSignIn {
+            attempt: my_mail_core::SignInAttempt::default(),
+        })
+        .unwrap();
     assert_eq!(state(&mut events), SignInState::Idle);
     core.shutdown().unwrap();
 }
@@ -708,6 +718,7 @@ fn without_a_keyring_nothing_is_added() {
     let (core, mut events, _) = start(&desk, 0);
     core.commands()
         .send(Command::StartSignIn {
+            attempt: my_mail_core::SignInAttempt::default(),
             target: SignInTarget::Ours,
             window: ParentWindow::none(),
         })
@@ -778,6 +789,7 @@ fn a_sign_in_offline_starts_again_when_the_network_monitor_says_the_network_is_b
     desk.network_is_known();
     core.commands()
         .send(Command::StartSignIn {
+            attempt: my_mail_core::SignInAttempt::default(),
             target: SignInTarget::Ours,
             window: ParentWindow::none(),
         })
@@ -835,8 +847,14 @@ fn until<T>(events: &mut Events, wanted: impl Fn(&Event) -> Option<T>) -> T {
 fn sign_in(core: &Core, command: Command, events: &mut Events) -> AccountSummary {
     core.commands().send(command).unwrap();
     until(events, |event| match event {
-        Event::SignIn(SignInState::SignedIn { account }) => Some(account.clone()),
-        Event::SignIn(SignInState::Failed(failure)) => panic!("{failure:?}"),
+        Event::SignIn {
+            state: SignInState::SignedIn { account },
+            ..
+        } => Some(account.clone()),
+        Event::SignIn {
+            state: SignInState::Failed(failure),
+            ..
+        } => panic!("{failure:?}"),
         _ => None,
     })
 }
@@ -873,6 +891,7 @@ impl MailDesk {
     /// Adds the account and waits until its mail is in.
     fn add(core: &Core, events: &mut Events) -> AccountSummary {
         let start = Command::StartSignIn {
+            attempt: my_mail_core::SignInAttempt::default(),
             target: SignInTarget::Ours,
             window: ParentWindow::none(),
         };
@@ -949,6 +968,7 @@ fn mail_comes_with_the_account_and_goes_on_after_a_new_sign_in() {
         matches!(event, Event::Accounts(list) if list[0].needs_sign_in).then_some(())
     });
     let again = Command::SignInAgain {
+        attempt: my_mail_core::SignInAttempt::default(),
         account: account.id,
         window: ParentWindow::none(),
     };

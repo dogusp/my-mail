@@ -26,7 +26,7 @@ use my_mail_model::{
     Answer, AttendeeKind, Description, EventCall, EventField, EventKind, EventNews, EventOutcome,
     EventRecord, EventSeen, EventWish, EventWork, Invitations, Kept, LostAnswer, MoveCall,
     MoveMails, MoveOutcome, MovePlan, MoveStart, Moved, OccurrenceKey, RemoteId, Repeats, Telling,
-    Told, stored,
+    TellingChoice, Told, stored,
 };
 use serde::{Deserialize, Serialize};
 
@@ -144,13 +144,22 @@ impl Made {
     }
 }
 
+/// The event as it was when the user agreed to move it, when this is what is kept of a move.
+pub(super) fn moved(kept: &Kept) -> Option<Kept> {
+    Some(Stage::stored(kept)?.agreed().seen())
+}
+
 impl Stage {
-    fn read(kept: &Kept, call: &MoveCall) -> Result<Self, Refusal> {
+    fn stored(kept: &Kept) -> Option<Self> {
         let text = kept.as_str();
-        let stage = stored::read(MOVE, FORM, text)
+        stored::read(MOVE, FORM, text)
             .map(Self::Making)
             .or_else(|_| stored::read(STAGE, FORM, text))
-            .map_err(|_| Refusal::Kept)?;
+            .ok()
+    }
+
+    fn read(kept: &Kept, call: &MoveCall) -> Result<Self, Refusal> {
+        let stage = Self::stored(kept).ok_or(Refusal::Kept)?;
         let agreed = stage.agreed();
         if agreed.from == call.from && agreed.to == call.to {
             Ok(stage)
@@ -233,6 +242,7 @@ impl Parts<'_> {
         let apart = apart.map(|(key, wish)| EventWork::Change {
             seen: seen(*key),
             wish: Box::new(wish.clone()),
+            loses: Box::default(),
         });
         off.chain(apart).collect()
     }
@@ -494,7 +504,7 @@ impl<M: GraphTokens, G: GoogleTokens> Calendars<M, G> {
                 if is_final(&error)
                     && !matches!(self.look(&call.from, seen).await, Ok(Some(_))) =>
             {
-                Err(CalendarError::Unsettled)
+                Err(CalendarError::NotSeen)
             }
             moved => moved,
         }
@@ -521,8 +531,24 @@ impl<M: GraphTokens, G: GoogleTokens> Calendars<M, G> {
         }
     }
 
+    /// What a call says to this account. The user's yes to a server that can't keep quiet is none to any other server, nor to mails
+    /// of my-mail's own.
+    pub(super) async fn settled(&self, telling: Telling) -> Result<Telling, CalendarError> {
+        if telling != Telling::ByServerOnly {
+            return Ok(telling);
+        }
+        let can = self.abilities().await?;
+        let always_tells = can.invitations == Invitations::ByServer && !can.telling_is_a_choice;
+        Ok(if always_tells {
+            Telling::People
+        } else {
+            Telling::Chosen(TellingChoice::Nobody)
+        })
+    }
+
     /// Whether people can be told as the user wants it, asked before anything is done.
     async fn check_telling(&self, telling: Telling) -> Result<(), CalendarError> {
+        let telling = self.settled(telling).await?;
         let can = self.abilities().await?;
         match can.invitations {
             Invitations::ByServer if !telling.is_wanted() && !can.telling_is_a_choice => {
@@ -694,7 +720,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         };
         taken.await.map_err(|error: CalendarError| {
             if is_final(&error) {
-                CalendarError::Unsettled
+                CalendarError::NotSeen
             } else {
                 error
             }
@@ -761,7 +787,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
             Source::Gone => return Ok(Copied::Stops(MoveOutcome::Gone)),
         };
         if !self.copy.people.is_empty() {
-            self.here.check_telling(self.call.telling).await?;
+            self.here.check_telling(self.call.telling_here()).await?;
             self.there.check_telling(self.call.telling).await?;
         }
         let create = self.creation();
@@ -811,7 +837,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
             Err(error) if is_final(&error) => {
                 // It may be deleted by now, for all that anybody knows: then what was made is the only one.
                 if !self.is_still_here().await {
-                    return Err(CalendarError::Unsettled);
+                    return Err(CalendarError::NotSeen);
                 }
                 let left = self.leave_nothing(Some(made.kept())).await?;
                 self.ended(left, Some(made), Err(error))
@@ -845,7 +871,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         let mut here = vec![EventNews::Removed(self.call.event.clone())];
         let mut told_here = Told::Nobody;
         if is_here {
-            let deletion = self.deletion();
+            let deletion = self.deletion().await?;
             let deleted = self
                 .here
                 .write(&deletion, Some(&kept), self.attempt)
@@ -855,7 +881,9 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 // By this very call, or in the instant since it was read: nobody can tell, and it is there.
                 EventOutcome::Gone => {}
                 EventOutcome::ChangedElsewhere(_) => return self.taking_back(made),
-                EventOutcome::Cut { .. } | EventOutcome::WouldComeBack(_) => {
+                EventOutcome::Cut { .. }
+                | EventOutcome::WouldComeBack(_)
+                | EventOutcome::WouldLose(_) => {
                     return Err(CalendarError::Unsettled);
                 }
             }
@@ -876,18 +904,18 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         })))
     }
 
-    fn deletion(&self) -> EventCall {
+    async fn deletion(&self) -> Result<EventCall, CalendarError> {
         let telling = if self.copy.people.is_empty() {
             Telling::Nobody
         } else {
-            self.call.telling
+            self.here.settled(self.call.telling_here()).await?
         };
         let seen = EventSeen {
             id: self.call.event.clone(),
             occurrence: None,
         };
         let note = String::new();
-        self.call(&self.call.from, EventWork::Delete { seen, note }, telling)
+        Ok(self.call(&self.call.from, EventWork::Delete { seen, note }, telling))
     }
 
     fn taking_back(&self, made: &Made) -> Result<MoveOutcome, CalendarError> {
@@ -949,7 +977,11 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         for (key, wish) in &self.copy.apart {
             let seen = Self::occurrence(&look, *key);
             let wish = Box::new(wish.clone());
-            let work = EventWork::Change { seen, wish };
+            let work = EventWork::Change {
+                seen,
+                wish,
+                loses: Box::default(),
+            };
             match self.change_there(work, Telling::Nobody, &look.kept).await? {
                 EventOutcome::Done(saved) => {
                     is_as_wished &= saved.is_as_wished;
@@ -1000,11 +1032,10 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 people: Some(self.copy.people.clone()),
                 ..EventWish::default()
             }),
+            loses: Box::default(),
         };
-        let EventOutcome::Done(saved) = self
-            .change_there(work, self.call.telling, &look.kept)
-            .await?
-        else {
+        let telling = self.there.settled(self.call.telling).await?;
+        let EventOutcome::Done(saved) = self.change_there(work, telling, &look.kept).await? else {
             return Err(CalendarError::Unsettled);
         };
         follow(&mut look, &saved.news);
@@ -1062,7 +1093,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 return Ok(Left::Both(news));
             }
             let telling = if look.event.has_people() {
-                self.call.telling
+                self.there.settled(self.call.telling).await?
             } else {
                 Telling::Nobody
             };

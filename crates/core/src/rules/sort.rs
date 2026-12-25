@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use my_mail_model::{AccountId, MailAction, MessageId, Rule, RuleFolder, Timestamp};
-use my_mail_model::{ServerId, rule_text};
+use my_mail_model::{ServerId, address_key, rule_text};
 use my_mail_provider::{Client, ErrorKind};
 use my_mail_sanitize::Limits;
 use my_mail_store::{
@@ -45,8 +45,11 @@ fn active(rules: &[KeptRule]) -> Vec<(&KeptRule, Option<Vec<MailAction>>)> {
 }
 
 /// The user's own addresses, as rules compare them.
-fn mine(addresses: &[String]) -> Vec<String> {
-    addresses.iter().map(|address| rule_text(address)).collect()
+pub(super) fn mine(addresses: &[String]) -> Vec<String> {
+    addresses
+        .iter()
+        .map(|address| address_key(address))
+        .collect()
 }
 
 /// Gives every message that waits its turn. A message whose text is not to be had now waits for `again`.

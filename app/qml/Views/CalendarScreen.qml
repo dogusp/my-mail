@@ -21,6 +21,8 @@ FocusScope {
     property var agendaDetails: null
     property var zones: null
     property var target: null
+    // `MeetingProposal`: another time for somebody else's meeting.
+    property var meetingProposal: null
     // `CalendarQuestion` and `QuickEvent` of this window: events can be made and changed.
     property var question: null
     property var quick: null
@@ -41,7 +43,8 @@ FocusScope {
     readonly property bool agendaBeside: !narrow && width >= Theme.listPaneWidth + Theme.readingPaneMin
     // Something over the event was opened with the pointer, by whoever has the menus of the window; or by the calendar itself.
     property bool eventPointed: false
-    readonly property bool eventAsked: isWithin(menu.engaged ? menu.parent : (ask.item as CalendarAsk)?.engaged ? agendaEvent : null)
+    readonly property bool eventAsked: isWithin(menu.engaged ? menu.parent : (ask.item as CalendarAsk)?.engaged || (proposalPanel.item as PickersProposal)?.engaged
+                                                                ? agendaEvent : null)
     function isWithin(item: Item): bool {
         for (let at = item; at; at = at.parent) {
             if (at === agendaEvent)
@@ -82,6 +85,14 @@ FocusScope {
     readonly property Item body: isList ? (list.visible ? list : agendaEvent) : isPage ? (page.button.visible ? page.button : restingPlace)
                                 : isMonth ? month : hours
 
+    // Where Tab goes from the search box while the results are shown.
+    readonly property Item resultsStart: (results.item as CalendarResults)?.start ?? null
+    // Down in the search box: to the results, also when one of them covers the others.
+    function showResults(reason: int) {
+        if (!goBack(reason))
+            focusBody(reason)
+    }
+
     function focusBody(reason: int) {
         if (body === agendaEvent)
             agendaEvent.focusPage(reason)
@@ -105,6 +116,13 @@ FocusScope {
     // Another search or view: its list comes first.
     onIsSearchChanged: steps.reset()
     onIsAgendaChanged: steps.reset()
+    Connections {
+        target: screen.search
+
+        function onRevealRequested() {
+            steps.reset()
+        }
+    }
 
     onVisibleChanged: calendar.setShown(visible)
     Component.onCompleted: {
@@ -136,7 +154,7 @@ FocusScope {
         height: implicitHeight
         calendar: screen.calendar
         narrow: screen.narrow
-        goes: !screen.isAgenda || screen.details !== null
+        goes: !screen.isAgenda || screen.agendaDetails === null
         hasZones: screen.zones !== null
         hasSettings: screen.hasSettings
         onDateRequested: (button, byKeyboard) => datePanel.show(button, byKeyboard)
@@ -152,6 +170,7 @@ FocusScope {
         width: parent.width
         calendar: screen.calendar
         onMenuRequested: (button, byKeyboard) => {
+            menu.source = screen.calendar
             menu.name = "Series"
             menu.show(screen.calendar.menu, button, null, byKeyboard, true)
         }
@@ -242,6 +261,7 @@ FocusScope {
             id: agendaEvent
 
             readonly property Item lastButton: (item as EventPage)?.lastButton ?? null
+            readonly property bool lastByKeyboard: (item as EventPage)?.lastByKeyboard ?? false
 
             function focusPage(reason: int) {
                 (item as EventPage)?.focusPage(reason);
@@ -257,7 +277,8 @@ FocusScope {
             anchors.right: parent.right
             width: screen.agendaBeside ? parent.width - agendaList.width - Theme.borderWidth : parent.width
             visible: screen.isList && steps.secondShown
-            sourceComponent: screen.details !== null ? eventPage : screen.agendaDetails !== null ? meetingPage : null
+            // The agenda's own rows have details of their own.
+            sourceComponent: screen.agendaDetails !== null && !screen.isSearch ? meetingPage : screen.details !== null ? eventPage : null
         }
     }
     Component {
@@ -269,6 +290,7 @@ FocusScope {
             backTo: !screen.canGoBack ? "" : screen.isSearch ? "the results" : "Agenda"
             details: screen.details
             onMenuRequested: (id, button, byKeyboard) => screen.openPart(id, button, byKeyboard)
+            onProposeAsked: screen.forgetEnter()
             onBackRequested: agendaEvent.goBack()
         }
     }
@@ -337,14 +359,22 @@ FocusScope {
         sourceComponent: CalendarLook {
             details: screen.details
             onMenuRequested: (id, button, byKeyboard) => screen.openPart(id, button, byKeyboard)
+            onProposeAsked: screen.forgetEnter()
         }
     }
     CalendarMenu {
         id: menu
 
         objectName: "calendarEventMenu"
+        // Whose menu it is: the calendar's, or that of the event which is looked at.
+        property var source: screen.calendar
+
         name: "Event"
-        onChosen: (id) => screen.calendar.runMenu(id)
+        onChosen: (id) => {
+            if (id === "propose")
+                screen.forgetEnter()
+            source.runMenu(id)
+        }
     }
     CalendarDatePanel {
         id: datePanel
@@ -388,18 +418,48 @@ FocusScope {
             picker: screen.target
         }
     }
+    Loader {
+        id: proposalPanel
+
+        active: screen.meetingProposal !== null
+        sourceComponent: PickersProposal {
+            objectName: "calendarProposal"
+            owner: "calendar"
+            proposal: screen.meetingProposal
+        }
+    }
+    Connections {
+        target: screen.meetingProposal
+
+        // At the event, also one that was just dropped and is back at its place; or at the button on its page.
+        function onRequested() {
+            const panel = proposalPanel.item as PickersProposal
+            if (!panel || !screen.visible || screen.meetingProposal.owner !== panel.owner)
+                return
+            const row = screen.meetingProposal.row
+            if (screen.isList)
+                panel.show(agendaEvent.lastButton ?? bar, agendaEvent.lastByKeyboard, agendaEvent)
+            else
+                panel.show(screen.view.itemOf(row >= 0 ? row : screen.calendar.currentRow) ?? bar, screen.view.visualFocus, screen.view)
+            if (screen.droppedByEnter)
+                panel.waitForEnter(screen.enterIsDown)
+            screen.droppedByEnter = false
+        }
+    }
 
     readonly property var view: isMonth ? month : hours
 
     // The menu of a row, or of the free time that is chosen for -1.
     function openMenu(row: int, item: Item, at: var, byKeyboard: bool) {
         calendar.openMenu(row)
+        menu.source = calendar
         menu.name = row >= 0 ? "Event" : "New event"
         menu.show(calendar.menu, item, at, byKeyboard, false)
     }
     // More and Categories of the quick look and of the event beside the agenda.
     function openPart(id: string, button: Item, byKeyboard: bool) {
         details.openMenu(id)
+        menu.source = details
         menu.name = id === "more" ? "More" : "Categories"
         menu.show(details.menu, button, null, byKeyboard, true)
     }
@@ -414,14 +474,31 @@ FocusScope {
         }
         // A new event stands in the grid, and the panel beside it.
         function onQuickRequested(row: int) {
-            (quickPanel.item as CalendarQuick)?.showBeside(screen.view.itemOf(row) ?? screen.view, screen.view)
+            const view = screen.isList ? agendaArea : screen.view;
+            (quickPanel.item as CalendarQuick)?.showBeside((screen.isList ? null : screen.view.itemOf(row)) ?? view, screen.view)
         }
         function onTargetRequested() {
-            (targetPanel.item as CalendarPicker)?.show(screen.view.itemOf(screen.calendar.currentRow) ?? bar, screen.view.visualFocus)
+            screen.openTargets(screen.view.visualFocus)
         }
         // What it stood beside has gone.
         function onViewChanged() {
             (look.item as CalendarLook)?.close()
+        }
+    }
+    function openTargets(byKeyboard: bool) {
+        (targetPanel.item as CalendarPicker)?.show(screen.view.itemOf(screen.calendar.currentRow) ?? bar, byKeyboard)
+    }
+    Connections {
+        target: screen.details
+
+        function onTargetRequested() {
+            const byKeyboard = (look.item as CalendarLook)?.openedFromKeyboard ?? false;
+            (look.item as CalendarLook)?.close()
+            screen.openTargets(byKeyboard)
+        }
+        function onAnnouncement(text: string) {
+            if (screen.visible)
+                screen.Accessible.announce(text)
         }
     }
     Connections {
@@ -444,6 +521,57 @@ FocusScope {
         [Qt.Key_Home]: "home", [Qt.Key_End]: "end", [Qt.Key_PageUp]: "page-up", [Qt.Key_PageDown]: "page-down"
     })
 
+    // What a key does is the core's to say (`PLACE_KEYS`), so the list of shortcuts, the menus and a Mac have the same ones.
+    function actionOf(event: var): string {
+        return Session.placeAction("calendar", event.key, event.modifiers)
+    }
+
+    // What a key of the calendar's does to the event or the free time it is on; false where that is not possible.
+    function runInGrid(action: string): bool {
+        const calendar = screen.calendar
+        const chosen = calendar.currentRow >= 0
+        switch (action) {
+        case "shorter": calendar.stretch(-1); return true
+        case "longer": calendar.stretch(1); return true
+        case "next-event": calendar.move("next-event", hours.screenMinutes); return true
+        case "previous-event": calendar.move("previous-event", hours.screenMinutes); return true
+        }
+        if (!editable)
+            return false
+        switch (action) {
+        case "move-earlier": calendar.nudge("earlier"); return true
+        case "move-later": calendar.nudge("later"); return true
+        case "move-day-back": calendar.nudge("day-before"); return true
+        case "move-day-on": calendar.nudge("day-after"); return true
+        }
+        if (!chosen)
+            return false
+        switch (action) {
+        case "rename": calendar.rename(); return true
+        case "delete": calendar.deleteChosen(); return true
+        case "move-to-calendar": calendar.moveToCalendar(); return true
+        case "open-window": calendar.openWindow(calendar.currentRow); return true
+        }
+        return false
+    }
+
+    // `Enter` put down what was held last, and it is still pressed: what opens because of that waits for another one.
+    property bool droppedByEnter: false
+    property bool enterIsDown: false
+    // The user went on to something else: what opened for that `Enter`, a question say, may have had its release, and it is over.
+    function forgetEnter() {
+        droppedByEnter = false
+        enterIsDown = false
+    }
+    Connections {
+        target: screen.drag
+
+        function onActiveChanged() {
+            if (screen.drag.active)
+                screen.forgetEnter()
+        }
+    }
+
     // Up, Down and the like in the grid itself.
     function goWithKey(event: var): bool {
         const calendar = screen.calendar
@@ -451,49 +579,47 @@ FocusScope {
         const grid = hours.activeFocus || month.activeFocus
         if (!grid)
             return false
-        const arrow = { [Qt.Key_Up]: "earlier", [Qt.Key_Down]: "later", [Qt.Key_Left]: "day-before",
-                        [Qt.Key_Right]: "day-after" }[event.key]
+        const action = actionOf(event)
         const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-        if (editable && plain === (Qt.ControlModifier | Qt.ShiftModifier) && arrow !== undefined) {
-            calendar.nudge(arrow)
+        // Held, it is still the one that put something down or opened it.
+        if (enter && event.isAutoRepeat)
             return true
-        }
         // While something is held, only what belongs to it acts; the rest waits (§4.4).
-        if (calendar.dragging) {
-            if (plain === Qt.NoModifier && enter)
+        if (calendar.dragging && !(editable && action.startsWith("move-") && action !== "move-to-calendar")) {
+            if (plain === Qt.NoModifier && enter) {
+                droppedByEnter = true
+                enterIsDown = true
                 calendar.drop()
-            else if (event.key === Qt.Key_Escape)
+            } else if (event.key === Qt.Key_Escape)
                 calendar.putBack()
-            else if (plain === Qt.ShiftModifier && (arrow === "earlier" || arrow === "later"))
-                calendar.stretch(arrow === "earlier" ? -1 : 1)
+            else if (action === "shorter" || action === "longer")
+                runInGrid(action)
             return true
         }
+        if (action !== "")
+            return runInGrid(action)
         if (plain === Qt.NoModifier && moves[event.key] !== undefined)
             calendar.move(moves[event.key], hours.screenMinutes)
-        else if (plain === Qt.ShiftModifier && event.key === Qt.Key_Up)
-            calendar.stretch(-1)
-        else if (plain === Qt.ShiftModifier && event.key === Qt.Key_Down)
-            calendar.stretch(1)
         else if (plain === Qt.NoModifier && enter)
             calendar.openChosen()
-        else if ((plain & ~Qt.ShiftModifier) === Qt.ControlModifier && event.text !== "" && isPeriod(event))
-            calendar.move(plain & Qt.ShiftModifier ? "previous-event" : "next-event", hours.screenMinutes)
         else if (!editable)
             return false
-        else if (plain === Qt.NoModifier && event.key === Qt.Key_F2 && calendar.currentRow >= 0)
-            calendar.rename()
-        else if (plain === Qt.NoModifier && event.key === Qt.Key_Delete && calendar.currentRow >= 0)
-            calendar.deleteChosen()
-        else if (plain === Qt.NoModifier && event.key === Qt.Key_Menu || plain === Qt.ShiftModifier && event.key === Qt.Key_F10)
+        else if (plain === Qt.NoModifier && event.key === Qt.Key_Menu || plain === Qt.ShiftModifier && event.key === Qt.Key_F10
+                 || OwnKeys.opensMenu(event))
             openMenu(calendar.currentRow, view.itemOf(calendar.currentRow) ?? view, null, true)
-        else if (plain === (Qt.ControlModifier | Qt.ShiftModifier) && event.key === Qt.Key_V && calendar.currentRow >= 0)
-            calendar.moveToCalendar()
-        else if (plain === Qt.ControlModifier && event.key === Qt.Key_O && calendar.currentRow >= 0)
-            calendar.openWindow(calendar.currentRow)
         else
             // A letter or a digit of any script begins an event: the core knows them, and leaves the others to their keys.
             return (plain & ~Qt.ShiftModifier) === Qt.NoModifier && event.text !== "" && calendar.typeTitle(event.text)
         return true
+    }
+
+    // The commands of mail have some of the same keys, and the window hears those first: where the keyboard is in the calendar
+    // they are the calendar's (DESIGN §4.4). An event or none: nothing of the mail behind it is ever meant.
+    function claims(event: var): bool {
+        const action = actionOf(event)
+        if (action === "new-event" || action === "new-meeting")
+            return editable
+        return action !== "" && (hours.activeFocus || month.activeFocus || isAnywhere(action))
     }
 
     // Whatever is held goes back when the keyboard goes elsewhere: nothing there could put it down.
@@ -502,43 +628,45 @@ FocusScope {
             calendar.putBack()
     }
 
-    // With Shift another sign stands on that key on many keyboards.
-    function isPeriod(event: var): bool {
-        return event.key === Qt.Key_Period || event.key === Qt.Key_Greater || event.key === Qt.Key_Colon
-    }
-
     // Wherever the keyboard is in the calendar.
+    function isAnywhere(action: string): bool {
+        return ["earlier", "later", "week-back", "week-on", "month-back", "month-on", "today", "go-to-date", "day", "work-week", "week",
+                "month", "agenda", "new-event", "new-meeting", "taller", "lower"].includes(action)
+    }
     function goAnywhere(event: var): bool {
         const calendar = screen.calendar
-        const held = event.modifiers & ~Qt.KeypadModifier
-        const step = { [Qt.Key_Left]: -1, [Qt.Key_Right]: 1 }[event.key]
-        if (held === Qt.ControlModifier && step !== undefined)
-            calendar.go(step)
-        else if (held === Qt.AltModifier && (event.key === Qt.Key_Up || event.key === Qt.Key_Down))
-            calendar.goBy("week", event.key === Qt.Key_Up ? -1 : 1)
-        else if (held === Qt.AltModifier && (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown))
-            calendar.goBy("month", event.key === Qt.Key_PageUp ? -1 : 1)
-        else if (held === Qt.ControlModifier && event.key === Qt.Key_T
-                 || held === (Qt.AltModifier | Qt.ShiftModifier) && event.key === Qt.Key_Home)
-            calendar.goToday()
-        else if (held === (Qt.ControlModifier | Qt.AltModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_5)
-            calendar.showView(bar.views[event.key - Qt.Key_1])
-        else if (held === Qt.ControlModifier && event.key === Qt.Key_G)
-            datePanel.show(bar, true)
-        else if (editable && held === Qt.ControlModifier && event.key === Qt.Key_N)
-            screen.newEventRequested()
-        else if (editable && held === (Qt.ControlModifier | Qt.ShiftModifier) && event.key === Qt.Key_Q)
-            screen.newMeetingRequested()
-        // Plus is on a key of its own, or needs Shift.
-        else if ((held & ~Qt.ShiftModifier) === Qt.ControlModifier && (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal))
-            calendar.tallerHours(1)
-        else if (held === Qt.ControlModifier && event.key === Qt.Key_Minus)
-            calendar.tallerHours(-1)
-        else
+        const action = actionOf(event)
+        switch (action) {
+        case "earlier": calendar.go(-1); return true
+        case "later": calendar.go(1); return true
+        case "week-back": calendar.goBy("week", -1); return true
+        case "week-on": calendar.goBy("week", 1); return true
+        case "month-back": calendar.goBy("month", -1); return true
+        case "month-on": calendar.goBy("month", 1); return true
+        case "today": calendar.goToday(); return true
+        case "go-to-date": datePanel.show(bar, true); return true
+        case "day":
+        case "work-week":
+        case "week":
+        case "month":
+        case "agenda": calendar.showView(action); return true
+        case "taller": calendar.tallerHours(1); return true
+        case "lower": calendar.tallerHours(-1); return true
+        }
+        if (!editable)
             return false
-        return true
+        switch (action) {
+        case "new-event": screen.newEventRequested(); return true
+        case "new-meeting": screen.newMeetingRequested(); return true
+        }
+        return false
     }
 
+    Keys.onShortcutOverride: (event) => event.accepted = claims(event)
+    Keys.onReleased: (event) => {
+        if (!event.isAutoRepeat && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter))
+            enterIsDown = false
+    }
     Keys.onPressed: (event) => {
         if (goWithKey(event)) {
             // From now on the ring shows where the keys are.

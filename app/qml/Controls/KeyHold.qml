@@ -16,4 +16,9 @@ QtObject {
         last = now
         return true
     }
+
+    // The button is about to get the keyboard without the user's doing: a press that was meant for what was there before is not its own.
+    function rest() {
+        last = Date.now()
+    }
 }

@@ -5,15 +5,19 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
+use my_mail_core::contacts::{ContactsCommand, ContactsEvent};
 use my_mail_core::{
-    AccountChange, AccountId, ActionEvent, BesideCommand, BesideState, Command, Event, MailEvent,
-    SentCopy,
+    AccountChange, AccountId, ActionCommand, ActionEvent, BesideCommand, BesideState, Command,
+    Event, Leaving, MailEvent, SentCopy,
 };
 
 use super::account_page_view::{self as page, AccountPageView, PageNotice, Row, Works};
 use super::acting;
+use super::actions_text::act;
+use super::adding_card::Question;
 use super::beside_view::{self, Pressed};
 use super::hub;
+use super::label_rows::{LabelRow, label_values};
 use super::sign_in::send;
 use super::values::{ToQt, list, object, show_face, text};
 use crate::context;
@@ -41,8 +45,13 @@ pub mod qobject {
         #[qproperty(QVariant, works, READ, NOTIFY)]
         #[qproperty(QVariant, rows, READ, NOTIFY)]
         #[qproperty(QVariant, notice, READ, NOTIFY)]
+        #[qproperty(QVariant, question, READ, NOTIFY)]
         #[qproperty(QString, problem, READ, NOTIFY)]
         #[qproperty(QString, details, READ, NOTIFY)]
+        #[qproperty(QVariant, labels, READ, NOTIFY)]
+        #[qproperty(QString, labels_empty, READ, NOTIFY)]
+        #[qproperty(bool, contacts_offered, READ, NOTIFY)]
+        #[qproperty(bool, contacts_shown, READ, NOTIFY)]
         type AccountPage = super::AccountPageRust;
 
         /// Shows the page of this account. `shown` turns false when the account is removed.
@@ -61,9 +70,24 @@ pub mod qobject {
         #[qinvokable]
         fn check(self: &AccountPage, action: &QString, checked: bool);
 
-        /// The button of a row or of the notice: its `action`.
+        /// The button of a row or of the notice: its `action`. Where there is a `question`, it is asked before the notice's, and the yes is
+        /// "own-client-anyway".
         #[qinvokable]
         fn press(self: &AccountPage, action: &QString);
+
+        /// Shows the labels that fit what is typed.
+        #[qinvokable]
+        fn find_labels(self: Pin<&mut AccountPage>, text: &QString);
+
+        /// Shows the label of a row of `labels` in the folder list, or hides it there.
+        #[qinvokable]
+        fn toggle_label(self: &AccountPage, row: i32);
+        /// Shows all of `labels` in the folder list, or hides them there: those that are listed now.
+        #[qinvokable]
+        fn show_labels(self: &AccountPage, shown: bool);
+        /// Shows the account's contacts in my-mail, or leaves them at the server alone.
+        #[qinvokable]
+        fn set_contacts_shown(self: Pin<&mut AccountPage>, shown: bool);
 
         /// Back to the accounts.
         #[qinvokable]
@@ -100,6 +124,26 @@ impl ToQt for PageNotice {
     }
 }
 
+impl ToQt for Question {
+    type Qt = QVariant;
+
+    fn to_qt(&self) -> QVariant {
+        object([
+            ("title", text(self.title)),
+            ("text", text(&self.text)),
+            ("act", text(self.act)),
+        ])
+    }
+}
+
+impl ToQt for Vec<LabelRow> {
+    type Qt = QVariant;
+
+    fn to_qt(&self) -> QVariant {
+        label_values(self)
+    }
+}
+
 impl ToQt for Vec<Row> {
     type Qt = QVariant;
 
@@ -128,8 +172,13 @@ pub struct AccountPageRust {
     works: QVariant,
     rows: QVariant,
     notice: QVariant,
+    question: QVariant,
     problem: QString,
     details: QString,
+    labels: QVariant,
+    labels_empty: QString,
+    contacts_offered: bool,
+    contacts_shown: bool,
     face: page::Face,
     view: AccountPageView,
 }
@@ -142,6 +191,8 @@ impl cxx_qt::Initialize for qobject::AccountPage {
         object.works = face.works.to_qt();
         object.rows = face.rows.to_qt();
         object.notice = face.notice.to_qt();
+        object.question = face.question.to_qt();
+        object.labels = face.labels.to_qt();
         let thread = self.qt_thread();
         hub::attach_account_page(thread.clone());
         let Some(context) = context::get() else {
@@ -154,8 +205,12 @@ impl cxx_qt::Initialize for qobject::AccountPage {
                 Event::Accounts(_)
                     | Event::AccountPage { .. }
                     | Event::Beside(_)
+                    | Event::Contacts(ContactsEvent::Pane(_))
                     | Event::Mail(
-                        MailEvent::Folders(_) | MailEvent::Did(ActionEvent::FoldersNamed { .. })
+                        MailEvent::Folders(_)
+                            | MailEvent::Did(
+                                ActionEvent::FoldersNamed { .. } | ActionEvent::Categories(_)
+                            )
                     )
             );
             if !is_ours {
@@ -180,8 +235,13 @@ impl qobject::AccountPage {
             works => works_changed,
             rows => rows_changed,
             notice => notice_changed,
+            question => question_changed,
             details => details_changed,
             problem => problem_changed,
+            labels => labels_changed,
+            labels_empty => labels_empty_changed,
+            contacts_offered => contacts_offered_changed,
+            contacts_shown => contacts_shown_changed,
             shown => shown_changed,
         });
     }
@@ -198,7 +258,11 @@ impl qobject::AccountPage {
                 }
             }
             Event::AccountPage { account, page } => view.page_told(*account, page),
+            Event::Contacts(ContactsEvent::Pane(pane)) => view.contacts_told(pane),
             Event::Mail(MailEvent::Folders(folders)) => view.folders_told(folders),
+            Event::Mail(MailEvent::Did(ActionEvent::Categories(told))) => {
+                view.categories_told(told);
+            }
             // The guesses have been looked at.
             Event::Mail(MailEvent::Did(ActionEvent::FoldersNamed { result: Ok(()), .. })) => {
                 if let Some(account) = view.account() {
@@ -236,17 +300,35 @@ impl qobject::AccountPage {
                 let found = acting.data.account(account);
                 if let Some(summary) = found {
                     view.open(summary, acting.data.tree(account));
+                    if let Some(told) = acting.data.told_categories(account) {
+                        view.categories_told(told);
+                    }
                 }
                 found.is_some()
             });
             if is_here {
                 send(Command::ShowAccount { account });
+                // The switch, and the question for the permission, which "Not now" put off until here.
+                send(Command::Contacts(ContactsCommand::AskLater {
+                    account,
+                    later: false,
+                }));
+                send(Command::Contacts(ContactsCommand::Pane));
                 if view.has_beside() {
                     send(Command::Beside(BesideCommand::Show { account }));
                     hub::beside_card(move |card| card.page_shown(account));
                 }
             }
         });
+    }
+
+    fn set_contacts_shown(self: Pin<&mut Self>, shown: bool) {
+        if let Some(account) = self.view.account().map(|account| account.id) {
+            send(Command::Contacts(ContactsCommand::SetShown {
+                account,
+                shown,
+            }));
+        }
     }
 
     fn press(&self, action: &QString) {
@@ -256,6 +338,16 @@ impl qobject::AccountPage {
         match &*action.to_string() {
             page::SERVERS => hub::add_account(move |add| add.change_servers(&account)),
             page::SIGN_IN => hub::add_account(move |add| add.renew(&account)),
+            // The page shows them itself.
+            page::LABELS => {}
+            // Without the page's question the core asks it itself.
+            page::OWN_CLIENT => {
+                hub::add_account(move |add| add.set_up_own_client(&account, Leaving::default()));
+            }
+            page::OWN_CLIENT_ANYWAY => {
+                let agreed = self.view.leaving();
+                hub::add_account(move |add| add.set_up_own_client(&account, agreed));
+            }
             page::FOLDERS => hub::folder_roles(move |roles| roles.ask(account.id)),
             action => {
                 let (Some(kind), Some(beside)) = (beside_view::kind_of(action), self.view.beside())
@@ -272,6 +364,27 @@ impl qobject::AccountPage {
                     }
                 }
             }
+        }
+    }
+
+    fn find_labels(self: Pin<&mut Self>, typed: &QString) {
+        let typed = typed.to_string();
+        self.with(|view| view.find_labels(&typed));
+    }
+
+    fn toggle_label(&self, row: i32) {
+        let row = usize::try_from(row).ok();
+        if let Some((account, label, shown)) = row.and_then(|row| self.view.toggle_label(row)) {
+            send(act(ActionCommand::ShowLabels {
+                account,
+                labels: vec![(label, shown)],
+            }));
+        }
+    }
+
+    fn show_labels(&self, shown: bool) {
+        if let Some((account, labels)) = self.view.show_labels(shown) {
+            send(act(ActionCommand::ShowLabels { account, labels }));
         }
     }
 

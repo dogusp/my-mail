@@ -5,7 +5,8 @@ use std::fmt;
 use my_mail_model::Timestamp;
 use serde_json::{Map, Value, json};
 
-use super::card::{ContactCard, ContactField, compared};
+use super::card::{ContactCard, ContactField, compared, own_entries};
+use super::range::NOT_SHOWN;
 use crate::ids::{ContactId, ContactName, GroupId};
 use crate::text::timestamp;
 
@@ -131,6 +132,14 @@ impl ContactRecord {
         self.groups.contains(&GroupId::starred())
     }
 
+    /// What it has and [`ContactRecord::card`] does not say, by Google's names of the fields. What Google says to nobody is not among it:
+    /// under which name the contact is filed (`fileAses`).
+    #[must_use]
+    pub fn not_shown(&self) -> Vec<&'static str> {
+        let has = |name: &&str| !own_entries(self.raw.get(*name)).is_empty();
+        NOT_SHOWN.into_iter().filter(has).collect()
+    }
+
     /// Everything Google said of it, to be stored; read again with [`ContactRecord::from_stored`].
     #[must_use]
     pub fn to_stored(&self) -> String {
@@ -216,6 +225,23 @@ mod tests {
         empty.raw.remove("biographies");
         seen.take_over(&[ContactField::Notes], &empty);
         assert_eq!(seen.raw.get("biographies"), None);
+    }
+
+    #[test]
+    fn what_the_card_does_not_say_is_named() {
+        let person = json!({
+            "resourceName": "people/c1", "metadata": {"sources": [{"type": "CONTACT", "id": "1", "etag": "c"}]},
+            "names": [{"givenName": "Ann"}], "sipAddresses": [{"value": "sip:ann@example.com"}], "locales": [],
+            "genders": [{"value": "female", "metadata": {"source": {"type": "PROFILE", "id": "9"}}}],
+            "calendarUrls": [{"url": "https://example.com/ann.ics", "metadata": {"source": {"type": "CONTACT", "id": "1"}}}]
+        });
+        let Entry::Contact(contact) = parse(person, true) else {
+            panic!("a contact");
+        };
+        // What a profile says is not the contact's.
+        assert_eq!(contact.not_shown(), ["calendarUrls", "sipAddresses"]);
+        let stored = ContactRecord::from_stored(&contact.to_stored()).unwrap();
+        assert_eq!(stored.not_shown(), contact.not_shown());
     }
 
     #[test]

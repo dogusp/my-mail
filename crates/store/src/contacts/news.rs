@@ -5,6 +5,8 @@
 //! - **Google's lists lag behind** by some minutes, for contacts and for groups. What says when it was written is not taken when it is
 //!   older than what is stored, nor when we deleted it since; and for [`LAG`] after a call of ours a list that does not know it
 //!   yet takes nothing away.
+//! - **A reading from the start can go on after a call of ours**, and still say what was before it: what the call brought stays, and
+//!   the contact is read by itself.
 //! - **A reading from the start** takes away what none of its rounds named, once it is through.
 
 use std::collections::BTreeSet;
@@ -18,6 +20,7 @@ use rusqlite::params;
 
 use super::rows::{self, GroupRow, PersonRow, PlaceRow};
 use super::shown::{self, Touched};
+use super::sought;
 use crate::calendars::changes::ItemCall;
 use crate::calendars::large::Safe;
 use crate::calendars::outcomes::look_for_lost;
@@ -32,7 +35,7 @@ const PIECE: usize = 100;
 pub(super) const LAG: i64 = 3_600_000;
 
 /// For how long it is known that we deleted something.
-const KNOWN_DELETED: i64 = 24 * 3_600_000;
+pub(super) const KNOWN_DELETED: i64 = 24 * 3_600_000;
 /// So long what only this computer knows of a contact is kept, in milliseconds, when a list doesn't name it any more. A server that has nobody for a
 /// moment says the same as one where everybody was deleted.
 pub(super) const MISSED: i64 = 30 * 24 * 3_600_000;
@@ -229,6 +232,7 @@ fn apply(
     shown::work_out(db, touched)?;
     if part.is_last {
         look_for_lost(db)?;
+        sought::ask(db, now)?;
     }
     Ok(Stored::All)
 }
@@ -251,13 +255,16 @@ fn read_whole(
     {
         let mut taking = Taking::new(db, &place, From::Whole, now, &mut touched)?;
         taking.rename(&row, &stored.contact.id)?;
+        let from = rows::remote(db, &row.remote)?;
+        sought::found(db, &row.account, &from, &stored.contact.id)?;
     }
     take(db, &place, news, From::Whole, now, &mut touched)?;
     // Whatever came, it was asked for: one that cannot be read is not asked for again and again.
     db.run("UPDATE contacts SET to_read = 0 WHERE id = ?1", [row.id])?;
     touched.contacts.insert(row.id);
     shown::work_out(db, touched)?;
-    look_for_lost(db)
+    look_for_lost(db)?;
+    sought::ask(db, now)
 }
 
 /// The end of a reading from the start: some of what it did not name goes. Whether there is more.
@@ -270,7 +277,7 @@ fn take_away(
     let since = now.unix_millis() - LAG;
     let most = i64::try_from(PIECE).unwrap_or(i64::MAX);
     let people: Vec<i64> = db.all(
-        "SELECT c.id FROM contacts AS c WHERE c.place_id = ?1 AND c.seen_pass < ?2 AND (c.ours_at IS NULL OR c.ours_at < ?3) \
+        "SELECT c.id FROM contacts AS c WHERE c.place_id = ?1 AND c.seen_pass < ?2 AND (c.written_at IS NULL OR c.ours_at IS NULL OR c.ours_at < ?3) \
            AND (c.to_read = 1 OR EXISTS (SELECT 1 FROM contact_texts AS t WHERE t.contact_id = c.id)) LIMIT ?4",
         params![place.id, place.pass, since, most],
         |row| row.get(0),
@@ -293,7 +300,7 @@ fn take_away(
     }
     // What we made or changed just now need not be on the list yet. Whether it is there is asked once the list has to know it.
     db.run(
-        "UPDATE contacts SET to_read = 1 WHERE place_id = ?1 AND seen_pass < ?2 AND ours_at >= ?3 AND to_read = 0",
+        "UPDATE contacts SET to_read = 1 WHERE place_id = ?1 AND seen_pass < ?2 AND written_at IS NOT NULL AND ours_at >= ?3 AND to_read = 0",
         params![place.id, place.pass, since],
     )?;
     let groups: Vec<i64> = db.all(
@@ -363,6 +370,7 @@ pub(super) fn take(
                 if let Some(row) = PersonRow::anywhere(db, &taking.account, from.as_str())? {
                     taking.rename(&row, to)?;
                 }
+                sought::found(db, &taking.account, from, to)?;
             }
             ContactNews::Unreadable(id) => taking.name(id)?,
             ContactNews::Members {
@@ -509,13 +517,23 @@ impl<'a, 't> Taking<'a, 't> {
         } else {
             is_new.then_some(true)
         };
-        let ours_at = (self.from == From::OurCall && written.is_some()).then_some(self.now);
+        let ours_at = (self.from == From::OurCall).then_some(self.now);
         let member = stored.contact.uid.as_deref().unwrap_or(id.as_str());
         self.db.run(
             "UPDATE contacts SET written_at = ?2, ours_at = ?3, seen_pass = ?4, stuck_since = NULL, missed_since = NULL, \
                to_read = coalesce(?5, to_read), member_id = ?6 WHERE id = ?1",
             params![row.id, written, ours_at, self.pass, to_read, member],
         )?;
+        if member != row.member {
+            // Somebody new has no name for groups with an id until the server says it, and may be meant to join one already.
+            let uid = Some(member).filter(|uid| *uid != id.as_str());
+            for change in ChangeRow::naming_contact(self.db, row.id)? {
+                if let ItemCall::Contact(call) = &change.call {
+                    let call = call.renamed(id, id, uid);
+                    change.set_call(self.db, &ItemCall::Contact(call))?;
+                }
+            }
+        }
         if is_new || member != row.member || before.is_none() {
             self.touched.contacts.insert(row.id);
         }
@@ -523,7 +541,8 @@ impl<'a, 't> Taking<'a, 't> {
     }
 
     /// Whether what a server says of a contact is older than what is stored. A change of ours that touches no more than a group or a
-    /// star says no time: for a while a list with the same time as before is one of before.
+    /// star says no time: for a while a list with the same time as before is one of before. A server that names no time at all has lists that
+    /// know everything, but for a reading that began before the call.
     fn is_late(
         &self,
         row: &PersonRow,
@@ -531,8 +550,19 @@ impl<'a, 't> Taking<'a, 't> {
         before: Option<&ContactRecord>,
         now: &ContactRecord,
     ) -> Result<bool, StoreError> {
-        let (Some(written), Some(known), Some(before)) = (written, row.written_at, before) else {
+        let Some(before) = before else {
             return Ok(false);
+        };
+        let (Some(written), Some(known)) = (written, row.written_at) else {
+            let is_of_before = self.from == From::Round
+                && self.place.is_pass_open
+                && row.ours_at.is_some()
+                && row.seen_pass >= self.place.pass;
+            return if is_of_before && before != now {
+                self.read_by_itself(row)
+            } else {
+                Ok(false)
+            };
         };
         if self.from == From::OurCall || written > known {
             return Ok(false);
@@ -540,13 +570,18 @@ impl<'a, 't> Taking<'a, 't> {
         if written < known {
             return Ok(true);
         }
-        let is_late = self.from == From::Round && self.is_recent(row.ours_at) && before != now;
-        if is_late {
-            // Unless somebody changed the same: then the contact itself says it.
-            self.db
-                .run("UPDATE contacts SET to_read = 1 WHERE id = ?1", [row.id])?;
+        if self.from == From::Round && self.is_recent(row.ours_at) && before != now {
+            self.read_by_itself(row)
+        } else {
+            Ok(false)
         }
-        Ok(is_late)
+    }
+
+    /// It is late, unless somebody changed the same: then the contact itself says it.
+    fn read_by_itself(&self, row: &PersonRow) -> Result<bool, StoreError> {
+        self.db
+            .run("UPDATE contacts SET to_read = 1 WHERE id = ?1", [row.id])?;
+        Ok(true)
     }
 
     fn group(&mut self, record: &GroupRecord) -> Result<(), StoreError> {
@@ -811,7 +846,7 @@ impl<'a, 't> Taking<'a, 't> {
         if record != before {
             rows::write_record(self.db, row.id, &record)?;
         }
-        let ours_at = (self.from == From::OurCall && row.written_at.is_some()).then_some(self.now);
+        let ours_at = (self.from == From::OurCall).then_some(self.now);
         self.db.run(
             "UPDATE contacts SET seen_pass = ?2, ours_at = coalesce(?3, ours_at) WHERE id = ?1",
             params![row.id, self.pass, ours_at],

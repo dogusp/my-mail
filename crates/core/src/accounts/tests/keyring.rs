@@ -10,7 +10,7 @@ use secrecy::ExposeSecret as _;
 
 use super::support::{Bench, Door, FakeVault, Op, Person, Refresh, failed, unavailable};
 use crate::accounts::Bus;
-use crate::accounts::KeyringState::{Locked, Missing, Open, StillLocked};
+use crate::accounts::KeyringState::{Locked, Missing, NewVersion, Open, StillLocked};
 use crate::accounts::ports::{Keyring, Vault};
 use crate::accounts::tokens::{Seen, TokenError, TokenService};
 use crate::accounts::{AccountAction, AccountSummary, LocalProblem, SignInFailure, SignInState};
@@ -66,6 +66,94 @@ async fn a_locked_keyring_is_said_once_and_no_window_comes_up() {
     // It is looked at again and again meanwhile.
     bench.keyring_quiet().await;
     assert_eq!(bench.vault.windows(), 0);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn whoever_asks_for_the_accounts_hears_of_the_keyring_while_it_is_not_open() {
+    let (mut bench, accounts) = started(1, Door::Locked).await;
+    assert_eq!(bench.keyring().await, Locked);
+    // The window came up after it was told.
+    for _ in 0..2 {
+        bench.send(Command::QueryAccounts);
+        assert_eq!(bench.list().await, accounts);
+        assert_eq!(bench.keyring().await, Locked);
+    }
+    bench.vault.will_answer(true);
+    bench.send(Command::UnlockKeyring);
+    assert_eq!(bench.keyring().await, Open);
+    bench.send(Command::QueryAccounts);
+    assert_eq!(bench.list().await, accounts);
+    bench.keyring_quiet().await;
+    bench.stop().await;
+}
+
+/// A start after an update, on a system that asks about a new version.
+async fn updated() -> (Bench, Vec<AccountSummary>) {
+    let mut bench = Bench::start().await;
+    let accounts = vec![bench.add(&Person::work(1)).await];
+    let (dir, vault, platform) = bench.stop().await;
+    vault.was_updated();
+    let bench = Bench::start_over(dir, vault, Some(platform)).await;
+    (bench, accounts)
+}
+
+#[tokio::test]
+async fn after_an_update_it_is_said_before_the_system_asks() {
+    let (mut bench, accounts) = updated().await;
+    assert_eq!(bench.keyring().await, NewVersion);
+    let tokens = bench.tokens(accounts[0].id);
+    assert_eq!(problem(&tokens).await, TokenProblem::KeyringLocked);
+    // It is looked at again and again meanwhile, and the system says nothing.
+    bench.keyring_quiet().await;
+    assert_eq!(bench.vault.windows(), 0);
+    bench.vault.will_answer(true);
+    bench.send(Command::UnlockKeyring);
+    assert_eq!(bench.keyring().await, Open);
+    assert_eq!(bench.vault.windows(), 1);
+    bench.tokens(accounts[0].id).access_token().await.unwrap();
+    // The keyring is locked later on: that is no new version.
+    bench.vault.set_door(Door::Locked);
+    let (dir, vault, platform) = bench.stop().await;
+    let mut bench = Bench::start_over(dir, vault, Some(platform)).await;
+    assert_eq!(bench.keyring().await, Locked);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_press_while_it_is_looked_at_is_not_lost() {
+    let (mut bench, _) = started(1, Door::Locked).await;
+    assert_eq!(bench.keyring().await, Locked);
+    let look = bench.vault.hold(Op::Check);
+    // Long enough for the next look to be going on.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    bench.vault.will_answer(true);
+    bench.send(Command::UnlockKeyring);
+    bench.keyring_quiet().await;
+    drop(look);
+    assert_eq!(bench.keyring().await, Open);
+    assert_eq!(bench.vault.windows(), 1);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn not_now_leaves_the_accounts_as_with_a_locked_keyring() {
+    let (mut bench, _) = updated().await;
+    assert_eq!(bench.keyring().await, NewVersion);
+    bench.send(Command::LeaveKeyring);
+    assert_eq!(bench.keyring().await, Locked);
+    bench.send(Command::LeaveKeyring);
+    bench.keyring_quiet().await;
+    assert_eq!(bench.vault.windows(), 0, "the system was not asked");
+    // The bar's button brings the question up after all, and it can be refused.
+    bench.vault.will_answer(false);
+    bench.send(Command::UnlockKeyring);
+    assert_eq!(bench.keyring().await, StillLocked);
+    bench.send(Command::LeaveKeyring);
+    bench.keyring_quiet().await;
+    bench.vault.will_answer(true);
+    bench.send(Command::UnlockKeyring);
+    assert_eq!(bench.keyring().await, Open);
     bench.stop().await;
 }
 
@@ -334,6 +422,7 @@ async fn a_new_sign_in_replaces_a_broken_entry_but_not_one_of_a_newer_version() 
         }
         bench.platform.signs_in(&person);
         bench.send(Command::StartSignIn {
+            attempt: crate::SignInAttempt::default(),
             target: SignInTarget::Ours,
             window: ParentWindow::none(),
         });

@@ -6,6 +6,8 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use my_mail_import::ItemNow;
+use my_mail_import::items::{Item, ItemKind};
 use my_mail_import::{
     Entry, FolderId, Found, Loss, Losses, Message, Options, Overview, Record, Source, Step, What,
 };
@@ -39,6 +41,8 @@ pub async fn open(places: &[&Path]) -> Source {
 pub struct Seen {
     pub overview: Overview,
     pub entries: Vec<Entry>,
+    /// Every event and contact: the number of its shelf, and its place there.
+    pub items: Vec<(u32, u64)>,
     /// The last progress.
     pub done: u64,
     pub of: u64,
@@ -80,6 +84,7 @@ impl Seen {
 pub async fn look(source: &mut Source) -> Seen {
     let mut overview = Overview::default();
     let mut all = Vec::new();
+    let mut items = Vec::new();
     let (mut last_done, mut last_of) = (0, 0);
     let mut look = source.look();
     let ended = loop {
@@ -99,6 +104,12 @@ pub async fn look(source: &mut Source) -> Seen {
             Found::Folder(folder) => {
                 assert_eq!(folder.name.as_str().is_empty(), folder.id == FolderId::TOP);
             }
+            Found::Shelf(_) => {}
+            Found::Items { shelf, at } => {
+                let mut shelves = overview.shelves().iter();
+                assert!(shelves.any(|(own, _)| own.number == shelf), "not told");
+                items.extend(at.into_iter().map(|at| (shelf, at)));
+            }
             Found::Progress { done, of } => {
                 assert!(done >= last_done, "it goes back");
                 (last_done, last_of) = (done, of);
@@ -108,7 +119,7 @@ pub async fn look(source: &mut Source) -> Seen {
     let (record, losses) = ended.take();
     // In every test, whatever the source is: nothing vanishes.
     let account = losses.account;
-    assert_eq!(account.given, all.len() as u64);
+    assert_eq!(account.given, (all.len() + items.len()) as u64);
     assert_eq!(account.seen, account.given + account.left_out);
     let things = losses
         .left_out
@@ -119,10 +130,39 @@ pub async fn look(source: &mut Source) -> Seen {
     Seen {
         overview,
         entries: all,
+        items,
         done: last_done,
         of: last_of,
         losses,
         record,
+    }
+}
+
+impl Seen {
+    /// The calendars and address books: the name, what they hold, and how many.
+    pub fn shelves(&self) -> Vec<(String, ItemKind, u64)> {
+        let shelves = self.overview.shelves().iter();
+        shelves
+            .map(|(own, count)| (own.name.to_string(), own.kind, *count))
+            .collect()
+    }
+}
+
+/// Who brings events in: somebody without an address, at a day long after.
+pub fn now() -> ItemNow {
+    ItemNow {
+        addresses: Vec::new(),
+        at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+        zone: jiff::tz::TimeZone::UTC,
+    }
+}
+
+/// The title of an event, or the name of a contact.
+pub async fn title(source: &mut Source, (shelf, at): (u32, u64)) -> String {
+    let given = source.read_item(shelf, at, &now()).await.unwrap();
+    match given.take().0 {
+        Item::Event { calendar, .. } => calendar.series[0].any().unwrap().summary(),
+        Item::Contact { contact, .. } => contact.full_name(),
     }
 }
 

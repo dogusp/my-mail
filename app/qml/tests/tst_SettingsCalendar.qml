@@ -33,7 +33,7 @@ TestCase {
             Core.Accounts { id: accounts }
             Core.SignIn { id: signIn }
             Core.CalendarSettings { id: calendar }
-            Core.RepliesZones { id: zones }
+            Core.CalendarZones { id: zones }
 
             SettingsDialog {
                 id: dialog
@@ -83,6 +83,8 @@ TestCase {
 
     function test_every_change_applies_at_once() {
         const h = make()
+        compare(h.calendar.calls, ["open"], "the page is shown")
+        h.calendar.calls = []
         const day = part(h, "workingDay5")
         day.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Space)
@@ -101,6 +103,7 @@ TestCase {
     function test_hours_that_end_before_they_begin() {
         const h = make()
         const until = part(h, "hoursUntil")
+        h.calendar.calls = []
         until.forceActiveFocus(Qt.TabFocusReason)
         until.selectAll()
         keyClick("7")
@@ -124,5 +127,33 @@ TestCase {
         tryCompare(panel, "visible", false)
         compare(h.zones.calls.slice(-1), ["choose Tokyo"])
         tryCompare(zone, "activeFocus", true)
+        // "None" stands over one's own zones.
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "opened", true)
+        compare(h.zones.markedText, "None")
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        compare(h.zones.calls.slice(-1), ["choose None"])
+    }
+
+    function test_hours_from_the_mailbox() {
+        const h = make()
+        const row = part(h, "hoursFrom")
+        const note = (item) => {
+            for (let at = item; at; at = at.parent)
+                if (at.settingId === "working-hours")
+                    return at.note
+            return ""
+        }
+        compare(note(row), "The lighter part of the day; suggested times stay inside.")
+        h.calendar.mailboxText = "From your mailbox, me@example.com"
+        verify(note(row).endsWith("\nFrom your mailbox, me@example.com"))
+    }
+
+    function test_the_page_says_when_it_goes() {
+        const h = make()
+        h.calendar.calls = []
+        h.dialog.showSection(0)
+        tryCompare(h.calendar, "calls", ["close"])
     }
 }

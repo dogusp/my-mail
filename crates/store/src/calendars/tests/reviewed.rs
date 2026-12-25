@@ -4,13 +4,15 @@
 use std::sync::Arc;
 
 use my_mail_model::{
-    Answer, Clock, EventKind, EventNews, EventOutcome, EventRecord, EventSaved, EventSeen,
-    EventTime, EventWork, Kept, LocalTime, MoveCall, OccurrenceRow, OccurrenceTime, Repeats, Reply,
-    StoredEvent, Telling, Told,
+    Answer, CalendarRecord, Clock, EventKind, EventNews, EventOutcome, EventRecord, EventSaved,
+    EventSeen, EventTime, EventWork, Kept, LocalTime, MoveCall, OccurrenceRow, OccurrenceTime,
+    Repeats, Reply, StoredEvent, Telling, Told,
 };
 
 use super::super::*;
-use super::cases::{act, ask, break_files, change, delete, end, one_event, only, shown, to_other};
+use super::cases::{
+    act, ask, break_files, change, delete, end, looks_for, one_event, only, shown, to_other,
+};
 use super::world::{Fate, Item, Kind, World, id, key, moment, record, span, window};
 use crate::Store;
 
@@ -472,6 +474,10 @@ async fn a_series_keeps_so_many_that_differ_and_says_so() {
     assert_eq!(hours(&world.store, "one").await, [0_i64; 0]);
     let view = world.store.calendar_view(span(0, 9)).await.unwrap();
     assert!(view.is_cut_off);
+    let in_part = world.store.series_in_part().await.unwrap();
+    assert_eq!(in_part.len(), 1);
+    let left_out = MissingMeetings::Among(key(0), key(149));
+    assert_eq!(in_part[0].missing, left_out);
     assert!(
         world
             .store
@@ -519,6 +525,7 @@ async fn a_series_keeps_so_many_that_differ_and_says_so() {
     // With fewer in the file nothing is left out any more.
     put(&world, page(file(3, "four"), "4")).await;
     assert_eq!(hours(&world.store, "four").await, [0, 1, 2]);
+    assert_eq!(world.store.series_in_part().await.unwrap(), []);
     let view = world.store.calendar_view(span(0, 9)).await.unwrap();
     assert!(!view.is_cut_off);
 }
@@ -764,8 +771,8 @@ async fn an_account_on_its_way_out_shows_nothing_from_the_first_moment() {
     pending(true).await.unwrap();
     assert_eq!(world.screen().await, [(0, "lunch".to_owned(), 10)]);
     assert_eq!(world.store.items_to_ask(moment(99)).await.unwrap(), []);
-    let found = world.store.find_events("far".to_owned(), moment(0), 9);
-    assert_eq!(found.await.unwrap(), FoundEvents::default());
+    let found = world.store.search_events(looks_for("far", 0));
+    assert_eq!(found.await.unwrap(), EventsFound::default());
     pending(false).await.unwrap();
     assert_eq!(world.screen().await, both);
     assert_eq!(world.store.items_to_ask(moment(99)).await.unwrap().len(), 2);
@@ -779,7 +786,7 @@ async fn an_account_on_its_way_out_is_not_missed() {
     world.sync().await;
     let one = world.store.events_to_count(9).await.unwrap().remove(0);
     let counted = Counted {
-        rows: vec![at(20)],
+        rows: vec![at(20), at(44)],
         is_cut_off: true,
         is_unknown: false,
     };
@@ -790,6 +797,14 @@ async fn an_account_on_its_way_out_is_not_missed() {
     let far_away = span(0, 2000);
     let view = world.store.calendar_view(far_away).await.unwrap();
     assert!(view.is_cut_off && view.not_here.contains(&world.calendars[2]));
+    let in_part = world.store.series_in_part().await.unwrap();
+    let last = OccurrenceTime::Timed(moment(44), moment(45));
+    let expected = SeriesInPart {
+        event: one.event,
+        title: my_mail_model::Subject::new("far"),
+        missing: MissingMeetings::After(last),
+    };
+    assert_eq!(in_part, [expected]);
     world
         .store
         .set_removal_pending(world.far, true)
@@ -798,6 +813,7 @@ async fn an_account_on_its_way_out_is_not_missed() {
     let view = world.store.calendar_view(far_away).await.unwrap();
     assert_eq!(view.rows, []);
     assert!(!view.is_cut_off && !view.not_here.contains(&world.calendars[2]));
+    assert_eq!(world.store.series_in_part().await.unwrap(), []);
 }
 
 /// A step can be undone for as long as it is held, and not when its time is over though nobody was asked yet, nor when something
@@ -956,6 +972,7 @@ async fn a_reminder_is_done_for_the_time_it_was_marked_for() {
     let mark = |hour, snoozed_until| ReminderMark {
         event,
         key: Some(key(hour)),
+        minutes: 15,
         snoozed_until,
     };
     let time = |hour| OccurrenceTime::Timed(moment(hour), moment(hour + 1));
@@ -966,7 +983,10 @@ async fn a_reminder_is_done_for_the_time_it_was_marked_for() {
     put(first, time(10)).await.unwrap();
     put(second, time(34)).await.unwrap();
     assert_eq!(marks().await.unwrap(), [first, second]);
-    let done = mark(10, None);
+    let done = ReminderMark {
+        minutes: 5,
+        ..mark(10, None)
+    };
     put(done, time(10)).await.unwrap();
     assert_eq!(marks().await.unwrap(), [done, second]);
     // What was shown is not there any more, or never was.
@@ -984,6 +1004,7 @@ async fn a_reminder_is_done_for_the_time_it_was_marked_for() {
             title: Some("other".to_owned()),
             ..my_mail_model::EventWish::default()
         }),
+        loses: Box::default(),
     };
     act(&mut world, 0, event, named).await;
     let row = shown(&world, "other").await;
@@ -1006,6 +1027,7 @@ async fn a_reminder_is_done_for_the_time_it_was_marked_for() {
             time: Some(super::world::time(12)),
             ..my_mail_model::EventWish::default()
         }),
+        loses: Box::default(),
     };
     let ItemsAdded::Step(step) = ({
         let call = world.event_call(0, moved);
@@ -1019,6 +1041,101 @@ async fn a_reminder_is_done_for_the_time_it_was_marked_for() {
     assert!(world.store.undo_item_step(step).await.unwrap());
     world.count().await;
     assert_eq!(marks().await.unwrap(), [done, second]);
+}
+
+/// What is ahead has every reminder of an event, and an event far ahead whose reminder comes sooner.
+#[tokio::test]
+async fn what_is_ahead_has_each_reminder_and_those_from_afar() {
+    use my_mail_model::{Reminder, ReminderAt, Reminders};
+    let mut world = World::new(Kind::Apart).await;
+    let reminds = |minutes: &[i32]| {
+        let one = |minutes: &i32| Reminder {
+            at: ReminderAt::BeforeStart(*minutes),
+            by_mail: false,
+        };
+        Reminders::Own(minutes.iter().map(one).collect())
+    };
+    let timed = |hour: i64, minutes: &[i32]| {
+        let reminders = reminds(minutes);
+        move |event: &mut EventRecord| {
+            event.time = super::world::time(hour);
+            event.moments = Some((moment(hour), moment(hour + 1)));
+            event.reminders = reminders;
+        }
+    };
+    let whole_day = |number: i64, days: i64, minutes: &[i32]| {
+        let reminders = reminds(minutes);
+        move |event: &mut EventRecord| {
+            event.time = EventTime::AllDay {
+                first: span(number, number + 1).first,
+                until: span(number + days, number + days + 1).first,
+            };
+            event.moments = None;
+            event.reminders = reminders;
+        }
+    };
+    let day = 24 * 60;
+    let long = |event: &mut EventRecord| {
+        event.time = EventTime::Timed {
+            start: (LocalTime::in_utc(moment(20 * 24)).unwrap(), Clock::Utc),
+            end: (LocalTime::in_utc(moment(30 * 24)).unwrap(), Clock::Utc),
+        };
+        event.moments = Some((moment(20 * 24), moment(30 * 24)));
+        event.reminders = reminds(&[10 * day + 1]);
+    };
+    // The span ends with day 10.
+    let news = vec![
+        said("near", Some("1"), timed(30, &[5, 60, -5, 60])),
+        said("none", Some("1"), timed(31, &[])),
+        said("soon", Some("1"), timed(20 * 24, &[10 * day + 1, 5])),
+        said("late", Some("1"), timed(20 * 24, &[10 * day])),
+        said("festival", Some("1"), long),
+        said("trip", Some("1"), whole_day(12, 1, &[2 * day + 1])),
+        said("fair", Some("1"), whole_day(12, 1, &[2 * day])),
+        said("cruise", Some("1"), whole_day(13, 9, &[3 * day + 1, day])),
+    ];
+    put(&world, page(news, "1")).await;
+    world.count().await;
+    let ahead = world.store.events_ahead(span(0, 10)).await.unwrap();
+    let mut found: Vec<_> = ahead
+        .view
+        .rows
+        .iter()
+        .map(|row| {
+            (
+                row.title.as_str(),
+                ahead.names[&row.event].reminders.clone(),
+            )
+        })
+        .collect();
+    found.sort();
+    let day = 24 * 60;
+    let expected = [
+        ("cruise", vec![3 * day + 1, day]),
+        ("festival", vec![10 * day + 1]),
+        ("near", vec![60, 5]),
+        ("none", vec![]),
+        ("soon", vec![10 * day + 1, 5]),
+        ("trip", vec![2 * day + 1]),
+    ];
+    assert_eq!(found, expected);
+    // A calendar's usual ones, where the event has none of its own.
+    let calendar = CalendarRecord {
+        usual_reminders: vec![Reminder {
+            at: ReminderAt::BeforeStart(25),
+            by_mail: false,
+        }],
+        ..super::world::calendar_record("main", true)
+    };
+    let all = vec![calendar, super::world::calendar_record("other", false)];
+    let put_all = world.store.put_calendars(world.account, all, 0, moment(1));
+    put_all.await.unwrap();
+    let usual = |event: &mut EventRecord| event.reminders = Reminders::Usual;
+    put(&world, page(vec![said("usual", Some("1"), usual)], "2")).await;
+    let ahead = world.store.events_ahead(span(0, 10)).await.unwrap();
+    let rows = &ahead.view.rows;
+    let row = rows.iter().find(|row| row.title.as_str() == "usual");
+    assert_eq!(ahead.names[&row.unwrap().event].reminders, [25]);
 }
 
 /// Marks of more than a year ago go, whether of whole days or of hours; one put off until later stays.
@@ -1063,6 +1180,7 @@ async fn old_marks_are_tidied_away() {
         let mark = ReminderMark {
             event: row.event,
             key: row.key,
+            minutes: 0,
             snoozed_until: until,
         };
         world.store.mark_reminder(mark, row.time).await.unwrap();

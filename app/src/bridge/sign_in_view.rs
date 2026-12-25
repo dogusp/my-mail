@@ -3,7 +3,8 @@
 
 use my_mail_core::{
     AccountId, AccountKind, AccountSummary, AddingCommand, Command, LocalProblem, OUR_CLIENT_ID,
-    ParentWindow, SignInFailure, SignInState, SignInTarget, check_registration,
+    ParentWindow, Permission, PermissionCommand, SignInAttempt, SignInFailure, SignInState,
+    SignInTarget, check_registration,
 };
 
 /// The line under a field of "Your IT team registered its own app?" that is not an id
@@ -48,25 +49,29 @@ pub(crate) enum Start {
     /// "Sign in again" for an account, as listed when it started: the cards about it (11, 12)
     /// name it, also when "Try again" starts it once more.
     Again(AccountSummary),
+    /// An import, or a colleague's calendar, needs one more permission of the account.
+    Further(AccountSummary, Permission),
 }
 
 impl Start {
     /// The account "Sign in again" is for; `None` when adding one.
     pub(crate) fn account(&self) -> Option<&AccountSummary> {
         match self {
-            Self::Again(account) => Some(account),
+            Self::Again(account) | Self::Further(account, _) => Some(account),
             Self::Ours | Self::Organisation { .. } | Self::Address(_) => None,
         }
     }
 
-    /// The command that starts this sign-in for `window`.
-    pub(crate) fn command(&self, window: ParentWindow) -> Command {
+    /// The command that starts this sign-in as `attempt` for `window`.
+    pub(crate) fn command(&self, attempt: SignInAttempt, window: ParentWindow) -> Command {
         match self {
             Self::Ours => Command::StartSignIn {
+                attempt,
                 target: SignInTarget::Ours,
                 window,
             },
             Self::Organisation { client_id, tenant } => Command::StartSignIn {
+                attempt,
                 target: SignInTarget::Organisation {
                     client_id: client_id.clone(),
                     tenant: tenant.clone(),
@@ -74,13 +79,21 @@ impl Start {
                 window,
             },
             Self::Address(address) => Command::Adding(AddingCommand::Start {
+                attempt,
                 address: address.clone(),
                 window,
             }),
             Self::Again(account) => Command::SignInAgain {
+                attempt,
                 account: account.id,
                 window,
             },
+            Self::Further(account, permission) => Command::Permission(PermissionCommand::Allow {
+                attempt,
+                account: account.id,
+                permission: *permission,
+                window,
+            }),
         }
     }
 }
@@ -722,9 +735,11 @@ mod tests {
     #[test]
     fn each_start_becomes_its_command() {
         let window = ParentWindow::x11(0x2a);
+        let attempt = SignInAttempt::next();
         assert_eq!(
-            Start::Ours.command(window.clone()),
+            Start::Ours.command(attempt, window.clone()),
             Command::StartSignIn {
+                attempt,
                 target: SignInTarget::Ours,
                 window: window.clone()
             }
@@ -734,8 +749,9 @@ mod tests {
                 client_id: "c".into(),
                 tenant: "t".into()
             }
-            .command(ParentWindow::none()),
+            .command(attempt, ParentWindow::none()),
             Command::StartSignIn {
+                attempt,
                 target: SignInTarget::Organisation {
                     client_id: "c".into(),
                     tenant: "t".into()
@@ -749,11 +765,25 @@ mod tests {
             AccountKind::Personal,
         );
         assert_eq!(
-            Start::Again(again.clone()).command(window.clone()),
+            Start::Again(again.clone()).command(attempt, window.clone()),
             Command::SignInAgain {
+                attempt,
                 account: again.id,
-                window
+                window: window.clone()
             }
+        );
+        assert_eq!(
+            Start::Further(again.clone(), Permission::Contacts).command(attempt, window.clone()),
+            Command::Permission(PermissionCommand::Allow {
+                attempt,
+                account: again.id,
+                permission: Permission::Contacts,
+                window
+            })
+        );
+        assert_eq!(
+            Start::Further(again.clone(), Permission::Contacts).account(),
+            Some(&again)
         );
         assert_eq!(Start::Again(again.clone()).account(), Some(&again));
         assert_eq!(Start::Ours.account(), None);

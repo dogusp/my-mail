@@ -2,7 +2,7 @@
 
 use my_mail_system::chooser::{Choice, choose as ask};
 
-use super::{Chosen, FileChoice, title};
+use super::{Chosen, FileChoice, OLD_MAIL, endings, title};
 use crate::accounts::{Bus, ParentWindow};
 
 /// The endings of the kinds of picture a text can show.
@@ -14,9 +14,13 @@ pub(crate) async fn choose(bus: &Bus, choice: &FileChoice, _window: &ParentWindo
     if matches!(bus, Bus::Address(_)) {
         return Chosen::Failed;
     }
+    let keys = matches!(choice, FileChoice::Key { own: true });
+    let keys = endings(keys);
     let asked = match choice {
         FileChoice::SaveAs(name) => Choice::SaveAs(name.as_str()),
-        FileChoice::SaveIn => Choice::Folder,
+        FileChoice::SaveIn | FileChoice::OldMailFolder | FileChoice::MailFolder => Choice::Folder,
+        FileChoice::OldMail => Choice::FilesFirst("Mail files", &OLD_MAIL),
+        FileChoice::Key { .. } => Choice::File("Keys and certificates", &keys),
         FileChoice::Open { pictures } => {
             Choice::Files(pictures.then_some(("Pictures", &PICTURES[..])))
         }
@@ -25,9 +29,12 @@ pub(crate) async fn choose(bus: &Bus, choice: &FileChoice, _window: &ParentWindo
     let mut paths = ask(title(choice), asked).await;
     match choice {
         _ if paths.is_empty() => Chosen::Cancelled,
-        FileChoice::Open { .. } => Chosen::Files(paths),
-        FileChoice::SaveAs(_) | FileChoice::SaveIn | FileChoice::GoogleClient => {
-            Chosen::Path(paths.swap_remove(0))
-        }
+        FileChoice::Open { .. } | FileChoice::OldMail => Chosen::Files(paths),
+        FileChoice::SaveAs(_)
+        | FileChoice::SaveIn
+        | FileChoice::Key { .. }
+        | FileChoice::GoogleClient
+        | FileChoice::OldMailFolder
+        | FileChoice::MailFolder => Chosen::Path(paths.swap_remove(0)),
     }
 }

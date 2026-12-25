@@ -113,6 +113,17 @@ TestCase {
         return item ? item.objectName : ""
     }
 
+    // The second press of a quick pair, with either key, does nothing on a button that was just given the keyboard; afterwards a press counts.
+    function pressTooSoon(button: var) {
+        verify(button.activeFocus)
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Space)
+        rest(button)
+    }
+    function rest(button: var) {
+        wait(button.hold.gap + 20)
+    }
+
     function type(words: string) {
         for (const letter of words)
             keyClick(letter)
@@ -741,6 +752,134 @@ TestCase {
         compare(focusName(), "bodyArea")
     }
 
+    // --- People in the Bcc of an attached message ----------------------------------------------------
+
+    function test_people_in_the_bcc_of_a_file_are_asked_about() {
+        const view = make(["a@example.com"])
+        const bar = part(view, "hiddenBar")
+        verify(!bar.visible)
+        compare(view.text.y, part(view, "formatBar").y + part(view, "formatBar").height)
+        view.draft.askAboutHidden(false, false)
+        verify(bar.visible)
+        compare(bar.Accessible.name, "offer.eml names 2 people in Bcc. Whoever gets this mail could read their addresses.")
+        compare(focusName(), "bodyArea", "nobody is interrupted while writing")
+        tryVerify(() => view.text.y >= bar.y + bar.height)
+        compare(part(bar, "hiddenTake").text, "Take them out")
+        verify(part(bar, "hiddenTake").primary)
+        compare(part(bar, "hiddenLeave").text, "Leave them in")
+        verify(!part(bar, "hiddenRemove").visible)
+        verify(waitForPolish(testCase.Window.window))
+        mouseClick(part(bar, "hiddenTake"))
+        const calls = view.draft.calls
+        compare(calls[calls.length - 1], "actOnHidden take")
+        verify(calls[calls.length - 2].startsWith("setContent"), "the text goes first")
+        verify(!bar.visible)
+        compare(focusName(), "bodyArea")
+    }
+
+    function test_send_stops_at_the_bar_and_the_keyboard_answers_it() {
+        const view = make(["a@example.com"])
+        const bar = part(view, "hiddenBar")
+        const said = []
+        bar.announced.connect(text => said.push(text))
+        view.draft.askAboutHidden(true, false)
+        tryVerify(() => focusName() === "hiddenTake")
+        compare(part(bar, "hiddenLead").text, "Not sent yet.")
+        compare(part(bar, "hiddenTake").text, "Take them out and send")
+        tryVerify(() => said.includes("Not sent yet. offer.eml still names 2 people in Bcc."))
+        // Pressed again it says so again.
+        said.length = 0
+        view.draft.hiddenWanted()
+        tryVerify(() => said.length > 0)
+        keyClick(Qt.Key_Tab)
+        compare(focusName(), "hiddenLeave")
+        keyClick(Qt.Key_Space)
+        verify(view.draft.calls.includes("actOnHidden leave"))
+        tryVerify(() => focusName() === "bodyArea")
+    }
+
+    // Send was pressed twice: the second press is no answer to a question nobody has read.
+    function test_a_quick_second_press_leaves_the_question_about_bcc_open_data() {
+        return [{ tag: "take them out", signed: false, button: "hiddenTake", act: "actOnHidden take" },
+                { tag: "signed", signed: true, button: "hiddenLeave", act: "actOnHidden leave" }]
+    }
+    function test_a_quick_second_press_leaves_the_question_about_bcc_open(data) {
+        const view = make(["a@example.com"])
+        const bar = part(view, "hiddenBar")
+        view.draft.askAboutHidden(true, data.signed)
+        tryVerify(() => focusName() === data.button)
+        pressTooSoon(part(bar, data.button))
+        verify(!view.draft.calls.some(call => call.startsWith("actOnHidden")))
+        verify(bar.visible)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => view.draft.calls.includes(data.act))
+    }
+
+    function test_a_quick_second_press_answers_no_question_about_files() {
+        const view = make(["a@example.com"])
+        view.draft.askText = "A question?"
+        view.draft.askAction = "Attach…"
+        view.draft.askKind = "files"
+        const bar = part(view, "askBar")
+        pressTooSoon(part(bar, "noticeAction"))
+        verify(!view.draft.calls.some(call => call.startsWith("answerAsk")))
+        keyClick(Qt.Key_Return)
+        tryVerify(() => view.draft.calls.includes("answerAsk false"))
+    }
+
+    function test_a_signed_file_can_be_left_or_removed() {
+        const view = make(["a@example.com"])
+        const bar = part(view, "hiddenBar")
+        view.draft.askAboutHidden(true, true)
+        tryVerify(() => focusName() === "hiddenLeave")
+        verify(!part(bar, "hiddenTake").visible)
+        compare(part(bar, "hiddenLeave").text, "Send as it is")
+        verify(waitForPolish(testCase.Window.window))
+        mouseClick(part(bar, "hiddenRemove"))
+        verify(view.draft.calls.includes("actOnHidden remove"))
+    }
+
+    function test_who_they_are_can_be_seen_data() {
+        return [{ tag: "with the mouse", keyboard: false }, { tag: "with the keyboard", keyboard: true }]
+    }
+
+    function test_who_they_are_can_be_seen(data) {
+        const view = make(["a@example.com"])
+        view.draft.askAboutHidden(false, false)
+        const link = part(view, "hiddenWho")
+        compare(link.text, "2 people")
+        verify(waitForPolish(testCase.Window.window))
+        if (data.keyboard) {
+            link.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Return)
+        } else {
+            mouseClick(link)
+        }
+        const panel = part(view, "hiddenPeople")
+        tryCompare(panel, "opened", true)
+        compare(panel.name, "In the Bcc of offer.eml")
+        compare(panel.said, "In the Bcc of offer.eml: Ben Ito, ben@example.org; di@example.org")
+        compare(part(panel.contentItem, "hiddenName").text, "Ben Ito")
+        compare(part(panel.contentItem, "hiddenAddress").text, "ben@example.org")
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+        compare(focusName(), data.keyboard ? "hiddenWho" : "bodyArea")
+        verify(view.visible, "only the panel closed")
+    }
+
+    function test_a_long_name_wraps_in_a_narrow_window() {
+        const view = make(["a@example.com"], { width: 440 })
+        view.draft.askAboutHidden(false, false)
+        const bar = part(view, "hiddenBar")
+        view.draft.hiddenBar = Object.assign({}, view.draft.hiddenBar, { before: "offer".repeat(40) + ".eml names" })
+        verify(waitForPolish(testCase.Window.window))
+        for (const name of ["hiddenBefore", "hiddenWho", "hiddenAfter", "hiddenText", "hiddenTake", "hiddenLeave"]) {
+            const item = part(bar, name)
+            const end = item.mapToItem(bar, item.width, item.height)
+            verify(end.x <= bar.width && end.y <= bar.height, name)
+        }
+    }
+
     function test_the_save_state_data() {
         return [
             { tag: "none", icon: "", text: "" },
@@ -795,10 +934,14 @@ TestCase {
         compare(view.parts.files.get(3).status, "uploading")
         verify(part(part(view, "file3"), "fileRemove").activeFocus, "\"Try again\" went")
         for (let left = 3; left > 0; --left) {
+            // A quick second press takes out neither the file that is tried again nor the next one.
+            pressTooSoon(part(part(view, "file" + left), "fileRemove"))
+            compare(view.parts.files.count, left + 1)
             keyClick(Qt.Key_Space)
             compare(view.parts.files.count, left)
             tryVerify(() => part(part(view, "file" + (left - 1)), "fileRemove").visualFocus)
         }
+        rest(part(part(view, "file0"), "fileRemove"))
         keyClick(Qt.Key_Space)
         compare(view.parts.files.count, 0)
         tryVerify(() => part(view, "bodyArea").activeFocus)
@@ -826,6 +969,23 @@ TestCase {
         menu.itemAt(3).triggered()
         menu.close()
         tryCompare(part(view, "colourPicker"), "opened", true)
+    }
+
+    // The card is as tall as what is in it, and the tray takes a part of the card: neither waits for the other.
+    function test_files_in_the_reading_pane() {
+        const parts = makeParts(["Tom Becker <tom.becker@example.com>"])
+        const card = createTemporaryObject(inlineComponent, testCase, { parts: parts })
+        card.height = Qt.binding(() => card.implicitHeight)
+        failOnWarning(/Binding loop/)
+        const before = card.height
+        parts.files.fill()
+        const tray = part(card, "attachmentTray")
+        tryVerify(() => card.height > before + 50)
+        compare(card.implicitHeight, Math.ceil(card.view.naturalHeight) + 2)
+        verify(tray.height > 0 && tray.height <= tray.naturalHeight)
+        card.maximumHeight = 250
+        compare(card.height, 250)
+        verify(tray.height < tray.naturalHeight, "the files scroll")
     }
 
     function test_in_the_reading_pane() {

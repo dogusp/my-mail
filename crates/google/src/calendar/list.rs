@@ -6,6 +6,7 @@
 use std::fmt;
 
 use my_mail_gmail::AccessTokens;
+use my_mail_model::address_key;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
@@ -387,7 +388,7 @@ impl<T: AccessTokens> CalendarClient<T> {
         if calendar
             .owner
             .as_ref()
-            .is_some_and(|owner| !owner.eq_ignore_ascii_case(primary.id.as_str()))
+            .is_some_and(|owner| address_key(owner) != address_key(primary.id.as_str()))
         {
             return Err(refused);
         }

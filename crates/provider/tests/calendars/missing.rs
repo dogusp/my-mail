@@ -18,7 +18,7 @@ use crate::world::*;
 use crate::{ben, weekly};
 
 /// "Stand-up" on six Mondays with Ben; 12 April has another title and 19 April is called off.
-async fn furnish(world: &mut World) {
+pub(crate) async fn furnish(world: &mut World) {
     let says = EventWish {
         repeats: Some(Some(weekly())),
         people: Some(vec![ben()]),
@@ -89,7 +89,14 @@ async fn a_cut_loses_nothing_that_was_not_agreed_to() {
                     place: Some("Room 9".to_owned()),
                     ..EventWish::default()
                 });
-                let call = world.call(EventWork::Change { seen, wish }, Telling::People);
+                let call = world.call(
+                    EventWork::Change {
+                        seen,
+                        wish,
+                        loses: Box::default(),
+                    },
+                    Telling::People,
+                );
                 done(
                     world
                         .send(&call, Some(&from), Attempt::First)

@@ -51,9 +51,11 @@ fn file(name: &str) -> NewDraftFile {
         media_type: "text/plain".to_owned(),
         size: 4,
         content_id: None,
+        sealed_for: None,
         copy: None,
         server_id: None,
         origin: None,
+        hidden: None,
     }
 }
 
@@ -530,6 +532,7 @@ async fn a_draft_that_moves_leaves_its_old_copy_to_be_thrown_away() {
         (left.account, left.key.as_str(), left.dropped),
         (second, "k2", true)
     );
+    assert!(left.erase, "all of it is in the draft that moved");
     // How the server's copy was last seen stays with it, so that a change made there since is noticed.
     assert_eq!(left.server, before.server);
     assert_eq!((left.left_for, before.left_for), (Some(id), None));
@@ -647,12 +650,15 @@ async fn only_what_the_server_has_whole_is_tidied_away() {
     assert_eq!(copies_on_disk(&store), 2);
 
     store
-        .tidy_drafts(Timestamp::from_unix_millis(0))
+        .tidy_drafts(Timestamp::from_unix_millis(0), Vec::new())
         .await
         .unwrap();
     assert_eq!(store.drafts().await.unwrap().len(), 5, "it is too young");
     assert_eq!(copies_on_disk(&store), 1);
-    store.tidy_drafts(later).await.unwrap();
+    // Something of it is only here, as whoever asks says.
+    store.tidy_drafts(later, vec![whole]).await.unwrap();
+    assert_eq!(store.drafts().await.unwrap().len(), 5);
+    store.tidy_drafts(later, Vec::new()).await.unwrap();
     let left: Vec<_> = store
         .drafts()
         .await
@@ -1108,4 +1114,142 @@ async fn a_draft_that_stays_after_all_is_listed_again() {
     assert!(store.drop_draft(never, true).await.unwrap().is_empty());
     assert!(store.finish_discard(never, None).await.unwrap().is_empty());
     assert_eq!(store.draft(never).await.unwrap(), None);
+}
+
+// ----- People in the Bcc of an attached message -----
+
+fn naming(store: &Store, text: &str, fate: HiddenFate) -> NewDraftFile {
+    NewDraftFile {
+        copy: Some(copied(store, text)),
+        hidden: Some(HiddenPeople { count: 2, fate }),
+        ..file("offer.eml")
+    }
+}
+
+async fn files_of(store: &Store, id: DraftId) -> Vec<DraftFile> {
+    let files = store.draft(id).await.unwrap().unwrap().files;
+    files.into_iter().filter(|file| !file.dropped).collect()
+}
+
+#[tokio::test]
+async fn whom_an_attached_message_names_is_noted_with_what_becomes_of_them() {
+    use HiddenFate::{Asks, AsksSigned, LeftIn, TakenOut};
+
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let mut numbers = Vec::new();
+    for fate in [Asks, AsksSigned, LeftIn, TakenOut] {
+        let file = naming(&store, "with", fate);
+        numbers.push(store.add_draft_file(id, file).await.unwrap().unwrap());
+    }
+    numbers.push(
+        store
+            .add_draft_file(id, file("a.txt"))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let fates = async || {
+        let files = files_of(&store, id).await;
+        let fates = files.iter().map(|file| file.hidden.map(|one| one.fate));
+        fates.collect::<Vec<_>>()
+    };
+    let all = [
+        Some(Asks),
+        Some(AsksSigned),
+        Some(LeftIn),
+        Some(TakenOut),
+        None,
+    ];
+    assert_eq!(fates().await, all);
+    assert!(Asks.is_open() && AsksSigned.is_open() && !LeftIn.is_open() && !TakenOut.is_open());
+    // Only what was asked about is answered.
+    store.leave_hidden_in(numbers).await.unwrap();
+    let all = [
+        Some(LeftIn),
+        Some(LeftIn),
+        Some(LeftIn),
+        Some(TakenOut),
+        None,
+    ];
+    assert_eq!(fates().await, all);
+}
+
+#[tokio::test]
+async fn an_ordinary_file_names_nobody_and_a_question_is_whole() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let plain = store.add_draft_file(id, file("a.txt")).await.unwrap();
+    let with = NewDraftFile {
+        copy: Some(copied(&store, "text")),
+        ..file("b.txt")
+    };
+    assert!(plain.is_some() && store.add_draft_file(id, with).await.unwrap().is_some());
+    let files = files_of(&store, id).await;
+    assert_eq!(files.len(), 2);
+    assert!(
+        files
+            .iter()
+            .all(|file| file.hidden.is_none() && !file.asks())
+    );
+    let asks = naming(&store, "with", HiddenFate::Asks);
+    store.add_draft_file(id, asks).await.unwrap();
+    assert_eq!(
+        files_of(&store, id)
+            .await
+            .iter()
+            .filter(|file| file.asks())
+            .count(),
+        1
+    );
+
+    // What becomes of them and how many they are stand together or not at all.
+    for wrong in [
+        "hidden = 'asks', hidden_count = NULL",
+        "hidden = NULL, hidden_count = 2",
+        "hidden = 'asks', hidden_count = 0",
+        "hidden = 'other', hidden_count = 2",
+    ] {
+        let set = store.call(move |connection, path| {
+            crate::db::Db::new(connection, path).run(&format!("UPDATE draft_files SET {wrong}"), [])
+        });
+        assert!(set.await.is_err(), "{wrong}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_without_them_takes_the_place_of_the_one_with_them() {
+    let (_root, store) = store().await;
+    let account = account(&store, 1).await;
+    let id = store.add_draft(new(account, "k")).await.unwrap();
+    let with = naming(&store, "with", HiddenFate::Asks);
+    let old = store.add_draft_file(id, with).await.unwrap().unwrap();
+    let stored = files_of(&store, id).await[0].stored.clone();
+
+    let without = |text: &str| naming(&store, text, HiddenFate::TakenOut);
+    // It has another copy by now, or is in no such draft: nothing changes, and nothing is left on the disk.
+    let other = Some("another".to_owned());
+    let put = store.put_without_hidden(id, (old, other), without("no"));
+    assert_eq!(put.await.unwrap(), None);
+    let put = store.put_without_hidden(id, (old + 1, stored.clone()), without("no"));
+    assert_eq!(put.await.unwrap(), None);
+    assert_eq!(
+        (files_of(&store, id).await.len(), copies_on_disk(&store)),
+        (1, 1)
+    );
+
+    let put = store.put_without_hidden(id, (old, stored.clone()), without("less"));
+    let new = put.await.unwrap().unwrap();
+    assert_ne!(new, old);
+    let files = files_of(&store, id).await;
+    assert_eq!((files.len(), files[0].id), (1, new));
+    assert_eq!(files[0].hidden.unwrap().fate, HiddenFate::TakenOut);
+    assert_ne!(files[0].stored, stored);
+    // Nobody can read the old one any more.
+    assert_eq!(copies_on_disk(&store), 1);
+    let put = store.put_without_hidden(id, (old, stored), without("again"));
+    assert_eq!(put.await.unwrap(), None);
+    assert_eq!(copies_on_disk(&store), 1);
 }

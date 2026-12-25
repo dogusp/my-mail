@@ -22,6 +22,7 @@
 #![allow(clippy::doc_markdown)] // OpenPGP is the name of a thing, not code.
 
 mod choices;
+mod companies;
 mod file;
 mod limits;
 mod own;
@@ -31,27 +32,34 @@ mod sealed;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::hash::{BuildHasher as _, RandomState};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rusqlite::Connection;
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
+use std::time::SystemTime;
+
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use choices::{AskPassphrase, KeyChoices};
+pub use companies::{CompanyId, TrustedCompany};
 pub(crate) use file::{FILE, has_own_keys, is_name};
 pub use limits::{Kept, StrangersKey};
 pub use own::{
     AddedKey, BesideForm, FormId, KeyEntryId, KeyForm, KeyPart, NewOwnKey, NewPassphrase, OwnKey,
     OwnKeyId, OwnKeyWork, StoredForm, UnfinishedKey, UnprovenKey,
 };
-pub use peers::{KeySource, KeyWithdrawal, KeyWord, NewPeerKey, PeerKey, PeerRecord, WhyWithdrawn};
+pub use peers::{
+    KeySource, KeyWithdrawal, KeyWord, NewPeerKey, PeerKey, PeerKeyMark, PeerRecord, RemovedPeer,
+    WhyWithdrawn,
+};
 
 use records::Dropped;
 
@@ -90,6 +98,8 @@ pub const MAX_KEY: usize = 5_000_000;
 /// - `key_choices` says what is done with a key of our own, for each time it was brought in, `key_settings` when the user is asked for a
 ///   passphrase ([`AskPassphrase`]). `peer_choices` has the addresses to which mail is always encrypted, each under its hash: of one that
 ///   was taken out again only that is left, and `address` is empty.
+/// - `trusted_companies` has the certificates the user lets vouch for others ([`companies`]), each under its SHA-256. Of one that no
+///   longer may only that is left.
 /// - `doubts` has what can't be read any more of a withdrawal, a word of the user's or an "always encrypt", and whether the user decided
 ///   since. `passed_sums` are the check sums of what a higher record took the place of, so that nothing is in doubt when only that is
 ///   damaged somewhere.
@@ -259,6 +269,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         check_sum BLOB NOT NULL CHECK (length(check_sum) = 32)
     ) STRICT;
     UPDATE key_steps SET version = 2;",
+    "
+    CREATE TABLE trusted_companies (
+        id BLOB NOT NULL PRIMARY KEY CHECK (length(id) = 32),
+        certificate BLOB CHECK (length(certificate) BETWEEN 1 AND 5000000),
+        since INTEGER CHECK ((since IS NULL) = (certificate IS NULL)),
+        number INTEGER NOT NULL CHECK (number > 0),
+        check_sum BLOB NOT NULL CHECK (length(check_sum) = 32)
+    ) STRICT;
+    UPDATE key_steps SET version = 3;",
 ];
 
 /// Which of the two ways to encrypt a key is for.
@@ -389,6 +408,12 @@ impl KeyRef {
     #[must_use]
     pub fn name(&self) -> &KeyName {
         &self.name
+    }
+
+    /// The certificate's SHA-256; empty for a key of OpenPGP.
+    #[must_use]
+    pub fn certificate(&self) -> &[u8] {
+        &self.certificate
     }
 
     /// Whether this can be its public half: not too large, a public key or certificate and nothing else, and for S/MIME the
@@ -527,6 +552,26 @@ pub struct KeyStore {
     /// This opening of the database, a number by chance: what was written before it is told from what is written since
     /// ([`own`]).
     run: i64,
+    /// The keys the user said are not somebody's, when that couldn't be written. Until it is, **nobody may take them for good**.
+    refused: Arc<Mutex<HashSet<Refused>>>,
+}
+
+/// Whose key this is not.
+type Refused = (KeyAddress, KeyKind, KeyName);
+
+/// A file with keys that was damaged and is kept, as it was when it was looked at. Two are equal only if it is still the same file with the
+/// same content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedFile {
+    /// Its name in the folder of the keys.
+    pub name: String,
+    /// How many bytes it has.
+    pub size: u64,
+    /// When it was changed last, if the system says so.
+    pub changed_at: Option<SystemTime>,
+    /// The SHA-256 of its content. None when it can't be read: a damaged file may lie on a damaged disk, and size and time have
+    /// to do then.
+    pub print: Option<[u8; 32]>,
 }
 
 impl KeyStore {
@@ -587,6 +632,7 @@ impl KeyStore {
             run: RandomState::new()
                 .hash_one(std::process::id())
                 .cast_signed(),
+            refused: Arc::default(),
         })
     }
 
@@ -622,14 +668,28 @@ impl KeyStore {
         self.call(move |_, _| file::damaged(&data)).await
     }
 
-    /// Deletes them all. **Nothing brings back what is only there**: the user was asked.
+    /// The same files as they are now, for the question before they are deleted.
+    ///
+    /// # Errors
+    ///
+    /// When the directory can't be read.
+    pub async fn look_at_damaged_files(&self) -> Result<Vec<DamagedFile>, StoreError> {
+        let data = self.data.clone();
+        self.call(move |_, _| file::look_at_damaged(&data)).await
+    }
+
+    /// Deletes `files`, about which the user was asked. **Nothing brings back what is only there**, so they have to be all that is kept and
+    /// still what they were when he was: if one was replaced or changed, came or went meanwhile, nothing is deleted and this is
+    /// false. Then he is asked anew.
     ///
     /// # Errors
     ///
     /// When one can't be deleted; those before it are gone.
-    pub async fn delete_damaged_files(&self) -> Result<(), StoreError> {
+    #[must_use = "false means that nothing was deleted"]
+    pub async fn delete_damaged_files(&self, files: Vec<DamagedFile>) -> Result<bool, StoreError> {
         let data = self.data.clone();
-        self.call(move |_, _| file::delete_damaged(&data)).await
+        self.call(move |_, _| file::delete_damaged(&data, &files))
+            .await
     }
 
     /// Runs `work` on the thread of the keys.

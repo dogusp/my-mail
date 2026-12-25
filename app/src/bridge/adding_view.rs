@@ -3,8 +3,9 @@
 
 use my_mail_core::{
     AccountId, AccountSummary, AddingCommand, AddingState, AddressProblem, CheckFailure, Chosen,
-    Command, FieldProblems, FileChoice, LeftOut, MailServerNames, ParentWindow, ServerProblem,
-    ServerTrouble, SignInState, Timestamp, TypedPassword, TypedServers,
+    Command, FieldProblems, FileChoice, Leaving, LeftOut, MailServerNames, ParentWindow,
+    ServerProblem, ServerTrouble, SignInAttempt, SignInState, Timestamp, TypedPassword,
+    TypedServers,
 };
 
 use super::accounts_view::name_of;
@@ -29,8 +30,10 @@ pub(crate) const KINDS: [(&str, &str, &str); 6] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Effect {
     Send(Command),
-    /// A sign-in begins: "Try again" on Microsoft's cards starts it once more.
-    Started(Start),
+    /// A sign-in begins, with this number: "Try again" on Microsoft's cards starts it once more.
+    Started(SignInAttempt, Start),
+    /// Stop the sign-in that was started last, here or by "Try again" of the other object.
+    CancelSignIn,
     /// Show this page in the browser.
     Open(String),
     /// Put this on the clipboard.
@@ -54,6 +57,8 @@ enum Purpose {
     Again(AccountSummary),
     /// "Servers and password", "Change…".
     Servers(AccountSummary),
+    /// "Set it up…", for an account with an app password at Gmail.
+    OwnClient(AccountSummary, Leaving),
 }
 
 /// The cards of adding an account.
@@ -179,7 +184,7 @@ impl AddingView {
             // Nothing of it is at the core any more.
             "address" | "added" | "left-out" => Vec::new(),
             // It goes on as a sign-in, and `SignIn` hears of its end.
-            "microsoft" => vec![Effect::Send(Command::CancelSignIn)],
+            "microsoft" => vec![Effect::CancelSignIn],
             _ => {
                 self.leaving += 1;
                 vec![adding(AddingCommand::Cancel)]
@@ -220,9 +225,10 @@ impl AddingView {
         self.address_problem.clear();
         if *kind == "microsoft" && address.trim().is_empty() {
             self.card = cards::microsoft();
+            let attempt = SignInAttempt::next();
             return vec![
-                Effect::Started(Start::Ours),
-                Effect::Send(Start::Ours.command(window)),
+                Effect::Started(attempt, Start::Ours),
+                Effect::Send(Start::Ours.command(attempt, window)),
             ];
         }
         if address.trim().is_empty() {
@@ -246,9 +252,11 @@ impl AddingView {
         self.wants_fields = self.kind == "other";
         self.purpose = Purpose::Add(address.to_owned());
         self.account = None;
+        let attempt = SignInAttempt::next();
         vec![
-            Effect::Started(Start::Address(address.to_owned())),
+            Effect::Started(attempt, Start::Address(address.to_owned())),
             adding(AddingCommand::Start {
+                attempt,
                 address: address.to_owned(),
                 window,
             }),
@@ -259,9 +267,11 @@ impl AddingView {
     pub(crate) fn renew(&mut self, account: &AccountSummary, window: ParentWindow) -> Vec<Effect> {
         self.about(account);
         self.purpose = Purpose::Again(account.clone());
+        let attempt = SignInAttempt::next();
         vec![
-            Effect::Started(Start::Again(account.clone())),
+            Effect::Started(attempt, Start::Again(account.clone())),
             Effect::Send(Command::SignInAgain {
+                attempt,
                 account: account.id,
                 window,
             }),
@@ -274,6 +284,21 @@ impl AddingView {
         self.purpose = Purpose::Servers(account.clone());
         vec![adding(AddingCommand::ChangeServers {
             account: account.id,
+        })]
+    }
+
+    /// "Set it up…" on the page of an account with an app password at Gmail.
+    /// `agreed` are the servers the page has asked about.
+    pub(crate) fn set_up_own_client(
+        &mut self,
+        account: &AccountSummary,
+        agreed: Leaving,
+    ) -> Vec<Effect> {
+        self.about(account);
+        self.purpose = Purpose::OwnClient(account.clone(), agreed.clone());
+        vec![adding(AddingCommand::SetUpOwnClient {
+            account: account.id,
+            agreed,
         })]
     }
 
@@ -295,6 +320,7 @@ impl AddingView {
             Purpose::Add(address) => self.start(&address, window),
             Purpose::Again(account) => self.renew(&account, window),
             Purpose::Servers(account) => self.change_servers(&account),
+            Purpose::OwnClient(account, agreed) => self.set_up_own_client(&account, agreed),
         }
     }
 
@@ -320,7 +346,11 @@ impl AddingView {
         // A yes that can't be taken back is for what somebody has read.
         let is_consent = matches!(
             *action,
-            action::TRUST | action::USE_NAME | action::ASK_THUNDERBIRD | action::CHANGE_ANYWAY
+            action::TRUST
+                | action::USE_NAME
+                | action::ASK_THUNDERBIRD
+                | action::CHANGE_ANYWAY
+                | action::SET_UP_ANYWAY
         );
         if is_consent && !self.standing.takes(press) {
             return Vec::new();
@@ -383,6 +413,7 @@ impl AddingView {
             }),
             action::CONTINUE => one(AddingCommand::Continue),
             action::CHANGE_ANYWAY => one(AddingCommand::ChangeAnyway),
+            action::SET_UP_ANYWAY => one(AddingCommand::SetUpAnyway),
             action::GO_TO_ACCOUNT => {
                 let mut effects = self.leave();
                 effects.push(Effect::Finished(self.account));
@@ -561,7 +592,9 @@ impl AddingView {
             }
             AddingState::AccountGone => {
                 let name = match &self.purpose {
-                    Purpose::Again(account) | Purpose::Servers(account) => name_of(account),
+                    Purpose::Again(account)
+                    | Purpose::Servers(account)
+                    | Purpose::OwnClient(account, _) => name_of(account),
                     Purpose::Add(_) => "",
                 };
                 self.card = cards::account_gone(name, !self.around.address.is_empty());

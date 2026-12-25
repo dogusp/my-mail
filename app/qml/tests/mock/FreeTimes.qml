@@ -4,13 +4,13 @@ import QtQml
 QtObject {
     id: free
 
+    property string formId: "5"
     property var suggestions: []
     property string note
     property string dayText: "Wednesday 16 December"
     property string widestTime: "00:00"
     readonly property var hours: Array.from({ length: 24 }, (_, at) => String(at).padStart(2, "0") + ":00")
     property int workFrom: 480
-    property int workUntil: 1020
     property var columns: []
     property int from: 660
     property int until: 720

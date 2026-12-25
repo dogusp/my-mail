@@ -5,8 +5,9 @@
 //! of this run ([`HISTORY`] steps); a step that is not in it any more is kept only while something of it
 //! is on its way or its failure has not been told.
 
-use my_mail_model::{ActionKind, FailureReason, FolderName, StepId, Subject, Timestamp};
+use my_mail_model::{AccountId, ActionKind, FailureReason, FolderName, StepId, Subject, Timestamp};
 use rusqlite::params;
+use std::collections::BTreeSet;
 
 use super::kind::{self, reason_column, reason_from_column};
 use super::organise::Other;
@@ -51,6 +52,9 @@ pub struct StepFailure {
     pub messages: u32,
     /// The message's subject, when it was about one.
     pub subject: Option<Subject>,
+    /// The account, when what failed is of one; `None` also for a folder. What is a category at one is a label at another
+    /// ([`Capabilities::tags`](my_mail_model::Capabilities)).
+    pub account: Option<AccountId>,
     /// The folder the messages are back in, when it is one.
     pub back_in: Option<FolderName>,
     /// Why; the most common reason when there are several.
@@ -364,13 +368,19 @@ pub(crate) fn that_moved(
             ))
         },
     )?;
-    let mut came_to = Value::place(arrival.into);
+    let folder = |column, text: &str| {
+        Ok::<_, StoreError>(match Value::read(db, "step_changes", column, text)? {
+            Value::Place { folder, .. } => folder,
+            _ => None,
+        })
+    };
+    let mut came_to = Some(arrival.into);
     for (_, was, became) in &moves {
-        if Value::read(db, "step_changes", "became", became)? != came_to {
+        if folder("became", became)? != came_to {
             break;
         }
-        came_to = Value::read(db, "step_changes", "was", was)?;
-        if arrival.came_from == Some(from) || came_to == Value::place(from) {
+        came_to = folder("was", was)?;
+        if arrival.came_from == Some(from) || came_to == Some(from) {
             return Ok(moves.first().map(|(step, ..)| *step));
         }
     }
@@ -439,6 +449,24 @@ pub(crate) fn fail(
 
 /// The failures not told yet, of steps with nothing on its way any more; each is given once.
 pub(crate) fn failures(db: Db<'_>) -> Result<Vec<StepFailure>, StoreError> {
+    let failures = untold(db)?;
+    for failure in &failures {
+        was_told(db, failure.step)?;
+    }
+    Ok(failures)
+}
+
+/// The user knows that this step failed.
+pub(crate) fn was_told(db: Db<'_>, step: StepId) -> Result<(), StoreError> {
+    db.run(
+        "UPDATE action_steps SET told = 1 WHERE id = ?1",
+        [step.raw()],
+    )?;
+    Ok(())
+}
+
+/// The failures not told yet, of steps with nothing on its way any more. They stay so until [`was_told`].
+pub(crate) fn untold(db: Db<'_>) -> Result<Vec<StepFailure>, StoreError> {
     let ready = db.all(
         &format!(
             "SELECT s.id, s.kind, s.messages, s.subject, s.failed, s.details \
@@ -496,6 +524,7 @@ pub(crate) fn failures(db: Db<'_>) -> Result<Vec<StepFailure>, StoreError> {
             failed,
             messages,
             subject: subject.as_deref().map(Subject::new),
+            account: account_of(db, id)?,
             back_in: match folders.as_slice() {
                 [only] => Some(FolderName::new(only)),
                 _ => None,
@@ -503,9 +532,34 @@ pub(crate) fn failures(db: Db<'_>) -> Result<Vec<StepFailure>, StoreError> {
             reason: reason_from_column(&reason),
             details,
         });
-        db.run("UPDATE action_steps SET told = 1 WHERE id = ?1", [id])?;
     }
     Ok(failures)
+}
+
+/// The account step `id` failed in: that of its messages, or of the category or the sender it was about.
+fn account_of(db: Db<'_>, id: i64) -> Result<Option<AccountId>, StoreError> {
+    let mut accounts: BTreeSet<String> = db
+        .all(
+            "SELECT DISTINCT account_id FROM step_changes WHERE step_id = ?1 AND failed IS NOT NULL",
+            [id],
+            |row| row.get(0),
+        )?
+        .into_iter()
+        .collect();
+    if accounts.is_empty() {
+        let others = load(db, id)?.map(|step| step.others).unwrap_or_default();
+        accounts.extend(others.into_iter().filter_map(|other| match other {
+            Other::Category { account, .. } | Other::Sender { account, .. } => Some(account),
+            Other::Created { .. } | Other::Folder { .. } => None,
+        }));
+    }
+    match (accounts.pop_first(), accounts.is_empty()) {
+        (Some(only), true) => only
+            .parse()
+            .map(Some)
+            .map_err(|_| db.invalid("step_changes", "account_id")),
+        _ => Ok(None),
+    }
 }
 
 /// Why step `id` failed at what it did besides messages, when it did.

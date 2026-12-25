@@ -9,7 +9,7 @@ use super::{Composer, Named, add_content, end_content, id};
 use crate::LossKind;
 use crate::error::{Damage, Fault, whole};
 use crate::ltp::Props;
-use crate::names::{INTERNET_HEADERS, number_of};
+use crate::names::{INTERNET_HEADERS, Names};
 
 /// How far into the file its own header is looked for.
 const MAX_HEADER: usize = 64 * 1024;
@@ -164,8 +164,9 @@ impl<R: Read + Seek> Composer<'_, R> {
     /// The named property with the type of the body as it came.
     fn content_type(&mut self, props: &Props) -> Result<Option<String>, Fault> {
         if matches!(self.content_type, Named::NotLookedUp) {
-            let number = whole(number_of(self.ndb, &INTERNET_HEADERS, "Content-Type"))?;
-            self.content_type = number.unwrap_or_default().map_or(Named::Missing, Named::Is);
+            let names = whole(Names::read(self.ndb))?.unwrap_or_default();
+            let number = names.text(&INTERNET_HEADERS, "Content-Type");
+            self.content_type = number.map_or(Named::Missing, Named::Is);
         }
         match self.content_type {
             Named::Is(number) => self.text(props, number, None),

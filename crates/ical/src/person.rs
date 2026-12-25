@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use my_mail_model::address_key;
+
 use crate::content::Property;
 
 /// What an address is written as: `mailto:mara@example.com`, or something no mail can be sent to.
@@ -81,23 +83,7 @@ impl Address {
 
     /// What it is compared by.
     pub(crate) fn key(&self) -> String {
-        let whole = self.email().unwrap_or_else(|| self.0.clone());
-        if whole.is_ascii() {
-            return whole.to_ascii_lowercase();
-        }
-        // The Kelvin sign has a plain k as its small letter: whoever has an address with one is not whoever has it with a k.
-        let is_lookalike = |letter: char| {
-            !letter.is_ascii() && letter.to_lowercase().any(|small| small.is_ascii())
-        };
-        let mut key = String::new();
-        for letter in whole.chars() {
-            if is_lookalike(letter) {
-                key.push(letter);
-            } else {
-                key.extend(letter.to_lowercase());
-            }
-        }
-        key
+        address_key(&self.email().unwrap_or_else(|| self.0.clone()))
     }
 
     /// Whether both are the same.

@@ -3,6 +3,7 @@
 use my_mail_system::ours::Precious;
 
 use super::super::sealed::tests::packet_of;
+use super::damage::delete_all_damaged;
 use super::*;
 use crate::Store;
 use crate::testing::new_account;
@@ -1023,7 +1024,7 @@ async fn keys_beside_the_mail_are_not_touched() {
         let new = KeyStore::open(&data).await.unwrap();
         let (key, _) = asked(&new, FIRST).await;
         new.remove_own_key(key).await.unwrap();
-        new.delete_damaged_files().await.unwrap();
+        delete_all_damaged(&new).await;
         new.close().await.unwrap();
         assert_eq!(before, beside());
     }

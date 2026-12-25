@@ -156,6 +156,34 @@ pub enum CutStart {
     Gone,
 }
 
+/// What a change of a whole series takes from it, at a server that sets every meeting back to the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WholeLosses {
+    /// The occurrences that differ, in order: they become as the series is.
+    pub changed: Vec<LostChange>,
+    /// Those that were called off, in order: they may come back.
+    pub called_off: Vec<OccurrenceKey>,
+}
+
+impl WholeLosses {
+    /// Whether nothing is lost.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.called_off.is_empty()
+    }
+}
+
+/// How a change of a whole series is to be done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WholeStart {
+    /// It can be made, and this goes by it.
+    Ready(WholeLosses),
+    /// Somebody changed the series since the user saw it. This is what it is now.
+    ChangedElsewhere(Vec<EventNews>),
+    /// It is not there any more.
+    Gone,
+}
+
 /// What happened to the old series while it was cut, after the user had agreed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

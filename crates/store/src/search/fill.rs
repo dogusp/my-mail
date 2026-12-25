@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::bodies::begin;
 use crate::contents::{Contents, Hash};
 use crate::db::Db;
-use crate::{Store, StoreError, calendars, contacts};
+use crate::{Store, StoreError, calendars, contacts, opened_texts};
 
 /// The most messages of one piece.
 const PIECE: i64 = 200;
@@ -48,6 +48,8 @@ pub(super) struct Waiting {
     print: [u8; 32],
     /// The text of a draft that only this computer has, as HTML.
     draft: Option<String>,
+    /// What was inside of it when it was opened, where the user wants to find it by that ([`crate::OpenedTexts`]).
+    opened: Option<String>,
     /// Its text, once it was read.
     text: Option<String>,
     /// The beginning of it, which the list shows, for while the text is not here.
@@ -60,7 +62,7 @@ impl Waiting {
     }
 
     fn has_text(&self) -> bool {
-        self.body.is_some() || self.draft.is_some()
+        self.body.is_some() || self.draft.is_some() || self.opened.is_some()
     }
 
     /// A hash of everything that is indexed of it as text.
@@ -78,6 +80,10 @@ impl Waiting {
                 add(person.name.as_str().as_bytes());
                 add(person.address.as_str().as_bytes());
             }
+        }
+        if let Some(opened) = &self.opened {
+            add(b"opened");
+            add(opened.as_bytes());
         }
         match (&self.body, &self.draft) {
             (_, Some(html)) => add(html.as_bytes()),
@@ -98,6 +104,11 @@ impl Waiting {
     fn read_text(&mut self, contents: &Contents) {
         if let Some(html) = self.draft.take() {
             self.text = Some(plain(&html));
+            return;
+        }
+        if let Some(opened) = self.opened.take() {
+            // What is around it, "This message is encrypted", says nothing.
+            self.text = Some(opened);
             return;
         }
         let Some((hash, is_html, _)) = self.body else {
@@ -168,7 +179,8 @@ impl Store {
         }
         self.call(move |connection, path| {
             write(connection, path, piece)?;
-            Db::new(connection, path).exists("SELECT 1 FROM search_queue", [])
+            let has_mail = Db::new(connection, path).exists("SELECT 1 FROM search_queue", [])?;
+            Ok(has_events || has_mail)
         })
         .await
     }
@@ -227,7 +239,7 @@ impl Store {
 }
 
 /// An error of the index as one of the store's.
-pub(super) fn problem(path: &Path, error: SearchError) -> StoreError {
+pub(crate) fn problem(path: &Path, error: SearchError) -> StoreError {
     match error {
         SearchError::Sqlite(error) => StoreError::from_sqlite(path, error),
         // Only while indexing, where it is handled.
@@ -286,6 +298,7 @@ pub(super) fn take(connection: &Connection, path: &Path) -> Result<Vec<Waiting>,
                 before: row.get(11)?,
                 print: [0; 32],
                 draft: row.get(13)?,
+                opened: None,
                 text: None,
                 preview: row.get(12)?,
             })))
@@ -328,10 +341,12 @@ pub(super) fn take(connection: &Connection, path: &Path) -> Result<Vec<Waiting>,
                 |row| row.get(0),
             )?;
         }
+        message.opened = opened_texts::text_of(db, id)?;
         message.print = message.print_of();
         if !message.is_indexed() {
             bytes += message.body.as_ref().map_or(0, |(_, _, size)| *size);
             bytes += message.draft.as_ref().map_or(0, |html| html.len() as u64);
+            bytes += message.opened.as_ref().map_or(0, |text| text.len() as u64);
         }
         let full = bytes > PIECE_BYTES;
         if full && !piece.is_empty() {

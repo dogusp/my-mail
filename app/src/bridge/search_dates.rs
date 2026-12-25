@@ -1,5 +1,6 @@
 //! `SearchDates`: the QML singleton behind "Between two dates…" (ARCHITECTURE §9.10). The month and the
-//! rules are in `search_dates_view.rs`; the days it ends with become the date filter of `Search`.
+//! rules are in `search_dates_view.rs`; the days it ends with become the date filter of `Search`, or of
+//! `CalendarSearch`.
 
 use core::pin::Pin;
 
@@ -7,7 +8,7 @@ use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::{Day, Timestamp};
 
-use super::search_dates_view::{Cell, DatesView, Face, WEEKDAYS};
+use super::search_dates_view::{Among, Cell, DatesView, Face, WEEKDAYS};
 use super::when::Calendar;
 use super::{hub, values};
 
@@ -43,6 +44,10 @@ pub mod qobject {
         /// Starts with the days that are set, or with today.
         #[qinvokable]
         fn open(self: Pin<&mut SearchDates>);
+
+        /// The same for the events: a year back and ahead of today, with the days of that search.
+        #[qinvokable]
+        fn open_for_events(self: Pin<&mut SearchDates>);
 
         /// Which day is chosen next: `first` or `last`.
         #[qinvokable]
@@ -177,8 +182,14 @@ impl qobject::SearchDates {
 
     fn open(self: Pin<&mut Self>) {
         let set = hub::search_dates();
-        self.with(|view, calendar| view.open(set, calendar));
+        self.with(|view, calendar| view.open(Among::Mail, set, calendar));
         tracing::debug!(set = set.is_some(), "search dates opened");
+    }
+
+    fn open_for_events(self: Pin<&mut Self>) {
+        let set = hub::event_dates();
+        self.with(|view, calendar| view.open(Among::Events, set, calendar));
+        tracing::debug!(set = set.is_some(), "search dates opened for events");
     }
 
     fn set_end(self: Pin<&mut Self>, end: &QString) {
@@ -220,7 +231,10 @@ impl qobject::SearchDates {
     }
 
     fn finish(self: Pin<&mut Self>, (first, last): (Day, Day)) {
-        hub::search(move |search| search.set_dates(first, last));
+        match self.view.among() {
+            Among::Mail => hub::search(move |search| search.set_dates(first, last)),
+            Among::Events => hub::calendar_search(move |search| search.set_dates(first, last)),
+        }
         self.finished();
     }
 }

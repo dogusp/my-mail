@@ -8,7 +8,8 @@
 //!
 //! **The order.** First what has to be asked, then folders (messages may wait for one), then
 //! messages by the age of the step, then what is deleted for good, then categories and senders. What was given out and came to nothing goes
-//! behind all of that (`pace.rs`): a change the server never has time for holds up only what needs it.
+//! behind all of that (`pace.rs`): a change the server never has time for holds up only what needs it. What is only in doubt, and can be a whole
+//! mailbox, comes after what the user did.
 //! Changes of one message go out in one list, its move last.
 //!
 //! **Categories** are sent to some servers as a whole list, so a list learnt long ago could undo what was done
@@ -16,7 +17,7 @@
 
 use my_mail_model::{
     AccountId, CategoryName, Classification, FailureReason, FlagDates, FlagStatus, FolderId,
-    MessageId, RemoteMessage, ServerId, Timestamp, Whereabouts,
+    MessageId, Places, RemoteMessage, ServerId, Timestamp, Whereabouts,
 };
 use rusqlite::params;
 
@@ -61,8 +62,10 @@ pub(crate) fn retry_at(tries: i64, now: Timestamp) -> Option<Timestamp> {
 /// What the engine is to do now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Work {
-    /// Ask the server how these messages are, and [tell the store](crate::Store::learn).
+    /// Ask the server how these messages are, and [tell the store](crate::Store::learn): what the user did to them waits for that.
     Ask(Vec<ServerId>),
+    /// As [`Self::Ask`], but nothing of the user's waits for it. There can be very many: it comes after everything they did, and in no hurry.
+    Check(Vec<ServerId>),
     /// Change these messages, and [report](crate::Store::messages_sent).
     Messages(Vec<MessageWork>),
     /// Delete these for good, each only after the server said where it is.
@@ -117,6 +120,9 @@ pub enum Send {
         folder: FolderId,
         /// The server's.
         server_id: ServerId,
+        /// Exactly the places it goes back into, in a mailbox that has labels, where the folder doesn't say all of them
+        /// ([`Places::of_return`]).
+        places: Option<Places>,
     },
 }
 
@@ -176,11 +182,22 @@ pub(crate) fn next(db: Db<'_>, account: &str, now: Timestamp) -> Result<Option<W
     let size = pace::size(db, account)?;
     let mut work = work_of(db, account, now, Turn::New, size)?;
     if work.is_none() {
-        for turn in pace::turns(db, account)? {
-            work = work_of(db, account, now, Turn::Of(turn), size)?;
-            if work.is_some() {
-                break;
-            }
+        let turns = pace::turns(db, account)?;
+        // What was given out last and came to nothing does not go again before one piece of what is only doubted.
+        let latest = pace::latest(db, account)?;
+        let (last, before): (Vec<i64>, _) = turns.iter().partition(|turn| Some(**turn) == latest);
+        let of_the_user = |turn: &i64| work_of(db, account, now, Turn::Of(*turn), size);
+        let new = || checks(db, account, now, Turn::New, size);
+        let doubted = |turn: &i64| checks(db, account, now, Turn::Of(*turn), size);
+        work = first(&before, of_the_user)?;
+        if work.is_none() {
+            work = new()?;
+        }
+        if work.is_none() {
+            work = first(&turns, doubted)?;
+        }
+        if work.is_none() {
+            work = first(&last, of_the_user)?;
         }
     }
     if let Some(work) = &work {
@@ -189,7 +206,53 @@ pub(crate) fn next(db: Db<'_>, account: &str, now: Timestamp) -> Result<Option<W
     Ok(work)
 }
 
-/// The next work of `account` among what had its turn then, at most `size` changes.
+/// The first work there is in one of `turns`.
+fn first(
+    turns: &[i64],
+    work: impl FnMut(&i64) -> Result<Option<Work>, StoreError>,
+) -> Result<Option<Work>, StoreError> {
+    turns
+        .iter()
+        .map(work)
+        .find_map(Result::transpose)
+        .transpose()
+}
+
+/// The messages that are in doubt though the user is not changing them, nor deleting the folder they may be in, which waits for them, among what had its turn then.
+fn checks(
+    db: Db<'_>,
+    account: &str,
+    now: Timestamp,
+    turn: Turn,
+    size: i64,
+) -> Result<Option<Work>, StoreError> {
+    let by_turn = match turn {
+        Turn::New => "message_shadows_unsure",
+        Turn::Of(_) => "message_shadows_by_turn",
+    };
+    let doubted = db.all(
+        &format!(
+            "SELECT m.server_id FROM message_shadows AS s INDEXED BY {by_turn} \
+             CROSS JOIN messages AS m ON m.id = s.message_id \
+             WHERE s.unsure = 1 AND {} AND m.account_id = ?1 AND (s.retry_at IS NULL OR s.retry_at <= ?2) \
+             AND NOT EXISTS (SELECT 1 FROM message_changes AS c WHERE c.message_id = s.message_id) \
+             AND NOT EXISTS (SELECT 1 FROM folder_changes AS x WHERE x.folder_id = s.folder_id AND x.forever = 1) LIMIT ?3",
+            turn.of("s", now)
+        ),
+        params![account, now.unix_millis(), QUESTIONS.min(size)],
+        |row| row.get::<_, String>(0),
+    )?;
+    Ok(Some(server_ids(db, doubted)?)
+        .filter(|ids| !ids.is_empty())
+        .map(Work::Check))
+}
+
+fn server_ids(db: Db<'_>, texts: Vec<String>) -> Result<Vec<ServerId>, StoreError> {
+    let read = |id: String| id.parse().map_err(|_| db.invalid("messages", "server_id"));
+    texts.into_iter().map(read).collect()
+}
+
+/// The next work of `account` among what the user did and had its turn then, at most `size` changes.
 fn work_of(
     db: Db<'_>,
     account: &str,
@@ -198,15 +261,26 @@ fn work_of(
     size: i64,
 ) -> Result<Option<Work>, StoreError> {
     let is_turn = turn.of("s", now);
-    let by_turn = match turn {
-        Turn::New => "message_shadows_unsure",
-        Turn::Of(_) => "message_shadows_by_turn",
+    // What is in doubt can be a whole mailbox, and what the user did is few. A folder is deleted only when it is known what is in it.
+    let unsure = match turn {
+        Turn::New => {
+            "message_changes AS c CROSS JOIN message_shadows AS s ON s.message_id = c.message_id"
+        }
+        Turn::Of(_) => {
+            "message_shadows AS s INDEXED BY message_shadows_by_turn \
+             CROSS JOIN message_changes AS c ON c.message_id = s.message_id"
+        }
     };
     let questions = db.all(
         &format!("SELECT server_id FROM ( \
-         SELECT m.server_id FROM message_shadows AS s INDEXED BY {by_turn} \
-           CROSS JOIN messages AS m ON m.id = s.message_id \
+         SELECT DISTINCT m.server_id FROM {unsure} CROSS JOIN messages AS m ON m.id = s.message_id \
            WHERE s.unsure = 1 AND {is_turn} AND m.account_id = ?1 AND (s.retry_at IS NULL OR s.retry_at <= ?2) \
+         UNION ALL \
+         SELECT m.server_id FROM folder_changes AS x \
+           CROSS JOIN message_shadows AS s INDEXED BY message_shadows_by_folder ON s.folder_id = x.folder_id \
+           CROSS JOIN messages AS m ON m.id = s.message_id \
+           WHERE x.forever = 1 AND s.unsure = 1 AND {is_turn} AND m.account_id = ?1 AND (s.retry_at IS NULL OR s.retry_at <= ?2) \
+           AND NOT EXISTS (SELECT 1 FROM message_changes AS c WHERE c.message_id = s.message_id) \
          UNION ALL \
          SELECT m.server_id FROM message_changes AS c INDEXED BY message_changes_of_categories \
            CROSS JOIN message_shadows AS s ON s.message_id = c.message_id \
@@ -217,11 +291,7 @@ fn work_of(
         |row| row.get::<_, String>(0),
     )?;
     if !questions.is_empty() {
-        return questions
-            .into_iter()
-            .map(|id| id.parse().map_err(|_| db.invalid("messages", "server_id")))
-            .collect::<Result<_, _>>()
-            .map(|ids| Some(Work::Ask(ids)));
+        return Ok(Some(Work::Ask(server_ids(db, questions)?)));
     }
     if let Some(work) = organise::folder_work(db, account, now, turn)? {
         return Ok(Some(Work::Folder(work)));
@@ -376,6 +446,7 @@ fn send(
         }
         Value::Place {
             folder: Some(folder),
+            places,
         } => {
             let Some(known) = organise::folder(db, *folder)? else {
                 return Err(invalid());
@@ -386,9 +457,10 @@ fn send(
             Some(Send::Move {
                 folder: FolderId::from_raw(*folder).ok_or_else(invalid)?,
                 server_id: known.server_id.parse().map_err(|_| invalid())?,
+                places: places.and_then(Places::from_bits),
             })
         }
-        Value::Place { folder: None } | Value::Snooze { .. } | Value::Gone => None,
+        Value::Place { folder: None, .. } | Value::Snooze { .. } | Value::Gone => None,
     })
 }
 
@@ -399,7 +471,10 @@ fn value_of(send: &Send) -> Option<Value> {
         Send::Flag { status, dates, .. } => Value::Flag(super::value::Flag::new(*status, *dates)),
         Send::Focus(to) => Value::focus(*to),
         Send::Categories { .. } => return None,
-        Send::Move { folder, .. } => Value::place(folder.raw()),
+        Send::Move { folder, places, .. } => Value::Place {
+            folder: Some(folder.raw()),
+            places: places.map(Places::bits),
+        },
     })
 }
 
@@ -527,6 +602,7 @@ fn done(
     state.set(&value);
     if let Value::Place {
         folder: Some(folder),
+        ..
     } = value
     {
         if !is_named {

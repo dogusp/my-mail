@@ -25,7 +25,7 @@ pub(super) enum State {
     /// This draft holds the message.
     Laid(Laid),
     /// It was asked to be sent.
-    Handed(Laid, SendAttempt),
+    Handed(Laid),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -35,6 +35,22 @@ pub(super) struct Laid {
     pub(super) internet_id: InternetId,
     /// The `Message-ID` as Gmail has it.
     pub(super) header: Option<String>,
+    /// Where the mailbox stood before the message was laid there, and when that was. What was sent since is looked through for it:
+    /// another device can send the draft from then on, long before we ask for it.
+    pub(super) since: (HistoryId, Timestamp),
+}
+
+impl Laid {
+    /// What is asked for, and looked for afterwards.
+    pub(super) fn attempt(&self) -> SendAttempt {
+        let (since, at) = self.since;
+        SendAttempt {
+            draft: self.draft.clone(),
+            since,
+            at,
+            message_id_header: self.header.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for AtGmail {
@@ -44,7 +60,7 @@ impl fmt::Debug for AtGmail {
             State::Asked { .. } => "asked for",
             State::Draft(_) => "a draft",
             State::Laid(_) => "laid down",
-            State::Handed(..) => "handed over",
+            State::Handed(_) => "handed over",
         };
         write!(formatter, "AtGmail({state})")
     }
@@ -67,9 +83,12 @@ struct Written {
     /// The sealings a draft was asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     asked: Vec<String>,
-    /// The history's number and the moment, of a draft that was asked for or of an attempt.
+    /// The history's number and the moment, of a draft that was asked for or holds the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since: Option<(u64, i64)>,
+    /// Whether it was asked to be sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_handed: bool,
 }
 
 impl AtGmail {
@@ -90,14 +109,14 @@ impl AtGmail {
         match &self.0 {
             State::Asked { .. } => None,
             State::Draft(draft) => Some(draft.id.as_str()),
-            State::Laid(laid) | State::Handed(laid, _) => Some(laid.draft.id.as_str()),
+            State::Laid(laid) | State::Handed(laid) => Some(laid.draft.id.as_str()),
         }
     }
 
     /// Whether it may have been sent.
     #[must_use]
     pub const fn was_handed_over(&self) -> bool {
-        matches!(self.0, State::Handed(..))
+        matches!(self.0, State::Handed(_))
     }
 
     /// As text for the store.
@@ -112,6 +131,7 @@ impl AtGmail {
             header: None,
             asked: Vec::new(),
             since: None,
+            is_handed: self.was_handed_over(),
         };
         let draft = match &self.0 {
             State::Asked { since, at, named } => {
@@ -120,15 +140,14 @@ impl AtGmail {
                 None
             }
             State::Draft(draft) => Some(draft),
-            State::Laid(laid) | State::Handed(laid, _) => {
+            State::Laid(laid) | State::Handed(laid) => {
+                let (since, at) = laid.since;
+                written.since = Some((since.get(), at.unix_millis()));
                 written.internet_id = Some(laid.internet_id.as_str().to_owned());
                 written.header.clone_from(&laid.header);
                 Some(&laid.draft)
             }
         };
-        if let State::Handed(_, attempt) = &self.0 {
-            written.since = Some((attempt.since.get(), attempt.at.unix_millis()));
-        }
         if let Some(draft) = draft {
             written.draft = Some(draft.id.as_str().to_owned());
             written.message = Some(draft.message_id.as_str().to_owned());
@@ -153,8 +172,12 @@ impl AtGmail {
             let named: Option<Vec<InternetId>> =
                 written.asked.iter().map(|id| InternetId::new(id)).collect();
             let named = named.filter(|named| !named.is_empty())?;
-            return (written.message.is_none() && written.internet_id.is_none())
-                .then_some(Self(State::Asked { since, at, named }));
+            let is_bare = written.message.is_none() && written.internet_id.is_none();
+            return (is_bare && !written.is_handed).then_some(Self(State::Asked {
+                since,
+                at,
+                named,
+            }));
         };
         if !written.asked.is_empty() {
             return None;
@@ -169,24 +192,18 @@ impl AtGmail {
             thread_id,
         };
         let Some(internet_id) = written.internet_id else {
-            return since.is_none().then_some(Self(State::Draft(draft)));
+            return (since.is_none() && !written.is_handed).then_some(Self(State::Draft(draft)));
         };
         let laid = Laid {
             draft,
             internet_id: InternetId::new(&internet_id)?,
             header: written.header,
+            since: since?,
         };
-        Some(Self(match since {
-            None => State::Laid(laid),
-            Some((since, at)) => {
-                let attempt = SendAttempt {
-                    draft: laid.draft.clone(),
-                    since,
-                    at,
-                    message_id_header: laid.header.clone(),
-                };
-                State::Handed(laid, attempt)
-            }
+        Some(Self(if written.is_handed {
+            State::Handed(laid)
+        } else {
+            State::Laid(laid)
         }))
     }
 }

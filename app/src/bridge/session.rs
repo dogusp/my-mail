@@ -15,10 +15,12 @@ use std::sync::OnceLock;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QColor, QString};
+use my_mail_core::commands::{KeyPlace, Keyboard, place_key};
 use my_mail_core::{Appearance, Command, ContrastTheme, Density, Event, Rgb};
 
 use super::engine_policy::ffi::platform_name;
 use super::hub;
+use super::key_presses;
 use super::session_view::{SessionView, screen};
 use crate::compositing;
 use crate::context;
@@ -87,6 +89,15 @@ pub mod qobject {
         /// These keys as this system writes them: "⇧⌘M" on a Mac.
         #[qinvokable]
         fn shown_keys(self: &Session, keys: &QString) -> QString;
+
+        /// What a pressed key does in `place` (`calendar`, `contacts` or `rules`), by the core's table; empty for none of
+        /// its keys. `key` and `modifiers` are the event's.
+        #[qinvokable]
+        fn place_action(self: &Session, place: &QString, key: i32, modifiers: i32) -> QString;
+
+        /// The key that is shown for what is done in that place.
+        #[qinvokable]
+        fn place_key(self: &Session, place: &QString, action: &QString) -> QString;
 
         /// The window reports that the keyboard focus moved to the item named `item` (its
         /// `objectName`, empty when it has none) of the type `kind`; logged at debug level, so
@@ -211,6 +222,17 @@ impl qobject::Session {
         } else {
             keys.clone()
         }
+    }
+
+    fn place_action(&self, place: &QString, key: i32, modifiers: i32) -> QString {
+        let action = key_presses::action(&place.to_string(), key, modifiers, Keyboard::OWN);
+        QString::from(action)
+    }
+
+    fn place_key(&self, place: &QString, action: &QString) -> QString {
+        let key = KeyPlace::named(&place.to_string())
+            .map_or("", |place| place_key(place, &action.to_string()));
+        QString::from(key)
     }
 
     fn focus_moved(&self, item: &QString, kind: &QString) {

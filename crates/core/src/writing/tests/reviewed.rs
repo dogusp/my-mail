@@ -638,7 +638,7 @@ async fn a_copy_past_the_store_is_known_after_a_restart() {
         let (old, new): (Vec<_>, Vec<_>) = there.into_iter().partition(|mail| mail.id == id);
         assert_eq!(new.len(), 1);
         assert!(new[0].html.contains("first and last"));
-        assert_eq!(old[0].is_deleted, act.is_none());
+        assert_eq!(old[0].is_gone, act.is_none());
         bench.stop().await;
     }
 }
@@ -669,7 +669,7 @@ async fn a_copy_past_the_store_is_known_by_its_words() {
         })
         .await;
     let old = bench.graph.mails().into_iter().find(|mail| mail.id == id);
-    assert!(old.unwrap().is_deleted);
+    assert!(old.unwrap().is_gone);
     let is_told =
         |event: &WritingEvent| matches!(event, WritingEvent::Notice(Notice::CopyKept { .. }));
     bench.stop().await;

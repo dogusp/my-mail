@@ -9,6 +9,7 @@
 //! | Thunderbird | a folder `X.sbd` beside a file `X`; messages that were deleted and are still there are left out |
 //! | Google Takeout | one file for everything; its folders are the labels in each message |
 //! | Apple Mail | a folder `X.mbox` with a file `mbox` in it |
+//! | `.ics`, `.vcf` | calendars and contacts ([`items`]) |
 //! | Outlook (`.pst`) | read by a process of its own (`crates/pst-helper`) |
 //!
 //! 1. [`Source::open`] says whether my-mail knows the files.
@@ -18,6 +19,7 @@
 //! 3. The look ends with an [`Ended`]: the [`Record`] and the [`Losses`], one not without the other. The record is
 //!    stored with the messages. After a restart, [`Source::resume`] goes on with it, and says when a file
 //!    is not the one any more that was looked at.
+//!    Calendars and contacts come out of the same look, as [`Found::Shelf`] and [`Found::Items`]; [`Source::read_item`] reads one.
 //! 4. [`Source::read`] writes one message as it is to be sent, and says when it is from, and what is missing.
 //!
 //! **Nothing is ever written into the source**: every file is opened for reading only.
@@ -42,10 +44,12 @@ mod damage;
 mod error;
 mod found;
 mod header;
+pub mod items;
 #[cfg_attr(not(feature = "test-helpers"), allow(unreachable_pub))] // `fuzzing` shows it.
 mod labels;
 mod outlook;
 mod record;
+mod shelves;
 mod source;
 mod system;
 mod tree;
@@ -54,11 +58,13 @@ mod window;
 
 pub use error::{OpenError, ReadError};
 pub use found::{
-    Account, Aside, AskedLabel, Ended, Entry, Folder, FolderId, Found, Given, Key, Labels, LeftOut,
-    Loss, Losses, Means, Message, Overview, ParseKeyError, Question, Role, State, Step, Sum, What,
-    Why,
+    Account, Aside, AskedLabel, Ended, Entry, Folder, FolderId, Found, Given, GivenItem, Key,
+    Labels, LeftOut, Loss, Losses, Means, Message, Overview, ParseKeyError, Question, Role,
+    ShelfFound, State, Step, Sum, What, Why,
 };
+pub use my_mail_pst::LossKind;
 pub use record::{Note, Record, Sign};
+pub use shelves::ItemNow;
 pub use source::{Kind, Look, Options, Source};
 
 /// For the fuzz targets (`fuzz/`).

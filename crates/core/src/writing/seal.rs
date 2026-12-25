@@ -15,15 +15,24 @@ use std::io::{self, BufWriter, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use my_mail_compose::{Draft, FailureReason, MessageIdHeader, Sender};
+use my_mail_compose::{
+    Body, Draft, FailureReason, MessageIdHeader, Recipient, RecipientEntry, Sender, ThreadHeaders,
+};
 use my_mail_mime::{Attached, FileContent, Outgoing, Seed, SentTime, WriteError, WriteOptions};
-use my_mail_model::{DraftId, EmailAddress, InternetId, Timestamp};
+use my_mail_model::{DraftId, EmailAddress, InternetId, Subject, Timestamp};
 use my_mail_provider::post::{Envelope, EnvelopeError, MessageFacts};
-use my_mail_store::{Agreed, Copied, DraftRow, NewBytes, NewParcel, Store, StoreError};
+use my_mail_store::{
+    Agreed, Copied, DraftFile, DraftRow, NewBytes, NewParcel, OwnKeyId, Protection, Store,
+    StoreError,
+};
 use sha2::{Digest as _, Sha256};
 
 use super::copies::damaged;
+use super::meeting::Order;
+use super::protecting::Sealing;
 use super::record::{Fields, revive};
+use crate::keys::{NoPassphrase, NoStore};
+use crate::protection::NotProtected;
 
 /// A mail, sealed. Nothing names its files yet: dropped, they are gone.
 #[derive(Debug)]
@@ -99,6 +108,9 @@ pub(super) enum NotSealed {
     /// The same, from the store.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// It could not be signed or encrypted, so there is nothing to send.
+    #[error(transparent)]
+    Protection(#[from] NotProtected),
     /// Nobody wants it any more.
     #[error("the sealing was stopped")]
     Stopped,
@@ -117,6 +129,10 @@ pub(super) enum Then {
     Damaged(Vec<i64>),
     /// It needs the user.
     Failed(FailureReason),
+    /// This key of ours can't be opened now. It is sealed again after a while, and the user sees why it waits.
+    Locked(FailureReason, OwnKeyId),
+    /// The same after a while, but only a few times; then it needs the user.
+    AgainOr(FailureReason),
 }
 
 impl NotSealed {
@@ -129,13 +145,48 @@ impl NotSealed {
             Self::Recipient => Then::Failed(FailureReason::RecipientRefused),
             Self::Sender => Then::Failed(FailureReason::FromRefused),
             Self::Unreadable | Self::Fault(_) => Then::Failed(FailureReason::NotAsAgreed),
+            Self::Protection(error) => then_of(error),
             Self::Disk(_) | Self::Store(_) | Self::Stopped => Then::Later,
         }
     }
 }
 
+fn then_of(error: &NotProtected) -> Then {
+    match error {
+        NotProtected::Locked(key, NoPassphrase::Ask) => {
+            Then::Locked(FailureReason::KeyLocked, *key)
+        }
+        NotProtected::Locked(key, NoPassphrase::Store(NoStore::Locked)) => {
+            Then::Locked(FailureReason::KeyringLocked, *key)
+        }
+        NotProtected::Locked(key, NoPassphrase::Store(NoStore::Missing)) => {
+            Then::Locked(FailureReason::NoKeyring, *key)
+        }
+        NotProtected::Locked(_, NoPassphrase::Gone | NoPassphrase::Store(NoStore::Unreadable))
+        | NotProtected::NoKeyOfOurs
+        | NotProtected::Broken
+        | NotProtected::Unreadable => Then::Failed(FailureReason::KeyUnusable),
+        NotProtected::Over { .. } => Then::Failed(FailureReason::KeyOver),
+        NotProtected::Missing(_) | NotProtected::NoCommonWay | NotProtected::AskFirst(_) => {
+            Then::Failed(FailureReason::RecipientKey)
+        }
+        NotProtected::NotHere => Then::AgainOr(FailureReason::NoEncryption),
+        NotProtected::TooLarge => Then::Failed(FailureReason::TooLarge),
+        NotProtected::Write(_) => Then::Failed(FailureReason::NotAsAgreed),
+        NotProtected::Passing => Then::Later,
+    }
+}
+
 /// Tells the work on another thread that nobody waits for it any more.
-struct Wanted(Arc<AtomicBool>);
+pub(super) struct Wanted(Arc<AtomicBool>);
+
+impl Wanted {
+    /// What the other thread looks at, and what is kept as long as somebody waits.
+    pub(super) fn new() -> (Arc<AtomicBool>, Self) {
+        let is_wanted = Arc::new(AtomicBool::new(true));
+        (Arc::clone(&is_wanted), Self(is_wanted))
+    }
+}
 
 impl Drop for Wanted {
     fn drop(&mut self) {
@@ -150,8 +201,7 @@ pub(super) async fn seal(store: &Store, draft: DraftId, from: Sender) -> Result<
         .whole_draft(draft)
         .await?
         .ok_or(NotSealed::NotAgreed)?;
-    let is_wanted = Arc::new(AtomicBool::new(true));
-    let _wanted = Wanted(Arc::clone(&is_wanted));
+    let (is_wanted, _wanted) = Wanted::new();
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
         let seed = Seed::random().map_err(refused)?;
@@ -181,10 +231,19 @@ pub(super) async fn seal_and_keep(
     store: &Store,
     draft: DraftId,
     from: Sender,
+    with: &Sealing,
 ) -> Result<(), NotSealed> {
-    let sealed = seal(store, draft, from).await?;
-    let agreed = sealed.agreed.clone();
-    if store.seal(draft, agreed, vec![sealed.parcel()?]).await? {
+    let row = store.draft(draft).await?.ok_or(NotSealed::NotAgreed)?;
+    let order = row.outbox.as_ref().ok_or(NotSealed::NotAgreed)?;
+    let is_plain = [row.protection, order.agreed.protection] == [Protection::None; 2];
+    let sealed = if is_plain {
+        vec![seal(store, draft, from).await?]
+    } else {
+        super::protecting::seal(store, draft, from, with).await?
+    };
+    let agreed = sealed.first().ok_or(NotSealed::NotAgreed)?.agreed.clone();
+    let parcels: Result<Vec<_>, _> = sealed.into_iter().map(Sealed::parcel).collect();
+    if store.seal(draft, agreed, parcels?).await? {
         Ok(())
     } else {
         Err(NotSealed::NotAgreed)
@@ -227,27 +286,23 @@ fn make(
     if row.dropped || order.agreed != row.as_it_is() || from.account != row.account {
         return Err(NotSealed::NotAgreed);
     }
-    let read = revive(row, &Fields::read(&row.fields), body, from, &[]);
-    if read.is_cut || !read.embedded.is_empty() {
-        return Err(NotSealed::Unreadable);
-    }
     let written_at = order.queued_at;
     let offset_minutes = super::open::offset_minutes(written_at);
     let time = SentTime::new(written_at, offset_minutes);
-    let message = message_of(store, row, &read.draft, time, seed)?;
+    let message = if let Some(stored) = &row.meeting {
+        // What was agreed to is in it, and `body` is empty.
+        let mail = Order::read(stored).and_then(|order| order.mail());
+        mail.ok_or(NotSealed::Unreadable)?.outgoing(time, seed)
+    } else {
+        let mut draft = read(row, body, from)?;
+        cover(&mut draft, &Fields::read(&row.fields).protection);
+        message_of(store, row, &draft, time, seed)?
+    };
     let people = [&message.to, &message.cc, &message.bcc];
-    let recipients: Vec<_> = people
-        .into_iter()
-        .flatten()
-        .map(|person| person.address().clone())
-        .collect();
+    let recipients = addresses(people.into_iter().flatten());
     let sender = message.from.address().clone();
     let internet_id = message.message_id().map_err(|_| NotSealed::Sender)?;
-    // As the server will be told. What it does not take is said now, and not when the mail was to go.
-    Envelope::new(&sender, &recipients).map_err(|error| match error {
-        EnvelopeError::ImpossibleDomain(address) if address == sender => NotSealed::Sender,
-        _ => NotSealed::Recipient,
-    })?;
+    can_be_told(&sender, &recipients)?;
     let options = WriteOptions {
         with_bcc: false,
         is_international: message.needs_international_server(),
@@ -275,14 +330,81 @@ fn make(
     })
 }
 
-/// The message a draft is.
-fn message_of(
+/// Leaves out of a draft what can't be in a message yet: whoever is no address, and a picture that the text does not show.
+pub(super) fn only_what_goes(draft: &mut Draft) {
+    for list in [&mut draft.to, &mut draft.cc, &mut draft.bcc] {
+        let entries = list.entries().iter();
+        let people = entries.filter(|entry| matches!(entry, RecipientEntry::Valid(_)));
+        *list = people.cloned().collect();
+    }
+    let shown: Vec<_> = {
+        let parts = draft.parts(&draft.body());
+        parts.attachments.iter().map(|file| file.id).collect()
+    };
+    draft.attachments.retain(|file| shown.contains(&file.id));
+}
+
+/// Writes a version of the draft `draft` of `row` for its own server, as it is: what is no address is not in it, nor a picture the text does
+/// not show. Everybody in Bcc is. Its `Message-ID` is `seed`'s. Blocks.
+pub(super) fn draft_of(
     store: &Store,
     row: &DraftRow,
-    draft: &Draft,
-    time: SentTime,
+    draft: &mut Draft,
     seed: Seed,
-) -> Result<Outgoing, NotSealed> {
+    is_wanted: &AtomicBool,
+) -> Result<(InternetId, Bytes), NotSealed> {
+    only_what_goes(draft);
+    let now = Timestamp::now();
+    let time = SentTime::new(now, super::open::offset_minutes(now));
+    let message = message_of(store, row, draft, time, seed)?;
+    let internet_id = message.message_id().map_err(|_| NotSealed::Sender)?;
+    let internet_id = InternetId::new(internet_id.as_str()).ok_or(NotSealed::Sender)?;
+    let options = WriteOptions {
+        with_bcc: true,
+        is_international: message.needs_international_server(),
+        draft_mark: None,
+    };
+    match written(store, &message, &options, is_wanted) {
+        Ok(bytes) => Ok((internet_id, bytes)),
+        Err(NotSealed::Damaged(_)) => Err(which(store, row)),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn addresses<'a>(people: impl Iterator<Item = &'a Recipient>) -> Vec<EmailAddress> {
+    people.map(|person| person.address().clone()).collect()
+}
+
+/// Whether a server can be told these. What it does not take is said now, and not when the mail was to go.
+pub(super) fn can_be_told(
+    sender: &EmailAddress,
+    recipients: &[EmailAddress],
+) -> Result<(), NotSealed> {
+    Envelope::new(sender, recipients)
+        .map(drop)
+        .map_err(|error| match error {
+            EnvelopeError::ImpossibleDomain(address) if address == *sender => NotSealed::Sender,
+            _ => NotSealed::Recipient,
+        })
+}
+
+/// The mail as it was written.
+pub(super) fn read(row: &DraftRow, body: &str, from: Sender) -> Result<Draft, NotSealed> {
+    let read = revive(row, &Fields::read(&row.fields), body, from, &[]);
+    if read.is_cut || !read.embedded.is_empty() {
+        return Err(NotSealed::Unreadable);
+    }
+    Ok(read.draft)
+}
+
+/// What it is about, as whoever is on the way may read it.
+pub(super) fn cover(draft: &mut Draft, kept: &super::guard::Kept) {
+    let subject = draft.subject.to_string();
+    draft.subject = Subject::new(kept.subject_outside(&subject));
+}
+
+/// The text a draft goes with. Every one of its files goes along, and every recipient is an address.
+pub(super) fn body_of(draft: &Draft) -> Result<Body, NotSealed> {
     let lists = [&draft.to, &draft.cc, &draft.bcc];
     if lists.iter().any(|list| list.invalid().next().is_some()) {
         return Err(NotSealed::Recipient);
@@ -298,6 +420,18 @@ fn message_of(
     if !unused.is_empty() {
         return Err(NotSealed::Unused(unused));
     }
+    Ok(text)
+}
+
+/// The message a draft is.
+fn message_of(
+    store: &Store,
+    row: &DraftRow,
+    draft: &Draft,
+    time: SentTime,
+    seed: Seed,
+) -> Result<Outgoing, NotSealed> {
+    let text = body_of(draft)?;
     let mut places = std::collections::HashMap::new();
     // Other bytes in the place of what was attached do not go, whatever their size is.
     let sums: std::collections::HashMap<_, _> = row
@@ -305,7 +439,8 @@ fn message_of(
         .iter()
         .map(|file| (file.id, file.sha256))
         .collect();
-    for file in row.files.iter().filter(|file| !file.dropped) {
+    let is_in = |file: &&DraftFile| draft.attachments.iter().any(|one| one.id.0 == file.id);
+    for file in row.files.iter().filter(is_in) {
         let stored = file.stored.as_deref().ok_or(NotSealed::File)?;
         let place = store.draft_file_place(stored).map_err(|error| {
             if matches!(&error, StoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound)
@@ -325,7 +460,12 @@ fn message_of(
             sha256: sums.get(&file.id.0).copied().flatten(),
         })
     });
-    message.map_err(refused)
+    let mut message = message.map_err(refused)?;
+    if draft.answering.is_none() {
+        // What another program answered with it.
+        message.thread = ThreadHeaders::from(&Fields::read(&row.fields).thread);
+    }
+    Ok(message)
 }
 
 /// Writes a message to a file of its own, and reads it again from there.
@@ -385,7 +525,7 @@ pub(super) fn look(message: impl Read) -> Result<Look, NotSealed> {
 }
 
 /// What an error of writing means for the mail.
-fn refused(error: WriteError) -> NotSealed {
+pub(super) fn refused(error: WriteError) -> NotSealed {
     match error {
         WriteError::Output(error) => NotSealed::Disk(error),
         WriteError::Random(error) => NotSealed::Disk(io::Error::other(error)),

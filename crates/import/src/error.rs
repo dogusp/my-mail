@@ -12,6 +12,9 @@ pub enum OpenError {
     /// None of the files my-mail knows.
     #[error("this is not a mail file my-mail knows")]
     Unknown,
+    /// Files packed into one (`.zip`, `.tgz` and others). They have to be unpacked first.
+    #[error("the file is packed")]
+    Packed,
     /// Outlook's working copy (`.ost`). It has to be saved as `.pst` first.
     #[error("this is Outlook's working copy of an account")]
     WorkingCopy,

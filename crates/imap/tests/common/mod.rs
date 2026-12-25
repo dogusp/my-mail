@@ -12,6 +12,8 @@
     reason = "every test file uses a part of it, and a double has nothing to wait for"
 )]
 
+mod gmail;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,6 +26,8 @@ use my_mail_imap::{
 use my_mail_net::{Credential, Host, SecureStream, TlsClient};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
+
+pub use gmail::{BIN, DRAFTS, LABELLED, SENT, SPAM, words};
 
 pub const EVERYTHING: &str = "IMAP4rev1 SASL-IR AUTH=PLAIN LITERAL- ENABLE CONDSTORE QRESYNC UIDPLUS MOVE IDLE \
      LIST-EXTENDED LIST-STATUS SPECIAL-USE CREATE-SPECIAL-USE ESEARCH NAMESPACE UNSELECT REPLACE";
@@ -38,6 +42,10 @@ pub const PASSWORD: &str = "correct horse";
 /// When every message arrived that no test says something else of.
 pub const RECEIVED: &str = "01-Mar-2026 10:00:00 +0000";
 
+/// A server like Gmail.
+pub const GMAIL: &str = "IMAP4rev1 UIDPLUS MOVE ESEARCH X-GM-EXT-1";
+pub const ALL_MAIL: &str = "[Gmail]/All Mail";
+
 #[derive(Debug, Clone)]
 pub struct Mail {
     pub uid: u32,
@@ -50,6 +58,10 @@ pub struct Mail {
     pub parts: Option<Parts>,
     /// The size the server names, where it is another than the real one.
     pub said_size: Option<usize>,
+    /// Gmail's numbers of the message and of its conversation.
+    pub gmail: Option<(u64, u64)>,
+    /// Its labels at Gmail, as the protocol writes them.
+    pub labels: String,
 }
 
 /// How the server describes a mail with parts, and what it gives for each section.
@@ -98,6 +110,8 @@ impl Folder {
             received: RECEIVED.to_owned(),
             parts: None,
             said_size: None,
+            gmail: None,
+            labels: String::new(),
         });
         uid
     }
@@ -138,6 +152,8 @@ pub enum Trick {
     First(String),
     /// The ordinary answer, with a part of it replaced.
     Swap(&'static str, &'static str),
+    /// Something happens first, by somebody else; then the ordinary answer.
+    Meanwhile(fn(&mut State)),
     /// Carry it out, then cut the connection without a word.
     DoAndCut,
     /// The same, and then nobody gets through any more ([`State::is_down`]).
@@ -184,11 +200,61 @@ pub struct State {
     pub not_searchable: BTreeMap<String, BTreeSet<u32>>,
     /// It rests so long after every 8 KB.
     pub rests: Option<Duration>,
+    /// At Gmail: a message that is there already in every byte becomes no second one. Google says nothing about that.
+    pub puts_together: bool,
+    /// Folders are labels ([`Fake::labelled`]).
+    pub labelled: bool,
+    /// A change of labels is no change that `CONDSTORE` tells of.
+    pub quiet_labels: bool,
     /// What the client must never do, and did.
     pub violations: Vec<String>,
 }
 
 impl State {
+    /// Gives a new message its number, or that of the one it is the same as, and puts it into All Mail.
+    pub fn keep_as_gmail(&mut self, folder: &str, uid: u32) {
+        let is_new = |name: &str, mail: &Mail| name != folder || mail.uid != uid;
+        let raw = |mail: &&Mail| mail.uid == uid;
+        let raw = self.folders[folder]
+            .mails
+            .iter()
+            .find(raw)
+            .unwrap()
+            .raw
+            .clone();
+        let all = self.folders.iter();
+        let mut all = all.flat_map(|(name, own)| own.mails.iter().map(move |mail| (name, mail)));
+        let twin = all.find(|(name, mail)| is_new(name, mail) && mail.raw == raw);
+        let twin = twin.and_then(|(_, mail)| mail.gmail);
+        let count = self
+            .folders
+            .values()
+            .map(|own| u64::from(own.next))
+            .sum::<u64>();
+        let ids = twin
+            .filter(|_| self.puts_together)
+            .unwrap_or((1_000 + count, 9_000 + count));
+        for (name, own) in &mut self.folders {
+            if gmail::is_aside(name) && name != folder {
+                own.mails.retain(|mail| mail.gmail != Some(ids));
+            }
+            for mail in own.mails.iter_mut().filter(|_| name == folder) {
+                if mail.uid == uid {
+                    mail.gmail = Some(ids);
+                }
+            }
+        }
+        if let Some(all) = self
+            .folders
+            .get_mut(ALL_MAIL)
+            .filter(|_| folder != ALL_MAIL && !gmail::is_aside(folder))
+            && !all.mails.iter().any(|mail| mail.gmail == Some(ids))
+        {
+            all.add(&raw);
+            all.mails.last_mut().unwrap().gmail = Some(ids);
+        }
+    }
+
     fn counted(&self, messages: usize) -> i64 {
         (i64::try_from(messages).unwrap() + self.miscounts).max(0)
     }
@@ -270,11 +336,30 @@ impl Fake {
                 not_searchable: BTreeMap::new(),
                 rests: None,
                 miscounts: 0,
+                puts_together: false,
+                labelled: false,
+                quiet_labels: false,
                 violations: Vec::new(),
             })),
             changed: Arc::new(Notify::new()),
             is_first: true,
         }
+    }
+
+    /// One that is like Gmail: every message is in All Mail too, but for the bin and spam.
+    pub fn gmail() -> Self {
+        let fake = Self::new(GMAIL);
+        for (name, attributes) in [
+            (ALL_MAIL, "\\All"),
+            ("[Gmail]/Spam", "\\Junk"),
+            ("[Gmail]/Sent Mail", "\\Sent"),
+        ] {
+            let mut state = fake.state();
+            state
+                .folders
+                .insert(name.to_owned(), Folder::new(attributes));
+        }
+        fake
     }
 
     pub fn with_mails(capabilities: &str, count: u32) -> Self {
@@ -577,6 +662,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
                     continue;
                 }
                 Some(Trick::First(lines)) => self.say(&lines).await?,
+                Some(Trick::Meanwhile(change)) => change(&mut self.fake.state()),
                 Some(Trick::Swap(from, to)) => swap = (from, to),
                 Some(Trick::DoAndCut) => cut = true,
                 Some(Trick::DoAndGo) => {
@@ -778,8 +864,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
             }
             "DELETE" => {
                 assert_ne!(Some(args[0].text()), self.open, "deleting the open folder");
-                match self.fake.state().folders.remove(&args[0].text()) {
-                    Some(_) => ok,
+                let mut state = self.fake.state();
+                let name = args[0].text();
+                match state.folders.remove(&name) {
+                    Some(_) => {
+                        if state.labelled {
+                            state.forget_label(&name);
+                        }
+                        ok
+                    }
                     None => format!("{tag} NO [NONEXISTENT] none\r\n"),
                 }
             }
@@ -803,6 +896,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
                             return self.never(tag, "UID EXPUNGE without UIDPLUS");
                         }
                         let wanted = self.set(&args[0].text());
+                        let is_aside = self.open.as_deref().is_some_and(gmail::is_aside);
+                        if self.fake.state().labelled && !is_aside {
+                            return self.never(tag, "UID EXPUNGE of a label");
+                        }
                         self.with_open(|folder| {
                             for uid in wanted {
                                 let marked = folder.mails.iter().any(|mail| {
@@ -958,6 +1055,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
             number.parse().unwrap()
         });
         let condstore = self.fake.state().capabilities.contains("CONDSTORE");
+        let labels: BTreeMap<u32, String> = {
+            let state = self.fake.state();
+            let open = self.open.as_deref().unwrap();
+            let mails = state.folders[open].mails.iter();
+            mails
+                .map(|mail| (mail.uid, state.shown_labels(open, mail)))
+                .collect()
+        };
         let said = self.with_open(|folder| {
             let mut said = String::new();
             for (place, mail) in folder.mails.iter().enumerate() {
@@ -970,6 +1075,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
                 }
                 if items.contains("MODSEQ") || (since > 0 && condstore) {
                     write!(said, " MODSEQ ({})", mail.modseq).unwrap();
+                }
+                if let Some((id, thread)) = mail.gmail.filter(|_| items.contains("X-GM-MSGID")) {
+                    write!(said, " X-GM-MSGID {id} X-GM-THRID {thread}").unwrap();
+                }
+                if mail.gmail.is_some() && items.contains("X-GM-LABELS") {
+                    write!(said, " X-GM-LABELS ({})", labels[&mail.uid]).unwrap();
                 }
                 if items.contains("RFC822.SIZE") {
                     let size = mail.said_size.unwrap_or(mail.raw.len());
@@ -1066,6 +1177,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
         let mut wanted = self.set(&args[0].text());
         let code = self.limited(&mut wanted);
         let how = args[1].text();
+        if self.fake.state().labelled {
+            let said = self.store_at_gmail(&wanted, &how, &args[2].text());
+            return format!("{said}{tag} OK {code}stored\r\n");
+        }
         assert!(["+FLAGS", "-FLAGS"].contains(&how.as_str()), "{how}");
         let flags = args[2].text();
         let shown = self.with_open(|folder| {
@@ -1089,6 +1204,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
         format!("{shown}{tag} OK {code}stored\r\n")
     }
 
+    /// Flags are the same in every folder, but for the mark of a deletion; labels are of the message.
+    fn store_at_gmail(&mut self, wanted: &[u32], how: &str, list: &str) -> String {
+        let open = self.open.clone().unwrap();
+        let set = how.starts_with('+');
+        let is_of_labels = how[1..] == *"X-GM-LABELS";
+        assert!(is_of_labels || how[1..] == *"FLAGS", "{how}");
+        let list = list.strip_prefix('(').unwrap().strip_suffix(')').unwrap();
+        let mut state = self.fake.state();
+        let mut said = String::new();
+        for uid in wanted {
+            let of = |state: &State| {
+                let mails = &state.folders[&open].mails;
+                let at = mails.iter().position(|mail| mail.uid == *uid)?;
+                Some((at, mails[at].clone()))
+            };
+            let id = of(&state).unwrap().1.gmail.unwrap().0;
+            for word in words(list) {
+                if is_of_labels {
+                    state.relabel(id, &word, set);
+                } else if word == "\\Deleted" {
+                    let folder = state.folders.get_mut(&open).unwrap();
+                    folder.flag(*uid, &word, set);
+                } else {
+                    state.flag_at_gmail(id, &word, set);
+                }
+            }
+            // One that lost the label of this folder is told of when the connection is next asked something.
+            let Some((at, mail)) = of(&state) else {
+                continue;
+            };
+            if is_of_labels {
+                let labels = state.shown_labels(&open, &mail);
+                said.push_str(&gmail::shown(at + 1, *uid, &labels));
+            } else {
+                let flags = joined(&mail.flags);
+                write!(said, "* {} FETCH (UID {uid} FLAGS ({flags}))\r\n", at + 1).unwrap();
+            }
+        }
+        said
+    }
+
     fn transfer(&mut self, tag: &str, args: &[Token], moves: bool) -> String {
         let wanted = self.set(&args[0].text());
         let target = args[1].text();
@@ -1099,6 +1255,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
         }
         let mut pairs = Vec::new();
         for uid in wanted {
+            if state.labelled {
+                assert!(moves, "a label is given, and never by copying");
+                let mails = &state.folders[&open].mails;
+                let mail = mails.iter().find(|mail| mail.uid == uid).unwrap();
+                let id = mail.gmail.unwrap().0;
+                pairs.push((uid, state.move_at_gmail(id, &open, &target)));
+                continue;
+            }
             let source = state.folders.get_mut(&open).unwrap();
             let mail = if moves {
                 source.remove(uid)
@@ -1166,6 +1330,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
             folder.remove(old);
         }
         let validity = folder.validity;
+        if state.capabilities.contains("X-GM-EXT-1") {
+            state.keep_as_gmail(&target, uid);
+            if state.labelled {
+                state.label_appended(&target, uid);
+            }
+        }
         drop(state);
         let code = if uidplus {
             format!("[APPENDUID {validity} {uid}] ")
@@ -1237,6 +1407,15 @@ fn matching(folder: &Folder, keys: &mut Vec<String>) -> BTreeSet<u32> {
         "UNSEEN" => flagged("\\Seen", false),
         "FLAGGED" => flagged("\\Flagged", true),
         "UNFLAGGED" => flagged("\\Flagged", false),
+        "X-GM-MSGID" => {
+            let id: u64 = value().parse().unwrap();
+            by(&|mail| mail.gmail.is_some_and(|(own, _)| own == id))
+        }
+        "X-GM-LABELS" => {
+            let label = value();
+            let has = |mail: &Mail| words(&mail.labels.to_lowercase()).contains(&label);
+            by(&has)
+        }
         "LARGER" => {
             let size: usize = value().parse().unwrap();
             by(&|mail| mail.raw.len() > size)
@@ -1364,9 +1543,18 @@ fn split(part: &[u8], tokens: &mut Vec<Token>, depth: &mut usize) {
                     quoted = false;
                     if *depth == 0 {
                         tokens.push(Token(current.take().unwrap_or_default()));
+                    } else {
+                        // What is in a list is read once more, and there it matters.
+                        current.get_or_insert_default().push(byte);
                     }
                 }
-                b'\\' => current.get_or_insert_default().push(bytes.next().unwrap()),
+                b'\\' => {
+                    let current = current.get_or_insert_default();
+                    if *depth > 0 {
+                        current.push(byte);
+                    }
+                    current.push(bytes.next().unwrap());
+                }
                 _ => current.get_or_insert_default().push(byte),
             }
             continue;
@@ -1374,7 +1562,10 @@ fn split(part: &[u8], tokens: &mut Vec<Token>, depth: &mut usize) {
         match byte {
             b'"' => {
                 quoted = true;
-                current.get_or_insert_default();
+                let current = current.get_or_insert_default();
+                if *depth > 0 {
+                    current.push(byte);
+                }
             }
             b' ' if *depth == 0 => tokens.extend(current.take().map(Token)),
             _ => {

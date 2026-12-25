@@ -9,15 +9,19 @@
 //!
 //! So a wish that is taken back is a deleted row, and no copy of an old state can go stale.
 
+mod after_cut;
 mod by_mail;
 pub(crate) mod changes;
 mod counting;
+pub(crate) mod files;
 pub(crate) mod handed;
 mod keeps;
 pub(crate) mod large;
 mod list;
+mod managing;
 mod news;
 pub(crate) mod outcomes;
+mod places;
 pub(crate) mod rows;
 mod saw;
 mod schema;
@@ -28,28 +32,39 @@ mod shown;
 mod tests;
 mod view;
 mod windows;
+mod working;
 
+pub use after_cut::FoundBy;
+pub(crate) use by_mail::hash_of;
 pub use by_mail::{EventOfUid, EventsOfUid, MAX_REMEMBERED, MOST_REMEMBERED, MeetingByMail};
 pub use changes::{
-    AskedItem, ItemCall, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, MOST_TRIES, NewItemChange,
-    WaitingItem,
+    AskedItem, ItemCall, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, LetGone, MOST_TRIES,
+    NewItemChange, WaitingItem,
 };
 pub use counting::{Counted, ToCount};
+pub(crate) use files::FILES;
 pub use handed::ToldGuests;
+pub(crate) use keeps::EACH_REMINDER;
 pub use keeps::{EventDraftRow, ReminderMark};
 pub use list::{CalendarContents, CalendarLook, NextEvent, ShownCalendar};
+pub use managing::CalendarDeletion;
+pub(crate) use managing::FOR_NEW;
 pub use news::{CalendarPage, MOST_PARTS};
 pub use outcomes::{
     CALENDAR_GONE, CHANGED_ELSEWHERE, FATE_UNKNOWN, GONE, ItemEnd, ItemNotice, ItemOutcome,
-    WHICH_OCCURRENCE, WOULD_COME_BACK,
+    LOSES_SOMETHING, WHICH_OCCURRENCE, WOULD_COME_BACK,
 };
-pub(crate) use schema::SCHEMA;
-pub use search::{FoundEvent, FoundEvents};
+pub use places::UsedPlace;
+pub use saw::EventSight;
+pub(crate) use schema::{SCHEMA, SENT_DRAFTS};
+pub use search::{EventSearch, EventsFound, FoundEvent, FoundEvents};
 pub use view::{
-    CalendarMonth, CalendarView, EventSigns, MonthDay, MonthSpan, OpenEvent, ToRead, ViewRow,
-    ViewSpan, Waits,
+    CalendarMonth, CalendarView, EventName, EventSigns, EventsAhead, MissingMeetings, MonthDay,
+    MonthSpan, OpenEvent, SeriesInPart, ToRead, ViewRow, ViewSpan, Waits,
 };
 pub use windows::{CalendarWindow, MAX_LOOKS, WindowId, WindowWish};
+
+pub(crate) use working::WORKING;
 
 pub(crate) use search::{events_with, index_missing, tidy};
 

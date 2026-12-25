@@ -28,14 +28,14 @@ mod protocol;
 mod serve;
 
 pub use error::{Cause, Error, Lie};
-pub use host::{Item, List, Message, Options, PstFile};
+pub use host::{Item, List, Message, Options, PstFile, Thing};
 pub use serve::run;
 
 /// Both sides of the channel, for `fuzz/` and the helper of the tests.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
-    pub use crate::check::{Content, Listing, Survey, Task};
+    pub use crate::check::{Content, Listing, Survey, Task, Thing};
     pub use crate::protocol::{Answer, Entry, MOST_ENTRIES, NotRead, NotWritten, Request};
     pub use crate::serve::Reader;
 }

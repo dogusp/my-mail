@@ -162,6 +162,15 @@ pub(super) fn turns(db: Db<'_>, account: &str) -> Result<Vec<i64>, StoreError> {
     )
 }
 
+/// The turn that was given out last.
+pub(super) fn latest(db: Db<'_>, account: &str) -> Result<Option<i64>, StoreError> {
+    db.first(
+        "SELECT turn FROM sending_pace WHERE account_id = ?1",
+        [account],
+        |row| row.get(0),
+    )
+}
+
 /// `work`, of at most `size` changes, is given out: it has its turn, and nothing was heard of it yet.
 pub(super) fn give(
     db: Db<'_>,
@@ -184,7 +193,7 @@ pub(super) fn give(
     )?;
     let turn = turn.unwrap_or(1);
     match work {
-        Work::Ask(ids) => {
+        Work::Ask(ids) | Work::Check(ids) => {
             for id in ids {
                 if let Some(id) = overlay::find(db, account, id.as_str())? {
                     note(
@@ -241,7 +250,7 @@ pub(super) fn give(
         Work::Sender(work) => note(
             db,
             "sender_rules",
-            "account_id = ?1 AND address_key = ?5",
+            "account_id = ?1 AND address_key(address_key) = ?5",
             params![
                 account,
                 turn,

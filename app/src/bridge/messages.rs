@@ -201,7 +201,7 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 27] = [
+const ROLES: [&str; 29] = [
     "loaded",
     "section",
     "sectionStart",
@@ -229,6 +229,8 @@ const ROLES: [&str; 27] = [
     "overdue",
     "moreText",
     "hereText",
+    "locked",
+    "sealed",
 ];
 const FIRST_ROLE: i32 = 256;
 
@@ -782,6 +784,8 @@ impl qobject::Messages {
                 more => text(&format!("Show {more} more")),
             },
             26 => text(if shown.here { HERE } else { "" }),
+            27 => QVariant::from(&shown.locked),
+            28 => QVariant::from(&shown.sealed),
             _ => QVariant::default(),
         }
     }

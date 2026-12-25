@@ -126,7 +126,7 @@ impl Words<'_> {
 }
 
 /// Whether HTML says nothing that its text does not: Outlook wraps every plain text in some.
-fn is_only_text(html: &str) -> bool {
+pub(super) fn is_only_text(html: &str) -> bool {
     const PLAIN: [&str; 9] = [
         "html", "head", "meta", "body", "div", "p", "br", "span", "!doctype",
     ];

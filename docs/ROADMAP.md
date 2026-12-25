@@ -11,13 +11,13 @@ and this file says so. Windows and macOS follow from the same code (phase 4, 202
 | M0 | **Skeleton** · done 2026-12-15 | Cargo workspace and `app/` build; a Qt Quick window opens from Rust through `cxx-qt` on Wayland and X11; CI runs fmt, clippy, the Rust tests and the QML tests on Linux |
 | M1 | **Sign-in** · built 2026-12-15; waits for the live run | add and remove Microsoft accounts (work, school, personal); refresh token in the Secret Service; the admin-approval case explained with a ready message for the IT team; sign-in with the organisation's own app registration (client and tenant id); several accounts at once |
 | M2 | **Folders and list** · built; waits for the live run | folder tree with unread counts and Favourites (All inboxes); message list from SQLite, kept current by delta sync, grouped by conversation; Focused and Other; filters (All, Unread, Flagged, To me, Has files); comfortable and compact density; 100 000 rows scroll smoothly; works offline with what is cached |
-| M3 | **Reading** · built; long conversations being finished; waits for the live run | reading pane: sanitised HTML in a locked-down WebEngine view, plain text, attachments listed, saved and opened on request; remote pictures on request, per message or per sender; meeting invitations answered from the message (accept, maybe, decline, propose a new time) with "you are free then" |
-| M4 | **Actions** · built, menus being finished; waits for the live run | read/unread, flag, categories, move, archive, delete (to Deleted Items), junk, snooze; applied locally at once, synced, undoable; multi-select; the command palette (`Ctrl+K`) reaches every action |
-| M5 | **Writing** · being finished; waits for the review of sending and the live run | new mail, reply, reply all, forward; rich-text editor; attachments (upload sessions over 3 MB); server drafts; signatures; outbox that works offline; undo send (10 s) |
-| D1 | **Daily driver** · built; waits for the live run | the owner leaves Outlook for it: desktop notifications for new mail, local search over cached mail (SQLite FTS5), the next-meeting card and today's agenda (read-only), keyboard shortcuts for everything built so far |
+| M3 | **Reading** · built; waits for the live run | reading pane: sanitised HTML in a locked-down WebEngine view, plain text, attachments listed, saved and opened on request; remote pictures on request, per message or per sender; meeting invitations answered from the message (accept, maybe, decline, propose a new time) with "you are free then" |
+| M4 | **Actions** · built; waits for the live run | read/unread, flag, categories, move, archive, delete (to Deleted Items), junk, snooze; applied locally at once, synced, undoable; multi-select; the command palette (`Ctrl+K`) reaches every action |
+| M5 | **Writing** · built; waits for the review of sending and the live run | new mail, reply, reply all, forward; rich-text editor; attachments (upload sessions over 3 MB); server drafts; signatures; outbox that works offline; undo send (10 s) |
+| D1 | **Daily driver** · built; waits for the live run | the owner leaves Outlook for it: desktop notifications for new mail, local search over cached mail (SQLite FTS5), the next-meeting card and today's agenda (read-only then; phase 2 has the full calendar), keyboard shortcuts for everything built so far |
 | M6 | **Search** · built; waits for the live run | one search box over the local index and the server's search; filters (from, to, has attachment, date, unread, flagged) |
-| M7 | **Daily use** · built, last details being finished; waits for the live run | `mailto:` handling, automatic replies (out of office), settings, light and dark, keyboard shortcuts for everything |
-| R1 | **First release** · Flatpak being prepared | only when the product is complete and the owner says so: the packages of phase 4 on GitHub's release page, user guide in `docs/GUIDE.md`, linked from the README |
+| M7 | **Daily use** · built; waits for the live run | `mailto:` handling, automatic replies (out of office), settings, light and dark, keyboard shortcuts for everything |
+| R1 | **First release** · packages being prepared | only when the product is complete and the owner says so: the packages of phase 4 on GitHub's release page, user guide in `docs/GUIDE.md`, linked from the README |
 
 ### Where phase 1 stands (2026-12-23)
 
@@ -39,6 +39,13 @@ mailboxes ("Things the owner has to do by hand", below).
 For all of them: the whole app in one green CI run.
 
 ## Phase 2: every other account, calendar and contacts
+
+**Written, not done (2026-12-25).** The code and its tests are there for points 1 to 5, apart from the two exceptions below. The parts
+written last have not been built and tested together yet, and nothing has run against a real account of any provider. The live tests are
+written for Microsoft and Google (`crates/graph`, `crates/google`, `crates/gmail`). For IMAP, CalDAV and CardDAV there are tests against real
+server programs on this computer (Dovecot, Radicale, Cyrus, Nextcloud), started by scripts beside them; live tests against Yahoo, iCloud
+and Fastmail are not written.
+Not written: JMAP, and Fastmail's sign-in in the browser. Fastmail works over IMAP with an app password.
 
 Decided by the owner on 2026-12-23: the other providers, the full calendar and contacts are built
 together, right after phase 1, on one common base. Live tests come at the very end.
@@ -65,11 +72,15 @@ together, right after phase 1, on one common base. Live tests come at the very e
 
 Part of the first release too (the owner, 2026-12-23), built beside phase 2 as places are free.
 
+**Written, not done (2026-12-25).** All three are written with their screens and tests, but the parts written last have not been built and tested
+together yet. Missing: finding encrypted mail by its text (`docs/DESIGN.md` §3.41), the independent security review, and a run against real
+accounts.
+
 - **S/MIME and OpenPGP:** reading, writing, signing and checking signatures, with proven libraries and no
   cryptography of our own; an independent security review of its own.
 - **Rules** for incoming mail: move, flag, categorise. On the server where the provider has rules, otherwise on
   this computer while my-mail runs.
-- **Import** of `.pst`, `.eml` and `.mbox`; **export** to `.eml` and `.mbox`.
+- **Import** of `.pst`, `.mbox`, `.eml`, `.ics` and `.vcf`; **export** to `.mbox`, `.eml`, `.ics` and `.vcf`.
 
 ## Phase 4: every system
 

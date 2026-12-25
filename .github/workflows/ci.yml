@@ -146,7 +146,8 @@ jobs:
       # WebEngine), a C++ compiler, dbus-daemon (the portal tests start a private session bus) and
       # gnome-keyring (the keyring tests start gnome-keyring-daemon on that private bus), at-spi2-core (the
       # pointer test finds controls by their accessible names), OpenSSL's headers and pkgconf (encrypted
-      # mail; the job `openssl` tests against the version that ships). The rest is for CI: Xvfb and
+      # mail; the job `openssl` tests against the version that ships) and libclang, which my-mail-seal needs to be
+      # built. The rest is for CI: Xvfb and
       # xauth for the live X11 test, git for the checkout, tar and zstd for the cache, util-linux
       # for `kill`, `prlimit` (the tests) and `setpriv`, shadow-utils for `useradd`, rustup.
       - &install
@@ -156,7 +157,7 @@ jobs:
           dnf -y --setopt=install_weak_deps=False install \
             qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg qt6-qtwebengine-devel gcc-c++ \
             dbus-daemon gnome-keyring at-spi2-core xorg-x11-server-Xvfb xorg-x11-xauth \
-            openssl-devel pkgconf-pkg-config \
+            openssl-devel pkgconf-pkg-config clang-libs \
             git tar zstd util-linux shadow-utils rustup
           useradd --create-home --uid 1001 ci
 
@@ -239,6 +240,11 @@ jobs:
       - *rust
       - *cache
       - *own-cache
+
+      # `cargo test` leaves this program out (its feature needs libclang), and the application looks for it beside
+      # itself: the test that makes a key in the running application fails without it (`CI` is set).
+      - name: my-mail-seal, for the tests of the application
+        run: packaging/openssl/helper.sh system build --locked
 
       # Everything but the four crates of `test-core`: the bridge, the QML tests (qmltestrunner and qmllint, offscreen),
       # the built application (offscreen) and the live X11 test, which needs an X server: Xvfb. With

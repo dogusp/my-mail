@@ -118,6 +118,12 @@ impl Command {
         self.string(&wire)
     }
 
+    /// A folder's name without the space, also where it names a label of Gmail's.
+    pub(crate) fn bare_folder(self, name: &MailboxName) -> Result<Self, InvalidValue> {
+        let wire = name.to_wire(self.utf8);
+        self.bare_string(&wire)
+    }
+
     /// A space and a string of any content but line breaks and NUL.
     pub(crate) fn string(self, value: &[u8]) -> Result<Self, InvalidValue> {
         self.raw(" ").bare_string(value)

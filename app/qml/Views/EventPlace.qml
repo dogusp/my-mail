@@ -13,12 +13,10 @@ T.TextField {
     property int marked: -1
 
     function take(row: int) {
-        const place = form.places[row]
-        if (place === undefined)
+        if (form.places[row] === undefined)
             return
         list.close()
-        form.setPlace(place)
-        text = place
+        form.choosePlace(row)
     }
 
     implicitHeight: Theme.control

@@ -184,6 +184,21 @@ struct Seen {
     event: Event,
 }
 
+/// What a file is called at an event. At a meeting of a series it has another id than at the series, though it is the same file.
+fn file_id(id: &str, day: Option<CalendarDate>) -> String {
+    day.map_or_else(|| id.to_owned(), |day| format!("{id}.{}", day_text(day)))
+}
+
+impl Seen {
+    fn files(&self) -> Vec<FileOn> {
+        let files = self.event.files.iter().cloned().map(|mut file| {
+            file.id = file_id(&file.id, self.day);
+            file
+        });
+        files.collect()
+    }
+}
+
 /// A round of changes that was begun.
 struct Round {
     calendar: String,
@@ -207,6 +222,8 @@ pub(crate) struct Book {
     created: u32,
     /// The mails Exchange sent for the user.
     pub(crate) mails: Vec<Mail>,
+    /// The other times that were proposed with answers, as they came.
+    pub(crate) proposed: Vec<Value>,
     /// Colleagues who let the user into their calendar, and which it is.
     colleagues: BTreeMap<String, String>,
     /// Calendars that can be looked at and whose events cannot.
@@ -360,6 +377,7 @@ impl Book {
             version: 0,
             created: 0,
             mails: Vec::new(),
+            proposed: Vec::new(),
             colleagues: BTreeMap::new(),
             closed: std::collections::BTreeSet::new(),
             busy: BTreeMap::new(),
@@ -419,6 +437,15 @@ impl Book {
         self.mails.truncate(mails);
     }
 
+    /// Somebody deletes an event elsewhere, and nobody gets a mail.
+    #[allow(dead_code, reason = "not every test that has this mailbox needs it")]
+    pub(crate) fn remove_elsewhere(&mut self, id: &str) {
+        let mails = self.mails.len();
+        let (status, answer) = self.remove(id, "");
+        assert_eq!(status, 204, "{answer}");
+        self.mails.truncate(mails);
+    }
+
     /// Somebody answers the user's invitation.
     pub(crate) fn answered(&mut self, id: &str, who: &str, response: &str) {
         self.version += 1;
@@ -432,9 +459,36 @@ impl Book {
         }
     }
 
+    /// A meeting of a series is said to be cancelled on this day, whether it has one then or not.
+    #[allow(dead_code, reason = "not every test that has this mailbox needs it")]
+    pub(crate) fn cancelled_elsewhere(&mut self, id: &str, day: CalendarDate) {
+        self.events.get_mut(id).unwrap().apart.insert(day, None);
+    }
+
+    /// Every event and series of a calendar.
+    fn all_of(&self, calendar: &str) -> Vec<Seen> {
+        let own = self.events.iter();
+        let own = own.filter(|(_, event)| event.calendar == calendar);
+        own.filter_map(|(id, _)| self.find(id)).collect()
+    }
+
     /// Every delta link given out so far has expired.
     pub(crate) fn expire(&mut self) {
         self.expired = self.rounds.len();
+    }
+
+    /// The id of the calendar with this name.
+    pub(crate) fn named(&self, name: &str) -> Option<String> {
+        let mut all = self.calendars.iter();
+        let own = all.find(|(_, calendar)| calendar.name == name);
+        own.map(|(id, _)| id.clone())
+    }
+
+    /// The id of a calendar's event with this title.
+    pub(crate) fn event_named(&self, calendar: &str, title: &str) -> Option<String> {
+        let mut all = self.events.iter();
+        let own = all.find(|(_, own)| own.calendar == calendar && own.subject() == title);
+        own.map(|(id, _)| id.clone())
     }
 
     /// The titles of a calendar's events and series, in the order they were made.
@@ -443,6 +497,19 @@ impl Book {
         events
             .filter(|event| event.calendar == calendar)
             .map(Event::subject)
+            .collect()
+    }
+
+    /// The events and series of a calendar with this title, as Graph tells of them.
+    #[allow(
+        dead_code,
+        reason = "not every test that has this mailbox reads it back"
+    )]
+    pub(crate) fn titled(&self, calendar: &str, title: &str) -> Vec<Value> {
+        let is_it = |event: &Event| event.calendar == calendar && event.subject() == title;
+        let ids = self.events.iter().filter(|(_, event)| is_it(event));
+        ids.filter_map(|(id, _)| self.find(id))
+            .map(|seen| self.whole(&seen))
             .collect()
     }
 
@@ -882,6 +949,46 @@ impl Book {
         (200, self.selected(&self.find(id).unwrap(), &HashMap::new()))
     }
 
+    /// The files of an event, to change them: it is another version then, and a meeting of a series differs from it.
+    fn files_of(&mut self, id: &str) -> Option<&mut Vec<FileOn>> {
+        let Seen { event, day, .. } = self.find(id)?;
+        self.version += 1;
+        let (of, _) = Self::split(id);
+        let stored = self.events.get_mut(of)?;
+        stored.version = self.version;
+        let Some(day) = day else {
+            return Some(&mut stored.files);
+        };
+        let mut own = Box::new(event);
+        own.version = self.version;
+        stored.apart.insert(day, Some(own));
+        let own = stored.apart.get_mut(&day)?.as_mut()?;
+        Some(&mut own.files)
+    }
+
+    /// Somebody takes all files off an event.
+    #[allow(dead_code, reason = "not every test that has this mailbox needs it")]
+    pub(crate) fn remove_files(&mut self, id: &str) {
+        self.files_of(id).unwrap().clear();
+    }
+
+    /// The names of the files of an event.
+    #[allow(dead_code, reason = "not every test that has this mailbox needs it")]
+    pub(crate) fn files_on(&self, id: &str) -> Vec<String> {
+        let files = self
+            .find(id)
+            .map(|seen| seen.event.files)
+            .unwrap_or_default();
+        files.into_iter().map(|file| file.name).collect()
+    }
+
+    /// The ids and the names of the files of an event, as they come in a list.
+    #[allow(dead_code, reason = "not every test that has this mailbox needs it")]
+    pub(crate) fn files_with_ids(&self, id: &str) -> Vec<(String, String)> {
+        let files = self.find(id).map(|seen| seen.files()).unwrap_or_default();
+        files.into_iter().map(|file| (file.id, file.name)).collect()
+    }
+
     /// The mails of a change.
     fn tell(&mut self, before: &Event, after: &Event, body: &Value) {
         let (were, are) = (before.people(), after.people());
@@ -997,6 +1104,9 @@ impl Book {
         let allows = seen.event.properties["allowNewTimeProposals"] == true;
         if seen.event.is_mine() || (proposes && (!sends || !allows || answer == "accepted")) {
             return refused(400, "ErrorInvalidRequest");
+        }
+        if proposes {
+            self.proposed.push(body["proposedNewTime"].clone());
         }
         if sends {
             let organizer = &seen.event.properties["organizer"];
@@ -1277,14 +1387,10 @@ impl State {
 
     /// Puts a file on an event; gives it back when `event` is none.
     pub(super) fn add_event_file(&mut self, event: &str, file: FileOn) -> Option<FileOn> {
-        let stored = self
-            .book
-            .as_mut()
-            .and_then(|book| book.events.get_mut(event));
-        let Some(stored) = stored else {
+        let Some(files) = self.book.as_mut().and_then(|book| book.files_of(event)) else {
             return Some(file);
         };
-        stored.files.push(file);
+        files.push(file);
         None
     }
 
@@ -1432,6 +1538,10 @@ impl State {
             }
             ["events"] => {
                 let query: HashMap<String, String> = query.clone();
+                if !query.contains_key("$filter") {
+                    let seen = book.all_of(&calendar);
+                    return json((200, book.page(&seen, request, page, &base)));
+                }
                 let filter = query["$filter"].replace("''", "\u{1}");
                 let uid = filter
                     .strip_prefix("iCalUId eq '")
@@ -1458,8 +1568,8 @@ impl State {
                         let seen = book.between(span(), |of, _| of == *id);
                         json((200, book.page(&seen, request, page, &base)))
                     }
-                    ["attachments"] => json((200, files::list_json(&seen.event.files))),
-                    ["attachments", file, "$value"] => files::content(&seen.event.files, file),
+                    ["attachments"] => json((200, files::list_json(&seen.files()))),
+                    ["attachments", file, "$value"] => files::content(&seen.files(), file),
                     _ => gone(),
                 }
             }
@@ -1487,16 +1597,18 @@ impl State {
             ("PATCH", ["events", id]) => book.patch(id, body),
             ("DELETE", ["events", id]) => book.remove(id, ""),
             (_, ["events", id, "attachments", rest @ ..]) => {
-                let Some(event) = book.events.get_mut(*id) else {
+                if book.find(id).is_none() {
                     return refused(404, "ErrorItemNotFound");
-                };
+                }
                 match (method, rest) {
                     ("POST", []) => self.take_file(id, body),
                     ("POST", ["createUploadSession"]) => self.open_upload(id, body),
                     ("DELETE", [file]) => {
-                        let before = event.files.len();
-                        event.files.retain(|known| known.id != *file);
-                        if event.files.len() == before {
+                        let (_, day) = Book::split(id);
+                        let files = book.files_of(id).unwrap();
+                        let before = files.len();
+                        files.retain(|known| file_id(&known.id, day) != *file);
+                        if files.len() == before {
                             return refused(404, "ErrorItemNotFound");
                         }
                         (204, Value::Null)

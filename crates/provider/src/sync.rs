@@ -42,6 +42,13 @@ impl Roles {
         self.ids.get(folder).copied().unwrap_or(FolderRole::Regular)
     }
 
+    /// The folder with this role.
+    #[must_use]
+    pub fn folder(&self, role: FolderRole) -> Option<&ServerId> {
+        let mut all = self.ids.iter();
+        all.find(|(_, one)| **one == role).map(|(id, _)| id)
+    }
+
     /// Takes the roles from what is stored now: a folder that is gone frees its role for the one the server makes in its
     /// place.
     pub fn renew(&mut self, folders: &[Folder]) {

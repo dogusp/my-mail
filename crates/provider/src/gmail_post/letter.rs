@@ -6,7 +6,7 @@ use std::fmt;
 use bytes::Bytes;
 use my_mail_gmail::{Headers, Message};
 use my_mail_mime::{MessageView, Mime};
-use my_mail_model::{EmailAddress, InternetId, Subject, Timestamp};
+use my_mail_model::{EmailAddress, InternetId, Subject, Timestamp, address_key};
 
 use super::GmailPostError;
 
@@ -21,7 +21,7 @@ pub struct GmailLetter {
     people: People,
 }
 
-/// Everybody who gets a message, by field, in small letters.
+/// Everybody who gets a message, by field, as addresses are compared ([`address_key`]).
 #[derive(Clone, PartialEq, Eq)]
 struct People {
     to: BTreeSet<String>,
@@ -32,10 +32,7 @@ struct People {
 impl People {
     fn of(message: &MessageView<'_>) -> Self {
         let set = |all: my_mail_mime::Addresses| {
-            all.mailboxes
-                .iter()
-                .map(|one| one.address.as_str().to_lowercase())
-                .collect()
+            all.mailboxes.iter().map(|one| one.address.key()).collect()
         };
         Self {
             to: set(message.to()),
@@ -93,7 +90,7 @@ impl GmailLetter {
         };
         let meant: BTreeSet<String> = recipients
             .into_iter()
-            .map(|one| one.as_str().to_lowercase())
+            .map(|one| address_key(one.as_str()))
             .collect();
         let is_for_them = people.everybody() == meant.iter().map(String::as_str).collect();
         if !is_for_them || (is_encrypted(&message) && people.has_bcc_among_others()) {
@@ -147,6 +144,13 @@ fn is_encrypted(message: &MessageView<'_>) -> bool {
         .parameter("smime-type")
         .is_some_and(|smime| smime.eq_ignore_ascii_case("signed-data"));
     kind.eq_ignore_ascii_case("multipart/encrypted") || (is_smime && !is_signed_only)
+}
+
+/// The subject of a message as Gmail describes it.
+pub(super) fn subject_of(message: &Message) -> Subject {
+    Mime::read(message.headers.to_message_header())
+        .map(|mime| mime.message().subject())
+        .unwrap_or_default()
 }
 
 fn seconds(time: Timestamp) -> i64 {

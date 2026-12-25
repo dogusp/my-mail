@@ -2,13 +2,6 @@
 //!
 //! **There is none without a press**: it is made of one ([`Press`]) and of nothing else, only for a card that offers an
 //! answer, and only for the organiser the invitation names. Sending it belongs to the outbox, as for any other mail.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the outbox takes mails about meetings from the parcels' migration on, which is merged after this"
-    )
-)]
 
 use jiff::tz::TimeZone;
 use my_mail_compose::{Recipient, ThreadHeaders};

@@ -1,5 +1,5 @@
 //! `RepliesDay`: the month a day of the automatic replies is chosen in, a part of `Replies` (ARCHITECTURE
-//! §9.13). What it shows is worked out in `replies_day_view.rs`.
+//! §9.13), and one of the mail to be saved, a part of `MailSaving` (§9.16). What it shows is worked out in `replies_day_view.rs`.
 
 use core::pin::Pin;
 
@@ -8,9 +8,9 @@ use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::{Day, TimeZone, Timestamp, times};
 
 use super::hub;
+use super::mail_files;
 use super::replies::end_of;
-use super::replies_day_view::{DayView, Face};
-use super::replies_view::End;
+use super::replies_day_view::{Asked, DayView, Face};
 use super::search_dates_view::WEEKDAYS;
 use super::time_choices::cell;
 use super::values::{ToQt, list, show_face, text};
@@ -41,7 +41,7 @@ pub mod qobject {
         #[qproperty(bool, can_go_forward, READ, NOTIFY)]
         type RepliesDay = super::RepliesDayRust;
 
-        /// Starts with the day of an end: `from` or `until`.
+        /// Starts with the day of an end: `from` or `until` of the automatic replies, `first` or `last` of the mail to be saved.
         #[qinvokable]
         fn open(self: Pin<&mut RepliesDay>, end: &QString);
 
@@ -138,15 +138,27 @@ impl qobject::RepliesDay {
         });
     }
 
-    fn done(self: Pin<&mut Self>, (end, day): (End, Day)) {
-        hub::replies(move |replies| replies.change(|view| view.set_day(end, day)));
+    fn done(self: Pin<&mut Self>, (asked, day): (Asked, Day)) {
+        match asked {
+            Asked::Replies(end) => {
+                hub::replies(move |replies| replies.change(|view| view.set_day(end, day)));
+            }
+            Asked::Saving(end) => {
+                hub::mail_files(move |files| {
+                    files.change(|view| view.saving.set_day(end, Some(day)));
+                });
+            }
+        }
         self.finished();
     }
 
     fn open(self: Pin<&mut Self>, end: &QString) {
-        if let Some(end) = End::of(&end.to_string()) {
-            let day = end_of(end).and_then(|(day, _)| day);
-            self.change(|view| view.open(end, day, today()));
+        if let Some(asked) = Asked::of(&end.to_string()) {
+            let day = match asked {
+                Asked::Replies(end) => end_of(end).and_then(|(day, _)| day),
+                Asked::Saving(end) => mail_files::with(|view| view.saving.day(end)),
+            };
+            self.change(|view| view.open(asked, day, today()));
         }
     }
 

@@ -8,8 +8,13 @@ QtObject {
     property var works: []
     property var rows: []
     property var notice: ({ title: "", text: "", action: "", button: "" })
+    property var question: ({ title: "", text: "", act: "" })
     property string problem
     property string details
+    property var labels: []
+    property string labelsEmpty
+    property bool contactsOffered: false
+    property bool contactsShown: false
 
     signal wanted(string accountId)
 
@@ -46,14 +51,64 @@ QtObject {
         notice = { title: "Which folder is which?", action: "folders", button: "Look at them…",
                    text: "The server doesn't say. my-mail guessed for sent mail, drafts, deleted mail and junk, and nobody has looked at it yet." }
     }
+    // An app password at Gmail; `asks`: with a calendar and contacts of one's own beside it.
+    function appPassword(asks: bool) {
+        notice = { title: "Your own Google client adds the calendar, contacts and automatic replies.", action: "own-client",
+                   button: "Set it up…", text: "Your mail here stays as it is." }
+        question = asks ? { title: "Your other calendars leave my-mail", act: "Set it up anyway…",
+                            text: "This account's calendars and contacts come from dav.example.org. With your own Google client they come from Google. Nothing is deleted at dav.example.org, but my-mail doesn't show it in this account any more. 2 stars that are only on this computer go with them." }
+                        : { title: "", text: "", act: "" }
+    }
     function press(action: string) {
         record("press " + action)
+    }
+    function setContactsShown(shown: bool) {
+        record("setContactsShown " + shown)
+        contactsShown = shown
     }
     function rename(name: string) {
         record("rename " + name)
     }
     function check(action: string, checked: bool) {
         record("check " + action + " " + checked)
+    }
+    // Gmail, by one's own client.
+    function gmail() {
+        title = "Personal"
+        line = "alex@example.net · Gmail"
+        rows = [row("name", "Your name", "What others see as the sender.", { control: "text", button: "", value: "Alex Morgan" }),
+                row("sign-in", "Sign-in", "With your own Google client"),
+                row("labels", "Labels in the folder list", "4 labels, 3 shown", { button: "Choose…" })]
+        findLabels("")
+    }
+    property var allLabels: [["Family", 0, "green", true], ["Receipts", 0, "orange", true], ["Travel", 0, "blue", true],
+                             ["Travel/Norway", 1, "", false]]
+    property string labelQuery
+    function findLabels(text: string) {
+        record("findLabels " + text)
+        labelQuery = text
+        labels = allLabels.filter(([name]) => name.toLowerCase().includes(text.toLowerCase()))
+                          .map(([name, depth, colour, isShown]) => ({
+                              name: text.length > 0 ? name : name.split("/").pop(), depth: text.length > 0 ? 0 : depth,
+                              label: true, colour: colour, shown: isShown, marks: "", spokenName: name }))
+        labelsEmpty = labels.length === 0 ? "No label matches “" + text + "”." : ""
+    }
+    function toggleLabel(row: int) {
+        record("toggleLabel " + row)
+        const name = labels[row].spokenName
+        allLabels = allLabels.map(one => one[0] === name ? [one[0], one[1], one[2], !one[3]] : one)
+        const query = labelQuery
+        const before = calls
+        findLabels(query)
+        calls = before
+    }
+    function showLabels(shown: bool) {
+        record("showLabels " + shown)
+        const listed = labels.map(one => one.spokenName)
+        allLabels = allLabels.map(one => listed.includes(one[0]) ? [one[0], one[1], one[2], shown] : one)
+        const before = calls
+        findLabels(labelQuery)
+        calls = before
     }
     function close() {
         record("close")

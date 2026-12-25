@@ -1,13 +1,17 @@
 //! Settings, automatic replies and mail links end to end, on a desk of its own ([`desk`]) with the
 //! keyboard only: what is changed is there after a restart, automatic replies reach the fake
-//! Microsoft Graph, and a `mailto:` link is never lost, whether my-mail runs, starts, or has no account.
+//! Microsoft Graph, rules are made and changed there ([`rules`]), and a `mailto:` link is never lost, whether my-mail runs,
+//! starts, or has no account.
 
 // The desk is a Linux desktop of its own: D-Bus, X11 or Wayland, and a Secret Service.
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 mod desk;
+#[path = "settings/rules.rs"]
+mod rules;
 
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -138,7 +142,7 @@ fn automatic_replies_are_turned_on_and_off() {
     mailbox_has(&desk, "disabled");
     let mut app = desk.app();
     first_sign_in(&desk, &mut app);
-    open_settings(&mut app, 4, "Automatic replies");
+    open_settings(&mut app, 7, "Automatic replies");
     app.expect("automatic replies shown state=\"form\" mode=0");
     tab_to(&mut app, "replyMode");
     app.press(&[keysym::DOWN]);
@@ -155,7 +159,7 @@ fn automatic_replies_are_turned_on_and_off() {
     // The reminder is over the list at the next start, until they are off.
     let mut app = desk.app();
     app.expect("reminders shown main_window=true replies=true");
-    open_settings(&mut app, 4, "Automatic replies");
+    open_settings(&mut app, 7, "Automatic replies");
     app.expect("automatic replies shown state=\"form\" mode=1");
     mailbox_has(&desk, "disabled");
     tab_to(&mut app, "replyMode");
@@ -163,6 +167,132 @@ fn automatic_replies_are_turned_on_and_off() {
     app.press(&[keysym::UP]);
     app.expect("reminders shown main_window=true replies=false");
     assert_eq!(told(&desk), ["alwaysEnabled", "disabled"]);
+    end(app);
+}
+
+/// A key of one's own, from making it to letting it go (DESIGN §3.41), with the real helper: its backup is a file that only
+/// the user can read, the key is there after a restart, and removing it asks first.
+#[test]
+fn a_key_is_made_and_backed_up_and_is_there_after_a_restart() {
+    const PASSPHRASE: &str = "marble-otter-canyon-violin";
+    if desk::helper().is_none() {
+        return;
+    }
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let folder = desk::new_folder();
+    std::fs::create_dir_all(&folder).unwrap();
+    let backup = folder.join("key.asc");
+    desk.choices.lock().unwrap().push(backup.clone());
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    open_settings(&mut app, 6, "Encryption");
+    tab_to(&mut app, "encryptionAct");
+    app.press(&[keysym::RETURN]);
+    // What encryption can't do comes once, before the first key.
+    app.focus("keyContinue");
+    app.press(&[keysym::RETURN]);
+    app.focus("keyWays");
+    app.press(&[keysym::RETURN]);
+    app.focus("fieldInput");
+    app.type_text(PASSPHRASE);
+    app.press(&[keysym::RETURN]);
+    app.focus("fieldInput");
+    app.type_text(PASSPHRASE);
+    app.press(&[keysym::RETURN]);
+    app.focus("keyDone");
+    let saved = std::fs::read_to_string(&backup).unwrap();
+    assert!(saved.starts_with("-----BEGIN PGP PRIVATE KEY BLOCK-----"));
+    let mode = std::fs::metadata(&backup).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "nobody else reads it");
+    app.press(&[keysym::RETURN]);
+    app.focus("encryptionAct");
+    app.drain();
+    assert!(!app.seen.iter().any(|line| line.contains(PASSPHRASE)));
+    app.quit();
+
+    let mut app = desk.app();
+    app.expect("screen shown screen=\"accounts\"");
+    app.focus("messageList");
+    open_settings(&mut app, 6, "Encryption");
+    tab_to(&mut app, "encryptionAct");
+    app.press(&[keysym::RETURN]);
+    app.focus("keyClose");
+    tab_to(&mut app, "keyRemove");
+    app.press(&[keysym::RETURN]);
+    // Keeping it is what Enter does.
+    app.focus("keyKeep");
+    tab_to(&mut app, "keyRemoveNow");
+    app.press(&[keysym::RETURN]);
+    app.focus("encryptionAct");
+    // There is none any more, so the next one is a first key again.
+    app.press(&[keysym::RETURN]);
+    app.focus("keyContinue");
+    app.press(&[keysym::ESCAPE]);
+    app.focus("encryptionAct");
+    end(app);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Somebody else's key (DESIGN §3.41), with the real helper: it comes from a file, is compared, is there after a restart, and
+/// goes again.
+#[test]
+fn somebodys_key_is_brought_in_and_compared() {
+    if !Path::new(env!("CARGO_BIN_EXE_my-mail"))
+        .with_file_name("my-mail-seal")
+        .exists()
+    {
+        let missing =
+            "my-mail-seal isn't beside my-mail (packaging/openssl/helper.sh system build)";
+        assert!(std::env::var_os("CI").is_none(), "{missing}");
+        eprintln!("skipped: {missing}");
+        return;
+    }
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/paul-key.asc");
+    desk.choices.lock().unwrap().push(file);
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    let open_people = |app: &mut App| {
+        open_settings(app, 6, "Encryption");
+        tab_to(app, "peopleKeys");
+        app.press(&[keysym::RETURN]);
+        app.focus("settingsBack");
+    };
+    open_people(&mut app);
+    tab_to(&mut app, "peopleAdd");
+    app.press(&[keysym::RETURN]);
+    tab_to(&mut app, "peopleList");
+    app.press(&[keysym::RETURN]);
+    app.focus("settingsBack");
+    tab_to(&mut app, "personKeyAct");
+    app.press(&[keysym::RETURN]);
+    app.focus_and_rest("keyMatch");
+    app.press(&[keysym::RETURN]);
+    app.focus("personKeyAct");
+    // Compared, its button shows it and asks nothing.
+    app.press(&[keysym::RETURN]);
+    app.focus("keyClose");
+    app.press(&[keysym::ESCAPE]);
+    app.focus("personKeyAct");
+    app.drain();
+    assert!(!app.seen.iter().any(|line| line.contains("paul@")));
+    app.quit();
+
+    let mut app = desk.app();
+    app.expect("screen shown screen=\"accounts\"");
+    app.focus("messageList");
+    open_people(&mut app);
+    tab_to(&mut app, "peopleList");
+    app.press(&[keysym::RETURN]);
+    app.focus("settingsBack");
+    tab_to(&mut app, "personRemove");
+    app.press(&[keysym::RETURN]);
+    // Nobody is left, so the keyboard is on what brings somebody in.
+    app.focus("peopleAdd");
     end(app);
 }
 
@@ -195,6 +325,57 @@ fn a_mail_link_opens_a_writing_window_from_a_start_and_from_a_second_one() {
         assert!(!second.contains("example.com"), "the link is in the log");
         app.expect(comes);
     }
+    end(app);
+}
+
+#[test]
+fn a_message_that_is_a_file_has_a_window_from_a_start_and_from_a_second_one() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("offer 2014.eml");
+    std::fs::write(
+        &file,
+        "From: Ada <ada@example.com>\r\nTo: alex@example.com\r\nSubject: Offer\r\n\r\nHello\r\n",
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    let mut app = desk.app();
+    first_sign_in(&desk, &mut app);
+    app.quit();
+
+    let mut app = desk.app_with(&[file]);
+    app.expect("message windows windows=1");
+    // The window has the keyboard, and in it the message.
+    app.expect_each(&["focus moved item=readingScroller", "body=\"text\""]);
+    assert!(
+        !app.seen
+            .iter()
+            .any(|line| line.contains("reminders shown main_window=true")),
+        "the main window was not asked for"
+    );
+    // Its answer is written in it, from the account.
+    app.keys.as_ref().unwrap().take_keyboard();
+    // Its commands follow a moment after the window came to the front, and nothing shows when.
+    desk.wait_until("the reply command runs", |desk| {
+        app.press(&[keysym::CONTROL, key(b'r')]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let log = std::fs::read_to_string(desk.folder.join("app.log")).unwrap_or_default();
+        log.contains("command command=\"reply\"")
+    });
+    app.focus("bodyArea");
+    // Started once more, the running one gets the file, and says in its main window what is no message.
+    let other = folder.path().join("other.eml");
+    std::fs::copy(file, &other).unwrap();
+    let second = second_start(&desk, &[other.to_str().unwrap()]);
+    assert!(second.contains("my-mail is running already"), "{second}");
+    assert!(!second.contains("other"), "the file is in the log");
+    app.expect("message windows windows=2");
+    let wrong = folder.path().join("no-message.eml");
+    std::fs::write(&wrong, [0_u8, 159, 146, 150]).unwrap();
+    second_start(&desk, &[wrong.to_str().unwrap()]);
+    app.expect("reminders shown main_window=true");
     end(app);
 }
 

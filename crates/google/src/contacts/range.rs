@@ -42,13 +42,30 @@ pub struct ContactRound {
     pub cursor: Cursor,
 }
 
-/// Everything that is read of a person: the fields of the card, and what is needed to change them.
+/// What a contact can have beside the card. `fileAs`, too, but `fileAses` is no value of `personFields`: asked for it, Google
+/// refuses everything.
+pub(super) const NOT_SHOWN: [&str; 10] = [
+    "calendarUrls",
+    "externalIds",
+    "genders",
+    "interests",
+    "locales",
+    "locations",
+    "miscKeywords",
+    "occupations",
+    "sipAddresses",
+    "skills",
+];
+
+/// Everything that is read of a person: the fields of the card, what is needed to change them, and what a contact has beside it.
 pub(super) fn fields() -> String {
     let mut fields: Vec<&str> = ContactField::ALL
         .iter()
         .map(|field| field.google_name())
         .collect();
     fields.extend(["metadata", "memberships", "clientData"]);
+    // To name them where a contact is written into a file.
+    fields.extend(NOT_SHOWN);
     fields.join(",")
 }
 
@@ -165,5 +182,23 @@ fn expired(error: GoogleError, has_cursor: bool) -> GoogleError {
             error: answer.clone(),
         },
         _ => error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_a_contact_can_have_is_asked_for_once() {
+        let asked = fields();
+        let asked: Vec<&str> = asked.split(',').collect();
+        for name in ["names", "memberships", "sipAddresses", "calendarUrls"] {
+            assert!(asked.contains(&name), "{name}");
+        }
+        let once: std::collections::HashSet<_> = asked.iter().collect();
+        assert_eq!(once.len(), asked.len());
+        // Google has no such value, and one it does not know makes it refuse the whole question.
+        assert!(!asked.contains(&"fileAses"));
     }
 }

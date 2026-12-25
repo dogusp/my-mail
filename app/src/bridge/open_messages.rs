@@ -12,6 +12,7 @@ use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::writing::ComposeId;
 use my_mail_core::{Command, MessageId, ReadingCommand, SettingChange, WindowSize};
 
+use super::acting::{self, OpenFile};
 use super::compose::run;
 use super::hub;
 use super::open_messages_view::{OpenView, Opened, Window, name};
@@ -190,6 +191,17 @@ impl cxx_qt::Initialize for qobject::OpenMessages {
 }
 
 impl qobject::OpenMessages {
+    /// The same for a message that is a file.
+    pub(crate) fn open_file(self: Pin<&mut Self>, file: OpenFile) {
+        let message = file.message;
+        acting::with(|acting| {
+            if !acting.files.contains(&file) {
+                acting.files.push(file);
+            }
+        });
+        self.open_message(message);
+    }
+
     /// Opens a window for a message, or brings the one it has to the front.
     pub(crate) fn open_message(mut self: Pin<&mut Self>, message: MessageId) {
         match self.as_mut().rust_mut().view.open(message) {
@@ -197,7 +209,13 @@ impl qobject::OpenMessages {
                 self.raise_requested(QString::from(&name(message)));
             }
             Opened::New(Window { message, pane }) => {
-                let reading = window_reading(pane, message);
+                let file = acting::with(|acting| {
+                    let mut files = acting.files.iter();
+                    files
+                        .find(|file| file.message == message)
+                        .map(|file| file.name.clone())
+                });
+                let reading = window_reading(pane, message, file);
                 self.as_mut().rust_mut().readings.push((message, reading));
                 self.windows_changed();
             }
@@ -209,6 +227,7 @@ impl qobject::OpenMessages {
         let Some((_, window)) = self.as_mut().rust_mut().view.close(message) else {
             return;
         };
+        acting::with(|acting| acting.files.retain(|file| file.message != message));
         self.windows_changed();
         hub::set_front(self.view.front());
         send(Command::Reading(ReadingCommand::CloseWindow {

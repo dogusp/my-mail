@@ -1,7 +1,7 @@
 //! What is asked of Microsoft by itself: one event, others' busy times, reminders.
 
 use my_mail_graph::{AccessTokens, EventId, GraphError, TimeSpan};
-use my_mail_model::{EmailAddress, EventNews, RemoteId, Timestamp};
+use my_mail_model::{EmailAddress, EventNews, OccurrenceKey, RemoteId, Timestamp};
 
 use super::{BUSY, Microsoft, place, show_as, stored};
 use crate::calendar::busy::BusyTime;
@@ -93,6 +93,17 @@ impl<M: AccessTokens> Microsoft<M> {
             unreadable: found.unreadable + count - all.len(),
             all,
         })
+    }
+
+    pub(in crate::calendar) async fn occurrence_id(
+        &self,
+        calendar: &RemoteId,
+        series: &RemoteId,
+        key: OccurrenceKey,
+    ) -> Result<Option<RemoteId>, CalendarError> {
+        let series = EventId::from_stored(series.as_str()).ok_or(NO_EVENT)?;
+        let found = self.occurrence_of(&place(calendar)?, &series, key).await?;
+        Ok(found.and_then(|one| remote_id(one.event.id.as_str())))
     }
 
     /// Reminds of an event at `again`, or not any more.

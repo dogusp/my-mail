@@ -12,7 +12,7 @@ use crate::accounts::tests::support::FakeVault;
 use crate::keys::entries::Entries;
 use crate::keys::locksmith::{Helper, Locksmith};
 use crate::keys::own::{Came, Keys, NotDone, addresses};
-use crate::keys::workshop::{Fault, KeyFacts, Workshop as _};
+use crate::keys::workshop::{Fault, Found, KeyFacts, Workshop as _};
 
 fn helper() -> Helper {
     Helper::at(env!(
@@ -67,4 +67,75 @@ async fn a_helper_that_is_not_there_is_said_so() {
     let made = missing.make("Alex", ME, &words, SystemTime::now()).await;
     assert!(matches!(made, Err(Fault::NotHere(_))));
     assert!(matches!(missing.probe().await, Err(Fault::NotHere(_))));
+}
+
+/// What a file has is read by the real helper: a public key of OpenPGP for its address only, and a private one not at all.
+#[tokio::test]
+async fn public_keys_are_read_out_of_a_file() {
+    let (work, now) = (helper(), SystemTime::now());
+    let words = secret(WORDS);
+    let made = work.make("Alex", ME, &words, now).await.unwrap();
+    let public = &made.form.public;
+    let found = work.read_public(public, ME, now).await.unwrap();
+    assert_eq!(found.offers.len(), 1);
+    assert_eq!(found.offers[0].key, made.key);
+    assert_eq!(found.offers[0].over, None);
+    let kind = made.key.kind();
+    let merged = work.merged(kind, public, &found.offers[0].public).unwrap();
+    let again = work.read_public(&merged, ME, now).await.unwrap();
+    assert_eq!(again.offers[0].key, made.key);
+    let other = work.read_public(public, "sam@example.org", now).await;
+    assert_eq!(other.unwrap(), Found::default());
+    let bad = work.read_public(b"nothing", ME, now).await;
+    assert!(matches!(bad, Err(Fault::BadFile)));
+}
+
+/// The page of others' keys: whose keys a file has, and what each says, with nothing asked outside.
+#[tokio::test]
+async fn whose_keys_a_file_has_is_read() {
+    let (work, now) = (helper(), SystemTime::now());
+    let words = secret(WORDS);
+    let mara = "mara@example.org";
+    let one = work
+        .make("Alex", ME, &words, now)
+        .await
+        .unwrap()
+        .form
+        .public;
+    let two = work
+        .make("Mara Vogel", mara, &words, now)
+        .await
+        .unwrap()
+        .form
+        .public;
+    let both = [&*one, &*two].concat();
+    let whose = work.whose(&both, now).await.unwrap();
+    let mut wanted = addresses([ME, mara]);
+    wanted.sort();
+    assert_eq!(whose.people, wanted);
+    assert!(whose.authorities.is_empty() && !whose.are_certificates);
+    let keys = [
+        (KeyKind::OpenPgp, &*one),
+        (KeyKind::OpenPgp, b"no".as_slice()),
+        (KeyKind::OpenPgp, &*two),
+    ];
+    let facts = work.look_at_all(&keys, now).await.unwrap();
+    assert!(facts[1].is_none());
+    let names = |at: usize| facts[at].as_ref().unwrap().names.clone();
+    assert_eq!(names(0)[0].0.as_str(), "Alex");
+    assert_eq!(
+        (names(2)[0].0.as_str(), names(2)[0].1.as_str()),
+        ("Mara Vogel", mara)
+    );
+    assert_eq!(facts[2].as_ref().unwrap().over, None);
+    assert!(matches!(
+        work.whose(b"nothing", now).await,
+        Err(Fault::BadFile)
+    ));
+    let file = work.public_file(KeyKind::OpenPgp, &two).unwrap();
+    assert!(file.starts_with(b"-----BEGIN PGP PUBLIC KEY BLOCK-----"));
+    assert_eq!(
+        work.whose(&file, now).await.unwrap().people,
+        addresses([mara])
+    );
 }

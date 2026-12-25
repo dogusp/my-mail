@@ -53,4 +53,5 @@ version in `Cargo.toml` and check every pattern below against **the book of that
 - Every QML stand-in in `app/qml/tests/mock/` has exactly the real object's members;
   `tests/qml.rs` fails otherwise.
 - Rust strings cross as `QString`, ids as plain integers or strings, never pointers.
-- A bridge change needs the app to be run once, and the QML that uses it exercised.
+- A bridge change names what of it has to be seen in the running app; that happens in the one build ("Write first, build once"
+  in `CLAUDE.md`).

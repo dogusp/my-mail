@@ -60,7 +60,7 @@ impl Bench {
         let page = MessagePage {
             changes: vec![MessageChange::UpsertNamed(
                 message,
-                Some(internet(internet_id)),
+                Some(internet(internet_id)).into(),
             )],
             cursor: DeltaCursor::Done("link".parse().unwrap()),
         };
@@ -70,7 +70,7 @@ impl Bench {
     /// A page of `folder` has all of `message`.
     fn whole(&mut self, folder: FolderId, message: RemoteMessage, name: Option<InternetId>) {
         let page = MessagePage {
-            changes: vec![MessageChange::UpsertNamed(message, name)],
+            changes: vec![MessageChange::UpsertNamed(message, name.into())],
             cursor: DeltaCursor::Done("link".parse().unwrap()),
         };
         messages::apply(&mut self.connection, path(), folder, page, NOW).unwrap();
@@ -136,7 +136,7 @@ const RENAMED: [(&str, &str); 11] = [
 ];
 
 /// Those that hold the id of something else.
-const OTHERS: [(&str, &str); 15] = [
+const OTHERS: [(&str, &str); 18] = [
     // An adapter's note of where a message was when its move began: it is about that place, so it stays as it was written.
     ("message_shadows", "begun"),
     ("agenda_events", "series_id"),
@@ -158,11 +158,15 @@ const OTHERS: [(&str, &str); 15] = [
     ("message_attachments", "server_id"),
     ("folders", "server_id"),
     ("folders", "parent_server_id"),
+    // Folders, and a message as the server named it when it came in: it is looked for by its number and bytes too.
+    ("imports", "target_folder"),
+    ("import_folders", "server_id"),
+    ("import_items", "remote_id"),
 ];
 
 /// Every other column that can hold a text, but `account_id`: no server's id is in it. The steps and changes, which hold JSON, name folders
 /// and messages by our own numbers.
-const NO_IDS: [&str; 231] = [
+const NO_IDS: [&str; 312] = [
     // Calendars: their ids are of the calendar's own server, and none of them names a mail, a folder or a conversation.
     "calendar_windows.cursor",
     "calendar_windows.rules",
@@ -172,6 +176,7 @@ const NO_IDS: [&str; 231] = [
     "change_kept.file",
     "change_kept.text",
     "event_drafts.fields",
+    "event_files.stored",
     "event_left_out.key",
     "event_left_out.series",
     "event_texts.description",
@@ -197,6 +202,16 @@ const NO_IDS: [&str; 231] = [
     "item_changes.problem",
     "item_changes.state",
     "item_notices.what",
+    "meeting_replies.about",
+    "meeting_replies.occurrence",
+    "meeting_replies.uid",
+    "meeting_takes.about",
+    "meeting_takes.fields",
+    "meeting_takes.key",
+    "meeting_takes.meeting",
+    "meeting_takes.occurrence",
+    "meeting_takes.state",
+    "meeting_takes.uid",
     "meetings_by_mail.delegates",
     "meetings_by_mail.series",
     "meetings_by_mail.uid",
@@ -222,6 +237,8 @@ const NO_IDS: [&str; 231] = [
     "contact_places.cursor",
     "contact_places.record",
     "contact_places.remote_id",
+    "group_members_sought.now_id",
+    "group_members_sought.remote_id",
     "contact_texts.kept",
     "contact_texts.kept_file",
     "contact_texts.print",
@@ -289,13 +306,19 @@ const NO_IDS: [&str; 231] = [
     "automatic_replies.unsaved",
     "categories.name",
     "categories.name_key",
+    // A key's fingerprint, and the number of a part inside the message.
+    "chosen_keys.key_name",
+    "chosen_keys.part",
     "confirmed_folders.role",
     "contents.hash",
     "draft_answers.internet_id",
     "draft_answers.refs",
+    "draft_copies.files",
     "draft_copies.internet_id",
+    "draft_copies.remote",
     "draft_copies.state",
     "draft_files.content_id",
+    "draft_files.hidden",
     "draft_files.media_type",
     "draft_files.name",
     "draft_files.origin_account",
@@ -303,10 +326,26 @@ const NO_IDS: [&str; 231] = [
     "draft_files.stored",
     "drafts.body",
     "drafts.meeting",
+    "drafts.protection",
     "drafts.purpose",
+    // The text, encrypted.
+    "drafts.sealed",
     "drafts.seen",
     "drafts.server_key",
     "drafts.written",
+    "export_files.name",
+    "export_items.problem",
+    "export_items.state",
+    "export_losses.name",
+    "export_losses.title",
+    "export_losses.what",
+    "export_shelves.name",
+    "export_shelves.problem",
+    "export_shelves.state",
+    "exports.kind",
+    "exports.place",
+    "exports.reason",
+    "exports.state",
     "folder_changes.server_name",
     "folder_changes.way",
     "folder_list_sync.cursor",
@@ -320,7 +359,43 @@ const NO_IDS: [&str; 231] = [
     "folders.address",
     "folders.name",
     "folders.role",
+    "import_folders.name",
+    "import_folders.path",
+    "import_folders.role",
+    "import_folders.server_path",
+    "import_folders.state",
+    "import_items.message_id",
+    "import_items.put_labels",
+    "import_items.sha256",
+    "import_items.state",
+    "import_losses.name",
+    "import_losses.what",
+    "import_there.message_id",
+    // Those of events and contacts, their calendars and address books are none of messages.
+    "import_calls.does",
+    "import_calls.kind",
+    "import_losses.title",
+    "import_made.kept",
+    "import_made.kept_file",
+    "import_made.remote_id",
+    "import_made.state",
+    "import_made.version",
+    "import_shelves.kind",
+    "import_shelves.name",
+    "import_targets.kind",
+    "import_targets.name",
+    "import_targets.place",
+    "import_targets.remote_id",
+    "import_targets.state",
+    "import_things.state",
+    "imports.kind",
+    "imports.name",
+    "imports.new_name",
+    "imports.reason",
+    "imports.record",
+    "imports.state",
     "loose_contents.hash",
+    "labels.name_key",
     "mailbox_sync.cursor",
     "mailbox_sync.cursor_kind",
     "meeting_answers.comment",
@@ -337,10 +412,15 @@ const NO_IDS: [&str; 231] = [
     "message_categories.name",
     "message_categories.name_key",
     "message_changes.value",
+    // An adapter's note, which it reads for the message that has the id now.
+    "message_deletions.begun",
     "message_deletions.internet_id",
     "message_deletions.was_way",
     "message_deletions.way",
+    "message_refs.refs",
     "message_shadows.categories",
+    // The hash of a content.
+    "message_sources.content",
     "message_sync.cursor",
     "message_sync.cursor_kind",
     "messages.conversation_id",
@@ -353,6 +433,12 @@ const NO_IDS: [&str; 231] = [
     "messages.sender_name",
     "messages.subject",
     "messages.subject_key",
+    "opened_messages.key_name",
+    "opened_messages.subject",
+    "opened_messages.subject_key",
+    "opened_text_rule.state",
+    "opened_texts.key_name",
+    "opened_texts.text",
     "outbox.agreed_account",
     "outbox.agreed_files",
     "outbox.agreed_protection",
@@ -375,6 +461,7 @@ const NO_IDS: [&str; 231] = [
     "parcels.state",
     "picture_senders.address_key",
     "picture_senders.name",
+    "recent_event_searches.text",
     "recent_searches.text",
     "recipients.address",
     "recipients.address_key",
@@ -401,6 +488,10 @@ const NO_IDS: [&str; 231] = [
     "step_changes.failed",
     "step_changes.was",
     "step_changes.seen_way",
+    // The ids messages carry themselves.
+    "thread_ids.conversation_id",
+    "thread_ids.internet_id",
+    "work_times.zone",
 ];
 
 #[test]
@@ -593,6 +684,35 @@ fn an_earlier_word_that_still_waits_gives_way_to_a_later_one_that_was_done() {
     let shown = bench.shown(ours);
     assert_eq!(shown.folder, Some(inbox.raw()));
     assert_eq!(shown.categories, ["Blue"]);
+}
+
+/// One row was snoozed, the other moved, and the first snoozed again: the last word is that it sleeps, whichever of the two it was.
+#[test]
+fn a_mail_that_was_snoozed_again_sleeps_when_its_rows_become_one() {
+    let later = |by: i64| Timestamp::from_unix_millis(NOW.unix_millis() + by);
+    for is_old_snoozed in [false, true] {
+        let mut bench = Bench::new();
+        let (inbox, work, trash) = (bench.inbox, bench.work, bench.trash);
+        let old = bench.named(if is_old_snoozed { inbox } else { work }, "old");
+        let new = bench.named(if is_old_snoozed { work } else { inbox }, "new");
+        let (snoozed, moved) = if is_old_snoozed {
+            (old, new)
+        } else {
+            (new, old)
+        };
+        bench.act(snoozed, &MailAction::Snooze(later(1000)));
+        bench.act(moved, &MailAction::MoveTo(trash));
+        bench.act(snoozed, &MailAction::Snooze(later(2000)));
+        bench.rename("old", "new");
+        assert_eq!(bench.number("old"), None);
+        let number = bench.number("new").unwrap();
+        let until = bench.db(|db| snooze::time_of(db, number));
+        assert_eq!(
+            until,
+            Some(later(2000)),
+            "the old one was snoozed: {is_old_snoozed}"
+        );
+    }
 }
 
 /// One step changed both rows, which were selected together.
@@ -1162,7 +1282,7 @@ fn a_snooze_waits_for_a_mail_the_server_fails_to_give() {
         messages::restart_sync(&mut bench.connection, path(), folder).unwrap();
         let named = |server_id: &str, name: Option<&str>, received_at: i64| {
             let message = remote_message(server_id, received_at);
-            MessageChange::UpsertNamed(message, name.map(internet))
+            MessageChange::UpsertNamed(message, name.map(internet).into())
         };
         let missing = |server_id: &str| MessageChange::Missing {
             server_id: id(server_id),
@@ -1266,7 +1386,7 @@ fn a_snooze_outlives_a_numbering_in_which_its_mail_is_not_found() {
         ];
         let changes = names.map(|(server_id, name, received_at)| {
             let message = remote_message(server_id, received_at);
-            MessageChange::UpsertNamed(message, name.map(internet))
+            MessageChange::UpsertNamed(message, name.map(internet).into())
         });
         let page = MessagePage {
             changes: changes.into(),
@@ -1494,7 +1614,10 @@ async fn the_store_hands_out_what_it_keeps() {
         .await
         .unwrap();
     let named = |server_id: &str, internet_id: Option<&str>| {
-        MessageChange::UpsertNamed(remote_message(server_id, 1), internet_id.map(internet))
+        MessageChange::UpsertNamed(
+            remote_message(server_id, 1),
+            internet_id.map(internet).into(),
+        )
     };
     let page = MessagePage {
         changes: vec![named("in.1.1", Some("a@x")), named("in.1.2", None)],

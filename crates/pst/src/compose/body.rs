@@ -36,6 +36,8 @@ pub(super) struct Text {
     pub(super) html: Option<String>,
     pub(super) plain: String,
     pub(super) body: Body,
+    /// Rich text that looks like more than plain text.
+    pub(super) has_look: bool,
     /// Texts that go as files.
     pub(super) files: Vec<Part>,
 }
@@ -100,12 +102,13 @@ impl<R: Read + Seek> Composer<'_, R> {
             match read.kind {
                 rtf::Kind::Html => {
                     text.body = Body::HtmlInRichText;
-                    text.html = Some(read.text);
+                    text.html = Some(read.content);
                 }
-                rtf::Kind::Plain => own = Some(read.text),
+                rtf::Kind::Plain => own = Some(read.content),
                 rtf::Kind::Rich => {
                     text.body = Body::RichText;
-                    own = Some(read.text);
+                    text.has_look = read.has_look;
+                    own = Some(read.content);
                     text.files.push(Part {
                         name: SafeFileName::new("message.rtf"),
                         media_type: MediaType::of_file_name("message.rtf"),
@@ -231,7 +234,7 @@ impl<R: Read + Seek> Composer<'_, R> {
             return Ok(Form::Lost);
         };
         if damage.is_some() {
-            if text.text.trim().is_empty() {
+            if text.content.trim().is_empty() {
                 return Ok(Form::Lost);
             }
             self.lose(LossKind::Text, None);

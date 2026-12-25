@@ -9,6 +9,7 @@
 use std::fmt;
 
 use my_mail_ical::{Chat, Email, Label, Name, Page, PartialDate, Phone, PostalAddress};
+use my_mail_model::address_key;
 use serde_json::{Map, Value, json};
 
 use crate::text::{MAX_LINE, MAX_TEXT, line, many_lines, one_line};
@@ -85,7 +86,8 @@ fn plain(entry: &Value) -> Map<String, Value> {
     entry
 }
 
-fn own_entries(raw: Option<&Value>) -> Vec<&Value> {
+/// The entries of a field that are the contact's own.
+pub(super) fn own_entries(raw: Option<&Value>) -> Vec<&Value> {
     let entries = raw.and_then(Value::as_array).into_iter().flatten();
     entries.filter(|entry| is_own(entry)).collect()
 }
@@ -182,7 +184,7 @@ impl Entry for Email {
     }
 
     fn key(&self) -> String {
-        one_line(&self.address, MAX_LINE).to_lowercase()
+        address_key(&one_line(&self.address, MAX_LINE))
     }
 }
 
@@ -982,6 +984,15 @@ mod tests {
             value(&card, ContactField::Emails, &person)[0]["type"],
             "other"
         );
+        // The same address in another way is the same entry, with what my-mail doesn't know of it.
+        let mut there = person.clone();
+        there["emailAddresses"][0]["value"] = json!("lena@m\u{fc}nchen.example");
+        let mut again = read(&there);
+        again.emails.swap(0, 1);
+        again.emails[1].address = "Lena@xn--mnchen-3ya.example".to_owned();
+        let sent = value(&again, ContactField::Emails, &there);
+        assert_eq!(sent[1]["value"], "Lena@xn--mnchen-3ya.example");
+        assert_eq!(sent[1]["metadata"]["sourcePrimary"], true);
         card.name.given = "Helena".to_owned();
         assert_eq!(
             value(&card, ContactField::Name, &person),

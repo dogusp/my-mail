@@ -5,11 +5,14 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use my_mail_core::calendar::{
-    ClockChange, ListedCalendar, Meaning, NowLine, Row, Saving, Shape, ShownDay, Title, View, Wall,
+    ClockChange, ListedCalendar, Meaning, MissingMeetings, NowLine, Row, Saving, Shape, ShownDay,
+    Title, View, Wall,
 };
 use my_mail_core::{AccountId, CalendarId, Day, EventPhase, OccurrenceTime, Timestamp};
 
 use super::agenda_text::{self, overlaps};
+use super::calendar_change_text::{quoted, short_day};
+use super::reading_text::clean;
 use super::when::Calendar;
 
 /// What the words need beside the event.
@@ -32,6 +35,14 @@ impl Names {
             .iter()
             .map(|calendar| (calendar.id, calendar.name.clone()))
             .collect();
+    }
+
+    /// "Work · Calendar".
+    pub(crate) fn of_calendar(&self, account: AccountId, name: &str) -> String {
+        match self.accounts.get(&account) {
+            Some(account) => format!("{account} · {name}"),
+            None => name.to_owned(),
+        }
     }
 
     /// "Work, Calendar."
@@ -109,6 +120,7 @@ pub(crate) fn signs(row: &Row) -> String {
         ("offline", row.saving == Saving::Waiting),
         // What the user has to answer first isn't saved either.
         ("error", matches!(row.saving, Saving::Failed | Saving::Asks)),
+        ("warning", row.is_untold),
     ];
     let shown: Vec<&str> = signs
         .into_iter()
@@ -164,13 +176,67 @@ pub(crate) fn title(
     }
 }
 
-/// What is said where nothing is planned; empty where the view has no sentence for it. Making an event isn't offered by the core yet,
-/// so the sentence doesn't speak of it.
-pub(crate) const fn nothing(view: View) -> &'static str {
+/// What is said where nothing is planned; empty where the view has no sentence for it. `can_add`: a click or `Enter` begins an event there.
+pub(crate) const fn nothing(view: View, can_add: bool) -> &'static str {
+    match (view, can_add) {
+        (View::WorkWeek | View::Week, true) => {
+            "Nothing this week. Click a time to add something, or press Enter there."
+        }
+        (View::WorkWeek | View::Week, false) => "Nothing this week.",
+        (View::Month, true) => {
+            "Nothing this month. Click a day to add something, or press Enter there."
+        }
+        (View::Month, false) => "Nothing this month.",
+        (View::Day | View::Agenda, _) => "",
+    }
+}
+
+/// The same for the status bar.
+pub(crate) const fn nothing_brief(view: View) -> &'static str {
     match view {
-        View::WorkWeek | View::Week => "Nothing this week.",
-        View::Month => "Nothing this month.",
+        View::WorkWeek | View::Week => "Nothing this week",
+        View::Month => "Nothing this month",
         View::Day | View::Agenda => "",
+    }
+}
+
+/// The day an event begins on.
+pub(crate) fn day_it_begins(time: OccurrenceTime, wall: &Wall) -> Day {
+    match time {
+        OccurrenceTime::AllDay(first, _) => first,
+        OccurrenceTime::Timed(start, _) => wall.day_of(start),
+    }
+}
+
+/// A series that isn't shown in full, in the bar under the view bar.
+pub(crate) fn in_part(title: &str, missing: MissingMeetings, words: &Words<'_>) -> String {
+    let title = quoted(&clean(title));
+    match missing {
+        MissingMeetings::After(last) => format!(
+            "{title} isn't shown after {}, because it repeats very often.",
+            short_day(day_it_begins(last, words.wall), words.calendar)
+        ),
+        MissingMeetings::Among(..) => {
+            format!("{title} isn't shown in full, because it repeats very often.")
+        }
+    }
+}
+
+/// The title of a series in a menu.
+pub(crate) fn name_of(title: &str) -> String {
+    agenda_text::title(clean(title).trim(), false)
+}
+
+/// The same under how it repeats, where the event is looked at.
+pub(crate) fn shown_in_part(missing: MissingMeetings, wall: &Wall, calendar: &Calendar) -> String {
+    match missing {
+        MissingMeetings::After(last) => format!(
+            "This repeats very often. my-mail shows it only up to {}.",
+            short_day(day_it_begins(last, wall), calendar)
+        ),
+        MissingMeetings::Among(..) => {
+            "This repeats very often. my-mail doesn't show all of it.".to_owned()
+        }
     }
 }
 
@@ -216,8 +282,9 @@ impl Words<'_> {
     }
 
     /// When it is, for the ear: "Tuesday 15 December, 13:00 to 14:00."
-    fn spoken_time(&self, time: OccurrenceTime) -> String {
-        let date = |day: Day| self.calendar.long_date(day);
+    pub(crate) fn spoken_time(&self, time: OccurrenceTime) -> String {
+        // With its year where that is not this one: nothing around the sentence says it.
+        let date = |day: Day| self.calendar.date(day);
         match time {
             OccurrenceTime::AllDay(first, until) => {
                 let last = until.plus(-1).max(first);
@@ -274,6 +341,12 @@ impl Words<'_> {
             }
             .to_owned(),
             saving.to_owned(),
+            if row.is_untold {
+                "Not sure the others were told."
+            } else {
+                ""
+            }
+            .to_owned(),
             meaning.to_owned(),
             if row.is_private { "Private." } else { "" }.to_owned(),
             sentence(agenda_text::title(&row.title, row.is_private)),
@@ -282,7 +355,12 @@ impl Words<'_> {
             sentence(others.map_or_else(String::new, |(first, more)| {
                 overlaps(Some(&first.title), more)
             })),
-            if row.repeats { "Repeats." } else { "" }.to_owned(),
+            match (row.is_first_only, row.repeats) {
+                (true, _) => "Repeats, only the first day is known.",
+                (false, true) => "Repeats.",
+                (false, false) => "",
+            }
+            .to_owned(),
             self.names.of(row),
         ];
         let said: Vec<&str> = parts

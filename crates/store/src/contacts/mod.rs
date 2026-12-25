@@ -24,6 +24,7 @@ pub(crate) mod rows;
 mod schema;
 mod search;
 pub(crate) mod shown;
+mod sought;
 #[cfg(test)]
 mod tests;
 mod twins;
@@ -31,13 +32,13 @@ mod twins;
 pub use accounts::ContactAccount;
 pub use lately::{FileFrom, Lately, MessageWith};
 pub use list::{
-    ContactCounts, ContactOrder, ContactRow, ContactToRead, ContactsOf, OpenContact, OpenGroup,
-    ShownGroup,
+    ContactCounts, ContactOrder, ContactRow, ContactStands, ContactToRead, ContactsOf, OpenContact,
+    OpenGroup, ShownGroup,
 };
 pub use news::ContactPage;
 pub use outcomes::{PLACE_GONE, fields_changed_elsewhere};
 pub use places::ContactPlace;
-pub(crate) use schema::SCHEMA;
+pub(crate) use schema::{SCHEMA, SOUGHT};
 pub use search::SuggestedContact;
 pub(crate) use search::tidy;
 pub use twins::{SameBy, Twins};

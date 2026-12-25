@@ -34,6 +34,7 @@ impl Bench {
             subject: format!("Mail {id}"),
             queued_at: Timestamp::from_unix_millis(NOW),
             state,
+            is_about_meeting: false,
         }
     }
 
@@ -162,6 +163,43 @@ fn every_action_goes_to_the_chosen_message_and_only_while_it_is_offered() {
         files: Vec::new(),
     });
     assert_eq!(bench.view.take_effects(), [without], "all of them");
+}
+
+/// my-mail wrote it by itself: it is sent again or deleted, and never becomes a draft.
+#[test]
+fn a_mail_about_a_meeting_is_never_edited() {
+    let mut bench = Bench::new();
+    let failed = || OutboxState::Failed {
+        reason: FailureReason::Refused,
+        files: Vec::new(),
+    };
+    let one = draft(1);
+    bench.show(vec![bench.message(1, failed())]);
+    bench.view.opened(None);
+    let face = bench.view.face(&calendar(NOW));
+    assert!(face.can_edit && face.has_primary);
+    assert_eq!(face.actions, ["edit", "again"]);
+    let meeting = |state| OutboxMessage {
+        is_about_meeting: true,
+        ..bench.message(1, state)
+    };
+    let (failed, unsure) = (meeting(failed()), meeting(unsure()));
+    bench.show(vec![failed]);
+    let face = bench.view.face(&calendar(NOW));
+    assert!(!face.can_edit && face.has_primary);
+    assert_eq!(
+        (face.actions, face.action_texts),
+        (vec!["again"], vec!["Try again"])
+    );
+    bench.view.take_effects();
+    for action in ["edit", "again", "delete"] {
+        bench.view.act(action);
+    }
+    let again = Effect::Send(WritingCommand::SendAgain { draft: one });
+    assert_eq!(bench.view.take_effects(), [again, Effect::Deleted(one)]);
+    bench.show(vec![unsure]);
+    let face = bench.view.face(&calendar(NOW));
+    assert_eq!(face.actions, ["look", "again", "sent"]);
 }
 
 #[test]
@@ -303,4 +341,106 @@ fn a_mail_server_proves_less_and_the_words_say_so() {
     );
     let checking = card(&OutboxState::Checking, club.id).text;
     assert!(checking.starts_with("The connection to the mail server broke at the last moment."));
+}
+
+fn waits_for_key(reason: FailureReason) -> OutboxState {
+    OutboxState::Failed {
+        reason,
+        files: Vec::new(),
+    }
+}
+
+/// A passphrase, as the field gives it.
+fn typed() -> TypedPassphrase {
+    let words = my_mail_core::TypedPassword::new("a made-up phrase".to_owned());
+    TypedPassphrase::new(words, false)
+}
+
+#[test]
+fn a_locked_key_is_opened_in_the_card() {
+    let mut bench = Bench::new();
+    let messages = vec![
+        bench.message(1, waits_for_key(FailureReason::KeyLocked)),
+        bench.message(2, unsure()),
+    ];
+    bench.show(messages);
+    let face = |bench: &Bench| bench.view.face(&calendar(NOW));
+    // Nothing is chosen yet.
+    bench.view.unlock(typed());
+    assert_eq!(bench.view.take_effects(), []);
+
+    bench.view.select(0);
+    bench.view.take_effects();
+    let before = face(&bench);
+    assert!(before.asks_passphrase && !before.unlocking);
+    assert_eq!(before.kind, "sign-in", "it waits for the user");
+    let words = typed();
+    bench.view.unlock(words.clone());
+    // Pressed twice, it is tried once.
+    bench.view.unlock(typed());
+    let command = WritingCommand::UnlockToSend {
+        draft: draft(1),
+        words: Some(words),
+    };
+    assert_eq!(bench.view.take_effects(), [Effect::Send(command)]);
+    let waits = face(&bench);
+    assert!(waits.unlocking);
+    assert_ne!(waits.passphrase_piece, before.passphrase_piece);
+
+    let answer = |is_done| {
+        Event::Writing(WritingEvent::UnlockedToSend {
+            draft: draft(1),
+            is_done,
+        })
+    };
+    bench.view.apply(&answer(false));
+    let refused = face(&bench);
+    assert_eq!(
+        (refused.unlocking, refused.passphrase_problem),
+        (false, WRONG_PASSPHRASE)
+    );
+    // It isn't said of another message.
+    bench.view.select(1);
+    assert!(!face(&bench).asks_passphrase);
+    assert_eq!(face(&bench).passphrase_problem, "");
+    bench.view.apply(&answer(true));
+    bench.view.select(0);
+    assert_eq!(face(&bench).passphrase_problem, "");
+}
+
+#[test]
+fn what_an_encrypted_message_needs_is_offered() {
+    let mut bench = Bench::new();
+    for (reason, action, effect) in [
+        (
+            FailureReason::KeyringLocked,
+            "unlock",
+            Effect::Send(WritingCommand::UnlockToSend {
+                draft: draft(1),
+                words: None,
+            }),
+        ),
+        (FailureReason::KeyUnusable, "bring-in", Effect::BringIn),
+        (FailureReason::KeyOver, "settings", Effect::KeySettings),
+        (FailureReason::RecipientKey, "edit", Effect::Edit(draft(1))),
+        (
+            FailureReason::NoKeyring,
+            "again",
+            Effect::Send(WritingCommand::SendAgain { draft: draft(1) }),
+        ),
+    ] {
+        let message = bench.message(1, waits_for_key(reason));
+        bench.show(vec![message]);
+        bench.view.select(0);
+        bench.view.take_effects();
+        let face = bench.view.face(&calendar(NOW));
+        assert!(
+            face.actions.contains(&action),
+            "{reason:?}: {:?}",
+            face.actions
+        );
+        assert!(!face.asks_passphrase && !face.problem_title.is_empty());
+        bench.view.act(action);
+        assert_eq!(bench.view.take_effects(), [effect], "{reason:?}");
+    }
 }

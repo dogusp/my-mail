@@ -5,7 +5,7 @@
 
 use my_mail_model::{
     MeetingMessage, Rule, RuleAction, RuleFolder, RuleMailKind, RulePerson, RuleTest, RuleToMe,
-    rule_text,
+    rule_address, rule_address_read, rule_text,
 };
 use my_mail_store::RuleMail;
 
@@ -23,13 +23,47 @@ pub(super) enum Text {
 /// A message as it is looked at, its words as rules compare them.
 pub(super) struct Seen<'a> {
     mail: &'a RuleMail,
-    from: String,
-    from_name: String,
-    /// Names and addresses of To and Cc.
-    to: Vec<(String, String)>,
+    from: Named,
+    /// To and Cc.
+    to: Vec<Named>,
     subject: String,
     categories: Vec<String>,
     text: Text,
+}
+
+/// Somebody a message names.
+#[derive(Debug, Default)]
+struct Named {
+    name: String,
+    /// The address as it is sent, and as it is read.
+    address: String,
+    read: String,
+    /// What says whose it is.
+    key: String,
+}
+
+impl Named {
+    fn new(one: &my_mail_model::Mailbox) -> Self {
+        Self {
+            name: rule_text(one.name.as_str()),
+            address: rule_address(one.address.as_str()),
+            read: rule_address_read(one.address.as_str()),
+            key: one.address.key(),
+        }
+    }
+
+    fn has(&self, words: &[String]) -> bool {
+        // "@münchen.example" stands in the address as it is read, and as it is sent, whichever way the word was written.
+        let sent = |word: &String| word.contains('@') && self.address.contains(&rule_address(word));
+        [&self.name, &self.address, &self.read]
+            .into_iter()
+            .any(|text| has(text, words))
+            || words.iter().any(sent)
+    }
+
+    fn is_one_of(&self, people: &[RulePerson]) -> bool {
+        !self.key.is_empty() && people.iter().any(|one| one.key() == self.key)
+    }
 }
 
 /// Whether something holds.
@@ -50,11 +84,13 @@ impl From<bool> for Holds {
 }
 
 /// Whether this computer can tell what `test` asks.
-pub(super) const fn can_tell(test: &RuleTest) -> bool {
+pub(super) fn can_tell(test: &RuleTest) -> bool {
     match test {
-        RuleTest::From(_)
-        | RuleTest::FromHas(_)
-        | RuleTest::SentTo(_)
+        // A message says who somebody is with their address on the internet.
+        RuleTest::From(people) | RuleTest::SentTo(people) => {
+            !people.iter().any(RulePerson::has_exchange_address)
+        }
+        RuleTest::FromHas(_)
         | RuleTest::SentToHas(_)
         | RuleTest::SubjectHas(_)
         | RuleTest::TextHas(_)
@@ -74,19 +110,10 @@ pub(super) const fn can_tell(test: &RuleTest) -> bool {
 
 impl<'a> Seen<'a> {
     pub(super) fn new(mail: &'a RuleMail, text: Text) -> Self {
-        let from = mail.from.as_ref();
-        let words = |one: &my_mail_model::Mailbox| {
-            (
-                rule_text(one.name.as_str()),
-                rule_text(one.address.as_str()),
-            )
-        };
-        let (from_name, from) = from.map(words).unwrap_or_default();
         Self {
             mail,
-            from,
-            from_name,
-            to: mail.to.iter().chain(&mail.cc).map(words).collect(),
+            from: mail.from.as_ref().map(Named::new).unwrap_or_default(),
+            to: mail.to.iter().chain(&mail.cc).map(Named::new).collect(),
             subject: rule_text(mail.subject.as_str()),
             categories: mail
                 .categories
@@ -105,26 +132,22 @@ impl<'a> Seen<'a> {
         }
     }
 
-    /// `mine`: the user's addresses, as rules compare them.
+    /// `mine`: the user's addresses, by what they are compared by ([`address_key`](my_mail_model::address_key)).
     fn holds(&self, test: &RuleTest, mine: &[String]) -> Holds {
-        let is_one = |people: &[RulePerson], address: &str| {
-            people.iter().any(|one| rule_text(&one.address) == address)
+        let or_unknown = |people: &[RulePerson], is_there: bool| {
+            if !is_there && people.iter().any(RulePerson::has_exchange_address) {
+                Holds::Unknown
+            } else {
+                is_there.into()
+            }
         };
         match test {
-            RuleTest::From(people) => (!self.from.is_empty() && is_one(people, &self.from)).into(),
-            RuleTest::FromHas(words) => {
-                (has(&self.from, words) || has(&self.from_name, words)).into()
+            RuleTest::From(people) => or_unknown(people, self.from.is_one_of(people)),
+            RuleTest::FromHas(words) => self.from.has(words).into(),
+            RuleTest::SentTo(people) => {
+                or_unknown(people, self.to.iter().any(|one| one.is_one_of(people)))
             }
-            RuleTest::SentTo(people) => self
-                .to
-                .iter()
-                .any(|(_, address)| is_one(people, address))
-                .into(),
-            RuleTest::SentToHas(words) => {
-                let one_has =
-                    |(name, address): &(String, String)| has(name, words) || has(address, words);
-                self.to.iter().any(one_has).into()
-            }
+            RuleTest::SentToHas(words) => self.to.iter().any(|one| one.has(words)).into(),
             RuleTest::SubjectHas(words) => has(&self.subject, words).into(),
             RuleTest::TextHas(words) => self.text_has(words),
             RuleTest::SubjectOrTextHas(words) => {
@@ -160,7 +183,7 @@ impl<'a> Seen<'a> {
     }
 
     fn to_me(&self, how: RuleToMe, mine: &[String]) -> bool {
-        let is_me = |one: &my_mail_model::Mailbox| mine.contains(&rule_text(one.address.as_str()));
+        let is_me = |one: &my_mail_model::Mailbox| mine.contains(&one.address.key());
         let to = self.mail.to.iter().any(is_me);
         let cc = self.mail.cc.iter().any(is_me);
         match how {
@@ -437,9 +460,75 @@ mod tests {
             T::OfPrivacy(RulePrivacy::Private),
             T::FlaggedFor("any".to_owned()),
             T::OfKind(RuleMailKind::Signed),
+            T::From(person("/O=EXAMPLE/CN=RECIPIENTS/CN=BOSS")),
+            T::SentTo(person("/o=example/cn=recipients/cn=boss")),
         ] {
             assert_eq!(holds(&test), Holds::Unknown);
             assert!(!can_tell(&test));
+        }
+    }
+
+    /// A domain with letters of its own comes in two forms, from the server, in the message and from the user.
+    #[test]
+    fn an_international_domain_is_the_same_in_both_forms() {
+        const FORMS: [&str; 4] = [
+            "me@münchen.example",
+            "Me@MU\u{308}NCHEN.example",
+            "me@xn--mnchen-3ya.example",
+            "ME@XN--MNCHEN-3YA.EXAMPLE",
+        ];
+        for written in FORMS {
+            let mut mail = mail();
+            mail.from = Some(box_of("", written));
+            mail.to = vec![box_of("Me", written)];
+            mail.cc.clear();
+            let seen = Seen::new(&mail, Text::NotAsked);
+            for asked in FORMS {
+                let mine = super::super::sort::mine(&[asked.to_owned()]);
+                let holds = |test: &RuleTest| seen.holds(test, &mine);
+                let domain = asked.split_once('@').unwrap().1;
+                for test in [
+                    RuleTest::ToMe(RuleToMe::To),
+                    RuleTest::ToMe(RuleToMe::ToOrCc),
+                    RuleTest::ToMe(RuleToMe::Only),
+                    RuleTest::From(person(asked)),
+                    RuleTest::SentTo(person(asked)),
+                    RuleTest::FromHas(words(asked)),
+                    RuleTest::SentToHas(words(&format!("@{domain}"))),
+                    RuleTest::FromHas(words(domain)),
+                ] {
+                    assert_eq!(holds(&test), Holds::Yes, "{written} {asked} {test:?}");
+                }
+                assert_eq!(holds(&RuleTest::ToMe(RuleToMe::Not)), Holds::No);
+                // Everything but what is to me is deleted.
+                let mut deletes = rule(vec![]);
+                deletes.exceptions = vec![RuleTest::ToMe(RuleToMe::ToOrCc)];
+                deletes.actions = vec![RuleAction::Delete];
+                assert_eq!(fits(&deletes, &seen, &mine), Fit::No, "{written} {asked}");
+            }
+        }
+    }
+
+    #[test]
+    fn who_only_looks_like_somebody_is_not_them() {
+        for (real, looks) in [
+            ("kim@example.com", "\u{212a}im@example.com"),
+            ("ali@example.com", "AL\u{130}@example.com"),
+            ("ann@m\u{fc}nchen.example", "ann@munchen.example"),
+        ] {
+            let mut mail = mail();
+            mail.from = Some(box_of("", looks));
+            mail.to = vec![box_of("", looks)];
+            mail.cc.clear();
+            let seen = Seen::new(&mail, Text::NotAsked);
+            let mine = super::super::sort::mine(&[real.to_owned()]);
+            for test in [
+                RuleTest::From(person(real)),
+                RuleTest::SentTo(person(real)),
+                RuleTest::ToMe(RuleToMe::ToOrCc),
+            ] {
+                assert_eq!(seen.holds(&test, &mine), Holds::No, "{looks} {test:?}");
+            }
         }
     }
 
@@ -669,7 +758,143 @@ mod tests {
             )
     }
 
+    /// The three that were saved and never found anything, and others like them.
+    #[test]
+    fn what_no_message_can_have_is_told() {
+        use RuleTest as T;
+        let size = |least, most| T::Size { least, most };
+        for test in [
+            T::From(person("*@example.com")),
+            T::SentTo(person("gr?en@example.com")),
+            T::From(person("Green Line")),
+            T::FromHas(words("Green Line <green@example.com>")),
+            T::FromHas(words("a@example.com; b@example.com")),
+            T::SentToHas(words("a@example.com b@example.com")),
+            T::FromHas(words("Green Line green@example.com")),
+            T::FromHas(words("*@example.com")),
+            T::FromHas(words("mailto:green@example.com")),
+            T::FromHas(words("/O=EXAMPLE/CN=BOSS")),
+            T::FromHas(vec!["green".to_owned(), "a@b@c".to_owned()]),
+            size(None, Some(0)),
+            size(Some(5_000_000), None),
+            size(Some(9), Some(5)),
+        ] {
+            assert!(!test.can_match(), "{test:?}");
+        }
+        for test in [
+            T::From(person("green@example.com")),
+            T::FromHas(words("@example.com")),
+            T::FromHas(words("Sam @ Work")),
+            T::FromHas(words("O'Brien; Ltd.")),
+            T::SubjectHas(words("*** a@b; c@d <e>")),
+            size(Some(5000), None),
+            size(Some(0), Some(1)),
+        ] {
+            assert!(test.can_match(), "{test:?}");
+        }
+    }
+
+    #[test]
+    fn a_domain_is_the_same_as_it_is_sent_and_as_it_is_read() {
+        let mut mail = mail();
+        for address in ["green@xn--mnchen-3ya.example", "green@MÜNCHEN.example"] {
+            mail.from = Some(box_of("Green", address));
+            let seen = Seen::new(&mail, Text::NotAsked);
+            for test in [
+                RuleTest::From(person("green@münchen.example")),
+                RuleTest::From(person("green@xn--mnchen-3ya.example")),
+                RuleTest::FromHas(words("@münchen")),
+                RuleTest::FromHas(words("xn--mnchen")),
+            ] {
+                assert_eq!(seen.holds(&test, &[]), Holds::Yes, "{address} {test:?}");
+            }
+        }
+    }
+
+    /// What the user writes in one field, as the kinds of values there are, and many that are none.
+    fn any_word() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[a-zäßğİ0-9]{1,8}([._+-][a-z0-9]{1,5})?@[a-zü0-9]{1,8}[.](com|example)",
+            "[a-z]{0,5}@[a-zü0-9]{0,8}([.][a-z]{1,3})?",
+            "[A-Za-zİıßé'&.]{1,9}( [A-Za-z@&]{1,9}){0,2}",
+            "[a-z<>*?;:@,. \"]{1,12}",
+            "[a-z]{200,255}",
+            "\\PC{1,12}",
+        ]
+    }
+
+    /// A message that has `word` in one person's name or address, where one can.
+    fn from_somebody_with(word: &str) -> Vec<Mailbox> {
+        let mut all = vec![box_of(word, "somebody@example.com")];
+        if let Some((local, domain)) = word.trim().split_once('@') {
+            let local = if local.is_empty() || local.starts_with('.') {
+                format!("a{local}")
+            } else {
+                local.to_owned()
+            };
+            for (before, after) in [("", ""), ("a", ""), ("", "a"), ("", "a.example")] {
+                all.push(box_of("", &format!("{before}{local}@{domain}{after}")));
+            }
+        }
+        all
+    }
+
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// For each value a rule can be saved with there is a message it finds; and as an exception it keeps that message where it is.
+        #[test]
+        fn every_value_that_is_saved_finds_a_message(word in any_word(), least in 0..5_000_000_u32, most in 0..5_000_000_u32) {
+            use RuleTest as T;
+            let people = person(&word);
+            let one = || words(&word);
+            let tests = [
+                T::From(people.clone()), T::SentTo(people), T::FromHas(one()), T::SentToHas(one()),
+                T::SubjectHas(one()), T::TextHas(one()), T::SubjectOrTextHas(one()), T::InCategory(one()),
+                T::Size { least: Some(least), most: None }, T::Size { least: None, most: Some(most) },
+                T::Size { least: Some(least), most: Some(most) },
+            ];
+            for test in tests {
+                let checked = super::super::form::check(&rule(vec![test.clone()]), None);
+                if !checked.mistakes.is_empty() || matches!(&test, T::InCategory(_)) && CategoryName::new(&word).is_none() {
+                    continue;
+                }
+                let mut mails = Vec::new();
+                match &test {
+                    T::From(people) => mails.extend(people.iter().map(|one| {
+                        RuleMail { from: Some(box_of("", &one.address)), ..mail() }
+                    })),
+                    T::SentTo(people) => mails.extend(people.iter().map(|one| {
+                        RuleMail { to: vec![box_of("", &one.address)], ..mail() }
+                    })),
+                    T::FromHas(_) => mails.extend(from_somebody_with(&word).into_iter().map(|from| {
+                        RuleMail { from: Some(from), ..mail() }
+                    })),
+                    T::SentToHas(_) => mails.extend(from_somebody_with(&word).into_iter().map(|to| {
+                        RuleMail { cc: vec![to], ..mail() }
+                    })),
+                    T::InCategory(_) => mails.push(RuleMail {
+                        categories: CategoryName::new(&word).into_iter().collect(), ..mail()
+                    }),
+                    T::Size { least, most } => mails.push(RuleMail {
+                        size: Some(u64::from(least.or(*most).unwrap_or(0)) * 1024), ..mail()
+                    }),
+                    _ => mails.push(RuleMail { subject: Subject::new(&word), ..mail() }),
+                }
+                let found = mails.iter().find(|mail| {
+                    let seen = Seen::new(mail, Text::Is(rule_text(&word), true));
+                    fits(&rule(vec![test.clone()]), &seen, &mine()) == Fit::Yes
+                });
+                prop_assert!(found.is_some(), "{word:?} {test:?} is saved and finds nothing");
+                let seen = Seen::new(found.unwrap(), Text::Is(rule_text(&word), true));
+                let mut deletes = rule(Vec::new());
+                deletes.actions = vec![RuleAction::Delete];
+                prop_assert_eq!(fits(&deletes, &seen, &mine()), Fit::Yes);
+                deletes.exceptions = vec![test];
+                prop_assert_eq!(fits(&deletes, &seen, &mine()), Fit::No, "it is kept");
+            }
+        }
+
         /// Whatever a text nobody could read says, nothing was done that would have been wrong: it is the beginning of what is right for
         /// every text, and all of it where the text makes no difference.
         #[test]

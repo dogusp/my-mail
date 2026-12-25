@@ -1,8 +1,8 @@
 //! What the user does, through the hub: the answers, what is told after, and the server behind it.
 
 use my_mail_model::{
-    ActionKind, CategoryColour, CategoryName, FailureReason, FlagChange, MailAction, MessageId,
-    StepId, Timestamp,
+    ActionKind, Capabilities, CategoryColour, CategoryName, FailureReason, FlagChange, MailAction,
+    MessageId, StepId, Tags, Timestamp,
 };
 
 use super::fake::Trouble;
@@ -14,8 +14,15 @@ use crate::mail::{
 };
 
 impl Bench {
-    /// Four messages in the Inbox, one in Deleted Items, a folder Work; all of it told.
+    /// Four messages in the Inbox, one in Deleted Items, a folder Work; all of it told, and the interface is there.
     async fn ready() -> (Self, AccountId) {
+        let (bench, account) = Self::unheard().await;
+        bench.act(ActionCommand::Listen);
+        (bench, account)
+    }
+
+    /// The same before the interface is there.
+    async fn unheard() -> (Self, AccountId) {
         let mut bench = Self::new(1, |mailbox| {
             mailbox.fill("f-inbox", 4);
             mailbox.add_folder("work", "root");
@@ -66,6 +73,25 @@ impl Bench {
             _ => None,
         })
         .await
+    }
+
+    /// So many steps failed that the user was not told of.
+    async fn untold(&self, wanted: usize) {
+        let started = std::time::Instant::now();
+        while self.store.failures().await.unwrap().len() != wanted {
+            assert!(started.elapsed() < PATIENCE, "not {wanted}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Nothing is said to have failed, for as long as anything is said.
+    async fn no_failure(&mut self) {
+        let pause = Duration::from_millis(400);
+        while let Ok(event) = tokio::time::timeout(pause, self.events.recv()).await {
+            let event = event.unwrap();
+            let is_failure = matches!(event, Event::Mail(MailEvent::Did(ActionEvent::Failed(_))));
+            assert!(!is_failure, "{event:?}");
+        }
     }
 
     async fn asked(&mut self) -> Question {
@@ -292,6 +318,80 @@ async fn what_the_server_refuses_comes_back_and_can_be_tried_again() {
     assert_eq!(bench.done().await.messages, 1);
     bench.sent().await;
     assert_eq!(bench.in_folder(inbox).await.len(), 3);
+    bench.stop().await;
+}
+
+/// The server refuses while nobody listens: before there is a window, or right before the end. It is said to whoever listens, and again
+/// in every run until the user has seen it.
+#[tokio::test]
+async fn what_failed_is_said_when_somebody_listens_and_until_it_was_seen() {
+    let (mut bench, account) = Bench::unheard().await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let ids = bench.in_folder(inbox).await;
+    let mut steps = Vec::new();
+    for id in &ids[..2] {
+        let trouble = Trouble::Refused(403, "ErrorAccessDenied");
+        bench.fake.mailbox().write_fails("", 1, trouble);
+        bench.act_on(vec![*id], MailAction::Archive);
+        steps.push(bench.done().await.step);
+        bench.untold(steps.len()).await;
+    }
+    bench.no_failure().await;
+
+    bench.starts_again().await;
+    bench.no_failure().await;
+    bench.untold(2).await;
+    bench.act(ActionCommand::Listen);
+    let told = [bench.failed().await.failure, bench.failed().await.failure];
+    assert_eq!(told, steps[..]);
+    // Each is said once in a run.
+    bench.send(MailCommand::Query);
+    bench.act(ActionCommand::Listen);
+    bench.no_failure().await;
+    // It was said, and nobody has seen it yet.
+    bench.untold(2).await;
+    bench.act(ActionCommand::Seen { failure: steps[0] });
+    bench.untold(1).await;
+
+    bench.starts_again().await;
+    bench.act(ActionCommand::Listen);
+    assert_eq!(bench.failed().await.failure, steps[1]);
+    bench.act(ActionCommand::Seen { failure: steps[1] });
+    bench.untold(0).await;
+    bench.no_failure().await;
+    bench.stop().await;
+}
+
+/// With a full disk it can't be written down that the user saw it: nothing repeats it in this run for that.
+#[tokio::test]
+async fn a_failure_that_was_seen_is_not_repeated_when_that_cant_be_stored() {
+    let (mut bench, account) = Bench::ready().await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let ids = bench.in_folder(inbox).await;
+    let trouble = Trouble::Refused(403, "ErrorAccessDenied");
+    bench.fake.mailbox().write_fails("", 1, trouble);
+    bench.act_on(vec![ids[0]], MailAction::Archive);
+    let failure = bench.failed().await.failure;
+    let database = rusqlite::Connection::open(bench.dir.path().join("mail.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE UPDATE OF told ON action_steps \
+             BEGIN SELECT RAISE(FAIL, 'full'); END;",
+        )
+        .unwrap();
+    bench.act(ActionCommand::Seen { failure });
+    // The steps change, so that they are told again.
+    bench.act_on(vec![ids[1]], MailAction::Archive);
+    bench.done().await;
+    bench.no_failure().await;
+    bench.untold(1).await;
+
+    database.execute_batch("DROP TRIGGER full").unwrap();
+    bench.starts_again().await;
+    bench.act(ActionCommand::Listen);
+    assert_eq!(bench.failed().await.failure, failure, "said once more");
+    bench.act(ActionCommand::Seen { failure });
+    bench.untold(0).await;
     bench.stop().await;
 }
 
@@ -551,6 +651,64 @@ async fn categories_are_told_created_recoloured_and_deleted() {
 }
 
 #[tokio::test]
+async fn a_label_has_a_list_that_follows_it_and_closes_with_it() {
+    let (mut bench, account) = Bench::ready().await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let ids = bench.in_folder(inbox).await;
+    bench.act_on(
+        vec![ids[0]],
+        MailAction::Categories {
+            add: vec![name("Trips")],
+            remove: Vec::new(),
+        },
+    );
+    bench.done().await;
+    let trips = bench.store.categories(account).await.unwrap()[0].clone();
+    assert!(trips.shown);
+    let list = bench.open_list(ListView::new(ListScope::Label(trips.id)));
+    assert_eq!(bench.list().await.state.rows, 1);
+    assert_eq!(bench.ids(list).await.len(), 1);
+    // A message that gets the label comes in, one that loses it goes.
+    bench.act_on(
+        vec![ids[1]],
+        MailAction::Categories {
+            add: vec![name("Trips")],
+            remove: Vec::new(),
+        },
+    );
+    while bench.list().await.state.rows != 2 {}
+    bench.act_on(vec![ids[0]], MailAction::Archive);
+    bench.done().await;
+    assert_eq!(bench.ids(list).await.len(), 2, "wherever it is");
+
+    // Hidden in the folder pane, and told so; its list stays open.
+    bench.act(ActionCommand::ShowLabels {
+        account,
+        labels: vec![(trips.id, false)],
+    });
+    loop {
+        if !bench.categories().await.categories[0].shown {
+            break;
+        }
+    }
+    assert_eq!(bench.ids(list).await.len(), 2);
+
+    bench.act(ActionCommand::DeleteCategory {
+        account,
+        name: name("Trips"),
+    });
+    let closed = |list| MailEvent::ListClosed {
+        list,
+        reason: ListClosed::FolderGone,
+    };
+    bench.until(|event| *event == closed(list)).await;
+    // Opening it again is answered the same way.
+    let list = bench.open_list(ListView::new(ListScope::Label(trips.id)));
+    bench.until(|event| *event == closed(list)).await;
+    bench.stop().await;
+}
+
+#[tokio::test]
 async fn a_snoozed_message_comes_back_by_itself() {
     let (mut bench, account) = Bench::ready().await;
     let inbox = bench.folder(account, "f-inbox").await;
@@ -701,6 +859,38 @@ async fn a_broken_database_is_said_and_changes_nothing() {
     );
 }
 
+#[tokio::test]
+async fn messages_that_are_dragged_are_named() {
+    let (mut bench, account) = Bench::ready().await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let known = bench.in_folder(inbox).await;
+    let mut name = async |selection| {
+        bench.act(ActionCommand::NameMessages {
+            request: 6,
+            selection,
+        });
+        bench
+            .did(|event| match event {
+                ActionEvent::MessagesNamed {
+                    request: 6,
+                    messages,
+                } => Some(messages.clone()),
+                _ => None,
+            })
+            .await
+    };
+    let one = vec![known[0]];
+    assert_eq!(name(Selection::Messages(one.clone())).await, one);
+    // Of a list that is not open.
+    let elsewhere = Selection::AllBut {
+        list: ListId(99),
+        rows: Vec::new(),
+        messages: Vec::new(),
+        up_to: None,
+    };
+    assert_eq!(name(elsewhere).await, []);
+}
+
 #[test]
 fn a_core_without_mail_answers_what_waits_for_an_answer() {
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -800,6 +990,7 @@ async fn a_folder_that_stays_after_undo_is_told_as_a_failure() {
     let mut bench = Bench::new(1, |mailbox| mailbox.fill("f-inbox", 1)).await;
     let account = bench.account(0);
     bench.synced(account).await;
+    bench.act(ActionCommand::Listen);
     bench.act(ActionCommand::CreateFolder {
         request: 1,
         account,
@@ -918,4 +1109,36 @@ async fn the_user_says_which_folder_is_which() {
         Some("Old mail"),
         "the server can't undo it"
     );
+}
+
+/// Whether an account has labels or categories is told with them, and with what the user did.
+#[tokio::test]
+async fn labels_are_told_as_labels() {
+    let (mut bench, account) = Bench::ready().await;
+    bench.send(MailCommand::Query);
+    assert_eq!(bench.categories().await.tags, Tags::Categories);
+    bench
+        .store
+        .set_capabilities(account, Capabilities::GMAIL)
+        .await
+        .unwrap();
+    bench.send(MailCommand::Query);
+    while bench.categories().await.tags != Tags::Labels {}
+    let inbox = bench.folder(account, "f-inbox").await;
+    let ids = bench.in_folder(inbox).await;
+    let action = MailAction::Categories {
+        add: vec![name("Trips")],
+        remove: Vec::new(),
+    };
+    bench.act_on(vec![ids[0]], action);
+    assert_eq!(bench.done().await.account, Some(account));
+    bench.act(ActionCommand::Undo { step: None });
+    let undone = bench
+        .did(|event| match event {
+            ActionEvent::Undone(undone) => Some(undone.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(undone.account, Some(account));
+    bench.stop().await;
 }

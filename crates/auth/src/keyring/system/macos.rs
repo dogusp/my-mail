@@ -19,6 +19,9 @@ use security_framework::passwords::{
     PasswordOptions, delete_generic_password, generic_password, set_generic_password,
 };
 
+#[path = "macos_raw.rs"]
+mod raw;
+
 use super::one_entry::{self, Entry, Trouble, Unreadable};
 use super::{Kept, Place, SystemStore};
 use crate::keyring::{APP_ID, Ask, CredentialStoreError, SystemError};
@@ -137,6 +140,19 @@ impl SystemStore for Store {
             Err(CredentialStoreError::Locked | CredentialStoreError::Dismissed) => Ok(true),
             Err(error) => Err(error),
         }
+    }
+
+    /// macOS knows a program without a paid signature by the hash of its code, so every version is another one to it. A keychain that is
+    /// open and still would ask, asks about that.
+    async fn asks_about_new_version(&self) -> bool {
+        let look = || {
+            let would_ask = matches!(
+                read(),
+                Err(CredentialStoreError::Locked | CredentialStoreError::Dismissed)
+            );
+            Ok(would_ask && raw::is_default_keychain_open())
+        };
+        off_the_way(Ask::Nobody, look).await.unwrap_or(false)
     }
 
     async fn unlock(&self) -> Result<(), CredentialStoreError> {

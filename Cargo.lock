@@ -2223,6 +2223,7 @@ dependencies = [
  "my-mail-net",
  "my-mail-pictures",
  "my-mail-sanitize",
+ "my-mail-seal",
  "my-mail-spell",
  "my-mail-store",
  "my-mail-system",
@@ -2232,6 +2233,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustix",
+ "secrecy",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -2244,6 +2246,7 @@ dependencies = [
  "wiremock",
  "x11rb",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -2343,6 +2346,8 @@ dependencies = [
  "my-mail-graph",
  "my-mail-ical",
  "my-mail-imap",
+ "my-mail-import",
+ "my-mail-key-lookup",
  "my-mail-layers",
  "my-mail-meeting-mail",
  "my-mail-mime",
@@ -2357,6 +2362,7 @@ dependencies = [
  "my-mail-store",
  "my-mail-sync",
  "my-mail-system",
+ "my-mail-trust",
  "proptest",
  "rcgen",
  "reqwest",
@@ -2558,11 +2564,13 @@ name = "my-mail-import"
 version = "0.1.0"
 dependencies = [
  "icu_normalizer",
+ "jiff",
  "libc",
  "memchr",
  "miniz_oxide",
  "my-mail-compose",
  "my-mail-confine",
+ "my-mail-ical",
  "my-mail-import",
  "my-mail-mime",
  "my-mail-model",
@@ -2751,6 +2759,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2763,8 +2772,10 @@ name = "my-mail-pst"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "jiff",
  "miniz_oxide",
  "my-mail-compose",
+ "my-mail-ical",
  "my-mail-mime",
  "my-mail-model",
  "my-mail-sanitize",
@@ -2817,6 +2828,7 @@ dependencies = [
  "getrandom 0.4.4",
  "my-mail-cms-envelope",
  "my-mail-confine",
+ "my-mail-model",
  "my-mail-seal",
  "proptest",
  "serde",

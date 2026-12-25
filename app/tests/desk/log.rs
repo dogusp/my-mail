@@ -145,6 +145,14 @@ impl Log {
         self.expect(&format!("focus moved item={item} "));
     }
 
+    /// As [`Self::focus`], for a button that sends, deletes, answers or confirms and that my-mail itself gave the keyboard to: for a
+    /// quarter of a second (`KeyHold.gap`) it takes no press, as that was meant for what was there before. A test that presses it waits as
+    /// long, with room to spare.
+    pub(crate) fn focus_and_rest(&mut self, item: &str) {
+        self.focus(item);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+
     /// Lines logged so far without being waited for.
     pub(crate) fn drain(&mut self) -> Vec<String> {
         let mut new = Vec::new();

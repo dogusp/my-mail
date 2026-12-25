@@ -79,6 +79,24 @@ TestCase {
         verify(host.panel.visible)
     }
 
+    // What the user asked for in the notification takes the place of the other list, and is read out too.
+    function test_the_ones_that_are_left() {
+        const host = make()
+        host.reminders.fill()
+        waitForRendering(host)
+        host.reminders.fillMore()
+        waitForRendering(host)
+        verify(host.panel.visible)
+        compare(host.panel.kind, "more")
+        compare(part(host.panel, "remindersTitle").text, "2 more reminders")
+        compare(part(host.panel, "remindersList").Accessible.name, "2 more reminders")
+        compare(part(host.panel, "remindersList").count, 2)
+        compare(part(host.panel, "reminder0").Accessible.name, "Call with Ann, Today, 11:00")
+        mouseClick(part(host.panel, "remindersGotIt"))
+        compare(host.reminders.calls, ["gotIt"])
+        verify(!host.panel.visible)
+    }
+
     function test_the_ways_out_data() {
         return [
             { tag: "got it", button: "remindersGotIt", key: Qt.Key_Return, call: "gotIt" },

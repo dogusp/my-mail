@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3e63a6fc682c6ba4bc19f341406c9d0951b7cd8861ef184827264ae2b34574be # shrinks to lucks = [LostAfter], count = 1
+cc 46bda788e0b500f856e08cbc9028f1b032ccb216c038aa4a9631fd3db4926858 # shrinks to lucks = [Refuses, Refuses, Refuses, LostBefore, Fine, Fine, Fine, Fine, LostBefore, Fine, Fine, Busy, Late(310001), Late(0), Fine, Fine, Fine, Fine, Fine], count = 4
+cc 1451bc28804f710072eeeba85735ddfbfd0f0fcd804e591cc3caaf34522d659f # shrinks to lucks = [LostBefore, PowerCut, Refuses, LostBefore, PowerCut, Late(0), Late(0), Late(0), Fine, Fine, Fine, Fine, Late(0), Busy, LostBefore, Fine, Late(0), Late(0), Late(370001), Fine, Fine, Fine, Fine], count = 3

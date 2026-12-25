@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use my_mail_model::{AccountId, MessageId, ServerId, Timestamp};
 use my_mail_search::{Calendar, Field, Highlighter, Query};
-use my_mail_store::{FoundPerson, MAX_FOUND, MailQuery, SNIPPET_CHARS, Store, StoreError};
+use my_mail_store::{
+    FoundPerson, MAX_FOUND, MailQuery, SNIPPET_CHARS, Searched, Store, StoreError,
+};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -29,10 +31,10 @@ use tokio::time::Instant;
 use super::filters::{SearchFilter, clear_filter};
 use super::server::{self, Answer, CanAsk, Hit, Plan, Rest};
 use super::view::{
-    Choices, ChoicesOf, MAX_ROWS, ResultKey, ResultRow, SearchCommand, SearchEvent, SearchId,
-    SearchRequest, SearchResults, ServerMessage, ServerSearch,
+    Choices, ChoicesOf, InsideEncrypted, MAX_ROWS, ResultKey, ResultRow, SearchCommand,
+    SearchEvent, SearchId, SearchRequest, SearchResults, ServerMessage, ServerSearch,
 };
-use super::{Input, Pace, Parts, indexer};
+use super::{Input, Pace, Parts, indexer, inside};
 use crate::accounts::tokens::Mailboxes;
 use crate::event::EventSink;
 use crate::mail::Mailbox;
@@ -67,6 +69,8 @@ enum Done {
     Opened(SearchId, ResultKey, Result<MessageId, Problem>),
     Choices(SearchId, Result<Choices, StoreError>),
     Recents(Result<Vec<String>, StoreError>),
+    /// Whether encrypted mail is found by its text, as of the switching with this number; and whether that was switched, not only asked.
+    Inside(u64, InsideEncrypted, bool),
 }
 
 /// What this computer has for a search.
@@ -212,6 +216,10 @@ pub(super) struct Hub<M> {
     /// When the results are looked at again.
     refresh: Option<Instant>,
     work: JoinSet<Done>,
+    /// How often it was switched whether encrypted mail is found by its text: what an older one came to is not told.
+    switched: u64,
+    /// What was kept for that is being deleted.
+    is_leaving: bool,
     /// Changes of the recent searches: these are finished, also when the application quits.
     keeping: JoinSet<Done>,
 }
@@ -230,6 +238,8 @@ impl<M: Mailbox> Hub<M> {
             search: None,
             refresh: None,
             work: JoinSet::new(),
+            switched: 0,
+            is_leaving: false,
             keeping: JoinSet::new(),
         }
     }
@@ -238,6 +248,10 @@ impl<M: Mailbox> Hub<M> {
     pub(super) async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
         let mut indexer = JoinSet::new();
         indexer.spawn(indexer::run(self.store.clone(), self.pace.indexer));
+        if inside::state(&self.store).await == InsideEncrypted::Leaving {
+            // My-mail was closed before everything was deleted.
+            self.find_inside(false);
+        }
         loop {
             let refresh = self.refresh;
             tokio::select! {
@@ -320,12 +334,44 @@ impl<M: Mailbox> Hub<M> {
             }
             SearchCommand::QueryRecents => {
                 let store = self.store.clone();
-                self.keeping
-                    .spawn(async move { Done::Recents(store.recent_searches().await) });
+                self.keeping.spawn(async move {
+                    Done::Recents(store.recent_searches(Searched::Mail).await)
+                });
             }
             SearchCommand::ForgetRecent(text) => self.forget(Some(text)),
             SearchCommand::ClearRecents => self.forget(None),
+            SearchCommand::QueryInsideEncrypted => {
+                let (store, number) = (self.store.clone(), self.switched);
+                let is_leaving = self.is_leaving;
+                self.work.spawn(async move {
+                    let state = match inside::state(&store).await {
+                        // It was tried, and nobody is at it.
+                        InsideEncrypted::Leaving if !is_leaving => InsideEncrypted::NotLeft,
+                        state => state,
+                    };
+                    Done::Inside(number, state, false)
+                });
+            }
+            SearchCommand::FindInsideEncrypted(is_on) => self.find_inside(is_on),
         }
+    }
+
+    /// Switches it. What is deleted for it can take a while in a large index: quitting doesn't wait for that, and the next start goes on.
+    fn find_inside(&mut self, is_on: bool) {
+        self.switched += 1;
+        self.is_leaving = !is_on;
+        let (store, number) = (self.store.clone(), self.switched);
+        if !is_on {
+            self.emit(SearchEvent::InsideEncrypted(InsideEncrypted::Leaving));
+        }
+        self.work.spawn(async move {
+            let state = if is_on {
+                inside::switch_on(&store).await
+            } else {
+                inside::switch_off(&store).await
+            };
+            Done::Inside(number, state, true)
+        });
     }
 
     /// The search with this number, if it is the one there is.
@@ -362,7 +408,7 @@ impl<M: Mailbox> Hub<M> {
     fn forget(&mut self, only: Option<String>) {
         let store = self.store.clone();
         self.keeping
-            .spawn(async move { Done::Recents(store.forget_searches(only).await) });
+            .spawn(async move { Done::Recents(store.forget_searches(Searched::Mail, only).await) });
     }
 
     /// Keeps the search among the recent ones, if it found anything.
@@ -372,8 +418,9 @@ impl<M: Mailbox> Hub<M> {
             |told: &SearchResults| told.here > 0 || told.on_server > 0 || !told.people.is_empty();
         if search.told.as_ref().is_some_and(found) {
             let (store, text) = (self.store.clone(), search.request.text.clone());
-            self.keeping
-                .spawn(async move { Done::Recents(store.remember_search(text).await) });
+            self.keeping.spawn(async move {
+                Done::Recents(store.remember_search(Searched::Mail, text).await)
+            });
         }
     }
 
@@ -668,6 +715,16 @@ impl<M: Mailbox> Hub<M> {
                         Ok(choices) => SearchEvent::Choices { search, choices },
                         Err(error) => failed(search, &error),
                     });
+                }
+            }
+            Done::Inside(number, state, was_switched) => {
+                if number == self.switched {
+                    if was_switched {
+                        // Whoever asked meanwhile is answered with this.
+                        self.switched += 1;
+                        self.is_leaving = false;
+                    }
+                    self.emit(SearchEvent::InsideEncrypted(state));
                 }
             }
             Done::Recents(Ok(recents)) => self.emit(SearchEvent::Recents(recents)),

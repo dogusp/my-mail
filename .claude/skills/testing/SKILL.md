@@ -29,9 +29,11 @@ Nothing is "done" until it ran. Report real results, with output when something 
 | Live | real provider, test accounts only | `MY_MAIL_LIVE=1 cargo test --workspace -- --ignored` |
 | App | the built app, run and used | `cargo run -p my-mail` on Linux, Wayland and X11 |
 
-Before every commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
-the tests of the changed crates once (`cargo test -p <crate>`; CI runs `cargo test --workspace` on every push), the QML tests when the interface changed, and the live tests when the
-change touches a provider, sign-in, sync or sending.
+**When they run** ("Write first, build once" in `CLAUDE.md`, the owner's permanent rule, 2026-12-25): agents write tests and
+run none. The main session merges all parts, then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+and every row above except the live tests once, before the push. Independent suites run side by side as long as the computer
+carries it. What falls is mended by whoever wrote it, and only that and what the mend touched runs again. Live tests come at
+the end, before the release.
 
 ## Live tests
 - Marked `#[ignore]` and gated on `MY_MAIL_LIVE=1`, so public CI and contributors without accounts

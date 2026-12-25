@@ -417,9 +417,6 @@ TestCase {
         const calendar = findChild(host, "showCalendar")
         verify(!newMail.enabled && calendar.enabled)
         verify(findChild(host, "showMail").current && !calendar.current)
-        host.pane.calendar = true
-        verify(!findChild(host, "showMail").current && calendar.current)
-        host.pane.calendar = false
         mouseClick(findChild(host, "showMail"))
         host.commands.available = host.commands.available.concat(["new-mail"])
         verify(newMail.enabled)
@@ -458,7 +455,7 @@ TestCase {
     function test_tab_order() {
         const host = make()
         tree(host).forceActiveFocus(Qt.TabFocusReason)
-        for (const name of ["showMail", "showCalendar", "folderTree"]) {
+        for (const name of ["showMail", "showCalendar", "showContacts", "folderTree"]) {
             keyClick(Qt.Key_Tab)
             verify(findChild(host, name).activeFocus, name)
         }
@@ -508,5 +505,57 @@ TestCase {
         verify(!row(host, "Projects").expanded)
         row(host, "Personal").Accessible.pressAction()
         verify(row(host, "Personal").expanded)
+    }
+
+    // --- An account with labels (DESIGN §3.36) --------------------------------------------------------
+
+    function test_labels() {
+        const host = make("labels")
+        const heading = row(host, "Labels")
+        compare(heading.Accessible.role, Accessible.Heading)
+        compare(heading.Accessible.name, "Labels")
+        compare(heading.Accessible.focusable, false)
+        verify(part(heading, "folderHeading").visible)
+        verify(heading.height > 0 && heading.height < 2 * Theme.folderRowHeight)
+        const travel = row(host, "Travel")
+        const norway = row(host, "Norway")
+        compare(travel.Accessible.role, Accessible.TreeItem)
+        verify(part(travel, "labelDot").visible)
+        compare(part(travel, "labelDot").colour, "blue")
+        compare(part(norway, "labelDot").x - part(travel, "labelDot").x, Theme.folderIndentStep)
+        verify(!part(row(host, "Inbox"), "labelDot").visible)
+        // The name starts behind its dot.
+        const name = part(travel, "folderName")
+        const dot = part(travel, "labelDot")
+        verify(name.x >= dot.x + dot.width)
+        compare(row(host, "Family").Accessible.name, "Family, 2 unread")
+    }
+
+    function test_the_keys_pass_over_the_heading_of_the_labels() {
+        const host = make("labels")
+        tree(host).forceActiveFocus(Qt.TabFocusReason)
+        walk(host, "Family", Qt.Key_Down)
+        keyClick(Qt.Key_Up)
+        compare(at(host), "Sent Items")
+        keyClick(Qt.Key_Down)
+        compare(at(host), "Family")
+        keyClick(Qt.Key_Return)
+        verify(host.folders.get(host.folders.currentRow).name === "Family")
+        verify(row(host, "Family").Accessible.selected)
+        // A click on the heading opens nothing, and there is no menu for it.
+        const menu = spy(host.pane, "menuRequested")
+        host.folders.calls = []
+        mouseClick(row(host, "Labels"))
+        mouseClick(row(host, "Labels"), 20, 4, Qt.RightButton)
+        compare(host.folders.calls.filter(call => call.startsWith("openRow")), [])
+        compare(menu.count, 0)
+    }
+
+    function test_a_deep_label_keeps_room_for_its_name() {
+        const host = make("labels")
+        const at = host.folders.count - 1
+        host.folders.setProperty(at, "depth", 30)
+        const deep = row(host, "Norway")
+        tryVerify(() => part(deep, "folderName").width > deep.width / 4)
     }
 }

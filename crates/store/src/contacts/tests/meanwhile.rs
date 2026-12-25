@@ -358,3 +358,38 @@ async fn an_answer_that_was_lost_hides_nothing_somebody_else_wrote() {
     }
     story.end().await;
 }
+
+/// What an own change hid stays hidden when that change is refused and let go, and when it goes out again by another answer than the one about
+/// what somebody else wrote.
+#[tokio::test]
+async fn what_was_hidden_stays_so_however_the_change_ends() {
+    for kind in [Kind::Names, Kind::Items, Kind::Files] {
+        for later in [Wish::Of(Part::Name), Wish::Delete] {
+            for is_replaced in [false, true] {
+                let what = format!("{kind:?} {later:?} replaced {is_replaced}");
+                let mut story = Story::new(kind, false, vec![Wish::Of(Part::Name), later]).await;
+                story.wish().await;
+                story.elsewhere(Part::Name);
+                story.step(Between::Round).await;
+                story.wish().await;
+                let there = &story.world.store;
+                let first = there.waiting_items().await.unwrap().remove(0);
+                there
+                    .item_change_failed(first.id, "no".to_owned())
+                    .await
+                    .unwrap();
+                if is_replaced {
+                    let now = there.item_kept(first.id).await.unwrap();
+                    let decided = there.replace_item_change(first.id, first.call, now).await;
+                    assert!(decided.unwrap(), "{what}");
+                } else {
+                    let gone = there.let_item_change_go(first.id).await;
+                    assert!(gone.unwrap(), "{what}");
+                }
+                // It looks at every step that theirs is not gone before it was asked about.
+                story.end().await;
+                assert!(story.questions > 0, "{what}");
+            }
+        }
+    }
+}

@@ -17,15 +17,19 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use my_mail_model::{
-    AccountId, ClaimedAddress, DisplayName, DraftId, MessageId, SafeFileName, ServerId, Timestamp,
+    AccountId, ClaimedAddress, DisplayName, DraftId, InternetId, MessageId, SafeFileName, ServerId,
+    Timestamp,
 };
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 
 use crate::accounts::durably;
 use crate::db::Db;
+use crate::draft_copies::{self, DraftCopy, HAS_ALL, NewDraftCopy};
 use crate::draft_files::{Copied, CopyError, DraftFiles};
+use crate::keys::OwnKeyId;
 use crate::parcels::{self, Ending, ParcelRow, Protection};
-use crate::{Store, StoreError, Touched, draft_rows, messages};
+use crate::sealed_drafts::{leave_behind, not_held_back, suits};
+use crate::{Store, StoreError, Touched, draft_rows, meeting_orders, messages};
 
 /// A draft to be kept.
 #[derive(Clone, PartialEq, Eq)]
@@ -98,6 +102,9 @@ pub struct DraftRow {
     /// The draft that took its place, when this is only what stayed behind on the server
     /// ([`Store::move_draft`]).
     pub left_for: Option<DraftId>,
+    /// A version of it at a server was gone, and not through us: another device sent it, changed it or deleted it, and nobody can say which.
+    /// The user has not heard of that yet ([`Store::draft_copies_gone`], [`Store::draft_gone_was_told`]).
+    pub was_gone: bool,
     /// Its files, in the order they were added, those that were taken out and may still be on the
     /// server included.
     pub files: Vec<DraftFile>,
@@ -105,6 +112,22 @@ pub struct DraftRow {
     pub outbox: Option<OutboxRow>,
     /// What it was sealed as, in the order they go. Read together with `outbox`.
     pub parcels: Vec<ParcelRow>,
+    /// Its versions at a server where each is a message of its own, the oldest first.
+    pub copies: Vec<DraftCopy>,
+    /// How it is to go out. The text of an encrypted one is encrypted here, too (`sealed_drafts.rs`).
+    pub protection: Protection,
+    /// Which of our keys opens its text, when that is encrypted. `None` as well for one that was sealed before that was noted.
+    pub sealed_for: Option<OwnKeyId>,
+    /// Whether it has an encrypted text. Until one was written down it has none ([`crate::DraftText::NotYet`]).
+    pub has_sealed_text: bool,
+    /// What the server has of it is deleted for good and not put into Deleted Items: all of it is in the draft that took its place, which may
+    /// be encrypted now or later.
+    pub erase: bool,
+    /// The mail about a meeting this is, in the core's words ([`Store::queue_meeting`]); `None` for one that somebody writes.
+    pub meeting: Option<String>,
+    /// It was to be sent, and my-mail ended before it was known whether it goes encrypted. The user has not heard of that yet
+    /// ([`Store::draft_was_held_back`], [`Store::draft_held_back_was_told`]).
+    pub held_back: bool,
 }
 
 impl fmt::Debug for DraftRow {
@@ -118,7 +141,11 @@ impl fmt::Debug for DraftRow {
             .field("files", &self.files)
             .field("outbox", &self.outbox)
             .field("parcels", &self.parcels)
+            .field("copies", &self.copies)
+            .field("was_gone", &self.was_gone)
             .field("dropped", &self.dropped)
+            .field("held_back", &self.held_back)
+            .field("protection", &self.protection)
             .finish_non_exhaustive()
     }
 }
@@ -159,6 +186,66 @@ pub struct DraftFile {
     pub origin: Option<Origin>,
     /// Whether the user took it out; it stays until the server has none.
     pub dropped: bool,
+    /// The size of the copy when it is encrypted for the writer of the draft (`sealed_drafts.rs`); `None` for one that is the file.
+    pub sealed_size: Option<u64>,
+    /// Which of our keys opens that copy. `None` as well for one that was sealed before that was noted.
+    pub sealed_for: Option<OwnKeyId>,
+    /// Whom it names in Bcc, when it is a message that did.
+    pub hidden: Option<HiddenPeople>,
+}
+
+/// An attached message names people in Bcc, whom nobody it goes to is to know of. Who they are isn't noted: they stand in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HiddenPeople {
+    /// How many.
+    pub count: u32,
+    /// What becomes of them.
+    pub fate: HiddenFate,
+}
+
+/// What the user said of people in the Bcc of an attached message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenFate {
+    /// Nothing yet: the mail doesn't go before that.
+    Asks,
+    /// The same, and the message is signed: they aren't taken out of it.
+    AsksSigned,
+    /// They stay in.
+    LeftIn,
+    /// They are not in the copy any more.
+    TakenOut,
+}
+
+impl HiddenFate {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Asks => "asks",
+            Self::AsksSigned => "asks_signed",
+            Self::LeftIn => "left_in",
+            Self::TakenOut => "taken_out",
+        }
+    }
+
+    fn of_word(word: &str) -> Option<Self> {
+        [Self::Asks, Self::AsksSigned, Self::LeftIn, Self::TakenOut]
+            .into_iter()
+            .find(|fate| fate.word() == word)
+    }
+
+    /// Whether the user has yet to say something.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Asks | Self::AsksSigned)
+    }
+}
+
+impl DraftFile {
+    /// Whether it names people in Bcc and the user has yet to say what becomes of them. Until then no server has it, and neither has it the
+    /// question: that is here alone.
+    #[must_use]
+    pub fn asks(&self) -> bool {
+        !self.dropped && self.hidden.is_some_and(|hidden| hidden.fate.is_open())
+    }
 }
 
 impl fmt::Debug for DraftFile {
@@ -187,10 +274,14 @@ pub struct NewDraftFile {
     pub content_id: Option<String>,
     /// The copy on this computer.
     pub copy: Option<Copied>,
+    /// When that copy is encrypted, as the draft is (`sealed_drafts.rs`): which of our keys opens it.
+    pub sealed_for: Option<OwnKeyId>,
     /// The attachment on the server, when it is there already.
     pub server_id: Option<ServerId>,
     /// Where it can be fetched from.
     pub origin: Option<Origin>,
+    /// Whom it names in Bcc, when it is a message that does.
+    pub hidden: Option<HiddenPeople>,
 }
 
 /// A message on its way out, as the core writes it.
@@ -235,7 +326,7 @@ impl DraftRow {
             version: self.version,
             account: self.account,
             files: files.map(|file| file.id).collect(),
-            protection: Protection::None,
+            protection: self.protection,
         }
     }
 }
@@ -298,7 +389,7 @@ impl fmt::Debug for KnownPerson {
     }
 }
 
-const DRAFTS: &str = "drafts";
+pub(crate) const DRAFTS: &str = "drafts";
 const FILES: &str = "draft_files";
 
 /// The most unconfirmed writes that are remembered of a draft.
@@ -360,10 +451,18 @@ struct RawDraft {
     written: Vec<u8>,
     left_for: Option<i64>,
     version: i64,
+    was_gone: bool,
+    protection: String,
+    erase: bool,
+    sealed_for: Option<OwnKeyId>,
+    has_sealed_text: bool,
+    meeting: Option<String>,
+    held_back: bool,
 }
 
 const DRAFT_COLUMNS: &str = "id, account_id, server_key, fields, revision, saved_revision, \
-    server_id, asked, seen_at, seen, changed_at, saved_at, dropped, written, left_for, version";
+    server_id, asked, seen_at, seen, changed_at, saved_at, dropped, written, left_for, version, was_gone, protection, erase, sealed_for, \
+    sealed IS NOT NULL, meeting, held_back";
 
 impl RawDraft {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -384,6 +483,13 @@ impl RawDraft {
             written: row.get(13)?,
             left_for: row.get(14)?,
             version: row.get(15)?,
+            was_gone: row.get(16)?,
+            protection: row.get(17)?,
+            erase: row.get(18)?,
+            sealed_for: row.get(19)?,
+            has_sealed_text: row.get(20)?,
+            meeting: row.get(21)?,
+            held_back: row.get(22)?,
         })
     }
 
@@ -414,9 +520,17 @@ impl RawDraft {
             saved_at: self.saved_at.map(Timestamp::from_unix_millis),
             dropped: self.dropped,
             left_for: self.left_for.and_then(DraftId::from_raw),
+            was_gone: self.was_gone,
             files: files_of(db, self.id)?,
             outbox: outbox_of(db, self.id)?,
             parcels: parcels::of_draft(db, self.id)?,
+            copies: draft_copies::of_draft(db, self.id)?,
+            protection: Protection::of(&self.protection).ok_or_else(|| invalid("protection"))?,
+            sealed_for: self.sealed_for,
+            has_sealed_text: self.has_sealed_text,
+            erase: self.erase,
+            meeting: self.meeting,
+            held_back: self.held_back,
         })
     }
 }
@@ -488,7 +602,8 @@ fn files_of(db: Db<'_>, draft: i64) -> Result<Vec<DraftFile>, StoreError> {
     type Ids = [Option<String>; 4];
     let rows: Vec<(DraftFile, Ids)> = db.all(
         "SELECT id, name, media_type, size, content_id, stored, asked, dropped, server_id, \
-         origin_message, origin_attachment, origin_account, sha256 FROM draft_files WHERE draft_id = ?1 ORDER BY id",
+         origin_message, origin_attachment, origin_account, sha256, sealed_size, sealed_for, hidden, hidden_count \
+         FROM draft_files WHERE draft_id = ?1 ORDER BY id",
         [draft],
         |row| {
             let file = DraftFile {
@@ -501,6 +616,11 @@ fn files_of(db: Db<'_>, draft: i64) -> Result<Vec<DraftFile>, StoreError> {
                 sha256: row.get(12)?,
                 asked: row.get(6)?,
                 dropped: row.get(7)?,
+                sealed_size: row
+                    .get::<_, Option<i64>>(13)?
+                    .and_then(|size| u64::try_from(size).ok()),
+                sealed_for: row.get(14)?,
+                hidden: hidden_from(row.get(15)?, row.get(16)?),
                 server_id: None,
                 origin: None,
             };
@@ -532,7 +652,15 @@ fn files_of(db: Db<'_>, draft: i64) -> Result<Vec<DraftFile>, StoreError> {
         .collect()
 }
 
-fn draft(db: Db<'_>, id: DraftId) -> Result<Option<DraftRow>, StoreError> {
+/// A fate nobody knows, which no version of my-mail wrote, is one that has to be asked about.
+fn hidden_from(fate: Option<String>, count: Option<i64>) -> Option<HiddenPeople> {
+    Some(HiddenPeople {
+        fate: HiddenFate::of_word(&fate?).unwrap_or(HiddenFate::Asks),
+        count: count.map_or(1, number),
+    })
+}
+
+pub(crate) fn draft(db: Db<'_>, id: DraftId) -> Result<Option<DraftRow>, StoreError> {
     db.first(
         &format!("SELECT {DRAFT_COLUMNS} FROM drafts WHERE id = ?1"),
         [id.raw()],
@@ -566,7 +694,8 @@ pub(crate) fn write_outbox(db: Db<'_>, id: DraftId, row: &OutboxRow) -> Result<(
             row.agreed.protection.word()
         ],
     )?;
-    Ok(())
+    // It goes now, so nothing is left to be said of the last time.
+    not_held_back(db, id)
 }
 
 /// The message `old` of the account keyed `account` has the id `new` from now on: a draft's copy on the server, the message a file is
@@ -619,12 +748,14 @@ pub(crate) fn renamed(db: Db<'_>, account: &str, old: &str, new: &str) -> Result
 pub(crate) fn part_with_new_key(db: Db<'_>, id: DraftId) -> Result<(), StoreError> {
     // The core's keys are 32 random digits too.
     let key = AccountId::random().to_string().replace('-', "");
+    draft_copies::forget_there(db, id)?;
     part_from_server(db, id, &key)
 }
 
 /// The draft is no longer the one on the server. What only the server has of its files is fetched
-/// from the old one. (The copy of a file that was taken out goes at the next start.)
-fn part_from_server(db: Db<'_>, id: DraftId, key: &str) -> Result<(), StoreError> {
+/// from the old one. (The copy of a file that was taken out goes at the next start.) What becomes
+/// of its versions (`draft_copies.rs`) is the caller's.
+pub(crate) fn part_from_server(db: Db<'_>, id: DraftId, key: &str) -> Result<(), StoreError> {
     db.run(
         "UPDATE draft_files SET \
          origin_attachment = coalesce(origin_attachment, server_id), \
@@ -679,13 +810,12 @@ fn end_draft_file(db: Db<'_>, file: i64, for_good: bool) -> Result<Vec<String>, 
 /// not among them, and one that was thrown away only while the server still has its copy.
 pub(crate) fn drafts_not_on_server(db: Db<'_>, account: &str) -> Result<Vec<DraftId>, StoreError> {
     let ids: Vec<i64> = db.all(
-        "SELECT id FROM drafts AS d WHERE account_id = ?1 \
-         AND NOT EXISTS (SELECT 1 FROM outbox AS o WHERE o.draft_id = d.id) \
-         AND CASE WHEN dropped = 1 THEN server_id IS NOT NULL \
-           ELSE server_id IS NULL OR saved_revision < revision \
-             OR EXISTS (SELECT 1 FROM draft_files AS f WHERE f.draft_id = d.id \
-               AND (f.dropped = 1 OR f.server_id IS NULL)) END \
-         ORDER BY id",
+        &format!(
+            "SELECT id FROM drafts AS d WHERE account_id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM outbox AS o WHERE o.draft_id = d.id) \
+             AND CASE WHEN dropped = 1 THEN server_id IS NOT NULL OR {} ELSE NOT {HAS_ALL} END ORDER BY id",
+            draft_copies::HAS_ANY
+        ),
         [account],
         |row| row.get(0),
     )?;
@@ -695,7 +825,7 @@ pub(crate) fn drafts_not_on_server(db: Db<'_>, account: &str) -> Result<Vec<Draf
 }
 
 /// Deletes a draft with the rows of its files. The copies nobody needs any more.
-fn delete_with_files(db: Db<'_>, id: DraftId) -> Result<Vec<String>, StoreError> {
+pub(crate) fn delete_with_files(db: Db<'_>, id: DraftId) -> Result<Vec<String>, StoreError> {
     let gone = copies(db, "draft_id = ?1", id.raw())?;
     db.run("DELETE FROM drafts WHERE id = ?1", [id.raw()])?;
     unused(db, gone)
@@ -703,7 +833,7 @@ fn delete_with_files(db: Db<'_>, id: DraftId) -> Result<Vec<String>, StoreError>
 
 /// Those of the copies `gone` that no other file has: one that may still arrive in a draft that was left behind
 /// ([`Store::move_draft`]) is known by the same copy.
-fn unused(db: Db<'_>, mut gone: Vec<String>) -> Result<Vec<String>, StoreError> {
+pub(crate) fn unused(db: Db<'_>, mut gone: Vec<String>) -> Result<Vec<String>, StoreError> {
     let mut used = Vec::new();
     for name in &gone {
         used.push(db.exists("SELECT 1 FROM draft_files WHERE stored = ?1", [name])?);
@@ -723,7 +853,7 @@ fn copies(db: Db<'_>, condition: &str, id: i64) -> Result<Vec<String>, StoreErro
 }
 
 /// The write of [`Store::add_draft`].
-fn insert_draft(db: Db<'_>, new: &NewDraft) -> Result<DraftId, StoreError> {
+pub(crate) fn insert_draft(db: Db<'_>, new: &NewDraft) -> Result<DraftId, StoreError> {
     let account = new.account.to_string();
     if !db.exists("SELECT 1 FROM accounts WHERE id = ?1", [&account])? {
         return Err(StoreError::NotFound { id: new.account });
@@ -754,6 +884,44 @@ fn insert_draft(db: Db<'_>, new: &NewDraft) -> Result<DraftId, StoreError> {
         .ok_or_else(|| db.invalid(DRAFTS, "id"))
 }
 
+/// Adds a file to a draft: as the number `place`, if one is given, with its copy here and the sum of that.
+pub(crate) fn insert_file(
+    db: Db<'_>,
+    id: DraftId,
+    file: &NewDraftFile,
+    place: Option<i64>,
+    (stored, sha256, sealed_size): (Option<String>, Option<[u8; 32]>, Option<i64>),
+) -> Result<Option<i64>, StoreError> {
+    let origin = file.origin.as_ref();
+    // Nobody can open a copy that isn't there.
+    let sealed_for = file.sealed_for.filter(|_| sealed_size.is_some());
+    db.first(
+        "INSERT INTO draft_files (draft_id, name, media_type, size, content_id, \
+         stored, server_id, origin_message, origin_attachment, origin_account, id, sha256, sealed_size, sealed_for, \
+         hidden, hidden_count) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) RETURNING id",
+        params![
+            id.raw(),
+            file.name.as_str(),
+            file.media_type,
+            i64::try_from(file.size).unwrap_or(i64::MAX),
+            file.content_id,
+            stored,
+            file.server_id.as_ref().map(ServerId::as_str),
+            origin.map(|origin| origin.message.as_str()),
+            origin.map(|origin| origin.attachment.as_str()),
+            origin.map(|origin| origin.account.to_string()),
+            place,
+            sha256,
+            sealed_size,
+            sealed_for,
+            file.hidden.map(|hidden| hidden.fate.word()),
+            file.hidden.map(|hidden| hidden.count),
+        ],
+        |row| row.get(0),
+    )
+}
+
 /// The write of [`Store::draft_writing`].
 fn note_words(db: Db<'_>, id: DraftId, words: Vec<[u8; 32]>) -> Result<(), StoreError> {
     let before: Option<Vec<u8>> = db.first(
@@ -774,6 +942,9 @@ fn note_words(db: Db<'_>, id: DraftId, words: Vec<[u8; 32]>) -> Result<(), Store
 
 /// The write of [`Store::drop_draft`].
 fn drop_draft(db: Db<'_>, id: DraftId, dropped: bool) -> Result<Touched, StoreError> {
+    if !dropped && meeting_orders::is_overtaken(db, id)? {
+        return Err(StoreError::Overtaken { draft: id });
+    }
     db.run(
         "UPDATE drafts SET dropped = ?2 WHERE id = ?1",
         params![id.raw(), dropped],
@@ -806,9 +977,39 @@ impl Store {
             .await
     }
 
+    /// Keeps a draft that was opened from a server where each version is a message of its own, with its `files`, whose content is there:
+    /// all of it or nothing, so that a draft without its files never takes the place of the one with them. `copy` is that version; which
+    /// files and which revision are in it is filled in here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::add_draft`].
+    pub async fn add_opened_draft(
+        &self,
+        new: NewDraft,
+        files: Vec<NewDraftFile>,
+        mut copy: NewDraftCopy,
+    ) -> Result<DraftId, StoreError> {
+        self.durable_step(move |db| {
+            let id = insert_draft(db, &new)?;
+            copy.files.clear();
+            for file in &files {
+                let added = insert_file(db, id, file, None, (None, None))?;
+                copy.files.extend(added);
+            }
+            copy.revision = 1;
+            if let Some(server) = &new.server {
+                draft_copies::was_opened(db, id, new.account, &copy, &server.id)?;
+            }
+            Ok(id)
+        })
+        .await
+    }
+
     /// Keeps a copy of a draft that is one too many at the server as a draft the user threw away, all of it or nothing: `new` with the
     /// server's copy, the words that say that nobody else changed it ([`Store::draft_writing`]), and that it is hidden
-    /// ([`Store::drop_draft`]). `left_for` is the draft that took its place ([`DraftRow::left_for`]). Were these written one after the other, my-mail could end in between and the copy would be a draft like any other.
+    /// ([`Store::drop_draft`]). `left_for` is the draft that took its place ([`DraftRow::left_for`]): it has all of this one, which is deleted for good
+    /// then ([`DraftRow::erase`]). Were these written one after the other, my-mail could end in between and the copy would be a draft like any other.
     ///
     /// # Errors
     ///
@@ -824,8 +1025,8 @@ impl Store {
                 let id = insert_draft(db, &new)?;
                 // Nobody waits for it when that one is gone by now.
                 db.run(
-                    "UPDATE drafts SET left_for = (SELECT id FROM drafts WHERE id = ?2) WHERE id = ?1",
-                    params![id.raw(), left_for.map(DraftId::raw)],
+                    "UPDATE drafts SET left_for = (SELECT id FROM drafts WHERE id = ?2), erase = ?3 WHERE id = ?1",
+                    params![id.raw(), left_for.map(DraftId::raw), left_for.is_some()],
                 )?;
                 note_words(db, id, words)?;
                 Ok((id, drop_draft(db, id, true)?))
@@ -887,17 +1088,21 @@ impl Store {
             .await
     }
 
-    /// The draft `id` and its text, both of the same revision.
+    /// The draft `id` and its text, both of the same revision. Not for one that is encrypted: whoever can meet one asks for
+    /// [`Store::draft_and_text`].
     ///
     /// # Errors
     ///
-    /// As [`Store::draft`].
+    /// As [`Store::draft`], and [`StoreError::DraftIsSealed`].
     pub async fn whole_draft(&self, id: DraftId) -> Result<Option<(DraftRow, String)>, StoreError> {
         self.call(move |connection, path| {
             let db = Db::new(connection, path);
             let Some(row) = draft(db, id)? else {
                 return Ok(None);
             };
+            if row.protection == Protection::Encrypted {
+                return Err(StoreError::DraftIsSealed);
+            }
             let body = db.first("SELECT body FROM drafts WHERE id = ?1", [id.raw()], |row| {
                 row.get(0)
             })?;
@@ -935,7 +1140,7 @@ impl Store {
         .await
     }
 
-    /// The draft whose copy on the server is `server_id`.
+    /// The draft whose copy on the server is `server_id`, or was before another version took its place.
     ///
     /// # Errors
     ///
@@ -947,8 +1152,34 @@ impl Store {
     ) -> Result<Option<DraftId>, StoreError> {
         self.call(move |connection, path| {
             let id: Option<i64> = Db::new(connection, path).first(
-                "SELECT id FROM drafts WHERE account_id = ?1 AND server_id = ?2",
+                "SELECT id FROM drafts WHERE account_id = ?1 AND server_id = ?2 UNION ALL \
+                 SELECT draft_id FROM draft_copies WHERE account_id = ?1 AND server_id = ?2 LIMIT 1",
                 params![account.to_string(), server_id.as_str()],
+                |row| row.get(0),
+            )?;
+            Ok(id.and_then(DraftId::from_raw))
+        })
+        .await
+    }
+
+    /// The draft a version of which has this `Message-ID` and size, also when nobody knows yet that it arrived. Another program that
+    /// changes a version may leave it its `Message-ID`: with another size it is not ours any more. How long the server says one is that it
+    /// did not answer for is not known, so that one is known by its name.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Store::accounts`].
+    pub async fn draft_of_version(
+        &self,
+        account: AccountId,
+        internet_id: InternetId,
+        size: u64,
+    ) -> Result<Option<DraftId>, StoreError> {
+        self.call(move |connection, path| {
+            let id: Option<i64> = Db::new(connection, path).first(
+                "SELECT c.draft_id FROM draft_copies AS c JOIN drafts AS d ON d.id = c.draft_id \
+                 WHERE c.account_id = ?1 AND c.internet_id = ?2 AND (c.size = ?3 OR c.state = 'asked') ORDER BY d.dropped LIMIT 1",
+                params![account.to_string(), internet_id.as_str(), i64::try_from(size).unwrap_or(i64::MAX)],
                 |row| row.get(0),
             )?;
             Ok(id.and_then(DraftId::from_raw))
@@ -1059,12 +1290,29 @@ impl Store {
         account: AccountId,
         key: String,
     ) -> Result<(), StoreError> {
+        self.part_draft_from(id, account, key, Vec::new()).await
+    }
+
+    /// The same, and of its versions at the server these are somebody else's too, though nobody knew whether they arrived.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::part_draft`].
+    pub async fn part_draft_from(
+        &self,
+        id: DraftId,
+        account: AccountId,
+        key: String,
+        copies: Vec<i64>,
+    ) -> Result<(), StoreError> {
         self.call(move |connection, path| {
             lasting(connection, path, |db| {
                 let to = account.to_string();
                 if !db.exists("SELECT 1 FROM accounts WHERE id = ?1", [&to])? {
                     return Err(StoreError::NotFound { id: account });
                 }
+                draft_copies::forget(db, id, &copies)?;
+                draft_copies::forget_there(db, id)?;
                 part_from_server(db, id, &key)?;
                 db.run(
                     "UPDATE drafts SET account_id = ?2 WHERE id = ?1",
@@ -1105,52 +1353,48 @@ impl Store {
                     "UPDATE drafts SET account_id = ?2 WHERE id = ?1",
                     params![id.raw(), to],
                 )?;
-                if row.server.is_none() && !row.asked {
-                    return Ok(None);
-                }
-                let copy = row.server.as_ref();
-                let left: Option<i64> = db.first(
-                    "INSERT INTO drafts (account_id, server_key, fields, body, revision, \
-                     server_id, asked, changed_at, dropped, seen_at, seen, written, left_for) \
-                     VALUES (?1, ?2, ?3, '', 1, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10) RETURNING id",
-                    params![
-                        row.account.to_string(),
-                        row.key,
-                        row.fields,
-                        copy.map(|copy| copy.id.as_str()),
-                        row.asked,
-                        Timestamp::now().unix_millis(),
-                        copy.and_then(|copy| copy.seen_at)
-                            .map(Timestamp::unix_millis),
-                        copy.and_then(|copy| copy.seen),
-                        row.written.concat(),
-                        id.raw()
-                    ],
-                    |row| row.get(0),
-                )?;
-                for file in &row.files {
-                    if file.server_id.is_some() || file.asked {
-                        db.run(
-                            "INSERT INTO draft_files (draft_id, name, media_type, size, \
-                             content_id, server_id, asked, stored, sha256) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                            params![
-                                left,
-                                file.name.as_str(),
-                                file.media_type,
-                                i64::try_from(file.size).unwrap_or(i64::MAX),
-                                file.content_id,
-                                file.server_id.as_ref().map(ServerId::as_str),
-                                file.asked,
-                                // Only its content tells whether one that arrives is this one.
-                                file.stored.as_ref().filter(|_| file.server_id.is_none()),
-                                file.sha256.filter(|_| file.server_id.is_none())
-                            ],
-                        )?;
-                    }
-                }
-                Ok(left.and_then(DraftId::from_raw))
+                leave_behind(db, &row, false)
             })
+        })
+        .await
+    }
+
+    /// Parts a draft that is done with from what the servers have of it: that is a draft of its own from now on, which was thrown away,
+    /// under `key` and with `fields`. Its number; `None` when they have nothing.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn leave_draft_copies(
+        &self,
+        id: DraftId,
+        key: String,
+        fields: String,
+    ) -> Result<Option<DraftId>, StoreError> {
+        self.durable_step(move |db| {
+            let Some(row) = draft(db, id)?.filter(|row| !row.copies.is_empty()) else {
+                return Ok(None);
+            };
+            db.run(
+                "UPDATE drafts SET server_id = NULL, saved_revision = 0, saved_at = NULL WHERE id = ?1",
+                [id.raw()],
+            )?;
+            let left: Option<i64> = db.first(
+                "INSERT INTO drafts (account_id, server_key, fields, body, revision, server_id, changed_at, dropped) \
+                 VALUES (?1, ?2, ?3, '', 1, ?4, ?5, 1) RETURNING id",
+                params![
+                    row.account.to_string(),
+                    key,
+                    fields,
+                    row.server.as_ref().map(|copy| copy.id.as_str()),
+                    Timestamp::now().unix_millis()
+                ],
+                |row| row.get(0),
+            )?;
+            let left = left.and_then(DraftId::from_raw);
+            let left = left.ok_or_else(|| db.invalid(DRAFTS, "id"))?;
+            draft_copies::hand_over(db, id, left)?;
+            Ok(Some(left))
         })
         .await
     }
@@ -1160,7 +1404,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// The write errors of [`Store::add_account`].
+    /// [`StoreError::Overtaken`] when it is a mail to guests that would come back beside another one that says the same, or after the user
+    /// left it at that; and the write errors of [`Store::add_account`].
     pub async fn drop_draft(&self, id: DraftId, dropped: bool) -> Result<Touched, StoreError> {
         self.call(move |connection, path| {
             lasting(connection, path, |db| drop_draft(db, id, dropped))
@@ -1216,6 +1461,7 @@ impl Store {
         self.call(move |connection, path| {
             let gone = lasting(connection, path, |db| {
                 let sealed = parcels::end(db, id, Ending::Done)?;
+                meeting_orders::was_given(db, id)?;
                 let mut gone = delete_with_files(db, id)?;
                 gone.extend(sealed);
                 Ok(gone)
@@ -1227,8 +1473,8 @@ impl Store {
     }
 
     /// Deletes a draft another device has a newer version of, if nothing happened to it here since `seen`
-    /// was read: it has the same revision and files, the server has all of it, and it neither waits in
-    /// the outbox nor was thrown away. `false` when it stays.
+    /// was read: it has the same revision and files, the server has all of it, it neither waits in the outbox nor was thrown away, and
+    /// the user knows all there is to know of it ([`DraftRow::was_gone`]). `false` when it stays.
     ///
     /// # Errors
     ///
@@ -1249,11 +1495,10 @@ impl Store {
                 }
                 let gone = copies(db, "draft_id = ?1", id.raw())?;
                 let deleted = db.run(
-                    "DELETE FROM drafts WHERE id = ?1 AND revision = ?2 \
-                     AND saved_revision = revision AND server_id IS ?3 AND dropped = 0 \
-                     AND id NOT IN (SELECT draft_id FROM outbox) \
-                     AND id NOT IN (SELECT draft_id FROM draft_files WHERE server_id IS NULL \
-                       OR dropped = 1)",
+                    &format!(
+                        "DELETE FROM drafts AS d WHERE id = ?1 AND revision = ?2 AND {HAS_ALL} \
+                         AND server_id IS ?3 AND dropped = 0 AND was_gone = 0 AND id NOT IN (SELECT draft_id FROM outbox)"
+                    ),
                     params![
                         id.raw(),
                         revision,
@@ -1274,20 +1519,29 @@ impl Store {
     }
 
     /// Tidies up at the start: drafts the server has as they are and that nobody changed since `before`
-    /// go, and so do parcels that are done with since a day, and copies of files that nothing names.
+    /// go, but for those of which the user has to hear something ([`DraftRow::was_gone`], [`DraftRow::held_back`]) and for `keep`,
+    /// of which something is only here, as their fields say. One that is encrypted stays: only by what is here is it known that a key is
+    /// still needed. So do parcels that are done with since a day, and copies of files that nothing names.
     ///
     /// # Errors
     ///
     /// The write errors of [`Store::add_account`].
-    pub async fn tidy_drafts(&self, before: Timestamp) -> Result<(), StoreError> {
+    pub async fn tidy_drafts(
+        &self,
+        before: Timestamp,
+        keep: Vec<DraftId>,
+    ) -> Result<(), StoreError> {
+        let kept: Vec<_> = keep.into_iter().map(|id| id.raw().to_string()).collect();
+        // Numbers alone.
+        let kept = kept.join(", ");
         let files = self.draft_files();
         self.call(move |connection, path| {
             let known = lasting(connection, path, |db| {
                 db.run(
-                    "DELETE FROM drafts WHERE saved_revision = revision AND dropped = 0 \
-                     AND changed_at < ?1 AND id NOT IN (SELECT draft_id FROM outbox) \
-                     AND id NOT IN (SELECT draft_id FROM draft_files WHERE server_id IS NULL \
-                       OR dropped = 1)",
+                    &format!(
+                        "DELETE FROM drafts AS d WHERE {HAS_ALL} AND dropped = 0 AND was_gone = 0 AND held_back = 0 AND changed_at < ?1 AND protection <> 'encrypted' \
+                         AND id NOT IN (SELECT draft_id FROM outbox) AND id NOT IN ({kept})"
+                    ),
                     [before.unix_millis()],
                 )?;
                 let mut known = db.all(
@@ -1296,6 +1550,7 @@ impl Store {
                     |row| row.get::<_, String>(0),
                 )?;
                 known.extend(parcels::tidy(db)?);
+                known.extend(crate::calendars::files::needed(db)?);
                 Ok(known)
             })?;
             files.sweep(&known.into_iter().collect::<HashSet<_>>())
@@ -1416,11 +1671,16 @@ impl Store {
         self.call(move |connection, path| {
             let mut copy = file.copy.take();
             let sha256 = copy.as_ref().and_then(Copied::sha256);
+            let sealed_size = copy
+                .as_ref()
+                .filter(|_| file.sealed_for.is_some())
+                .map(|copy| i64::try_from(copy.size()).unwrap_or(i64::MAX));
             let stored = copy.as_mut().map(|copy| copy.keep().to_owned());
             let added = lasting(connection, path, |db| {
                 if !db.exists("SELECT 1 FROM drafts WHERE id = ?1", [id.raw()])? {
                     return Ok(None);
                 }
+                suits(db, id.raw(), stored.is_some(), file.sealed_for.is_some())?;
                 let mut place = None;
                 if let Some(old) = old {
                     let deleted = db.run(
@@ -1431,27 +1691,7 @@ impl Store {
                     // They are shown in the order of their numbers.
                     place = (deleted > 0).then_some(old);
                 }
-                let origin = file.origin.as_ref();
-                db.first(
-                    "INSERT INTO draft_files (draft_id, name, media_type, size, content_id, \
-                     stored, server_id, origin_message, origin_attachment, origin_account, id, sha256) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) RETURNING id",
-                    params![
-                        id.raw(),
-                        file.name.as_str(),
-                        file.media_type,
-                        i64::try_from(file.size).unwrap_or(i64::MAX),
-                        file.content_id,
-                        stored,
-                        file.server_id.as_ref().map(ServerId::as_str),
-                        origin.map(|origin| origin.message.as_str()),
-                        origin.map(|origin| origin.attachment.as_str()),
-                        origin.map(|origin| origin.account.to_string()),
-                        place,
-                        sha256,
-                    ],
-                    |row| row.get(0),
-                )
+                insert_file(db, id, &file, place, (stored, sha256, sealed_size))
             });
             if !matches!(added, Ok(Some(_)))
                 && let Some(copy) = &mut copy
@@ -1475,6 +1715,10 @@ impl Store {
             let sha256 = copy.sha256();
             let name = copy.keep().to_owned();
             let filled = lasting(connection, path, |db| {
+                let whose = "SELECT draft_id FROM draft_files WHERE id = ?1";
+                if let Some(draft) = db.first(whose, [file], |row| row.get(0))? {
+                    suits(db, draft, true, false)?;
+                }
                 Ok(db.run(
                     "UPDATE draft_files SET stored = ?2, size = ?3, sha256 = ?4 \
                      WHERE id = ?1 AND stored IS NULL",
@@ -1583,6 +1827,71 @@ impl Store {
                 copies.remove(gone);
             }
             Ok(gone.is_some())
+        })
+        .await
+    }
+
+    /// Notes that the people in the Bcc of these files stay in: those of them that were asked about.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn leave_hidden_in(&self, files: Vec<i64>) -> Result<(), StoreError> {
+        self.call(move |connection, path| {
+            lasting(connection, path, |db| {
+                for file in files {
+                    db.run(
+                        "UPDATE draft_files SET hidden = 'left_in' WHERE id = ?1 AND hidden IN ('asks', 'asks_signed')",
+                        [file],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Takes `old` out of the draft and puts `file` in, which is it without the people in its Bcc: both or neither. It gets a number of its
+    /// own, so that nothing that is under way with the old one is taken for it. `None`, and nothing is changed, when `old` is not there
+    /// any more or has another copy than `stored`.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn put_without_hidden(
+        &self,
+        id: DraftId,
+        (old, stored): (i64, Option<String>),
+        mut file: NewDraftFile,
+    ) -> Result<Option<i64>, StoreError> {
+        let copies = self.draft_files();
+        self.call(move |connection, path| {
+            let mut copy = file.copy.take();
+            let sha256 = copy.as_ref().and_then(Copied::sha256);
+            let sealed_size = copy
+                .as_ref()
+                .filter(|_| file.sealed_for.is_some())
+                .map(|copy| i64::try_from(copy.size()).unwrap_or(i64::MAX));
+            let name = copy.as_mut().map(|copy| copy.keep().to_owned());
+            let put = lasting(connection, path, |db| {
+                let is_there = "SELECT 1 FROM draft_files WHERE id = ?1 AND draft_id = ?2 AND stored IS ?3 AND dropped = 0";
+                if !db.exists(is_there, params![old, id.raw(), stored])? {
+                    return Ok(None);
+                }
+                suits(db, id.raw(), name.is_some(), file.sealed_for.is_some())?;
+                let gone = end_draft_file(db, old, false)?;
+                let added = insert_file(db, id, &file, None, (name, sha256, sealed_size))?;
+                Ok(added.map(|added| (added, gone)))
+            });
+            if !matches!(put, Ok(Some(_)))
+                && let Some(copy) = &mut copy
+            {
+                copy.release();
+            }
+            Ok(put?.map(|(added, gone)| {
+                copies.remove(&gone);
+                added
+            }))
         })
         .await
     }
@@ -1838,7 +2147,7 @@ impl Store {
 /// See [`Store::account_addresses`].
 pub(crate) fn addresses(db: Db<'_>, account: AccountId) -> Result<Vec<String>, StoreError> {
     db.all(
-        "SELECT address_key FROM account_addresses WHERE account_id = ?1 ORDER BY address_key",
+        "SELECT DISTINCT address_key(address_key) FROM account_addresses WHERE account_id = ?1 ORDER BY 1",
         [account.to_string()],
         |row| row.get(0),
     )
@@ -1852,12 +2161,12 @@ fn people(db: Db<'_>, limit: u32) -> Result<Vec<KnownPerson>, StoreError> {
            SELECT f.id, f.role FROM folders AS f JOIN accounts AS a ON a.id = f.account_id \
            WHERE a.removal_pending = 0 AND f.role NOT IN ('junk_email', 'deleted_items', 'drafts')), \
          said (address_key, address, name, written, at) AS ( \
-           SELECT r.address_key, r.address, r.name, 1, m.received_at FROM shown AS s \
+           SELECT address_key(r.address_key), r.address, r.name, 1, m.received_at FROM shown AS s \
              CROSS JOIN messages AS m ON m.folder_id = s.id \
              CROSS JOIN recipients AS r ON r.message_id = m.id \
              WHERE s.role = 'sent_items' AND m.is_draft = 0 \
            UNION ALL \
-           SELECT lower(m.from_address), m.from_address, m.from_name, 0, m.received_at \
+           SELECT address_key(m.from_address), m.from_address, m.from_name, 0, m.received_at \
              FROM shown AS s CROSS JOIN messages AS m ON m.folder_id = s.id \
              WHERE s.role <> 'sent_items' AND m.from_address IS NOT NULL), \
          named AS ( \
@@ -1866,7 +2175,7 @@ fn people(db: Db<'_>, limit: u32) -> Result<Vec<KnownPerson>, StoreError> {
          SELECT coalesce(n.name, ''), s.address, sum(s.written), sum(1 - s.written), max(s.at) \
            FROM said AS s LEFT JOIN named AS n ON n.address_key = s.address_key \
            WHERE s.address_key <> '' \
-             AND s.address_key NOT IN (SELECT address_key FROM account_addresses) \
+             AND s.address_key NOT IN (SELECT address_key(address_key) FROM account_addresses) \
            GROUP BY s.address_key ORDER BY 3 DESC, 4 DESC, 5 DESC LIMIT ?1",
         [limit],
         |row| {

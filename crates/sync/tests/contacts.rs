@@ -749,6 +749,8 @@ async fn nothing_new_is_asked_once_it_is_stopped() {
         let holder = bench.database();
         holder.execute_batch("BEGIN IMMEDIATE").unwrap();
         engine.changed();
+        // It has begun to look by then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         tokio::join!(engine.stop(), async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             holder.execute_batch("COMMIT").unwrap();
@@ -895,6 +897,28 @@ async fn another_accounts_work_is_left_alone() {
             }
         }
         assert_eq!(last, Some(0));
+    }
+}
+
+/// Of an account that is switched off nothing is read but what a change needs that still has to go out.
+#[tokio::test]
+async fn a_switched_off_account_reads_nobody_else() {
+    for world in World::all().await {
+        let lena = world.put_lena();
+        world.put_sam();
+        let mut bench = Bench::ready(world).await;
+        bench.stop().await;
+        bench.gives_job("Lena Fischer", "Director").await;
+        bench.sql("UPDATE contacts SET to_read = 1;");
+        bench.is_shown = false;
+        bench.start();
+        bench.is_all_sent().await;
+        assert!(job_at(&bench.world, &lena, "Director"));
+        // It has nothing to do any more, and looks a few times.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let left = bench.store.contacts_to_read(Timestamp::now(), 99).await;
+        let left: Vec<_> = left.unwrap().into_iter().map(|one| one.id).collect();
+        assert!(!left.is_empty() && !left.contains(&lena), "{left:?}");
     }
 }
 
@@ -1173,22 +1197,10 @@ async fn a_change_follows_a_contact_that_was_renumbered() {
     let before = bench.open("Lena Fischer").await.id;
     bench.stop().await;
     bench.gives_job("Lena Fischer", "Director").await;
-    let Fake::Google(fake) = &bench.world.fake else {
-        unreachable!()
-    };
-    let mut person = fake.person(lena.as_str()).unwrap();
-    let there = person.as_object_mut().unwrap();
-    there.retain(|name, _| !["resourceName", "etag", "metadata"].contains(&name.as_str()));
-    there.insert(
-        "metadata".to_owned(),
-        serde_json::json!({"previousResourceNames": [lena.as_str()]}),
-    );
-    fake.put_person("people/cother", &person);
-    fake.delete_person(lena.as_str());
+    let other = renumber(&bench.world, &lena);
     bench.start();
     bench.is_current().await;
     bench.is_all_sent().await;
-    let other: RemoteId = "people/cother".parse().unwrap();
     assert!(job_at(&bench.world, &other, "Director"));
     assert_eq!(bench.world.count(), 1);
     let after = bench.open("Lena Fischer").await;
@@ -1273,4 +1285,150 @@ async fn a_refused_change_fails_and_the_next_goes_out() {
         assert_eq!(item.state, ItemState::Failed, "{}", bench.world.name);
         assert!(!job_at(&bench.world, &lena, "Director"));
     }
+}
+
+/// Google gives Lena another id, and its list says so.
+fn renumber(world: &World, lena: &RemoteId) -> RemoteId {
+    let Fake::Google(fake) = &world.fake else {
+        unreachable!()
+    };
+    let mut person = fake.person(lena.as_str()).unwrap();
+    let there = person.as_object_mut().unwrap();
+    there.retain(|name, _| !["resourceName", "etag", "metadata"].contains(&name.as_str()));
+    let before = serde_json::json!({"previousResourceNames": [lena.as_str()]});
+    there.insert("metadata".to_owned(), before);
+    fake.put_person("people/cother", &person);
+    fake.delete_person(lena.as_str());
+    "people/cother".parse().unwrap()
+}
+
+/// A deletion that waits, or whose first request was lost, when Google gives the contact another id: it is gone under that one too, and doesn't
+/// come back in silence.
+#[tokio::test]
+async fn a_deletion_follows_a_contact_that_was_renumbered() {
+    for is_out in [false, true] {
+        let world = World::google().await;
+        let lena = world.put_lena();
+        let mut bench = Bench::ready(world).await;
+        let quick = bench.config;
+        bench.stop().await;
+        let from = bench.open("Lena Fischer").await;
+        let work = ContactWork::Delete { id: lena.clone() };
+        bench.does(work, Some(&from)).await;
+        if is_out {
+            let slow = Backoff {
+                first: Duration::from_hours(1),
+                longest: Duration::from_hours(1),
+            };
+            bench.config.backoff = slow;
+            bench.config.offline_backoff = slow;
+            bench.world.next_write(Mishap::Refused);
+            bench.start();
+            let is_so = async |bench: &Bench| {
+                let waiting = bench.waiting().await;
+                let is_put_off =
+                    |one: &WaitingItem| one.state == ItemState::Ready && one.retry_at.is_some();
+                waiting.iter().all(is_put_off)
+            };
+            bench.until("put off", is_so).await;
+            bench.stop().await;
+            assert_eq!(bench.waiting().await.len(), 1);
+            bench.config = quick;
+            bench.ahead.store(3 * 3_600_000, Ordering::SeqCst);
+        }
+        renumber(&bench.world, &lena);
+        bench.start();
+        bench.is_all_sent().await;
+        assert_eq!(bench.world.count(), 0, "{is_out}");
+        assert_eq!(bench.names().await, Vec::<String>::new());
+    }
+}
+
+/// A card gets another address while something waits for it: it is found by its `UID`.
+#[tokio::test]
+async fn what_waits_follows_a_card_to_another_address() {
+    for is_deletion in [false, true] {
+        for which in [2, 3] {
+            let world = World::all().await.remove(which);
+            let lena = world.put_lena();
+            let mut bench = Bench::ready(world).await;
+            bench.stop().await;
+            let from = bench.open("Lena Fischer").await;
+            if is_deletion {
+                let work = ContactWork::Delete { id: lena.clone() };
+                bench.does(work, Some(&from)).await;
+            } else {
+                bench.gives_job("Lena Fischer", "Director").await;
+            }
+            let Fake::Dav(fake) = &bench.world.fake else {
+                unreachable!()
+            };
+            let name = lena.as_str().rsplit('/').next().unwrap();
+            let text = fake.text("people", name).unwrap();
+            fake.remove("people", name);
+            fake.put("people", "elsewhere.vcf", text);
+            bench.start();
+            bench.is_all_sent().await;
+            bench.is_current().await;
+            if is_deletion {
+                assert_eq!(bench.world.count(), 0, "{}", bench.world.name);
+                assert_eq!(bench.names().await, Vec::<String>::new());
+            } else {
+                let Fake::Dav(fake) = &bench.world.fake else {
+                    unreachable!()
+                };
+                let text = fake.text("people", "elsewhere.vcf").unwrap();
+                assert!(text.contains("Director"), "{}", bench.world.name);
+                assert_eq!(bench.names().await, ["Lena Fischer"]);
+                assert_eq!(bench.open("Lena Fischer").await.id, from.id);
+            }
+        }
+    }
+}
+
+/// While nobody knows whether a contact was made, asking doesn't count as making: the time after which it is certain runs from the only request
+/// that may have made it, or it would never be over.
+#[tokio::test]
+async fn asking_what_became_of_it_moves_no_time() {
+    let world = World::google().await;
+    let mut bench = Bench::ready(world).await;
+    let quick = bench.config;
+    bench.stop().await;
+    let slow = Backoff {
+        first: Duration::from_mins(1),
+        longest: Duration::from_mins(1),
+    };
+    bench.config.backoff = slow;
+    bench.config.offline_backoff = slow;
+    bench.world.next_write(Mishap::Refused);
+    bench.does(mia(), None).await;
+    bench.start();
+    let is_put_off = async |bench: &Bench| {
+        let waiting = bench.waiting().await;
+        waiting
+            .iter()
+            .any(|one| one.state == ItemState::Ready && one.retry_at.is_some())
+    };
+    bench.until("put off", is_put_off).await;
+    bench.stop().await;
+    let asked_at = |bench: &Bench| -> i64 {
+        let database = bench.database();
+        let sql = "SELECT max(at) FROM handed_out";
+        database.query_row(sql, [], |row| row.get(0)).unwrap()
+    };
+    let first = asked_at(&bench);
+    bench.config = quick;
+    bench.ahead.store(2 * 60_000, Ordering::SeqCst);
+    let now = Timestamp::now().unix_millis() + 2 * 60_000;
+    bench.start();
+    let waits_for_google = async |bench: &Bench| {
+        let waiting = bench.waiting().await;
+        let is_long = |at: Timestamp| at.unix_millis() > now + 5 * 60_000;
+        waiting
+            .iter()
+            .any(|one| one.state == ItemState::Ready && one.retry_at.is_some_and(is_long))
+    };
+    bench.until("waiting for Google", waits_for_google).await;
+    assert_eq!(asked_at(&bench), first);
+    assert_eq!(bench.world.count(), 0);
 }

@@ -13,11 +13,14 @@
 //!
 //! No picture is ever fetched by itself, and no address in a contact is looked at.
 
+mod bringing;
 mod dav;
 mod error;
 mod files;
 mod google;
 mod graph;
+mod more;
+mod saving;
 mod words;
 
 use my_mail_dav::Dav;
@@ -32,7 +35,34 @@ use my_mail_model::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
+pub use bringing::bring_contact;
 pub use error::{ContactError, ContactRefusal};
+pub use more::holds_more;
+pub use saving::{ContactLoss, ContactReading, SavedContact, SavedContacts};
+
+/// What contacts can do where they are, known without anybody to ask there.
+pub mod abilities {
+    use super::{AccountKind, ContactAbilities, GrantedScopes, dav, google, graph};
+
+    /// At Microsoft, in an account of this kind.
+    #[must_use]
+    pub const fn at_microsoft(account: AccountKind) -> ContactAbilities {
+        graph::abilities(account)
+    }
+
+    /// At Google, with what was granted; `None` when that has no contacts.
+    #[must_use]
+    pub fn at_google(granted: &GrantedScopes, in_organisation: bool) -> Option<ContactAbilities> {
+        let can = my_mail_google::ContactAbilities::of(granted)?;
+        Some(google::abilities(can, in_organisation))
+    }
+
+    /// At a `CardDAV` server.
+    #[must_use]
+    pub const fn at_server() -> ContactAbilities {
+        dav::ABILITIES
+    }
+}
 
 /// The contacts of one account. Cheap to clone. `M` gives Microsoft's tokens and `G` Google's.
 #[derive(Debug)]

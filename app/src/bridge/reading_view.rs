@@ -10,22 +10,32 @@
 //! how downloads go (their events name no showing), what the user asked to do with a file (to try
 //! it again), what a path is being chosen for, and which invitations were answered.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use my_mail_core::calendar::Key;
+use my_mail_core::keys::{KeysCommand, KeysDone, KeysEvent, KeysTask};
+use my_mail_core::protection::{FrameState, Marked, ProtectionNotice, ProtectionView};
+use my_mail_core::writing::WritingCommand;
 use my_mail_core::{
-    AccountId, Activity, AnswerProgress, Attachments, BodyState, Chosen, Command, FileChoice,
-    FileId, FileKind, FileState, FlagStatus, Folded, FolderRole, HtmlBody, Invitation,
-    InvitationAnswer, InvitationState, InvitationTime, Mailbox, MessageId, PaneId, ParentWindow,
-    ReadMessage, ReadingCommand, ReadingEvent, ReadingTarget, RemotePictures, Shown, Timestamp,
+    AccountId, ActionCommand, Activity, AnswerProgress, AttachedFile, Attachments, BodyState,
+    Chosen, Command, Day, FileChoice, FileId, FileKind, FileState, FlagStatus, Folded, FolderRole,
+    HtmlBody, Invitation, InvitationAnswer, InvitationState, InvitationTime, KeyringState,
+    MailAction, MailCommand, Mailbox, MessageId, PaneId, ParentWindow, ReadMessage, ReadingCommand,
+    ReadingEvent, ReadingTarget, RemotePictures, Shown, Timestamp, TypedPassword,
 };
 use my_mail_sanitize::ReadAloud;
 
+use super::calendar_change_text::would_be_readable;
+use super::invitation_text;
+use super::keys_text::{self, trouble};
 use super::list_rows::common;
 use super::mail_page::{Missing, Page, PublishedPage, SharedRoom, publish};
 use super::meeting_proposal_view::{About, Proposal};
-use super::message_text::first_name;
+use super::message_text::{first_name, subject_outside};
+use super::people_keys_view::KeyHelp;
+use super::protection_text::{Act, Around, NoticeFace, Protected, protected, signed_key};
 use super::reading_aloud::{self, ReadingAloud, Wanted};
 use super::reading_text as words;
 use super::when::Calendar;
@@ -86,6 +96,21 @@ pub(crate) const INVITATION: &[&str] = &[
     "canPropose",
     "cancelled",
     "canRemove",
+    "differences",
+    "doubt",
+    "doubtText",
+    "canSendAgain",
+    // Those of the calendar, in the order of `invitation_text::cells`.
+    "stays",
+    "guest",
+    "guestText",
+    "calendarDone",
+    "calendarFailed",
+    "timeChanged",
+    "offer",
+    "show",
+    "canTryCalendar",
+    "calendarRefused",
 ];
 pub(crate) const ATTACHMENTS: &[&str] = &["name", "note", "status", "progress"];
 pub(crate) const QUOTES: &[&str] = &["start", "length", "depth"];
@@ -135,6 +160,12 @@ pub(crate) struct Row {
     pub(crate) paper: bool,
     pub(crate) error_reason: String,
     pub(crate) error_details: String,
+    /// Pictures from the internet are never shown in it, and it has some.
+    pub(crate) pictures_never: bool,
+    /// What of it is signed or encrypted.
+    pub(crate) protection: Protected,
+    /// That it has several invitations, which have no card; empty otherwise.
+    pub(crate) invitations_text: String,
     /// People, invitation, attachments, quotes, links.
     pub(crate) parts: [Cells; 5],
 }
@@ -153,6 +184,8 @@ pub(crate) struct Gist {
     pub(crate) answer: String,
     /// The files' states.
     pub(crate) files: String,
+    /// The signs of its marks of what is signed or encrypted, never their words: these have names.
+    pub(crate) marks: String,
 }
 
 pub(crate) fn gist(rows: &[Rc<Row>]) -> Gist {
@@ -185,6 +218,13 @@ pub(crate) fn gist(rows: &[Rc<Row>]) -> Gist {
         answer: text(row.parts[1].first(), INVITATION, "answer"),
         files: files
             .map(|file| text(Some(file), ATTACHMENTS, "status"))
+            .collect::<Vec<_>>()
+            .join(","),
+        marks: row
+            .protection
+            .marks
+            .iter()
+            .map(|mark| mark.icon)
             .collect::<Vec<_>>()
             .join(","),
     }
@@ -257,6 +297,8 @@ pub(crate) enum Offer {
     /// All of these, in this order.
     SendAll(Vec<Command>),
     Copy(String),
+    /// Opens the rule editor again with what was written.
+    RuleEditor,
     /// Shows this message in the outbox.
     Outbox(my_mail_core::writing::DraftId),
     /// Opens these drafts again, which were open when my-mail stopped, then.
@@ -265,6 +307,18 @@ pub(crate) enum Offer {
     AccountPage(my_mail_core::AccountId),
     /// Settings → Writing has changes of signatures that could not be written down: it asks for them again.
     SaveSignatures,
+    /// The form of a contact, with what was typed when it was closed.
+    ContactForm(Box<super::contact_form_view::ClosedForm>),
+    /// The form of this contact.
+    EditContact(my_mail_core::contacts::ContactId),
+    /// The page of this one.
+    ShowContact(my_mail_core::contacts::ContactId),
+    /// This event in the calendar, on this day.
+    ShowEvent(my_mail_core::calendar::Key, my_mail_core::Day),
+    /// The form of an event that was kept or thrown away.
+    EventForm(super::event_desk::Opening),
+    /// The small panel of a new event, with what was typed when it was closed.
+    QuickEvent(super::quick_event::Thrown),
 }
 
 /// Something to say in the toast.
@@ -313,6 +367,25 @@ pub(crate) enum Effect {
     Collect(Vec<Wanted>),
     /// The result that couldn't be fetched is asked for again.
     FetchAgain,
+    /// "Bring in a key…" (DESIGN §3.41).
+    BringIn,
+    /// "Compare the key…", "Show the key", "Add a key from a file…" (§3.41).
+    Key(KeyHelp),
+    /// "Show both keys": this person, in Settings.
+    ShowPerson(String),
+    /// Settings → Encryption.
+    KeySettings,
+    /// "Find a key for…" (§3.40): the address and the name.
+    FindKey(String, String),
+    /// "Save as file…": the message as it came, with its subject.
+    SaveMessage(MessageId, String),
+    /// "Ask … to send it again": a mail to them, with this subject.
+    Write(AccountId, Mailbox, String),
+    /// "Show in calendar": this event, on this day.
+    ShowEvent(Key, Day),
+    /// An answer would go readable to people the user always encrypts to: these words say so, and
+    /// [`ReadingView::settle_answer`] hears what the user says.
+    AskAnswer(String),
 }
 
 /// A message on screen.
@@ -329,6 +402,45 @@ struct Message {
     aloud_asked: bool,
     attachments: Attachments,
     invitation: Option<Invitation>,
+    /// How many different ones it has, when there are several: they have no card.
+    invitations: usize,
+    protection: ProtectionView,
+    /// "Later" was pressed.
+    is_put_off: bool,
+    /// The keyring was to be unlocked for it, and is locked still.
+    is_still_locked: bool,
+}
+
+/// The notice over a message, or in one of its parts.
+fn notice_at<'a>(protected: &'a mut Protected, part: &str) -> Option<&'a mut NoticeFace> {
+    if part.is_empty() {
+        return protected.notice.as_mut();
+    }
+    let mut frames = protected.frames.iter_mut();
+    frames.find(|frame| frame.part == part)?.notice.as_mut()
+}
+
+/// An answer to an invitation: with another time, and with a few words.
+type Given = (InvitationAnswer, Option<(Timestamp, Timestamp)>, String);
+
+/// An answer that waits for a yes of its own.
+struct AnswerQuestion {
+    message: MessageId,
+    /// Of the invitation.
+    title: String,
+    given: Given,
+    marked: Marked,
+    /// What was to be said once it is held on its way into the calendar.
+    to_tell: Option<String>,
+}
+
+/// The passphrase of a key was given for a message, or for one of its parts.
+struct Unlocking {
+    message: MessageId,
+    part: String,
+    /// Which answer is waited for. `None` when it came and was a no.
+    task: Option<KeysTask>,
+    problem: String,
 }
 
 impl Message {
@@ -342,7 +454,41 @@ impl Message {
             aloud_asked: false,
             attachments: Attachments::default(),
             invitation: None,
+            invitations: 0,
+            protection: ProtectionView::default(),
+            is_put_off: false,
+            is_still_locked: false,
         }
+    }
+
+    /// The files as they are listed: its own, then those of its protected parts.
+    fn files(&self) -> impl Iterator<Item = &AttachedFile> {
+        let framed = self.protection.frames.iter();
+        let framed = framed.flat_map(|frame| &frame.files);
+        self.attachments.files.iter().chain(framed)
+    }
+
+    /// The notices of it and of its parts, each with the part.
+    fn notices(&self) -> impl Iterator<Item = (&str, &ProtectionNotice)> {
+        let own = self.protection.notice.iter().map(|notice| ("", notice));
+        let framed = self
+            .protection
+            .frames
+            .iter()
+            .filter_map(|frame| match &frame.state {
+                FrameState::Closed(notice) => Some((frame.part.as_str(), notice)),
+                FrameState::Asks | FrameState::Text(_) => None,
+            });
+        own.chain(framed)
+    }
+
+    fn waits_for_the_keyring(&self) -> bool {
+        self.notices().any(|(_, notice)| {
+            matches!(
+                notice,
+                ProtectionNotice::KeyringLocked | ProtectionNotice::KeyringMissing
+            )
+        })
     }
 
     fn id(&self) -> MessageId {
@@ -436,6 +582,18 @@ pub(crate) struct ReadingView {
     /// The answers on their way, whichever window or run of my-mail gave them, by the titles of their
     /// invitations, and how they did when last heard of. The reading pane's alone says how they end.
     answered: HashMap<MessageId, (String, AnswerProgress)>,
+    /// What is said, with Undo, once something from the card of a message is held on its way into the calendar.
+    to_tell: HashMap<MessageId, String>,
+    /// The answers given in this view, until they are sent: what is asked about them is asked here, not in the other views.
+    given: HashMap<MessageId, (String, Given)>,
+    /// What has to be asked about them. The first one is on screen.
+    answer_questions: VecDeque<AnswerQuestion>,
+    /// The passphrase that was given last, until what it was for opens.
+    unlocking: Option<Unlocking>,
+    /// How many passphrases were given: each is good for one try.
+    uses: u64,
+    /// The names of the user's accounts and their addresses.
+    accounts: Vec<(String, String)>,
     effects: Vec<Effect>,
     /// Chooses the word that marks where messages begin and end for a screen reader.
     seed: usize,
@@ -669,12 +827,18 @@ impl ReadingView {
             paper: false,
             error_reason: error.0,
             error_details: error.1,
+            pictures_never: false,
+            protection: self.protection(message, calendar),
+            invitations_text: words::several_invitations(message.invitations),
             parts: [
                 words::people(&message.read, calendar),
                 message
                     .invitation
                     .iter()
-                    .map(|invitation| words::invitation(invitation, calendar))
+                    .map(|invitation| {
+                        let is_offline = self.offline.contains(&message.read.message.account);
+                        words::invitation(invitation, is_offline, calendar)
+                    })
                     .collect(),
                 self.files(message),
                 Vec::new(),
@@ -685,6 +849,7 @@ impl ReadingView {
         match body {
             BodyState::Html(html) => {
                 row.pictures_blocked = html.pictures == RemotePictures::Blocked;
+                row.pictures_never = html.pictures == RemotePictures::Never;
                 if !row.pictures_blocked {
                     row.pictures_missing = missing(html, message.missing);
                 }
@@ -700,6 +865,43 @@ impl ReadingView {
         row
     }
 
+    /// What is said of what is signed or encrypted in it.
+    fn protection(&self, message: &Message, calendar: &Calendar) -> Protected {
+        let has_pictures = |html: &HtmlBody| html.pictures == RemotePictures::Allowed;
+        let mut protected = protected(
+            &message.protection,
+            &Around {
+                read: &message.read,
+                calendar,
+                has_pictures: matches!(&message.body, BodyState::Html(html) if has_pictures(html)),
+                is_later: message.is_put_off,
+                is_still_locked: message.is_still_locked,
+                offline: self.offline.contains(&message.read.message.account),
+                accounts: &self.accounts,
+            },
+        );
+        for (part, notice) in message.notices() {
+            if let ProtectionNotice::Unlock { key, .. } = notice
+                && let Some(shown) = notice_at(&mut protected, part)
+            {
+                shown.piece = format!("{:?} {part} {key} {}", message.id(), self.uses);
+            }
+        }
+        let unlocking = self.unlocking.as_ref();
+        if let Some(unlocking) = unlocking.filter(|one| one.message == message.id()) {
+            let notice = notice_at(&mut protected, &unlocking.part);
+            if let Some(notice) = notice.filter(|notice| notice.asks) {
+                notice.is_busy = unlocking.task.is_some();
+                if notice.is_busy {
+                    notice.problem.clear();
+                } else {
+                    notice.problem.clone_from(&unlocking.problem);
+                }
+            }
+        }
+        protected
+    }
+
     fn is_open(&self, message: &Message) -> bool {
         self.single()
             || self
@@ -712,9 +914,7 @@ impl ReadingView {
     /// The files of a message; in place of files that are not known, a line that says so.
     fn files(&self, message: &Message) -> Cells {
         let mut files: Cells = message
-            .attachments
-            .files
-            .iter()
+            .files()
             .map(|file| words::file(file, self.downloads.get(&file.id)))
             .collect();
         if message.attachments.problem.is_some() {
@@ -812,6 +1012,7 @@ impl ReadingView {
         self.unread = 0;
         self.people = Default::default();
         self.folded.clear();
+        self.unlocking = None;
     }
 
     fn send(&mut self, command: ReadingCommand) {
@@ -851,6 +1052,19 @@ impl ReadingView {
                     message.set_body(body, &room);
                 }
             }
+            ReadingEvent::Protection {
+                pane,
+                message,
+                protection,
+            } => {
+                if let Some(message) = self.message(pane, message) {
+                    // What was put off stays so only as long as it is the same.
+                    message.is_put_off &= message.protection.notice == protection.notice;
+                    message.is_still_locked &=
+                        protection.notice.as_ref() == Some(&ProtectionNotice::KeyringLocked);
+                    message.protection = *protection;
+                }
+            }
             ReadingEvent::Attachments {
                 pane,
                 message,
@@ -864,6 +1078,15 @@ impl ReadingView {
                 message,
                 invitation,
             } => self.invited(message, *invitation),
+            ReadingEvent::SeveralInvitations {
+                pane,
+                message,
+                count,
+            } => {
+                if let Some(message) = self.message(pane, message) {
+                    message.invitations = count;
+                }
+            }
             ReadingEvent::File { file, state } => self.file_told(file, state),
             ReadingEvent::SaveAllFailed { problem, .. } => {
                 let text = format!("Couldn't save the files. {}", words::file_reason(&problem));
@@ -878,7 +1101,15 @@ impl ReadingView {
             }
             ReadingEvent::AnswerSent { message, .. } => {
                 self.answered.remove(&message);
+                self.given.remove(&message);
             }
+            ReadingEvent::AnswerAsks {
+                message,
+                answer,
+                propose,
+                comment,
+                marked,
+            } => self.ask_about_answer(message, (answer, propose, comment), marked),
             ReadingEvent::LinkQuestion {
                 pane,
                 message,
@@ -956,7 +1187,104 @@ impl ReadingView {
         }
     }
 
+    /// An answer was not sent, as people the user always encrypts to would get it readable. Whoever gave it is asked.
+    fn ask_about_answer(&mut self, message: MessageId, given: Given, marked: Marked) {
+        // Another view gave it, or the user has given another one since.
+        if self.given.get(&message).is_none_or(|(_, of)| *of != given) {
+            return;
+        }
+        let title = self
+            .given
+            .remove(&message)
+            .map_or_else(String::new, |(title, _)| title);
+        // Nothing is on its way.
+        self.answered.remove(&message);
+        let to_tell = self.to_tell.remove(&message);
+        self.answer_questions.push_back(AnswerQuestion {
+            message,
+            title,
+            given,
+            marked,
+            to_tell,
+        });
+        if self.answer_questions.len() == 1 {
+            self.ask_next_answer();
+        }
+    }
+
+    fn ask_next_answer(&mut self) {
+        if let Some(question) = self.answer_questions.front() {
+            let words = would_be_readable(&question.marked);
+            self.effects.push(Effect::AskAnswer(words));
+        }
+    }
+
+    /// What the user says to it: the answer goes readable, or nothing is sent.
+    pub(crate) fn settle_answer(&mut self, goes: bool) {
+        let Some(question) = self.answer_questions.pop_front() else {
+            return;
+        };
+        if goes {
+            let AnswerQuestion {
+                message,
+                title,
+                given,
+                marked,
+                to_tell,
+            } = question;
+            self.to_tell.extend(to_tell.map(|text| (message, text)));
+            if let Some(invitation) = self
+                .messages
+                .iter_mut()
+                .find(|shown| shown.id() == message)
+                .and_then(|shown| shown.invitation.as_mut())
+            {
+                invitation.answer = Some(given.0);
+                invitation.proposed = given.1;
+            }
+            self.is_given(message, title, &given);
+            let (answer, propose, comment) = given;
+            self.send(ReadingCommand::AnswerReadably {
+                message,
+                answer,
+                propose,
+                comment,
+                agreed: marked,
+            });
+        }
+        self.ask_next_answer();
+    }
+
+    /// An answer of this view is on its way.
+    fn is_given(&mut self, message: MessageId, title: String, given: &Given) {
+        if !self.in_window {
+            self.answered
+                .insert(message, (title.clone(), AnswerProgress::None));
+        }
+        self.given.insert(message, (title, given.clone()));
+    }
+
     fn invited(&mut self, message: MessageId, invitation: Invitation) {
+        // How the mail with an answer goes is told where every mail is (`WritingDesk`).
+        if is_mailed(&invitation) {
+            self.answered.remove(&message);
+        } else {
+            self.tell_of_answer(message, &invitation);
+        }
+        // Where nothing can be taken back any more, the card alone says it.
+        let calendar = invitation.calendar.as_ref();
+        if calendar.is_some_and(|calendar| calendar.can_undo)
+            && let Some(text) = self.to_tell.remove(&message)
+        {
+            self.effects.push(undoable(message, text));
+        }
+        if let Some(message) = self.messages.iter_mut().find(|shown| shown.id() == message) {
+            message.invitation = Some(invitation);
+        }
+    }
+
+    /// Says when an answer could not be sent.
+    fn tell_of_answer(&mut self, message: MessageId, invitation: &Invitation) {
         let on_its_way = matches!(
             invitation.progress,
             AnswerProgress::Waiting { .. } | AnswerProgress::Sending
@@ -988,9 +1316,6 @@ impl ReadingView {
                 }
                 _ => {}
             }
-        }
-        if let Some(message) = self.messages.iter_mut().find(|shown| shown.id() == message) {
-            message.invitation = Some(invitation);
         }
     }
 
@@ -1056,6 +1381,190 @@ impl ReadingView {
                 let text = "Couldn't open the file chooser. Nothing was saved.".to_owned();
                 self.effects.push(Effect::Tell(Notice::error(text)));
             }
+        }
+    }
+
+    // ----- What is signed or encrypted -----
+
+    /// The accounts, which the user's keys are named after.
+    pub(crate) fn set_accounts(&mut self, accounts: Vec<(String, String)>) {
+        self.accounts = accounts;
+    }
+
+    /// A button that belongs to what is said of a message, or of one of its parts.
+    pub(crate) fn act(&mut self, row: usize, part: &str, act: &str) {
+        let Some(act) = Act::ALL.into_iter().find(|one| one.id() == act) else {
+            return;
+        };
+        let Some((pane, shown)) = self.at(row) else {
+            return;
+        };
+        let message = shown.id();
+        let from = shown.read.message.from.clone();
+        let account = shown.read.message.account;
+        // Never what stands only inside: a file's name and a new mail are read by others.
+        let subject = subject_outside(&shown.read.message).to_owned();
+        match act {
+            Act::Later => {
+                if let Some(message) = self.message(pane, message) {
+                    message.is_put_off = true;
+                }
+            }
+            Act::UnlockKeyring => self.effects.push(Effect::Send(Command::UnlockKeyring)),
+            Act::TryAgain => self.send(ReadingCommand::TryAgain { pane, message }),
+            Act::BringIn => self.effects.push(Effect::BringIn),
+            Act::Settings => self.effects.push(Effect::KeySettings),
+            Act::FindKey => {
+                if let Some(from) = from {
+                    let name = words::clean(from.name.as_str());
+                    let address = from.address.as_str().to_owned();
+                    self.effects.push(Effect::FindKey(address, name));
+                }
+            }
+            Act::Save => self.effects.push(Effect::SaveMessage(message, subject)),
+            Act::AskAgain => {
+                if let Some(from) = from {
+                    let subject = answer_subject(&subject);
+                    self.effects.push(Effect::Write(account, from, subject));
+                }
+            }
+            Act::Junk => self
+                .effects
+                .push(Effect::Send(Command::Mail(MailCommand::Do(
+                    ActionCommand::Act {
+                        selection: my_mail_core::Selection::Messages(vec![message]),
+                        action: MailAction::Junk,
+                    },
+                )))),
+            // The view opens the panel by itself.
+            Act::Explain => {}
+            Act::LookUp => self.send(ReadingCommand::LookUp { pane, message }),
+            Act::Compare | Act::ShowKey => {
+                let key = signed_key(&shown.protection, &shown.read);
+                let help = key.map(|key| match act {
+                    Act::Compare => KeyHelp::Compare(key),
+                    _ => KeyHelp::Show(key),
+                });
+                self.effects.extend(help.map(Effect::Key));
+            }
+            Act::ShowPerson => {
+                let address = from.map(|from| from.address.as_str().to_owned());
+                self.effects.extend(address.map(Effect::ShowPerson));
+            }
+            Act::AddKey => self.effects.push(Effect::Key(KeyHelp::AddFromFile)),
+            Act::OpenPart => self.send(ReadingCommand::OpenPart {
+                pane,
+                message,
+                part: part.to_owned(),
+            }),
+        }
+    }
+
+    /// The passphrase for the key a message or one of its parts asks for.
+    pub(crate) fn unlock(
+        &mut self,
+        row: usize,
+        part: &str,
+        passphrase: TypedPassword,
+        until_closed: bool,
+    ) {
+        let is_busy = self
+            .unlocking
+            .as_ref()
+            .is_some_and(|one| one.task.is_some());
+        let Some((_, shown)) = self.at(row).filter(|_| !is_busy) else {
+            return;
+        };
+        let wanted = shown.notices().find_map(|(its, notice)| match notice {
+            ProtectionNotice::Unlock { key, .. } if its == part => Some(*key),
+            _ => None,
+        });
+        let Some(key) = wanted else {
+            return;
+        };
+        let message = shown.id();
+        let task = KeysTask::next();
+        self.uses = self.uses.wrapping_add(1);
+        self.unlocking = Some(Unlocking {
+            message,
+            part: part.to_owned(),
+            task: Some(task),
+            problem: String::new(),
+        });
+        let unlock = KeysCommand::Unlock {
+            key,
+            passphrase,
+            until_closed,
+        };
+        self.effects.push(Effect::Send(Command::Keys(task, unlock)));
+    }
+
+    /// What became of the passphrase.
+    pub(crate) fn keys_told(&mut self, event: &KeysEvent) {
+        let Some(unlocking) = &mut self.unlocking else {
+            return;
+        };
+        match event {
+            KeysEvent::Done {
+                task,
+                done: KeysDone::Unlocked(_),
+            } if unlocking.task == Some(*task) => {
+                let message = unlocking.message;
+                self.unlocking = None;
+                self.open_again(message);
+            }
+            KeysEvent::NotDone { task, why, .. } if unlocking.task == Some(*task) => {
+                unlocking.task = None;
+                unlocking.problem = trouble(why, keys_text::Asked::Key);
+            }
+            _ => {}
+        }
+    }
+
+    /// The keyring was opened, or was to be: what waits for it opens by itself, once.
+    pub(crate) fn keyring_told(&mut self, state: KeyringState) {
+        let mut opened = Vec::new();
+        for message in &mut self.messages {
+            if !message.waits_for_the_keyring() {
+                continue;
+            }
+            message.is_still_locked = state == KeyringState::StillLocked;
+            if state == KeyringState::Open {
+                opened.push(message.id());
+            }
+        }
+        for message in opened {
+            self.open_again(message);
+        }
+    }
+
+    fn open_again(&mut self, message: MessageId) {
+        if let Some(pane) = self.shown
+            && self.message(pane, message).is_some()
+        {
+            self.send(ReadingCommand::TryAgain { pane, message });
+        }
+    }
+
+    /// Tries one of the keys a message may be for.
+    pub(crate) fn try_key(&mut self, row: usize, part: &str, choice: usize) {
+        let Some((pane, shown)) = self.at(row) else {
+            return;
+        };
+        let key = shown.notices().find_map(|(its, notice)| match notice {
+            ProtectionNotice::WhichKey { choices, .. } if its == part => {
+                Some(choices.get(choice)?.key)
+            }
+            _ => None,
+        });
+        let message = shown.id();
+        if let Some(key) = key {
+            self.send(ReadingCommand::TryKey {
+                pane,
+                message,
+                part: part.to_owned(),
+                key,
+            });
         }
     }
 
@@ -1188,6 +1697,12 @@ impl ReadingView {
         }
     }
 
+    /// The account of the message at `row`.
+    pub(crate) fn account_of(&self, row: usize) -> Option<AccountId> {
+        self.at(row)
+            .map(|(_, message)| message.read.message.account)
+    }
+
     pub(crate) fn copy_error_details(&mut self, row: usize) {
         if let Some((_, message)) = self.at(row) {
             let (_, details) = words::body_error(&message.body);
@@ -1198,7 +1713,7 @@ impl ReadingView {
     }
 
     fn file_kind(&self, row: usize, file: usize) -> Option<(FileId, FileKind)> {
-        let file = self.at(row)?.1.attachments.files.get(file)?;
+        let file = self.at(row)?.1.files().nth(file)?;
         Some((file.id.clone(), file.kind))
     }
 
@@ -1215,7 +1730,7 @@ impl ReadingView {
         };
         let name = self
             .at(row)
-            .and_then(|(_, message)| Some(message.attachments.files.get(file)?.name.clone()));
+            .and_then(|(_, message)| Some(message.files().nth(file)?.name.clone()));
         if let Some(name) = name {
             self.choose(FileChoice::SaveAs(name), Purpose::One(id), window);
         }
@@ -1223,7 +1738,7 @@ impl ReadingView {
 
     pub(crate) fn save_all(&mut self, row: usize, window: ParentWindow) {
         if let Some((_, message)) = self.at(row)
-            && !message.attachments.files.is_empty()
+            && message.files().next().is_some()
         {
             let purpose = Purpose::All(message.id());
             self.choose(FileChoice::SaveIn, purpose, window);
@@ -1248,7 +1763,7 @@ impl ReadingView {
     pub(crate) fn try_attachment_again(&mut self, row: usize, file: usize, window: ParentWindow) {
         let Some((id, _)) = self.file_kind(row, file) else {
             let unknown = self.at(row).is_some_and(|(_, message)| {
-                message.attachments.problem.is_some() && file == message.attachments.files.len()
+                message.attachments.problem.is_some() && file == message.files().count()
             });
             if unknown {
                 self.try_again(row);
@@ -1283,7 +1798,10 @@ impl ReadingView {
         invitation.answer = Some(answer);
         invitation.proposed = None;
         let title = invitation.title.clone();
+        let is_mailed = invitation.by_mail.is_some();
         let text = format!("{}{}", words::answer(answer), words::quoted(&title));
+        let is_held = invitation_text::goes_to_calendar(invitation, answer);
+        let text = self.said_at_once(message, text, is_held, is_mailed);
         self.send_answer(message, title, text, (answer, None, String::new()));
     }
 
@@ -1296,8 +1814,21 @@ impl ReadingView {
                 message: message.id(),
                 start,
                 end,
+                by_mail: invitation.by_mail.is_some(),
             }),
             _ => None,
+        }
+    }
+
+    /// Sends the mail with the answer once more, which was not sent.
+    pub(crate) fn send_answer_again(&mut self, row: usize) {
+        let draft = self.at(row).and_then(|(_, message)| {
+            let invitation = message.invitation.as_ref()?;
+            words::can_send_again(invitation).then_some(invitation.by_mail.as_ref()?.draft?)
+        });
+        if let Some(draft) = draft {
+            let again = WritingCommand::SendAgain { draft };
+            self.effects.push(Effect::Send(Command::Writing(again)));
         }
     }
 
@@ -1309,45 +1840,102 @@ impl ReadingView {
             start,
             end,
             note,
+            by_mail,
         } = proposal;
         let mut shown = self.messages.iter_mut();
         let shown = shown.find(|shown| shown.id() == message);
-        let mut title = String::new();
+        let (mut title, mut is_held) = (String::new(), false);
         if let Some(invitation) = shown.and_then(|shown| shown.invitation.as_mut()) {
             invitation.answer = Some(answer);
             invitation.proposed = Some((start, end));
             title.clone_from(&invitation.title);
+            is_held = invitation_text::goes_to_calendar(invitation, answer);
         }
         let about = match words::quoted(&title) {
             quoted if quoted.is_empty() => String::new(),
             quoted => format!(" for{quoted}"),
         };
         let text = format!("Proposed a new time{about}");
+        let text = self.said_at_once(message, text, is_held, by_mail);
         self.send_answer(message, title, text, (answer, Some((start, end)), note));
     }
 
+    /// What is said of an answer at once. One that is written into the calendar first is told once it is held, and one that is only a
+    /// mail by the outbox.
+    fn said_at_once(
+        &mut self,
+        message: MessageId,
+        text: String,
+        is_held: bool,
+        is_mailed: bool,
+    ) -> Option<String> {
+        self.to_tell.remove(&message);
+        if is_held {
+            self.to_tell.insert(message, text);
+            return None;
+        }
+        (!is_mailed).then_some(text)
+    }
+
+    /// `text` says that it is done, with Undo; an answer by mail has the toast of every mail.
     fn send_answer(
         &mut self,
         message: MessageId,
         title: String,
-        text: String,
-        (answer, propose, comment): (InvitationAnswer, Option<(Timestamp, Timestamp)>, String),
+        text: Option<String>,
+        given: Given,
     ) {
-        if !self.in_window {
-            self.answered.insert(message, (title, AnswerProgress::None));
-        }
+        self.is_given(message, title, &given);
+        let (answer, propose, comment) = given;
         self.send(ReadingCommand::AnswerInvitation {
             message,
             answer,
             propose,
             comment,
         });
-        let undo = Command::Reading(ReadingCommand::UndoAnswer { message });
-        self.effects.push(Effect::Tell(Notice {
-            text,
-            offer: Some(("Undo", Offer::Send(undo))),
-            error: false,
-            undoable: true,
+        self.effects
+            .extend(text.map(|text| undoable(message, text)));
+    }
+
+    /// The card's own button: what the mail says goes into the calendar.
+    pub(crate) fn take_into_calendar(&mut self, row: usize) {
+        let pressed = self.at(row).and_then(|(_, message)| {
+            let calendar = message.invitation.as_ref()?.calendar.as_ref()?;
+            let guest = calendar.guest.as_ref().map(invitation_text::listed);
+            invitation_text::can_take(calendar).then(|| (message.id(), guest))
+        });
+        let Some((message, guest)) = pressed else {
+            return;
+        };
+        self.to_tell.remove(&message);
+        self.to_tell.extend(guest.map(|text| (message, text)));
+        self.send(ReadingCommand::TakeIntoCalendar { message });
+    }
+
+    /// Writes the answer into the calendar once more, which didn't take it.
+    pub(crate) fn try_calendar_again(&mut self, row: usize) {
+        let message = self.at(row).and_then(|(_, message)| {
+            let invitation = message.invitation.as_ref()?;
+            invitation_text::can_try_calendar(invitation).then(|| message.id())
+        });
+        if let Some(message) = message {
+            self.send(ReadingCommand::TryCalendarAgain { message });
+        }
+    }
+
+    /// Shows what the calendar has.
+    pub(crate) fn show_in_calendar(&mut self, row: usize) {
+        let there = self.at(row).and_then(|(_, message)| {
+            let invitation = message.invitation.as_ref()?;
+            let can_show = !invitation_text::show(invitation).is_empty();
+            invitation.calendar.as_ref()?.event.filter(|_| can_show)
+        });
+        self.effects.extend(there.map(|there| {
+            let key = Key::Stored {
+                event: there.id,
+                occurrence: there.occurrence,
+            };
+            Effect::ShowEvent(key, there.day)
         }));
     }
 
@@ -1375,7 +1963,36 @@ impl ReadingView {
     }
 }
 
-/// The row in place of messages that are folded away.
+/// A toast with Undo, which takes back what the card of `message` did.
+fn undoable(message: MessageId, text: String) -> Effect {
+    let undo = Command::Reading(ReadingCommand::UndoAnswer { message });
+    Effect::Tell(Notice {
+        text,
+        offer: Some(("Undo", Offer::Send(undo))),
+        error: false,
+        undoable: true,
+    })
+}
+
+/// Whether the answer is a mail in the outbox.
+fn is_mailed(invitation: &Invitation) -> bool {
+    let by_mail = invitation.by_mail.as_ref();
+    by_mail.is_some_and(|by_mail| by_mail.draft.is_some())
+}
+
+/// The subject of a mail that asks for one again: "Re: Minutes".
+fn answer_subject(subject: &str) -> String {
+    let subject = words::clean(subject);
+    let is_answer = subject
+        .get(..3)
+        .is_some_and(|start| start.eq_ignore_ascii_case("re:"));
+    match subject.as_str() {
+        "" => String::new(),
+        _ if is_answer => subject,
+        _ => format!("Re: {subject}"),
+    }
+}
+
 /// The word for the pictures a message is shown without, by what its view says and what never came to it.
 fn missing(html: &HtmlBody, in_view: Missing) -> &'static str {
     match in_view {
@@ -1388,6 +2005,7 @@ fn missing(html: &HtmlBody, in_view: Missing) -> &'static str {
     }
 }
 
+/// The row in place of messages that are folded away.
 fn more(pane: PaneId, folded: &Folded, calendar: &Calendar) -> Row {
     Row {
         id: (pane, RowId::More(folded.from)),
@@ -1412,6 +2030,9 @@ fn more(pane: PaneId, folded: &Folded, calendar: &Calendar) -> Row {
         paper: false,
         error_reason: String::new(),
         error_details: String::new(),
+        pictures_never: false,
+        protection: Protected::default(),
+        invitations_text: String::new(),
         parts: Default::default(),
     }
 }

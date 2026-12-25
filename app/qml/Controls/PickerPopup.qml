@@ -12,6 +12,8 @@ T.Dialog {
     id: control
 
     property Item initialFocusItem: null
+    // Its hold, when it is a button that sends, deletes, answers or confirms: the second press of the pair that opened this does nothing.
+    property KeyHold initialHold: null
     property alias returnFocusTo: focusKeeper.returnFocusTo
     // Whether the keyboard opened it.
     property bool openedFromKeyboard: false
@@ -63,6 +65,7 @@ T.Dialog {
     }
 
     function takeFocus() {
+        initialHold?.rest()
         if (initialFocusItem)
             initialFocusItem.forceActiveFocus(openedFromKeyboard ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }

@@ -13,7 +13,8 @@ use super::support::{
     follow, unavailable,
 };
 use crate::accounts::{
-    LocalProblem, ParentWindow, RegistrationProblems, SignInFailure, SignInState, SignInTarget,
+    LocalProblem, ParentWindow, Permission, PermissionCommand, RegistrationProblems, SignInAttempt,
+    SignInFailure, SignInState, SignInTarget,
 };
 use crate::{Command, Event};
 
@@ -27,6 +28,7 @@ fn query(url: &str) -> HashMap<String, String> {
 
 fn ours() -> Command {
     Command::StartSignIn {
+        attempt: crate::SignInAttempt::default(),
         target: SignInTarget::Ours,
         window: ParentWindow::none(),
     }
@@ -34,6 +36,7 @@ fn ours() -> Command {
 
 fn organisation(client: &str, tenant: &str) -> Command {
     Command::StartSignIn {
+        attempt: crate::SignInAttempt::default(),
         target: SignInTarget::Organisation {
             client_id: client.to_owned(),
             tenant: tenant.to_owned(),
@@ -64,6 +67,7 @@ async fn a_work_account_is_added_with_our_registration() {
     let person = Person::work(1);
     bench.platform.signs_in(&person);
     bench.send(Command::StartSignIn {
+        attempt: crate::SignInAttempt::default(),
         target: SignInTarget::Ours,
         window: ParentWindow::x11(0x2a),
     });
@@ -257,7 +261,9 @@ async fn cancel_while_waiting_stops_the_sign_in() {
     bench.browser.will(&[Visit::Linger]);
     bench.send(ours());
     let url = waiting(bench.state().await);
-    bench.send(Command::CancelSignIn);
+    bench.send(Command::CancelSignIn {
+        attempt: crate::SignInAttempt::default(),
+    });
     assert_eq!(bench.state().await, SignInState::Idle);
     // The browser comes back too late: nobody listens, or the answer is dropped.
     let _ = follow(&url, &[("code", "fake-code")]).await;
@@ -274,6 +280,82 @@ async fn cancel_while_waiting_stops_the_sign_in() {
     bench.stop().await;
 }
 
+/// The next state of a sign-in, with the number of the sign-in.
+async fn numbered(bench: &mut Bench) -> (SignInAttempt, SignInState) {
+    match bench.next().await {
+        Event::SignIn { attempt, state } => (attempt, state),
+        other => panic!("expected a sign-in state, got {other:?}"),
+    }
+}
+
+/// Closing the card of a sign-in that is over cancels it once more, and the next one may be on its way by then.
+#[tokio::test]
+async fn what_is_late_for_one_sign_in_does_nothing_to_the_next() {
+    let mut bench = Bench::start().await;
+    let (first, second) = (SignInAttempt::next(), SignInAttempt::next());
+    let start = |attempt| Command::StartSignIn {
+        attempt,
+        target: SignInTarget::Ours,
+        window: ParentWindow::none(),
+    };
+    bench.browser.will(&[Visit::Linger, Visit::Linger]);
+    bench.send(start(first));
+    let (attempt, state) = numbered(&mut bench).await;
+    waiting(state);
+    assert_eq!(attempt, first);
+    bench.send(Command::CancelSignIn { attempt: first });
+    assert_eq!(numbered(&mut bench).await, (first, SignInState::Idle));
+
+    bench.send(start(second));
+    let (attempt, state) = numbered(&mut bench).await;
+    waiting(state);
+    assert_eq!(attempt, second);
+    // Late: nothing is said, and the second one goes on.
+    bench.send(Command::CancelSignIn { attempt: first });
+    bench.quiet().await;
+    // It stops when it is meant.
+    bench.send(Command::CancelSignIn { attempt: second });
+    assert_eq!(numbered(&mut bench).await, (second, SignInState::Idle));
+    bench.stop().await;
+}
+
+/// The other two commands that can become a sign-in give it their number too.
+#[tokio::test]
+async fn a_sign_in_again_and_a_permission_carry_their_number() {
+    let mut bench = Bench::start().await;
+    let account = bench.add(&Person::work(1)).await.id;
+    let (again, more) = (SignInAttempt::next(), SignInAttempt::next());
+    bench.browser.will(&[Visit::Linger, Visit::Linger]);
+    let window = ParentWindow::none;
+    for (number, command) in [
+        (
+            again,
+            Command::SignInAgain {
+                attempt: again,
+                account,
+                window: window(),
+            },
+        ),
+        (
+            more,
+            Command::Permission(PermissionCommand::Allow {
+                attempt: more,
+                account,
+                permission: Permission::Contacts,
+                window: window(),
+            }),
+        ),
+    ] {
+        bench.send(command);
+        let (attempt, state) = numbered(&mut bench).await;
+        waiting(state);
+        assert_eq!(attempt, number);
+        bench.send(Command::CancelSignIn { attempt: number });
+        assert_eq!(numbered(&mut bench).await, (number, SignInState::Idle));
+    }
+    bench.stop().await;
+}
+
 #[tokio::test]
 async fn cancel_while_finishing_still_adds_the_account_quietly() {
     let mut bench = Bench::start().await;
@@ -281,7 +363,9 @@ async fn cancel_while_finishing_still_adds_the_account_quietly() {
     bench.send(ours());
     waiting(bench.state().await);
     assert_eq!(bench.state().await, SignInState::Finishing);
-    bench.send(Command::CancelSignIn);
+    bench.send(Command::CancelSignIn {
+        attempt: crate::SignInAttempt::default(),
+    });
     assert_eq!(bench.state().await, SignInState::Idle);
     gate.send(()).unwrap();
     assert_eq!(bench.list().await.len(), 1);
@@ -331,7 +415,9 @@ async fn opening_the_page_again_while_it_is_open_says_nothing_new() {
     });
     bench.quiet().await;
     assert_eq!(bench.browser.opened().len(), 2);
-    bench.send(Command::CancelSignIn);
+    bench.send(Command::CancelSignIn {
+        attempt: crate::SignInAttempt::default(),
+    });
     assert_eq!(bench.state().await, SignInState::Idle);
     drop(url);
     bench.stop().await;
@@ -543,7 +629,9 @@ async fn a_keyring_still_locked_at_continue_asks_again() {
     bench.send(Command::ContinueSignIn);
     assert_eq!(bench.state().await, SignInState::Finishing);
     assert_eq!(bench.state().await, SignInState::KeyringLocked);
-    bench.send(Command::CancelSignIn);
+    bench.send(Command::CancelSignIn {
+        attempt: crate::SignInAttempt::default(),
+    });
     assert_eq!(bench.state().await, SignInState::Idle);
     bench.send(Command::ContinueSignIn);
     bench.quiet().await;
@@ -663,6 +751,7 @@ async fn signing_in_again_renews_the_same_account() {
     };
 
     bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: account.id,
         window: ParentWindow::none(),
     });
@@ -701,6 +790,7 @@ async fn signing_in_again_as_someone_else_changes_nothing() {
     let account = bench.add(&person).await;
     bench.platform.signs_in(&Person::work(2));
     bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: account.id,
         window: ParentWindow::none(),
     });
@@ -726,6 +816,7 @@ async fn signing_in_again_as_someone_else_changes_nothing() {
 async fn signing_in_again_to_an_account_that_is_gone() {
     let mut bench = Bench::start().await;
     bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: my_mail_model::AccountId::random(),
         window: ParentWindow::none(),
     });
@@ -736,6 +827,7 @@ async fn signing_in_again_to_an_account_that_is_gone() {
     let account = bench.add(&Person::work(1)).await;
     bench.browser.will(&[Visit::Linger]);
     bench.send(Command::SignInAgain {
+        attempt: crate::SignInAttempt::default(),
         account: account.id,
         window: ParentWindow::none(),
     });

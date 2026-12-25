@@ -422,6 +422,7 @@ mod tests {
     fn homes(invitations: Invitations) -> Homes {
         Homes {
             places: Vec::new(),
+            principal: None,
             is_single: false,
             invitations,
             outbox: None,

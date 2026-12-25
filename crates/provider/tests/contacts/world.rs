@@ -32,7 +32,7 @@ pub(crate) enum Fake {
 }
 
 /// What happens to the next call that writes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mishap {
     /// It is done, and nobody hears of it.
     LostAnswer,
@@ -196,6 +196,19 @@ pub(crate) fn done(outcome: ContactOutcome) -> ContactSaved {
     }
 }
 
+impl World {
+    /// What a deletion has to come to when the contact is not there. Google gives contacts other ids and says so only in its list: there it is
+    /// never taken for done.
+    pub(crate) fn is_deleted_already(&self, outcome: ContactOutcome, id: &RemoteId) {
+        if matches!(self.fake, Fake::Google(_)) {
+            assert_eq!(outcome, ContactOutcome::Gone, "{}", self.name);
+        } else {
+            let news = done(outcome).news;
+            assert_eq!(news, [ContactNews::Removed(id.clone())], "{}", self.name);
+        }
+    }
+}
+
 pub(crate) fn at(minutes: i64) -> Timestamp {
     Timestamp::from_unix_millis(1_797_000_000_000 + minutes * 60_000)
 }
@@ -290,7 +303,7 @@ impl World {
         )
     }
 
-    fn put(&self, name: &str, graph: &Value, google: &Value, lines: &str) -> RemoteId {
+    pub(crate) fn put(&self, name: &str, graph: &Value, google: &Value, lines: &str) -> RemoteId {
         let id = match &self.fake {
             Fake::Microsoft(fake) => fake.mailbox().contacts().put(MAIN_FOLDER, graph),
             Fake::Google(fake) => {

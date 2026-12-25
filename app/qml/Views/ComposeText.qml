@@ -29,7 +29,11 @@ FocusScope {
     readonly property bool used: activeFocus
     readonly property bool quoteOpen: draft.hasQuote && draft.quoteShown
 
+    // What is said above the quote of an encrypted message, or in place of one (`DraftProtection.quote`); null where nothing is.
+    property var quoteNotice: null
+
     signal pictureRequested()
+    signal quoteNoticeActed(string action)
 
     function focusText(reason: int) {
         current = bodyPart
@@ -192,7 +196,25 @@ FocusScope {
             Item {
                 width: 1
                 height: Theme.space16
-                visible: fold.visible
+                visible: fold.visible || secretNotice.visible
+            }
+
+            ProtectionNotice {
+                id: secretNotice
+
+                objectName: "quoteProtection"
+                x: root.paddingHorizontal
+                width: column.width - 2 * root.paddingHorizontal
+                notice: root.quoteNotice ?? ({})
+                onPane: false
+                onActed: (action) => root.quoteNoticeActed(action)
+                onFocusLeft: root.focusText(Qt.OtherFocusReason)
+            }
+
+            Item {
+                width: 1
+                height: Theme.space12
+                visible: fold.visible && secretNotice.visible
             }
 
             T.Button {

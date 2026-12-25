@@ -4,17 +4,17 @@ import QtQuick
 import QtQuick.Templates as T
 import MyMail
 
-// The reminders that came while my-mail was closed (DESIGN §3.28), in one list at the lower left and never as many notifications:
+// The reminders that came while my-mail was closed, or that are left when many came at once (DESIGN §3.28), in one list at the lower left:
 // a row for each with its calendar's shape, its title and when it is, "Join" where it is time, then "Show the day" and "Got it".
 // The core (`Reminders`) says what is in it and leaves out what is over. It takes the keyboard from nobody; `F6` and Tab come to it.
-//
-// Nothing in the app opens it yet: it waits for the core's reminders.
 FocusScope {
     id: panel
 
     required property var reminders
 
     readonly property bool shown: reminders.rows.length > 0
+    // The one list can take the place of the other.
+    readonly property string kind: reminders.kind
 
     // Done with it: the keyboard goes back to the view.
     signal finished()
@@ -25,6 +25,7 @@ FocusScope {
     implicitHeight: heading.height + list.contentHeight + buttons.height + 4 * Theme.space14
 
     onShownChanged: if (shown) Qt.callLater(panel.say)
+    onKindChanged: if (shown) Qt.callLater(panel.say)
     Component.onCompleted: if (shown) Qt.callLater(panel.say)
     function say() {
         if (shown)

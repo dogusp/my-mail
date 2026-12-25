@@ -460,6 +460,7 @@ impl Mixed {
         let expected = addresses(&self.people.visible());
         self.bench.platform.signs_in(&person(n));
         self.bench.send(Command::StartSignIn {
+            attempt: crate::SignInAttempt::default(),
             target: if organisation {
                 SignInTarget::Organisation {
                     client_id: CLIENT.to_owned(),
@@ -474,13 +475,24 @@ impl Mixed {
         let mut listed = false;
         loop {
             match self.bench.next().await {
-                Event::SignIn(SignInState::WaitingForBrowser { .. }) => {}
-                Event::SignIn(SignInState::Finishing) => {
+                Event::SignIn {
+                    state: SignInState::WaitingForBrowser { .. },
+                    ..
+                } => {}
+                Event::SignIn {
+                    state: SignInState::Finishing,
+                    ..
+                } => {
                     if cancel {
-                        self.bench.send(Command::CancelSignIn);
+                        self.bench.send(Command::CancelSignIn {
+                            attempt: crate::SignInAttempt::default(),
+                        });
                     }
                 }
-                Event::SignIn(SignInState::Idle) => {
+                Event::SignIn {
+                    state: SignInState::Idle,
+                    ..
+                } => {
                     assert!(cancel);
                     cancelled = true;
                 }
@@ -490,7 +502,10 @@ impl Mixed {
                     listed = true;
                 }
                 Event::Status(status) => assert_eq!(status.accounts, expected.len()),
-                Event::SignIn(SignInState::SignedIn { account }) => {
+                Event::SignIn {
+                    state: SignInState::SignedIn { account },
+                    ..
+                } => {
                     assert_eq!(ending, Ending::SignedIn);
                     assert!(!cancelled, "nothing is announced after Cancel");
                     assert_eq!(account.address, person(n).address());
@@ -499,7 +514,10 @@ impl Mixed {
                         break;
                     }
                 }
-                Event::SignIn(SignInState::Failed(SignInFailure::AlreadyAdded { existing })) => {
+                Event::SignIn {
+                    state: SignInState::Failed(SignInFailure::AlreadyAdded { existing }),
+                    ..
+                } => {
                     let Ending::AlreadyHere { renewed } = ending else {
                         panic!("{n} was not here");
                     };

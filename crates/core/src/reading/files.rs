@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use my_mail_model::{SafeFileName, ServerId};
 use my_mail_provider::{Client, DownloadError, DownloadProgress};
 use my_mail_system::folders;
@@ -22,7 +23,8 @@ use my_mail_system::private::{self, Readers};
 use my_mail_system::replace;
 use tokio::io::AsyncWriteExt as _;
 
-use super::view::{FileProblem, Problem};
+use super::view::{FileProblem, FileState, Problem};
+use crate::accounts::portal::BrowserError;
 use crate::mail::Mailbox;
 
 /// The extensions of what does something when it is opened, on any system, as a file may be carried from one to
@@ -85,8 +87,14 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// The most names tried for a file of "Save all".
 const MOST_NAMES: u32 = 10_000;
 
+/// The host an address leads to, as the internet writes it. `None` for one that has none.
+pub(crate) fn host_of(address: &str) -> Option<String> {
+    let address = url::Url::parse(address).ok()?;
+    address.host_str().map(str::to_owned)
+}
+
 /// Whether a file called `name` is a program.
-pub(super) fn is_program(name: &SafeFileName) -> bool {
+pub(crate) fn is_program(name: &SafeFileName) -> bool {
     // Dots and spaces at the end, which some systems ignore, are no extension.
     let name = name.as_str().trim_end_matches(['.', ' ']);
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
@@ -123,7 +131,8 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl FileProblem {
-    fn from_io(error: &io::Error) -> Self {
+    /// Why a file of the user's could not be written.
+    pub(crate) fn from_io(error: &io::Error) -> Self {
         match error.kind() {
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::DiskFull,
             ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::NotAllowed,
@@ -134,13 +143,31 @@ impl FileProblem {
         }
     }
 
-    fn from_download(error: &DownloadError) -> Self {
+    pub(crate) fn from_download(error: &DownloadError) -> Self {
         match error {
             DownloadError::Provider(error) => Self::Fetch(Problem::from_provider(error)),
             DownloadError::TooLarge { .. } => Self::TooLarge,
             DownloadError::Write(error) => Self::from_io(error),
         }
     }
+}
+
+/// Something that can be fetched into a file: an attachment, a message, a file of an event.
+pub(crate) trait Source: Sync {
+    /// About how many bytes it has.
+    fn size(&self) -> u64;
+
+    /// Its bytes are on this computer already: there is nothing to wait for.
+    fn is_here(&self) -> bool {
+        false
+    }
+
+    /// Writes all of it to `file`, and says how far it is. What is there when this fails is thrown away.
+    fn write_to(
+        &self,
+        file: &mut tokio::fs::File,
+        progress: impl FnMut(DownloadProgress) + Send,
+    ) -> impl Future<Output = Result<(), FileProblem>> + Send;
 }
 
 /// An attachment to fetch, or a message.
@@ -151,6 +178,46 @@ pub(super) struct Wanted {
     pub(super) size: u64,
     /// Its bytes, when they are on this computer already.
     pub(super) kept: Option<Vec<u8>>,
+}
+
+/// What is wanted of a mail, and who is asked for it.
+struct OfMail<'a, M> {
+    client: Option<&'a Client<M>>,
+    wanted: &'a Wanted,
+}
+
+impl<M: Mailbox> Source for OfMail<'_, M> {
+    fn size(&self) -> u64 {
+        self.wanted.size
+    }
+
+    fn is_here(&self) -> bool {
+        self.wanted.kept.is_some()
+    }
+
+    async fn write_to(
+        &self,
+        file: &mut tokio::fs::File,
+        progress: impl FnMut(DownloadProgress) + Send,
+    ) -> Result<(), FileProblem> {
+        let wanted = self.wanted;
+        if let Some(kept) = &wanted.kept {
+            let written = file.write_all(kept).await;
+            return written.map_err(|error| FileProblem::from_io(&error));
+        }
+        let client = self
+            .client
+            .ok_or_else(|| FileProblem::Fetch(Problem::not_found()))?;
+        let limit = match &wanted.attachment {
+            Some(_) => most_bytes(wanted.size),
+            None => MAX_MESSAGE_BYTES,
+        };
+        let attachment = wanted.attachment.as_ref();
+        let done = client.download(&wanted.message, attachment, file, limit, progress);
+        done.await
+            .map(|_| ())
+            .map_err(|error| FileProblem::from_download(&error))
+    }
 }
 
 /// A file that goes with its owner unless it was kept.
@@ -183,10 +250,9 @@ impl Drop for Partial {
     }
 }
 
-/// Fetches `wanted` into a new file at `path`, whole and on the disk when this returns.
-async fn fetch<M: Mailbox>(
-    client: &Client<M>,
-    wanted: &Wanted,
+/// Fetches `source` into a new file at `path`, whole and on the disk when this returns.
+async fn fetch(
+    source: &impl Source,
     path: PathBuf,
     readers: Readers,
     progress: &(impl Fn(u64, u64) + Sync),
@@ -195,50 +261,39 @@ async fn fetch<M: Mailbox>(
         .await
         .map_err(|error| FileProblem::from_io(&error))?;
     let mut file = tokio::fs::File::from_std(file);
-    if let Some(kept) = &wanted.kept {
-        write_kept(&mut file, kept)
-            .await
-            .map_err(|error| FileProblem::from_io(&error))?;
-        return Ok(partial);
-    }
-    let limit = match &wanted.attachment {
-        Some(_) => most_bytes(wanted.size),
-        None => MAX_MESSAGE_BYTES,
-    };
+    let size = source.size();
     let mut told = tokio::time::Instant::now();
-    progress(0, wanted.size);
+    if !source.is_here() {
+        progress(0, size);
+    }
     let tell = |now: DownloadProgress| {
         if told.elapsed() >= PROGRESS_EVERY {
             told = tokio::time::Instant::now();
-            let total = now.total.unwrap_or(wanted.size);
+            let total = now.total.unwrap_or(size);
             progress(now.received, total.max(now.received));
         }
     };
-    let attachment = wanted.attachment.as_ref();
-    let done = client
-        .download(&wanted.message, attachment, &mut file, limit, tell)
-        .await;
-    done.map_err(|error| FileProblem::from_download(&error))?;
-    file.sync_all()
+    source.write_to(&mut file, tell).await?;
+    settle(&mut file)
         .await
         .map_err(|error| FileProblem::from_io(&error))?;
     Ok(partial)
 }
 
-async fn write_kept(file: &mut tokio::fs::File, kept: &[u8]) -> io::Result<()> {
-    file.write_all(kept).await?;
+/// All of it is on the disk.
+async fn settle(file: &mut tokio::fs::File) -> io::Result<()> {
     file.flush().await?;
     file.sync_all().await
 }
 
 /// The most bytes that are taken for an attachment that is said to have `size`.
-pub(super) const fn most_bytes(size: u64) -> u64 {
+pub(crate) const fn most_bytes(size: u64) -> u64 {
     size.saturating_mul(3).saturating_add(MARGIN)
 }
 
 /// Where a file is saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Place {
+pub(crate) enum Place {
     /// At this path, in place of what is there: the user was asked.
     At(PathBuf),
     /// In this folder under this name, or the next that is free.
@@ -247,8 +302,17 @@ pub(super) enum Place {
 
 /// Saves an attachment and says where.
 pub(super) async fn save<M: Mailbox>(
-    client: &Client<M>,
+    client: Option<&Client<M>>,
     wanted: &Wanted,
+    place: Place,
+    progress: impl Fn(u64, u64) + Sync,
+) -> Result<PathBuf, FileProblem> {
+    save_from(&OfMail { client, wanted }, place, progress).await
+}
+
+/// Saves something and says where.
+pub(crate) async fn save_from(
+    source: &impl Source,
     place: Place,
     progress: impl Fn(u64, u64) + Sync,
 ) -> Result<PathBuf, FileProblem> {
@@ -266,7 +330,7 @@ pub(super) async fn save<M: Mailbox>(
     };
     let beside = folder.join(format!(".my-mail-{}.part", unique()));
     // The user's own file: who may read it is as with all of them.
-    let partial = fetch(client, wanted, beside, Readers::AsUsual, &progress).await?;
+    let partial = fetch(source, beside, Readers::AsUsual, &progress).await?;
     let target = to.clone();
     blocking(move || {
         private::mark_from_the_internet(&partial.path);
@@ -304,19 +368,34 @@ fn reserve(folder: &Path, name: &SafeFileName) -> io::Result<Partial> {
     Err(ErrorKind::AlreadyExists.into())
 }
 
+/// So many messages are fetched at the same time.
+const AT_ONCE: usize = 4;
+
 /// The directory of the copies that were opened.
 #[derive(Debug, Clone)]
-pub(super) struct Copies {
+pub(crate) struct Copies {
     directory: Option<PathBuf>,
 }
 
 impl Copies {
     /// Below `cache`, or my-mail's own folder for what can go ([`folders::cache`]).
-    pub(super) fn new(cache: Option<PathBuf>) -> Self {
+    pub(crate) fn new(cache: Option<PathBuf>) -> Self {
         let cache = cache.or_else(folders::cache);
         Self {
             directory: cache.map(|cache| cache.join("opened")),
         }
+    }
+
+    /// Whether a file is one of them. Blocks.
+    pub(crate) fn has(&self, file: &Path) -> bool {
+        let Some(all) = &self.directory else {
+            return false;
+        };
+        // Whatever links lead there.
+        let real = |path: &Path| fs::canonicalize(path).ok();
+        real(file)
+            .zip(real(all))
+            .is_some_and(|(file, all)| file.starts_with(all))
     }
 
     /// Makes a directory for one copy.
@@ -364,7 +443,7 @@ impl Copies {
     }
 
     /// Removes these copies.
-    pub(super) async fn forget(&self, copies: Vec<PathBuf>) {
+    pub(crate) async fn forget(&self, copies: Vec<PathBuf>) {
         let removed = blocking(move || {
             copies
                 .iter()
@@ -376,11 +455,55 @@ impl Copies {
         }
     }
 
+    /// Fetches whole messages under these names, a few at a time: every one of them, or none. The copies are what a file manager
+    /// copies from, so they can be written to as any file of the user's.
+    pub(super) async fn fetch_messages<M: Mailbox>(
+        &self,
+        messages: Vec<(Option<Client<M>>, Wanted, String)>,
+    ) -> Result<Vec<PathBuf>, FileProblem> {
+        let directory = self
+            .directory()
+            .await
+            .map_err(|error| FileProblem::from_io(&error))?;
+        let guard = Unfinished(Some(directory.clone()));
+        let fetched = messages.into_iter().map(|(client, wanted, name)| {
+            let path = directory.join(name);
+            async move {
+                let source = OfMail {
+                    client: client.as_ref(),
+                    wanted: &wanted,
+                };
+                let partial = fetch(&source, path, Readers::User, &|_, _| {}).await?;
+                private::mark_from_the_internet(&partial.path);
+                let path = partial.path.clone();
+                partial.keep();
+                Ok(path)
+            }
+        });
+        let paths = stream::iter(fetched)
+            .buffered(AT_ONCE)
+            .try_collect()
+            .await?;
+        guard.finished();
+        Ok(paths)
+    }
+
     /// Fetches an attachment to be opened. Its copy is there until it is cleaned up.
     pub(super) async fn fetch<M: Mailbox>(
         &self,
-        client: &Client<M>,
+        client: Option<&Client<M>>,
         wanted: &Wanted,
+        name: &SafeFileName,
+        progress: impl Fn(u64, u64) + Sync,
+    ) -> Result<PathBuf, FileProblem> {
+        self.fetch_from(&OfMail { client, wanted }, name, progress)
+            .await
+    }
+
+    /// Fetches something to be opened. Its copy is there until it is cleaned up.
+    pub(crate) async fn fetch_from(
+        &self,
+        source: &impl Source,
         name: &SafeFileName,
         progress: impl Fn(u64, u64) + Sync,
     ) -> Result<PathBuf, FileProblem> {
@@ -389,41 +512,60 @@ impl Copies {
             .await
             .map_err(|error| FileProblem::from_io(&error))?;
         let path = directory.join(name.as_str());
-        let got = self.fetch_to(client, wanted, path.clone(), &progress).await;
+        let got = fetch_to(source, path.clone(), &progress).await;
         if got.is_err() {
             // The file went with `Partial`; its directory goes too.
             let _ = blocking(move || fs::remove_dir(directory)).await;
         }
         got.map(|()| path)
     }
+}
 
-    async fn fetch_to<M: Mailbox>(
-        &self,
-        client: &Client<M>,
-        wanted: &Wanted,
-        path: PathBuf,
-        progress: &(impl Fn(u64, u64) + Sync),
-    ) -> Result<(), FileProblem> {
-        let partial = fetch(client, wanted, path, Readers::User, progress).await?;
-        let program = blocking(move || {
-            let mut start = Vec::new();
-            File::open(&partial.path)?
-                .take(512)
-                .read_to_end(&mut start)?;
-            if starts_like_a_program(&start) {
-                return Ok(true);
-            }
-            private::mark_from_the_internet(&partial.path);
-            private::read_only(&partial.path)?;
-            partial.keep();
-            Ok(false)
-        })
-        .await
-        .map_err(|error| FileProblem::from_io(&error))?;
-        if program {
-            return Err(FileProblem::Program);
+/// Fetches a copy that will be opened. One that is a program goes again.
+async fn fetch_to(
+    source: &impl Source,
+    path: PathBuf,
+    progress: &(impl Fn(u64, u64) + Sync),
+) -> Result<(), FileProblem> {
+    let partial = fetch(source, path, Readers::User, progress).await?;
+    let program = blocking(move || {
+        let mut start = Vec::new();
+        File::open(&partial.path)?
+            .take(512)
+            .read_to_end(&mut start)?;
+        if starts_like_a_program(&start) {
+            return Ok(true);
         }
-        Ok(())
+        private::mark_from_the_internet(&partial.path);
+        private::read_only(&partial.path)?;
+        partial.keep();
+        Ok(false)
+    })
+    .await
+    .map_err(|error| FileProblem::from_io(&error))?;
+    if program {
+        return Err(FileProblem::Program);
+    }
+    Ok(())
+}
+
+/// The directory of copies that are still fetched: it goes with them when that ends early.
+struct Unfinished(Option<PathBuf>);
+
+impl Unfinished {
+    fn finished(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(directory) = self.0.take()
+            && let Err(error) = remove(&directory)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(kind = %error.kind(), "copies of messages could not be removed");
+        }
     }
 }
 
@@ -445,8 +587,21 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 /// Opens a copy to hand it to the portal; `None` when it is no longer there.
-pub(super) async fn open_copy(path: PathBuf) -> Option<File> {
+pub(crate) async fn open_copy(path: PathBuf) -> Option<File> {
     blocking(move || File::open(path)).await.ok()
+}
+
+/// What came of handing something to the user's desktop.
+pub(crate) fn opened(result: Result<(), BrowserError>) -> Result<FileState, FileProblem> {
+    match result {
+        Ok(()) => Ok(FileState::Opened),
+        // The user closed the question which application to use.
+        Err(BrowserError::Refused(1)) => Ok(FileState::Cancelled),
+        Err(error) => {
+            tracing::warn!(kind = error.kind(), "an attachment could not be opened");
+            Err(FileProblem::NoApplication)
+        }
+    }
 }
 
 #[cfg(test)]

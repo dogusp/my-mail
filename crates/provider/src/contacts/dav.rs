@@ -38,7 +38,7 @@ pub(super) const ABILITIES: ContactAbilities = ContactAbilities {
 /// The contacts at a server.
 #[derive(Debug, Clone)]
 pub struct CardDav {
-    server: Server,
+    pub(super) server: Server,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,7 +49,7 @@ enum Marked {
 
 type Card = Item<Contact>;
 
-fn card(said: &Contact) -> ContactCard {
+pub(super) fn card(said: &Contact) -> ContactCard {
     let (company, department) = said.company();
     let birthday = said.birthday().map(|date| match date {
         CardDate::Day(day) => words::day(
@@ -79,7 +79,7 @@ fn card(said: &Contact) -> ContactCard {
     }
 }
 
-fn say(card: &mut Contact, wish: &ContactWish) -> Result<(), ContactRefusal> {
+pub(super) fn say(card: &mut Contact, wish: &ContactWish) -> Result<(), ContactRefusal> {
     if let Some(name) = &wish.name {
         card.set_name(&words::to_name(name));
     }
@@ -131,7 +131,7 @@ fn say(card: &mut Contact, wish: &ContactWish) -> Result<(), ContactRefusal> {
 }
 
 /// What a card says a second time.
-fn others(said: &Contact) -> Vec<ContactMore> {
+pub(super) fn others(said: &Contact) -> Vec<ContactMore> {
     use ContactField as Ours;
     let companies = said.other_companies().into_iter();
     let companies = companies.map(|(company, department)| match (company, department) {
@@ -251,6 +251,17 @@ fn news_made(item: &Card, made_from: Option<&str>) -> Option<ContactNews> {
         },
         kept: keep(item, made_from)?,
     })))
+}
+
+/// The same outcome for a contact that was found under another id than the one it was asked about.
+fn renamed(mut outcome: ContactOutcome, from: &RemoteId, to: RemoteId) -> ContactOutcome {
+    if let ContactOutcome::Done(ContactSaved { news, .. })
+    | ContactOutcome::ChangedElsewhere { news, .. } = &mut outcome
+    {
+        let from = from.clone();
+        news.insert(0, ContactNews::Renamed { from, to });
+    }
+    outcome
 }
 
 fn all_news(item: &Card) -> Vec<ContactNews> {
@@ -412,8 +423,28 @@ impl CardDav {
         let kept = |id| read_seen(from.ok_or(ContactRefusal::Kept)?, id);
         match &call.work {
             ContactWork::Create { key, card, groups } => self.create(&at, key, card, groups).await,
-            ContactWork::Change { id, wish } => self.change(&at, kept(id)?, wish).await,
-            ContactWork::Delete { id } => self.delete(&at, &kept(id)?, id).await,
+            ContactWork::Change { id, wish } => {
+                let seen = kept(id)?;
+                let outcome = self.change(&at, seen.clone(), wish).await?;
+                if outcome != ContactOutcome::Gone {
+                    return Ok(outcome);
+                }
+                let Some((seen, to)) = self.moved(at.place, seen).await? else {
+                    return Ok(outcome);
+                };
+                Ok(renamed(self.change(&at, seen, wish).await?, id, to))
+            }
+            ContactWork::Delete { id } => {
+                let seen = kept(id)?;
+                let book = self.server.collection(at.place, false).await?;
+                let there = self.server.file::<Contact>(&book, id).await?;
+                if there.is_none()
+                    && let Some((seen, to)) = self.moved(at.place, seen.clone()).await?
+                {
+                    return Ok(renamed(self.delete(&at, &seen, &to).await?, id, to));
+                }
+                self.delete(&at, &seen, id).await
+            }
             ContactWork::Favourite { .. } => Err(ContactRefusal::NoSuchThing("favourites").into()),
             ContactWork::CreateGroup { key, name, members } => {
                 self.create_group(&at, key, &words::line(name), &uids(members)?)
@@ -584,6 +615,29 @@ impl CardDav {
             news: all_news(&item),
             fields: wish.fields(),
         })
+    }
+
+    /// A card that isn't at its address may only have got another one: it is found by its `UID`, which no other card of an address book has.
+    /// As it was seen, at the address where it is now. A server that knows no such question has nothing to say.
+    async fn moved(
+        &self,
+        place: &RemoteId,
+        seen: Card,
+    ) -> Result<Option<(Card, RemoteId)>, ContactError> {
+        let Some(there) = self.with_uid(place, &seen.uid()).await? else {
+            return Ok(None);
+        };
+        let to = remote_id(there.href.as_str()).filter(|_| there.href != seen.href);
+        Ok(to.map(|to| (seen.at(there.href), to)))
+    }
+
+    async fn with_uid(&self, place: &RemoteId, uid: &str) -> Result<Option<Card>, ContactError> {
+        let book = self.server.collection(place, false).await?;
+        match self.server.client.card_with_uid(&book, uid).await {
+            Ok(found) => Ok(found),
+            Err(DavError::Unsupported | DavError::BadAnswer(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn delete(
@@ -770,7 +824,18 @@ impl CardDav {
                         card.set_categories(&names);
                     }
                 };
-                match self.edit(at, &member.place, &member.id, edit).await? {
+                let mut edited = self.edit(at, &member.place, &member.id, edit).await?;
+                if let (Edited::Gone, Some(uid)) = (&edited, &member.uid)
+                    && let Some(there) = self.with_uid(&member.place, uid).await?
+                    && let Some(to) = remote_id(there.href.as_str())
+                {
+                    edited = self.edit(at, &member.place, &to, edit).await?;
+                    if to != member.id {
+                        let from = member.id.clone();
+                        saved.news.push(ContactNews::Renamed { from, to });
+                    }
+                }
+                match edited {
                     Edited::Done(item) => {
                         let there = item.file.categories();
                         let mut goal = there.clone();

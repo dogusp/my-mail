@@ -1,13 +1,14 @@
 //! The made-up helper, its keys and files, and everything around them.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use my_mail_auth::{Ask, KeyEntry};
 use my_mail_confine::Secret;
-use my_mail_model::Timestamp;
+use my_mail_model::{DisplayName, Timestamp};
 use my_mail_store::{
     KeyForm, KeyKind, KeyName, KeyPart, KeyRef, KeySource, KeyStore, KeyWithdrawal, OwnKey,
     OwnKeyId, StoredForm, WhyWithdrawn,
@@ -20,7 +21,10 @@ use crate::accounts::tests::support::FakeVault;
 use crate::keys::entries::Entries;
 use crate::keys::locksmith::{Locksmith, Moment, key_address, seconds};
 use crate::keys::own::Keys;
-use crate::keys::workshop::{Fault, Forged, InFile, KeyFacts, LeftOut, Taken, Workshop};
+use crate::keys::workshop::{
+    Fault, Forged, Found, InFile, KeyFacts, KeyOver, LeftOut, PlaceTrouble, PublicFacts, Taken,
+    Whose, Workshop,
+};
 
 /// The account of the tests.
 pub(super) const ME: &str = "me@example.com";
@@ -34,8 +38,10 @@ pub(super) fn secret(text: &str) -> Secret {
     text.to_owned().into()
 }
 
+/// One second for the whole run: a made-up key that is made up again is the same, to the byte.
 pub(super) fn today() -> i64 {
-    seconds(SystemTime::now())
+    static TODAY: LazyLock<i64> = LazyLock::new(|| seconds(SystemTime::now()));
+    *TODAY
 }
 
 /// A made-up key.
@@ -198,13 +204,13 @@ impl Made {
         KeyFacts {
             kind: self.kind(),
             fingerprint: format!("{:02X}", self.no).repeat(32),
-            names: vec!["Alex".to_owned()],
+            names: vec![DisplayName::new("Alex")],
             addresses: self
                 .addresses
                 .iter()
                 .filter_map(|one| key_address(one))
                 .collect(),
-            issuer: self.is_smime.then(|| "Example Ltd".to_owned()),
+            issuer: self.is_smime.then(|| DisplayName::new("Example Ltd")),
             made: self.said,
             until: self.until,
             said: Some(self.said),
@@ -258,6 +264,12 @@ pub(super) enum Step {
     Renew,
     BackUp,
     CheckBackup,
+    Find,
+    ReadPublic,
+    Whose,
+    LookAtAll,
+    Voucher,
+    Publish,
 }
 
 /// Tells that somebody came, and lets him go on.
@@ -270,6 +282,10 @@ struct Inside {
     gates: Mutex<HashMap<Step, Gate>>,
     made: AtomicU8,
     left_out: Mutex<Vec<LeftOut>>,
+    found: Mutex<VecDeque<Found>>,
+    files: Mutex<VecDeque<Whose>>,
+    list: Mutex<Option<PlaceTrouble>>,
+    asked: Mutex<Vec<String>>,
 }
 
 /// A helper that makes up what it is asked for.
@@ -293,6 +309,26 @@ impl FakeWorkshop {
     /// The next file has this too, which can't be taken.
     pub(super) fn will_leave_out(&self, what: LeftOut) {
         self.0.left_out.lock().unwrap().push(what);
+    }
+
+    /// What the next search, or the next file, has.
+    pub(super) fn will_find(&self, found: Found) {
+        self.0.found.lock().unwrap().push_back(found);
+    }
+
+    /// Whom the next file has something for.
+    pub(super) fn will_have(&self, whose: Whose) {
+        self.0.files.lock().unwrap().push_back(whose);
+    }
+
+    /// The public list fails from now on.
+    pub(super) fn list_fails(&self, why: PlaceTrouble) {
+        *self.0.list.lock().unwrap() = Some(why);
+    }
+
+    /// For whom anybody was asked, or told, over the network.
+    pub(super) fn asked(&self) -> Vec<String> {
+        self.0.asked.lock().unwrap().clone()
     }
 
     pub(super) fn count(&self, step: Step) -> usize {
@@ -460,6 +496,83 @@ impl Workshop for FakeWorkshop {
         assert_eq!(under.what, [Made::of(form).0]);
         Ok(())
     }
+
+    async fn find(&self, address: &str, _: SystemTime) -> Result<Found, Fault> {
+        self.enter(Step::Find).await?;
+        self.0.asked.lock().unwrap().push(address.to_owned());
+        Ok(self.0.found.lock().unwrap().pop_front().unwrap_or_default())
+    }
+
+    async fn read_public(&self, _: &[u8], _: &str, _: SystemTime) -> Result<Found, Fault> {
+        self.enter(Step::ReadPublic).await?;
+        Ok(self.0.found.lock().unwrap().pop_front().unwrap_or_default())
+    }
+
+    async fn whose(&self, _: &[u8], _: SystemTime) -> Result<Whose, Fault> {
+        self.enter(Step::Whose).await?;
+        Ok(self.0.files.lock().unwrap().pop_front().unwrap_or_default())
+    }
+
+    async fn look_at_all(
+        &self,
+        keys: &[(KeyKind, &[u8])],
+        now: SystemTime,
+    ) -> Result<Vec<Option<PublicFacts>>, Fault> {
+        self.enter(Step::LookAtAll).await?;
+        let facts = keys.iter().map(|(_, public)| {
+            let key: Made = read(public)?;
+            let ended = key.until.filter(|until| *until <= seconds(now));
+            let addresses = key.addresses.iter().filter_map(|one| key_address(one));
+            Some(PublicFacts {
+                names: addresses
+                    .map(|one| (DisplayName::new("Paul Novak"), one))
+                    .collect(),
+                until: key.until,
+                over: if key.missing.contains(&2) {
+                    Some(KeyOver::NotForMail)
+                } else {
+                    ended.map(KeyOver::Ended)
+                },
+            })
+        });
+        Ok(facts.collect())
+    }
+
+    async fn voucher(
+        &self,
+        _: &[u8],
+        _: &[Vec<u8>],
+        companies: Vec<Vec<u8>>,
+        _: &str,
+        _: SystemTime,
+    ) -> Result<Option<DisplayName>, Fault> {
+        self.enter(Step::Voucher).await?;
+        // A company the user trusts vouches for everybody here.
+        Ok((!companies.is_empty()).then(|| DisplayName::new("Example Ltd")))
+    }
+
+    fn public_file(&self, _: KeyKind, public: &[u8]) -> Result<Vec<u8>, Fault> {
+        Ok([b"a file with ", public].concat())
+    }
+
+    fn merged(&self, _: KeyKind, here: &[u8], found: &[u8]) -> Result<Vec<u8>, Fault> {
+        Ok(if here == found {
+            here.to_vec()
+        } else {
+            [here, found].concat()
+        })
+    }
+
+    async fn publish(
+        &self,
+        _: &KeyForm,
+        address: &str,
+        _: SystemTime,
+    ) -> Result<Result<bool, PlaceTrouble>, Fault> {
+        self.enter(Step::Publish).await?;
+        self.0.asked.lock().unwrap().push(address.to_owned());
+        Ok(self.0.list.lock().unwrap().map_or(Ok(true), Err))
+    }
 }
 
 /// The time the tests make.
@@ -520,7 +633,13 @@ impl World {
 
     /// my-mail ends and starts again.
     pub(super) async fn start_again(&mut self) {
+        self.start_again_after(|_| ()).await;
+    }
+
+    /// The same, and meanwhile this happens to the folder with the keys.
+    pub(super) async fn start_again_after(&mut self, change: impl FnOnce(&Path)) {
         self.keys.store.clone().close().await.unwrap();
+        change(self.folder.path());
         self.keys = keys_in(&self.folder, &self.vault, &self.work, &self.clock).await;
     }
 

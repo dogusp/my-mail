@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use my_mail_gmail::{GmailClient, GmailError, HistoryId};
+use my_mail_gmail::{GmailClient, GmailError, HistoryId, LabelId};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -39,11 +39,16 @@ impl Drop for Listing {
 
 impl Listing {
     /// Begins to read the lists for the round that began at `since`. The task knows the client alone, so that nothing it holds keeps it.
-    pub(super) fn begin(client: GmailClient<AnyTokens>, since: HistoryId) -> Self {
+    /// `snoozed` is our label for snoozed messages.
+    pub(super) fn begin(
+        client: GmailClient<AnyTokens>,
+        since: HistoryId,
+        snoozed: Option<LabelId>,
+    ) -> Self {
         let outcome = Arc::<Shared>::default();
         let shared = Arc::clone(&outcome);
         let task = tokio::spawn(async move {
-            let lists = read(&client).await;
+            let lists = read(&client, snoozed.as_ref()).await;
             *shared
                 .outcome
                 .lock()
@@ -85,13 +90,14 @@ impl Listing {
     }
 }
 
-async fn read(client: &GmailClient<AnyTokens>) -> Outcome {
+/// `snoozed` is our label for snoozed messages.
+async fn read(client: &GmailClient<AnyTokens>, snoozed: Option<&LabelId>) -> Outcome {
     let client = client.in_background();
-    let labels = Labels::new(client.labels().await?);
+    let labels = Labels::new(client.labels().await?, snoozed);
     let inventory = match client.inventory(&labels.that_count(), None).await {
         // A label went meanwhile: once more without it.
         Err(GmailError::NotFound(_) | GmailError::Rejected(_)) => {
-            let labels = Labels::new(client.labels().await?);
+            let labels = Labels::new(client.labels().await?, snoozed);
             client.inventory(&labels.that_count(), None).await
         }
         inventory => inventory,

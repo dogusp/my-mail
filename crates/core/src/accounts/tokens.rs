@@ -52,6 +52,7 @@ use super::manager::beside::service_of;
 use super::ports::Vault;
 use crate::calendar::clients::{CalendarsAt, NoCalendars};
 use crate::calendar::places::Places;
+use crate::contacts::clients::{ContactsAt, NoContacts};
 use crate::mail::{At, Beside, Mailbox};
 
 /// Why no access token could be had.
@@ -157,6 +158,7 @@ pub(crate) struct Google {
     pub(crate) authenticator: GoogleAuthenticator,
     pub(crate) gmail: GmailConfig,
     pub(crate) calendar: ServiceConfig,
+    pub(crate) contacts: ServiceConfig,
 }
 
 impl Google {
@@ -165,6 +167,7 @@ impl Google {
             authenticator: GoogleAuthenticator::new(SignInConfig::default())?,
             gmail: GmailConfig::default(),
             calendar: ServiceConfig::calendar(),
+            contacts: ServiceConfig::contacts(),
         })
     }
 }
@@ -174,19 +177,25 @@ impl Google {
 pub(crate) struct Davs {
     pub(crate) finder: Finder,
     /// The tests' own network.
-    #[cfg(test)]
-    pub(crate) network: my_mail_dav::TestNetwork,
+    #[cfg(any(test, feature = "test-endpoints"))]
+    pub(crate) network: Option<my_mail_dav::TestNetwork>,
     /// How long after a try that nobody answered the next one comes. It grows from there.
     pub(crate) first_pause: Duration,
 }
 
 impl Davs {
+    /// After a try that nobody answered.
+    #[cfg(any(not(test), feature = "test-endpoints"))]
+    pub(super) const FIRST_PAUSE: Duration = Duration::from_secs(30);
+
     #[cfg(not(test))]
     pub(crate) async fn load() -> Result<Self, DavError> {
         let finder = Finder::load().await?;
         Ok(Self {
             finder,
-            first_pause: Duration::from_secs(30),
+            #[cfg(feature = "test-endpoints")]
+            network: None,
+            first_pause: Self::FIRST_PAUSE,
         })
     }
 
@@ -203,9 +212,10 @@ impl Davs {
         credential: Credential,
         limits: DavLimits,
     ) -> Result<Dav, DavError> {
-        #[cfg(test)]
-        return Dav::for_tests(self.network.clone(), service, credential, limits).await;
-        #[cfg(not(test))]
+        #[cfg(any(test, feature = "test-endpoints"))]
+        if let Some(network) = self.network.clone() {
+            return Dav::for_tests(network, service, credential, limits).await;
+        }
         Dav::new(service, credential, limits).await
     }
 }
@@ -251,12 +261,19 @@ pub(crate) struct Shared<V> {
     pub(crate) tls: OnceCell<TlsClient>,
     /// How Google is reached, made when it is first needed ([`Shared::google`]).
     pub(crate) google: OnceLock<Google>,
+    /// Where Gmail's mail server is in a test.
+    #[cfg(test)]
+    pub(crate) gmail_imap: OnceLock<ImapServer>,
     /// Outlook's mail server, when it isn't the usual one.
     pub(crate) outlook: OnceLock<ImapServer>,
     /// How long an account's work may take to end before its servers are changed, when it isn't the usual time.
     pub(crate) work_ends_within: OnceCell<Duration>,
+    /// How long an account goes on with its work before its change to the user's own client is tried again, when it isn't the usual time.
+    pub(crate) between_tries: OnceCell<Duration>,
     /// Where the accounts' calendars are, for changing that while nobody works with them.
     pub(crate) places: Places,
+    /// The same of their contacts, which can be at another server.
+    pub(crate) address_books: Places,
     /// What the accounts at Microsoft were allowed beside what all of them are ([`Shared::further`]).
     pub(super) further: std::sync::Mutex<HashMap<AccountId, Vec<String>>>,
     /// The manager's keyring lock (see [`SessionVault`]).
@@ -287,9 +304,13 @@ impl<V> Shared<V> {
             davs: OnceCell::new(),
             tls: OnceCell::new(),
             google: OnceLock::new(),
+            #[cfg(test)]
+            gmail_imap: OnceLock::new(),
             outlook: OnceLock::new(),
             work_ends_within: OnceCell::new(),
+            between_tries: OnceCell::new(),
             places: Places::default(),
+            address_books: Places::default(),
             further: std::sync::Mutex::new(HashMap::new()),
             writes,
             told,
@@ -1111,20 +1132,44 @@ impl<V: Vault> Mailbox for TokenService<V> {
             }
             Way::Password { identity, .. } => {
                 let server = server.ok_or(NoCalendars::Nowhere)?;
-                let client = self.calendar_server(identity, server).await?;
+                let kind = BesideKind::Calendars;
+                let client = self.server_beside(identity, kind, server).await?;
                 Ok(CalendarsAt::Server(Box::new(client)))
             }
             Way::Paused { .. } => Err(NoCalendars::Changing),
         }
     }
+
+    async fn contacts_at(&self, server: Option<&DavServer>) -> Result<ContactsAt, NoContacts> {
+        if !self.is_alive() {
+            return Err(NoContacts::Changing);
+        }
+        match &self.inner.way {
+            Way::Browser { .. } => Ok(ContactsAt::Microsoft),
+            Way::Google { .. } => {
+                let google = self.inner.shared.google();
+                let google = google.map_err(|error| NoContacts::Other(error.into()))?;
+                let config = Box::new(google.contacts.clone());
+                Ok(ContactsAt::Google(config, AnyTokens::new(self.clone())))
+            }
+            Way::Password { identity, .. } => {
+                let server = server.ok_or(NoContacts::Nowhere)?;
+                let kind = BesideKind::Contacts;
+                let client = self.server_beside(identity, kind, server).await?;
+                Ok(ContactsAt::Server(Box::new(client)))
+            }
+            Way::Paused { .. } => Err(NoContacts::Changing),
+        }
+    }
 }
 
 impl<V: Vault> TokenService<V> {
-    /// A client for the server of the account's calendars. The password is read from the keyring each time: this server can have got
-    /// one of its own since the account's work began. Without one only the calendars wait for the user, not the mail.
-    async fn calendar_server(
+    /// A client for the server of the account's calendars or contacts. The password is read from the keyring each time: this server can have got
+    /// one of its own since the account's work began. Without one only these wait for the user, not the mail.
+    async fn server_beside(
         &self,
         identity: &Identity,
+        kind: BesideKind,
         server: &DavServer,
     ) -> Result<Dav, NoCalendars> {
         let shared = &self.inner.shared;
@@ -1145,7 +1190,7 @@ impl<V: Vault> TokenService<V> {
         let password = password.ok_or(NoCalendars::SignInAgain)?;
         let credential = Credential::password(server.login(), password);
         let credential = credential.map_err(|error| other(error.into()))?;
-        let service = service_of(BesideKind::Calendars, server);
+        let service = service_of(kind, server);
         let service = service.ok_or_else(|| other("no server has this address".into()))?;
         let davs = shared.davs.get_or_try_init(Davs::load).await?;
         Ok(davs

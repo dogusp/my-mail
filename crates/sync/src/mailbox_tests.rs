@@ -103,6 +103,7 @@ fn placed(server_id: &str, folder: &str, subject: &str) -> Placed {
             meeting: None,
             classification: Classification::Focused,
             size: None,
+            protection: None,
         },
         place: Some(Whereabouts::Folder(id(folder))),
         internet_id: None,
@@ -358,7 +359,7 @@ async fn an_expired_history_starts_over_and_removes_nothing_on_its_own_word() {
     assert_eq!(applied.removed, []);
     assert_eq!(bench.stored().await.len(), 3);
     let work = bench.store.next_work(bench.account, Timestamp::now()).await;
-    let Some(Work::Ask(mut doubtful)) = work.unwrap() else {
+    let Some(Work::Check(mut doubtful)) = work.unwrap() else {
         panic!("what the pass did not name is asked about");
     };
     doubtful.sort_by(|one, other| one.as_str().cmp(other.as_str()));

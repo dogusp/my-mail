@@ -76,7 +76,22 @@ SettingsPage {
     }
 
     SettingsHeading {
-        text: "Next meeting"
+        text: "Calendar"
+    }
+
+    SettingRow {
+        width: parent.width
+        settingId: "reminders"
+        name: "Show reminders"
+        note: "At the time each event asks for."
+
+        Switch {
+            objectName: "showReminders"
+            text: "Show reminders"
+            note: "At the time each event asks for."
+            on: page.notifications.showReminders
+            onToggleRequested: (on) => page.notifications.setShowReminders(on)
+        }
     }
 
     SettingRow {

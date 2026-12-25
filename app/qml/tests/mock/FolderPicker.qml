@@ -25,6 +25,8 @@ ListModel {
     property var tree: [["Archive", "", 0], ["Clients", "", 0], ["Expense reports", "Clients", 1],
                         ["Projects", "", 0], ["Q3 reports", "Projects", 1], ["Q4 reports", "Projects", 1],
                         ["Travel", "", 0], ["Deleted Items", "", 0]]
+    // An account's labels, after its folders: name and colour.
+    property var labels: []
     property var recent: [["Projects", ""], ["Clients", ""], ["Q4 reports", "Projects"]]
 
     function record(call: string) {
@@ -33,7 +35,7 @@ ListModel {
 
     function row(heading: string, name: string, marks: string, parent: string, depth: int): var {
         const place = parent.length > 0 ? "in " + parent : ""
-        return { heading: heading, name: name, marks: marks, place: place, depth: depth,
+        return { heading: heading, name: name, marks: marks, place: place, depth: depth, label: false, colour: "",
                  spokenName: place.length > 0 ? name + ", " + place : name }
     }
 
@@ -54,6 +56,10 @@ ListModel {
                     rows.push(row("", name, found + "+" + wanted.length, parent, 0))
             }
         }
+        if (page === "folders")
+            labels.filter(([name]) => name.toLowerCase().includes(wanted)).forEach(([name, colour], at) =>
+                rows.push(Object.assign(row(at === 0 && wanted.length === 0 ? "Labels" : "", name, "", "", 0),
+                                        { label: true, colour: colour })))
         clear()
         append(rows)
         emptyText = rows.length === 0 ? "No folder matches “" + query + "”." : ""

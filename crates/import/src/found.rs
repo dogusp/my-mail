@@ -9,6 +9,7 @@ use my_mail_model::{FolderName, Timestamp};
 
 use serde::{Deserialize, Serialize};
 
+use crate::items::{Item, ItemKind};
 use crate::record::Record;
 
 /// 1970, before which no mail is from; and how far in the future a wrong clock may be.
@@ -102,6 +103,17 @@ pub struct Entry {
     pub size: u64,
 }
 
+/// A calendar, or an address book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfFound {
+    /// Its number, by which [`Source::read_item`](crate::Source::read_item) knows it. It stays the same for as long as the files do.
+    pub number: u32,
+    /// What it is called; empty when nobody says.
+    pub name: FolderName,
+    /// What is in it.
+    pub kind: ItemKind,
+}
+
 /// What the first look gives, one after the other. A folder comes after the one it is in, and before its messages. What
 /// is not brought in is told at the end ([`Ended`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +122,15 @@ pub enum Found {
     Folder(Folder),
     /// Messages.
     Messages(Vec<Entry>),
+    /// A calendar or an address book, before what is in it. It can be empty.
+    Shelf(ShelfFound),
+    /// Events or contacts.
+    Items {
+        /// The number of their calendar or address book.
+        shelf: u32,
+        /// Where each is in it.
+        at: Vec<u64>,
+    },
     /// How far the look is.
     Progress {
         /// So much was gone through,
@@ -167,7 +188,7 @@ pub struct Losses {
 pub struct Account {
     /// What is there.
     pub seen: u64,
-    /// The messages that were handed over.
+    /// What was handed over: messages, events and contacts.
     pub given: u64,
     /// What was not, by the counts of [`Losses::left_out`].
     pub left_out: u64,
@@ -432,6 +453,27 @@ impl Given {
     }
 }
 
+/// What came of reading an event or a contact. What its text lost is with the [`Item`]; this is what the program that wrote the file did not
+/// say.
+#[derive(Debug, Clone)]
+#[must_use = "it says what is missing, and the person has to be told"]
+pub struct GivenItem {
+    item: Item,
+    losses: Vec<Loss>,
+}
+
+impl GivenItem {
+    pub(crate) const fn new(item: Item, losses: Vec<Loss>) -> Self {
+        Self { item, losses }
+    }
+
+    /// The event or contact, and what is missing beside its own losses.
+    #[must_use]
+    pub fn take(self) -> (Item, Vec<Loss>) {
+        (self.item, self.losses)
+    }
+}
+
 /// A message that was written.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Message {
@@ -443,8 +485,10 @@ pub struct Message {
     pub size: u64,
     /// What the program it is from knew about it.
     pub state: State,
-    /// All labels it has at Gmail, the folders among them, as Gmail writes them: `Work/Travel`.
-    pub labels: Vec<String>,
+    /// The folders it was in at Gmail beside its own, as Gmail writes them: `Work/Travel`.
+    pub also_in: Vec<String>,
+    /// Whether it has a `Date` line, a good one or not.
+    pub has_date_line: bool,
 }
 
 impl fmt::Debug for Message {
@@ -486,6 +530,7 @@ impl Sum {
 pub struct Overview {
     folders: Vec<Folder>,
     sums: HashMap<FolderId, Sum>,
+    shelves: Vec<(ShelfFound, u64)>,
 }
 
 impl Overview {
@@ -507,8 +552,21 @@ impl Overview {
                     });
                 }
             }
+            Found::Shelf(own) => self.shelves.push((own.clone(), 0)),
+            Found::Items { shelf: number, at } => {
+                let mut shelves = self.shelves.iter_mut();
+                if let Some((_, count)) = shelves.find(|(own, _)| own.number == *number) {
+                    *count += at.len() as u64;
+                }
+            }
             Found::Progress { .. } => {}
         }
+    }
+
+    /// The calendars and address books, with the number of events or contacts in each.
+    #[must_use]
+    pub fn shelves(&self) -> &[(ShelfFound, u64)] {
+        &self.shelves
     }
 
     /// All folders, each after the one it is in.

@@ -59,7 +59,8 @@ impl CalendarAbilities {
             // `Calendars.ReadWrite.Shared` is not said to be there for personal accounts.
             colleagues_calendars: work,
             cancel_message: true,
-            propose_time: true,
+            // Outlook.com has no proposals: "Propose New Time" is for accounts of work and school.
+            propose_time: work,
             // "This feature isn't available when forwarding from an Outlook.com account." (`event-forward`)
             forwarding_tells_organizer: work,
             categories: true,
@@ -158,7 +159,8 @@ mod tests {
         let personal = CalendarAbilities::of(AccountKind::Personal);
         assert!(work.free_busy && work.suggested_times && work.colleagues_calendars);
         assert!(!personal.free_busy && !personal.suggested_times && !personal.colleagues_calendars);
-        assert!(personal.propose_time && personal.cancel_message && personal.shared_reminders);
+        assert!(work.propose_time && !personal.propose_time);
+        assert!(personal.cancel_message && personal.shared_reminders);
         assert!(!work.room_list && !personal.forwarding_tells_organizer);
     }
 

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use my_mail_confine::helper::{self, Input, Output, Serve};
 use my_mail_model::Timestamp;
 use my_mail_pst::{
-    Contents, FolderId, Limits, MessageId, Options, Patch, Pst, PstError, Step, Written,
+    Contents, FolderId, Limits, Loss, MessageError, MessageId, Options, Patch, Pst, PstError, Step,
+    Written,
 };
 
 use crate::protocol::{Answer, Entry, FOLDERS, LOSSES, MOST_ENTRIES, NotRead, NotWritten, Request};
@@ -146,6 +147,12 @@ impl<R: Read + Seek> Serve for Reader<R> {
                     Err(_) => output.answer(&Answer::NotWritten(NotWritten::PasswordNeeded)),
                 };
             }
+            Request::Item(item) => {
+                return match self.pst() {
+                    Ok(pst) => write_item(pst, item, output),
+                    Err(_) => output.answer(&Answer::NotWritten(NotWritten::PasswordNeeded)),
+                };
+            }
         };
         output.answer(&answer.unwrap_or_else(|error| Answer::NotRead(NotRead::from(&error))))
     }
@@ -180,12 +187,7 @@ fn write<R: Read + Seek>(
 ) -> io::Result<()> {
     let written = match pst.write_message(message, &mut Sender(output)) {
         Ok(written) => written,
-        Err(error) => {
-            return match NotWritten::of(&error) {
-                Some(error) => output.answer(&Answer::NotWritten(error)),
-                None => Err(io::Error::other(error)),
-            };
-        }
+        Err(error) => return refuse(error, output),
     };
     let Written {
         date,
@@ -196,14 +198,7 @@ fn write<R: Read + Seek>(
         losses,
         ..
     } = written;
-    let mut losses = losses.into_iter();
-    loop {
-        let some = losses.by_ref().take(LOSSES).collect::<Vec<_>>();
-        if some.is_empty() {
-            break;
-        }
-        output.answer(&Answer::Losses(some))?;
-    }
+    tell_losses(losses, output)?;
     output.answer(&Answer::Written {
         date: date.map(Timestamp::unix_millis),
         is_read,
@@ -211,6 +206,43 @@ fn write<R: Read + Seek>(
         has_made_number,
         size,
     })
+}
+
+/// Sends an appointment or a contact.
+fn write_item<R: Read + Seek>(
+    pst: &mut Pst<R>,
+    item: MessageId,
+    output: &mut Output<'_, Answer>,
+) -> io::Result<()> {
+    let written = match pst.write_item(item, &mut Sender(output)) {
+        Ok(written) => written,
+        Err(error) => return refuse(error, output),
+    };
+    tell_losses(written.losses, output)?;
+    output.answer(&Answer::ItemWritten {
+        kind: written.kind,
+        size: written.size,
+    })
+}
+
+/// Says why something was not written.
+fn refuse(error: MessageError, output: &mut Output<'_, Answer>) -> io::Result<()> {
+    match NotWritten::of(&error) {
+        Some(error) => output.answer(&Answer::NotWritten(error)),
+        None => Err(io::Error::other(error)),
+    }
+}
+
+/// Sends what is missing.
+fn tell_losses(losses: Vec<Loss>, output: &mut Output<'_, Answer>) -> io::Result<()> {
+    let mut losses = losses.into_iter();
+    loop {
+        let some = losses.by_ref().take(LOSSES).collect::<Vec<_>>();
+        if some.is_empty() {
+            return Ok(());
+        }
+        output.answer(&Answer::Losses(some))?;
+    }
 }
 
 /// Sends the content on. What was sent cannot be changed here any more, so a change is sent after it.

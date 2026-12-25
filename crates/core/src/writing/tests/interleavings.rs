@@ -23,6 +23,7 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 
 use super::desk::Desk;
+use super::google::Google;
 use super::office::Office;
 use super::stories::{Step, cases, cases_here, story, story_here};
 use super::support::Graph;
@@ -77,6 +78,20 @@ async fn at_mail_servers_what_went_wrong_once_does_not_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn between_microsoft_and_a_mail_server_what_went_wrong_once_does_not_again() {
+    for steps in cases() {
+        run::<Office<true>>(steps).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_gmail_what_went_wrong_once_does_not_again() {
+    for steps in cases() {
+        run::<Google>(steps).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_connection_what_went_wrong_once_does_not_again() {
     for steps in cases_here() {
         run_here(steps).await;
@@ -120,7 +135,16 @@ proptest! {
     }
 
     #[test]
-    #[ignore = "a draft moves between servers of both kinds from step 8 of the plan for parcels on"]
+    fn at_gmail_nothing_is_lost_or_sent_twice(steps in story()) {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run::<Google>(steps));
+    }
+
+    #[test]
     fn between_microsoft_and_a_mail_server_nothing_is_lost_or_sent_twice(steps in story()) {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

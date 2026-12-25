@@ -14,9 +14,11 @@ use my_mail_graph::{EventDeletion, GraphClient, GraphEndpoint};
 use my_mail_model::{
     AccountKind, Clock, CutStart, Day, EventCall, EventDraft, EventKind, EventNews, EventOutcome,
     EventSaved, EventSeen, EventTime, EventWish, EventWork, Kept, LocalTime, NewItemKey,
-    OccurrenceKey, OccurrenceTime, RemoteId, Reply, StoredEvent, Telling, Timestamp,
+    OccurrenceKey, OccurrenceTime, RemoteId, Reply, StoredEvent, Telling, Timestamp, WholeStart,
 };
-use my_mail_provider::calendar::{Attempt, CalendarError, CalendarRound, Calendars, Cursor, Span};
+use my_mail_provider::calendar::{
+    Attempt, CalendarError, CalendarRound, Calendars, Cursor, EventCopies, Span,
+};
 use serde_json::{Value, json};
 
 use crate::gate::Gate;
@@ -66,10 +68,12 @@ pub(crate) struct World {
     calls: i64,
     /// What is before the fake, where a failure is to be planted at any call.
     gate: Option<Gate>,
+    /// Where the files are that calls name.
+    pub(crate) copies: EventCopies,
 }
 
 /// What is stored of one calendar.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Shelf {
     pub(crate) events: BTreeMap<(String, Option<OccurrenceKey>), StoredEvent>,
     left_out: BTreeSet<(String, OccurrenceKey)>,
@@ -234,6 +238,7 @@ impl World {
             cursor: None,
             calls: 0,
             gate: None,
+            copies: EventCopies::new(),
         }
     }
 
@@ -404,7 +409,7 @@ impl World {
     // ----- What others do -----
 
     /// Somebody puts an event there: Graph's words, Google's, or a file's lines. Returns its id.
-    fn put(&self, name: &str, graph: &Value, google: &Value, lines: &str) -> RemoteId {
+    pub(crate) fn put(&self, name: &str, graph: &Value, google: &Value, lines: &str) -> RemoteId {
         let id = match &self.fake {
             Fake::Microsoft(fake) => fake.mailbox().calendar().put("c-main", graph),
             Fake::Google(fake) => {
@@ -718,7 +723,9 @@ impl World {
         let read = EventCall::from_stored(&stored).unwrap();
         assert_eq!(read, *call);
         let kept = from.map(|kept| Kept::new(kept.as_str().to_owned()));
-        self.client.write(&read, kept.as_ref(), attempt).await
+        self.client
+            .write_with(&read, kept.as_ref(), attempt, &self.copies)
+            .await
     }
 
     /// Makes a call until it is known what became of it, as the queue does, and stores what it came to.
@@ -743,7 +750,11 @@ impl World {
         let mut tries = 0;
         let outcome = loop {
             match self.send(&call, from.as_ref(), attempt).await {
-                Err(error) if error.refusal().is_none() && tries < 3 => {
+                Err(error)
+                    if error.refusal().is_none()
+                        && !matches!(error, CalendarError::TakenBack(_))
+                        && tries < 3 =>
+                {
                     attempt = Attempt::Again;
                     tries += 1;
                 }
@@ -754,7 +765,9 @@ impl World {
             EventOutcome::Done(saved) | EventOutcome::Cut { saved, .. } => {
                 self.shelf.apply(&saved.news);
             }
-            EventOutcome::ChangedElsewhere(news) => self.shelf.apply(news),
+            EventOutcome::ChangedElsewhere(news) | EventOutcome::WouldLose(news) => {
+                self.shelf.apply(news);
+            }
             EventOutcome::Gone | EventOutcome::WouldComeBack(_) => {}
         }
         Ok(outcome)
@@ -778,6 +791,16 @@ impl World {
     ) -> Result<CutStart, CalendarError> {
         let kept = self.kept(&self.seen(title, None));
         self.client.plan_cut(&self.calendar, &kept, key, wish).await
+    }
+
+    /// What it comes to when a whole series is changed.
+    pub(crate) async fn plan_whole(
+        &self,
+        title: &str,
+        wish: &EventWish,
+    ) -> Result<WholeStart, CalendarError> {
+        let kept = self.kept(&self.seen(title, None));
+        self.client.plan_whole(&self.calendar, &kept, wish).await
     }
 
     /// Asks what it comes to, agrees to it and does it.
@@ -833,7 +856,15 @@ impl World {
         telling: Telling,
     ) -> Result<EventOutcome, CalendarError> {
         let wish = Box::new(wish);
-        self.act(EventWork::Change { seen, wish }, telling).await
+        self.act(
+            EventWork::Change {
+                seen,
+                wish,
+                loses: Box::default(),
+            },
+            telling,
+        )
+        .await
     }
 
     pub(crate) async fn answer(

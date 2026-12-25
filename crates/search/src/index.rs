@@ -54,6 +54,33 @@ pub const SCHEMA: &str = "
     ) STRICT, WITHOUT ROWID;
 ";
 
+/// The first three letters of a word too, after [`SCHEMA`]: they begin nearly as many words as two do, and had to be gathered from all of them.
+///
+/// The prefix index of an FTS5 table that keeps no text can't be changed or built anew, so everything is taken out: the caller has every message
+/// indexed again.
+///
+/// A macro, so that what has to happen with it can stand in the same migration.
+#[macro_export]
+macro_rules! three_letters {
+    () => {
+        "
+    DROP TRIGGER search_documents_deleted;
+    DROP TABLE search_index;
+    DELETE FROM search_documents;
+    CREATE VIRTUAL TABLE search_index USING fts5 (
+        subject, sender, to_people, cc_people, body, attachments,
+        content = '', contentless_delete = 1, tokenize = 'ascii', prefix = '1 2 3'
+    );
+    CREATE TRIGGER search_documents_deleted AFTER DELETE ON search_documents BEGIN
+        DELETE FROM search_index WHERE rowid = old.docid;
+    END;
+"
+    };
+}
+
+/// [`three_letters!`], for whoever has nothing to add.
+pub const THREE_LETTERS: &str = three_letters!();
+
 /// How much of a body is indexed, in bytes of its text. The longest messages people write are a tenth
 /// of it; what is longer is exported data.
 pub const MAX_BODY_BYTES: usize = 1 << 20;
@@ -71,8 +98,13 @@ const MAX_SECOND: i64 = (i64::MAX >> SECOND_BITS) - 100_000;
 
 /// How much each column counts when the best matches are asked for: the subject and the people
 /// say what a message is about, its text may only mention it.
-const BEST_FIRST: &str =
-    " ORDER BY bm25(search_index, 8.0, 6.0, 3.0, 2.0, 1.0, 4.0), search_index.rowid DESC";
+const SCORE: &str = "bm25(search_index, 8.0, 6.0, 3.0, 2.0, 1.0, 4.0)";
+
+/// Every docid.
+const EVERYWHERE: Range<i64> = i64::MIN..i64::MAX;
+
+/// From how many matches on it is worth weighing them side by side. Fewer take one thread a few hundredths of a second.
+const MANY: u32 = 20_000;
 
 /// The text of a message.
 #[derive(Clone, Copy)]
@@ -377,7 +409,10 @@ struct Statement {
 impl LocalQuery {
     /// `SELECT`s message and docid of everything that matches, the newest first.
     fn newest(&self, after: Option<Position>) -> Statement {
-        let mut statement = self.select("d.message_id, d.docid", after);
+        let mut statement = self.select(
+            "d.message_id, d.docid",
+            &(i64::MIN..after.map_or(i64::MAX, |position| position.0)),
+        );
         statement.sql.push_str(if statement.in_index {
             " ORDER BY search_index.rowid DESC"
         } else {
@@ -386,10 +421,12 @@ impl LocalQuery {
         statement
     }
 
-    /// `SELECT columns` from everything that matches. The docids are bounded above by `before` too.
-    fn select(&self, columns: &str, before: Option<Position>) -> Statement {
-        let end = before.map_or(self.docids.end, |position| self.docids.end.min(position.0));
-        let bounds = [Value::Integer(self.docids.start), Value::Integer(end)];
+    /// `SELECT columns` from everything that matches and has a docid in `span`.
+    fn select(&self, columns: &str, span: &Range<i64>) -> Statement {
+        let bounds = [
+            Value::Integer(self.docids.start.max(span.start)),
+            Value::Integer(self.docids.end.min(span.end)),
+        ];
         let mut sql = format!("SELECT {columns} FROM ");
         let mut values = Vec::new();
         // The unary plus and CROSS JOIN keep SQLite from choosing another order of the tables: the
@@ -478,7 +515,7 @@ pub fn search(
 /// Finds the messages that match best, at most `limit`: where the words are in the subject or the
 /// sender, are rare, and are much of a short text. Among equals, and when the query has no words, the
 /// newest come first. It has to weigh every match, so it takes longer than [`search`] for common
-/// words.
+/// words; [`spans`] and [`weigh`] do the same on several connections side by side.
 ///
 /// # Errors
 ///
@@ -491,9 +528,116 @@ pub fn search_best(
     if query.wanted.is_none() {
         return search(connection, query, None, limit);
     }
-    let mut statement = query.select("d.message_id, d.docid", None);
-    statement.sql.push_str(BEST_FIRST);
-    statement.hits(connection, limit)
+    let all = weigh(connection, query, &Span(EVERYWHERE), limit)?;
+    Ok(best_of(&[all], limit))
+}
+
+/// A part of the index that is weighed by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span(Range<i64>);
+
+/// A match and how well it matches.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weighed {
+    hit: Hit,
+    /// SQLite's: the smaller, the better.
+    score: f64,
+}
+
+impl Weighed {
+    /// The better before the worse, and of equals the newer first.
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then(other.hit.position.0.cmp(&self.hit.position.0))
+    }
+}
+
+/// Up to `most` spans of the index with about as many documents in each, which together are all of it. A single one when `query` has too few
+/// matches to be worth more, or has no words to weigh.
+///
+/// # Errors
+///
+/// SQLite's.
+pub fn spans(
+    connection: &Connection,
+    query: &LocalQuery,
+    most: u32,
+) -> Result<Vec<Span>, SearchError> {
+    let whole = vec![Span(EVERYWHERE)];
+    if most < 2 || query.wanted.is_none() || count(connection, query, MANY)? < MANY {
+        return Ok(whole);
+    }
+    let bounds = params![query.docids.start, query.docids.end];
+    let documents: i64 = connection
+        .prepare_cached("SELECT count(*) FROM search_documents WHERE docid >= ? AND docid < ?")?
+        .query_row(bounds, |row| row.get(0))?;
+    let step = documents / i64::from(most);
+    let mut next = connection.prepare_cached(
+        "SELECT docid FROM search_documents WHERE docid >= ? ORDER BY docid LIMIT 1 OFFSET ?",
+    )?;
+    let mut spans = Vec::new();
+    let (mut start, mut from) = (i64::MIN, query.docids.start);
+    for _ in 1..most {
+        let end: Option<i64> = next.query_row([from, step], |row| row.get(0)).optional()?;
+        let Some(end) = end else { break };
+        spans.push(Span(start..end));
+        (start, from) = (end, end);
+    }
+    spans.push(Span(start..i64::MAX));
+    Ok(spans)
+}
+
+/// The best matches of a span, at most `limit`, in no order. [`best_of`] makes one result of those of all spans.
+///
+/// Every connection must see the same state of the database: how much a word counts depends on all documents.
+///
+/// # Errors
+///
+/// SQLite's.
+pub fn weigh(
+    connection: &Connection,
+    query: &LocalQuery,
+    span: &Span,
+    limit: u32,
+) -> Result<Vec<Weighed>, SearchError> {
+    let Statement { sql, values, .. } =
+        query.select(&format!("d.message_id, d.docid, {SCORE}"), &span.0);
+    let mut statement = connection.prepare_cached(&sql)?;
+    let mut rows = statement.query(params_from_iter(values))?;
+    // Not `ORDER BY … LIMIT`: keeping the best ten thousand in order while they come takes SQLite as long as the weighing.
+    let mut all = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(message) = MessageId::from_raw(row.get(0)?) {
+            all.push(Weighed {
+                hit: Hit {
+                    message,
+                    position: Position(row.get(1)?),
+                },
+                score: row.get(2)?,
+            });
+        }
+    }
+    keep_best(&mut all, limit);
+    Ok(all)
+}
+
+/// Leaves the best `limit`, in no order.
+fn keep_best(all: &mut Vec<Weighed>, limit: u32) {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    if limit < all.len() {
+        all.select_nth_unstable_by(limit, Weighed::order);
+        all.truncate(limit);
+    }
+}
+
+/// The best `limit` of the matches of all spans, the best first: what [`search_best`] finds.
+#[must_use]
+pub fn best_of(parts: &[Vec<Weighed>], limit: u32) -> Vec<Hit> {
+    let mut all = parts.concat();
+    keep_best(&mut all, limit);
+    all.sort_unstable_by(Weighed::order);
+    all.into_iter().map(|weighed| weighed.hit).collect()
 }
 
 /// How many messages match, counting no further than `most`.
@@ -504,7 +648,7 @@ pub fn search_best(
 pub fn count(connection: &Connection, query: &LocalQuery, most: u32) -> Result<u32, SearchError> {
     let Statement {
         sql, mut values, ..
-    } = query.select("1", None);
+    } = query.select("1", &EVERYWHERE);
     values.push(Value::Integer(i64::from(most)));
     let sql = format!("SELECT count(*) FROM ({sql} LIMIT ?)");
     let mut statement = connection.prepare_cached(&sql)?;
@@ -513,11 +657,109 @@ pub fn count(connection: &Connection, query: &LocalQuery, most: u32) -> Result<u
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use jiff::civil::date;
     use my_mail_model::{Folder, FolderId, FolderName, FolderRole};
 
     use super::*;
     use crate::{Calendar, Places, Query, Weekday};
+
+    /// What SQLite's own `ORDER BY … LIMIT` gives, as it was asked before the weighing was divided.
+    fn by_sqlite(connection: &Connection, query: &LocalQuery, limit: u32) -> Vec<Hit> {
+        let mut statement = query.select("d.message_id, d.docid", &EVERYWHERE);
+        let order = format!(" ORDER BY {SCORE}, search_index.rowid DESC");
+        statement.sql.push_str(&order);
+        statement.hits(connection, limit).unwrap()
+    }
+
+    /// The spans that end before these docids.
+    fn cut(mut ends: Vec<i64>) -> Vec<Span> {
+        ends.sort_unstable();
+        ends.insert(0, i64::MIN);
+        ends.push(i64::MAX);
+        ends.windows(2).map(|two| Span(two[0]..two[1])).collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+        /// However it is divided, the best matches are the same ones in the same order.
+        #[test]
+        fn the_best_are_the_same_however_they_are_weighed(
+            texts in prop::collection::vec(
+                (prop::collection::vec(0_usize..5, 0..4), prop::collection::vec(0_usize..5, 0..12), 0_i64..6),
+                1..40,
+            ),
+            ends in prop::collection::vec(0_i64..7, 0..4),
+            limit in 0_u32..45,
+        ) {
+            const WORDS: [&str; 5] = ["plan", "plane", "pla", "budget", "to"];
+            let connection = Connection::open_in_memory().unwrap();
+            connection.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY);").unwrap();
+            connection.execute_batch(SCHEMA).unwrap();
+            connection.execute_batch(THREE_LETTERS).unwrap();
+            let line = |words: &[usize]| words.iter().map(|&at| WORDS[at]).collect::<Vec<_>>().join(" ");
+            for (id, (subject, body, second)) in (1..).zip(&texts) {
+                connection.execute("INSERT INTO messages VALUES (?)", [id]).unwrap();
+                index(&connection, &[Document {
+                    message: MessageId::from_raw(id).unwrap(),
+                    received_at: Timestamp::from_unix_millis(second * 1000),
+                    subject: &line(subject),
+                    from: &[],
+                    to: &[],
+                    cc: &[],
+                    body: Body::Text(&line(body)),
+                    attachments: &[],
+                }]).unwrap();
+            }
+            let now = date(2026, 12, 22).at(9, 0, 0, 0).in_tz("UTC").unwrap();
+            let calendar = Calendar::at(&now, Weekday::Monday);
+            let places = Places { accounts: &[], folders: &[] };
+            let spans = cut(ends.iter().map(|second| second << SECOND_BITS).collect());
+            for text in ["plan", "pl", "plan budget", "to -plane", "subject:pla", "\"plan to\""] {
+                let query = LocalQuery::new(&Query::parse(text), &places, &calendar);
+                let expected = by_sqlite(&connection, &query, limit);
+                prop_assert_eq!(&search_best(&connection, &query, limit).unwrap(), &expected, "{}", text);
+                let parts = spans.iter().map(|span| weigh(&connection, &query, span, limit).unwrap());
+                prop_assert_eq!(&best_of(&parts.collect::<Vec<_>>(), limit), &expected, "{}", text);
+            }
+        }
+    }
+
+    /// Few matches are weighed at once; many in spans that lie side by side, with as many documents each.
+    #[test]
+    fn many_matches_are_divided() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection
+            .execute_batch(&format!(
+                "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {MANY})
+                 INSERT INTO messages SELECT i FROM n;
+                 INSERT INTO search_documents SELECT id, id, 0, 0 FROM messages;
+                 INSERT INTO search_index (rowid, subject)
+                     SELECT id, iif(id = 1, 'plan rare', 'plan') FROM messages;"
+            ))
+            .unwrap();
+        let now = date(2026, 12, 22).at(9, 0, 0, 0).in_tz("UTC").unwrap();
+        let calendar = Calendar::at(&now, Weekday::Monday);
+        let places = Places {
+            accounts: &[],
+            folders: &[],
+        };
+        let of = |text: &str, most| {
+            let query = LocalQuery::new(&Query::parse(text), &places, &calendar);
+            spans(&connection, &query, most).unwrap()
+        };
+        let whole = cut(Vec::new());
+        assert_eq!(of("plan", 4), cut(vec![5001, 10_001, 15_001]));
+        assert_eq!(of("plan", 1), whole);
+        assert_eq!(of("rare", 4), whole);
+        assert_eq!(of("", 4), whole);
+    }
 
     /// Every search reads in the order of docids: nothing is sorted, and what `messages` says is read
     /// from its indexes, never from its rows, which are scattered over the disk.

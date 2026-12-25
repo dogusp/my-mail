@@ -22,6 +22,22 @@ pub(crate) fn every_minute(mut tick: impl FnMut() -> bool + Send + 'static) -> i
         .map(drop)
 }
 
+/// Calls `tick` about every second, on a thread of its own, until it answers false. Four times in one, so that a second is said soon
+/// after it began.
+pub(crate) fn every_second(mut tick: impl FnMut() -> bool + Send + 'static) -> io::Result<()> {
+    thread::Builder::new()
+        .name("my-mail-seconds".to_owned())
+        .spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(250));
+                if !tick() {
+                    return;
+                }
+            }
+        })
+        .map(drop)
+}
+
 /// The time from `now` to the next full minute.
 fn until_next(now: SystemTime) -> Duration {
     let millis = now

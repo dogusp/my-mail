@@ -1,5 +1,6 @@
 //! The hub with its engines over a real store. The accounts are at made-up servers: a `CalDAV` one, Google, or Microsoft.
 
+use std::collections::VecDeque;
 use std::future::{Future, ready};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -25,12 +26,14 @@ use super::super::days::tests::day;
 use super::super::places::Places;
 use super::super::*;
 use super::{local, zone};
+use crate::Settings;
 use crate::accounts::tokens::Mailboxes;
-use crate::agenda::tests::hub::ManualClock;
+use crate::agenda::tests::hub::{FakeDesktop, ManualClock};
 use crate::agenda::{Known, Trouble};
 use crate::event::EventSink;
 use crate::mail::clients::Clients;
 use crate::mail::{At, Mailbox};
+use crate::protection::OnlyMarks;
 use crate::{Event, Events};
 
 /// Everything of Google's calendar.
@@ -185,8 +188,15 @@ struct Bench {
     store: Store,
     mailboxes: watch::Sender<Mailboxes<Tokens>>,
     network: watch::Sender<Connectivity>,
+    settings: watch::Sender<Settings>,
     places: Places,
     clock: ManualClock,
+    desktop: FakeDesktop,
+    /// To whom the user always encrypts: nobody at first.
+    marks: Arc<OnlyMarks>,
+    notes: mpsc::UnboundedReceiver<Note>,
+    /// What came of the card and the reminders while something else was waited for.
+    ahead: VecDeque<CalendarEvent>,
     inputs: mpsc::UnboundedSender<Input>,
     events: Events,
     hub: JoinHandle<()>,
@@ -217,6 +227,10 @@ impl Bench {
         let network = watch::Sender::new(Connectivity::Unknown);
         let clock = ManualClock::new(local("2026-12-22T08:00"), zone("Europe/Berlin"));
         let places = Places::default();
+        let settings = watch::Sender::new(Settings::default());
+        let desktop = FakeDesktop::default();
+        let marks = Arc::<OnlyMarks>::default();
+        marks.are(&[]);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut config = config();
         change(&mut config);
@@ -226,18 +240,25 @@ impl Bench {
             mailboxes: mailboxes.subscribe(),
             places: places.clone(),
             network: network.subscribe(),
+            settings: settings.subscribe(),
             config,
-            week: WorkWeek::default(),
-            work: WorkHours::default(),
+            cache: Some(dir.path().join("cache")),
+            desktop: desktop.clone(),
             clock: clock.clone(),
+            protects: Some(marks.clone()),
             events: EventSink::new(tx),
         });
         Self {
             store,
             mailboxes,
             network,
+            settings,
             places,
             clock,
+            desktop,
+            marks,
+            notes: opened.notes,
+            ahead: VecDeque::new(),
             inputs: opened.inputs,
             events: Events::new(rx),
             hub: tokio::spawn(opened.run),
@@ -268,11 +289,23 @@ impl Bench {
         self.send(CalendarCommand::Press { press, screen: 600 });
     }
 
-    async fn event(&mut self) -> CalendarEvent {
+    async fn any_event(&mut self) -> CalendarEvent {
         let event = tokio::time::timeout(PATIENCE, self.events.recv()).await;
         match event.expect("an event in time").unwrap() {
             Event::Calendar(event) => event,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// The next event, but for the card and the reminders, which come whatever is on the screen.
+    async fn event(&mut self) -> CalendarEvent {
+        loop {
+            let event = self.any_event().await;
+            if is_ahead(&event) {
+                self.ahead.push_back(event);
+            } else {
+                return event;
+            }
         }
     }
 
@@ -310,8 +343,10 @@ impl Bench {
     async fn settle(&mut self) -> Vec<CalendarEvent> {
         let mut heard = Vec::new();
         while let Ok(event) = tokio::time::timeout(QUIET, self.events.recv()).await {
-            if let Some(Event::Calendar(event)) = event {
-                heard.push(event);
+            match event {
+                Some(Event::Calendar(event)) if is_ahead(&event) => self.ahead.push_back(event),
+                Some(Event::Calendar(event)) => heard.push(event),
+                _ => {}
             }
         }
         heard
@@ -331,6 +366,16 @@ impl Bench {
         tokio::time::timeout(PATIENCE, done).await.unwrap().unwrap();
         self.hub.await.unwrap();
     }
+}
+
+fn is_ahead(event: &CalendarEvent) -> bool {
+    matches!(
+        event,
+        CalendarEvent::Card(_)
+            | CalendarEvent::Reminder(_)
+            | CalendarEvent::Missed(_)
+            | CalendarEvent::MoreReminders(_)
+    )
 }
 
 fn names(view: &ShownView) -> Vec<&str> {
@@ -526,19 +571,23 @@ async fn a_month_and_the_list_of_a_day() {
         }
     }
     bench.send(CalendarCommand::ListDay { day: None });
-    bench.settle().await;
     fake.remove("work", "more-1.ics");
     bench.send(CalendarCommand::Refresh);
-    let heard = bench.settle().await;
-    assert!(
-        heard
-            .iter()
-            .any(|event| matches!(event, CalendarEvent::Shown(_)))
-    );
+    let mut heard = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let is_it = matches!(&event, CalendarEvent::Shown(view) if on(view) == 4);
+        heard.push(event);
+        if is_it {
+            break;
+        }
+    }
+    heard.extend(bench.settle().await);
+    // The list was closed before: it does not follow any more.
     assert!(
         !heard
             .iter()
-            .any(|event| matches!(event, CalendarEvent::DayList(_)))
+            .any(|event| matches!(event, CalendarEvent::DayList(list) if list.rows.len() < 5))
     );
     bench.stop().await;
 }
@@ -1002,6 +1051,45 @@ async fn a_clock_that_was_set_back_makes_nothing_look_new() {
     assert_eq!(names(&view), ["stand-up"]);
     bench.stop().await;
 }
+
+/// The next meeting and the reminders.
+mod ahead;
+
+/// The changes the server does not have yet, and what the user decides about them.
+mod waiting;
+
+/// What the user does with events, from the first question to the server.
+mod acting;
+
+/// Looking at one event, and answering an invitation.
+mod details;
+
+/// Proposing another time for somebody else's meeting.
+mod proposing;
+
+/// The mails to guests whose server tells them nothing.
+mod mailed;
+
+/// Writing an event in its form.
+mod form;
+
+/// The files of events: attached, opened and saved.
+mod files;
+
+/// When everybody can, the places used before, and what was written and not sent in the grid.
+mod free;
+
+/// The calendars themselves and the small month.
+mod pane;
+
+/// Colleagues' calendars that are opened by their address.
+mod shared;
+
+/// The user's week, what new events have by themselves, and the search.
+mod preferences;
+
+/// A whole series at Microsoft, and what its guests are told.
+mod whole;
 
 /// A change is on its way when the user signs in again, and the answer to the old sign-in is a refusal.
 #[tokio::test]

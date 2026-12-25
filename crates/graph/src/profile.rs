@@ -6,6 +6,9 @@
 //! `SMTP:` (the main one) and `smtp:` (the others) entries, next to entries of other protocols
 //! (`X500:`, `SIP:`), which are not mail addresses.
 
+use std::collections::HashSet;
+
+use my_mail_model::address_key;
 use serde_json::Value;
 
 use crate::text;
@@ -18,7 +21,7 @@ const MAX_ADDRESS_BYTES: usize = 512;
 /// The most entries read: Exchange Online allows a few hundred addresses on one mailbox.
 const MAX_ADDRESSES: usize = 1_000;
 
-/// The mail addresses in a user resource, the main one first, each once (without regard to case).
+/// The mail addresses in a user resource, the main one first, each once however it is written.
 pub(crate) fn parse_addresses(user: &Value) -> Result<Vec<String>, &'static str> {
     let user = user.as_object().ok_or("the answer is not a user")?;
     let mail = user.get("mail").and_then(Value::as_str);
@@ -32,11 +35,10 @@ pub(crate) fn parse_addresses(user: &Value) -> Result<Vec<String>, &'static str>
         .filter_map(Value::as_str)
         .filter_map(smtp);
     let mut addresses: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for address in mail.into_iter().chain(proxies) {
         if let Some(address) = text::address(address, MAX_ADDRESS_BYTES)
-            && !addresses
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(address))
+            && seen.insert(address_key(address))
         {
             addresses.push(address.to_owned());
         }
@@ -71,6 +73,8 @@ mod tests {
                 "SIP:person@example.com",
                 "smtp:Alias@Example.com",
                 "smtp:other@example.org",
+                "smtp:other@m\u{fc}nchen.example",
+                "smtp:Other@xn--mnchen-3ya.example",
                 "no protocol",
                 7
             ]
@@ -80,7 +84,8 @@ mod tests {
             [
                 "Person@example.com",
                 "alias@example.com",
-                "other@example.org"
+                "other@example.org",
+                "other@m\u{fc}nchen.example"
             ]
         );
     }

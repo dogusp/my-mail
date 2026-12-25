@@ -4,6 +4,7 @@
 //! manager is written against the traits so the tests can make each one fail exactly where they
 //! want; the app always gets the real adapters.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,9 +15,12 @@ use my_mail_auth::{
 };
 use my_mail_model::{
     Account, AccountId, Capabilities, DavServers, DisplayName, Identity, IdentityKey, MailServers,
-    NewAccount, Permissions, SentCopy,
+    NewAccount, Permissions, SentCopy, ServerId,
 };
-use my_mail_store::{DavDeclined, NotOnServer, SentCopies, Store, StoreError};
+use my_mail_store::{
+    DavDeclined, NotOnServer, OwnClient, OwnClientNeeds, OwnClientResult, SentCopies, Store,
+    StoreError,
+};
 use secrecy::SecretString;
 use tokio::sync::Mutex;
 
@@ -68,6 +72,26 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
         anyway: bool,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// Where the folders of an account at a mail server are there ([`Store::folder_addresses`]).
+    fn folder_addresses(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<HashMap<ServerId, String>, StoreError>> + Send;
+    /// What has to be known of an account with an app password at Gmail before it gets the user's own client
+    /// ([`Store::own_client_needs`]).
+    fn own_client_needs(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<OwnClientNeeds, StoreError>> + Send;
+    /// Has the account reached by the user's own client from now on ([`Store::use_own_client`]). Its work has to be over. Servers of the user's
+    /// own for calendars or contacts leave the account with it: the caller has seen, under the lock of the writes, that the user agreed to those
+    /// that are there.
+    fn use_own_client(
+        &self,
+        id: AccountId,
+        with: OwnClient,
+    ) -> impl Future<Output = Result<OwnClientResult, StoreError>> + Send;
+
     /// Writes down that an entry of the keyring that no account has yet is to go ([`Store::note_entry_to_remove`]).
     fn note_entry(&self, entry: Identity) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// The entries of the keyring that are to go and that no account uses.
@@ -81,6 +105,9 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
         &self,
         id: AccountId,
     ) -> impl Future<Output = Result<DavServers, StoreError>> + Send;
+
+    /// How many stars of its contacts only this computer keeps.
+    fn stars_here(&self, id: AccountId) -> impl Future<Output = Result<u32, StoreError>> + Send;
 
     /// Gives an account at a mail server other servers for its calendars and contacts.
     fn set_dav_servers(
@@ -212,6 +239,28 @@ impl Records for Store {
         Ok(self.set_servers(id, mail, dav, anyway).await?.mail)
     }
 
+    fn folder_addresses(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<HashMap<ServerId, String>, StoreError>> + Send {
+        Store::folder_addresses(self, id)
+    }
+
+    fn own_client_needs(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<OwnClientNeeds, StoreError>> + Send {
+        Store::own_client_needs(self, id)
+    }
+
+    fn use_own_client(
+        &self,
+        id: AccountId,
+        with: OwnClient,
+    ) -> impl Future<Output = Result<OwnClientResult, StoreError>> + Send {
+        Store::use_own_client(self, id, with)
+    }
+
     fn note_entry(&self, entry: Identity) -> impl Future<Output = Result<(), StoreError>> + Send {
         Store::note_entry_to_remove(self, entry)
     }
@@ -232,6 +281,10 @@ impl Records for Store {
         id: AccountId,
     ) -> impl Future<Output = Result<DavServers, StoreError>> + Send {
         Store::dav_servers(self, id)
+    }
+
+    fn stars_here(&self, id: AccountId) -> impl Future<Output = Result<u32, StoreError>> + Send {
+        Store::stars_here(self, id)
     }
 
     async fn set_dav_servers(&self, id: AccountId, servers: DavServers) -> Result<(), StoreError> {
@@ -396,6 +449,10 @@ pub(crate) trait Vault: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
     /// Whether the tokens can be read now, without asking anything.
     fn check(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
+    /// Whether a keyring that counts as locked is open, and only asks first whether a new version of my-mail may read it.
+    fn asks_about_new_version(&self) -> impl Future<Output = bool> + Send {
+        std::future::ready(false)
+    }
     /// Opens the keyring; the system asks the user in a window of its own.
     fn unlock(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
     /// How long a locked keyring is left alone before [`Vault::check`] looks whether the user
@@ -546,6 +603,13 @@ impl Vault for Keyring {
         }
     }
 
+    async fn asks_about_new_version(&self) -> bool {
+        match self.store().await {
+            Ok(store) => store.asks_about_new_version().await,
+            Err(_) => false,
+        }
+    }
+
     async fn unlock(&self) -> Result<(), CredentialStoreError> {
         let unlocked = self.store().await?.unlock().await;
         self.looked(unlocked).await
@@ -634,6 +698,10 @@ impl<V: Vault> Vault for Arc<V> {
 
     fn check(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {
         V::check(self)
+    }
+
+    fn asks_about_new_version(&self) -> impl Future<Output = bool> + Send {
+        V::asks_about_new_version(self)
     }
 
     fn unlock(&self) -> impl Future<Output = Result<(), CredentialStoreError>> + Send {

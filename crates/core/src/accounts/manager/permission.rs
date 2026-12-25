@@ -10,13 +10,14 @@ use my_mail_model::{
     Account, AccountId, AccountKind, Capabilities, Identity, MailAccess, Permissions,
 };
 use my_mail_store::StoreError;
+use tokio::sync::oneshot;
 
 use super::super::permission::{
     AccountPermissions, Permission, PermissionCommand, PermissionState,
 };
 use super::super::ports::{Browser, Records, Vault};
 use super::super::tokens::Shared;
-use super::super::view::{ParentWindow, SignInFailure, SignInState};
+use super::super::view::{ParentWindow, SignInAttempt, SignInFailure, SignInState};
 use super::Manager;
 use crate::{Command, Event};
 
@@ -65,7 +66,12 @@ pub(super) const fn at_google(permission: Permission) -> Option<Feature> {
     })
 }
 
-fn state(account: &Account, granted: &Permissions, permission: Permission) -> PermissionState {
+/// How it stands with a permission of an account that granted these.
+pub(crate) fn state(
+    account: &Account,
+    granted: &Permissions,
+    permission: Permission,
+) -> PermissionState {
     let of = |is_allowed: bool| {
         if is_allowed {
             PermissionState::Allowed
@@ -173,10 +179,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 }
             }
             PermissionCommand::Allow {
+                attempt,
                 account,
                 permission,
                 window,
-            } => self.allow(account, permission, window, true).await,
+            } => {
+                self.allow(attempt, account, permission, window, true).await;
+            }
         }
     }
 
@@ -190,21 +199,22 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let account = self.visible(id)?;
         let unknown = Permissions::default();
         let granted = self.granted.get(&id).unwrap_or(&unknown);
-        Some(AccountPermissions {
-            account: id,
-            states: Permission::ALL.map(|one| state(account, granted, one)),
-        })
+        Some(AccountPermissions::new(id, |one| {
+            state(account, granted, one)
+        }))
     }
 
     /// Asks for one more in the browser. `retry` arms the repetition when Microsoft can't be reached.
     pub(super) async fn allow(
         &mut self,
+        attempt: SignInAttempt,
         id: AccountId,
         permission: Permission,
         window: ParentWindow,
         retry: bool,
     ) {
         let Some(known) = self.permissions_of(id) else {
+            self.attempt = attempt;
             self.stop_flow();
             self.sign_in_state(SignInState::Failed(SignInFailure::AccountGone));
             return;
@@ -213,6 +223,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             self.tell_permissions(id);
             return;
         }
+        self.attempt = attempt;
         let is_google = self
             .visible(id)
             .is_some_and(|account| matches!(account.identity, Identity::Google(_)));
@@ -223,12 +234,59 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let mut further = self.granted.get(&id).map(further_of).unwrap_or_default();
         further.extend(at_microsoft(permission).map(str::to_owned));
         let command = Command::Permission(PermissionCommand::Allow {
+            attempt,
             account: id,
             permission,
             window: window.clone(),
         });
         self.known_sign_in(id, further, window, retry.then_some(command))
             .await;
+    }
+
+    /// Asks for what an import needs, which waits for the `answer`.
+    pub(super) async fn allow_import(
+        &mut self,
+        id: AccountId,
+        permission: Permission,
+        window: ParentWindow,
+        answer: oneshot::Sender<Option<String>>,
+    ) {
+        let attempt = SignInAttempt::next();
+        self.import = Some((attempt, answer));
+        // The import has its own "Try again".
+        self.allow(attempt, id, permission, window, false).await;
+        let known = self.permissions_of(id);
+        if known.is_none_or(|known| known.state(permission) != PermissionState::Needed) {
+            self.answer_import(&SignInState::Idle);
+        }
+    }
+
+    /// Tells the import that waits for it that the sign-in ended, if this is an end.
+    pub(super) fn answer_import(&mut self, state: &SignInState) {
+        let refused = match state {
+            SignInState::WaitingForBrowser { .. }
+            | SignInState::BrowserNotOpened { .. }
+            | SignInState::Finishing
+            | SignInState::KeyringLocked => return,
+            SignInState::Failed(
+                SignInFailure::Blocked { details, .. }
+                | SignInFailure::AdminApprovalNeeded { details, .. },
+            ) => Some(details.clone()),
+            SignInState::Idle
+            | SignInState::SignedIn { .. }
+            | SignInState::NoKeyring
+            | SignInState::Failed(_) => None,
+        };
+        if let Some((_, answer)) = self.import.take() {
+            let _ = answer.send(refused);
+        }
+    }
+
+    /// The import no longer wants it: the browser isn't waited for either, unless it is there for something else.
+    pub(super) fn import_given_up(&mut self) {
+        if let Some((attempt, _)) = self.import.take_if(|(_, answer)| answer.is_closed()) {
+            self.cancel_sign_in(attempt);
+        }
     }
 
     /// Microsoft no longer gives an account its further permissions: they are asked for again when they are used.

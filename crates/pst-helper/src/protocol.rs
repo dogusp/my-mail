@@ -47,6 +47,9 @@ pub enum Request {
     /// A message: its content, [`Answer::Patch`] if it needs one, [`Answer::Losses`] as often as it takes, and
     /// [`Answer::Written`]; or [`Answer::NotWritten`] at any place before that.
     Message(MessageId),
+    /// An appointment or a contact as a calendar or address file: its content, [`Answer::Losses`] as often as it takes, and
+    /// [`Answer::ItemWritten`]; or [`Answer::NotWritten`] at any place before that.
+    Item(MessageId),
 }
 
 impl fmt::Debug for Request {
@@ -59,6 +62,7 @@ impl fmt::Debug for Request {
             Self::Prepare => "Prepare",
             Self::List { .. } => "List",
             Self::Message(_) => "Message",
+            Self::Item(_) => "Item",
         })
     }
 }
@@ -119,6 +123,13 @@ pub enum Answer {
         /// Whether it had no number and got one. Only then can there have been a patch: with files its number is
         /// known at the end.
         has_made_number: bool,
+        /// How many bytes it has.
+        size: u64,
+    },
+    /// The appointment or contact is there.
+    ItemWritten {
+        /// Which of the two it is.
+        kind: ItemKind,
         /// How many bytes it has.
         size: u64,
     },
@@ -211,6 +222,7 @@ impl From<NotRead> for PstError {
 pub enum NotWritten {
     Damaged(my_mail_pst::Damage),
     NotMail(ItemKind),
+    NoItem(ItemKind),
     TooLarge,
     TotalReached,
     Read(Trouble),
@@ -223,6 +235,7 @@ impl NotWritten {
         Some(match error {
             MessageError::Damaged(damage) => Self::Damaged(*damage),
             MessageError::NotMail(kind) => Self::NotMail(*kind),
+            MessageError::NoItem(kind) => Self::NoItem(*kind),
             MessageError::TooLarge => Self::TooLarge,
             MessageError::TotalReached => Self::TotalReached,
             MessageError::Read(error) => Self::Read(error.into()),
@@ -238,6 +251,7 @@ impl From<NotWritten> for MessageError {
         match error {
             NotWritten::Damaged(damage) => Self::Damaged(damage),
             NotWritten::NotMail(kind) => Self::NotMail(kind),
+            NotWritten::NoItem(kind) => Self::NoItem(kind),
             NotWritten::TooLarge => Self::TooLarge,
             NotWritten::TotalReached => Self::TotalReached,
             NotWritten::Read(trouble) => Self::Read(trouble.into()),
@@ -270,6 +284,7 @@ mod tests {
         for error in [
             NotWritten::Damaged(Damage::Packed),
             NotWritten::NotMail(ItemKind::Task),
+            NotWritten::NoItem(ItemKind::Note),
             NotWritten::TooLarge,
             NotWritten::TotalReached,
             NotWritten::Read(Trouble(Some(5))),

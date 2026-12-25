@@ -106,6 +106,10 @@ pub struct Collection {
     pub rights: Rights,
     /// Events can be in it. Some calendars are for tasks only.
     pub takes_events: bool,
+    /// Whose it is, where the server says it ([`Homes::is_me`]).
+    pub owner: Option<Href>,
+    /// Somebody else shared it with the user, as servers with Apple's sharing say.
+    pub is_shared: bool,
     /// It is a copy of a calendar elsewhere, made by the server; nothing can be written into it.
     pub is_subscribed: bool,
     /// What is in it makes the user busy.
@@ -202,9 +206,15 @@ impl Collection {
                         .is_some_and(|report| report.has(Space::Dav, "sync-collection"))
                 })
             });
+        let owner = reply
+            .property(Space::Dav, "owner")
+            .and_then(Element::href)
+            .and_then(|owner| href.url().join(owner).ok())
+            .map(Href::new);
         Some(Self {
             kind,
             name,
+            owner,
             colour: reply
                 .words(Space::Apple, "calendar-color")
                 .or_else(|| reply.words(Space::CardDav, "addressbook-color"))
@@ -221,6 +231,7 @@ impl Collection {
                         .is_some_and(|name| name.eq_ignore_ascii_case("VEVENT"))
                 })
             }),
+            is_shared: types.has(Space::CalendarServer, "shared"),
             is_subscribed,
             counts_as_busy: !reply
                 .property(Space::CalDav, "schedule-calendar-transp")
@@ -332,7 +343,7 @@ fn question(kind: Kind) -> String {
     xml::document(
         "D:propfind",
         &format!(
-            "<D:prop><D:resourcetype/><D:displayname/><D:current-user-privilege-set/><D:sync-token/>\
+            "<D:prop><D:resourcetype/><D:displayname/><D:owner/><D:current-user-privilege-set/><D:sync-token/>\
              <D:supported-report-set/><S:getctag/>{own}</D:prop>"
         ),
     )
@@ -665,6 +676,38 @@ mod tests {
         )
         .unwrap();
         assert!(subscribed.is_subscribed && !subscribed.rights.add && subscribed.rights.read);
+    }
+
+    #[test]
+    fn whose_it_is() {
+        let owner = |said: &str| {
+            let said = format!("{CALENDAR}<D:owner>{said}</D:owner>");
+            collection(Kind::Calendars, &said).unwrap().owner
+        };
+        let ben: Href = "https://a.org/principals/ben@a.org/".parse().unwrap();
+        for said in [
+            "<D:href>/principals/ben%40a.org/</D:href>",
+            "<D:href>https://a.org/principals/ben@a.org</D:href>",
+        ] {
+            assert_eq!(owner(said), Some(ben.clone()));
+        }
+        // "Nobody", and a word that is no address.
+        for said in [
+            "",
+            "<D:href/>",
+            "<D:unauthenticated/>",
+            "<D:href>http://[</D:href>",
+        ] {
+            assert_eq!(owner(said), None);
+        }
+        let plain = collection(Kind::Calendars, CALENDAR).unwrap();
+        assert!(plain.owner.is_none() && !plain.is_shared);
+        // One the user shares with others is still theirs.
+        for (word, is_shared) in [("shared", true), ("shared-owner", false)] {
+            let types = format!("<D:resourcetype><C:calendar/><S:{word}/></D:resourcetype>");
+            let one = collection(Kind::Calendars, &types).unwrap();
+            assert_eq!(one.is_shared, is_shared);
+        }
     }
 
     #[test]

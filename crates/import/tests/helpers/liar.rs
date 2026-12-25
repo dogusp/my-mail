@@ -65,7 +65,7 @@ impl Serve for Liar {
                     next: (last < 2).then_some(MessageId::from_number(last)),
                 }
             }
-            Request::Message(_) => {
+            Request::Message(_) | Request::Item(_) => {
                 self.asked += 1;
                 if self.asked > 1 {
                     // Longer than what comes in the end.

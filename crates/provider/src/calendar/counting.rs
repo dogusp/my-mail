@@ -294,7 +294,10 @@ fn lay_over(shown: &mut Shown<'_>, waiting: &[WaitingWork]) -> Result<(), Refusa
             EventWork::Cut { seen, .. } | EventWork::End { seen } => {
                 shown.cut(seen.occurrence.ok_or(Refusal::Kept)?, false)?;
             }
-            EventWork::Create { .. } | EventWork::Answer { .. } | EventWork::Delete { .. } => {}
+            EventWork::Create { .. }
+            | EventWork::Answer { .. }
+            | EventWork::Delete { .. }
+            | EventWork::Take { .. } => {}
         }
     }
     Ok(())

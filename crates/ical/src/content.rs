@@ -68,6 +68,15 @@ impl Parameter {
             Some(uncaret(value))
         })
     }
+
+    /// All of it as the one value it can only have: a comma without quotes round it is a letter of it.
+    fn whole(&self) -> Option<String> {
+        let raw = self.raw.as_deref()?;
+        if raw.starts_with('"') {
+            return self.values().next();
+        }
+        Some(uncaret(raw))
+    }
 }
 
 /// The first of several values, and what comes after its comma.
@@ -249,9 +258,14 @@ impl Property {
         &self.parameters
     }
 
-    /// The first value of the parameter `name`.
+    /// The first value of the parameter `name`. A time is in one zone, so `TZID=Amsterdam, Berlin` is one name, also without the quotes
+    /// it should have.
     #[must_use]
     pub fn parameter(&self, name: &str) -> Option<String> {
+        if name.eq_ignore_ascii_case("TZID") {
+            let mut zones = self.parameters.iter().filter(|known| known.is(name));
+            return zones.find_map(Parameter::whole);
+        }
         self.parameter_values(name).next()
     }
 

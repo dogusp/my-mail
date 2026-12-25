@@ -34,6 +34,8 @@ pub enum Invitations {
 #[derive(Clone)]
 pub struct Homes {
     pub(crate) places: Vec<Href>,
+    /// The user themself, where the server says it.
+    pub(crate) principal: Option<Href>,
     /// The address given is one calendar or address book by itself, without a home.
     pub(crate) is_single: bool,
     pub(crate) invitations: Invitations,
@@ -73,6 +75,12 @@ impl Homes {
             free_busy: self.outbox.is_some() && !self.addresses.is_empty(),
             new_collections: !self.is_single && self.can_make_books,
         }
+    }
+
+    /// Whether the user is this one ([`Collection::owner`](crate::Collection::owner)); `None` where the server doesn't say who they are.
+    #[must_use]
+    pub fn is_me(&self, one: &Href) -> Option<bool> {
+        self.principal.as_ref().map(|me| me == one)
     }
 
     /// The addresses the server knows the user by: only for these it sends.
@@ -237,6 +245,7 @@ impl Dav {
             }
             Err(error) => return Err(error),
         };
+        let principal = said.principal.clone();
         if said.places.is_empty()
             && let Some(principal) = said.principal.clone()
         {
@@ -300,6 +309,7 @@ impl Dav {
                 Kind::Contacts => can("extended-mkcol") || can("addressbook"),
             },
             places: said.places,
+            principal: said.principal.or(principal),
             outbox: said.outbox,
             inbox: said.inbox,
             addresses: said.addresses,

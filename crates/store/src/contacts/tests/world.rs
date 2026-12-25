@@ -72,6 +72,10 @@ pub(super) struct Server {
     made: BTreeMap<String, String>,
     /// What each call came to that arrived: the second time it is the same one.
     arrived: BTreeMap<String, ContactOutcome>,
+    /// Who was made here while the answer to that is still awaited: until then the user can have them twice, and change both.
+    twice: BTreeSet<String>,
+    /// Every other id it gave somebody, in order, also of those who are gone since.
+    renamed: Vec<(String, String)>,
     /// Whether joining a group is a change that has a time.
     pub(super) dates_groups: bool,
 }
@@ -163,6 +167,8 @@ impl Server {
             next: 0,
             made: BTreeMap::new(),
             arrived: BTreeMap::new(),
+            twice: BTreeSet::new(),
+            renamed: Vec::new(),
             dates_groups: true,
         }
     }
@@ -338,6 +344,7 @@ impl Server {
         self.clock += 1;
         let mut one = self.there.people.remove(name).unwrap();
         one.earlier.push(name.to_owned());
+        self.renamed.push((name.to_owned(), to.clone()));
         one.written = self.clock;
         self.there.people.insert(to.clone(), one);
         self.note(&to);
@@ -446,13 +453,11 @@ impl Server {
         self.arrived.contains_key(&stored(call))
     }
 
-    /// The text of a call, with everybody by the id they have now.
+    /// The text of a call, with everybody by the last id they had, whoever deleted them after that.
     fn as_named_now(&self, call: &ItemCall) -> String {
         let mut text = stored(call);
-        for (now, one) in &self.there.people {
-            for earlier in &one.earlier {
-                text = text.replace(&format!("\"{earlier}\""), &format!("\"{now}\""));
-            }
+        for (earlier, now) in &self.renamed {
+            text = text.replace(&format!("\"{earlier}\""), &format!("\"{now}\""));
         }
         text
     }
@@ -558,12 +563,20 @@ impl Server {
                 }
                 self.change(name, |one| one.wish(wish));
                 let one = self.there.people.get_mut(name).unwrap();
-                one.foreign.retain(|field| !wish.fields().contains(field));
+                // Whoever changed the other one of the two has not seen this.
+                let is_twice = one.earlier.iter().any(|name| self.twice.contains(name));
+                if !is_twice && !self.twice.contains(name) {
+                    one.foreign.retain(|field| !wish.fields().contains(field));
+                }
                 saved(self.news(&self.there, name, false))
             }
             ContactWork::Delete { id } => {
                 let name = id.as_str();
                 let Some(now) = self.there.people.get(name).cloned() else {
+                    // Only where ids change by themselves nobody can say whether it is gone.
+                    if self.kind != Kind::Items {
+                        return saved(vec![ContactNews::Removed(id.clone())]);
+                    }
                     return ContactOutcome::Gone;
                 };
                 let (is_cut, seen, unseen) = seen(kept.unwrap());
@@ -694,6 +707,13 @@ impl Server {
         let is_there = |one: &&Member| self.there.people.contains_key(one.id.as_str());
         let (known, missing): (Vec<_>, Vec<_>) = join.iter().partition(is_there);
         let left: Vec<_> = leave.iter().filter(is_there).collect();
+        let stray = leave.iter().filter(|one| !is_there(one));
+        let not_found: Vec<RemoteId> = missing
+            .iter()
+            .copied()
+            .chain(stray)
+            .map(|one| one.id.clone())
+            .collect();
         let ids = |members: &[&Member]| -> Vec<RemoteId> {
             members.iter().map(|one| one.id.clone()).collect()
         };
@@ -719,7 +739,7 @@ impl Server {
         ContactOutcome::Done(ContactSaved {
             news,
             is_as_wished: missing.is_empty(),
-            missing: ids(&missing),
+            missing: not_found,
         })
     }
 }
@@ -995,6 +1015,14 @@ impl World {
             return true;
         }
         if fate != Fate::LostRequest {
+            let waiting = self.store.waiting_items().await.unwrap();
+            server.twice = waiting
+                .iter()
+                .filter_map(|one| match &one.call {
+                    ItemCall::Contact(call) => server.made.get(&call.key()?.id()).cloned(),
+                    _ => None,
+                })
+                .collect();
             let outcome = server.call(&asked);
             if fate != Fate::LostAnswer {
                 let end = self
@@ -1003,6 +1031,10 @@ impl World {
                     .await
                     .unwrap();
                 assert_ne!(end, ItemEnd::Unknown);
+                if end == ItemEnd::GoesOn {
+                    // The server said that there is nobody under that id: under another one it is another call.
+                    self.made.remove(&one.id.raw());
+                }
                 return true;
             }
         }

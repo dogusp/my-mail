@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use super::desk::{App, Desk, choose_microsoft, keysym, open_accounts};
-use super::{end, go_back, key, next_pane, server, start, tab_to, write};
+use super::{end, go_back, key, next_pane, open_writing_settings, server, start, tab_to, write};
 
 /// A signature with this name and text, from Settings → Writing with the keyboard on `button`.
 pub(super) fn add_signature(app: &mut App, button: &str, name: &str, text: &str) {
@@ -40,12 +40,7 @@ fn a_name_and_a_text_typed_at_once_are_the_new_signature_s() {
     let Some((desk, mut app)) = start() else {
         return;
     };
-    app.press(&[keysym::CONTROL, key(b',')]);
-    app.focus("settingsNavigation");
-    app.press(&[keysym::HOME]);
-    for _ in 0..3 {
-        app.press(&[keysym::DOWN]);
-    }
+    open_writing_settings(&mut app);
     tab_to(&mut app, "addFirstSignature");
     let lock = app.lock_the_store(&desk);
     app.press(&[keysym::SPACE]);
@@ -80,12 +75,7 @@ fn a_new_signature_that_cannot_be_written_down_loses_nothing() {
     };
     app.expected_warnings
         .push("a signature could not be written");
-    app.press(&[keysym::CONTROL, key(b',')]);
-    app.focus("settingsNavigation");
-    app.press(&[keysym::HOME]);
-    for _ in 0..3 {
-        app.press(&[keysym::DOWN]);
-    }
+    open_writing_settings(&mut app);
     tab_to(&mut app, "addFirstSignature");
     let lock = app.lock_the_store(&desk);
     app.press(&[keysym::SPACE]);
@@ -132,13 +122,7 @@ fn a_mail_gets_the_signature_of_its_account_and_kind() {
     app.focus("accountList");
     app.press(&[keysym::ESCAPE]);
     app.focus("messageList");
-    app.press(&[keysym::CONTROL, key(b',')]);
-    app.focus("settingsNavigation");
-    // Accounts, Appearance, Mail, Writing.
-    app.press(&[keysym::HOME]);
-    for _ in 0..3 {
-        app.press(&[keysym::DOWN]);
-    }
+    open_writing_settings(&mut app);
     add_signature(&mut app, "addFirstSignature", "long", "long-regards");
     add_signature(&mut app, "addSignature", "short", "short-regards");
     choose(&mut app, "newChoice0", 0);

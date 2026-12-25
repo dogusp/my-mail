@@ -297,6 +297,18 @@ fn everything_but_some_is_chosen_without_naming_it() {
 }
 
 #[test]
+fn messages_are_named_when_they_are_few() {
+    let mut bench = Bench::new();
+    let chosen = bench.chosen(&["b", "a1"]);
+    let mut ids = vec![bench.message("b").id, bench.message("a1").id];
+    ids.sort_unstable();
+    assert_eq!(bench.db(|db| name(db, &chosen, 2)), Some(ids));
+    assert_eq!(bench.db(|db| name(db, &chosen, 1)), None);
+    let nothing = Chosen::Messages(Vec::new());
+    assert_eq!(bench.db(|db| name(db, &nothing, 1)), Some(Vec::new()));
+}
+
+#[test]
 fn facts_name_flags_categories_and_snoozes() {
     let mut bench = Bench::new();
     let day = Day::new(2027, 1, 4).unwrap();
@@ -541,7 +553,7 @@ fn a_message_the_server_keeps_failing_at_is_refused_in_the_end() {
                 let key = account.to_string();
                 assert!(bench.db(|db| queue::next_retry(db, &key, NOW)).is_some());
             }
-            Some(Work::Ask(ids)) => {
+            Some(Work::Ask(ids) | Work::Check(ids)) => {
                 let mut there = remote_message("b", 40);
                 there.read = false;
                 let answer = Answer::There(
@@ -847,7 +859,7 @@ fn a_yes_about_what_has_been_moved_is_answered() {
         (2, 2, FailureReason::MovedElsewhere)
     );
     // Nothing is deleted. Only a page had them there, which can be older than the move: the server is asked where they are.
-    let Some(Work::Ask(asked)) = bench.work(NOW) else {
+    let Some(Work::Check(asked)) = bench.work(NOW) else {
         panic!("they are not asked for");
     };
     assert_eq!(asked.len(), 2);
@@ -1908,7 +1920,10 @@ fn a_time_waits_for_a_mail_that_went_from_under_its_id() {
         for is_page in [is_here_first, !is_here_first] {
             if is_page {
                 let page = MessagePage {
-                    changes: vec![MessageChange::UpsertNamed(remote_message("new", 10), None)],
+                    changes: vec![MessageChange::UpsertNamed(
+                        remote_message("new", 10),
+                        crate::MailNames::default(),
+                    )],
                     cursor: DeltaCursor::Done("m".parse().unwrap()),
                 };
                 messages::apply(&mut bench.connection, path(), folder, page, NOW).unwrap();
@@ -2153,7 +2168,7 @@ fn a_change_the_server_never_does_comes_to_an_end() {
                         .collect();
                     bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
                 }
-                Some(Work::Ask(ids)) => {
+                Some(Work::Ask(ids) | Work::Check(ids)) => {
                     let there = Answer::There(
                         Box::new(remote_message("b", 40)),
                         Whereabouts::Folder("inbox".parse().unwrap()),
@@ -2220,7 +2235,7 @@ fn a_day_of_a_busy_server_ends_no_change() {
                             queue::sent(db, &report, stopped, now, &mut Touched::default())
                         });
                     }
-                    Some(Work::Ask(ids)) => {
+                    Some(Work::Ask(ids) | Work::Check(ids)) => {
                         let there = there("b", "inbox");
                         bench.db(|db| {
                             queue::learn(db, account, &ids[0], &there, now, &mut Touched::default())
@@ -2241,7 +2256,7 @@ fn a_day_of_a_busy_server_ends_no_change() {
                         let report = [(all[0].clone(), vec![Sent::Done])];
                         bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
                     }
-                    Some(Work::Ask(ids)) => {
+                    Some(Work::Ask(ids) | Work::Check(ids)) => {
                         let there = there("b", "inbox");
                         bench.db(|db| {
                             queue::learn(db, account, &ids[0], &there, now, &mut Touched::default())
@@ -2376,7 +2391,7 @@ impl Bench {
         self.db(|db| {
             let touched = &mut Touched::default();
             match work {
-                Work::Ask(ids) => {
+                Work::Ask(ids) | Work::Check(ids) => {
                     for id in ids {
                         let there = there(id.as_str(), "inbox");
                         queue::learn(db, account, &id, &there, NOW, touched)?;
@@ -2503,7 +2518,7 @@ fn a_message_the_server_never_has_time_for_holds_up_no_other_one() {
                 continue;
             };
             match work {
-                Work::Ask(ids) if ids.iter().any(|id| stops(id.as_str())) => {}
+                Work::Ask(ids) | Work::Check(ids) if ids.iter().any(|id| stops(id.as_str())) => {}
                 Work::Messages(all) if all.iter().any(|one| stops(one.server_id.as_str())) => {
                     let mut is_over = false;
                     let report: Vec<_> = all
@@ -2516,7 +2531,7 @@ fn a_message_the_server_never_has_time_for_holds_up_no_other_one() {
                     let stopped = Some(Stopped { until: None });
                     bench.db(|db| queue::sent(db, &report, stopped, NOW, &mut Touched::default()));
                 }
-                Work::Ask(ids) => bench.db(|db| {
+                Work::Ask(ids) | Work::Check(ids) => bench.db(|db| {
                     for id in ids {
                         let there = there(id.as_str(), "inbox");
                         queue::learn(db, account, &id, &there, NOW, &mut Touched::default())?;
@@ -2806,7 +2821,7 @@ fn what_is_left_of_a_change_that_was_done_in_part_has_all_its_tries() {
                     let report = [(all[0].clone(), vec![Sent::Unknown; all[0].sends.len()])];
                     bench.db(|db| queue::sent(db, &report, None, now, &mut Touched::default()));
                 }
-                Some(Work::Ask(ids)) => {
+                Some(Work::Ask(ids) | Work::Check(ids)) => {
                     let mut message = remote_message("b", 40);
                     message.read = read;
                     let there = Answer::There(
@@ -3099,7 +3114,7 @@ fn part_of_a_moved_message_is_not_taken_for_all_of_it() {
     assert!(applied.asks);
     assert!(!bench.message("b").read);
     let id: ServerId = "b".parse().unwrap();
-    assert_eq!(bench.work(NOW), Some(Work::Ask(vec![id.clone()])));
+    assert_eq!(bench.work(NOW), Some(Work::Check(vec![id.clone()])));
     let mut whole = remote_message("b", 40);
     whole.read = false;
     whole.flag = my_mail_model::FlagStatus::Flagged;
@@ -3276,7 +3291,7 @@ impl Bench {
     }
 
     fn is_asked(&mut self) -> bool {
-        matches!(self.work(NOW), Some(Work::Ask(_)))
+        matches!(self.work(NOW), Some(Work::Ask(_) | Work::Check(_)))
     }
 }
 
@@ -3717,5 +3732,92 @@ fn a_late_yes_does_not_count_after_a_way_between_two_new_folders() {
         let waits = bench.db(|db| db.exists("SELECT 1 FROM message_deletions", []));
         assert_eq!(waits, !is_moved);
         assert!(bench.find("b").is_some() || !is_moved);
+    }
+}
+
+/// A folder is deleted only when it is known what is in it. That doubt keeps the user waiting, so it does not stand behind others that nothing
+/// waits for; and as long as it stands, nothing of the folder is deleted.
+#[test]
+fn a_folder_that_is_to_be_deleted_has_its_doubts_asked_about_first() {
+    let mut bench = Bench::with_work_in_trash();
+    let (inbox, trash, work) = (bench.inbox, bench.trash, bench.work);
+    bench.act(&["b"], &MailAction::MoveTo(inbox));
+    bench.act(&["a1"], &MailAction::MoveTo(trash));
+    while bench.send_all(&Sent::Done) > 0 {}
+    // A page has both where they were: nobody knows whether it is older than the moves.
+    add_messages(&mut bench.connection, inbox, vec![remote_message("a1", 10)]);
+    add_messages(&mut bench.connection, work, vec![remote_message("b", 40)]);
+    assert_eq!(bench.message("b").folder, inbox);
+    let asked = bench.ask_about_work();
+    bench.db(|db| delete_forever(db, &asked));
+
+    let b: ServerId = "b".parse().unwrap();
+    let a1: ServerId = "a1".parse().unwrap();
+    assert_eq!(bench.work(NOW), Some(Work::Ask(vec![b.clone()])));
+    let account = bench.account;
+    let moved = there("b", "inbox");
+    bench.db(|db| queue::learn(db, account, &b, &moved, NOW, &mut Touched::default()));
+    let Some(Work::Folder(deletion)) = bench.work(NOW) else {
+        panic!("the folder still waits");
+    };
+    assert!(matches!(
+        deletion.task,
+        FolderTask::DeleteForever { bin: Some(_), .. }
+    ));
+    bench.folder_sent(work, FolderResult::Gone);
+    assert_eq!(bench.work(NOW), Some(Work::Check(vec![a1])));
+}
+
+/// The top of a mailbox that has no folder for it, a folder that is gone, and an account whose folders nobody has read are three things.
+#[test]
+fn no_top_is_not_a_folder_that_is_gone() {
+    for root in [None, Some("root")] {
+        let mut connection = database();
+        let account = add_account(&mut connection, 1).id;
+        transaction(&mut connection, Path::new("mail.db"), |db| {
+            let made = create_folder(db, account, None, "Sent", None, NOW)?;
+            assert_eq!(made.unwrap_err(), FolderProblem::NotReadYet);
+            Ok(())
+        })
+        .unwrap();
+        let folder = |id: &str, role, parent: Option<&str>| RemoteFolder {
+            parent: parent.map(|parent| parent.parse().unwrap()),
+            ..remote_folder(id, role)
+        };
+        let folders = vec![
+            folder("in", FolderRole::Inbox, root),
+            folder("work", FolderRole::Regular, root),
+            folder("inner", FolderRole::Regular, Some("work")),
+        ];
+        let ids = add_folders(&mut connection, account, folders);
+        let gone = FolderId::from_raw(999).unwrap();
+        transaction(&mut connection, Path::new("mail.db"), |db| {
+            let (sent, _) = create_folder(db, account, None, "Sent", None, NOW)?.unwrap();
+            let sent = organise::folder(db, sent.raw())?.unwrap();
+            assert_eq!(sent.placed.parent.as_deref(), root);
+            let in_gone = create_folder(db, account, Some(gone), "x", None, NOW)?;
+            assert_eq!(in_gone.unwrap_err(), FolderProblem::Gone);
+            change_folder(db, ids[2], Rearranged::Into(None))?.unwrap();
+            let moved = organise::folder(db, ids[2].raw())?.unwrap();
+            assert_eq!(moved.placed.parent.as_deref(), root);
+            undo(db, None)?.unwrap();
+            let back = organise::folder(db, ids[2].raw())?.unwrap();
+            assert_eq!(back.placed.parent.as_deref(), Some("work"));
+            Ok(())
+        })
+        .unwrap();
+        // The list without an inbox is not a mailbox that has no top.
+        connection
+            .execute(
+                "UPDATE folders SET role = 'regular' WHERE role = 'inbox'",
+                [],
+            )
+            .unwrap();
+        transaction(&mut connection, Path::new("mail.db"), |db| {
+            let to_top = change_folder(db, ids[2], Rearranged::Into(None))?;
+            assert_eq!(to_top.unwrap_err(), FolderProblem::NotReadYet);
+            Ok(())
+        })
+        .unwrap();
     }
 }

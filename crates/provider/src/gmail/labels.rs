@@ -4,6 +4,8 @@
 //!   language. All Mail has no label; it holds what is in none of the others.
 //! - **A category is a label of the user's**, by its whole name (`Travel/Norway`). On a message the store has names, so an id nobody
 //!   knows yet has the labels read again.
+//! - **Snoozed messages have a label of my-mail's**, which is made with the first snooze (`snoozed`). It is a folder and no category, and it is ours by
+//!   its id alone, which the store has noted: a label of that name that somebody else made is the user's, and a category.
 //! - Gmail's tabs, Important and whatever else it adds are no marks of my-mail's and are passed over.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -11,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use my_mail_gmail::{Label, LabelId, SystemLabel};
 use my_mail_model::{
     CategoryName, DeltaCursor, DeltaLink, Folder, FolderName, FolderRole, Marks, Place, Places,
-    RemoteFolder, ServerId,
+    RemoteFolder, SNOOZED, ServerId,
 };
 use my_mail_store::{FolderChange, RemoteCategory};
 
@@ -70,7 +72,7 @@ pub(super) enum Target {
     AllMail,
 }
 
-/// The folder with this id; `None` for one that is not Gmail's.
+/// The folder with this id; `None` for one that is not Gmail's own. That of snoozed messages is [`Labels::target`]'s to say.
 pub(super) fn target(id: &ServerId) -> Option<Target> {
     if id.as_str() == ALL_MAIL {
         return Some(Target::AllMail);
@@ -100,15 +102,22 @@ pub(super) struct Labels {
     own: BTreeMap<LabelId, Option<CategoryName>>,
     /// Those my-mail has nothing for: Gmail's.
     others: BTreeSet<LabelId>,
+    /// That of snoozed messages, when there is one.
+    snoozed: Option<LabelId>,
     list: Vec<RemoteCategory>,
 }
 
 impl Labels {
-    pub(super) fn new(labels: Vec<Label>) -> Self {
+    /// `snoozed` is the one that is noted as ours.
+    pub(super) fn new(labels: Vec<Label>, snoozed: Option<&LabelId>) -> Self {
         let mut all = Self::default();
         for label in labels {
             if label.is_system {
                 all.others.insert(label.id);
+                continue;
+            }
+            if Some(&label.id) == snoozed {
+                all.snoozed = Some(label.id);
                 continue;
             }
             let name = CategoryName::new(&label.name);
@@ -126,7 +135,31 @@ impl Labels {
 
     /// Whether the label is one of these, or one of those that every mailbox has.
     pub(super) fn knows(&self, label: &LabelId) -> bool {
-        label.system().is_some() || self.own.contains_key(label) || self.others.contains(label)
+        label.system().is_some()
+            || self.own.contains_key(label)
+            || self.others.contains(label)
+            || self.snoozed.as_ref() == Some(label)
+    }
+
+    /// The folder with this id; `None` for one that is not there.
+    pub(super) fn target(&self, id: &ServerId) -> Option<Target> {
+        let is_snoozed = self
+            .snoozed
+            .as_ref()
+            .is_some_and(|label| label.as_str() == id.as_str());
+        if is_snoozed {
+            Some(Target::In(Place::Snoozed))
+        } else {
+            target(id)
+        }
+    }
+
+    /// The label that says a message is in this place.
+    pub(super) fn of_place(&self, place: Place) -> Option<LabelId> {
+        match label_of(place) {
+            Some(label) => Some(label.id()),
+            None => self.snoozed.clone(),
+        }
     }
 
     /// Whether it is one of the user's own.
@@ -167,6 +200,7 @@ impl Labels {
                         .into_iter()
                         .find(|place| label_of(*place) == Some(system)),
                 ),
+                None if self.snoozed.as_ref() == Some(label) => places.push(Place::Snoozed),
                 None => {
                     if let Some(name) = self.category(label)
                         && !marks.categories.iter().any(|one| one.key() == name.key())
@@ -182,10 +216,11 @@ impl Labels {
 
     /// The labels that are marks of my-mail's.
     pub(super) fn that_count(&self) -> Vec<LabelId> {
-        let system = Place::ALL.into_iter().filter_map(label_of);
-        system
-            .chain([SystemLabel::Unread, SystemLabel::Starred])
-            .map(SystemLabel::id)
+        let places = Place::ALL
+            .into_iter()
+            .filter_map(|place| self.of_place(place));
+        places
+            .chain([SystemLabel::Unread, SystemLabel::Starred].map(SystemLabel::id))
             .chain(
                 self.own
                     .iter()
@@ -200,6 +235,25 @@ impl Labels {
 #[derive(Debug)]
 pub struct ListedLabels(Vec<RemoteFolder>);
 
+impl ListedLabels {
+    pub(super) fn into_folders(self) -> Vec<RemoteFolder> {
+        self.0
+    }
+}
+
+/// The folder of snoozed messages. Whatever the label is called at Gmail, it has our name here: the user knows it as that.
+pub(super) fn snoozed_folder(label: &LabelId) -> Option<RemoteFolder> {
+    Some(RemoteFolder {
+        server_id: label.as_str().parse().ok()?,
+        parent: None,
+        name: FolderName::new(SNOOZED),
+        role: FolderRole::Regular,
+        unread: 0,
+        total: 0,
+        hidden: false,
+    })
+}
+
 fn count(count: u64) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -207,10 +261,12 @@ fn count(count: u64) -> u32 {
 impl GmailMailbox {
     /// The folders with their counts.
     pub(crate) async fn folder_round(&self) -> Result<(DeltaCursor, ListedLabels), ProviderError> {
+        let snoozed = self.known().snoozed.clone();
         let labels: Vec<LabelId> = FOLDERS
             .iter()
             .filter_map(|(_, label, ..)| label.map(SystemLabel::id))
             .chain([SystemLabel::Unread.id()])
+            .chain(snoozed.clone())
             .collect();
         let counted: HashMap<LabelId, (u64, u64)> = self
             .client
@@ -224,17 +280,20 @@ impl GmailMailbox {
             })
             .collect();
         let of = |label: SystemLabel| counted.get(&label.id()).copied().unwrap_or_default();
+        // Not counted, it is gone from the mailbox.
+        let snoozed = snoozed.and_then(|label| Some((*counted.get(&label)?, label)));
         // Nobody counts what is in no other place, so it is what the others leave. One that is in two of them makes it less.
         let (placed, placed_unread) = FOLDERS
             .iter()
             .filter_map(|(_, label, ..)| label.map(of))
+            .chain(snoozed.iter().map(|(counts, _)| *counts))
             .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
         let all = self.client.profile().await?.messages.unwrap_or(0);
         let left = (
             all.saturating_sub(placed),
             of(SystemLabel::Unread).0.saturating_sub(placed_unread),
         );
-        let mut folders = Vec::with_capacity(FOLDERS.len());
+        let mut folders = Vec::with_capacity(FOLDERS.len() + 1);
         for (_, label, role, name) in FOLDERS {
             let (total, unread) = label.map_or(left, of);
             let id = label.map_or(ALL_MAIL, SystemLabel::as_str);
@@ -246,6 +305,14 @@ impl GmailMailbox {
                 unread: count(unread),
                 total: count(total),
                 hidden: false,
+            });
+        }
+        if let Some(((total, unread), label)) = snoozed {
+            let folder = snoozed_folder(&label).ok_or(ProviderError::Unsupported(NAME))?;
+            folders.push(RemoteFolder {
+                unread: count(unread),
+                total: count(total),
+                ..folder
             });
         }
         let link: DeltaLink = LIST
@@ -274,7 +341,9 @@ pub(crate) fn folder_changes(
     roles.asked = true;
     let gone = stored
         .iter()
-        .filter(|folder| !folder.server_id.is_provisional() && target(&folder.server_id).is_none())
+        .filter(|folder| {
+            !folder.server_id.is_provisional() && !roles.ids.contains_key(&folder.server_id)
+        })
         .map(|folder| FolderChange::Remove(folder.server_id.clone()));
     FolderChanges {
         changes: gone

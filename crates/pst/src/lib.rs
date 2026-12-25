@@ -4,7 +4,8 @@
 //! [`Pst`] opens anything that can be read and sought in, says which folders there are and how much is in them
 //! ([`Contents`]), names the messages of a folder one after the other from any place on ([`Entry`]), and writes one
 //! as an internet message ([`Pst::write_message`]). [`Written`] tells what was kept as it came and what was made
-//! again, and names everything that was lost.
+//! again, and names everything that was lost. Appointments and contacts are written as calendar and address files
+//! ([`Pst::write_item`]).
 //!
 //! It follows Microsoft's open description of the format, [MS-PST], and those of what is inside ([MS-OXPROPS],
 //! [MS-OXCMSG], [MS-OXRTFCP], [MS-OXRTFEX], [MS-OXOSMIME]), and libpff's description of the layout with pages of
@@ -44,4 +45,4 @@ pub use folders::{Contents, Entry, Folder, LeftOut, Role, Step};
 pub use ids::{FolderId, MessageId};
 pub use kinds::{FolderKind, ItemKind};
 pub use output::{Output, Patch};
-pub use pst::{About, Limits, Options, Pst};
+pub use pst::{About, Limits, Options, Pst, WrittenItem};

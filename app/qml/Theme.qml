@@ -179,6 +179,9 @@ QtObject {
     readonly property real monoLine: scaledLine(18)
     // Wrapped technical lines (the sign-in Details box, §3.3): mono 13 at line height 1.5.
     readonly property real monoWrapLine: scaledLine(19.5)
+    // The groups of a key, read to each other on the telephone.
+    readonly property int keyGroups: scaled(17)
+    readonly property real keyGroupsLine: scaledLine(26)
 
     readonly property int weightRegular: Font.Normal      // 400
     readonly property int weightMedium: Font.Medium       // 500
@@ -469,6 +472,12 @@ QtObject {
     readonly property int dropDash: 6
     readonly property int titleButtonsZone: 100
     readonly property int confirmWidth: 440
+    // The steps in which mail from files is brought in (§3.43).
+    readonly property int keyDialogWidth: 404
+    readonly property int importDialogHeight: 500
+    readonly property int importDialogMost: 570
+    // From this width on, times the text size, a label's meaning stands beside it.
+    readonly property int labelBesideLeast: 280
     readonly property int outboxRowHeight: 78
     readonly property int outboxPadding: 28
     readonly property int signatureListWidth: 176
@@ -526,6 +535,8 @@ QtObject {
     readonly property int toastDuration: 10000
     readonly property int toastInfoDuration: 4000
     readonly property int copiedFeedback: 2000
+    // A question that has just appeared takes no answer yet.
+    readonly property int questionRest: 300
     readonly property int searchDebounce: 150
     readonly property int scrollBarHideDelay: 800
     readonly property int bodyPlaceholderDelay: 300
@@ -688,6 +699,17 @@ QtObject {
     readonly property int repeatPanelWidth: 364
     readonly property int eventTextLeast: 180
     readonly property int freeTimesWidth: 340
+    // The person's picture on their page and on the small card, a contact in the list, and the names of what is known.
+    readonly property int contactAvatar: 72
+    readonly property int contactInitials: scaled(27)
+    readonly property int personCardAvatar: 44
+    readonly property int contactRow: scaled(52)
+    readonly property int fieldLabelWidth: 92
+    readonly property int fieldLabelNarrow: 76
+    readonly property int personCardWidth: 340
+    // A contact's form and "Are these the same person?", and the kinds of an address or a number.
+    readonly property int contactFormWidth: 560
+    readonly property int contactKindWidth: 110
     // Whoever is busy, and the second colour of "maybe": of the greys, so that no calendar's colour is meant.
     readonly property real freeBusyMix: 0.45
     readonly property real freeSecondMix: 0.12
@@ -755,10 +777,14 @@ QtObject {
     readonly property int replyEditorTall: 200
     readonly property int replyAudienceWidth: 176
     readonly property int audienceMenuWidth: 300
+    readonly property int encryptMenuWidth: 300
     // How long the typing rests before the core hears of it.
     readonly property int typingRest: 400
+    // How long letters typed in a list of names belong together.
+    readonly property int typeAheadRest: 1000
     readonly property int licenceListWidth: 250
     readonly property int mailLinkWidth: 520
+    readonly property int keychainWidth: 364
     readonly property int stepNumber: scaled(20)
     readonly property int noticeWordsLeast: scaled(120)
     readonly property int conversationMoreHeight: scaled(36)
@@ -767,7 +793,24 @@ QtObject {
     readonly property int messageWindowMinWidth: 480
     readonly property int messageWindowMinHeight: 360
     readonly property int firstDaysWidth: 360
+    // The rules (§3.42).
+    readonly property int ruleRow: scaled(60)
+    readonly property int ruleDialogWidth: 580
+    readonly property int ruleLikeWidth: 404
+    readonly property int rulesWhereWidth: 368
+    readonly property int rulesWarningWidth: 480
+    readonly property int ruleWhatWidth: scaled(150)
+    readonly property int ruleHowWidth: scaled(96)
+    readonly property int ruleFieldLeast: scaled(180)
     readonly property int foldedRowDash: 4
+    // Keys (§2.16).
+    readonly property int keyDialogHeight: 440
+    readonly property int findKeyWidth: 540
+    // Signed and encrypted mail (§2.16).
+    readonly property int protectionMark: 28
+    readonly property int protectionPanel: 380
+    readonly property int personAvatar: 44
+    readonly property int personBeside: scaled(520)
 
     // --- Motion (§2.8) -------------------------------------------------------------------------
 

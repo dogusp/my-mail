@@ -379,7 +379,7 @@ pub(crate) fn write_capabilities(
 }
 
 /// Who `account` is: by its provider and its identity there.
-fn identity_of(db: Db<'_>, account: AccountId) -> Result<(String, String), StoreError> {
+pub(crate) fn identity_of(db: Db<'_>, account: AccountId) -> Result<(String, String), StoreError> {
     db.first(
         "SELECT provider, coalesce(identity, '') FROM accounts WHERE id = ?1",
         [account.to_string()],
