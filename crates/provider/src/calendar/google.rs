@@ -248,6 +248,7 @@ impl<G: AccessTokens> Google<G> {
                 since,
             })?,
             is_full: round.is_full,
+            begins: round.is_full,
             unnamed: unnamed + round.unnamed,
             has_more: false,
             stuck: Vec::new(),

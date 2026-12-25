@@ -6,7 +6,9 @@ use my_mail_model::{MoveOutcome, Telling};
 use my_mail_provider::ErrorKind;
 use serde_json::json;
 
-use super::{Pair, Pause, SERIES, furnish, is_over};
+use super::{
+    Attempt, CalendarError, Kept, MoveCall, Pair, Pause, SERIES, furnish, is_over, stored,
+};
 use crate::titled;
 use crate::world::{BERLIN, Fake, Mishap, World, done, key};
 
@@ -57,8 +59,8 @@ impl Scene {
     }
 }
 
-/// A try breaks off at any request, and before the next one somebody deletes or changes the event. Then it is theirs that
-/// counts: nothing is made again of what is gone, and nobody is invited to it.
+/// A try breaks off at any request, and before the next one somebody deletes or changes the event. What they changed counts. After they
+/// deleted it, what was made already is the last there is, and stays; nothing is made any more, and nobody is invited.
 async fn what_happens_after_a_failure_counts(from: usize, into: usize, scene: Scene) {
     let requests = requests_of(from, Some(into), scene).await;
     for (side, count) in requests.into_iter().enumerate() {
@@ -89,15 +91,15 @@ async fn interrupted(
     let plan = pair.plan(title).await;
     let call = pair.call(title, telling);
     let failing = if side == 0 { &pair.here } else { pair.target() };
-    failing.fail_after(request, mishap);
-    // How many had heard of the new one when somebody acted, and whether its deletion here may have been asked for.
-    let mut stages = 0;
+    failing.cut_after(request, mishap);
+    let mut has_failed = false;
+    // How many had heard of the new one when somebody acted, and whether it was there already.
     let mut acted = None;
     let outcome = pair
         .act_with(&call, &plan, async |pair, pause| {
-            stages += usize::from(pause == Pause::NextStage);
+            has_failed |= pause == Pause::Failure;
             if pause == Pause::Failure && acted.is_none() && pair.here.count() == 1 {
-                acted = Some((pair.target().told(), stages == 2 && side == 0));
+                acted = Some((pair.target().told(), !pair.agendas().await.1.is_empty()));
                 if deletes {
                     pair.here.delete_elsewhere(&call.event).await;
                 } else {
@@ -107,9 +109,10 @@ async fn interrupted(
         })
         .await;
     let outcome = outcome.unwrap_or_else(|error| panic!("{what}: {error}"));
+    assert!(has_failed, "{what}: nobody noticed");
     let (here, there) = pair.agendas().await;
     let sizes = (here.len(), there.len());
-    let Some((invited, may_be_asked)) = acted else {
+    let Some((invited, was_made)) = acted else {
         assert!(
             matches!(outcome, MoveOutcome::Done(_)),
             "{what}: {outcome:?}"
@@ -119,7 +122,7 @@ async fn interrupted(
     };
     match outcome {
         MoveOutcome::Gone => {
-            assert!(deletes, "{what}");
+            assert!(deletes && !was_made, "{what}");
             assert_eq!(sizes, (0, 0), "{what}");
         }
         MoveOutcome::ChangedElsewhere(_) => {
@@ -127,10 +130,14 @@ async fn interrupted(
             assert_eq!(sizes, (scene.lines(), 0), "{what}");
             assert!(here.iter().any(|line| line.ends_with("Review")), "{what}");
         }
-        // Whose deletion it was nobody can tell then, and the new one is the last there is.
-        MoveOutcome::Done(_) => {
-            assert!(deletes && may_be_asked, "{what}");
-            assert_eq!(sizes, (0, scene.lines()), "{what}");
+        // Whose deletion it was nobody can tell, and the new one is the last there is.
+        MoveOutcome::Done(moved) => {
+            assert!(deletes && was_made, "{what}");
+            assert_eq!(sizes.0, 0, "{what}");
+            assert!(sizes.1 > 0, "{what}");
+            if moved.is_as_wished {
+                assert_eq!(sizes.1, scene.lines(), "{what}");
+            }
         }
         other => panic!("{what}: {other:?}"),
     }
@@ -219,15 +226,20 @@ async fn what_happens_between_the_stages_counts() {
                 let outcome = outcome.await.unwrap();
                 assert!(pauses > stage, "{what}");
                 let (here, there) = pair.agendas().await;
-                assert_eq!(there, [""; 0], "{what}");
                 if act == Act::Delete {
-                    assert!(matches!(outcome, MoveOutcome::Gone), "{what}: {outcome:?}");
+                    // What was made is the last there is.
+                    assert!(
+                        matches!(outcome, MoveOutcome::Done(_)),
+                        "{what}: {outcome:?}"
+                    );
                     assert_eq!(here, [""; 0], "{what}");
+                    assert_eq!(there, SERIES, "{what}");
                 } else {
                     assert!(
                         matches!(outcome, MoveOutcome::ChangedElsewhere(_)),
                         "{what}: {outcome:?}"
                     );
+                    assert_eq!(there, [""; 0], "{what}");
                     let left = SERIES.len() - usize::from(act == Act::CallOffOne);
                     assert_eq!(here.len(), left, "{what}");
                 }
@@ -371,7 +383,10 @@ async fn nobody_is_invited_to_what_changed_since() {
                     }
                 });
                 match outcome.await.unwrap() {
-                    MoveOutcome::Gone => assert!(deletes, "{what}"),
+                    // The bare one was made already, and is the last there is.
+                    MoveOutcome::Done(moved) => {
+                        assert!(deletes && !moved.is_as_wished, "{what}");
+                    }
                     MoveOutcome::ChangedElsewhere(_) => assert!(!deletes, "{what}"),
                     other => panic!("{what}: {other:?}"),
                 }
@@ -379,7 +394,7 @@ async fn nobody_is_invited_to_what_changed_since() {
                 let (here, there) = pair.agendas().await;
                 assert_eq!(
                     (here.len(), there.len()),
-                    (usize::from(!deletes), 0),
+                    (usize::from(!deletes), usize::from(deletes)),
                     "{what}"
                 );
             }
@@ -471,4 +486,198 @@ async fn a_day_that_comes_back_is_named_and_nothing_stays() {
         let (here, there) = pair.agendas().await;
         assert_eq!((here.len(), there.len()), (5, 0), "with Ben: {with_ben}");
     }
+}
+
+/// What somebody does after the database was saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Since {
+    Nothing,
+    Renamed,
+    RenamedThere,
+    DeletedThere,
+}
+
+fn requests(pair: &Pair) -> [usize; 2] {
+    let there = pair.there.as_ref().map_or(0, World::requests);
+    [pair.here.requests(), there]
+}
+
+/// Goes on with a move from an older text until it is over, and after every try looks whether one of the two is there. Says how many
+/// requests the first one took.
+async fn go_on(
+    pair: &mut Pair,
+    call: &MoveCall,
+    (text, attempt): (&Kept, Attempt),
+    is_one_there: bool,
+    what: &str,
+) -> (Result<MoveOutcome, CalendarError>, [usize; 2]) {
+    let (mut kept, mut attempt) = (stored(text), attempt);
+    let before = requests(pair);
+    let mut first = None;
+    for _ in 0..12 {
+        let outcome = pair.send(call, &kept, attempt).await;
+        let now = requests(pair);
+        let first = *first.get_or_insert([now[0] - before[0], now[1] - before[1]]);
+        let (here, there) = pair.agendas().await;
+        assert!(
+            !is_one_there || here.len() + there.len() > 0,
+            "{what}: gone from both after {outcome:?}"
+        );
+        match outcome {
+            Ok(MoveOutcome::GoesOn(next)) => (kept, attempt) = (stored(&next), Attempt::First),
+            Err(error) if !is_over(&error) => attempt = Attempt::Again,
+            outcome => return (outcome, first),
+        }
+    }
+    panic!("{what}: it comes to no end");
+}
+
+/// A database saved when the move was at `old` is put back when it was at `real`, and somebody did something `since`. Then it is asked for,
+/// and breaks off at the request `cut` of one of the two sides. Returns how many requests the first try took, and `None` when there is no
+/// such state.
+async fn put_back(
+    (from, into): (usize, Option<usize>),
+    scene: Scene,
+    (old, real): (usize, usize),
+    since: Since,
+    attempt: Attempt,
+    cut: Option<(usize, usize, Mishap)>,
+) -> Option<[usize; 2]> {
+    let mut pair = Pair::of(from, into).await;
+    let what = format!(
+        "{}, {scene:?}: at {old} put back at {real}, {since:?}, {attempt:?}, {cut:?}",
+        pair.name()
+    );
+    let (title, telling) = scene.set(&mut pair).await;
+    let plan = pair.plan(title).await;
+    let call = pair.call(title, telling);
+    let mut texts = vec![stored(&plan.kept)];
+    for _ in 0..real {
+        let last = texts.last().unwrap();
+        match pair.send(&call, last, Attempt::First).await.unwrap() {
+            MoveOutcome::GoesOn(next) => texts.push(stored(&next)),
+            MoveOutcome::Done(_) => break,
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    let (here, there) = pair.agendas().await;
+    let (is_left, was_made) = (!here.is_empty(), !there.is_empty());
+    match since {
+        Since::Renamed if is_left => pair.here.rename_elsewhere(&call.event, "Review"),
+        Since::RenamedThere | Since::DeletedThere if was_made => {
+            let to = pair.to.clone();
+            let world = pair.there.as_mut().unwrap_or(&mut pair.here);
+            let own = std::mem::replace(&mut world.calendar, to);
+            world.agenda_anew().await;
+            let new = world.seen(title, None);
+            let outcome = if since == Since::RenamedThere {
+                world.change(new, titled("Review"), telling).await
+            } else {
+                world.delete(new, telling).await
+            };
+            done(outcome.unwrap());
+            world.calendar = own;
+        }
+        Since::Nothing => {}
+        _ => return None,
+    }
+    let is_one_there = is_left || since != Since::DeletedThere;
+    let (_, left_over) = pair.agendas().await;
+    if let Some((side, request, mishap)) = cut {
+        let failing = if side == 0 { &pair.here } else { pair.target() };
+        failing.cut_after(request, mishap);
+    }
+    let start = (texts.get(old)?, attempt);
+    let (outcome, first) = go_on(&mut pair, &call, start, is_one_there, &what).await;
+    let (here, there) = pair.agendas().await;
+    let sizes = (here.len(), there.len());
+    if since == Since::Nothing {
+        assert!(
+            matches!(outcome, Ok(MoveOutcome::Done(_))),
+            "{what}: {outcome:?}"
+        );
+        assert_eq!(sizes, (0, scene.lines()), "{what}");
+    } else if is_one_there {
+        assert!(sizes.0 + sizes.1 > 0, "{what}: {outcome:?}");
+    } else {
+        assert!(
+            matches!(outcome, Ok(MoveOutcome::Gone)),
+            "{what}: {outcome:?}"
+        );
+        // Nothing is made anew. Whether single meetings that differ go with their series Google says nowhere, and the fake one keeps them:
+        // that is of the deletion, and no more than it left may be there.
+        let may_be_left = scene == Scene::Series && into == Some(1);
+        assert!(may_be_left || left_over.is_empty(), "{what}: {left_over:?}");
+        assert!(here.is_empty(), "{what}: {here:?}");
+        assert!(
+            there.iter().all(|line| left_over.contains(line)),
+            "{what}: {there:?} of {left_over:?}"
+        );
+    }
+    if matches!(since, Since::Renamed | Since::RenamedThere) {
+        let mut all = here.iter().chain(&there);
+        assert!(
+            all.any(|line| line.contains("Review")),
+            "{what}: what somebody wrote is gone: {here:?} {there:?}"
+        );
+    }
+    Some(first)
+}
+
+/// Whatever an older database says, and wherever it breaks off: one of the two is always there, in the end there is one alone, and what
+/// somebody else wrote is in it or beside it.
+async fn an_older_database(from: usize, into: Option<usize>, scene: Scene, breaks_off: bool) {
+    let sinces = [
+        Since::Nothing,
+        Since::Renamed,
+        Since::RenamedThere,
+        Since::DeletedThere,
+    ];
+    let mut states = 0;
+    for real in 0..=3 {
+        for old in 0..=real.min(2) {
+            for since in sinces {
+                for attempt in [Attempt::First, Attempt::Again] {
+                    let ways = (from, into);
+                    let at = (old, real);
+                    let first = put_back(ways, scene, at, since, attempt, None).await;
+                    let Some(first) = first else { continue };
+                    states += 1;
+                    if !breaks_off {
+                        continue;
+                    }
+                    for (side, count) in first.into_iter().enumerate() {
+                        for request in 0..count {
+                            for mishap in [Mishap::Refused, Mishap::LostAnswer] {
+                                let cut = Some((side, request, mishap));
+                                put_back(ways, scene, at, since, attempt, cut).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(states > 8, "{from} to {into:?}: {states}");
+}
+
+macro_rules! put_back {
+    ($($name:ident: $from:expr;)*) => {$(
+        #[tokio::test]
+        async fn $name() {
+            for into in [None, Some(0), Some(1), Some(2), Some(3)] {
+                // Each request is one of the same two servers' whichever pair they are.
+                let breaks_off = into.is_none_or(|into| into == ($from + 1) % 4);
+                an_older_database($from, into, Scene::WithBen, breaks_off).await;
+            }
+            an_older_database($from, Some(($from + 1) % 4), Scene::Series, false).await;
+        }
+    )*};
+}
+
+put_back! {
+    an_older_database_loses_nothing_of_microsoft: 0;
+    an_older_database_loses_nothing_of_google: 1;
+    an_older_database_loses_nothing_of_a_scheduling_server: 2;
+    an_older_database_loses_nothing_of_a_plain_server: 3;
 }

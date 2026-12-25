@@ -1,6 +1,9 @@
 //! The calendars and contacts beside an account's mail server, against a mail server and a calendar server on this computer.
 
-use my_mail_auth::AccountSecret;
+use std::collections::HashMap;
+use std::time::Duration;
+
+use my_mail_auth::{AccountSecret, CredentialStoreError};
 use my_mail_dav::fake::{FakeDav, Fault, Manner};
 use my_mail_dav::{Finder, Kind, Service};
 use my_mail_discover::Provider;
@@ -20,6 +23,8 @@ use crate::accounts::{
     AddingCommand, AddingState, Beside, BesideCommand, BesideKind, BesideProblem, BesideState,
     LocalProblem, ServerName,
 };
+use crate::calendar::clients::{CalendarsAt, NoCalendars};
+use crate::mail::Mailbox;
 use crate::{Command, Event};
 
 const HERE: [u8; 4] = [127, 0, 0, 1];
@@ -733,6 +738,123 @@ async fn the_accounts_page_says_what_works_and_where_it_is() {
     world.bench.quiet().await;
 }
 
+/// What works with an account's calendars, as the calendar's hub gets it.
+fn calendars_of(world: &World, account: AccountId) -> impl Mailbox + use<> {
+    let mailboxes = world.bench.shared.mailboxes();
+    let mailboxes = mailboxes.borrow();
+    let mut all = mailboxes.iter();
+    let (_, found) = all.find(|(id, _)| *id == account).unwrap();
+    found.clone()
+}
+
+#[tokio::test]
+async fn the_calendars_are_reached_with_the_password_kept_for_them() {
+    let (mut world, fake, account, _) = added(Manner::default(), true).await;
+    let server = stored(&world, account).await.calendars.unwrap();
+    for is_restarted in [false, true] {
+        if is_restarted {
+            world.restart().await;
+        }
+        let mailbox = calendars_of(&world, account);
+        let none = mailbox.calendars_at(None).await;
+        assert!(matches!(none, Err(NoCalendars::Nowhere)));
+        let Ok(CalendarsAt::Server(client)) = mailbox.calendars_at(Some(&server)).await else {
+            panic!("the server is known: {is_restarted}")
+        };
+        let before = signed_in(&fake);
+        client.homes().await.unwrap();
+        assert!(signed_in(&fake) > before, "{is_restarted}");
+    }
+    let mailbox = calendars_of(&world, account);
+    let vault = world.bench.vault.clone();
+    vault.fail(Op::Load, CredentialStoreError::Locked);
+    let locked = mailbox.calendars_at(Some(&server)).await;
+    assert!(matches!(locked, Err(NoCalendars::KeyringLocked)));
+    vault.fail(Op::Load, failed());
+    let broken = mailbox.calendars_at(Some(&server)).await;
+    assert!(matches!(broken, Err(NoCalendars::Other(_))));
+    // Nothing is kept for it, or nothing that can be read: the user signs in again.
+    vault.fail(Op::Load, CredentialStoreError::Corrupt);
+    let corrupt = mailbox.calendars_at(Some(&server)).await;
+    assert!(matches!(corrupt, Err(NoCalendars::SignInAgain)));
+    let kept = vault.everything();
+    vault.has_again(HashMap::new());
+    let gone = mailbox.calendars_at(Some(&server)).await;
+    assert!(matches!(gone, Err(NoCalendars::SignInAgain)));
+    vault.has_again(kept);
+    assert!(mailbox.calendars_at(Some(&server)).await.is_ok());
+    // One that is no more works with nothing.
+    world.restart().await;
+    let old = mailbox.calendars_at(Some(&server)).await;
+    assert!(matches!(old, Err(NoCalendars::Changing)));
+}
+
+/// What was read at one server is never written among the calendars of another: whoever works there is asked to end, and the
+/// change waits for it.
+#[tokio::test]
+async fn the_server_is_changed_when_nobody_works_with_the_old_one() {
+    let (mut world, fake, account, _) = added(Manner::default(), true).await;
+    let old = stored(&world, account).await.calendars.unwrap();
+    fake.set_password(OWN);
+    let places = world.bench.shared.places.clone();
+    let mut working = places.work(account).await;
+    let other = enter(account, Calendars, "dav.example.org", Some(OWN));
+    press(&world, other);
+    tokio::time::timeout(PATIENCE, working.is_unwanted())
+        .await
+        .unwrap();
+    assert_eq!(stored(&world, account).await.calendars, Some(old.clone()));
+    drop(working);
+    assert_eq!(
+        settled(&mut world).await.calendars,
+        there("dav.", "example.org")
+    );
+    let new = stored(&world, account).await.calendars.unwrap();
+    assert_ne!(new, old);
+    assert_eq!(password(&world, account, &new).await.as_deref(), Some(OWN));
+    // Nobody is kept out afterwards, and contacts ask nobody to end.
+    let mut working = tokio::time::timeout(PATIENCE, places.work(account))
+        .await
+        .unwrap();
+    let other = enter(account, Contacts, "dav.example.org", Some(OWN));
+    press(&world, other);
+    assert_eq!(
+        settled(&mut world).await.contacts,
+        there("dav.", "example.org")
+    );
+    let soon = Duration::from_millis(50);
+    let unwanted = tokio::time::timeout(soon, working.is_unwanted()).await;
+    assert!(unwanted.is_err());
+}
+
+#[tokio::test]
+async fn work_that_does_not_end_leaves_the_server_as_it_was() {
+    let (mut world, fake, account, _) = added(Manner::default(), true).await;
+    let limit = Duration::from_millis(50);
+    world.bench.shared.work_ends_within.set(limit).unwrap();
+    let old = stored(&world, account).await.calendars;
+    fake.set_password(OWN);
+    let working = world.bench.shared.places.work(account).await;
+    let other = enter(account, Calendars, "dav.example.org", Some(OWN));
+    press(&world, other);
+    let state = settled(&mut world).await.calendars;
+    let is_told = matches!(
+        &state,
+        BesideState::Failed(BesideProblem::Other { details }) if details.contains("still being read")
+    );
+    assert!(is_told, "{state:?}");
+    assert_eq!(stored(&world, account).await.calendars, old);
+    let kept = password(&world, account, old.as_ref().unwrap()).await;
+    assert_eq!(kept.as_deref(), Some(PASSWORD));
+    drop(working);
+    let kind = Calendars;
+    press(&world, BesideCommand::TryAgain { account, kind });
+    assert_eq!(
+        settled(&mut world).await.calendars,
+        there("dav.", "example.org")
+    );
+}
+
 /// Everything the calendar server was shown to let somebody in.
 fn shown_to(fake: &FakeDav) -> Vec<String> {
     let requests = fake.requests();
@@ -862,7 +984,7 @@ async fn trying_again_reads_what_the_account_has_when_that_could_not_be_read() {
     press(&world, BesideCommand::Leave { account, kind });
     settled(&mut world).await;
     let store = &world.bench.records.store;
-    store.set_dav_servers(account, before).await.unwrap();
+    store.set_dav_servers(account, before, false).await.unwrap();
     let failing = StoreError::Closed;
     world.bench.records.fail(Call::DavServers, failing);
     press(&world, BesideCommand::Show { account });

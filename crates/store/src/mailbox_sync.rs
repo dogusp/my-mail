@@ -515,7 +515,7 @@ pub(crate) fn due(
             now.unix_millis(),
             i64::try_from(limit).unwrap_or(i64::MAX),
             // Noted while the clock was set ahead.
-            pace::LONGEST_RETRY_MILLIS
+            pace::DOUBTED_RETRY_MILLIS
         ],
         |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
     )?

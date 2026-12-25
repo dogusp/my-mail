@@ -8,8 +8,8 @@ use my_mail_model::{ServerId, rule_text};
 use my_mail_provider::{Client, ErrorKind};
 use my_mail_sanitize::Limits;
 use my_mail_store::{
-    Acted, BodyKind, KeptRule, RuleDoes, RuleLook, RuleMail, RuleProblem, RuleRun, Store,
-    StoreError, Touched, mail_actions,
+    Acted, BodyKind, KeptRule, RuleDoes, RuleLook, RuleMail, RuleRun, Store, StoreError, Touched,
+    mail_actions,
 };
 
 use super::fits::{Course, Fit, Seen, Text, Turn, course, fits};
@@ -122,24 +122,26 @@ pub(super) async fn sort<M: Mailbox>(
             }
         });
         let stamps = rules.iter().map(|(rule, _)| rule.stamp()).collect();
+        let unread = unread.into_iter().map(|at| rules[at].0.id).collect();
         let look = RuleLook {
             addresses,
             mails: finished,
         };
         let done = store
-            .rules_did(account, stamps, does.collect(), look, Timestamp::now())
+            .rules_did(
+                account,
+                stamps,
+                does.collect(),
+                unread,
+                look,
+                Timestamp::now(),
+            )
             .await?;
         // The user changed a rule meanwhile: the same messages are looked at once more, by the rules of now. A message that changed meanwhile
         // still waits, and comes again too.
         let Some(touched) = done else {
             continue;
         };
-        for at in unread {
-            let id = rules[at].0.id;
-            store
-                .rule_problem(id, Some(RuleProblem::TextUnread))
-                .await?;
-        }
         sorted.touched.messages.extend(touched.messages);
         sorted.touched.removed.extend(touched.removed);
         sorted.touched.accounts.extend(touched.accounts);

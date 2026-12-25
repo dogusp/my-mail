@@ -691,10 +691,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     crate::rules::SCHEMA,
     // 29: whether what the user said yes to is still as it was when they were asked (`actions/deletions.rs`).
     crate::actions::deletions::SCHEMA,
+    // 30: calendars: their events, what waits to be written to them, and what is shown (`calendars/`).
+    crate::calendars::SCHEMA,
+    // 31: contacts: people and their groups, what waits to be written to them, and what is shown (`contacts/`).
+    crate::contacts::SCHEMA,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 29;
+pub const SCHEMA_VERSION: u32 = 31;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -942,6 +946,120 @@ pub(crate) mod tests {
         );
     }
 
+    /// Every table, in the order of the alphabet.
+    const TABLES: [&str; 110] = [
+        "account_addresses",
+        "account_capabilities",
+        "account_dav_hosts",
+        "account_dav_servers",
+        "account_permissions",
+        "account_sending",
+        "account_servers",
+        "accounts",
+        "action_steps",
+        "agenda_events",
+        "agenda_series",
+        "agendas",
+        "automatic_replies",
+        "calendar_windows",
+        "calendars",
+        "categories",
+        "change_kept",
+        "change_own",
+        "collapsed_accounts",
+        "collapsed_folders",
+        "confirmed_folders",
+        "contact_accounts",
+        "contact_addresses",
+        "contact_deletions",
+        "contact_group_says",
+        "contact_groups",
+        "contact_index",
+        "contact_index_config",
+        "contact_index_data",
+        "contact_index_docsize",
+        "contact_index_idx",
+        "contact_places",
+        "contact_texts",
+        "contacts",
+        "contacts_apart",
+        "contents",
+        "draft_answers",
+        "draft_copies",
+        "draft_files",
+        "drafts",
+        "drafts_to_list",
+        "entries_to_remove",
+        "event_drafts",
+        "event_index",
+        "event_index_config",
+        "event_index_data",
+        "event_index_docsize",
+        "event_index_idx",
+        "event_left_out",
+        "event_texts",
+        "events",
+        "favourite_folders",
+        "folder_changes",
+        "folder_list_sync",
+        "folder_numberings",
+        "folders",
+        "group_members",
+        "handed_out",
+        "item_change_links",
+        "item_changes",
+        "item_notices",
+        "loose_contents",
+        "mailbox_missing",
+        "mailbox_sync",
+        "meeting_answers",
+        "meetings_by_mail",
+        "message_arrivals",
+        "message_attachments",
+        "message_bodies",
+        "message_categories",
+        "message_changes",
+        "message_deletions",
+        "message_shadows",
+        "message_sync",
+        "messages",
+        "missing_messages",
+        "occurrences",
+        "outbox",
+        "parcel_ids",
+        "parcels",
+        "picture_senders",
+        "read_marks",
+        "recent_folders",
+        "recent_searches",
+        "recipients",
+        "reminder_marks",
+        "rule_accounts",
+        "rule_mail",
+        "rule_marks",
+        "rule_steps",
+        "rules",
+        "search_categories",
+        "search_documents",
+        "search_index",
+        "search_index_config",
+        "search_index_data",
+        "search_index_docsize",
+        "search_index_idx",
+        "search_prints",
+        "search_queue",
+        "sender_rules",
+        "sending_pace",
+        "signature_choices",
+        "signatures",
+        "snoozed_folders",
+        "snoozes",
+        "space_freed",
+        "sqlite_sequence",
+        "step_changes",
+        "sync_passes",
+    ];
+
     #[test]
     fn the_real_migrations_build_every_table() {
         let mut connection = memory();
@@ -949,86 +1067,7 @@ pub(crate) mod tests {
             migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap(),
             SCHEMA_VERSION
         );
-        assert_eq!(
-            tables(&connection),
-            [
-                "account_addresses",
-                "account_capabilities",
-                "account_dav_hosts",
-                "account_dav_servers",
-                "account_permissions",
-                "account_sending",
-                "account_servers",
-                "accounts",
-                "action_steps",
-                "agenda_events",
-                "agenda_series",
-                "agendas",
-                "automatic_replies",
-                "categories",
-                "collapsed_accounts",
-                "collapsed_folders",
-                "confirmed_folders",
-                "contents",
-                "draft_answers",
-                "draft_copies",
-                "draft_files",
-                "drafts",
-                "drafts_to_list",
-                "entries_to_remove",
-                "favourite_folders",
-                "folder_changes",
-                "folder_list_sync",
-                "folder_numberings",
-                "folders",
-                "loose_contents",
-                "mailbox_missing",
-                "mailbox_sync",
-                "meeting_answers",
-                "message_arrivals",
-                "message_attachments",
-                "message_bodies",
-                "message_categories",
-                "message_changes",
-                "message_deletions",
-                "message_shadows",
-                "message_sync",
-                "messages",
-                "missing_messages",
-                "outbox",
-                "parcel_ids",
-                "parcels",
-                "picture_senders",
-                "read_marks",
-                "recent_folders",
-                "recent_searches",
-                "recipients",
-                "rule_accounts",
-                "rule_mail",
-                "rule_marks",
-                "rule_steps",
-                "rules",
-                "search_categories",
-                "search_documents",
-                "search_index",
-                "search_index_config",
-                "search_index_data",
-                "search_index_docsize",
-                "search_index_idx",
-                "search_prints",
-                "search_queue",
-                "sender_rules",
-                "sending_pace",
-                "signature_choices",
-                "signatures",
-                "snoozed_folders",
-                "snoozes",
-                "space_freed",
-                "sqlite_sequence",
-                "step_changes",
-                "sync_passes"
-            ]
-        );
+        assert_eq!(tables(&connection), TABLES);
     }
 
     #[test]
@@ -1069,7 +1108,7 @@ pub(crate) mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    pub(crate) const ROWS: [&str; 29] = [
+    pub(crate) const ROWS: [&str; 31] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1204,6 +1243,47 @@ pub(crate) mod tests {
              UPDATE message_deletions SET way = '5.1', was_way = '';
              UPDATE folder_changes SET way = '';
              UPDATE step_changes SET seen_way = '';",
+            "INSERT INTO calendars (account_id, remote_id, record, position) SELECT id, 'main', '{}', 0 FROM accounts;
+             INSERT INTO calendar_windows (calendar_id, is_main, starts, ends, zone, rules, looked_at) \
+                SELECT id, 1, 0, 9, 'Etc/UTC', 'rules', 1 FROM calendars;
+             INSERT INTO events (calendar_id, remote_id, title) SELECT id, 'event', 'Lunch' FROM calendars;
+             INSERT INTO event_texts (event_id, record, print) SELECT id, '{}', zeroblob(32) FROM events;
+             INSERT INTO event_left_out SELECT id, 'series', '19700101', 1, 0 FROM calendars;
+             INSERT INTO occurrences (event_id, key, all_day, starts, ends, is_long, is_shown, calendar_id, title, place, show_as, \
+                privacy, signs, waits) SELECT id, '', 0, 1, 2, 0, 1, calendar_id, title, place, 0, 0, 0, 0 FROM events;
+             INSERT INTO item_changes (step, account_id, calendar_id, event_id, kind, call, state) \
+                SELECT 1, c.account_id, c.id, e.id, 'event', '{}', 'held' FROM events AS e \
+                JOIN calendars AS c ON c.id = e.calendar_id;
+             INSERT INTO change_kept (change_id, text) SELECT id, 'kept' FROM item_changes;
+             INSERT INTO change_own (change_id, position, fields, text) SELECT id, 0, '[]', 'kept' FROM item_changes;
+             INSERT INTO handed_out (account_id, name, kind, key, change_id, plan, stage, at) \
+                SELECT account_id, 'id:event', 'invited', '', id, 0, 0, 5 FROM item_changes;
+             INSERT INTO meetings_by_mail (account_id, uid, delegates, is_checked, changed_at) \
+                SELECT id, zeroblob(32), '[]', 0, 5 FROM accounts;
+             INSERT INTO event_drafts (account_id, is_change, fields, all_day, starts, ends, changed_at) \
+                SELECT id, 0, '{}', 0, 1, 2, 3 FROM accounts;
+             INSERT INTO reminder_marks SELECT id, '', 0, 1, 5 FROM events;
+             INSERT INTO item_notices (account_id, what, at) SELECT id, 'mail', 5 FROM accounts;
+             INSERT INTO event_index (rowid, title) SELECT id, 'lunch' FROM events;",
+            "INSERT INTO contact_places (account_id, remote_id, record, position) SELECT id, 'main', '{}', 0 FROM accounts;
+             INSERT INTO contacts (place_id, account_id, remote_id, member_id, name, is_star_here) \
+                SELECT id, account_id, 'lena', 'lena', 'Lena', 1 FROM contact_places UNION ALL \
+                SELECT id, account_id, 'sam', 'sam', 'Sam', 0 FROM contact_places;
+             INSERT INTO contact_texts (contact_id, record, print, kept) SELECT id, '{}', zeroblob(32), 'kept' FROM contacts;
+             INSERT INTO contact_addresses SELECT id, 0, 'lena@example.com', 'lena@example.com' FROM contacts;
+             INSERT INTO contact_groups (account_id, place_id, remote_id, record, name) \
+                SELECT account_id, id, 'board', '{}', 'Board' FROM contact_places;
+             INSERT INTO contact_group_says SELECT id, 'lena' FROM contact_groups;
+             INSERT INTO group_members SELECT g.id, c.id FROM contact_groups AS g JOIN contacts AS c;
+             INSERT INTO contacts_apart SELECT min(id), max(id) FROM contacts GROUP BY account_id;
+             INSERT INTO contact_accounts SELECT id, 1, 1 FROM accounts;
+             INSERT INTO contact_deletions SELECT id, 'gone', 5 FROM contact_places;
+             INSERT INTO item_changes (step, account_id, place_id, group_id, kind, call, state) \
+                SELECT 2, account_id, place_id, id, 'contact', '{}', 'held' FROM contact_groups;
+             INSERT INTO item_change_links (change_id, what, contact_id) \
+                SELECT i.id, 0, c.id FROM item_changes AS i JOIN contacts AS c ON c.account_id = i.account_id \
+                WHERE i.kind = 'contact';
+             INSERT INTO contact_index (rowid, name) SELECT id, 'lena' FROM contacts;",
     ];
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.
@@ -1361,6 +1441,8 @@ pub(crate) mod tests {
                     *count > 0
                         && !SHARED.contains(&table.as_str())
                         && !table.starts_with("search_index_")
+                        && !table.starts_with("event_index_")
+                        && !table.starts_with("contact_index_")
                 })
                 .collect();
             assert_eq!(left, []);
@@ -1373,14 +1455,14 @@ pub(crate) mod tests {
         migrate(&mut connection, Path::new(PATH), MIGRATIONS).unwrap();
         let mut statement = connection
             .prepare("SELECT name, strict FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite_%' \
-                 AND name NOT LIKE 'search_index%'")
+                 AND name NOT LIKE 'search_index%' AND name NOT LIKE 'event_index%' AND name NOT LIKE 'contact_index%'")
             .unwrap();
         let tables: Vec<(String, i64)> = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 69);
+        assert_eq!(tables.len(), 94);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

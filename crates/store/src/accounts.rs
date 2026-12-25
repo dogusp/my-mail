@@ -388,7 +388,7 @@ fn insert(
             providers::write_capabilities(db, account.id, capabilities)?;
         }
         // Last: whether it has a calendar and contacts follows from these servers alone.
-        dav_servers::write(db, account.id, dav)?;
+        dav_servers::write(db, account.id, dav, false)?;
     } else if let Some(capabilities) = &new.capabilities {
         providers::write_capabilities(db, account.id, capabilities)?;
     }
@@ -510,6 +510,8 @@ pub(crate) fn set_removal_pending(
         if changed == 0 {
             return Err(StoreError::NotFound { id });
         }
+        crate::calendars::removal_changed(crate::db::Db::new(&transaction, path), id)?;
+        crate::contacts::removal_changed(crate::db::Db::new(&transaction, path), id)?;
         let account = require(&transaction, path, id)?;
         transaction.commit().map_err(sqlite)?;
         Ok(account)
@@ -593,6 +595,7 @@ fn delete(connection: &mut Connection, path: &Path, id: AccountId) -> Result<Acc
     let transaction = write_transaction(connection, path)?;
     let removed = require(&transaction, path, id)?;
     parcels::remove_all(Db::new(&transaction, path), &id.to_string())?;
+    crate::calendars::before_removal(crate::db::Db::new(&transaction, path), id)?;
     transaction
         .prepare_cached("DELETE FROM accounts WHERE id = ?1")
         .map_err(sqlite)?

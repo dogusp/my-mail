@@ -281,6 +281,7 @@ QtObject {
     readonly property int settingsWidth: 880
     readonly property int settingsHeight: 600
     readonly property int dialogMargin: 24
+    readonly property int dialogMarginNarrow: 12
     readonly property int dialogHeaderHeight: 52
     readonly property int settingsNavWidth: 200
     readonly property int menuWidth: 230
@@ -319,7 +320,7 @@ QtObject {
     readonly property int searchWidthNarrow: 300
     readonly property int windowWidth: 1280
     readonly property int windowHeight: 800
-    readonly property int windowMinWidth: 800
+    readonly property int windowMinWidth: 500
     readonly property int windowMinHeight: 560
     readonly property int composeWidth: 1000
     readonly property int composeHeight: 760

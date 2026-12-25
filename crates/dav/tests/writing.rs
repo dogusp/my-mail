@@ -905,12 +905,11 @@ async fn a_series_changed_elsewhere_is_not_left_split_in_half() {
     };
     assert_eq!(split().await.unwrap_err(), DavError::Full);
     assert_eq!(account.fake.names("work"), ["a.ics", "b.ics"]);
-    // Before the second try somebody changes the series: the second one is taken back.
-    account.fake.put(
-        "work",
-        "a.ics",
-        text("a", &format!("RRULE:FREQ=WEEKLY;COUNT=6\r\n{MINE}")),
-    );
+    // Before the second try somebody writes another title: the series has all its meetings, and the second one is taken back.
+    let theirs = |rule: &str| text("a", &format!("{rule}\r\nSUMMARY:Theirs\r\n{MINE}"));
+    account
+        .fake
+        .put("work", "a.ics", theirs("RRULE:FREQ=DAILY;COUNT=6"));
     assert!(matches!(split().await.unwrap(), Split::ChangedElsewhere(_)));
     assert_eq!(account.fake.names("work"), ["a.ics"]);
     assert_eq!(
@@ -918,10 +917,46 @@ async fn a_series_changed_elsewhere_is_not_left_split_in_half() {
         ["REQUEST ben@example.com", "CANCEL ben@example.com"],
         "who was told of it hears that it is not"
     );
-    // The same when it was deleted.
-    account.fake.remove("work", "a.ics");
-    assert!(matches!(split().await.unwrap(), Split::Gone));
-    assert_eq!(account.fake.names("work"), [""; 0]);
+}
+
+/// The series repeats in another way, or is gone, when the call is made again. The cut may have ended long ago, before an older database was
+/// brought back, and then the second one alone has its meetings: nothing is deleted, and nobody is told anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_series_stays_where_the_first_does_not_have_its_meetings() {
+    for is_deleted in [false, true] {
+        let account = calendars(scheduling()).await;
+        let (item, before, after) = cut(&account).await;
+        account.fake.fail("PUT", "a.ics", Fault::status(507), 1);
+        let split = async || {
+            account
+                .dav
+                .split(
+                    &account.homes,
+                    &account.at,
+                    &item,
+                    &before,
+                    &after,
+                    "b.ics",
+                    Telling::People,
+                )
+                .await
+        };
+        assert_eq!(split().await.unwrap_err(), DavError::Full);
+        let second = account.fake.text("work", "b.ics");
+        let told = account.fake.told();
+        if is_deleted {
+            account.fake.remove("work", "a.ics");
+            assert!(matches!(split().await.unwrap(), Split::Gone));
+            assert_eq!(account.fake.names("work"), ["b.ics"]);
+        } else {
+            let theirs = text("a", &format!("RRULE:FREQ=WEEKLY;COUNT=6\r\n{MINE}"));
+            account.fake.put("work", "a.ics", theirs);
+            assert!(matches!(split().await.unwrap(), Split::ChangedElsewhere(_)));
+            assert_eq!(account.fake.names("work"), ["a.ics", "b.ics"]);
+        }
+        assert_eq!(account.fake.text("work", "b.ics"), second);
+        assert_eq!(account.fake.told(), told);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

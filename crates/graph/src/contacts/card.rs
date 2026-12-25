@@ -265,6 +265,14 @@ macro_rules! card {
                 (Self { $($field,)* notes }, in_part)
             }
 
+            /// Says what `from` says in a field.
+            pub(super) fn take_over(&mut self, field: ContactField, from: &Self) {
+                match field {
+                    $(ContactField::$variant => self.$field.clone_from(&from.$field),)*
+                    ContactField::Notes => self.notes.clone_from(&from.notes),
+                }
+            }
+
             /// A field as Graph takes it.
             pub(super) fn value(&self, field: ContactField) -> Value {
                 match field {
@@ -478,6 +486,19 @@ mod tests {
             ContactField::ALL.len()
         );
         assert_eq!(card.name_of_parts(), "Lena M. Fischer");
+    }
+
+    #[test]
+    fn each_field_is_taken_over_alone() {
+        let whole = read(&full()).0;
+        for field in ContactField::ALL {
+            let mut card = ContactCard::default();
+            card.take_over(*field, &whole);
+            assert_eq!(card.differences(&ContactCard::default()), [*field]);
+            assert_eq!(card.value(*field), whole.value(*field));
+            card.take_over(*field, &ContactCard::default());
+            assert_eq!(card, ContactCard::default(), "{field:?}");
+        }
     }
 
     #[test]

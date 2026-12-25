@@ -1349,6 +1349,11 @@ mod tests {
     #[test]
     fn the_main_menu_is_always_the_same() {
         let lines = main_menu(&Situation::default(), |_| true);
+        let sync_now = if Keyboard::OWN == Mac {
+            "Ctrl+Meta+K"
+        } else {
+            "F9"
+        };
         let shown: Vec<_> = lines
             .iter()
             .map(|line| (line.group, line.text.as_str(), line.keys, line.icon))
@@ -1356,7 +1361,7 @@ mod tests {
         assert_eq!(
             shown,
             [
-                (0, "Sync now", "F9", "retry"),
+                (0, "Sync now", sync_now, "retry"),
                 (0, "Command palette…", "Ctrl+K", "command"),
                 (1, "Automatic replies…", "", "away"),
                 (2, "Settings", "Ctrl+,", "settings"),
@@ -1780,7 +1785,7 @@ mod tests {
                 .all(|line| !line.keys.is_empty())
         );
         let names = |text: &str| -> Vec<&str> {
-            find_shortcuts(shortcuts_on(Linux), text)
+            find_shortcuts(shortcuts(), text)
                 .iter()
                 .flat_map(|(_, lines)| lines.iter().map(|line| line.name))
                 .collect()

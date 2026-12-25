@@ -47,10 +47,12 @@ mod permissions;
 mod remote;
 mod repeats;
 mod rule;
+mod seen;
 mod servers;
 pub mod stored;
 mod text;
 mod time;
+mod wished;
 mod zone_names;
 
 pub use account::{
@@ -99,8 +101,9 @@ pub use identity::{
     MAX_SERVER_NAME_LEN, MailboxLogin, ParseIdentityError,
 };
 pub use ids::{
-    CalendarId, ConversationId, DeltaCursor, DeltaLink, DraftId, EventId, FolderId, ItemChangeId,
-    MAX_DELTA_LINK_LEN, MAX_SERVER_ID_LEN, MessageId, ParseIdError, RuleId, ServerId, StepId,
+    CalendarId, ContactGroupId, ContactId, ContactPlaceId, ConversationId, DeltaCursor, DeltaLink,
+    DraftId, EventId, FolderId, ItemChangeId, MAX_DELTA_LINK_LEN, MAX_SERVER_ID_LEN, MessageId,
+    ParseIdError, RuleId, ServerId, StepId,
 };
 pub use internet::is_public_address;
 pub use internet_id::{
@@ -131,6 +134,7 @@ pub use rule::{
     MAX_RULE_TEXT_CHARS, Rule, RuleAction, RuleFolder, RuleLine, RuleLock, RuleMailKind,
     RulePerson, RulePrivacy, RuleTest, RuleToMe, rule_text,
 };
+pub use seen::{OwnFields, Seen};
 pub use servers::{
     DavOrigin, DavServer, DavServers, Encryption, MAX_DAV_ADDRESS_LEN, MailServer, MailServers,
     Origin,
@@ -138,4 +142,5 @@ pub use servers::{
 pub use stored::StoredError;
 pub use text::{is_bidi_control, is_default_ignorable};
 pub use time::Timestamp;
+pub use wished::{Counting, WaitingWork};
 pub use zone_names::{IANA_OF_WINDOWS, WINDOWS_OF_IANA, iana_zone, windows_zone};

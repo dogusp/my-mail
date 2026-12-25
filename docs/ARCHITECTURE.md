@@ -909,6 +909,63 @@ server did it or not.
 - *From* is always the account's own address. Graph's draft in `crates/graph` has no other sender yet, so an answer
   to mail that came to an alias does not go out from it.
 
+### The calendars' engine
+
+`crates/sync/src/calendars` keeps the calendars of one account current and brings to the server what the user changed there. It is the same for every
+provider: it works with `Calendars` (`crates/provider`) and the store, and never asks which provider it is (2026-12-24).
+
+- **One request at a time for each account**, in this order: which part of each calendar is wanted, the user's changes, what the user looks at, the calendars
+  that are shown, the hidden ones, the list of calendars, events that have to be read whole. A page never holds up a change longer than itself. `plan.rs`
+  decides it, without a clock or a network of its own, so that it can be tested in any order of events.
+- **How often**: a shown calendar every 5 minutes, hidden ones and the list every hour, and 3 s after an own change or a mail about a meeting. What the
+  user looks at beyond a year from today is read when they look, unless that was done in the last minute.
+- **What an error means** is said once, in `ending.rs`. Of the whole account: no network, a busy server (as long as it says), the sign-in, the keyring. Of one calendar:
+  everything else; the others go on, and that one is asked later and later (1 to 30 minutes). A server that fails three times in a row is left alone as a whole.
+- **How a change ends.** Only a refusal at the first try proves that nothing was done, and only that ends a change without an answer. After
+  any other error it is asked for again, and the provider looks first whether it was done. Whether it is the first try is the store's word; the engine never decides it.
+  Trouble of the account counts no try against a change.
+- **An outcome is never lost.** When the store cannot take it (the disk is full), it is kept and stored before anything else is asked for. When my-mail ends in between,
+  the change is asked for again at the next start, as one that may have been done.
+- **Changed elsewhere**: nothing is written over it. The change waits as a question, and the event is read again at once.
+- **What is left to do** after a change that went through (people the server did not tell, wishes it did not take, single meetings a cut could not carry over) is kept with it as
+  `Afterwards`, for whoever writes to the people.
+- **A move to another account** needs that account's client. While it is signed out, or its server is busy, only the move waits.
+- **A calendar that is gone** leaves with the list. A colleague's is on no list: it goes when its own server says twice in a row that it is not there. A
+  refusal (403) is not that: what was read stays, and the problem is shown.
+- **Counting** a series (Google and `CalDAV`) needs no server. It runs beside the requests, on threads of its own, and so also without a network. When the computer
+  comes to another time zone, or the zones' rules change, everything is counted again.
+
+### The contacts' engine
+
+`crates/sync/src/contacts` does the same for the address books of one account, by the calendars' plan (`calendars/plan.rs`), with address books in place
+of calendars and windows (2026-12-24).
+
+- An address book is read every hour, when somebody looks at it, and 3 s after an own change. When the user switched the contacts of an account off, only
+  what waits is still sent.
+- **A change is compared with what the user saw when they made it, always.** When an earlier change of theirs is done, a later one takes from the server's
+  answer only the fields the earlier one wrote (`change_own`, `store/src/calendars/seen.rs`). Everything else in the answer can be somebody else's.
+  The store says which fields, and the provider joins them (`Seen`), as only it can read what is kept. A field the server answers with something else than was
+  wished is not taken over either: whether the server writes it its own way or somebody was there meanwhile can't be told, so the user is asked when they
+  change or delete it later.
+- **What an own change hides is asked about too.** A change that waits lies over what the server says. Where somebody else wrote something under it, a later
+  change was made without knowing of that: before it goes out for the first time, or is planned, the user is asked, and what they agreed to is not asked again.
+- **An answer counts only for the sign-in it was asked with.** One that comes after a new sign-in says nothing about the new one.
+- **Whatever comes to rest is told, once.** Most changes stop with the answer to their own request; some stop in the store with what became of another
+  one. When nothing is left to ask, each engine looks at what waits, and tells what stopped since (`sync/src/at_rest.rs`).
+
+### The calendar's hub
+
+`crates/core/src/calendar/hub.rs` is one task for all accounts, between the engines, the store and the interface (2026-12-24). It takes
+`CalendarCommand` and tells `CalendarEvent`; nothing in it is a sentence, a pixel or a colour of the theme.
+
+- **It begins and ends the engines** with the accounts (`engines.rs`, `clients.rs`). Whoever changes the server of an account's calendars first waits until nobody
+  works there (`places.rs`): what one server said is never written among the calendars of another. Work that does not end in time leaves the server as it was.
+- **A view is worked out of the store**, never handed on from an engine: a notice only says that it is to be read again, and many of them are one
+  reading. What comes to the same is not told again. A view that is asked for is always answered, with the number of its request.
+- **It has the clock**: at each full minute the present, what is over and what can be joined are worked out anew, and after sleep or in another time zone everything.
+- **What is chosen stays chosen** by its key while the rows change, and goes on to the days beside with the keys (`chosen.rs`, `keys.rs`).
+- **Without a calendar of its own yet** an account shows what the agenda has kept of it, once; the agenda still reads by itself until the hub takes over.
+
 ## 6. Storage
 
 - Per-user folders by the XDG Base Directory spec (`$XDG_DATA_HOME/my-mail`, cache in
@@ -1244,6 +1301,7 @@ FTS5 is fast enough, so Tantivy is not needed.
 | A piece: at most 200 messages or 64 KB of text, the newest first; files are read and HTML made plain on the blocking pool | The store's thread serves lists in between. |
 | A text that is no longer kept leaves the index | "Keep 3 months" says what is on this computer, the index included. |
 | Searches run on a second connection, only for reading, with a thread of its own (`reader.rs`) | The slowest take hundreds of milliseconds; in WAL mode the lists and the sync do not wait for them. A search whose future is dropped is interrupted. |
+| What the calendar shows is read on a third, with its own thread (`Store::views`) | A view waits neither for a slow search nor for a page of a calendar that is written or an account that is removed. |
 | Filters (`is:unread`, `is:flagged`, `in:`, `has:attachment`) are sets of ids read from an index of `messages` (`d.message_id IN (SELECT id …)`), not a look at the row of each match | See "The ten seconds" below. `account:`, `larger:` and `smaller:` still look each match up: no small index has them. |
 | `Store::written` changes after every write | The index and open results follow the mail without every writer telling them. |
 | At most 10 000 results (`MAX_FOUND`) | Nobody reads further, and "more than 10,000" says as much. |
@@ -1717,6 +1775,11 @@ and suggestions while typing an address.
   never disagree; QML only filters and shows it.
 - **Density**: comfortable and compact rows, a setting; both come from `Theme` tokens.
 - The visual language and every screen's layout: `docs/DESIGN.md`.
+- **One pane at a time** (DESIGN §3.44, 2026-12-25). In mail `Room` (`app/src/bridge/reading_room.rs`, behind `MainView`) knows whether a
+  message is open, because what is open counts as read. Everywhere else a list and its page are two halves of one view, and nothing outside asks
+  which one shows: `Controls/PaneSteps.qml` keeps that, with where the keyboard came from, and draws nothing. A view binds the
+  visibility of its halves to it, and its arrow, `Esc` and `Alt+Left` to `back()`. The settings, the signatures and the agenda use it;
+  calendar, contacts and rules take the same. The buttons of a card that is too high stay in sight through `Controls/CardFoot.qml`.
 - Accessibility: every control has an accessible name and role; contrast checked in both themes.
 - **English only** (the owner's decision, 2026-12-15): one interface language, no translations and
   no translation tooling.
@@ -1987,6 +2050,11 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `message_changes`, `message_deletions`, `folder_changes`, `categories`, `sender_rules`, `action_steps` | `changes` | Steps on their way to the server, one for each thing the user did. Categories and rules without a step are on the server. |
 | `read_marks` | `changes` | "Mark all as read" waits for mail that is still to come in; nobody else knows that wish. |
 | `meeting_answers` | `changes` | An answer, its comment and the time it proposes, until the server has confirmed it; also when it was sent and nobody knows whether it arrived. |
+| `meetings_by_mail` | no | What came by mail about a meeting: its text while no calendar has it, who may send for its organiser, and the user's answer. The mails and the sent answer say it too. |
+| `item_changes` with `change_kept`, `change_own`, `item_change_links` | `changes` | What the user did in calendars and address books, one for each step. A move to another account counts at both. |
+| `handed_out` | no | What was ever asked of a server about a meeting or a contact and has no certain end, so that nobody is invited twice. The change it was for is counted above, or was let go. |
+| `event_drafts` | `event_drafts` | An event that is being written is on this computer alone. |
+| `item_notices` | no | What is still to be said or done after a change, as mail to guests: seconds, except offline. |
 | `rules` | `changes`, those a server is to have and has not as they are here | A new rule, or a change to one, that was not sent yet. Rules that run on this computer, and those that are off at Google, are gone with the account they are for: they would sort nothing without it. |
 | `automatic_replies` | `changes`, when there is `unsaved` | What the user wrote and has not saved, or what could not be saved. `known` is the server's; `turned_off` only serves the Undo of "Turn off", which the user did on purpose. |
 | `drafts`, `draft_files`, `draft_answers` | `changes`, one for each draft that differs from the server's | See *Drafts* above. The files under `drafts/` are copies that belong to them. |
@@ -1997,7 +2065,7 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `account_sending` | no | What was learned about the outgoing server. It is asked again. |
 | `snoozes` | `snoozed` | Only my-mail knows when a message comes back. Counted when the server has it in the Snoozed folder, and not when it waits to be deleted for good; before that the snooze is a step, and when that is lost the message is where it was. |
 | `snoozed_folders` | no | Which folder is the Snoozed one; found again by its name. |
-| `accounts`, `account_addresses` | no | From the sign-in. The name, colour, place and "Focused/Other" (`sorts_focused`) of an account are how it is shown. The keyring's token is replaced by signing in. |
+| `accounts`, `account_addresses` | no | From the sign-in. The name, colour, place and "Focused/Other" (`sorts_focused`) of an account are how it is shown; who tells people of a meeting (`telling`, "Always do this") is asked again. The keyring's token is replaced by signing in. |
 | `folders`, `messages`, `recipients`, `message_categories`, `message_shadows`, `message_arrivals`, `missing_messages` | no | The server's mail, or what it said last. |
 | `folder_list_sync`, `folder_numberings`, `message_sync`, `mailbox_sync`, `mailbox_missing`, `sync_passes` | no | How far the reading is. |
 | `rule_accounts` | no | When the rules were read, and whether the user saw Microsoft's warning. It is asked again. |
@@ -2005,6 +2073,11 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `sending_pace` | no | Whose turn it is to be sent, and how much at once. |
 | `contents`, `loose_contents`, `message_bodies`, `message_attachments`, `space_freed` | no | Text and files kept for offline (with `bodies/`): the server has them. |
 | `agendas`, `agenda_events`, `agenda_series` | no | The server's calendar. |
+| `calendars`, `calendar_windows`, `events`, `event_texts`, `event_left_out`, `occurrences`, `event_index` | no | The server's calendars, and what is worked out from them. The colour, the shape and "hidden" of a calendar on this computer are how it is shown. |
+| `contact_places`, `contacts`, `contact_texts`, `contact_addresses`, `contact_groups`, `contact_group_says`, `group_members`, `contact_deletions`, `contact_index` | no | The server's address books, and what is worked out from them. Stars that a server doesn't know are how contacts are shown here; before another contacts server is taken the user is told how many there are (`Losses.stars`). |
+| `contacts_apart` | no | Which contacts the user said are different people: how they are shown. |
+| `contact_accounts` | no | Whether an account's contacts are shown, and whether the user wants to be asked for them later: how my-mail shows them. |
+| `reminder_marks` | no | Which reminders were put off or are done, each for the time it was shown for: an event that is moved is reminded of anew. |
 | `search_documents`, `search_index`, `search_categories`, `search_prints`, `search_queue` | no | Made from the mail. |
 | `step_changes` | no | What Undo and "Try again" go by. What was done is on the server; what was not is counted above. |
 | `account_servers` | no | Which mail servers the account has. They are found or typed again when it is added again. |
@@ -2179,12 +2252,12 @@ read completely; until then its list is whole.
 | --- | --- | --- |
 | `state` | `QString` property | `synced`, `syncing`, `offline`, `slow`, `needs-sign-in`, `problem` (mail could not be read or saved) or `first-load`: the dot's colour. Several accounts share the bar: offline first, then what needs the user, then what is slow, then what goes on. |
 | `text` | `QString` property | What it says; empty before the core has answered (no dot then). |
-| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. While the agenda is shown: "Today · 5 meetings, next in 12 min". |
+| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. With one pane at a time "Inbox · 7 unread", and "1 of 214" while a message is open. While the agenda is shown: "Today · 5 meetings, next in 12 min". |
 | `waitingText` | `QString` property | "3 changes waiting", while they cannot be sent; `text` says "Syncing 3 changes…" when they are. |
 | `outboxText` | `QString` property | "2 messages waiting to send · 2 need you", empty for none: a link to the outbox (§9.7). |
 | `ageText` | `QString` property | "my-mail is 3 months old", once a month from three months after the release on (DESIGN §3.47); else empty. A click opens Settings → About. |
 | `ageSeen()` | invokable | It was clicked: it goes until next month. |
-| `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown, else empty. |
+| `hint` | `QString` property | "Esc goes back to Inbox" while the results of a search are shown, else empty; empty too while one of them is open in their place. |
 | `signInAccount` | `QString` property | The account the "Sign in" link signs in; empty for no link. |
 | `announcement(text)` | signal | A state worth saying aloud, at most once in 10 s for the same one. |
 
@@ -2215,7 +2288,7 @@ disabled.
 | `messageOpened` | `bool` property | Without the pane beside the list, a message stands in the list's place: one was opened with a click or `Enter` (`Messages.clickRow`, `Search.clickRow`, `Outbox.openRow`), answered, or named by a notification. Until then what the list has selected is only chosen: it is not read, and does not count as read. |
 | `previews` | `bool` property | Rows show previews. |
 | `setFolderPaneWidth(width)`, `setListPaneWidth(width)`, `setFolderPaneShown(shown)`, `setReadingPaneShown(shown)`, `setPreviews(shown)` | invokables | |
-| `setOnePane(onePane, onMessage)` | invokable | The window has room for one pane only, or for more again. The message stays when the keyboard is on it. |
+| `setOnePane(onePane, onMessage)` | invokable | The window has room for one pane only, or for more again. The message stays when the keyboard is on it, or was before a menu, a card or a dialog over it took it. |
 | `backToList()` | invokable | From the message in the list's place. |
 | `setCompact(compact)` | invokable | The density setting, read back through `Session.compactDensity` as every token's. |
 
@@ -2791,6 +2864,7 @@ opening a draft are commands (§9.3).
 | `open()` | invokable | An editor was made: the pictures of the signatures are sent again. |
 | `add()`, `rename(name)`, `removeCurrent()` | invokables | An empty name is not taken. Removing shows Undo. |
 | `html`, `contentReplaced()`, `setHtml(text)` | `QString` property, signal, invokable | The current signature, as `bodyHtml` above. |
+| `textMissing`, `pastedInPart()` | `QString` property, invokable | As in `Draft`, for the signature on the page. Until a signature that is too long for the editor is changed, all of it stays stored, also when it gets another name. |
 | `choosePicture()`, `takeClipboard(primary)`, `pictureReady(name, bytes, place)` | invokables, signal | As in `Draft`. |
 | `accountTitles`, `newChoices`, `replyChoices`, `choose(account, replies, signature)` | `QStringList`, `QList<int>`, `QList<int>` properties, invokable | The signature each account starts with, -1 for none. |
 | `undoTimes`, `undoTime`, `setUndoTime(index)` | `QStringList` property, `int` property, invokable | |

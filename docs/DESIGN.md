@@ -365,7 +365,8 @@ new pill height gets its own token here, rather than computing it in QML.
 | `gripWidth` / `gripHeight` | 12 / 16 | drag grip (six dots, radius 1.2) |
 | `signInCardWidth` / `signInCardMinHeight` | 540 / 480 | sign-in card |
 | `settingsWidth` / `settingsHeight` | 880 / 600 | the Settings dialog |
-| `dialogMargin` | 24 | the smallest gap between a dialog and the window edge; 12 below 740 (`dialogMarginNarrow`, §2.16) |
+| `dialogMargin` | 24 | the smallest gap between a dialog and the window edge |
+| `dialogMarginNarrow` | 12 | the same in a window below 740 (§3.44), a toast's too |
 | `dialogHeaderHeight` | 52 | dialog header |
 | `settingsNavWidth` | 200 | Settings navigation |
 | `menuWidth` | 230 | menus (the account menu as drawn; longer labels may widen a menu, never narrow it) |
@@ -384,7 +385,7 @@ new pill height gets its own token here, rather than computing it in QML.
 | `readingPaneMin` | 420 | the reading pane takes the rest |
 | `folderPaneAutoHide` | 1044 | below this window width (`folderPaneWidth` + `listPaneWidth` + `readingPaneMin`) the folder pane hides itself |
 | `windowWidth` / `windowHeight` | 1280 / 800 | main window at first start; as every window, no larger than the screen has room for beside the taskbar, even where that is less than its smallest size (a small screen, a high scaling) |
-| `windowMinWidth` / `windowMinHeight` | 800 / 560 | what `Theme` has until one pane at a time (§3.44) is built. The approved smallest width is **500**: the two change together, here and in `Theme` |
+| `windowMinWidth` / `windowMinHeight` | 500 / 560 | the smallest main window; below 740 there is one pane at a time (§3.44) |
 | `composeWidth` / `composeHeight` | 1000 / 760 | writing window, when opened |
 | `composeMinWidth` / `composeMinHeight` | 640 / 480 | |
 | `splitterLine` | 1 | visible splitter (a `border` line) |
@@ -813,10 +814,6 @@ The ghost of a dragged event is exempt. `tst_Calendar.qml` measures all of these
 | `captionClose` / `captionCloseOn` | `#c42b1c` / `#ffffff` | Close under the pointer on Windows, in both themes |
 | `macButtonsInset` | 16 | from the window's left edge to the Mac's own buttons |
 | `contrastFrame` / `contrastFocusGap` | 2 / 2 | frames and the focus in a contrast theme |
-
-| New token | Value | |
-| --- | --- | --- |
-| `dialogMarginNarrow` | 12 | the gap between a dialog and the window edge then |
 
 **Controls that are new**, all of approved parts and colours:
 - **A numbered step**: `stepMark`, 10 px, then what to do (14 `text`; what has to be typed or pressed there in 600), under it a line 12 `muted`, and at the right **Open**
@@ -3643,8 +3640,9 @@ The smallest main window is **500** wide (560 high as before). Under `onePaneBel
 - **The list** fills the window. The folder list opens over it from its button and closes after a choice or `Esc`.
 - **A message** opens over the whole width with a click or `Enter`. Its toolbar begins with a 32 px back arrow ("Back to Inbox") and the folder's name
   (13 `textSoft`), a separator, then Reply, Reply all and Forward as icons and the other buttons. The arrow, `Esc` and `Alt+Left` go back to the same
-  row, which has the focus.
-- **The status bar** is short: "Inbox · 7 unread" with the list, "1 of 214" with a message.
+  row, which has the focus. Where large text leaves room for a letter of the folder's name only, the arrow stands alone.
+- **The status bar** is short: "Inbox · 7 unread" with the list, "1 of 214" with a message. The results of a search keep their own
+  sentence; "Esc goes back to Inbox" isn't said while one of them is open, for `Esc` goes back to the results then.
 - When the window gets wider the panes come back, with the message that was open beside the list; the reading pane only when it isn't hidden (§3.1),
   otherwise the message stays open in the list's place.
 
@@ -4299,8 +4297,8 @@ The screens of 2026-12-23. The drawn words are quoted in §3.27 to §3.48 and in
 
 ---
 
-**Text that is too long** (approved without a drawing, 2026-12-24), in a quote, the copy of a draft, automatic replies and what is
-pasted: "This text is too long to show in full here, so a part of it is missing."
+**Text that is too long** (approved without a drawing, 2026-12-24), in a quote, the copy of a draft, automatic replies, signatures and
+what is pasted: "This text is too long to show in full here, so a part of it is missing."
 
 ## 7. Decisions
 

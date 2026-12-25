@@ -464,6 +464,21 @@ TestCase {
         return item.mapToItem(testCase, 0, 0, item.width, item.height)
     }
 
+    // The window's edges are 12 px away where there is one pane at a time (§3.44), and its words wrap.
+    function test_a_narrow_window() {
+        const window = testCase.Window.window
+        const toast = makeToast({ message: "Moved “Quarterly plan for the northern offices” to Projects / Northern offices / Plans",
+                                  actionText: "Undo", undoable: true })
+        window.width = 500
+        tryVerify(() => toast.parent.width === 500)
+        toast.open()
+        tryVerify(() => toast.opened)
+        verify(toast.x >= Theme.dialogMarginNarrow && toast.x + toast.width <= 500 - Theme.dialogMarginNarrow)
+        const button = toast.dismissButton
+        verify(button.mapToItem(toast.contentItem, button.width, 0).x <= toast.availableWidth)
+        window.width = 1000
+    }
+
     function test_what_has_the_focus_is_never_under_it_data() {
         return [{ tag: "usual", width: 1000, height: 600, scale: 1 },
                 { tag: "small", width: 560, height: 420, scale: 1 },

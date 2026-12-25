@@ -48,7 +48,7 @@ impl Now {
         }
     }
 
-    fn after(self, wait: Duration) -> Self {
+    pub(crate) fn after(self, wait: Duration) -> Self {
         let millis = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
         Self {
             at: self.at + wait,

@@ -343,7 +343,20 @@ enum Pressed {
 impl Pressed {
     fn is_same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Save { form: one, .. }, Self::Save { form: other, .. }) => one == other,
+            (
+                Self::Save { form, typed, open },
+                Self::Save {
+                    form: wanted,
+                    typed: now_typed,
+                    open: now_open,
+                },
+            ) => {
+                // A text that did not go along is not there by it, whatever the page showed.
+                form == wanted
+                    && (2..4).all(|text| {
+                        typed[text] || open[text] || !(now_typed[text] || now_open[text])
+                    })
+            }
             _ => self == other,
         }
     }
@@ -993,6 +1006,25 @@ fn discard_ends_a_save_that_waits() {
     world.act(ends(Way::Made));
     assert!(world.on_its_way.is_none());
     assert_eq!(at_the_server(&world.server)[2], text(1));
+}
+
+#[test]
+fn a_text_put_back_over_what_another_device_wrote_is_sent() {
+    let mut world = run([
+        Act::Save,
+        Act::Write(ON),
+        Act::Other(text(1)),
+        ends(Way::Made),
+        // The page shows the other device's text by now; the one before it is typed again.
+        Act::Write(text(0)),
+    ]);
+    world.act(ends(Way::Made));
+    assert!(
+        world.on_its_way.is_some(),
+        "it goes out after the one before"
+    );
+    world.act(ends(Way::Made));
+    assert_eq!(at_the_server(&world.server)[2], text(0));
 }
 
 #[test]

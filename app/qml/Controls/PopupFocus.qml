@@ -14,6 +14,8 @@ QtObject {
     property Item returnFocusTo: null
     property int reason: Qt.PopupFocusReason
     property bool leaving: false
+    // One step back inside the popup, before `Esc` closes it: returns whether there was one.
+    property var stepBack: null
     // It is open and has the keys: the shortcuts of the window wait.
     readonly property bool engaged: popup.visible && !leaving
 
@@ -173,6 +175,10 @@ QtObject {
         target: keeper.item?.Keys ?? null
 
         function onEscapePressed(event) {
+            if (!keeper.leaving && keeper.stepBack?.()) {
+                event.accepted = true
+                return
+            }
             const closes = !keeper.leaving && (keeper.popup.closePolicy & T.Popup.CloseOnEscape)
             event.accepted = closes
             if (closes)

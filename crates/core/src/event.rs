@@ -9,6 +9,7 @@ use crate::accounts::{
 };
 use crate::agenda::AgendaEvent;
 use crate::app::AppEvent;
+use crate::calendar::CalendarEvent;
 use crate::chooser::Chosen;
 use crate::keys::KeysEvent;
 use crate::mail::MailEvent;
@@ -99,6 +100,8 @@ pub enum Event {
     Reading(ReadingEvent),
     /// Something about the agenda, the next-meeting card or a meeting's details.
     Agenda(AgendaEvent),
+    /// What the calendar's open view shows.
+    Calendar(CalendarEvent),
     /// The application itself: how it starts, mail links, the first days.
     App(AppEvent),
     /// The room mail takes on this computer.
@@ -142,6 +145,7 @@ impl Event {
             Self::Mail(event) => event.kind(),
             Self::Reading(event) => event.kind(),
             Self::Agenda(event) => event.kind(),
+            Self::Calendar(event) => event.kind(),
             Self::App(event) => event.kind(),
             Self::Storage(event) => event.kind(),
             Self::Replies(event) => event.kind(),

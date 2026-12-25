@@ -59,3 +59,11 @@ harness = false
 [[bench]]
 name = "search"
 harness = false
+
+[[bench]]
+name = "items"
+harness = false
+
+[[bench]]
+name = "people"
+harness = false

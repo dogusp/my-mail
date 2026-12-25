@@ -64,7 +64,8 @@ T.Popup {
     focus: false
     closePolicy: T.Popup.NoAutoClose
 
-    readonly property int roomWidth: parent ? parent.width - 2 * Theme.dialogMargin : Theme.toastMaxWidth
+    readonly property int margin: parent && parent.width < Theme.onePaneBelow ? Theme.dialogMarginNarrow : Theme.dialogMargin
+    readonly property int roomWidth: parent ? parent.width - 2 * margin : Theme.toastMaxWidth
     width: Math.max(Theme.toastMinWidth, Math.min(Theme.toastMaxWidth, roomWidth,
                                                   implicitContentWidth + leftPadding + rightPadding))
     implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset,
@@ -209,7 +210,7 @@ T.Popup {
                 // One line while it fits, otherwise it wraps: it never truncates. In the narrowest toast
                 // it takes what is left over, which keeps the actions at the far edge.
                 width: Math.max(Theme.toastMinWidth - others,
-                                Math.min(implicitWidth, Theme.toastMaxWidth - others))
+                                Math.min(implicitWidth, Math.min(Theme.toastMaxWidth, control.roomWidth) - others))
             }
 
             // The two actions belong together: closer to each other than to the words.

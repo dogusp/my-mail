@@ -5,8 +5,9 @@ import MyMail
 // The modal dialog frame of DESIGN §3.9, shared by every dialog: `pane`, 1 px `borderStrong`,
 // radius 12, `shadowDialog`, on `scrimTint` + `scrim`; a 52 px header with the title
 // (`textHeading`) and a Close button. `preferredWidth` × `preferredHeight` is its size; in a
-// smaller window it shrinks to the window less `dialogMargin` on every side. It sits centred,
-// 10 px above the middle.
+// smaller window it shrinks to the window less `dialogMargin` on every side (`dialogMarginNarrow` where there is one pane at
+// a time, §3.44). It sits centred, 10 px above the middle. Inside a page of it (`backText`) the header has the arrow
+// back and the name of what it leads to; `Esc` and `Alt+Left` go there too.
 //
 // Focus (DESIGN §4.3, §5): it traps `Tab` (the window behind is inert), gives focus to
 // `initialFocusItem` when it opens, closes on `Esc`, and gives focus back to what had it when
@@ -27,6 +28,12 @@ T.Dialog {
     // How it was last closed: from the keyboard (`Esc`) or with the pointer (Close).
     property bool closedFromKeyboard: true
     readonly property alias closeButton: closeButton
+    readonly property alias backButton: backButton
+    // What the arrow in the header goes back to; empty without one.
+    property string backText
+
+    // Back was asked for: with the keyboard, shown with the ring, or with the pointer.
+    signal backRequested(int reason)
 
     function openFromKeyboard() {
         keyboardFocus = true
@@ -51,13 +58,15 @@ T.Dialog {
     spacing: 0
 
     // The room the window leaves it.
-    readonly property int roomWidth: parent ? parent.width - 2 * Theme.dialogMargin : 0
-    readonly property int roomHeight: parent ? parent.height - 2 * Theme.dialogMargin : 0
+    readonly property bool narrow: parent ? parent.width < Theme.onePaneBelow : false
+    readonly property int margin: narrow ? Theme.dialogMarginNarrow : Theme.dialogMargin
+    readonly property int roomWidth: parent ? parent.width - 2 * margin : 0
+    readonly property int roomHeight: parent ? parent.height - 2 * margin : 0
 
     width: Math.min(preferredWidth > 0 ? preferredWidth : implicitWidth, roomWidth)
     height: Math.min(preferredHeight > 0 ? preferredHeight : implicitHeight, roomHeight)
     x: parent ? Math.round((parent.width - width) / 2) : 0
-    y: parent ? Math.max(Theme.dialogMargin,
+    y: parent ? Math.max(margin,
                          Math.round((parent.height - height) / 2) - Theme.space10) : 0
 
     implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
@@ -97,7 +106,25 @@ T.Dialog {
         id: focusKeeper
 
         popup: control
+        stepBack: () => {
+            if (control.backText.length === 0)
+                return false
+            control.backRequested(Qt.TabFocusReason)
+            return true
+        }
         reason: control.closedFromKeyboard && control.keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason
+    }
+
+    Shortcut {
+        sequence: "Alt+Left"
+        enabled: control.engaged && control.backText.length > 0
+        onActivated: control.backRequested(Qt.ShortcutFocusReason)
+    }
+    Shortcut {
+        // The Mac's way back (DESIGN §4.7).
+        sequence: "Ctrl+["
+        enabled: OwnKeys.mac && control.engaged && control.backText.length > 0
+        onActivated: control.backRequested(Qt.ShortcutFocusReason)
     }
 
     header: Rectangle {
@@ -106,16 +133,30 @@ T.Dialog {
                        + Theme.dialogHeaderPaddingRight + closeButton.implicitWidth
         color: Theme.none
 
+        IconButton {
+            id: backButton
+
+            objectName: "dialogBack"
+            anchors.left: parent.left
+            anchors.leftMargin: Theme.space12
+            anchors.verticalCenter: parent.verticalCenter
+            visible: control.backText.length > 0
+            iconName: "chevron-left"
+            text: "Back to " + control.backText
+            shortcut: "Esc"
+            onClicked: control.backRequested(visualFocus ? Qt.TabFocusReason : Qt.OtherFocusReason)
+        }
+
         Label {
             id: heading
 
             objectName: "dialogTitle"
-            anchors.left: parent.left
-            anchors.leftMargin: Theme.dialogHeaderPaddingLeft
+            anchors.left: backButton.visible ? backButton.right : parent.left
+            anchors.leftMargin: backButton.visible ? Theme.space4 : Theme.dialogHeaderPaddingLeft
             anchors.right: closeButton.left
             anchors.verticalCenter: parent.verticalCenter
             textStyle: Label.Heading
-            text: control.title
+            text: control.backText.length > 0 ? control.backText : control.title
             elide: Text.ElideRight
             Accessible.role: Accessible.Heading
         }

@@ -79,6 +79,43 @@ TestCase {
         compare(host.writing.calls.filter(call => call.startsWith("setHtml")).length, 1)
     }
 
+    function test_a_signature_that_is_not_whole_says_so() {
+        const host = make()
+        const bar = part(host.page, "signatureMissing")
+        const box = part(host.page, "signatureBox")
+        const editor = host.page.editor
+        const top = () => editor.mapToItem(box, 0, 0).y
+        const alone = top()
+        const [tall, room] = [box.height, editor.height]
+        verify(!bar.visible)
+        host.writing.textMissing = "This text is too long to show in full here, so a part of it is missing."
+        tryVerify(() => bar.visible && top() > alone)
+        verify(bar.mapToItem(box, 0, bar.height).y <= top(), "over the text, not on it")
+        compare(editor.height, room, "the text keeps its room")
+        compare(bar.Accessible.name, host.writing.textMissing)
+        verify(!editor.readOnly, "it can be changed")
+        // In a narrow dialog the list stands over the editor.
+        host.width = 380
+        tryVerify(() => bar.mapToItem(box, bar.width, 0).x <= box.width && bar.mapToItem(box, 0, bar.height).y <= top())
+        host.width = 640
+        host.writing.textMissing = ""
+        tryVerify(() => top() === alone && box.height === tall, 5000, "it goes back")
+    }
+
+    function test_without_signatures_nothing_is_missing() {
+        const host = make()
+        host.writing.textMissing = "This text is too long to show in full here, so a part of it is missing."
+        host.writing.signatureNames = []
+        tryCompare(part(host.page, "signatureMissing"), "visible", false)
+    }
+
+    function test_pasted_words_that_stand_for_more_are_told() {
+        const host = make()
+        Editor.held = "part"
+        host.page.editor.pasteFrom(false, false)
+        verify(host.writing.calls.includes("pastedInPart"))
+    }
+
     function test_the_menu_of_the_name_does_not_end_naming() {
         const host = make()
         const name = part(host.page, "signatureNameField")
@@ -167,6 +204,65 @@ TestCase {
         host.page.keep()
         verify(writing.calls.some(call => call.startsWith("setHtml")))
         verify(!host.page.editor.dirty)
+    }
+
+    // --- One pane at a time (§3.44): the signatures, then the one that is edited -----------------------------
+
+    function makeNarrow(): var {
+        const host = make()
+        host.width = 420
+        host.page.narrow = true
+        waitForRendering(host)
+        return host
+    }
+
+    function test_narrow_a_list_and_then_the_one_that_is_edited_data() {
+        return [{ tag: "Enter", open: (host, names) => { names.forceActiveFocus(Qt.TabFocusReason); keyClick(Qt.Key_Return) } },
+                { tag: "Space", open: (host, names) => { names.forceActiveFocus(Qt.TabFocusReason); keyClick(Qt.Key_Space) } },
+                { tag: "a click", open: (host, names) => mouseClick(part(host.page, "signatureName0")) }]
+    }
+
+    function test_narrow_a_list_and_then_the_one_that_is_edited(data) {
+        const host = makeNarrow()
+        const names = part(host.page, "signatureNames")
+        verify(names.visible && !part(host.page, "signatureNameField").visible)
+        compare(part(host.page, "signatureName0").height, Theme.controlLg)
+        verify(part(host.page, "signatureChoices").visible)
+        data.open(host, names)
+        tryVerify(() => host.page.editor.activeFocus)
+        verify(host.page.editing && !names.visible)
+        verify(!part(host.page, "signatureChoices").visible, "in the page's place")
+        keyClick("x")
+        verify(host.page.leaveEditor(Qt.TabFocusReason))
+        verify(names.visible && names.activeFocus && !host.page.editing)
+        verify(host.writing.calls.some(call => call.startsWith("setHtml")), "what was written is kept")
+        verify(!host.page.leaveEditor(Qt.TabFocusReason))
+    }
+
+    function test_narrow_adding_and_deleting() {
+        const host = makeNarrow()
+        const names = part(host.page, "signatureNames")
+        mouseClick(part(host.page, "addSignature"))
+        const name = part(host.page, "signatureNameField")
+        tryVerify(() => name.activeFocus)
+        verify(host.page.editing)
+        waitForRendering(host)
+        mouseClick(part(host.page, "deleteSignature"))
+        verify(!host.page.editing && names.activeFocus)
+        compare(host.writing.signatureNames, ["Work", "Short"])
+        // The last one goes: there is only the way to make one.
+        for (const left of [1, 0]) {
+            names.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Return)
+            tryVerify(() => host.page.editing)
+            const remove = part(host.page, "deleteSignature")
+            remove.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Space)
+            compare(host.writing.signatureNames.length, left)
+        }
+        verify(!host.page.editing)
+        verify(part(host.page, "noSignatures").visible)
+        tryVerify(() => part(host.page, "addFirstSignature").activeFocus)
     }
 
     // As in a window of 800 x 560 with the largest text: nothing lies over anything else, or is cut.

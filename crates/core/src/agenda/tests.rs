@@ -1,7 +1,7 @@
 //! The agenda: its pure parts ([`pure`]) and the hub over a real store, with a clock moved by hand
 //! and a fake Microsoft Graph ([`hub`]).
 
-mod hub;
+pub(crate) mod hub;
 mod pure;
 
 use jiff::civil::DateTime;

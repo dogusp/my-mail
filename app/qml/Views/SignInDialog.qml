@@ -65,6 +65,8 @@ Dialog {
         implicitWidth: Theme.signInCardWidth
         implicitHeight: accountCard.implicitHeight
         followed: accountCard
+        steady: accountCard.foot
+        covered: accountCard.foot.covered
         barLasts: true
         contentHeight: Math.max(height, accountCard.implicitHeight)
 
@@ -77,6 +79,8 @@ Dialog {
             adding: dialog.adding
             signIn: dialog.signIn
             framed: false
+            sight: dialog.narrow ? page.contentY + page.height : Infinity
+            corner: Theme.radiusLarge - Theme.borderWidth
             newAccount: dialog.newAccount
         }
     }

@@ -81,6 +81,8 @@ const HANDLED: &[(&str, &str, Key)] = &[
     ("ComposeView", "Ctrl+Shift+C", Own(WRITING)),
     ("ComposeView", "Ctrl+Shift+D", Own(WRITING)),
     ("ComposeWindow", "Ctrl+W", Own(WRITING)),
+    ("Dialog", "Alt+Left", Listed("Alt+Left")),
+    ("Dialog", "Ctrl+[", Own(MAC)),
     ("EventForm", "Alt+S", Own(WRITING)),
     ("EventForm", "Ctrl+Enter", Own(WRITING)),
     ("EventForm", "Ctrl+Return", Own(WRITING)),

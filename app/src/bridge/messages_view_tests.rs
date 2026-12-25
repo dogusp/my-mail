@@ -634,6 +634,7 @@ fn a_folder_opens_with_its_first_rows_and_reads_on_while_scrolling() {
     assert_eq!(face.account, "Work");
     assert_eq!(face.focus, "focused");
     assert_eq!(face.folder_text, "Inbox · 5000 messages");
+    assert_eq!(face.brief_text, "Inbox · 5000 messages");
     assert_eq!(face.counts, "5000 messages");
     assert_eq!(run.rows.len(), 5_000);
     assert_eq!(run.rows.held().len(), FIRST);
@@ -782,6 +783,7 @@ fn filters_and_sorts_say_what_came_of_them() {
     assert_eq!(run.rows.len(), 2);
     assert_eq!(run.said, ["2 conversations"]);
     assert_eq!(run.view.face().folder_text, "Inbox · 10 messages, 2 unread");
+    assert_eq!(run.view.face().brief_text, "Inbox · 2 unread");
     // One is read: it leaves.
     run.world.mail[1].read = true;
     run.tell(changed(&[9]));

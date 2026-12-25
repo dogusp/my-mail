@@ -59,17 +59,22 @@ Item {
         return all
     }
 
+    // Not at once: measuring can lay the text out, and what changes then would have it measured again while it is.
+    function again() {
+        bands.layout += 1
+    }
+
     Connections {
         target: bands.target
 
         function onContentSizeChanged() {
-            bands.layout += 1
+            Qt.callLater(bands.again)
         }
         function onWidthChanged() {
-            bands.layout += 1
+            Qt.callLater(bands.again)
         }
         function onTextChanged() {
-            bands.layout += 1
+            Qt.callLater(bands.again)
         }
     }
 

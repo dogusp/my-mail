@@ -18,8 +18,8 @@ use tokio::task::JoinHandle;
 
 use self::fake::{FakeGraph, FakeTokens, error};
 use super::{
-    AccountFolders, Favourites, Input, ListChange, ListClosed, ListId, ListState, ListUpdate,
-    MailCommand, MailConfig, MailEvent, Mailbox, WindowProblem,
+    AccountFolders, CalendarsAt, Favourites, Input, ListChange, ListClosed, ListId, ListState,
+    ListUpdate, MailCommand, MailConfig, MailEvent, Mailbox, NoCalendars, WindowProblem,
 };
 use crate::accounts::tokens::Mailboxes;
 use crate::event::EventSink;
@@ -30,6 +30,7 @@ use crate::{Event, Events};
 mod fake;
 
 mod acting;
+mod beside;
 mod drafts;
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -39,6 +40,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 struct Tokens {
     source: Arc<FakeTokens>,
     refused: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    /// A server of its own for the calendars; otherwise they are where the mail is.
+    calendars: Option<my_mail_dav::Dav>,
 }
 
 impl AccessTokens for Tokens {
@@ -58,6 +61,16 @@ impl Mailbox for Tokens {
 
     fn refused(&self, claims: Option<String>) {
         self.refused.lock().unwrap().push(claims);
+    }
+
+    fn calendars_at(
+        &self,
+        _: Option<&my_mail_model::DavServer>,
+    ) -> impl Future<Output = Result<CalendarsAt, NoCalendars>> + Send {
+        let own = self.calendars.clone();
+        std::future::ready(Ok(own.map_or(CalendarsAt::Microsoft, |client| {
+            CalendarsAt::Server(Box::new(client))
+        })))
     }
 }
 
@@ -82,7 +95,8 @@ struct Bench {
     fake: FakeGraph,
     store: Store,
     mailboxes: watch::Sender<Mailboxes<Tokens>>,
-    _network: watch::Sender<Connectivity>,
+    network: watch::Sender<Connectivity>,
+    clients: super::clients::Clients<Tokens>,
     inputs: mpsc::UnboundedSender<Input>,
     events: Events,
     hub: JoinHandle<()>,
@@ -109,11 +123,12 @@ impl Bench {
         let mailboxes = watch::Sender::new(boxes);
         let network = watch::Sender::new(Connectivity::Unknown);
         let (tx, rx) = mpsc::unbounded_channel();
+        let clients = super::clients::Clients::new(graph.clone(), store.clone());
         let opened = super::open(
             MailConfig::default()
-                .with_graph(graph.clone())
+                .with_graph(graph)
                 .with_sync(on_demand()),
-            super::clients::Clients::new(graph, store.clone()),
+            clients.clone(),
             super::News::default(),
             store.clone(),
             mailboxes.subscribe(),
@@ -124,7 +139,8 @@ impl Bench {
             fake,
             store,
             mailboxes,
-            _network: network,
+            network,
+            clients,
             inputs: opened.inputs,
             events: Events::new(rx),
             hub: tokio::spawn(opened.run),

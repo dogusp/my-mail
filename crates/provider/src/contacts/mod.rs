@@ -28,7 +28,7 @@ use my_mail_model::{
     AccountKind, ContactAbilities, ContactCall, ContactCard, ContactEmail, ContactField,
     ContactLabel, ContactMore, ContactNews, ContactOutcome, ContactPlaceRecord, ContactSaved,
     ContactWish, ContactWork, DirectoryAnswer, DirectoryPerson, EmailAddress, GroupKey, Kept,
-    RemoteId, Timestamp, stored,
+    RemoteId, Seen, Timestamp, stored,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -104,6 +104,8 @@ pub struct ContactRound {
     /// group that is stored and was named in none of its rounds is gone, **unless** any of them had something
     /// [`Self::unnamed`]. An [`ContactNews::Unreadable`] names what it is about.
     pub is_full: bool,
+    /// Such a reading begins with this round: what an earlier one named that was never through counts for nothing.
+    pub begins: bool,
     /// So many entries did not say whom they are about.
     pub unnamed: usize,
     /// There is more now: ask again at once, with the cursor.
@@ -230,7 +232,7 @@ where
     }
 
     /// Makes a call. `from` is what was kept of the contact as the user saw it, for the works that
-    /// [name one](ContactWork::seen); there is none for the others.
+    /// [name one](ContactWork::seen), or a [`Seen`] when changes of their own were done since; there is none for the others.
     ///
     /// # Errors
     ///
@@ -246,11 +248,56 @@ where
         if call.work.seen().is_some() != from.is_some() {
             return Err(ContactRefusal::Kept.into());
         }
-        match self {
-            Self::Microsoft(client) => client.write(call, from, attempt).await,
-            Self::Google(client) => client.write(call, from, attempt).await,
-            Self::Dav(client) => client.write(call, from).await,
+        let seen: Option<Seen<ContactField>> = from
+            .map(Seen::read)
+            .transpose()
+            .map_err(|_| ContactRefusal::Kept)?;
+        let seen = seen.as_ref();
+        if let Some(seen) = seen
+            && let Some(outcome) = self.ask_about_unseen(call, &seen.unseen).await?
+        {
+            return Ok(outcome);
         }
+        match self {
+            Self::Microsoft(client) => client.write(call, seen, attempt).await,
+            Self::Google(client) => client.write(call, seen, attempt).await,
+            Self::Dav(client) => client.write(call, seen).await,
+        }
+    }
+
+    /// Whether the call would write over, or delete, something the user never saw: then they are asked, and nothing is written.
+    async fn ask_about_unseen(
+        &self,
+        call: &ContactCall,
+        unseen: &[ContactField],
+    ) -> Result<Option<ContactOutcome>, ContactError> {
+        let (id, wish) = match &call.work {
+            ContactWork::Change { id, wish } => (id, Some(wish)),
+            ContactWork::Delete { id } => (id, None),
+            _ => return Ok(None),
+        };
+        let touches = |field: &ContactField| {
+            unseen.contains(field) && wish.is_none_or(|wish| wish.fields().contains(field))
+        };
+        if !ContactField::ALL.iter().any(touches) {
+            return Ok(None);
+        }
+        let ContactNews::Contact(now) = self.contact(&call.place, id).await? else {
+            // It is gone, and the call says so itself.
+            return Ok(None);
+        };
+        let left = wish.map(|wish| wish.beyond(&now.contact.card).fields());
+        let fields = ContactField::ALL.into_iter().filter(touches);
+        let fields: Vec<_> = fields
+            .filter(|field| left.as_ref().is_none_or(|left| left.contains(field)))
+            .collect();
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ContactOutcome::ChangedElsewhere {
+            news: vec![ContactNews::Contact(now)],
+            fields,
+        }))
     }
 
     /// Looks for people of the organisation whose name or address begins with `words`. It is called when the user looks for
@@ -342,6 +389,22 @@ fn in_the_way(
     fields.sort_unstable();
     fields.dedup();
     fields
+}
+
+/// Which of the fields the user wrote can be taken from the contact as it was `now` after it. `one` are fields the server keeps as one
+/// entry: when another of them is different there too, somebody else wrote in it.
+fn told_apart<'a>(
+    own: &'a [ContactField],
+    one: &'a [ContactField],
+    before: &ContactCard,
+    now: &ContactCard,
+) -> impl Iterator<Item = ContactField> + 'a {
+    let different = before.differences(now);
+    let is_mixed = one
+        .iter()
+        .any(|field| different.contains(field) && !own.contains(field));
+    let own = own.iter().copied();
+    own.filter(move |field| !(is_mixed && one.contains(field)))
 }
 
 /// Whether these fields say what they were to say.

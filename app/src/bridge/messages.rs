@@ -620,9 +620,15 @@ impl qobject::Messages {
         // The state last, so that what a view shows for it is there already.
         text!(state, state_changed);
         // While another list is on its way, the counts of the one before stay.
+        let words = |face: &Face| {
+            let face = face.clone();
+            [face.folder_text, face.brief_text, face.position_text]
+        };
+        let now = words(&next);
+        if words(&before) != now && !next.folder_text.is_empty() {
+            hub::status(move |status| status.show_folder(now));
+        }
         if before.folder_text != next.folder_text && !next.folder_text.is_empty() {
-            let text = next.folder_text.clone();
-            hub::status(move |status| status.show_folder(&text));
             let counts = next.counts.clone();
             hub::reading(move |reading| reading.show_folder(counts));
         }

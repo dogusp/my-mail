@@ -16,6 +16,7 @@ use my_mail_core::{
 };
 
 use super::mail_data::MailData;
+use super::part_missing;
 use super::reading_text::{clean, reason};
 use super::reading_view::{Notice, Offer};
 use super::values::Indexes;
@@ -32,6 +33,8 @@ const NEW_NAME: &str = "New signature";
 pub(crate) struct Face {
     pub(crate) signature_names: Vec<String>,
     pub(crate) current: i32,
+    /// What stands above the text when a part of it is missing.
+    pub(crate) text_missing: &'static str,
     pub(crate) account_titles: Vec<String>,
     pub(crate) new_choices: Indexes,
     pub(crate) reply_choices: Indexes,
@@ -67,6 +70,8 @@ pub(crate) struct WritingView {
     /// Those whose name or text could not be written down.
     unsaved_names: HashSet<SignatureId>,
     unsaved_texts: HashSet<SignatureId>,
+    /// Of what was pasted into the text on the page only the words came.
+    pasted_in_part: bool,
     /// The pictures of the signatures, by their names in the texts.
     pictures: Vec<(String, Arc<[u8]>)>,
     requests: u64,
@@ -369,6 +374,7 @@ impl WritingView {
 
     /// The editor reads the text again, and after that gets the pictures in it.
     fn replaced(&mut self) {
+        self.pasted_in_part = false;
         self.effects.push(Effect::Replaced);
         self.show_pictures();
     }
@@ -453,6 +459,16 @@ impl WritingView {
             error: false,
             undoable: true,
         }));
+    }
+
+    /// Of what was pasted into the text only the words came.
+    pub(crate) fn pasted_in_part(&mut self) {
+        self.pasted_in_part = true;
+    }
+
+    /// Whether a part of the text on the page is missing. All of a new one is there.
+    fn is_missing(&self) -> bool {
+        self.pasted_in_part || !self.new_is_chosen() && self.row().is_some_and(|row| row.is_missing)
     }
 
     /// What the editor holds.
@@ -578,6 +594,7 @@ impl WritingView {
             } else {
                 self.at(self.current)
             }),
+            text_missing: part_missing::words(self.is_missing()),
             account_titles: choices.iter().map(|one| title(one.account)).collect(),
             new_choices: Indexes(
                 choices

@@ -14,6 +14,7 @@ Item {
     required property var picker
 
     readonly property bool engaged: menu.engaged || panel.engaged
+    readonly property bool openedFromKeyboard: menu.engaged ? menu.openedFromKeyboard : panel.openedFromKeyboard
     readonly property bool snoozing: picker.kind === "snooze"
     property Item anchorItem: null
 

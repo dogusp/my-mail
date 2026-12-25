@@ -9,13 +9,13 @@
 //! 4. people are invited there, and it is read back once more;
 //! 5. the event here is read again and deleted.
 //!
-//! Until the last step it can all be taken back, and is when the event is not what the user agreed to any more, when it is not
-//! there any more, or when a server refuses. A failure leaves it twice, never missing. The same call, made again, finds each step
-//! that was done.
+//! Until the last step it can all be taken back, and is when the event is not what the user agreed to any more, or when a server
+//! refuses. A failure leaves it twice, never missing. The same call, made again, finds each step that was done.
 //!
-//! **An event that is not there any more was deleted by us or by somebody else**, and no server says by whom. So the last step is
-//! a stage of its own ([`Stage`]), and what is stored for the call says whether it was reached: before that it was somebody else,
-//! what was made goes again, and nobody is invited to it.
+//! **Neither of the two is deleted unless the other was just seen at its server**, whatever is stored for the call says: an older
+//! database can have been put back, and then the move ended long ago. An event that is not there any more was deleted by us or by
+//! somebody else, and no server says by whom: what was made is the last there is then, and stays, though nobody is invited to it
+//! any more. And neither is deleted when what was made is not what my-mail made: somebody works with it, and both stay.
 
 use std::collections::BTreeSet;
 
@@ -23,15 +23,16 @@ use jiff::tz::TimeZone;
 use my_mail_gmail::AccessTokens as GoogleTokens;
 use my_mail_graph::AccessTokens as GraphTokens;
 use my_mail_model::{
-    Answer, AttendeeKind, EventCall, EventField, EventKind, EventNews, EventOutcome, EventRecord,
-    EventSeen, EventWish, EventWork, Invitations, Kept, LostAnswer, MoveCall, MoveMails,
-    MoveOutcome, MovePlan, MoveStart, Moved, OccurrenceKey, RemoteId, Telling, Told, stored,
+    Answer, AttendeeKind, Description, EventCall, EventField, EventKind, EventNews, EventOutcome,
+    EventRecord, EventSeen, EventWish, EventWork, Invitations, Kept, LostAnswer, MoveCall,
+    MoveMails, MoveOutcome, MovePlan, MoveStart, Moved, OccurrenceKey, RemoteId, Repeats, Telling,
+    Told, stored,
 };
 use serde::{Deserialize, Serialize};
 
 use super::copying::{self, Copy, Target};
 use super::error::{CalendarError, Refusal};
-use super::{Attempt, Calendars, FORM, cut};
+use super::{Attempt, Calendars, FORM, cut, times};
 use crate::error::ErrorKind;
 
 /// The name what is agreed to is stored under, and how far a move is.
@@ -91,7 +92,7 @@ enum Stage {
     Made { agreed: Agreed, made: Made },
     /// It is being deleted here: from the second try on it may be gone because of the first.
     Deleting { agreed: Agreed, made: Made },
-    /// Somebody changed or deleted it here first, and what was made is being taken back.
+    /// Somebody changed it here first, or deleted what was made, and that is being taken back.
     TakingBack { agreed: Agreed, made: Made },
 }
 
@@ -561,6 +562,15 @@ enum Copied {
     Stops(MoveOutcome),
 }
 
+/// What is left of what was made, after it was to be taken back.
+enum Left {
+    Nothing,
+    /// The event is not where it was any more: this is the only one.
+    Only(Box<Look>),
+    /// Both are there, as somebody changed what was made. This is how the event is where it was.
+    Both(Vec<EventNews>),
+}
+
 /// A move on its way, by making it there and deleting it here.
 struct Step<'a, M, G> {
     here: &'a Calendars<M, G>,
@@ -635,24 +645,51 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 return Stage::Made { agreed, made }.goes_on();
             }
             Ok(Copied::Stops(outcome)) => Ok(outcome),
+            // Refused before anything was made.
+            Err(error) if made.is_none() && self.attempt == Attempt::First => return Err(error),
             Err(error) if is_final(&error) => Err(error),
             Err(error) => return Err(error),
         };
-        self.leave_nothing(made).await?;
-        end
+        let left = self.leave_nothing(made).await?;
+        self.ended(left, None, end)
+    }
+
+    /// What it comes to when it was to end with `end`, by what is left of what was made.
+    fn ended(
+        &self,
+        left: Left,
+        made: Option<&Made>,
+        end: Result<MoveOutcome, CalendarError>,
+    ) -> Result<MoveOutcome, CalendarError> {
+        let look = match left {
+            Left::Nothing => return end,
+            Left::Both(news) => return Ok(MoveOutcome::ChangedElsewhere(news)),
+            Left::Only(look) => look,
+        };
+        // It is moved, whoever deleted it here.
+        let made = made.cloned().unwrap_or_else(|| Made {
+            kept: look.kept.as_str().to_owned(),
+            told: if look.event.has_people() {
+                ToldThere::Unknown
+            } else {
+                ToldThere::Nobody
+            },
+            is_as_wished: self.is_complete(&look),
+        });
+        let agreed = self.agreed.clone();
+        Stage::Deleting { agreed, made }.goes_on()
     }
 
     /// Takes back what this call made, now or in an earlier try. While that cannot be done the call is not over.
-    async fn leave_nothing(&self, made: Option<Kept>) -> Result<(), CalendarError> {
+    async fn leave_nothing(&self, made: Option<Kept>) -> Result<Left, CalendarError> {
         let taken = async {
-            let made = match (made, self.attempt) {
-                (Some(made), _) => Some(made),
-                (None, Attempt::First) => None,
-                (None, Attempt::Again) => self.there.find_made(&self.creation()).await?,
-            };
-            match made {
-                Some(made) => self.take_back(&made).await,
-                None => Ok(()),
+            if let Some(made) = made {
+                return self.take_back(&made, true).await;
+            }
+            // Also on the first try: the text that was stored can be older than what was made.
+            match self.there.find_made(&self.creation()).await? {
+                Some(made) => self.take_back(&made, false).await,
+                None => Ok(Left::Nothing),
             }
         };
         taken.await.map_err(|error: CalendarError| {
@@ -662,6 +699,55 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 error
             }
         })
+    }
+
+    /// Whether what was made is still that, and nobody else wrote anything in it. What the guests answered counts for nothing. `is_known`: it
+    /// was compared with what was kept of it when it was made; otherwise all there is to compare is what it was made of.
+    fn is_ours(&self, look: &Look, is_known: bool) -> bool {
+        let says = &self.copy.draft.says;
+        let own = self.there.zone();
+        let is_text = |now: &str, wished: Option<&String>| {
+            letters(now) == letters(wished.map_or("", String::as_str))
+        };
+        let is_rule = match (&look.event.kind, says.repeats.flatten()) {
+            (EventKind::Series(Repeats::By(now)), Some(rule)) => *now == rule,
+            (EventKind::Single, None) => true,
+            _ => false,
+        };
+        let is_as_made = is_text(look.event.title.as_str(), says.title.as_ref())
+            && is_text(look.event.place.as_str(), says.place.as_ref())
+            && times::span(&look.event.time, own) == times::span(&self.copy.draft.time, own)
+            && look.off.iter().all(|key| self.copy.off.contains(key))
+            && look.changed.iter().all(|one| self.is_apart(one));
+        if !is_as_made || is_known {
+            return is_as_made && look.is_as_seen;
+        }
+        let words = look.event.description.as_ref();
+        is_rule && plain(words) == plain(says.description.as_ref())
+    }
+
+    /// Whether an occurrence differs as it was made to.
+    fn is_apart(&self, one: &EventRecord) -> bool {
+        let own = self.there.zone();
+        let mut apart = self.copy.apart.iter();
+        apart
+            .find(|(key, _)| one.key() == Some(*key))
+            .is_some_and(|(_, wish)| {
+                let title = wish.title.as_deref();
+                title.is_none_or(|title| letters(title) == letters(one.title.as_str()))
+                    && wish
+                        .time
+                        .as_ref()
+                        .is_none_or(|time| times::span(time, own) == times::span(&one.time, own))
+            })
+    }
+
+    /// Whether all of it is there: what was called off, what differs, and the people.
+    fn is_complete(&self, look: &Look) -> bool {
+        let is_there = |key: &OccurrenceKey| look.changed.iter().any(|one| one.key() == Some(*key));
+        self.copy.off.iter().all(|key| look.off.contains(key))
+            && self.copy.apart.iter().all(|(key, _)| is_there(key))
+            && (self.copy.people.is_empty() || look.event.has_people())
     }
 
     /// `made` is what is there of it, as soon as that is known.
@@ -688,10 +774,10 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
             _ => return Ok(Copied::Stops(MoveOutcome::ChangedElsewhere(look.news))),
         };
         *made = Some(first.clone());
-        self.fill(&first).await
+        self.fill(&first, made).await
     }
 
-    /// Looks once more at both before anything is deleted. As nothing was, an event that is gone was deleted by somebody else.
+    /// Looks once more at both before anything is deleted.
     async fn confirm(&self, made: &Made) -> Result<MoveOutcome, CalendarError> {
         let end = match self.confirmed(made).await {
             Ok(None) => {
@@ -703,38 +789,32 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
             Err(error) if is_final(&error) => Err(error),
             Err(error) => return Err(error),
         };
-        self.leave_nothing(Some(made.kept())).await?;
-        end
+        let left = self.leave_nothing(Some(made.kept())).await?;
+        self.ended(left, Some(made), end)
     }
 
     /// `None` when it can be deleted here.
     async fn confirmed(&self, made: &Made) -> Result<Option<MoveOutcome>, CalendarError> {
         let there = self.there.look(&self.call.to, &made.kept()).await?;
-        Ok(match self.source().await? {
-            Source::Same(_) if there.is_some() => None,
-            Source::Same(now) => Some(MoveOutcome::ChangedElsewhere(now.news)),
-            Source::Other(news) => Some(MoveOutcome::ChangedElsewhere(news)),
-            Source::Gone => Some(MoveOutcome::Gone),
+        Ok(match (self.source().await?, there) {
+            // Gone here, it is moved.
+            (Source::Same(_) | Source::Gone, Some(_)) => None,
+            (Source::Same(now), None) => Some(MoveOutcome::ChangedElsewhere(now.news)),
+            (Source::Other(news), _) => Some(MoveOutcome::ChangedElsewhere(news)),
+            (Source::Gone, None) => Some(MoveOutcome::Gone),
         })
     }
 
     /// Deletes it here, now that all of it is there.
     async fn delete(&self, made: &Made) -> Result<MoveOutcome, CalendarError> {
-        let mut was_asked = self.attempt == Attempt::Again;
-        match self.deleted(made, &mut was_asked).await {
+        match self.deleted(made).await {
             Err(error) if is_final(&error) => {
                 // It may be deleted by now, for all that anybody knows: then what was made is the only one.
-                if was_asked && !self.is_still_here().await {
+                if !self.is_still_here().await {
                     return Err(CalendarError::Unsettled);
                 }
-                self.leave_nothing(Some(made.kept())).await?;
-                Err(error)
-            }
-            // The next try must not take somebody else's deletion for this one, which was not asked for.
-            Err(_) if !was_asked => {
-                let agreed = self.agreed.clone();
-                let made = made.clone();
-                Stage::Made { agreed, made }.goes_on()
+                let left = self.leave_nothing(Some(made.kept())).await?;
+                self.ended(left, Some(made), Err(error))
             }
             outcome => outcome,
         }
@@ -744,11 +824,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         matches!(self.source().await, Ok(Source::Same(_) | Source::Other(_)))
     }
 
-    async fn deleted(
-        &self,
-        made: &Made,
-        was_asked: &mut bool,
-    ) -> Result<MoveOutcome, CalendarError> {
+    async fn deleted(&self, made: &Made) -> Result<MoveOutcome, CalendarError> {
         let there = self.there.look(&self.call.to, &made.kept()).await?;
         // Microsoft and Google delete a series without looking at its single occurrences.
         let source = self.source().await?;
@@ -759,14 +835,16 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
             (None, Source::Same(_) | Source::Other(_)) => return self.taking_back(made),
         };
         let (kept, is_here) = match source {
-            Source::Same(now) => (now.kept, true),
-            Source::Gone if *was_asked => (self.agreed.seen(), false),
-            Source::Gone | Source::Other(_) => return self.taking_back(made),
+            Source::Same(now) if self.is_ours(&there, true) => (now.kept, true),
+            // Somebody works with the new one, which is not what the user agreed to: both stay, and the user is asked.
+            Source::Same(now) => return Ok(MoveOutcome::ChangedElsewhere(now.news)),
+            // By an earlier try, or by somebody else: what was made is the only one.
+            Source::Gone => (self.agreed.seen(), false),
+            Source::Other(_) => return self.taking_back(made),
         };
         let mut here = vec![EventNews::Removed(self.call.event.clone())];
         let mut told_here = Told::Nobody;
         if is_here {
-            *was_asked = true;
             let deletion = self.deletion();
             let deleted = self
                 .here
@@ -820,7 +898,10 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
 
     /// Takes back what was made, and says how the event is where it was.
     async fn undo(&self, made: &Made) -> Result<MoveOutcome, CalendarError> {
-        self.leave_nothing(Some(made.kept())).await?;
+        let left = self.leave_nothing(Some(made.kept())).await?;
+        if !matches!(left, Left::Nothing) {
+            return self.ended(left, Some(made), Err(CalendarError::Unsettled));
+        }
         Ok(match self.source().await? {
             Source::Gone => MoveOutcome::Gone,
             Source::Same(now) => MoveOutcome::ChangedElsewhere(now.news),
@@ -833,9 +914,9 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         look.ok_or(CalendarError::Unsettled)
     }
 
-    /// Makes of the bare event all it is to be.
-    async fn fill(&self, made: &Kept) -> Result<Copied, CalendarError> {
-        let mut look = self.made(made).await?;
+    /// Makes of the bare event all it is to be. `made` is what is there after each step.
+    async fn fill(&self, first: &Kept, made: &mut Option<Kept>) -> Result<Copied, CalendarError> {
+        let mut look = self.made(first).await?;
         let mut is_as_wished = true;
         let mut absent = Vec::new();
         for key in &self.copy.off {
@@ -858,6 +939,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                         absent.push(*key);
                     }
                     follow(&mut look, &saved.news);
+                    *made = Some(look.kept.clone());
                 }
                 // It has no such occurrence at all.
                 EventOutcome::Gone => absent.push(*key),
@@ -872,6 +954,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 EventOutcome::Done(saved) => {
                     is_as_wished &= saved.is_as_wished;
                     follow(&mut look, &saved.news);
+                    *made = Some(look.kept.clone());
                 }
                 // The two count the series in different ways: one of its occurrences would be missing.
                 EventOutcome::Gone => {
@@ -881,6 +964,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
             }
         }
         let look = self.made(&look.kept).await?;
+        *made = Some(look.kept.clone());
         if self.comes_back(&look, &absent) {
             return Ok(self.would_come_back(&look, &absent));
         }
@@ -889,14 +973,15 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
             let told = Told::Nobody;
             return Ok(Copied::Whole { look, told });
         }
-        self.invite(look, is_as_wished, &absent).await
+        self.invite(look, is_as_wished, &absent, made).await
     }
 
     async fn invite(
         &self,
-        look: Look,
+        mut look: Look,
         is_as_wished: bool,
         absent: &[OccurrenceKey],
+        made: &mut Option<Kept>,
     ) -> Result<Copied, CalendarError> {
         // Whoever is invited hears of it, so it is asked now whether it is still to be.
         match self.source().await? {
@@ -922,7 +1007,10 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         else {
             return Err(CalendarError::Unsettled);
         };
+        follow(&mut look, &saved.news);
+        *made = Some(look.kept.clone());
         let look = self.made(&look.kept).await?;
+        *made = Some(look.kept.clone());
         if self.comes_back(&look, absent) {
             return Ok(self.would_come_back(&look, absent));
         }
@@ -956,14 +1044,23 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         Copied::Stops(MoveOutcome::WouldComeBack(self.still_there(look, absent)))
     }
 
-    /// Deletes what was made, whatever it is by now. Whoever was invited to it hears of it.
-    async fn take_back(&self, made: &Kept) -> Result<(), CalendarError> {
-        let mut made = made.clone();
+    /// Deletes what was made, right after the event was seen where it was: without that, what was made is the only one there is. Whoever
+    /// was invited to it hears of it.
+    async fn take_back(&self, made: &Kept, is_known: bool) -> Result<Left, CalendarError> {
         for _ in 0..LOOKS {
-            let Some(look) = self.there.look(&self.call.to, &made).await? else {
+            let Some(look) = self.there.look(&self.call.to, made).await? else {
                 // An earlier try may have come as far as that.
-                return self.tidy_there(&made).await;
+                self.tidy_there(made).await?;
+                return Ok(Left::Nothing);
             };
+            let news = match self.source().await? {
+                Source::Gone => return Ok(Left::Only(Box::new(look))),
+                Source::Same(now) => now.news,
+                Source::Other(news) => news,
+            };
+            if !self.is_ours(&look, is_known) {
+                return Ok(Left::Both(news));
+            }
             let telling = if look.event.has_people() {
                 self.call.telling
             } else {
@@ -976,9 +1073,11 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 },
                 note: String::new(),
             };
-            match self.change_there(work, telling, &look.kept).await? {
-                EventOutcome::ChangedElsewhere(_) => made = look.kept,
-                _ => return self.tidy_there(&look.kept).await,
+            let deleted = self.change_there(work, telling, &look.kept).await?;
+            // Changed in the instant since it was read, it is looked at anew.
+            if !matches!(deleted, EventOutcome::ChangedElsewhere(_)) {
+                self.tidy_there(&look.kept).await?;
+                return Ok(Left::Nothing);
             }
         }
         Err(CalendarError::Unsettled)
@@ -1001,6 +1100,27 @@ fn kept_of(news: &EventNews) -> Option<Kept> {
         }
         _ => None,
     }
+}
+
+/// A text without its spaces, which servers write anew.
+fn letters(text: &str) -> String {
+    text.chars().filter(|one| !one.is_whitespace()).collect()
+}
+
+/// The words about an event without the tags a server puts around them.
+fn plain(words: Option<&Description>) -> String {
+    let text = match words {
+        None => return String::new(),
+        Some(Description::Plain(text)) => return letters(text),
+        Some(Description::Html(text)) => text,
+    };
+    let mut is_tag = false;
+    let shown = text.chars().filter(|letter| {
+        let was_tag = is_tag;
+        is_tag = *letter == '<' || (is_tag && *letter != '>');
+        !was_tag && !is_tag
+    });
+    letters(&shown.collect::<String>())
 }
 
 /// A file is another one after each change, and the next has to be made from that.

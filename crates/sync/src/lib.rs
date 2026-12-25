@@ -15,13 +15,17 @@
 //! - `agenda`: what to do next, when, and what the status is; every decision, no I/O;
 //! - `folders` and `page`: the two kinds of rounds, from the server into the store;
 //! - `begun`: where a mail server's adapter writes down the moves it begins;
-//! - `config` and `status`: the timing, and what the owner is told.
+//! - `config` and `status`: the timing, and what the owner is told;
+//! - `calendars`: the same for the account's calendars, with an engine of their own ([`CalendarEngine`]).
 //!
 //! Nothing here logs a name, an address, a subject or a token.
 
 mod agenda;
+mod at_rest;
 mod begun;
+mod calendars;
 mod config;
+mod contacts;
 mod engine;
 mod folders;
 mod listen;
@@ -30,7 +34,13 @@ mod page;
 mod status;
 
 pub use begun::BegunMoves;
+pub use calendars::{
+    Afterwards, CalendarConfig, CalendarEngine, CalendarNotice, CalendarNotices, CalendarParts,
+    CalendarStatus, Clock, INVITATIONS_UNDECIDED, LOSES_SOMETHING, OtherAccounts, SERVER_MAY_TELL,
+    WHOLE_SERIES, WOULD_TELL,
+};
 pub use config::{Backoff, SyncConfig};
+pub use contacts::{ContactEngine, ContactNotice, ContactNotices, ContactParts};
 pub use engine::{Engine, Notices, Parts};
 pub use status::{
     Activity, Connectivity, FirstLoad, FolderChanges, MessageChanges, Notice, ProblemKind,

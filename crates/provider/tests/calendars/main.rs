@@ -5,6 +5,7 @@
 
 mod asking;
 mod colleagues;
+mod counting;
 mod cutting;
 mod gate;
 #[path = "../../../sync/tests/common/fake.rs"]

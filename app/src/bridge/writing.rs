@@ -42,6 +42,7 @@ pub mod qobject {
         #[qproperty(QStringList, signature_names, READ, NOTIFY)]
         #[qproperty(i32, current, READ, NOTIFY)]
         #[qproperty(QString, html, READ = html, NOTIFY = content_replaced)]
+        #[qproperty(QString, text_missing, READ, NOTIFY)]
         #[qproperty(QStringList, account_titles, READ, NOTIFY)]
         #[qproperty(QList_i32, new_choices, READ, NOTIFY)]
         #[qproperty(QList_i32, reply_choices, READ, NOTIFY)]
@@ -84,6 +85,10 @@ pub mod qobject {
         #[qinvokable]
         fn set_html(self: Pin<&mut Writing>, html: &QString);
 
+        /// Of what was pasted into it only the words came.
+        #[qinvokable]
+        fn pasted_in_part(self: Pin<&mut Writing>);
+
         /// Lets the user choose a picture for it.
         #[qinvokable]
         fn choose_picture(self: Pin<&mut Writing>);
@@ -109,6 +114,7 @@ pub mod qobject {
 pub struct WritingRust {
     signature_names: QStringList,
     current: i32,
+    text_missing: QString,
     account_titles: QStringList,
     new_choices: QList<i32>,
     reply_choices: QList<i32>,
@@ -125,6 +131,7 @@ impl Default for WritingRust {
         Self {
             signature_names: face.signature_names.to_qt(),
             current: face.current,
+            text_missing: face.text_missing.to_qt(),
             account_titles: face.account_titles.to_qt(),
             new_choices: face.new_choices.to_qt(),
             reply_choices: face.reply_choices.to_qt(),
@@ -196,6 +203,7 @@ impl qobject::Writing {
         show_face!(self, next, {
             signature_names => signature_names_changed,
             current => current_changed,
+            text_missing => text_missing_changed,
             account_titles => account_titles_changed,
             new_choices => new_choices_changed,
             reply_choices => reply_choices_changed,
@@ -238,6 +246,10 @@ impl qobject::Writing {
     fn set_html(self: Pin<&mut Self>, html: &QString) {
         let html = html.to_string();
         self.with(|view| view.set_html(html));
+    }
+
+    fn pasted_in_part(self: Pin<&mut Self>) {
+        self.with(WritingView::pasted_in_part);
     }
 
     fn choose_picture(self: Pin<&mut Self>) {

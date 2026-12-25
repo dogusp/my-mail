@@ -60,6 +60,11 @@ TestCase {
         const h = createTemporaryObject(harness, testCase)
         h.dialog.openFromKeyboard()
         tryVerify(() => h.dialog.opened)
+        // Where the pages come first (DESIGN §3.44).
+        if (h.dialog.narrow) {
+            keyClick(Qt.Key_Return)
+            waitForRendering(h.dialog.contentItem)
+        }
         compare(h.replies.calls, ["open"], "the page is read when it opens")
         if (what === "between")
             h.replies.setMode(2)
@@ -71,6 +76,7 @@ TestCase {
 
     function cleanup() {
         Session.reset()
+        testCase.Window.window.width = testCase.width
     }
 
     function find(h: var, name: string): var {
@@ -415,6 +421,29 @@ TestCase {
         verify(!tabs.visible, "one account needs no tabs")
     }
 
+    // Entered while it is still being read there is nothing in it for the keyboard: that waits on the way
+    // back (DESIGN §3.44), and stays there when the page comes.
+    function test_entered_before_it_is_read_data() {
+        return [{ tag: "failed", state: "failed" }, { tag: "form", state: "form" }]
+    }
+    function test_entered_before_it_is_read(data) {
+        testCase.Window.window.width = 500
+        const h = createTemporaryObject(harness, testCase)
+        h.replies.state = "loading"
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        h.replies.accountTitles = ["Work"]
+        h.replies.accountsOn = [false]
+        verify(h.dialog.narrow)
+        keyClick(Qt.Key_Return)
+        verify(h.dialog.backButton.activeFocus)
+        h.replies.state = data.state
+        waitForRendering(h.dialog.contentItem)
+        verify(h.dialog.backButton.activeFocus)
+        keyClick(Qt.Key_Escape)
+        verify(h.dialog.navigation.activeFocus)
+    }
+
     function test_narrow_and_large_data() {
         return [{ tag: "80 %", scale: 0.8, width: 1000 }, { tag: "narrow", scale: 1, width: 560 },
                 { tag: "150 %", scale: 1.5, width: 1000 }, { tag: "200 % narrow", scale: 2, width: 640 }]
@@ -439,6 +468,5 @@ TestCase {
         const save = find(h, "replySave")
         const end = save.mapToItem(page.contentItem, 0, save.height).y
         verify(end <= page.contentHeight, "nothing is cut off: " + end + " of " + page.contentHeight)
-        window.width = testCase.width
     }
 }

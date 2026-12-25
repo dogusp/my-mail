@@ -133,6 +133,15 @@ impl CalendarError {
         }
     }
 
+    /// Whether the server answered about this very call, and not merely was away, busy or closed to the account. Only such an
+    /// answer can, after a few of them, end a change of the user's. One nobody knows the outcome of is judged by what went wrong
+    /// underneath.
+    #[must_use]
+    pub fn is_about_the_call(&self) -> bool {
+        matches!(self, Self::Unsettled)
+            || (!self.is_without_token() && is_about_the_call(self.underlying_kind()))
+    }
+
     /// Whether the keyring stayed locked, so that there was nothing to sign in with. A server of one's own is given its
     /// password beforehand.
     #[must_use]
@@ -143,6 +152,16 @@ impl CalendarError {
             (_, Some(GmailError::Token(token))) => {
                 token.problem() == my_mail_gmail::TokenProblem::KeyringLocked
             }
+            _ => false,
+        }
+    }
+
+    /// Whether no access token could be had, for whatever reason: the account's trouble, and never the call's.
+    #[must_use]
+    pub fn is_without_token(&self) -> bool {
+        match (self, self.google()) {
+            (Self::Graph(error), _) => matches!(error.underlying(), GraphError::Token(_)),
+            (_, Some(error)) => matches!(error, GmailError::Token(_)),
             _ => false,
         }
     }
@@ -174,6 +193,36 @@ impl CalendarError {
             Self::Graph(error) => error.underlying().claims(),
             _ => None,
         }
+    }
+}
+
+/// Whether an error of this kind says something about what was asked for, and not about the server, the way to it or the account.
+pub(crate) const fn is_about_the_call(kind: ErrorKind) -> bool {
+    match kind {
+        ErrorKind::NotFound
+        | ErrorKind::AccessDenied
+        | ErrorKind::QuotaExceeded
+        | ErrorKind::TooLarge
+        | ErrorKind::AlreadyExists
+        | ErrorKind::InvalidRecipients
+        | ErrorKind::Changed
+        | ErrorKind::Unsupported
+        | ErrorKind::Other => true,
+        ErrorKind::SignInAgain
+        | ErrorKind::PermissionMissing
+        | ErrorKind::BlockedByAdmin
+        | ErrorKind::ApiDisabled
+        | ErrorKind::Offline
+        | ErrorKind::NotSecure
+        | ErrorKind::PrivateServer
+        | ErrorKind::Throttled
+        | ErrorKind::ServiceUnavailable
+        | ErrorKind::CursorExpired
+        | ErrorKind::MailboxUnavailable
+        | ErrorKind::OutcomeUnknown
+        | ErrorKind::TooSlow
+        | ErrorKind::SendingLimit
+        | ErrorKind::Cancelled => false,
     }
 }
 
@@ -233,6 +282,24 @@ mod tests {
     }
 
     #[test]
+    fn only_what_is_said_about_the_call_can_end_it() {
+        for (error, is_about_it) in [
+            (DavError::Offline(Network::Timeout), false),
+            (DavError::Busy { retry_after: None }, false),
+            (DavError::Server(500), false),
+            (DavError::SignInRefused, false),
+            (DavError::OutcomeUnknown, false),
+            (DavError::Full, true),
+            (DavError::NotFound, true),
+            (DavError::NoVersion, true),
+            (DavError::NotReadWhole, true),
+        ] {
+            assert_eq!(CalendarError::from(error).is_about_the_call(), is_about_it);
+        }
+        assert!(CalendarError::Unsettled.is_about_the_call());
+    }
+
+    #[test]
     fn a_locked_keyring_is_found_beneath_an_unknown_outcome() {
         use std::sync::Arc;
 
@@ -252,6 +319,8 @@ mod tests {
             assert!(error.is_keyring_locked());
             assert_eq!(error.kind(), ErrorKind::OutcomeUnknown);
             assert_ne!(error.underlying_kind(), ErrorKind::OutcomeUnknown);
+            // However long it stays locked, that ends no change.
+            assert!(error.is_without_token() && !error.is_about_the_call());
         }
         let own = CalendarError::from(DavError::OutcomeUnknown);
         assert!(!own.is_keyring_locked());

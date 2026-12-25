@@ -397,7 +397,8 @@ fn stamps(file: &impl File) -> Vec<String> {
 }
 
 /// Whether both say the same, whenever and by whichever program they were written.
-pub(crate) fn is_same<F: File>(one: &F, other: &F) -> bool {
+#[must_use]
+pub fn is_same<F: File>(one: &F, other: &F) -> bool {
     lines(one) == lines(other)
 }
 

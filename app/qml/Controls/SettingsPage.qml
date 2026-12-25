@@ -12,6 +12,8 @@ ScrollPage {
 
     property string title
     property string backText
+    // The header has the way back instead (one pane at a time, §3.44).
+    property bool backAbove: false
     property alias titleSide: titleSlot.data
     default property alias content: rows.data
     property alias spacing: rows.spacing
@@ -82,7 +84,7 @@ ScrollPage {
             id: back
 
             objectName: "settingsBack"
-            visible: page.backText.length > 0
+            visible: page.backText.length > 0 && !page.backAbove
             x: -leftPadding
             topInset: 0
             tone: TextButton.Muted

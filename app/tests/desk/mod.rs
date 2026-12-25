@@ -56,6 +56,7 @@ use zbus::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Variant};
 pub(crate) mod fake;
 mod log;
 pub(crate) mod microsoft;
+mod picture;
 pub(crate) mod pointer;
 mod wayland;
 
@@ -365,17 +366,20 @@ fn own_number() -> u32 {
     100 + (std::process::id().wrapping_mul(16).wrapping_add(made)) % 59_000
 }
 
+/// Of a screen: how wide and how high.
+pub(crate) type Size = (u32, u32);
+
 impl Display {
     /// `Xvfb`, else `KWin`'s virtual output with `Xwayland`; `None` when neither runs here.
     /// With `MY_MAIL_DESK=wayland` there is no X server: the app is a client of `KWin` itself.
-    pub(crate) fn start(folder: &Path, bus: &str) -> Option<Self> {
+    pub(crate) fn start(folder: &Path, bus: &str, size: Size) -> Option<Self> {
         if std::env::var_os("MY_MAIL_DESK").is_some_and(|desk| desk == "wayland") {
-            return Some(Self::wayland(folder, bus));
+            return Some(Self::wayland(folder, bus, size));
         }
-        Self::xvfb().or_else(|| Self::kwin(folder, bus))
+        Self::xvfb(size).or_else(|| Self::kwin(folder, bus, size))
     }
 
-    pub(crate) fn xvfb() -> Option<Self> {
+    pub(crate) fn xvfb((width, height): Size) -> Option<Self> {
         let mut server = guarded("Xvfb")
             .arg(format!(":{}", own_number()))
             .args([
@@ -383,7 +387,7 @@ impl Display {
                 "1",
                 "-screen",
                 "0",
-                "1280x800x24",
+                &format!("{width}x{height}x24"),
                 "-nolisten",
                 "tcp",
                 // Without it Xvfb resets whenever its last client leaves, and a connection being
@@ -413,17 +417,20 @@ impl Display {
 
     /// A rootful `Xwayland` in `KWin`'s virtual output. Not `KWin`'s own rootless `Xwayland`: that one
     /// hands XTEST to the compositor through libei, which a test cannot authorise.
-    pub(crate) fn kwin(folder: &Path, bus: &str) -> Option<Self> {
+    pub(crate) fn kwin(folder: &Path, bus: &str, size: Size) -> Option<Self> {
         let session = folder.join("session.sh");
         let said = folder.join("display");
+        let (width, height) = size;
         std::fs::write(
             &session,
-            "#!/bin/sh\nXwayland \":$2\" -geometry 1280x800 -nolisten tcp -displayfd 3 3> \"$1.part\" &\n\
-             while [ ! -s \"$1.part\" ]; do sleep 0.05; done\nmv \"$1.part\" \"$1\"\nwait\n",
+            format!(
+                "#!/bin/sh\nXwayland \":$2\" -geometry {width}x{height} -nolisten tcp -displayfd 3 3> \"$1.part\" &\n\
+             while [ ! -s \"$1.part\" ]; do sleep 0.05; done\nmv \"$1.part\" \"$1\"\nwait\n"
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let server = Self::compositor(folder, bus)
+        let server = Self::compositor(folder, bus, size)
             .arg("--exit-with-session")
             .arg(format!(
                 "{} {} {}",
@@ -456,11 +463,12 @@ impl Display {
 
 impl Display {
     /// `KWin` with a virtual output, on the desk's bus and in its folders.
-    fn compositor(folder: &Path, bus: &str) -> Command {
+    fn compositor(folder: &Path, bus: &str, (width, height): Size) -> Command {
         let mut compositor = guarded("kwin_wayland");
         compositor
             .args(["--virtual", "--no-lockscreen"])
-            .args(["--width", "1280", "--height", "800"])
+            .args(["--width", &width.to_string()])
+            .args(["--height", &height.to_string()])
             .args(["--socket", WAYLAND_SOCKET])
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
@@ -477,11 +485,12 @@ impl Display {
     }
 
     /// `KWin` alone, which takes the test's keys ([`wayland::Keyboard`]).
-    fn wayland(folder: &Path, bus: &str) -> Self {
+    fn wayland(folder: &Path, bus: &str, size: Size) -> Self {
         wayland::prepare(&folder.join("config"), &folder.join("data"));
-        let mut server = Self::compositor(folder, bus)
+        let mut server = Self::compositor(folder, bus, size)
             .env("XKB_DEFAULT_LAYOUT", "us")
             .env("KWIN_WAYLAND_NO_PERMISSION_CHECKS", "1")
+            .env("KWIN_SCREENSHOT_NO_PERMISSION_CHECKS", "1")
             .spawn()
             .unwrap();
         let socket = folder.join("run").join(WAYLAND_SOCKET);
@@ -566,6 +575,11 @@ fn start_bus(folder: &Path) -> (Child, String) {
 impl Desk {
     /// A desk, or `None` (the test is skipped) when there is no X server to be had outside CI.
     pub(crate) fn new() -> Option<Self> {
+        Self::with_screen((1280, 800))
+    }
+
+    /// The same with a screen of this size: the main window opens no larger than it.
+    pub(crate) fn with_screen(size: Size) -> Option<Self> {
         let turn = ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -576,7 +590,7 @@ impl Desk {
         std::fs::set_permissions(folder.join("run"), std::fs::Permissions::from_mode(0o700))
             .unwrap();
         let (mut bus, address) = start_bus(&folder);
-        let Some(display) = Display::start(&folder, &address) else {
+        let Some(display) = Display::start(&folder, &address, size) else {
             stop(&mut bus);
             let _ = std::fs::remove_dir_all(&folder);
             assert!(
@@ -717,7 +731,7 @@ impl Desk {
     }
 
     /// Keeps the app from writing to its database until what this gives is dropped, as a full disk does: it
-    /// holds the lock of whoever writes (byte 120 of the file `-shm`, "WAL-mode File Format" of `SQLite`).
+    /// holds the lock of whoever writes (byte 120 of the file `mail.db-shm`, "WAL-mode File Format" of `SQLite`).
     #[allow(unsafe_code)]
     fn lock_the_store(&self) -> File {
         let mut folders = vec![self.folder.join("data"), self.folder.join("state")];
@@ -727,7 +741,7 @@ impl Desk {
                 let path = entry.path();
                 if path.is_dir() {
                     folders.push(path);
-                } else if path.to_string_lossy().ends_with("-shm") {
+                } else if path.ends_with("mail.db-shm") {
                     found = Some(path);
                 }
             }
@@ -1243,6 +1257,16 @@ impl XKeys {
             .reply()
             .unwrap()
             .data
+    }
+
+    /// Makes the window this wide, as its user does at its edge.
+    pub(crate) fn resize(&self, width: u32) {
+        let size = xproto::ConfigureWindowAux::new().width(width);
+        self.connection
+            .configure_window(self.window, &size)
+            .unwrap()
+            .check()
+            .unwrap();
     }
 
     /// What the window tells the window manager under this name, as it is sent; empty for nothing.

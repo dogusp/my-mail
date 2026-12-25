@@ -19,7 +19,7 @@ mod map;
 mod view;
 
 use my_mail_model::AccountId;
-use my_mail_store::Store;
+use my_mail_store::{CalendarEntry, KeptAgenda, Store};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -31,6 +31,7 @@ pub use view::{
 };
 
 use self::clock::Clock;
+pub(crate) use self::days::JOIN_EARLY;
 use crate::accounts::tokens::Mailboxes;
 use crate::driver::Work;
 use crate::event::EventSink;
@@ -73,6 +74,22 @@ pub(crate) struct Parts<M, D, C> {
     pub(crate) events: EventSink,
 }
 
+/// What was kept of the calendars before they were read as a whole: an event with its account and where it is.
+pub(crate) struct KeptEvent {
+    pub(crate) id: EventKey,
+    pub(crate) place: Place,
+    pub(crate) entry: CalendarEntry,
+}
+
+/// The events of `kept` that are shown, for the calendar's views until the calendars themselves are here.
+pub(crate) fn kept_events(kept: &[KeptAgenda]) -> impl Iterator<Item = KeptEvent> {
+    days::items(kept).into_iter().map(|item| KeptEvent {
+        place: item.place(),
+        id: item.id,
+        entry: item.entry,
+    })
+}
+
 /// Makes the hub.
 pub(crate) fn open<M: Mailbox, D: Desktop, C: Clock>(parts: Parts<M, D, C>) -> Opened {
     let (inputs, receiver) = mpsc::unbounded_channel();
@@ -111,4 +128,4 @@ pub(crate) fn answer_without_mail(command: &AgendaCommand, events: &EventSink) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

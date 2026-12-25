@@ -12,7 +12,7 @@ use super::desk::{Button, Desk, Note, Reaction};
 use super::text::{self, News, Text};
 use super::view::{Activation, NotifyCommand, NotifyEvent};
 use super::{Input, Parts};
-use crate::{Event, NotificationContent, agenda};
+use crate::{Event, NotificationContent, agenda, calendar};
 
 /// The most notifications of new mail kept in mind. Beyond it the oldest stay on the desktop until
 /// the user takes them away.
@@ -102,6 +102,9 @@ impl Hub {
                 if active && let Some(agenda) = &self.parts.agenda {
                     let _ = agenda.send(agenda::Input::Looked);
                 }
+                if active && let Some(calendar) = &self.parts.calendar {
+                    let _ = calendar.send(calendar::Input::Looked);
+                }
             }
             NotifyCommand::Unsent { count } => {
                 let grew = count > self.unsent;
@@ -148,6 +151,9 @@ impl Hub {
         }
         if meeting && let Some(agenda) = &self.parts.agenda {
             let _ = agenda.send(agenda::Input::Changed(account));
+        }
+        if meeting && let Some(calendar) = &self.parts.calendar {
+            let _ = calendar.send(calendar::Input::MeetingMail(account));
         }
     }
 

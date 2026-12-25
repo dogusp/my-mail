@@ -15,6 +15,8 @@ use crate::world::Mishap;
 struct State {
     passed: usize,
     fails: Option<(usize, Mishap)>,
+    /// No request arrives after the one that fails.
+    is_cut: bool,
     /// Requests from this one on wait.
     closed_from: Option<usize>,
 }
@@ -65,6 +67,13 @@ impl Gate {
     pub(crate) fn fail(&self, after: usize, mishap: Mishap) {
         let mut state = self.state();
         state.fails = Some((state.passed + after, mishap));
+        state.is_cut = false;
+    }
+
+    /// The same, and no later one arrives until it recovers.
+    pub(crate) fn cut(&self, after: usize, mishap: Mishap) {
+        self.fail(after, mishap);
+        self.state().is_cut = true;
     }
 
     /// Every request from this one on, counted from the first ever, waits until this is said anew.
@@ -117,10 +126,12 @@ impl Gate {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let mishap = {
-            self.state()
-                .fails
-                .filter(|(which, _)| *which == number)
-                .map(|(_, mishap)| mishap)
+            let state = self.state();
+            match state.fails {
+                Some((which, mishap)) if which == number => Some(mishap),
+                Some((which, _)) if state.is_cut && which < number => Some(Mishap::Refused),
+                _ => None,
+            }
         };
         if matches!(mishap, Some(Mishap::Refused)) {
             return Ok(false);

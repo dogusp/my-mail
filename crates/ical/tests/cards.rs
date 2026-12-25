@@ -634,3 +634,25 @@ fn nothing_private_is_in_the_debug_output() {
         }
     }
 }
+
+/// What a change of the user's own wrote is taken from the server's answer, with its label; nothing else of the answer is.
+#[test]
+fn only_what_is_named_is_taken_from_another_card() {
+    let read = |lines: &str| card(&format!("VERSION:3.0\nUID:1\n{lines}"));
+    let mut seen = read(
+        "FN:Ann Lee\nitem1.TEL:+49 1\nitem1.X-ABLabel:Boat\nNOTE:mine\nitem2.EMAIL:a@example.com\nitem2.X-ABLabel:Old",
+    );
+    let answer = read(
+        "FN:Ann Fox\nNOTE:theirs\nitem1.TEL:+49 2\nitem1.X-ABLabel:Lake\nitem3.TEL:+49 3\nEMAIL:b@example.com",
+    );
+    seen.take_over(&["TEL"], &answer);
+    let expected = read(
+        "FN:Ann Lee\nitem1.TEL:+49 2\nitem1.X-ABLabel:Lake\nitem3.TEL:+49 3\nNOTE:mine\nitem2.EMAIL:a@example.com\nitem2.X-ABLabel:Old",
+    );
+    assert_eq!(seen.to_text(), expected.to_text());
+    // What the answer has not is gone, and what was not here comes to the end.
+    seen.take_over(&["NOTE", "NICKNAME"], &read("FN:X\nNICKNAME:Annie"));
+    let text = seen.to_text();
+    assert!(!text.contains("NOTE"));
+    assert!(text.contains("NICKNAME:Annie") && text.contains("FN:Ann Lee"));
+}

@@ -12,6 +12,12 @@ FocusScope {
     // Back leads to the address, not out of the card.
     property bool newAccount: true
     readonly property bool atMicrosoft: signIn.state !== "first-start"
+    // One pane at a time (§3.44): narrower margins, and at the first start no frame.
+    readonly property bool narrow: Window.window !== null && Window.width < Theme.onePaneBelow
+    // How far down the card is seen: its buttons stay above that. And the corners they lie in there.
+    property real sight: Infinity
+    property real corner: 0
+    readonly property CardFoot foot: atMicrosoft ? signInPart.foot : addingPart.foot
     readonly property alias addingCard: addingPart
     readonly property alias signInCard: signInPart
 
@@ -45,6 +51,9 @@ FocusScope {
         focus: visible
         adding: card.adding
         framed: card.framed
+        narrow: card.narrow
+        sight: card.sight
+        corner: card.corner
     }
 
     SignInCard {
@@ -55,5 +64,8 @@ FocusScope {
         focus: visible
         signIn: card.signIn
         framed: card.framed
+        narrow: card.narrow
+        sight: card.sight
+        corner: card.corner
     }
 }

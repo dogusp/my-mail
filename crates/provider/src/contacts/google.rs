@@ -17,7 +17,7 @@ use my_mail_model::{
     ContactAbilities, ContactCall, ContactCard, ContactDay, ContactField, ContactGroups,
     ContactLabel, ContactMore, ContactNews, ContactOutcome, ContactPhone, ContactPlaceRecord,
     ContactRecord, ContactRights, ContactSaved, ContactWish, ContactWork, DirectoryAnswer,
-    GroupKey, GroupRecord, Kept, Member, NewItemKey, PersonName, RemoteId, StoredContact,
+    GroupKey, GroupRecord, Kept, Member, NewItemKey, PersonName, RemoteId, Seen, StoredContact,
     Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -272,6 +272,25 @@ fn read_kept(kept: &Kept, id: &RemoteId) -> Result<Record, ContactRefusal> {
         .ok_or(ContactRefusal::Kept)
 }
 
+/// The contact as the user saw it, with what they wrote themselves since.
+fn read_seen(seen: &Seen<ContactField>, id: &RemoteId) -> Result<Record, ContactRefusal> {
+    let mut record = read_kept(&seen.first, id)?;
+    for own in &seen.own {
+        let answer = read_kept(&own.answer, id)?;
+        let apart = super::told_apart(
+            &own.fields,
+            fields_of(Field::Work),
+            &card(&record.card),
+            &card(&answer.card),
+        );
+        let ours: Vec<_> = apart.collect();
+        let is_ours = |field: &Field| fields_of(*field).iter().any(|field| ours.contains(field));
+        let fields: Vec<_> = Field::ALL.into_iter().filter(is_ours).collect();
+        record.take_over(&fields, &answer);
+    }
+    Ok(record)
+}
+
 /// How long it is until a contact that was made at `last` would be seen for certain.
 fn left_of_lag(last: Timestamp, now: Timestamp) -> Duration {
     let since = now.unix_millis().saturating_sub(last.unix_millis());
@@ -339,6 +358,7 @@ impl<G: AccessTokens> Google<G> {
                 token: round.cursor.as_str().to_owned(),
             })?,
             is_full: round.is_full,
+            begins: round.is_full,
             unnamed: round.unnamed + unnamed,
             has_more: false,
             stuck: Vec::new(),
@@ -357,10 +377,10 @@ impl<G: AccessTokens> Google<G> {
     pub(super) async fn write(
         &self,
         call: &ContactCall,
-        from: Option<&Kept>,
+        from: Option<&Seen<ContactField>>,
         attempt: Attempt,
     ) -> Result<ContactOutcome, ContactError> {
-        let kept = |id| read_kept(from.ok_or(ContactRefusal::Kept)?, id);
+        let kept = |id| read_seen(from.ok_or(ContactRefusal::Kept)?, id);
         match &call.work {
             ContactWork::Create { key, card, groups } => {
                 self.create(key, card, groups, attempt).await

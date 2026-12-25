@@ -183,6 +183,7 @@ impl<M: AccessTokens> Microsoft<M> {
             news,
             cursor: Cursor::write(&"busy times")?,
             is_full: true,
+            begins: true,
             has_more: false,
             stuck: Vec::new(),
         })

@@ -14,12 +14,15 @@ FocusScope {
     id: pane
 
     required property var details
+    // In the agenda's place: what the arrow back says; empty where the agenda stands beside it.
+    property string backText
 
     readonly property bool shown: details.state === "event"
 
     // Both buttons of the bar fit beside each other with their words; measured apart from them, as a
     // hidden button has another width.
-    readonly property bool roomy: width >= mailWords.advanceWidth + browserWords.advanceWidth
+    readonly property bool roomy: width - (backText.length > 0 ? 2 * Theme.control + place.implicitWidth : 0)
+                                  >= mailWords.advanceWidth + browserWords.advanceWidth
                                            + 2 * (Theme.icon + Theme.space6 + 2 * Theme.space10)
                                            + 2 * Theme.space12 + Theme.space8
 
@@ -99,16 +102,31 @@ FocusScope {
         id: toolbar
 
         objectName: "agendaToolbar"
-        visible: pane.shown
+        visible: pane.shown || pane.backText.length > 0
         anchors.left: parent.left
         anchors.right: parent.right
         name: "Meeting"
+
+        IconButton {
+            objectName: "meetingBack"
+            visible: pane.backText.length > 0
+            iconName: "chevron-left"
+            text: pane.backText
+            shortcut: "Esc"
+            onClicked: pane.backRequested()
+        }
+        ToolbarPlace {
+            id: place
+
+            text: pane.backText.length > 0 ? "Agenda" : ""
+            room: toolbar.width
+        }
 
         ToolbarButton {
             id: mailEveryone
 
             objectName: "mailEveryone"
-            visible: pane.details.canMailEveryone
+            visible: pane.shown && pane.details.canMailEveryone
             iconName: "mail"
             text: "Mail everyone"
             onClicked: pane.details.mailEveryone()
@@ -117,14 +135,14 @@ FocusScope {
         trailing: [
             ToolbarButton {
                 objectName: "openInBrowser"
-                visible: pane.details.canOpenInBrowser && pane.roomy
+                visible: pane.shown && pane.details.canOpenInBrowser && pane.roomy
                 iconName: "open-window"
                 text: "Open in Outlook on the web"
                 onClicked: pane.details.openInBrowser()
             },
             IconButton {
                 objectName: "openInBrowserIcon"
-                visible: pane.details.canOpenInBrowser && !pane.roomy
+                visible: pane.shown && pane.details.canOpenInBrowser && !pane.roomy
                 iconName: "open-window"
                 text: "Open in Outlook on the web"
                 onClicked: pane.details.openInBrowser()
@@ -133,7 +151,7 @@ FocusScope {
     }
 
     Rectangle {
-        visible: pane.shown
+        visible: toolbar.visible
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: toolbar.bottom

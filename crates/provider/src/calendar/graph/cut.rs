@@ -54,6 +54,8 @@ struct Look {
     called_off: Vec<Day>,
     /// What differs from the cut on, by its ids.
     later: Vec<EventNews>,
+    /// And as they are.
+    differing: Vec<EventNews>,
 }
 
 enum Looked {
@@ -118,6 +120,23 @@ fn overlay(draft: &mut EventDraft, wished: &EventChanges) {
     set(&mut draft.sensitivity, wished.sensitivity.as_ref());
     set(&mut draft.categories, wished.categories.as_ref());
     set(&mut draft.reminder, wished.reminder.as_ref());
+}
+
+/// Whether the new series is still what was made, and nobody else wrote anything in it. Its people may still have to be invited.
+fn is_ours(made: &EventDraft, now: &Record) -> bool {
+    let changes = EventChanges {
+        subject: Some(made.subject.clone()),
+        body: made.body.clone(),
+        time: Some(made.time.clone()),
+        rule: Some(made.rule.clone()),
+        people: now.has_people().then(|| made.people.clone()),
+        places: Some(made.places.clone()),
+        show_as: Some(made.show_as),
+        sensitivity: Some(made.sensitivity),
+        categories: Some(made.categories.clone()),
+        ..EventChanges::default()
+    };
+    changes.are_in(now)
 }
 
 /// A cut on its way.
@@ -192,6 +211,7 @@ impl<M: AccessTokens> Microsoft<M> {
         Ok(CutStart::Cut(Box::new(CutPlan {
             losses: cut::asked_about(&agreed.losses, wish),
             called_off,
+            later: look.differing,
             kept: Kept::new(kept),
         })))
     }
@@ -258,6 +278,7 @@ impl<M: AccessTokens> Microsoft<M> {
                 .collect();
         }
         let (mut earlier, mut later) = (Vec::new(), Vec::new());
+        let mut differing = Vec::new();
         for one in changed {
             let on = one.day_in(&now).ok_or(Refusal::Kept)?;
             let is_later = on >= day;
@@ -280,6 +301,9 @@ impl<M: AccessTokens> Microsoft<M> {
             let lost = cut::change(&series, &says, on, key);
             if is_later {
                 later.extend(remote_id(one.event.id.as_str()).map(EventNews::Removed));
+                differing.extend(
+                    super::stored(&one, &self.own).map(|one| EventNews::Event(Box::new(one))),
+                );
                 losses.changed.push(lost);
             } else {
                 earlier.push(lost);
@@ -294,6 +318,7 @@ impl<M: AccessTokens> Microsoft<M> {
             losses,
             earlier,
             later,
+            differing,
         })))
     }
 
@@ -446,7 +471,7 @@ impl<M: AccessTokens> Microsoft<M> {
             return Ok(Check::GoesOn(look));
         }
         if let Some(second) = second {
-            self.take_back(cut.place, &second.event.id).await?;
+            self.take_back_unchanged(cut, second).await?;
         }
         let news = self.news(&look.now);
         Ok(Check::Stops(EventOutcome::ChangedElsewhere(news)))
@@ -467,7 +492,7 @@ impl<M: AccessTokens> Microsoft<M> {
                 self.finish(cut, *first, second, Some(&look)).await
             }
             ChangeOutcome::ChangedElsewhere(now) => {
-                self.take_back(cut.place, &second.event.id).await?;
+                self.take_back_unchanged(cut, second).await?;
                 Ok(EventOutcome::ChangedElsewhere(self.news(&now)))
             }
             ChangeOutcome::Gone => self.without_first(cut, Some(second)).await,
@@ -588,6 +613,23 @@ impl<M: AccessTokens> Microsoft<M> {
             }
         }
         Ok(())
+    }
+
+    /// Deletes the new series again, now that the old one was just seen and still has the meetings from the cut on. When an earlier try
+    /// made it, somebody may work with it already: then both stay.
+    async fn take_back_unchanged(
+        &self,
+        cut: &Cut<'_>,
+        second: &Record,
+    ) -> Result<(), CalendarError> {
+        let id = &second.event.id;
+        if cut.was_there {
+            let now = self.client.whole_event(cut.place, id).await?;
+            if now.is_some_and(|now| !is_ours(&cut.following.draft, &now)) {
+                return Ok(());
+            }
+        }
+        self.take_back(cut.place, id).await
     }
 
     /// Deletes the new series again. Whoever was invited hears of it.

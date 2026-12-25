@@ -63,7 +63,7 @@ enum Report {
     Sorted(AccountId, Result<Sorted, StoreError>),
     Ran(
         RuleId,
-        Result<Option<(Box<my_mail_store::Acted>, u32)>, StoreError>,
+        Box<Result<Option<(my_mail_store::Acted, u32)>, StoreError>>,
     ),
     /// Everything was said already.
     Told,
@@ -386,7 +386,7 @@ impl<M: Mailbox> Hub<M> {
                 if self.run.take_if(|run| run.work.id() == task).is_none() {
                     return;
                 }
-                match result {
+                match *result {
                     // The rule was changed on the way.
                     Ok(None) => self.emit(RulesEvent::Stopped { id }),
                     Ok(Some((acted, unread))) => {
@@ -703,8 +703,7 @@ impl<M: Mailbox> Hub<M> {
                 }));
             };
             let ran = sort::run(&store, client.as_ref(), &rule, tell).await;
-            let ran = ran.map(|ran| ran.map(|(acted, unread)| (Box::new(acted), unread)));
-            Report::Ran(id, ran)
+            Report::Ran(id, Box::new(ran))
         });
         self.run = Some(Run { id, account, work });
     }

@@ -116,6 +116,17 @@ impl ContactError {
         }
     }
 
+    /// Whether the server answered about this very call: [`CalendarError::is_about_the_call`]. That something is not known yet is no
+    /// such answer: it comes for as long as the server takes to show what is new.
+    #[must_use]
+    pub fn is_about_the_call(&self) -> bool {
+        match self {
+            Self::Provider(error) => error.is_about_the_call(),
+            Self::DirectoryClosed(_) | Self::NotKnownYet { .. } => false,
+            Self::Refused(_) => true,
+        }
+    }
+
     /// Whether the keyring stayed locked, so that there was nothing to sign in with.
     #[must_use]
     pub fn is_keyring_locked(&self) -> bool {
@@ -154,6 +165,15 @@ impl ContactError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contact_that_is_not_shown_yet_is_waited_for_without_end() {
+        let retry_after = Duration::from_secs(60);
+        assert!(!ContactError::NotKnownYet { retry_after }.is_about_the_call());
+        assert!(!ContactError::from(DavError::Server(502)).is_about_the_call());
+        assert!(ContactError::from(DavError::Full).is_about_the_call());
+        assert!(ContactError::from(ContactRefusal::Nobody).is_about_the_call());
+    }
 
     #[test]
     fn a_kind_means_what_it_means_with_mail() {

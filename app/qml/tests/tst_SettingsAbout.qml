@@ -60,11 +60,17 @@ TestCase {
         h.settings.section = h.settings.sections.indexOf(section)
         h.dialog.openFromKeyboard()
         tryVerify(() => h.dialog.opened)
+        // Where the pages come first (DESIGN §3.44).
+        if (h.dialog.narrow) {
+            keyClick(Qt.Key_Return)
+            waitForRendering(h.dialog.contentItem)
+        }
         return h
     }
 
     function cleanup() {
         Session.reset()
+        testCase.Window.window.width = testCase.width
     }
 
     function find(h: var, name: string): var {
@@ -294,7 +300,6 @@ TestCase {
             const left = control.mapToItem(page, 0, 0).x
             verify(left >= 0 && left + control.width <= page.width, name + ": " + left + "+" + control.width)
         }
-        window.width = testCase.width
     }
 
     // The strong words and what goes on behind them stand on one line, with any text size.

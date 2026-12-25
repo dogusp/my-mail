@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Effects
+import QtQuick.Templates as T
 import MyMail
 
 // The main window's content (DESIGN §3.1): the header, the folder pane, the message list, the
@@ -81,12 +82,18 @@ FocusScope {
 
     // --- Widths ------------------------------------------------------------------------------------
 
-    readonly property bool onePane: hostWindow.width < Theme.onePaneBelow
-    // Whether what is chosen is shown beside the list. The calendar has its meetings there in every case.
-    readonly property bool paneBeside: calendar || (mainView.readingPaneShown && !onePane)
-    // A message stands in the list's place.
-    readonly property bool messageOpened: mainView.messageOpened && !paneBeside
-    readonly property bool narrow: hostWindow.width < (paneBeside ? Theme.folderPaneAutoHide : Theme.onePaneBelow)
+    // The window has room for one pane only; `onePane` follows it once it is known which pane that is.
+    readonly property bool cramped: hostWindow.width < Theme.onePaneBelow
+    property bool onePane: cramped
+    // Whether what is chosen is shown beside the list. The calendar has its meetings there also when the reading
+    // pane is hidden.
+    readonly property bool paneBeside: (calendar || mainView.readingPaneShown) && !onePane
+    // A message stands in the list's place, or a meeting in the agenda's.
+    readonly property bool messageOpened: mainView.messageOpened && !paneBeside && !calendar
+    readonly property bool canGoBack: messageOpened || (calendar && agendaSteps.canGoBack)
+    // No room for the folders beside the others; `narrow` follows it once it is known whether they stay.
+    readonly property bool tight: cramped || ((calendar || mainView.readingPaneShown) && hostWindow.width < Theme.folderPaneAutoHide)
+    property bool narrow: tight
     // Shown over the list in a narrow window.
     property bool folderOverlay: false
     readonly property bool foldersShown: narrow ? folderOverlay : mainView.folderPaneShown
@@ -111,7 +118,59 @@ FocusScope {
         }
     }
 
-    onNarrowChanged: folderOverlay = false
+    // Getting narrow or wide changes what is laid out, never what is open: what the keyboard is on stays, or what the
+    // menu over it belongs to. In this order, so that it isn't hidden for a moment either.
+    onTightChanged: if (begun) layOutFolders()
+    onCrampedChanged: if (begun) layOutPanes()
+    property bool begun: false
+
+    function layOutFolders() {
+        if (tight)
+            folderOverlay = mainView.folderPaneShown
+                && (within(host.anchor, folderPane) || (folderPane.activeFocus && (focusItem as T.Control)?.visualFocus !== false))
+        narrow = tight
+        if (!tight)
+            folderOverlay = false
+        Qt.callLater(focusAfterLayout)
+    }
+
+    function layOutPanes() {
+        if (cramped)
+            tellOnePane()
+        onePane = cramped
+        if (!cramped)
+            tellOnePane()
+        Qt.callLater(focusAfterLayout)
+    }
+
+    // What is read in the mail stays also while the calendar covers it.
+    function tellOnePane() {
+        const own = calendar || !host.pointed ? "" : paneOf(host.anchor)
+        const read = own === "reading" || (own !== "list" && mailPart === "reading")
+        mainView.setOnePane(cramped, read && (outbox.shown || reading.state !== "none"))
+    }
+
+    // What had the keyboard is not there in this width.
+    function focusAfterLayout() {
+        if (!visible || !listening || elsewhere || (focusItem?.visible && paneOf(focusItem) !== ""))
+            return
+        if (paneBeside && (calendar ? meetingPane : outboxShown ? outboxMessage : readingPane) === lastArea)
+            focusReading(Qt.OtherFocusReason)
+        else
+            focusMain(Qt.OtherFocusReason)
+    }
+
+    // The agenda and its meeting where there is one pane at a time (§3.44).
+    PaneSteps {
+        id: agendaSteps
+
+        narrow: screen.onePane
+        area: panes
+        secondPart: meetingPane
+        onSecond: host.pointed && screen.within(host.anchor, meetingPane)
+        onSecondEntered: (reason) => meetingPane.focusPane(reason)
+        onFirstEntered: (reason) => agendaList.focusList(reason)
+    }
 
     function toggleFolders() {
         const hadFocus = folderPane.activeFocus
@@ -140,18 +199,18 @@ FocusScope {
     // It goes to the list wherever it is now: a folder was opened with Enter.
     property bool moveOn: false
 
-    onOnePaneChanged: tellOnePane()
-    onPaneBesideChanged: Qt.callLater(keepFocus)
+    onPaneBesideChanged: Qt.callLater(focusAfterLayout)
     onMessageOpenedChanged: Qt.callLater(followMessage)
 
-    function tellOnePane() {
-        mainView.setOnePane(onePane, paneOf(focusItem) === "reading")
-    }
-
     function followMessage() {
+        if (paneBeside && !moveOn) {
+            focusAfterLayout()
+            moveReason = Qt.OtherFocusReason
+            return
+        }
         const at = paneOf(focusItem)
         const left = messageOpened ? "list" : paneBeside ? "" : "reading"
-        if (visible && listening && (moveOn || !focusItem?.visible || at === "" || at === left))
+        if (visible && listening && !elsewhere && (moveOn || !focusItem?.visible || at === "" || at === left))
             focusMain(moveReason)
         moveReason = Qt.OtherFocusReason
         moveOn = false
@@ -184,8 +243,10 @@ FocusScope {
             results.focusResults(Qt.TabFocusReason)
     }
 
-    // Esc, the arrow or Alt+Left in a message: back to its row.
+    // Esc, the arrow or Alt+Left in a message or a meeting: back to its row.
     function leaveMessage(reason: int) {
+        if (calendar && agendaSteps.back(reason))
+            return
         if (messageOpened) {
             moveReason = reason
             mainView.backToList()
@@ -218,14 +279,14 @@ FocusScope {
     // Qt keeps it from the window while a panel has the keyboard.
     Shortcut {
         sequence: "Alt+Left"
-        enabled: screen.messageOpened && screen.visible && screen.listening && !screen.commandsElsewhere
+        enabled: screen.canGoBack && screen.visible && screen.listening && !screen.commandsElsewhere
         onActivated: screen.leaveMessage(Qt.ShortcutFocusReason)
     }
 
     // The Mac's way back (DESIGN §4.7).
     Shortcut {
         sequence: "Ctrl+["
-        enabled: OwnKeys.mac && screen.messageOpened && screen.visible && screen.listening && !screen.commandsElsewhere
+        enabled: OwnKeys.mac && screen.canGoBack && screen.visible && screen.listening && !screen.commandsElsewhere
         onActivated: screen.leaveMessage(Qt.ShortcutFocusReason)
     }
 
@@ -248,6 +309,7 @@ FocusScope {
     }
 
     onSearchingChanged: {
+        mailPart = "list"
         if (searching) {
             searchedFromCalendar = calendar
             place = "mail"
@@ -281,13 +343,13 @@ FocusScope {
 
     function keepFocus() {
         // An item that is hidden keeps the focus it has.
-        if (visible && listening && (paneOf(focusItem) === "" || !focusItem.visible))
+        if (visible && listening && !elsewhere && (paneOf(focusItem) === "" || !focusItem.visible))
             focusMain(Qt.OtherFocusReason)
     }
 
     // On what stands beside the folders.
     function focusMain(reason: int) {
-        if (messageOpened)
+        if (canGoBack)
             focusReading(reason)
         else
             focusList(reason)
@@ -318,11 +380,22 @@ FocusScope {
     // Where the focus was last in each pane, by its name.
     property var lastFocus: ({})
     readonly property Item focusItem: Window.activeFocusItem
+    // The part of the mail that had it last, "list" or "reading".
+    property string mailPart: "list"
+    // The area on the right that had it last, while nothing else on screen has.
+    property Item lastArea: null
+    // A menu, a panel or a dialog over the screen has it: that keeps it, and gives it back.
+    readonly property bool elsewhere: focusItem !== null && focusItem.visible && !within(focusItem, screen)
+                                      && !within(screen, focusItem) && paneOf(focusItem) !== "toast"
 
     onFocusItemChanged: {
         const name = paneOf(focusItem)
         if (name.length > 0)
             lastFocus[name] = focusItem
+        if (!calendar && (name === "list" || name === "reading"))
+            mailPart = name
+        if (name.length > 0)
+            lastArea = name !== "reading" ? null : [meetingPane, outboxMessage, readingPane].find(area => within(focusItem, area))
         // What had it is gone and left it to the screen, where no key does anything.
         if (focusItem === screen)
             leftFocus.start()
@@ -371,9 +444,9 @@ FocusScope {
         const panes = []
         if (foldersShown)
             panes.push("folders")
-        if (!messageOpened)
+        if (!canGoBack)
             panes.push("list")
-        if (paneBeside || messageOpened)
+        if (paneBeside || canGoBack)
             panes.push("reading")
         panes.push("header")
         if (toastHost && toastHost.toast.opened)
@@ -463,6 +536,8 @@ FocusScope {
     // --- The outbox and the reply in the reading pane ----------------------------------------------
 
     onOutboxShownChanged: {
+        if (!calendar)
+            mailPart = "list"
         // The keyboard may be on what leaves.
         if (paneOf(focusItem) !== "folders")
             Qt.callLater(keepFocus)
@@ -487,6 +562,10 @@ FocusScope {
     }
 
     Component.onCompleted: {
+        // From here on they follow in their own order.
+        onePane = cramped
+        narrow = tight
+        begun = true
         if (onePane)
             tellOnePane()
         showReply()
@@ -592,6 +671,7 @@ FocusScope {
                 // The message in the list's place goes with it, when the core has heard.
                 screen.moveReason = byKeyboard ? Qt.TabFocusReason : Qt.OtherFocusReason
                 screen.searchedFromCalendar = false
+                screen.mailPart = "list"
                 screen.search.close()
                 screen.place = "mail"
                 if (screen.folderOverlay)
@@ -712,9 +792,13 @@ FocusScope {
             x: messageList.x
             width: messageList.width
             height: parent.height
-            visible: screen.calendar
+            visible: screen.calendar && agendaSteps.firstShown
             agenda: screen.agenda
-            onDetailsRequested: meetingPane.focusPane(Qt.TabFocusReason)
+            onDetailsRequested: agendaSteps.open(null, Qt.TabFocusReason)
+            onRowClicked: {
+                if (screen.onePane)
+                    agendaSteps.open(null, Qt.OtherFocusReason)
+            }
         }
 
         Splitter {
@@ -743,7 +827,7 @@ FocusScope {
             x: screen.paneBeside ? screen.listX + screen.listWidth : messageList.x
             width: parent.width - x
             height: parent.height
-            visible: !screen.calendar && !screen.outboxShown && (screen.paneBeside || screen.messageOpened)
+            visible: !screen.calendar && !screen.outboxShown && (screen.paneBeside || screen.mainView.messageOpened)
             backText: screen.backText
             placeName: screen.searching ? screen.search.title : screen.messages.title
             replySlot: screen.replying ? inlineReply : null
@@ -767,7 +851,7 @@ FocusScope {
             x: readingPane.x
             width: readingPane.width
             height: parent.height
-            visible: screen.outboxShown && (screen.paneBeside || screen.messageOpened)
+            visible: screen.outboxShown && (screen.paneBeside || screen.mainView.messageOpened)
             outbox: screen.outbox
             backText: screen.backText
             onLeaveRequested: screen.leaveMessage(Qt.TabFocusReason)
@@ -780,9 +864,10 @@ FocusScope {
             x: readingPane.x
             width: readingPane.width
             height: parent.height
-            visible: screen.calendar
+            visible: screen.calendar && agendaSteps.secondShown
             details: screen.agendaDetails
-            onBackRequested: agendaList.focusList(Qt.TabFocusReason)
+            backText: agendaSteps.canGoBack ? "Back to Agenda" : ""
+            onBackRequested: screen.leaveMessage(Qt.TabFocusReason)
         }
 
         Timer {

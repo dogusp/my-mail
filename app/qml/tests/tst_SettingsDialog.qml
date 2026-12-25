@@ -89,6 +89,12 @@ TestCase {
     }
 
     Component {
+        id: sendersObject
+
+        Core.PictureSenders {}
+    }
+
+    Component {
         id: writingObject
 
         Core.Writing {}
@@ -143,6 +149,9 @@ TestCase {
     }
 
     function cleanup() {
+        const window = testCase.Window.window
+        window.width = testCase.width
+        window.height = testCase.height
         Session.reset()
     }
 
@@ -180,11 +189,325 @@ TestCase {
         window.width = 700
         window.height = 500
         openFromKeyboard(h)
-        compare(h.dialog.width, 700 - 2 * Theme.dialogMargin)
-        compare(h.dialog.height, 500 - 2 * Theme.dialogMargin)
-        compare(h.dialog.y, Theme.dialogMargin)
+        compare(h.dialog.width, 700 - 2 * Theme.dialogMarginNarrow)
+        compare(h.dialog.height, 500 - 2 * Theme.dialogMarginNarrow)
+        compare(h.dialog.y, Theme.dialogMarginNarrow)
         window.width = testCase.width
         window.height = testCase.height
+    }
+
+    // --- One pane at a time (§3.44) -------------------------------------------------------------------
+
+    function makeNarrow(width) {
+        const window = testCase.Window.window
+        window.width = width ?? 500
+        window.height = 600
+        tryCompare(window.contentItem, "width", window.width)
+        const h = make()
+        h.width = Qt.binding(() => window.width)
+        h.height = Qt.binding(() => window.height)
+        h.dialog.preferences = createTemporaryObject(preferencesObject, testCase)
+        h.dialog.writing = createTemporaryObject(writingObject, testCase)
+        h.dialog.senders = createTemporaryObject(sendersObject, testCase)
+        return h
+    }
+
+    function part(h, name) {
+        const found = findChild(h.dialog.contentItem, name)
+        verify(found, name)
+        return found
+    }
+
+    function onTheList(h) {
+        tryVerify(() => h.dialog.navigation.visible && !part(h, "settingsPage").visible)
+        verify(!h.dialog.backButton.visible)
+        compare(findChild(h.dialog.header, "dialogTitle").text, "Settings")
+    }
+
+    function test_the_sections_are_a_list_first() {
+        const h = makeNarrow()
+        h.settings.section = 2
+        openFromKeyboard(h)
+        compare(h.dialog.width, 476)
+        onTheList(h)
+        verify(h.dialog.navigation.activeFocus)
+        const list = h.dialog.navigation.contentItem
+        compare(list.itemAtIndex(2).height, Theme.controlLg)
+        compare(h.dialog.navigation.width, h.dialog.width - 0)
+        keyClick(Qt.Key_Up)
+        compare(h.settings.section, 1)
+        onTheList(h)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => part(h, "settingsPage").visible && !h.dialog.navigation.visible)
+        compare(h.dialog.backText, "Settings")
+        compare(h.dialog.backButton.Accessible.name, "Back to Settings")
+        let at = testCase.Window.window.activeFocusItem
+        while (at && at !== part(h, "settingsPage"))
+            at = at.parent
+        verify(at, "the keyboard is in the page")
+        keyClick(Qt.Key_Escape)
+        onTheList(h)
+        verify(h.dialog.navigation.activeFocus && h.dialog.navigation.visualFocus)
+        compare(h.settings.section, 1, "the one last used is selected")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.visible)
+        verify(h.opener.activeFocus)
+        // Opened again it begins with the list.
+        openFromKeyboard(h)
+        onTheList(h)
+    }
+
+    function test_a_click_opens_a_section_and_the_arrow_goes_back() {
+        const h = makeNarrow()
+        h.dialog.openFromPointer()
+        tryVerify(() => h.dialog.opened)
+        const list = h.dialog.navigation.contentItem
+        mouseClick(list.itemAtIndex(1))
+        tryVerify(() => part(h, "settingsPage").visible)
+        compare(h.settings.section, 1)
+        mouseClick(h.dialog.backButton)
+        onTheList(h)
+        verify(!h.dialog.navigation.visualFocus)
+    }
+
+    // From a link or the palette the page comes at once.
+    function test_a_setting_comes_at_once_data() {
+        return [{ tag: "before it opens", early: true }, { tag: "while it is open", early: false }]
+    }
+
+    function test_a_setting_comes_at_once(data) {
+        const h = makeNarrow()
+        if (!data.early)
+            openFromKeyboard(h)
+        h.dialog.showSetting("Mail", "senders")
+        if (data.early)
+            openFromKeyboard(h)
+        tryVerify(() => part(h, "settingsPage").visible && !h.dialog.navigation.visible)
+        compare(h.dialog.section, "Mail")
+        const row = h.dialog.page.rowOf(h.dialog.page.column, "senders")
+        tryVerify(() => row.controlItem.activeFocus)
+        keyClick(Qt.Key_Left, Qt.AltModifier)
+        onTheList(h)
+        verify(h.dialog.navigation.activeFocus)
+    }
+
+    // Two steps: the page inside a section, then the section, then the list.
+    function test_a_page_inside_a_section_goes_back_there() {
+        const h = makeNarrow()
+        h.dialog.showSetting("Mail", "senders")
+        openFromKeyboard(h)
+        const row = h.dialog.page.rowOf(h.dialog.page.column, "senders")
+        tryVerify(() => row.controlItem.activeFocus)
+        keyClick(Qt.Key_Space)
+        tryCompare(h.dialog, "subPage", "senders")
+        compare(h.dialog.backText, "Mail")
+        verify(!h.dialog.page.backButton.visible, "the header has it")
+        verify(h.dialog.backButton.activeFocus)
+        keyClick(Qt.Key_Escape)
+        compare(h.dialog.subPage, "")
+        compare(h.dialog.backText, "Settings")
+        tryVerify(() => h.dialog.page.rowOf(h.dialog.page.column, "senders").controlItem.activeFocus)
+        keyClick(Qt.Key_Escape)
+        onTheList(h)
+    }
+
+    function test_an_accounts_page_has_accounts_beside_its_arrow() {
+        const h = makeNarrow()
+        openFromKeyboard(h)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => part(h, "settingsPage").visible)
+        h.dialog.openAccount("a2", true)
+        compare(h.dialog.backText, "Accounts")
+        verify(h.dialog.backButton.activeFocus)
+        mouseClick(h.dialog.backButton)
+        compare(h.dialog.subPage, "")
+        compare(h.accountPage.shown, false)
+        verify(h.dialog.accountsPage.listControl.activeFocus)
+        // Removed meanwhile, the same.
+        h.dialog.openAccount("a2", true)
+        h.accountPage.shown = false
+        compare(h.dialog.subPage, "")
+        compare(h.dialog.backText, "Settings")
+    }
+
+    // A signature is a third step.
+    function test_a_signature_goes_back_to_the_page() {
+        const h = makeNarrow()
+        h.settings.section = h.settings.sections.indexOf("Writing")
+        openFromKeyboard(h)
+        keyClick(Qt.Key_Return)
+        const names = part(h, "signatureNames")
+        tryVerify(() => names.activeFocus)
+        compare(h.dialog.backText, "Settings")
+        keyClick(Qt.Key_Return)
+        tryCompare(h.dialog, "backText", "Writing")
+        verify(h.dialog.writingPage.editor.activeFocus)
+        keyClick(Qt.Key_Escape)
+        compare(h.dialog.backText, "Settings")
+        verify(names.activeFocus)
+        keyClick(Qt.Key_Escape)
+        onTheList(h)
+    }
+
+    // The window gets wide and narrow again while it is open.
+    function test_the_window_changes_while_it_is_open() {
+        const window = testCase.Window.window
+        const h = makeNarrow()
+        openFromKeyboard(h)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_Home)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => part(h, "settingsPage").visible)
+        window.width = 1000
+        tryVerify(() => h.dialog.navigation.visible && part(h, "settingsPage").visible)
+        verify(!h.dialog.backButton.visible)
+        window.width = 500
+        tryVerify(() => !h.dialog.navigation.visible && part(h, "settingsPage").visible,
+                  1000, "what has the keyboard stays")
+        keyClick(Qt.Key_Escape)
+        onTheList(h)
+    }
+
+    // --- Getting narrow and wide while something is open over a page ---------------------------------------
+
+    function resize(h, width) {
+        const window = testCase.Window.window
+        window.width = width
+        tryCompare(window.contentItem, "width", width)
+        waitForRendering(h)
+        wait(20)
+    }
+
+    function onAPage(h) {
+        let at = testCase.Window.window.activeFocusItem
+        verify(at.visible)
+        while (at && at !== part(h, "settingsPage"))
+            at = at.parent
+        verify(at, "the keyboard is in the page")
+    }
+
+    function test_the_card_keeps_its_page_data() {
+        return [{ tag: "keyboard", pointer: false }, { tag: "pointer", pointer: true }]
+    }
+
+    function test_the_card_keeps_its_page(data) {
+        const h = makeNarrow(1000)
+        openFromKeyboard(h)
+        const add = h.dialog.accountsPage.addButton
+        if (data.pointer) {
+            // It leaves the keyboard on the sections.
+            mouseClick(add)
+        } else {
+            add.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Space)
+        }
+        const card = h.dialog.signInDialog
+        tryVerify(() => card.opened)
+        const at = testCase.Window.window.activeFocusItem
+        const page = part(h, "settingsPage")
+        for (const width of [500, 1000, 500]) {
+            resize(h, width)
+            verify(card.opened && testCase.Window.window.activeFocusItem === at, "the card has the keyboard")
+            verify(page.visible, "its page is there")
+            compare(h.dialog.navigation.visible, width === 1000)
+        }
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !card.visible)
+        verify(h.dialog.opened && page.visible)
+        tryVerify(() => h.dialog.accountsPage && testCase.Window.window.activeFocusItem.visible)
+        wait(20)
+        if (!data.pointer)
+            verify(add.activeFocus)
+        onAPage(h)
+        keyClick(Qt.Key_Escape)
+        onTheList(h)
+        verify(h.dialog.navigation.activeFocus)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.visible)
+    }
+
+    // With the keyboard on Close the page is as open as before.
+    function test_the_page_stays_with_the_keyboard_on_close() {
+        const h = makeNarrow(1000)
+        openFromKeyboard(h)
+        h.dialog.closeButton.forceActiveFocus(Qt.TabFocusReason)
+        resize(h, 500)
+        verify(part(h, "settingsPage").visible && h.dialog.closeButton.activeFocus)
+        resize(h, 1000)
+        verify(h.dialog.closeButton.activeFocus)
+    }
+
+    // On the sections it stays there.
+    function test_the_sections_stay_with_the_keyboard_on_them() {
+        const h = makeNarrow(1000)
+        openFromKeyboard(h)
+        resize(h, 500)
+        onTheList(h)
+        verify(h.dialog.navigation.activeFocus)
+    }
+
+    // The arrow of the header is in narrow windows only, and that of a page inside a section in wide ones.
+    function test_the_keyboard_goes_from_one_arrow_to_the_other() {
+        const h = makeNarrow(500)
+        h.dialog.showSetting("Mail", "senders")
+        openFromKeyboard(h)
+        const row = h.dialog.page.rowOf(h.dialog.page.column, "senders")
+        tryVerify(() => row.controlItem.activeFocus)
+        h.dialog.backButton.forceActiveFocus(Qt.TabFocusReason)
+        resize(h, 1000)
+        onAPage(h)
+        resize(h, 500)
+        verify(part(h, "settingsPage").visible)
+        h.dialog.openSubPage("senders", true)
+        verify(h.dialog.backButton.activeFocus)
+        resize(h, 1000)
+        compare(h.dialog.subPage, "senders")
+        verify(h.dialog.page.backButton.activeFocus)
+        resize(h, 500)
+        compare(h.dialog.subPage, "senders")
+        verify(h.dialog.backButton.activeFocus)
+    }
+
+    // A menu over the text of a signature keeps the signature.
+    function test_a_signature_stays_under_its_menu() {
+        const h = makeNarrow(1000)
+        h.settings.section = h.settings.sections.indexOf("Writing")
+        openFromKeyboard(h)
+        const name = part(h, "signatureNameField")
+        name.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Menu)
+        const menu = () => {
+            let at = testCase.Window.window.activeFocusItem
+            for (; at; at = at.parent) {
+                if (at === h.dialog.contentItem)
+                    return false
+            }
+            return true
+        }
+        tryVerify(menu)
+        for (const width of [500, 1000, 500]) {
+            resize(h, width)
+            verify(menu(), "the menu has the keyboard")
+            compare(h.dialog.writingPage.editing, width === 500)
+            verify(part(h, "signatureNameField").visible)
+        }
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => name.activeFocus)
+        compare(h.dialog.backText, "Writing")
+        keyClick(Qt.Key_Escape)
+        compare(h.dialog.backText, "Settings")
+    }
+
+    // Closed, it begins with the list whatever happened to the window.
+    function test_a_window_that_gets_narrow_while_it_is_closed() {
+        const h = makeNarrow(1000)
+        openFromKeyboard(h)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.visible)
+        resize(h, 500)
+        openFromKeyboard(h)
+        onTheList(h)
     }
 
     function test_it_opens_on_the_navigation_and_returns_the_focus_data() {

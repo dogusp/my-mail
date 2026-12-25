@@ -649,7 +649,7 @@ async fn in_another_mailbox_only_what_was_said_of_the_old_one_is_forgotten() {
     let account = bench.account;
     let left = bench.store.call(move |connection, path| {
         lasting(connection, path, |db| {
-            crate::mailbox::leave(db, account, true)
+            crate::mailbox::leave(db, account, &crate::Losses::default(), true)
         })
     });
     left.await.unwrap();

@@ -63,6 +63,8 @@ impl CalDav {
         Ok(CutStart::Cut(Box::new(CutPlan {
             losses: cut::asked_about(&losses, wish),
             called_off: writer.called_off(series, key),
+            // They are in the file the event was read from.
+            later: Vec::new(),
             kept: keep(&item).ok_or(Refusal::Kept)?,
         })))
     }

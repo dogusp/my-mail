@@ -27,11 +27,11 @@ use my_mail_ical::{
 };
 use my_mail_model::{
     Answer, CalendarAbilities, CalendarHabits, CalendarRecord, CalendarRights, CategoryName,
-    Changeable, CountedBy, Description, EmailAddress, EventCall, EventDraft, EventField, EventKind,
-    EventNews, EventOutcome, EventRecord, EventSaved, EventSeen, EventTime, EventWish, EventWork,
-    Invitations, Invitee, Kept, NewItemKey, Online, PlaceName, Reminder, ReminderAt, Reminders,
-    RemoteCalendar, RemoteId, Reply, Rgb, ShortMonths, ShowAs, StoredEvent, Subject, Telling,
-    TellingChoice, Timestamp, Told, stored,
+    Changeable, Clock, CountedBy, Description, EmailAddress, EventCall, EventDraft, EventField,
+    EventKind, EventNews, EventOutcome, EventRecord, EventSaved, EventSeen, EventTime, EventWish,
+    EventWork, Invitations, Invitee, Kept, NewItemKey, Online, PlaceName, Reminder, ReminderAt,
+    Reminders, RemoteCalendar, RemoteId, Reply, Rgb, ShortMonths, ShowAs, StoredEvent, Subject,
+    Telling, TellingChoice, Timestamp, Told, stored,
 };
 use serde::{Deserialize, Serialize};
 
@@ -402,7 +402,9 @@ impl CalDav {
         let href: Href = base
             .parse()
             .map_err(|_| Refusal::Invalid("no calendar of a server"))?;
-        let mut place = match cursor.and_then(Cursor::read) {
+        let known = cursor.and_then(Cursor::read);
+        let begins = known.is_none();
+        let mut place = match known {
             Some(Marked::Dav(place)) => place,
             None => Place {
                 is_full: true,
@@ -450,6 +452,7 @@ impl CalDav {
             news,
             cursor: Cursor(String::new()),
             is_full,
+            begins,
             unnamed,
             has_more: !place.pending.is_empty(),
             stuck: Vec::new(),
@@ -1220,6 +1223,10 @@ impl Reader<'_> {
             .map(words::invited)
             .collect();
         let moments = match &time {
+            // Whoever shows it says which clock is at hand: it goes along when the computer is somewhere else.
+            EventTime::Timed { start, end } if [&start.1, &end.1].contains(&&Clock::Floating) => {
+                None
+            }
             EventTime::Timed { .. } => zones
                 .moment(&start, self.own)
                 .zip(zones.moment(&end, self.own))

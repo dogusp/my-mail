@@ -8,10 +8,12 @@
 use std::fmt;
 
 use my_mail_model::{
-    AccountId, Answer, CalendarId, Day, EventId, OccurrenceKey, OccurrenceTime, ShowAs, Timestamp,
+    AccountId, Answer, CalendarId, CalendarRights, Day, EventId, OccurrenceKey, OccurrenceTime,
+    ShowAs, Timestamp,
 };
 
-use super::days::{View, Wall, WallTime};
+use super::days::{Direction, View, Wall, WallTime, WorkHours};
+use super::keys::{Cursor, Press};
 use super::layout::{Grid, MonthGrid, Room};
 use super::look::Look;
 use crate::agenda::{AccountTrouble, EventKey, Known, Phase, Place};
@@ -43,8 +45,8 @@ pub enum CalendarCommand {
         request: u64,
         /// Which view.
         view: View,
-        /// Around which day.
-        day: Day,
+        /// What it shows.
+        goal: Goal,
         /// What has room.
         fits: Fits,
     },
@@ -56,8 +58,121 @@ pub enum CalendarCommand {
         /// Which day.
         day: Option<Day>,
     },
+    /// A key that goes to another event, time or day. Answered with [`CalendarEvent::Chosen`]; where the view has to go on for
+    /// it, with [`CalendarEvent::Shown`] first.
+    Press {
+        /// Which.
+        press: Press,
+        /// How many minutes of the day are on the screen.
+        screen: u16,
+    },
+    /// The free time that is chosen gets half an hour longer or shorter. Answered with [`CalendarEvent::Chosen`].
+    Stretch {
+        /// Which of both.
+        longer: bool,
+    },
+    /// The pointer chose something. Answered with [`CalendarEvent::Chosen`], unless it went meanwhile.
+    Point(Pointed),
     /// Read every calendar again now.
     Refresh,
+}
+
+/// Which days are asked for. What that means for a view, and for the room there is, is worked out here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Goal {
+    /// The day it is.
+    Today,
+    /// This day.
+    Day(Day),
+    /// What one is looking at: in another view, or because the room changed. Today when nothing was shown yet.
+    Here,
+    /// What comes before or after.
+    Go {
+        /// Which way.
+        direction: Direction,
+        /// How far.
+        by: By,
+    },
+}
+
+/// How far the calendar goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// As many days as are shown.
+    View,
+    /// A week, in any view.
+    Week,
+    /// A month, in any view.
+    Month,
+}
+
+/// What the pointer chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pointed {
+    /// An event, on one of the days it is on.
+    Event {
+        /// Which.
+        key: Key,
+        /// Where it was clicked.
+        day: Day,
+    },
+    /// Free time among the hours, as the pointer goes over it. The core makes whole half hours of it.
+    Free {
+        /// On which day.
+        day: Day,
+        /// The minute where the pointer was pressed.
+        from: u16,
+        /// The minute where it is now; before the other when it goes up.
+        until: u16,
+    },
+    /// A day of a month.
+    Day(Day),
+    /// "+2", or "+3 more" in a month.
+    More {
+        /// On which day.
+        day: Day,
+        /// Its place in [`GridDay::more`](super::GridDay::more); 0 in a month.
+        place: usize,
+    },
+    /// "2 more" over the hours.
+    MoreBars(Day),
+}
+
+/// A calendar in the list of them.
+#[derive(Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
+pub struct ListedCalendar {
+    /// Which.
+    pub id: CalendarId,
+    /// The account it is in.
+    pub account: AccountId,
+    /// Its name.
+    pub name: String,
+    /// How it looks.
+    pub look: Look,
+    /// Its events are not shown.
+    pub is_hidden: bool,
+    /// It is the account's main one.
+    pub is_main: bool,
+    /// It is a colleague's that was opened here.
+    pub is_opened: bool,
+    /// Something about it is not at the server yet.
+    pub waits: bool,
+    /// It is just being deleted.
+    pub is_going: bool,
+    /// What the user may do in it.
+    pub rights: CalendarRights,
+}
+
+impl fmt::Debug for ListedCalendar {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ListedCalendar")
+            .field("id", &self.id)
+            .field("look", &self.look)
+            .field("is_hidden", &self.is_hidden)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What has room on the screen.
@@ -79,6 +194,11 @@ pub enum CalendarEvent {
     Shown(Box<ShownView>),
     /// What a day has.
     DayList(Box<DayList>),
+    /// Something else is chosen in the view that was shown last, by the user. What is chosen when a view comes is in the view.
+    Chosen(Cursor),
+    /// The calendars of all accounts, in the order of their list: with the first view that is shown, and whenever something
+    /// about them changed.
+    Calendars(Vec<ListedCalendar>),
 }
 
 impl CalendarEvent {
@@ -88,6 +208,8 @@ impl CalendarEvent {
         match self {
             Self::Shown(_) => "Calendar.Shown",
             Self::DayList(_) => "Calendar.DayList",
+            Self::Chosen(_) => "Calendar.Chosen",
+            Self::Calendars(_) => "Calendar.Calendars",
         }
     }
 }
@@ -114,6 +236,10 @@ pub struct ShownView {
     pub rows: Vec<Row>,
     /// Where they stand.
     pub body: ViewBody,
+    /// What is chosen, for the keys. An event stays chosen by its [`Key`]. `None` in the agenda, which has a choice of its own.
+    pub chosen: Option<Cursor>,
+    /// When one works, on the days of work.
+    pub work: WorkHours,
     /// The present, when it is on one of the days.
     pub now: Option<NowLine>,
     /// The second column of hours.
@@ -157,7 +283,7 @@ pub struct ShownDay {
     pub week: u8,
     /// How many events it has, those among them that found no room.
     pub events: usize,
-    /// How many of these last all day.
+    /// How many of these last all day. In a month, how many of those that are named there.
     pub all_day: usize,
 }
 
@@ -252,6 +378,8 @@ pub struct Row {
     pub title: String,
     /// Where it is.
     pub place: Place,
+    /// It is held online, also where [`Place::online`] doesn't say by which service.
+    pub is_online: bool,
     /// When it is.
     pub time: OccurrenceTime,
     /// How the time is meant.
@@ -421,6 +549,7 @@ mod tests {
                 room: "Ben's house".to_owned(),
                 online: None,
             },
+            is_online: false,
             time: OccurrenceTime::AllDay(Day::EPOCH, Day::EPOCH.plus(1)),
             meaning: Meaning::Draft,
             phase: Phase::Ahead,

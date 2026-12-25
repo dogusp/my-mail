@@ -15,6 +15,7 @@
 
 mod busy;
 mod copying;
+mod counting;
 mod cut;
 mod dav;
 mod error;
@@ -29,6 +30,7 @@ mod rules;
 mod shared;
 mod times;
 mod words;
+mod zones;
 
 use jiff::tz::TimeZone;
 use my_mail_dav::Dav;
@@ -48,6 +50,7 @@ pub use graph::colleague;
 pub use occurrences::Occurrences;
 pub use reminding::{DueReminder, DueReminders};
 pub use shared::Opened;
+pub use zones::zone_rules;
 
 /// The calendars of one account. Cheap to clone. `M` gives Microsoft's tokens and `G` Google's.
 ///
@@ -131,6 +134,8 @@ pub struct CalendarRound {
     /// named in none of its rounds is gone, **unless** any of them had something [`Self::unnamed`]. An
     /// [`EventNews::Unreadable`] names what it is about.
     pub is_full: bool,
+    /// Such a reading begins with this round. What an earlier one named, that never came to its end, counts for nothing.
+    pub begins: bool,
     /// So many entries did not say which event they are about.
     pub unnamed: usize,
     /// There is more now: ask again at once, with the cursor.
@@ -231,6 +236,23 @@ impl<M, G> Calendars<M, G> {
     /// [`Refusal::Kept`] when what was kept of the event cannot be read.
     pub fn occurrences(&self, event: &StoredEvent, span: Span) -> Result<Occurrences, Refusal> {
         occurrences::of(self, event, span)
+    }
+
+    /// When something takes place within `span` while changes to it wait: as [`Self::occurrences`], with what the user wishes
+    /// laid over it. An occurrence keeps the name it has at the server until that has said another one.
+    ///
+    /// It counts, which takes long for some: not on a thread that answers others.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Kept`] when what was kept of the event cannot be read, and [`Refusal::Invalid`] or [`Refusal::Repeats`] for a
+    /// time or a rule that is none.
+    pub fn counted(
+        &self,
+        counting: &my_mail_model::Counting,
+        span: Span,
+    ) -> Result<Occurrences, Refusal> {
+        counting::of(self, counting, span)
     }
 }
 

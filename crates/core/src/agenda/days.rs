@@ -17,7 +17,7 @@ use super::view::{
 pub(super) const DAYS_AHEAD: u8 = 7;
 
 /// How long before its start a meeting can be joined from the agenda.
-const JOIN_EARLY: i64 = 15 * MINUTE;
+pub(crate) const JOIN_EARLY: i64 = 15 * MINUTE;
 
 /// Below this much, a time is counted in minutes.
 const COUNTED: i64 = 59 * MINUTE;

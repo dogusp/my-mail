@@ -17,6 +17,14 @@ FocusScope {
 
     required property var adding
     property bool framed: true
+    // See AccountCard.
+    property bool narrow: false
+    property real sight: Infinity
+    property real corner: 0
+    readonly property alias foot: footPart
+    readonly property bool drawsFrame: framed && !narrow
+    readonly property int marginX: narrow ? Theme.space24 : Theme.space36
+    readonly property int marginY: narrow ? Theme.space24 : Theme.space32
 
     readonly property string shown: adding.state
     readonly property bool asksAddress: shown === "address"
@@ -99,7 +107,7 @@ FocusScope {
             return offersWays ? (ways.itemAt(0) as WayOn)?.button ?? null : choices
         if (dropsFile)
             return (steps.itemAt(0) as StepRow)?.button ?? null
-        return foot.itemAt(0) ?? (adding.canGoBack ? back.button : null)
+        return footParts.itemAt(0) ?? (adding.canGoBack ? back.button : null)
     }
 
     function focusFirstAction() {
@@ -163,10 +171,10 @@ FocusScope {
         id: frame
 
         anchors.fill: parent
-        implicitHeight: Math.max(Theme.signInCardMinHeight, content.implicitHeight + 2 * Theme.space32)
+        implicitHeight: Math.max(Theme.signInCardMinHeight, content.implicitHeight + 2 * card.marginY)
         radius: Theme.radiusLarge
-        color: card.framed ? Theme.pane : Theme.none
-        border.width: card.framed ? Theme.borderWidth : 0
+        color: card.drawsFrame ? Theme.pane : Theme.none
+        border.width: card.drawsFrame ? Theme.borderWidth : 0
         border.color: Theme.border
 
         ColumnLayout {
@@ -174,10 +182,10 @@ FocusScope {
 
             objectName: "addingContent"
             anchors.fill: parent
-            anchors.topMargin: Theme.space32
-            anchors.bottomMargin: Theme.space32
-            anchors.leftMargin: Theme.space36
-            anchors.rightMargin: Theme.space36
+            anchors.topMargin: card.marginY
+            anchors.bottomMargin: card.marginY
+            anchors.leftMargin: card.marginX
+            anchors.rightMargin: card.marginX
             spacing: Theme.space14
 
             // --- The first card: the welcome, the address, the kinds ------------------------------
@@ -252,6 +260,7 @@ FocusScope {
                 Layout.topMargin: Theme.space8 - Theme.space14
                 visible: card.asksAddress
                 kinds: card.adding.kinds
+                narrow: card.narrow
                 onChosen: (kind) => {
                     card.adding.chooseKind(kind, address.text)
                     // Every kind but Microsoft's asks for an address first.
@@ -399,6 +408,7 @@ FocusScope {
                 Layout.fillWidth: true
                 visible: card.byHand
                 values: card.adding.form
+                narrow: card.narrow
                 onAccepted: card.pressPrimary()
             }
 
@@ -609,14 +619,19 @@ FocusScope {
                 }
             }
 
-            Flow {
+            CardFoot {
+                id: footPart
+
                 objectName: "addingButtons"
                 Layout.fillWidth: true
                 visible: card.footButtons.length > 0
-                spacing: Theme.space8
+                sight: card.sight
+                corner: card.corner
+                margin: card.marginX
+                end: content.y + y + height
 
                 Repeater {
-                    id: foot
+                    id: footParts
 
                     model: card.footButtons
 

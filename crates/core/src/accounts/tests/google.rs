@@ -44,6 +44,7 @@ async fn with_google() -> (World, FakeGmail) {
         gmail: GmailConfig::default()
             .with_endpoint(gmail.endpoint())
             .with_retry(retry),
+        calendar: my_mail_google::ServiceConfig::calendar(),
     };
     let mut world = World::new().await;
     assert!(world.bench.shared.google.set(google.clone()).is_ok());

@@ -623,7 +623,8 @@ impl Telling {
 }
 
 /// Who was told. `Debug` shows no address.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Told {
     /// Nobody, and nobody has to be.
     Nobody,

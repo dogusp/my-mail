@@ -184,6 +184,21 @@ local_id! {
 }
 
 local_id! {
+    /// my-mail's own id for an address book, or a folder of contacts.
+    ContactPlaceId
+}
+
+local_id! {
+    /// my-mail's own id for a contact. One that is in two accounts is two contacts.
+    ContactId
+}
+
+local_id! {
+    /// my-mail's own id for a group of contacts.
+    ContactGroupId
+}
+
+local_id! {
     /// my-mail's own id for one thing that is to be written to a calendar or an address book. A later one has a higher number.
     ItemChangeId
 }

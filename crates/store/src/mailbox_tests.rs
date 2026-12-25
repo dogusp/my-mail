@@ -13,7 +13,7 @@ use crate::providers::tests::{mailbox, some_servers};
 use crate::testing::path;
 
 /// The tables of an account that stay.
-const STAYS: [&str; 26] = [
+const STAYS: [&str; 60] = [
     "account_addresses",
     "account_capabilities",
     "account_dav_hosts",
@@ -42,6 +42,42 @@ const STAYS: [&str; 26] = [
     "signature_choices",
     "signatures",
     "sync_passes",
+    // The calendars are on a server of their own.
+    "calendars",
+    "calendar_windows",
+    "events",
+    "event_texts",
+    "event_left_out",
+    "occurrences",
+    "handed_out",
+    "item_changes",
+    "change_own",
+    "change_kept",
+    "event_drafts",
+    "reminder_marks",
+    "item_notices",
+    "event_index",
+    "event_index_config",
+    "event_index_data",
+    "event_index_docsize",
+    "event_index_idx",
+    // And the contacts.
+    "contact_accounts",
+    "contact_places",
+    "contacts",
+    "contact_texts",
+    "contact_addresses",
+    "contact_groups",
+    "contact_group_says",
+    "group_members",
+    "contacts_apart",
+    "contact_deletions",
+    "item_change_links",
+    "contact_index",
+    "contact_index_config",
+    "contact_index_data",
+    "contact_index_docsize",
+    "contact_index_idx",
 ];
 
 /// Those that keep how to free space, not what is there.
@@ -84,7 +120,7 @@ fn every_table_is_emptied_or_named_as_one_that_stays() {
         .unwrap();
     let db = Db::new(&connection, path());
     for account in accounts {
-        leave(db, account.parse().unwrap(), true).unwrap();
+        leave(db, account.parse().unwrap(), &Losses::default(), true).unwrap();
     }
     let after = counts(&connection);
     let mut wrong = Vec::new();
@@ -138,7 +174,7 @@ async fn bench(provider: &'static str) -> (tempfile::TempDir, Store, AccountId) 
         )
         .await
         .unwrap();
-    assert!(is_other);
+    assert!(is_other.mail);
     sql(
         &store,
         format!(
@@ -192,7 +228,7 @@ async fn the_same_mailbox_keeps_everything_and_another_starts_anew() {
                 .set_servers(account, same, DavServers::default(), false)
                 .await
                 .unwrap();
-            assert!(!is_other);
+            assert!(!is_other.mail);
             assert_eq!(count(&store, "SELECT count(*) FROM messages").await, 1);
             assert_eq!(count(&store, "SELECT count(*) FROM message_sync").await, 1);
             let confirmed = store.confirmed_folders(account).await.unwrap();
@@ -207,7 +243,7 @@ async fn the_same_mailbox_keeps_everything_and_another_starts_anew() {
                 .set_servers(account, other.clone(), DavServers::default(), false)
                 .await
                 .unwrap();
-            assert!(is_other);
+            assert!(is_other.mail);
             assert_eq!(store.mail_servers(account).await.unwrap(), Some(other));
         }
         for sql in [
@@ -246,7 +282,7 @@ async fn servers_nobody_can_read_are_put_right_without_losing_the_mail() {
         .set_servers(account, same, DavServers::default(), false)
         .await
         .unwrap();
-    assert!(!is_other);
+    assert!(!is_other.mail);
     assert_eq!(count(&store, "SELECT count(*) FROM messages").await, 1);
 }
 
@@ -414,7 +450,7 @@ async fn what_would_be_lost_is_told_and_nothing_changes_until_somebody_says_so()
             .set_servers(account, other.clone(), dav.clone(), anyway)
             .await
             .unwrap();
-        assert!(is_other, "{what}");
+        assert!(is_other.mail && is_other.calendars, "{what}");
         assert_eq!(store.mail_servers(account).await.unwrap(), Some(other));
         assert_eq!(count(&store, "SELECT count(*) FROM messages").await, 0);
         // The drafts are all there, and what may have left is still told as such.

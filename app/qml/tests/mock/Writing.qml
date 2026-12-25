@@ -7,6 +7,7 @@ QtObject {
     property list<string> signatureNames: ["Work", "Short"]
     property int current: 0
     property string html: "Mara Lindqvist<br>Platform · Example Works"
+    property string textMissing
     property list<string> accountTitles: ["Work · you@work.example.com", "Personal · you@example.org"]
     property list<int> newChoices: [0, -1]
     property list<int> replyChoices: [1, -1]
@@ -51,6 +52,10 @@ QtObject {
     function rename(name: string) {
         record("rename " + name)
         signatureNames = signatureNames.map((old, at) => at === current ? name : old)
+    }
+
+    function pastedInPart() {
+        record("pastedInPart")
     }
 
     function setHtml(text: string) {

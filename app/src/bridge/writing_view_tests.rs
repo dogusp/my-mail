@@ -2,6 +2,7 @@ use my_mail_core::writing::AccountSignatures;
 use my_mail_core::{AccountKind, AccountSummary, Picture, Problem, ProblemReason};
 
 use super::super::mail_data::tests::account;
+use super::super::part_missing::SENTENCE;
 use super::*;
 
 struct Bench {
@@ -14,6 +15,7 @@ fn row(id: i64, name: &str) -> SignatureRow {
         id: SignatureId(id),
         name: name.to_owned(),
         html: format!("<p>{name}</p>"),
+        is_missing: false,
     }
 }
 
@@ -77,6 +79,49 @@ fn the_page_shows_the_signatures_and_who_starts_with_them() {
         .iter()
         .position(|window| *window == Settings::default().undo_send);
     assert_eq!(face.undo_time, place(own));
+}
+
+#[test]
+fn a_signature_that_is_not_whole_says_so() {
+    let mut bench = Bench::new();
+    assert_eq!(bench.face().text_missing, "");
+    let long = SignatureRow {
+        is_missing: true,
+        ..row(2, "Short")
+    };
+    bench.signatures(vec![row(1, "Work"), long]);
+    assert_eq!(bench.face().text_missing, "", "it is not on the page");
+    bench.view.select(1);
+    assert_eq!(bench.face().text_missing, SENTENCE);
+    // What is missing does not come back with what is typed.
+    bench.view.set_html("<p>Mara</p>".to_owned());
+    assert_eq!(bench.face().text_missing, SENTENCE);
+    // A new one is whole.
+    bench.view.add();
+    assert_eq!(bench.face().text_missing, "");
+    bench.view.select(1);
+    assert_eq!(bench.face().text_missing, SENTENCE);
+    bench.signatures(vec![row(1, "Work")]);
+    assert_eq!(bench.face().text_missing, "");
+}
+
+#[test]
+fn what_was_pasted_as_words_says_so_as_long_as_it_is_on_the_page() {
+    let mut bench = Bench::new();
+    bench.view.pasted_in_part();
+    assert_eq!(bench.face().text_missing, SENTENCE);
+    // The core's answer to the text changes nothing.
+    bench.signatures(vec![row(1, "Work"), row(2, "Short")]);
+    assert_eq!(bench.face().text_missing, SENTENCE);
+    bench.view.select(1);
+    assert_eq!(bench.face().text_missing, "");
+    // In one the core does not have yet, it stays when the core has it.
+    bench.view.add();
+    bench.view.pasted_in_part();
+    let new = row(3, "New signature");
+    bench.signatures(vec![row(1, "Work"), row(2, "Short"), new]);
+    assert_eq!(bench.face().current, 2);
+    assert_eq!(bench.face().text_missing, SENTENCE);
 }
 
 #[test]

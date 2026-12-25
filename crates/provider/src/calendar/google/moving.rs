@@ -181,23 +181,22 @@ impl<G: AccessTokens> Google<G> {
         let moved = self
             .client
             .move_event(&from, &known, &to, tell(Telling::Nobody));
-        let moved = match moved.await {
-            // Somebody was faster: it was deleted, or moved.
-            Err(error) if ErrorKind::from(error.kind()) == ErrorKind::NotFound => {
-                return match self.client.settle_move(&from, &known.id, &to, zone).await? {
-                    Settled::Done(now) => self.moved(call, &known, &now, parts).await,
-                    Settled::Gone => Ok(MoveOutcome::Gone),
-                    // It is the other calendar that is not there.
-                    Settled::NotDone => Err(error.into()),
-                };
+        let error = match moved.await {
+            Ok(ChangeOutcome::Changed(now)) => return self.moved(call, &known, &now, parts).await,
+            Ok(ChangeOutcome::ChangedElsewhere(now)) => {
+                return Ok(MoveOutcome::ChangedElsewhere(self.news(&now)));
             }
-            moved => moved?,
+            Ok(ChangeOutcome::Gone) => None,
+            Err(error) if ErrorKind::from(error.kind()) == ErrorKind::NotFound => Some(error),
+            Err(error) => return Err(error.into()),
         };
-        Ok(match moved {
-            ChangeOutcome::Changed(now) => return self.moved(call, &known, &now, parts).await,
-            ChangeOutcome::ChangedElsewhere(now) => MoveOutcome::ChangedElsewhere(self.news(&now)),
-            ChangeOutcome::Gone => MoveOutcome::Gone,
-        })
+        // It is not where it was: deleted, or moved, by somebody else or by this very call before an older database was put back.
+        match self.client.settle_move(&from, &known.id, &to, zone).await? {
+            Settled::Done(now) => self.moved(call, &known, &now, parts).await,
+            Settled::Gone => Ok(MoveOutcome::Gone),
+            // It is the other calendar that is not there; or it is back, which the next try sees.
+            Settled::NotDone => Err(error.map_or(CalendarError::Unsettled, Into::into)),
+        }
     }
 
     /// Deletes what is left of single meetings once their series is not there any more: Google does not say that they go too,

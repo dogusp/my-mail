@@ -16,7 +16,7 @@ use my_mail_model::{
     ContactEmail, ContactField, ContactGroups, ContactLabel, ContactNews, ContactOutcome,
     ContactPage, ContactPhone, ContactPlaceRecord, ContactPostal, ContactRecord, ContactRights,
     ContactSaved, ContactWish, ContactWork, DirectoryAnswer, EmailAddress, GroupKey, Kept, Member,
-    NewItemKey, PersonName, RemoteId, StoredContact,
+    NewItemKey, PersonName, RemoteId, Seen, StoredContact,
 };
 use serde::{Deserialize, Serialize};
 
@@ -398,6 +398,37 @@ fn is_said(wished: &ContactCard) -> bool {
             .all(|one| one.label == ContactLabel::Work)
 }
 
+fn read_kept(kept: &Kept, id: &RemoteId) -> Result<Record, ContactRefusal> {
+    Record::from_stored(kept.as_str())
+        .ok()
+        .filter(|record| record.id.as_str() == id.as_str())
+        .ok_or(ContactRefusal::Kept)
+}
+
+/// The contact as the user saw it, with what they wrote themselves since. Outlook makes some fields of others: what it sorts somebody by
+/// changes with the name, and with the company where there is no name.
+fn read_seen(seen: &Seen<ContactField>, id: &RemoteId) -> Result<Record, ContactRefusal> {
+    use ContactField as Ours;
+    let mut record = read_kept(&seen.first, id)?;
+    for own in &seen.own {
+        let answer = read_kept(&own.answer, id)?;
+        let is_made_of = |others: &[Ours]| own.fields.iter().any(|field| others.contains(field));
+        let is_shown_by_itself = answer.card.display_name == card(&answer.card).shown_name();
+        let is_ours = |field: &Field| match field {
+            Field::DisplayName if is_shown_by_itself => true,
+            Field::Initials | Field::SpokenGivenName | Field::SpokenSurname => {
+                is_made_of(&[Ours::Name])
+            }
+            Field::SpokenCompany => is_made_of(&[Ours::Company]),
+            Field::FileAs => is_made_of(&[Ours::Name, Ours::Company]),
+            field => field_of(*field).is_some_and(|field| own.fields.contains(&field)),
+        };
+        let fields = Field::ALL.iter().copied().filter(is_ours);
+        record.take_over(&fields.collect::<Vec<_>>(), &answer);
+    }
+    Ok(record)
+}
+
 fn in_part(record: &Record) -> Vec<ContactField> {
     let fields = record.in_part.iter();
     let mut fields: Vec<_> = fields.filter_map(|field| field_of(*field)).collect();
@@ -567,6 +598,7 @@ impl<M: AccessTokens> Microsoft<M> {
                 news: Vec::new(),
                 cursor: Cursor::write(&Mark::MicrosoftEmpty)?,
                 is_full: true,
+                begins: true,
                 unnamed: 0,
                 has_more: false,
                 stuck: Vec::new(),
@@ -589,6 +621,7 @@ impl<M: AccessTokens> Microsoft<M> {
                 link: round.delta_link.as_str().to_owned(),
             })?,
             is_full,
+            begins: is_full,
             unnamed,
             has_more: false,
             stuck: Vec::new(),
@@ -611,14 +644,10 @@ impl<M: AccessTokens> Microsoft<M> {
     pub(super) async fn write(
         &self,
         call: &ContactCall,
-        from: Option<&Kept>,
+        from: Option<&Seen<ContactField>>,
         attempt: Attempt,
     ) -> Result<ContactOutcome, ContactError> {
-        let kept = |id: &RemoteId| {
-            from.and_then(|kept| Record::from_stored(kept.as_str()).ok())
-                .filter(|record| record.id.as_str() == id.as_str())
-                .ok_or(ContactRefusal::Kept)
-        };
+        let kept = |id| read_seen(from.ok_or(ContactRefusal::Kept)?, id);
         let at = place(&call.place)?;
         match &call.work {
             ContactWork::Create { key, card, groups } => {

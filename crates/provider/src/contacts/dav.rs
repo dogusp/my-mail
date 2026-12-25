@@ -7,18 +7,20 @@
 //!   field, as with the others.
 //! - Which contact is a favourite nobody has agreed on how to write.
 
-use my_mail_dav::{Collection, DavError, Deleted, Homes, Href, Item, Outcome, Telling, name_for};
+use my_mail_dav::{
+    Collection, DavError, Deleted, Homes, Href, Item, Outcome, Telling, is_same, name_for,
+};
 use my_mail_ical::{CardDate, CardVersion, Contact, Member as CardMember, Property};
 use my_mail_model::{
     ContactAbilities, ContactCall, ContactCard, ContactDay, ContactField, ContactGroups,
     ContactMore, ContactNews, ContactOutcome, ContactPlaceRecord, ContactRecord, ContactRights,
-    ContactSaved, ContactWish, ContactWork, GroupKey, GroupMember, GroupRecord, Kept, Member,
-    NewItemKey, RemoteId, StoredContact, Timestamp,
+    ContactSaved, ContactWish, ContactWork, GroupKey, GroupMember, GroupRecord, Member, NewItemKey,
+    RemoteId, Seen, StoredContact, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
 use super::error::{ContactError, ContactRefusal};
-use super::files::{Place, Server, keep, read_kept};
+use super::files::{Place, Server, is_made_from, keep, read_kept};
 use super::{
     ContactRound, Cursor, LOOKS, PlaceList, aside, check_change, done, in_the_way, is_as_wished,
     is_called, more, remote_id, words,
@@ -157,8 +159,65 @@ fn in_part(item: &Card) -> Vec<ContactField> {
     }
 }
 
+/// The properties that say a field.
+const fn names_of(field: ContactField) -> &'static [&'static str] {
+    use ContactField as Ours;
+    match field {
+        Ours::Name => &["N", "FN", "SORT-STRING"],
+        Ours::Nickname => &["NICKNAME"],
+        Ours::Company | Ours::Department => &["ORG"],
+        Ours::JobTitle => &["TITLE"],
+        Ours::Emails => &["EMAIL"],
+        Ours::Phones => &["TEL"],
+        Ours::Addresses => &["ADR"],
+        Ours::Pages => &["URL"],
+        Ours::Chats => &["IMPP"],
+        Ours::Birthday => &["BDAY"],
+        Ours::Notes => &["NOTE"],
+    }
+}
+
+/// The card as the user saw it, with what they wrote themselves since.
+fn read_seen(seen: &Seen<ContactField>, id: &RemoteId) -> Result<Card, ContactRefusal> {
+    let mut item = read_kept::<Contact>(&seen.first, id)?;
+    for own in &seen.own {
+        let answer = read_kept::<Contact>(&own.answer, id)?;
+        if is_made_from(&own.answer, &item) {
+            // Many servers write a card anew in their own way.
+            item = answer;
+            continue;
+        }
+        let (before, now) = (card(&item.file), card(&answer.file));
+        let mut names: Vec<_> = super::told_apart(
+            &own.fields,
+            &[ContactField::Company, ContactField::Department],
+            &before,
+            &now,
+        )
+        .flat_map(names_of)
+        .copied()
+        .collect();
+        // A company without a name is shown by its own.
+        if names.contains(&"ORG")
+            && item.file.full_name() == before.company
+            && answer.file.full_name() == now.company
+        {
+            names.push("FN");
+        }
+        // The time stamp of a change is that of who wrote it last, and tells a later one of the user's own apart from this one.
+        names.push("REV");
+        item.file.take_over(&names, &answer.file);
+    }
+    Ok(item)
+}
+
 /// What a file says: a contact or a group. `None` when it cannot be stored.
 fn news(item: &Card) -> Option<ContactNews> {
+    news_made(item, None)
+}
+
+/// The same of one that a change of ours alone made from this version.
+fn news_made(item: &Card, made_from: Option<&str>) -> Option<ContactNews> {
     let id = remote_id(item.href.as_str())?;
     let shown_name = words::line(&item.file.display_name());
     if item.file.is_group() {
@@ -190,7 +249,7 @@ fn news(item: &Card) -> Option<ContactNews> {
             more: others(&item.file),
             written_at: None,
         },
-        kept: keep(item)?,
+        kept: keep(item, made_from)?,
     })))
 }
 
@@ -306,6 +365,7 @@ impl CardDav {
         cursor: Option<&Cursor>,
     ) -> Result<ContactRound, ContactError> {
         let place = cursor.and_then(Cursor::read);
+        let begins = place.is_none();
         let mut place = place.map_or_else(Place::start, |Marked::Dav(place)| place);
         let portion = self.server.round(id, &mut place).await?;
         let items = portion.items;
@@ -319,6 +379,7 @@ impl CardDav {
             news,
             cursor: Cursor::write(&Marked::Dav(place))?,
             is_full: portion.is_full,
+            begins,
             unnamed: portion.unnamed + unread,
             has_more: portion.has_more,
             stuck: portion.stuck,
@@ -340,7 +401,7 @@ impl CardDav {
     pub(super) async fn write(
         &self,
         call: &ContactCall,
-        from: Option<&Kept>,
+        from: Option<&Seen<ContactField>>,
     ) -> Result<ContactOutcome, ContactError> {
         let homes = self.server.homes().await?;
         let at = At {
@@ -348,7 +409,7 @@ impl CardDav {
             place: &call.place,
             now: moment(call.at),
         };
-        let kept = |id| read_kept::<Contact>(from.ok_or(ContactRefusal::Kept)?, id);
+        let kept = |id| read_seen(from.ok_or(ContactRefusal::Kept)?, id);
         match &call.work {
             ContactWork::Create { key, card, groups } => self.create(&at, key, card, groups).await,
             ContactWork::Change { id, wish } => self.change(&at, kept(id)?, wish).await,
@@ -496,7 +557,9 @@ impl CardDav {
                 Outcome::Saved(saved) => {
                     let now = card(&saved.item.file);
                     let is_as_wished = is_as_wished(&now, &goal, wish);
-                    return Ok(done(all_news(&saved.item), is_as_wished));
+                    let made_from = item.version().filter(|_| saved.is_only_ours);
+                    let news = news_made(&saved.item, made_from);
+                    return Ok(done(news.into_iter().collect(), is_as_wished));
                 }
                 Outcome::ChangedElsewhere(now) => *now,
             };
@@ -530,13 +593,28 @@ impl CardDav {
         id: &RemoteId,
     ) -> Result<ContactOutcome, ContactError> {
         let client = &self.server.client;
-        let deleted = client.delete(at.homes, seen, Telling::Nobody).await?;
-        Ok(match deleted {
-            Deleted::Done(_) => done(vec![ContactNews::Removed(id.clone())], true),
-            Deleted::ChangedElsewhere(now) => ContactOutcome::ChangedElsewhere {
-                fields: card(&seen.file).differences(&card(&now.file)),
-                news: all_news(&now),
-            },
+        let mut item = seen.clone();
+        for _ in 0..LOOKS {
+            let now = match client.delete(at.homes, &item, Telling::Nobody).await? {
+                Deleted::Done(_) => return Ok(done(vec![ContactNews::Removed(id.clone())], true)),
+                Deleted::ChangedElsewhere(now) => *now,
+            };
+            // Which groups it is in says nothing about whether it is wanted.
+            let mut without = now.file.clone();
+            let groups = seen.file.categories();
+            without.set_categories(&groups.iter().map(String::as_str).collect::<Vec<_>>());
+            if !is_same(&without, &seen.file) {
+                return Ok(ContactOutcome::ChangedElsewhere {
+                    fields: card(&seen.file).differences(&card(&now.file)),
+                    news: all_news(&now),
+                });
+            }
+            item = now;
+        }
+        // Somebody puts it into other groups all the time.
+        Ok(ContactOutcome::ChangedElsewhere {
+            fields: Vec::new(),
+            news: all_news(&item),
         })
     }
 

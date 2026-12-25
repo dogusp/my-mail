@@ -45,6 +45,12 @@ impl LocalTime {
         Timestamp::from_unix_millis(seconds * 1000)
     }
 
+    /// The same time on another day.
+    #[must_use]
+    pub const fn on(self, day: Day) -> Self {
+        Self { day, ..self }
+    }
+
     /// Its day.
     #[must_use]
     pub const fn day(self) -> Day {

@@ -2,8 +2,8 @@
 
 use jiff::tz::TimeZone;
 use my_mail_google::EventRecord;
-use my_mail_ical::{Calendar, InstanceTime, Series, Source, Window};
-use my_mail_model::{EventKind, OccurrenceRow, OccurrenceTime, StoredEvent};
+use my_mail_ical::{InstanceTime, Series, Source, Window};
+use my_mail_model::{EventKind, EventTime, OccurrenceRow, OccurrenceTime, StoredEvent, Timestamp};
 
 use super::error::Refusal;
 use super::{Calendars, Span, dav, times};
@@ -51,29 +51,19 @@ pub(super) fn of<M, G>(
     }
 }
 
-/// An event with one time.
 fn one(event: &StoredEvent, span: Span, own: &TimeZone) -> Occurrences {
     let event = &event.event;
     let row = || {
-        let (start, end) = times::calendar_times(&event.time).ok()?;
         let (from, until) = times::span(&event.time, own)?;
         let is_in = times::to_model(from) < span.until
             && (times::to_model(until) > span.from
                 || (from == until && times::to_model(from) >= span.from));
-        let time = if start.is_day() {
-            OccurrenceTime::AllDay(times::day(start.date())?, times::day(end.date())?)
-        } else {
-            // The moments the server said, where it did: a clock alone does not tell the two hours of one night.
-            let (from, until) = event
-                .moments
-                .unwrap_or((times::to_model(from), times::to_model(until)));
-            OccurrenceTime::Timed(from, until)
-        };
         let key = event.key();
+        let row = once(&event.time, event.moments, own)?;
         is_in.then_some(OccurrenceRow {
-            key: key.or_else(|| times::key_at(&start, own))?,
-            time,
+            key: key.unwrap_or(row.key),
             said_by: key,
+            ..row
         })
     };
     Occurrences {
@@ -82,30 +72,39 @@ fn one(event: &StoredEvent, span: Span, own: &TimeZone) -> Occurrences {
     }
 }
 
-/// Google's series, made countable: its own lines after the first meeting.
-pub(super) fn google_series(record: &EventRecord) -> Option<Series> {
-    let made = my_mail_ical::Event::new(
-        "series",
-        &record.start,
-        &record.end,
-        jiff::Timestamp::UNIX_EPOCH,
-    );
-    let text = made.component().to_text();
-    let (head, _) = text.rsplit_once("END:VEVENT")?;
-    let mut file = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{head}");
-    for line in record.repeats.as_ref()?.lines() {
-        file.push_str(line);
-        file.push_str("\r\n");
-    }
-    file.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
-    Calendar::read(file.as_bytes())
-        .ok()?
-        .series
-        .into_iter()
-        .next()
+/// Something that takes place once. The moments are those the server said, where it did: a clock alone does not tell the
+/// two hours of one night.
+pub(super) fn once(
+    time: &EventTime,
+    moments: Option<(Timestamp, Timestamp)>,
+    own: &TimeZone,
+) -> Option<OccurrenceRow> {
+    let (start, end) = times::calendar_times(time).ok()?;
+    let when = if start.is_day() {
+        OccurrenceTime::AllDay(times::day(start.date())?, times::day(end.date())?)
+    } else {
+        let (from, until) = if let Some(moments) = moments {
+            moments
+        } else {
+            let (from, until) = times::span(time, own)?;
+            (times::to_model(from), times::to_model(until))
+        };
+        OccurrenceTime::Timed(from, until)
+    };
+    Some(OccurrenceRow {
+        key: times::key_at(&start, own)?,
+        time: when,
+        said_by: None,
+    })
 }
 
-fn count(series: &Series, span: Span, own: &TimeZone) -> Occurrences {
+/// Google's series, whose lines stand beside it.
+pub(super) fn google_series(record: &EventRecord) -> Option<Series> {
+    let lines = record.repeats.as_ref()?.lines();
+    super::counting::series_of(&record.start, &record.end, lines.iter().map(String::as_str))
+}
+
+pub(super) fn count(series: &Series, span: Span, own: &TimeZone) -> Occurrences {
     let window = Window {
         from: times::from_model(span.from).unwrap_or(jiff::Timestamp::MIN),
         until: times::from_model(span.until).unwrap_or(jiff::Timestamp::MAX),

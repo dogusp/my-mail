@@ -12,18 +12,20 @@ use crate::db::Db;
 use crate::rules;
 use crate::sync;
 use crate::writing::drafts_not_on_server;
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, calendars, contacts};
 
 /// What of an account is on this computer only and would be lost with it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NotOnServer {
     /// How many things the user did are not on the server yet: steps, counted as in
-    /// [`Store::waiting_steps`]; answers to invitations on their way; and automatic replies that were
-    /// changed and not saved; and rules the server does not have as they are here.
+    /// [`Store::waiting_steps`]; those in calendars and contacts; answers to invitations on their way; automatic replies that
+    /// were changed and not saved; and rules the server does not have as they are here.
     pub changes: u32,
     /// The drafts the server does not have as they are here (never saved, or with words, files or their
     /// deletion still to come), but for those in the outbox.
     pub drafts: Vec<DraftId>,
+    /// How many events were written and never sent.
+    pub event_drafts: u32,
     /// How many mails are in the outbox, those that failed or may have been sent included.
     pub unsent: u32,
     /// How many messages wait in the Snoozed folder, on the server too. Only when they come back is
@@ -56,8 +58,14 @@ pub(crate) fn of(db: Db<'_>, account: &str) -> Result<NotOnServer, StoreError> {
         changes: steps::waiting_of(db, account)?
             .saturating_add(answers)
             .saturating_add(replies)
+            .saturating_add(calendars::waiting_steps(db, account)?)
+            .saturating_add(contacts::waiting_steps(db, account)?)
             .saturating_add(rules::waiting(db, account)?),
         drafts: drafts_not_on_server(db, account)?,
+        event_drafts: db.count(
+            "SELECT count(*) FROM event_drafts WHERE account_id = ?1",
+            [account],
+        )?,
         unsent: db.count(
             "SELECT count(*) FROM outbox AS o JOIN drafts AS d ON d.id = o.draft_id \
              WHERE d.account_id = ?1",
@@ -113,7 +121,7 @@ mod tests {
 
     /// Every table. One that is new belongs here and in ARCHITECTURE §9.2, once it is decided whether
     /// the question before an account is removed has to count it.
-    const TABLES: [(&str, Fate); 64] = [
+    const TABLES: [(&str, Fate); 91] = [
         ("account_addresses", Elsewhere),
         ("account_capabilities", Elsewhere),
         ("account_dav_hosts", Taste),
@@ -127,25 +135,50 @@ mod tests {
         ("agenda_series", Elsewhere),
         ("agendas", Elsewhere),
         ("automatic_replies", Counted),
+        ("calendar_windows", Elsewhere),
+        ("calendars", Taste),
         ("categories", Counted),
+        ("change_kept", Elsewhere),
+        ("change_own", Elsewhere),
         ("collapsed_accounts", Taste),
         ("collapsed_folders", Taste),
         ("confirmed_folders", Taste),
+        ("contact_accounts", Taste),
+        ("contact_addresses", Elsewhere),
+        ("contact_deletions", Elsewhere),
+        ("contact_group_says", Elsewhere),
+        ("contact_groups", Elsewhere),
+        ("contact_index", Elsewhere),
+        ("contact_places", Elsewhere),
+        ("contact_texts", Elsewhere),
+        ("contacts", Taste),
+        ("contacts_apart", Taste),
         ("contents", Elsewhere),
         ("draft_answers", Counted),
         ("draft_copies", Elsewhere),
         ("draft_files", Counted),
         ("drafts", Counted),
         ("drafts_to_list", Elsewhere),
+        ("event_drafts", Counted),
+        ("event_index", Elsewhere),
+        ("event_left_out", Elsewhere),
+        ("event_texts", Elsewhere),
+        ("events", Elsewhere),
         ("favourite_folders", Taste),
         ("folder_changes", Counted),
         ("folder_list_sync", Elsewhere),
         ("folder_numberings", Elsewhere),
         ("folders", Elsewhere),
+        ("group_members", Elsewhere),
+        ("handed_out", Elsewhere),
+        ("item_change_links", Elsewhere),
+        ("item_changes", Counted),
+        ("item_notices", Taste),
         ("loose_contents", Elsewhere),
         ("mailbox_missing", Elsewhere),
         ("mailbox_sync", Elsewhere),
         ("meeting_answers", Counted),
+        ("meetings_by_mail", Elsewhere),
         ("message_arrivals", Elsewhere),
         ("message_attachments", Elsewhere),
         ("message_bodies", Elsewhere),
@@ -156,6 +189,7 @@ mod tests {
         ("message_sync", Elsewhere),
         ("messages", Elsewhere),
         ("missing_messages", Elsewhere),
+        ("occurrences", Elsewhere),
         ("outbox", Counted),
         ("parcel_ids", Taste),
         ("parcels", Counted),
@@ -164,6 +198,7 @@ mod tests {
         ("recent_folders", Taste),
         ("recent_searches", Stays),
         ("recipients", Elsewhere),
+        ("reminder_marks", Taste),
         ("rule_accounts", Taste),
         ("rule_mail", Elsewhere),
         ("rules", Counted),
@@ -195,7 +230,7 @@ mod tests {
         let mut there: Vec<String> = connection
             .prepare(
                 "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-                 AND name NOT LIKE 'search_index_%' ORDER BY name",
+                 AND name NOT LIKE 'search_index_%' AND name NOT LIKE 'event_index_%' AND name NOT LIKE 'contact_index_%' ORDER BY name",
             )
             .unwrap()
             .query_map([], |row| row.get(0))

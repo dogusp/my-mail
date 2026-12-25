@@ -146,6 +146,9 @@ TestCase {
 
     function init() {
         testCase.width = 800
+        const window = testCase.Window.window
+        window.width = 800
+        tryCompare(window.contentItem, "width", 800)
     }
 
     function cleanup() {
@@ -533,6 +536,86 @@ TestCase {
         compare(child(h, "incomingHost").text, "imap")
         verify(child(h, "incomingHost").invalid)
         verify(servers.visible)
+    }
+
+    // --- In a narrow window (§3.44) ---------------------------------------------------------------------
+
+    function makeNarrow(card) {
+        const window = testCase.Window.window
+        window.width = 500
+        tryCompare(window.contentItem, "width", 500)
+        const h = make(card)
+        h.account.width = 476
+        h.account.x = 12
+        waitForRendering(h)
+        return h
+    }
+
+    // Where a part of the card is in it.
+    function boxOf(h, item) {
+        const at = item.mapToItem(h.account, 0, 0)
+        return { left: at.x, top: at.y, right: at.x + item.width, bottom: at.y + item.height }
+    }
+
+    function test_narrow_the_first_card() {
+        const h = makeNarrow()
+        verify(h.account.narrow && !h.card.drawsFrame)
+        const content = boxOf(h, child(h, "addingContent"))
+        compare(content.left, Theme.space24)
+        compare(content.right, 476 - Theme.space24)
+        const kinds = h.adding.kinds.map(kind => boxOf(h, child(h, "kind-" + kind.kind)))
+        compare(new Set(kinds.map(kind => kind.left)).size, 2, "two columns")
+        verify(kinds.every(kind => kind.right <= content.right))
+    }
+
+    function test_narrow_the_servers() {
+        const h = makeNarrow("by hand")
+        const host = boxOf(h, child(h, "incomingHost"))
+        const port = boxOf(h, child(h, "incomingPort"))
+        const encryption = boxOf(h, child(h, "incomingEncryption"))
+        verify(host.bottom <= port.top, "the server has a line of its own")
+        verify(port.top < encryption.bottom && port.right <= encryption.left, "port and encryption share the next")
+        verify(encryption.right <= 476 - Theme.space24)
+        compare(host.right, 476 - Theme.space24)
+    }
+
+    // The buttons stay in sight, on a ground of their own, and the keyboard brings nothing under them.
+    function test_narrow_the_buttons_stay_in_sight() {
+        const h = makeNarrow("by hand")
+        const foot = h.account.foot
+        compare(foot.lift, 0)
+        verify(!findChild(foot, "footGround").visible)
+        h.account.sight = 300
+        const button = child(h, "button-use-servers")
+        verify(foot.lift > 0 && findChild(foot, "footGround").visible)
+        compare(Math.round(button.mapToItem(h.account, 0, button.height).y), 300 - Theme.space24)
+        verify(foot.covered >= button.height + Theme.space24)
+        verify(Qt.colorEqual(findChild(foot, "footGround").color, Theme.pane))
+        mouseClick(button)
+        verify(h.adding.calls.length > 0, "it is pressed where it is seen")
+        h.account.sight = Infinity
+        compare(foot.lift, 0)
+    }
+
+    function test_the_two_ways_stand_below_each_other_with_large_text() {
+        const h = makeNarrow("how gmail")
+        compare(findChild(h.card, "way1").Accessible.name, "Calendar and contacts. App password: no. Own client: yes.")
+        Session.textScale = 1.5
+        waitForRendering(h)
+        const heads = []
+        const lines = []
+        for (let at = 0; findChild(h.card, "way" + at); ++at) {
+            const row = findChild(h.card, "way" + at)
+            verify(boxOf(h, row).right <= 476)
+            if (row.Accessible.role === Accessible.Heading)
+                heads.push(row.Accessible.name)
+            else
+                lines.push(row.Accessible.name)
+        }
+        compare(heads, ["App password", "Own client"])
+        const half = lines.length / 2
+        verify(lines.includes("Calendar and contacts, no") && lines.includes("Calendar and contacts, yes"))
+        verify(lines.slice(half).every(line => line.endsWith(", yes")))
     }
 
     function test_what_is_checked_and_where_mail_goes() {

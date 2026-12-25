@@ -29,6 +29,8 @@ mod actions;
 mod agenda;
 mod answers;
 mod bodies;
+mod calendars;
+mod contacts;
 mod contents;
 mod database;
 mod dav_servers;
@@ -87,6 +89,21 @@ pub use bodies::{
     AttachmentKind, AttachmentRecord, BlockedSender, BodyKind, BodyRevision, ConversationPart,
     Keeping, KeptBody, MessageToRead, PictureSender,
 };
+pub use calendars::{
+    AskedItem, CALENDAR_GONE, CHANGED_ELSEWHERE, CalendarContents, CalendarLook, CalendarMonth,
+    CalendarPage, CalendarView, CalendarWindow, Counted, EventDraftRow, EventOfUid, EventSigns,
+    EventsOfUid, FATE_UNKNOWN, FoundEvent, FoundEvents, GONE, ItemCall, ItemEnd, ItemNotice,
+    ItemOutcome, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, MAX_LOOKS, MAX_REMEMBERED,
+    MOST_PARTS, MOST_REMEMBERED, MOST_TRIES, MeetingByMail, MonthDay, MonthSpan, NewItemChange,
+    NextEvent, OpenEvent, ReminderMark, ShownCalendar, ToCount, ToRead, ToldGuests, ViewRow,
+    ViewSpan, WHICH_OCCURRENCE, WOULD_COME_BACK, WaitingItem, Waits, WindowId, WindowWish,
+};
+pub use contacts::{
+    ContactAccount, ContactCounts, ContactOrder, ContactPage, ContactPlace, ContactRow,
+    ContactToRead, ContactsOf, FileFrom, Lately, MessageWith, OpenContact, OpenGroup, PLACE_GONE,
+    SameBy, ShownGroup, SuggestedContact, Twins, fields_changed_elsewhere,
+};
+pub use dav_servers::MovedServers;
 pub use draft_answers::DraftAnswer;
 pub use draft_files::{Copied, CopyError};
 pub use draft_rows::{DraftListing, DraftToList, ListedDraft};

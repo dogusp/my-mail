@@ -41,6 +41,9 @@ pub struct Saved<F> {
     pub told: Told,
     /// Everything that was wished is there. A server that keeps less than it was given makes it `false`.
     pub is_as_wished: bool,
+    /// The server took what was sent in place of exactly the version it was made from, so nobody else wrote any of [`Self::item`]. Only
+    /// who writes in the instant until it is read again is not told apart.
+    pub is_only_ours: bool,
 }
 
 /// What became of a change.
@@ -159,6 +162,7 @@ impl Dav {
         Outcome::Saved(Box::new(Saved {
             told: plan.told(Some(&item.file), Some(wished)),
             is_as_wished: has_all(base, wished, &item.file),
+            is_only_ours: false,
             item,
         }))
     }
@@ -426,7 +430,11 @@ impl Dav {
                             .saved(item.href.clone(), &receipt, wished)
                             .await
                             .ok_or(DavError::OutcomeUnknown)?;
-                        return Ok(Self::found(now, &plan, base, wished));
+                        let mut outcome = Self::found(now, &plan, base, wished);
+                        if let Outcome::Saved(saved) = &mut outcome {
+                            saved.is_only_ours = true;
+                        }
+                        return Ok(outcome);
                     }
                     Sent::Gone => {
                         self.nothing(&item.href).await?;
@@ -684,9 +692,10 @@ pub enum Split {
         /// The new one.
         after: Box<Saved<Calendar>>,
     },
-    /// Somebody else changed the series since; this is what is there, and there is no second one.
+    /// Somebody else changed the series since; this is what is there. There is no second one, unless the series was ended before that or
+    /// somebody changed the second one too.
     ChangedElsewhere(Box<Item<Calendar>>),
-    /// The series is not there any more, and there is no second one.
+    /// The series is not there any more. A second one an earlier call made stays: it may be the only one that has these meetings.
     Gone,
 }
 
@@ -736,13 +745,27 @@ impl Dav {
             .as_ref()
             .is_some_and(|now| is_same(&item.file, &now.file));
         if !is_ended && !is_untouched {
-            // Somebody was faster, before this call or between two of them.
-            if let Some(made) = self.now(&second, after).await?
-                && is_done(None, after, &made.file)
+            // Somebody was faster, before this call or between two of them. What was made goes only where the series was just seen and
+            // still has the meetings from the cut on: by the rule it had. A database put back can ask for a cut that ended long ago.
+            let goes_on = now
+                .as_ref()
+                .is_some_and(|now| rules(&now.file) == rules(&item.file));
+            if goes_on
+                && let Some(made) = self.now(&second, after).await?
+                // With the marks for whoever tells the people, as it was written.
+                && is_same(later.file.as_ref().unwrap_or(after), &made.file)
             {
                 self.take_back(homes, &made).await?;
             }
             return Ok(now.map_or(Split::Gone, |now| Split::ChangedElsewhere(Box::new(now))));
+        }
+        if is_ended
+            && !is_untouched
+            && let Some(now) = now
+            && self.now(&second, after).await?.is_none()
+        {
+            // The new one is made before the old one ends, so it was there, and somebody deleted it. Nobody is invited to it again.
+            return Ok(Split::ChangedElsewhere(Box::new(now)));
         }
         let made = match self.create(homes, at, name, after, telling).await? {
             Outcome::Saved(made) => made,
@@ -754,22 +777,36 @@ impl Dav {
                 told: later.told(Some(&item.file), Some(later.file.as_ref().unwrap_or(after))),
                 item: *item,
                 is_as_wished: false,
+                is_only_ours: false,
             }),
             Outcome::Gone => return Err(DavError::NotFound),
         };
+        // This call saw the whole series as it was, so the cut never ended, and what is still as it was made is no more than its first half.
+        let is_ours = is_untouched && made.is_as_wished;
         match self.change(homes, at, item, before, telling).await? {
             Outcome::Saved(before) => Ok(Split::Done {
                 before,
                 after: made,
             }),
             Outcome::ChangedElsewhere(now) => {
-                self.take_back(homes, &made.item).await?;
+                if is_ours {
+                    self.take_back(homes, &made.item).await?;
+                }
                 Ok(Split::ChangedElsewhere(now))
             }
             Outcome::Gone => {
-                self.take_back(homes, &made.item).await?;
+                if is_ours {
+                    self.take_back(homes, &made.item).await?;
+                }
                 Ok(Split::Gone)
             }
         }
     }
+}
+
+/// What a series repeats by.
+fn rules(file: &Calendar) -> Vec<my_mail_ical::Rule> {
+    let mut masters = file.series.iter().filter_map(|series| series.master());
+    let repeats = masters.next().map(my_mail_ical::Event::repeats);
+    repeats.map(|repeats| repeats.rules).unwrap_or_default()
 }

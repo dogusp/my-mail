@@ -397,6 +397,19 @@ impl FakeDav {
         });
     }
 
+    /// After the next `after` requests the connection is gone until [`FakeDav::recover`]: the first one that fails does so as
+    /// `fault` says, and no later one arrives. A client that repeats what it reads notices this, and not a single failure.
+    pub fn cut_after(&self, after: usize, fault: Fault) {
+        self.fail_after(after, fault);
+        self.state().rules.push(Rule {
+            method: String::new(),
+            path: String::new(),
+            fault: Fault::LostRequest,
+            times: usize::MAX,
+            after,
+        });
+    }
+
     /// Nothing goes wrong any more.
     pub fn recover(&self) {
         self.state().rules.clear();

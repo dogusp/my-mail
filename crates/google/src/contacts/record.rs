@@ -148,6 +148,23 @@ impl ContactRecord {
         }
     }
 
+    /// Says what `from` says in these fields, and nothing else of it. It keeps its own version.
+    pub fn take_over(&mut self, fields: &[ContactField], from: &Self) {
+        for field in fields {
+            let name = field.google_name();
+            match from.raw.get(name) {
+                Some(entries) => drop(self.raw.insert(name.to_owned(), entries.clone())),
+                None => drop(self.raw.remove(name)),
+            }
+        }
+        let says = |field: &ContactField| if fields.contains(field) { from } else { &*self };
+        let in_part = ContactField::ALL.into_iter();
+        let in_part = in_part.filter(|field| says(field).in_part.contains(field));
+        let in_part = in_part.collect();
+        self.card = ContactCard::read(&self.raw, false).0;
+        self.in_part = in_part;
+    }
+
     pub(super) fn raw(&self) -> &Map<String, Value> {
         &self.raw
     }
@@ -173,6 +190,33 @@ impl ContactRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_fields_that_are_named_are_taken_over() {
+        let read = |names: Value, notes: Value| {
+            let person = json!({
+                "resourceName": "people/c1", "metadata": {"sources": [{"type": "CONTACT", "id": "1", "etag": "c"}]},
+                "names": names, "biographies": notes
+            });
+            match parse(person, true) {
+                Entry::Contact(contact) => *contact,
+                other => panic!("{other:?}"),
+            }
+        };
+        let first = read(json!([{"givenName": "Ann"}]), json!([{"value": "seen"}]));
+        let answer = read(json!([{"givenName": "Bea"}]), json!([{"value": "theirs"}]));
+        let mut seen = first.clone();
+        seen.take_over(&[ContactField::Name], &answer);
+        assert_eq!(seen.raw.get("names"), answer.raw.get("names"));
+        assert_eq!(seen.raw.get("biographies"), first.raw.get("biographies"));
+        let both = read(json!([{"givenName": "Bea"}]), json!([{"value": "seen"}]));
+        assert_eq!(seen.card, both.card);
+        // What the answer says nothing of is empty.
+        let mut empty = answer.clone();
+        empty.raw.remove("biographies");
+        seen.take_over(&[ContactField::Notes], &empty);
+        assert_eq!(seen.raw.get("biographies"), None);
+    }
 
     #[test]
     fn a_person_is_a_contact_deleted_or_unreadable() {

@@ -93,21 +93,28 @@ impl Mailbox for Tokens {
 
 /// A clock moved by hand. Moving it wakes whoever waits, like the real one.
 #[derive(Clone)]
-struct ManualClock(watch::Sender<(Now, TimeZone)>);
+pub(crate) struct ManualClock(watch::Sender<(Now, TimeZone)>);
 
 impl ManualClock {
-    fn new(wall: Timestamp, zone: TimeZone) -> Self {
+    pub(crate) fn new(wall: Timestamp, zone: TimeZone) -> Self {
         Self(watch::Sender::new((Now { wall, steady: 0 }, zone)))
     }
 
     /// Time goes by; asleep, only on the wall.
-    fn pass(&self, millis: i64, asleep: bool) {
+    pub(crate) fn pass(&self, millis: i64, asleep: bool) {
         self.0.send_modify(|(now, _)| {
             now.wall = Timestamp::from_unix_millis(now.wall.unix_millis() + millis);
             if !asleep {
                 now.steady += millis;
             }
         });
+    }
+}
+
+impl ManualClock {
+    /// The computer is somewhere else.
+    pub(crate) fn travel(&self, zone: TimeZone) {
+        self.0.send_modify(|(_, there)| *there = zone);
     }
 }
 

@@ -67,9 +67,14 @@ pub struct MailStatusRust {
 }
 
 impl cxx_qt::Initialize for qobject::MailStatus {
-    fn initialize(self: Pin<&mut Self>) {
+    fn initialize(mut self: Pin<&mut Self>) {
         let thread = self.qt_thread();
         hub::attach_status(thread.clone());
+        let room = hub::room();
+        self.as_mut()
+            .rust_mut()
+            .view
+            .set_room(room.one_pane(), room.opened());
         let Some(context) = context::get() else {
             tracing::error!("MailStatus created without an application context; it stays empty");
             return;
@@ -116,9 +121,15 @@ impl qobject::MailStatus {
         hub::search(super::search::qobject::Search::minute);
     }
 
-    /// What the list's folder holds.
-    pub(crate) fn show_folder(mut self: Pin<&mut Self>, text: &str) {
+    /// What the list's folder holds, the same in short, and where the selected message is there.
+    pub(crate) fn show_folder(mut self: Pin<&mut Self>, text: [String; 3]) {
         self.as_mut().rust_mut().view.set_folder_text(text);
+        self.show();
+    }
+
+    /// Whether the window has one pane, and whether a message is what it shows.
+    pub(crate) fn show_room(mut self: Pin<&mut Self>, one_pane: bool, opened: bool) {
+        self.as_mut().rust_mut().view.set_room(one_pane, opened);
         self.show();
     }
 

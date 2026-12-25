@@ -69,6 +69,7 @@ struct Bench {
     accounts: Vec<Account>,
     settings: watch::Sender<Settings>,
     agenda: mpsc::UnboundedReceiver<agenda::Input>,
+    calendar: mpsc::UnboundedReceiver<calendar::Input>,
     inputs: mpsc::UnboundedSender<Input>,
     events: Events,
     hub: JoinHandle<()>,
@@ -86,12 +87,14 @@ impl Bench {
         }
         let settings = watch::Sender::new(Settings::default());
         let (agenda_tx, agenda) = mpsc::unbounded_channel();
+        let (calendar_tx, calendar) = mpsc::unbounded_channel();
         let (tx, rx) = mpsc::unbounded_channel();
         let opened = open(Parts {
             store: store.clone(),
             settings: settings.subscribe(),
             bus: Some(desktop.bus()),
             agenda: Some(agenda_tx),
+            calendar: Some(calendar_tx),
             since: Timestamp::from_unix_millis(START),
             pace: Pace {
                 gather: Duration::from_millis(80),
@@ -106,6 +109,7 @@ impl Bench {
             accounts,
             settings,
             agenda,
+            calendar,
             inputs: opened.inputs,
             events: Events::new(rx),
             hub: tokio::spawn(opened.run),
@@ -505,7 +509,7 @@ async fn unsent_mail_is_told_of_when_the_window_is_away() {
 }
 
 #[tokio::test]
-async fn the_agenda_hears_of_meetings_and_of_the_window() {
+async fn the_agenda_and_the_calendar_hear_of_meetings_and_of_the_window() {
     let mut bench = Bench::new().await;
     // Also when nothing is told of.
     bench
@@ -524,6 +528,13 @@ async fn the_agenda_hears_of_meetings_and_of_the_window() {
         .unwrap();
     assert!(matches!(heard, Some(agenda::Input::Looked)));
     assert!(bench.agenda.is_empty());
+    let heard = bench.calendar.recv().await;
+    assert!(matches!(heard, Some(calendar::Input::MeetingMail(id)) if id == bench.accounts[1].id));
+    assert!(matches!(
+        bench.calendar.recv().await,
+        Some(calendar::Input::Looked)
+    ));
+    assert!(bench.calendar.is_empty());
     bench.stop().await;
 }
 

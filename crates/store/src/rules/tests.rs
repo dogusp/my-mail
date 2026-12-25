@@ -223,7 +223,7 @@ impl Bench {
         let account = self.account;
         let rules = self.db(|db| sorting(db, account));
         let look = self.look(&messages);
-        self.db(|db| did(db, account, &rules, &does, &look, at(NOW)))
+        self.db(|db| did(db, account, &rules, &does, &[], &look, at(NOW)))
             .unwrap()
     }
 
@@ -837,8 +837,32 @@ fn a_rule_acts_once_and_whole() {
     let account = bench.account;
     let rules = bench.db(|db| sorting(db, account));
     let look = bench.look(&[id]);
-    let touched = bench.db(|db| did(db, account, &rules, &does, &look, at(NOW)));
+    let touched = bench.db(|db| did(db, account, &rules, &does, &[], &look, at(NOW)));
     assert!(touched.unwrap().is_empty());
+}
+
+/// A text nobody could read is noted with the turn of its message, and not when that waits to be looked at again.
+#[test]
+fn an_unread_text_is_noted_in_the_same_step() {
+    let mut bench = Bench::new();
+    let first = bench.save(false, "Here", "x");
+    bench.save(false, "Second", "z");
+    bench.arrives(message("a", "x", NOW));
+    let (account, id) = (bench.account, bench.id("a"));
+    let look = bench.look(&[id]);
+    let done = bench.db(|db| did(db, account, &[], &[], &[first], &look, at(NOW)));
+    assert!(done.is_none(), "by other rules than those of now");
+    let problems = |bench: &mut Bench| -> Vec<_> {
+        let rules = bench.list();
+        rules.iter().map(|rule| rule.problem).collect()
+    };
+    assert_eq!(problems(&mut bench), [None, None]);
+    assert_eq!(bench.waiting(), ["a"]);
+    let rules = bench.db(|db| sorting(db, account));
+    let done = bench.db(|db| did(db, account, &rules, &[], &[first], &look, at(NOW)));
+    assert!(done.is_some_and(|touched| touched.is_empty()));
+    assert_eq!(problems(&mut bench), [Some(RuleProblem::TextUnread), None]);
+    assert_eq!(bench.waiting(), Vec::<String>::new());
 }
 
 /// What the user or the server changed about a message while it was looked at. A rule that deletes may have excepted it.
@@ -913,7 +937,7 @@ fn nothing_is_done_to_a_message_on_old_knowledge() {
         assert_eq!(ran, RuleRun::LookAgain(again), "{what}");
         assert_eq!(bench.folder_of("b"), bench.inbox, "{what}");
 
-        let done = bench.db(|db| did(db, account, &stamps, &does, &look, at(NOW)));
+        let done = bench.db(|db| did(db, account, &stamps, &does, &[], &look, at(NOW)));
         assert_eq!(done.is_some(), is_one, "{what}");
         assert_eq!(bench.folder_of("a"), bench.inbox, "{what}: it was deleted");
         assert_eq!(bench.folder_of("b") == bench.inbox, !is_one, "{what}");
@@ -921,7 +945,7 @@ fn nothing_is_done_to_a_message_on_old_knowledge() {
         assert_eq!(bench.waiting(), left, "{what}: it is looked at again");
         // By what is known now it has its turn.
         let look = bench.look(&[a, b]);
-        let done = bench.db(|db| did(db, account, &stamps, &[], &look, at(NOW)));
+        let done = bench.db(|db| did(db, account, &stamps, &[], &[], &look, at(NOW)));
         assert!(done.is_some(), "{what}");
         assert_eq!(bench.waiting(), Vec::<String>::new(), "{what}");
     }
@@ -949,7 +973,7 @@ fn a_message_that_was_put_away_meanwhile_stays_there() {
         actions: vec![MailAction::Delete],
         messages: vec![a, b],
     }];
-    let done = bench.db(|db| did(db, account, &stamps, &does, &look, at(NOW)));
+    let done = bench.db(|db| did(db, account, &stamps, &does, &[], &look, at(NOW)));
     assert!(done.unwrap().is_empty());
     assert_eq!(bench.folder_of("a"), travel);
     assert_eq!(bench.waiting(), Vec::<String>::new());
@@ -998,13 +1022,13 @@ fn a_rule_that_changed_since_the_look_does_nothing() {
         }];
         let look = bench.look(&[id]);
         change(&mut bench, first);
-        let done = bench.db(|db| did(db, account, &rules, &does, &look, at(NOW)));
+        let done = bench.db(|db| did(db, account, &rules, &does, &[], &look, at(NOW)));
         assert!(done.is_none(), "{which}");
         assert_eq!(bench.folder_of("a"), bench.inbox, "{which}");
         assert_eq!(bench.waiting(), ["a"], "{which}: it is looked at again");
         // By the rules of now it has its turn.
         let rules = bench.db(|db| sorting(db, account));
-        let done = bench.db(|db| did(db, account, &rules, &[], &look, at(NOW)));
+        let done = bench.db(|db| did(db, account, &rules, &[], &[], &look, at(NOW)));
         assert!(done.is_some_and(|touched| touched.is_empty()));
         assert_eq!(bench.waiting(), Vec::<String>::new());
     }
@@ -1372,7 +1396,7 @@ proptest! {
                     let actions = if moves { bench.moves() } else { vec![RuleAction::Flag] };
                     let other = super::tests::rule("Here", "x", actions);
                     bench.db(|db| save(db, account, Some(rule), false, other, at(NOW)));
-                    let done = bench.db(|db| did(db, account, &seen, &old, &look, at(NOW)));
+                    let done = bench.db(|db| did(db, account, &seen, &old, &[], &look, at(NOW)));
                     // Without a rule that sorts there was nothing to be done by an old one.
                     prop_assert_eq!(done.is_none(), is_on);
                     if is_on {
@@ -1535,7 +1559,7 @@ fn in_another_mailbox_the_rules_of_this_computer_stay_and_leave_its_old_mail_alo
     let account = bench.account;
     let later = NOW + 400 * DAY;
     bench.db(|db| {
-        crate::mailbox::leave(db, account, true)?;
+        crate::mailbox::leave(db, account, &crate::Losses::default(), true)?;
         // `leave` takes the time of the clock.
         of_another_mailbox(db, &account.to_string(), at(later))
     });
@@ -1651,14 +1675,28 @@ async fn a_message_can_be_looked_at_later() {
         mails: mail,
     };
     let touched = store
-        .rules_did(account, vec![stamp], does.clone(), look.clone(), at(NOW))
+        .rules_did(
+            account,
+            vec![stamp],
+            does.clone(),
+            Vec::new(),
+            look.clone(),
+            at(NOW),
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(touched.messages.len(), 1);
     assert!(
         store
-            .rules_did(account, vec![stamp], does, look.clone(), at(NOW))
+            .rules_did(
+                account,
+                vec![stamp],
+                does,
+                Vec::new(),
+                look.clone(),
+                at(NOW)
+            )
             .await
             .unwrap()
             .unwrap()
@@ -1727,7 +1765,7 @@ fn review_no_action_follows_an_old_look() {
                     actions: vec![action.clone()],
                     messages: vec![id],
                 }];
-                let done = bench.db(|db| did(db, account, &stamps, &does, &look, at(NOW)));
+                let done = bench.db(|db| did(db, account, &stamps, &does, &[], &look, at(NOW)));
                 let what = format!("{access} action {which} change {change}");
                 assert!(done.unwrap().is_empty(), "{what}");
                 let ran = bench
@@ -1736,7 +1774,7 @@ fn review_no_action_follows_an_old_look() {
                 assert_eq!(bench.look(&[id]), before, "{what}");
                 assert_eq!(bench.waiting(), ["a"], "{what}");
                 // By what is known now it is done, once.
-                let done = bench.db(|db| did(db, account, &stamps, &does, &before, at(NOW)));
+                let done = bench.db(|db| did(db, account, &stamps, &does, &[], &before, at(NOW)));
                 assert!(done.is_some(), "{what}");
                 assert_eq!(bench.waiting(), Vec::<String>::new(), "{what}");
             }

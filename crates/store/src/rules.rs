@@ -1431,6 +1431,7 @@ pub(crate) fn did(
     account: AccountId,
     rules: &[RuleStamp],
     does: &[RuleDoes],
+    unread: &[RuleId],
     look: &RuleLook,
     now: Timestamp,
 ) -> Result<Option<Touched>, StoreError> {
@@ -1481,6 +1482,9 @@ pub(crate) fn did(
         "DELETE FROM rule_marks WHERE marked_at < ?1",
         [now.unix_millis() - MARKS_KEPT_DAYS * DAY],
     )?;
+    for id in unread {
+        problem(db, *id, Some(RuleProblem::TextUnread))?;
+    }
     Ok(Some(touched))
 }
 
@@ -1936,7 +1940,8 @@ impl Store {
     /// What the rules here do to messages of `account` that waited, with `look`, those that have their turn by that: it is done whole or not at
     /// all, and never again for the same messages. It is not in the user's history. `rules` are those that sort here as they were when the
     /// messages were looked at; `None`: they or the account's addresses are others by now, so nothing was done and the messages wait to be
-    /// looked at again. One message that is not what it was waits alone.
+    /// looked at again. One message that is not what it was waits alone. `unread` are the rules that asked for a text nobody could read: they
+    /// have [`RuleProblem::TextUnread`] from the same moment on, as nothing looks at these messages again.
     ///
     /// # Errors
     ///
@@ -1946,10 +1951,11 @@ impl Store {
         account: AccountId,
         rules: Vec<RuleStamp>,
         does: Vec<RuleDoes>,
+        unread: Vec<RuleId>,
         look: RuleLook,
         now: Timestamp,
     ) -> Result<Option<Touched>, StoreError> {
-        self.durable_step(move |db| did(db, account, &rules, &does, &look, now))
+        self.durable_step(move |db| did(db, account, &rules, &does, &unread, &look, now))
             .await
     }
 

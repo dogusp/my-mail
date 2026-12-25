@@ -234,6 +234,12 @@ impl<G: AccessTokens> Google<G> {
             .collect();
         called_off.sort_unstable();
         called_off.dedup();
+        let differing = exceptions.changed.iter();
+        let later = differing
+            .filter(|one| self.key_of(one).is_some_and(|its| its >= key))
+            .filter_map(|one| stored_event(one, &self.own))
+            .map(|one| EventNews::Event(Box::new(one)))
+            .collect();
         let id = EventId::new("planned").ok_or(Refusal::Kept)?;
         // It has no such meeting, or is of a kind that cannot be made a second time.
         let cut = SeriesCut::new(now.clone(), exceptions, first, id)
@@ -246,6 +252,7 @@ impl<G: AccessTokens> Google<G> {
         Ok(CutStart::Cut(Box::new(CutPlan {
             losses: cut::asked_about(&losses, wish),
             called_off,
+            later,
             kept: Kept::new(kept),
         })))
     }
@@ -340,7 +347,11 @@ impl<G: AccessTokens> Google<G> {
         let (first, since) = match made.await? {
             CutOutcome::Cut { first, since } => (self.news(&first), self.since(&series, since)),
             CutOutcome::Outdated { series: now, .. } => {
-                if let Some(made) = &cut.created {
+                // The old one was just seen, and still has the meetings from here on. Somebody may work with the new one already: then
+                // both stay.
+                if let Some(made) = &cut.created
+                    && (!was_there || is_ours(&cut.following, made))
+                {
                     self.take_back(calendar, made, telling).await?;
                 }
                 return Ok(EventOutcome::ChangedElsewhere(self.news(&now)));
@@ -448,6 +459,26 @@ impl<G: AccessTokens> Google<G> {
             ChangeOutcome::Gone => EventOutcome::Gone,
         })
     }
+}
+
+/// Whether a new series an earlier try made is still that, and nobody else wrote anything in it.
+fn is_ours(made: &my_mail_google::EventDraft, now: &Record) -> bool {
+    let changes = my_mail_google::EventChanges {
+        title: Some(made.title.clone()),
+        description: Some(made.description.clone()),
+        place: Some(made.place.clone()),
+        time: Some((made.start.clone(), made.end.clone())),
+        people: Some(made.people.clone()),
+        show_as: Some(made.show_as),
+        class: Some(made.class),
+        ..my_mail_google::EventChanges::default()
+    };
+    let rules = |repeats: Option<&my_mail_google::Repeats>| -> Vec<String> {
+        let lines = repeats.into_iter().flat_map(my_mail_google::Repeats::lines);
+        let lines = lines.map(|line| line.to_ascii_uppercase());
+        lines.filter(|line| line.starts_with("RRULE")).collect()
+    };
+    changes.are_in(now) && rules(made.repeats.as_ref()) == rules(now.repeats.as_ref())
 }
 
 /// Lines about repeating as Google would have them of an event.

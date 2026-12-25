@@ -65,9 +65,12 @@ const GROWS: i64 = 4;
 /// How long a change waits that comes to nothing while the server answers others, at first and at most. As long as it answers nothing at all, the
 /// engine's own pauses hold, and all of it goes out as soon as it is back.
 const FIRST_MILLIS: i64 = 30_000;
-const LONGEST_MILLIS: i64 = 15 * 60_000;
+pub(crate) const LONGEST_MILLIS: i64 = 15 * 60_000;
 /// The longest anything is put off: a server's own word is cut to it, and all waits of ours are shorter.
 pub(crate) const LONGEST_RETRY_MILLIS: i64 = 24 * 3_600_000;
+/// Only what is put off longer than this was noted by a clock set ahead. The hour more is for a clock that was set right by a little after a server
+/// had asked for a whole day: that is still kept.
+pub(crate) const DOUBTED_RETRY_MILLIS: i64 = LONGEST_RETRY_MILLIS + 3_600_000;
 
 /// Which changes are looked at.
 #[derive(Debug, Clone, Copy)]
@@ -95,9 +98,6 @@ impl Turn {
 /// A time further ahead than anything is ever put off was written while the clock of this computer was set ahead, and would hold a change until that
 /// date. The clock is right again, and what waits for such a time is due now. How fresh something is, noted then, says nothing either.
 pub(super) fn distrust_the_future(db: Db<'_>, now: Timestamp) -> Result<(), StoreError> {
-    let now = now.unix_millis();
-    let held = now.saturating_add(LONGEST_MILLIS);
-    let retry = now.saturating_add(LONGEST_RETRY_MILLIS);
     for table in [
         "message_shadows",
         "message_deletions",
@@ -105,19 +105,30 @@ pub(super) fn distrust_the_future(db: Db<'_>, now: Timestamp) -> Result<(), Stor
         "categories",
         "sender_rules",
     ] {
-        db.run(
-            &format!("UPDATE {table} SET held_until = ?1 WHERE held_until > ?2"),
-            [now, held],
-        )?;
-        db.run(
-            &format!("UPDATE {table} SET retry_at = ?1 WHERE retry_at > ?2"),
-            [now, retry],
-        )?;
+        is_due(db, table, "held_until", LONGEST_MILLIS, now)?;
+        is_due(db, table, "retry_at", DOUBTED_RETRY_MILLIS, now)?;
     }
+    let now = now.unix_millis();
     db.run(
         "UPDATE message_shadows SET asked_at = NULL WHERE asked_at > ?1 \
          AND message_id IN (SELECT message_id FROM message_changes WHERE field = 3)",
         [now],
+    )?;
+    Ok(())
+}
+
+/// Whatever waits in `column` for a time further ahead than `longest` is due at `now`. The one rule for every queue of changes.
+pub(crate) fn is_due(
+    db: Db<'_>,
+    table: &str,
+    column: &str,
+    longest: i64,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let now = now.unix_millis();
+    db.run(
+        &format!("UPDATE {table} SET {column} = ?1 WHERE {column} > ?2"),
+        [now, now.saturating_add(longest)],
     )?;
     Ok(())
 }

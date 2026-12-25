@@ -12,6 +12,8 @@ ColumnLayout {
     // `AddAccount.form`.
     required property var values
     property bool same: true
+    // One pane at a time (§3.44): the server has a line of its own.
+    property bool narrow: false
 
     // `Enter` in a field.
     signal accepted()
@@ -88,15 +90,18 @@ ColumnLayout {
             Accessible.role: Accessible.Heading
         }
 
-        RowLayout {
+        GridLayout {
             Layout.fillWidth: true
-            spacing: Theme.space12
+            columns: form.narrow ? 2 : 3
+            columnSpacing: Theme.space12
+            rowSpacing: Theme.space8
 
             TextField {
                 id: hostField
 
                 objectName: block.name + "Host"
                 Layout.fillWidth: true
+                Layout.columnSpan: form.narrow ? 2 : 1
                 Layout.alignment: Qt.AlignTop
                 label: "Server"
                 problem: block.given.hostProblem
@@ -107,6 +112,7 @@ ColumnLayout {
                 id: portField
 
                 objectName: block.name + "Port"
+                Layout.fillWidth: form.narrow
                 Layout.preferredWidth: Theme.scaled(Theme.settingWordsLeast / 2)
                 Layout.alignment: Qt.AlignTop
                 label: "Port"

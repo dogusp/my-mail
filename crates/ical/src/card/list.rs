@@ -487,6 +487,35 @@ impl Contact {
     }
 }
 
+impl Contact {
+    /// Says what `from` says in the properties of these names, and nothing else of it. What only describes one of them (its label) goes
+    /// with it.
+    pub fn take_over(&mut self, names: &[&str], from: &Self) {
+        let is_named = |property: &Property| names.iter().any(|name| property.is(name));
+        let goes = |card: &Self| -> Vec<Property> {
+            let all = card.component.properties();
+            let groups: HashSet<String> = all
+                .iter()
+                .filter(|property| is_named(property))
+                .filter_map(|property| property.group().map(str::to_lowercase))
+                .collect();
+            let is_label = |property: &Property| {
+                let group = property.group().map(str::to_lowercase);
+                describes(property) && group.is_some_and(|group| groups.contains(&group))
+            };
+            let all = all.iter().filter(|one| is_named(one) || is_label(one));
+            all.cloned().collect()
+        };
+        let old = goes(self);
+        let new = goes(from);
+        let all = self.component.properties_mut();
+        let place = all.iter().position(|one| old.contains(one));
+        all.retain(|one| !old.contains(one));
+        let place = place.unwrap_or(all.len());
+        all.splice(place..place, new);
+    }
+}
+
 /// Whether a property in a group only says something about another one in it (`X-ABLabel`, `X-ABADR`).
 fn describes(property: &Property) -> bool {
     property

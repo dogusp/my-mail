@@ -8,6 +8,7 @@ use crate::accounts::{
 };
 use crate::agenda::AgendaCommand;
 use crate::app::AppCommand;
+use crate::calendar::CalendarCommand;
 use crate::chooser::FileChoice;
 use crate::keys::KeysCommand;
 use crate::mail::MailCommand;
@@ -172,6 +173,10 @@ pub enum Command {
     /// Something about the agenda and the next-meeting card. Answered with
     /// [`Event::Agenda`](crate::Event::Agenda).
     Agenda(AgendaCommand),
+
+    /// Something about the calendar's views. Answered with
+    /// [`Event::Calendar`](crate::Event::Calendar).
+    Calendar(CalendarCommand),
 
     /// About the application itself: how it starts, mail links, the first days; answered with
     /// [`Event::App`](crate::Event::App).

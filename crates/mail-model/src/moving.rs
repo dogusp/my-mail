@@ -118,10 +118,11 @@ pub enum MoveOutcome {
     /// stored in place of the one that went with the call, and is on the disk **before the same call is made again**, as one
     /// that was never made: what is found out about a try that broke off holds for one stage alone.
     GoesOn(Kept),
-    /// It is there, and not here any more.
+    /// It is there, and not here any more. When somebody deleted it here before all of it was there, what was made stays, as the last
+    /// there is; [`Moved::is_as_wished`] says whether something is missing in it.
     Done(Box<Moved>),
-    /// It is here as before, and nothing of it is there: somebody changed it since the user agreed, and this is what it is
-    /// now.
+    /// It is here as before: somebody changed it since the user agreed, and this is what it is now. Nothing of it is there, unless somebody
+    /// changed what was made there: that stays too.
     ChangedElsewhere(Vec<EventNews>),
     /// It is in neither: somebody deleted it.
     Gone,

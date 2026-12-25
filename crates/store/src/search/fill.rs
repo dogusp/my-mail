@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use crate::bodies::begin;
 use crate::contents::{Contents, Hash};
 use crate::db::Db;
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, calendars, contacts};
 
 /// The most messages of one piece.
 const PIECE: i64 = 200;
@@ -115,7 +115,7 @@ impl Waiting {
 }
 
 /// The text an HTML body shows, as much of it as is indexed.
-pub(super) fn plain(html: &str) -> String {
+pub(crate) fn plain(html: &str) -> String {
     let limits = Limits {
         max_output_bytes: MAX_BODY_BYTES,
         ..Limits::default()
@@ -128,10 +128,18 @@ impl Store {
     /// Lists, and the sync, are served in between; whoever has nothing better to do calls it until it
     /// says `false`.
     ///
+    /// Before that it deletes what is left of calendars and address books that went away (deleted, another server), also a piece at a time: it is
+    /// called after every change of servers, too.
+    ///
     /// # Errors
     ///
     /// The write errors of [`Store::add_account`]. What was to be indexed still waits then.
     pub async fn index_waiting(&self) -> Result<bool, StoreError> {
+        if self.drop_left_calendars().await? || self.drop_left_places().await? {
+            return Ok(true);
+        }
+        // Events are few, and mail can take many minutes after an account was added.
+        let has_events = self.index_events().await?;
         let piece = self
             .call(|connection, path| {
                 let db = Db::new(connection, path);
@@ -142,7 +150,7 @@ impl Store {
             })
             .await?;
         let Some(mut piece) = piece else {
-            return Ok(false);
+            return Ok(has_events);
         };
         if piece
             .iter()
@@ -185,13 +193,16 @@ impl Store {
     /// The write errors of [`Store::add_account`].
     pub async fn index_missing(&self) -> Result<usize, StoreError> {
         self.call(|connection, path| {
-            Db::new(connection, path).run(
+            let db = Db::new(connection, path);
+            let events = calendars::index_missing(db)?;
+            let mail = db.run(
                 "INSERT INTO search_queue (message_id, received_at)
                  SELECT m.id, m.received_at FROM messages m
                  WHERE NOT EXISTS (SELECT 1 FROM search_documents d WHERE d.message_id = m.id)
                  ON CONFLICT (message_id) DO NOTHING",
                 [],
-            )
+            )?;
+            Ok(events + mail)
         })
         .await
     }
@@ -204,7 +215,12 @@ impl Store {
     /// The write errors of [`Store::add_account`].
     pub async fn tidy_index(&self) -> Result<bool, StoreError> {
         self.call(|connection, path| {
-            my_mail_search::tidy(connection, TIDY_PAGES).map_err(|error| problem(path, error))
+            let has_mail = my_mail_search::tidy(connection, TIDY_PAGES)
+                .map_err(|error| problem(path, error))?;
+            let db = Db::new(connection, path);
+            let has_events = calendars::tidy(db, TIDY_PAGES)?;
+            let has_contacts = contacts::tidy(db, TIDY_PAGES)?;
+            Ok(has_events || has_contacts || has_mail)
         })
         .await
     }

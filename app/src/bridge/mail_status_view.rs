@@ -35,8 +35,11 @@ pub(crate) struct Face {
 #[derive(Debug, Default)]
 pub(crate) struct StatusView {
     data: MailData,
-    /// "Inbox · 214 messages, 7 unread", from the list.
-    folder_text: String,
+    /// "Inbox · 214 messages, 7 unread", "Inbox · 7 unread" and "1 of 214", from the list.
+    folder_text: [String; 3],
+    /// The window has one pane (DESIGN §3.44), and a message is what it shows.
+    one_pane: bool,
+    opened: bool,
     /// How many changes of the user are not on the server yet.
     waiting: u32,
     /// "Today · 5 meetings, next in 12 min", in place of the folder's counts while the agenda is shown.
@@ -75,8 +78,25 @@ impl StatusView {
         self.data.apply(event)
     }
 
-    pub(crate) fn set_folder_text(&mut self, text: &str) {
-        text.clone_into(&mut self.folder_text);
+    pub(crate) fn set_folder_text(&mut self, text: [String; 3]) {
+        self.folder_text = text;
+    }
+
+    pub(crate) fn set_room(&mut self, one_pane: bool, opened: bool) {
+        self.one_pane = one_pane;
+        self.opened = opened;
+    }
+
+    /// What the list's folder holds, as short as the window wants it.
+    fn folder(&self) -> &str {
+        let [whole, brief, position] = &self.folder_text;
+        if !self.one_pane {
+            whole
+        } else if self.opened && !position.is_empty() {
+            position
+        } else {
+            brief
+        }
     }
 
     pub(crate) fn set_waiting(&mut self, changes: u32) {
@@ -160,7 +180,7 @@ impl StatusView {
             } else if standing == Standing::FirstLoad {
                 String::new()
             } else {
-                self.folder_text.clone()
+                self.folder().to_owned()
             },
             waiting_text: match standing {
                 _ if self.waiting == 0 => String::new(),
@@ -169,7 +189,8 @@ impl StatusView {
             },
             outbox_text: words::waiting(self.outbox.0, self.outbox.1),
             hint: match &self.search_text {
-                Some((_, hint)) if self.agenda_text.is_none() => hint.clone(),
+                // From an opened result Esc goes back to the others.
+                Some((_, hint)) if self.agenda_text.is_none() && !self.opened => hint.clone(),
                 _ => String::new(),
             },
             sign_in_account: if standing == Standing::NeedsSignIn {
@@ -336,7 +357,14 @@ mod tests {
         let home = account(AccountKind::Personal, "alex@example.org");
         let mut view = StatusView::default();
         view.apply(&Event::Accounts(vec![work.clone(), home.clone()]));
-        view.set_folder_text("Inbox · 214 messages, 7 unread");
+        view.set_folder_text(
+            [
+                "Inbox · 214 messages, 7 unread",
+                "Inbox · 7 unread",
+                "1 of 214",
+            ]
+            .map(str::to_owned),
+        );
         (view, work, home)
     }
 
@@ -421,6 +449,26 @@ mod tests {
     }
 
     #[test]
+    fn one_pane_has_short_words() {
+        let (mut view, work, _) = two();
+        view.apply(&sync(&work, activity(Activity::UpToDate)));
+        let mut said = |one_pane, opened| {
+            view.set_room(one_pane, opened);
+            face(&mut view).folder_text
+        };
+        assert_eq!(said(true, false), "Inbox · 7 unread");
+        assert_eq!(said(true, true), "1 of 214");
+        // A hidden reading pane in a wide window changes nothing.
+        assert_eq!(said(false, true), "Inbox · 214 messages, 7 unread");
+        // A message from outside the list has no place in it.
+        view.set_folder_text(["Inbox · 1 message", "Inbox · 1 message", ""].map(str::to_owned));
+        view.set_room(true, true);
+        assert_eq!(face(&mut view).folder_text, "Inbox · 1 message");
+        view.set_link("https://example.com/plan");
+        assert_eq!(face(&mut view).folder_text, "https://example.com/plan");
+    }
+
+    #[test]
     fn a_link_pointed_at_takes_the_folder_s_place() {
         let (mut view, work, _) = two();
         view.apply(&sync(&work, activity(Activity::UpToDate)));
@@ -457,6 +505,13 @@ mod tests {
         view.set_search_text(Some((found.0.to_owned(), found.1.to_owned())));
         let shown = face(&mut view);
         assert_eq!((shown.folder_text.as_str(), shown.hint.as_str()), found);
+        view.set_room(false, true);
+        let shown = face(&mut view);
+        assert_eq!(
+            (shown.folder_text.as_str(), shown.hint.as_str()),
+            (found.0, "")
+        );
+        view.set_room(false, false);
         // The agenda, opened over it, speaks for itself.
         view.set_agenda_text(Some("Today · 5 meetings".to_owned()));
         let shown = face(&mut view);

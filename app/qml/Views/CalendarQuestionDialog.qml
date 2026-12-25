@@ -37,7 +37,7 @@ Dialog {
     rightPadding: leftPadding
     topPadding: Theme.space20
     bottomPadding: Theme.space20
-    initialFocusItem: ({ act: actButton, message: messageField, cards: cardList })[question.focused] ?? backButton
+    initialFocusItem: ({ act: actButton, message: messageField, cards: cardList })[question.focused] ?? goBackButton
 
     contentItem: FocusScope {
         implicitHeight: middle.contentHeight + buttons.height + Theme.space18
@@ -170,7 +170,7 @@ Dialog {
             // The act comes first and the way back last, at the right.
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            width: Math.min(parent.width, Math.ceil(actButton.width + backButton.width + spacing
+            width: Math.min(parent.width, Math.ceil(actButton.width + goBackButton.width + spacing
                                                     + (otherButton.visible ? otherButton.width + spacing : 0)))
             spacing: Theme.space8
 
@@ -203,7 +203,7 @@ Dialog {
                 onClicked: dialog.other()
             }
             Button {
-                id: backButton
+                id: goBackButton
 
                 objectName: "questionBack"
                 size: Button.Small

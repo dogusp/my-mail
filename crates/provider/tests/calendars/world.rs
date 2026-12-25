@@ -309,16 +309,26 @@ impl World {
     pub(crate) fn fail_after(&self, after: usize, mishap: Mishap) {
         match (&self.gate, &self.fake) {
             (Some(gate), _) => gate.fail(after, mishap),
-            (None, Fake::Dav(fake)) => fake.fail_after(
-                after,
-                match mishap {
-                    Mishap::LostAnswer => DavFault::LostAnswer,
-                    Mishap::Refused => DavFault::LostRequest,
-                    Mishap::Denied => DavFault::status(403),
-                },
-            ),
+            (None, Fake::Dav(fake)) => fake.fail_after(after, dav_fault(mishap)),
             _ => panic!("no gate before {}", self.name),
         }
+    }
+
+    /// The same, and the connection is gone until it recovers. A single request that is lost can go unnoticed, as a client
+    /// repeats what it reads.
+    pub(crate) fn cut_after(&self, after: usize, mishap: Mishap) {
+        match (&self.gate, &self.fake) {
+            (Some(gate), _) => gate.cut(after, mishap),
+            (None, Fake::Dav(fake)) => fake.cut_after(after, dav_fault(mishap)),
+            _ => panic!("no gate before {}", self.name),
+        }
+    }
+
+    /// No request arrives while it is held, and all of them do afterwards.
+    #[allow(dead_code, reason = "the engine's tests in crates/sync use it")]
+    pub(crate) fn hold(&self, is_held: bool) {
+        let gate = self.gate.as_ref().unwrap();
+        gate.close_from(is_held.then(|| gate.passed()));
     }
 
     /// Makes a call, and before each of its requests lets somebody else do something.
@@ -913,7 +923,7 @@ fn google_config(fake: &FakeGoogle) -> my_mail_google::ServiceConfig {
 }
 
 /// Where the fake is. It says so nowhere but in what a developer sees of its settings.
-fn google_address(fake: &FakeGoogle) -> url::Url {
+pub(crate) fn google_address(fake: &FakeGoogle) -> url::Url {
     let shown = format!("{:?}", fake.calendar_config());
     let port = shown.split("port: Some(").nth(1).unwrap();
     let port = port.split(')').next().unwrap();
@@ -934,4 +944,12 @@ fn rewrite(fake: &FakeDav, id: &RemoteId, change: impl FnOnce(&str) -> String) {
     let name = file_of(id);
     let text = fake.text("work", name).unwrap();
     fake.put("work", name, change(&text));
+}
+
+fn dav_fault(mishap: Mishap) -> DavFault {
+    match mishap {
+        Mishap::LostAnswer => DavFault::LostAnswer,
+        Mishap::Refused => DavFault::LostRequest,
+        Mishap::Denied => DavFault::status(403),
+    }
 }

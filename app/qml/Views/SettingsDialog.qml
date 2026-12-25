@@ -14,6 +14,9 @@ import MyMail
 // the section at once, Home/End go to the first and last. Tab cycles navigation → the section's
 // controls → Close and never leaves the dialog. It opens with the focus on the selected section
 // and gives the focus back to what had it.
+//
+// Where there is one pane at a time (§3.44) the sections are a list, and Enter or a click opens the one chosen over
+// it, with the way back in the header.
 Dialog {
     id: dialog
 
@@ -42,10 +45,100 @@ Dialog {
     }
 
     function leaveAccount() {
-        const keyboard = page?.backButton.visualFocus ?? false
+        const reason = leaveReason()
         subPage = ""
         accountPage.close()
-        accountsPage?.listControl.forceActiveFocus(keyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
+        accountsPage?.listControl.forceActiveFocus(reason)
+    }
+
+    // --- One pane at a time -------------------------------------------------------------------------
+
+    PaneSteps {
+        id: steps
+
+        narrow: dialog.narrow
+        // The page is open, and what lies over it is its own, unless the keyboard chooses among the sections.
+        onSecond: dialog.visible && (!navControl.activeFocus || dialog.subPage.length > 0)
+        onSecondEntered: (reason) => dialog.enterSection(reason)
+        onFirstEntered: (reason) => navControl.forceActiveFocus(reason)
+    }
+
+    backText: !steps.canGoBack ? "" : subPage.length > 0 ? page?.backText ?? "Settings"
+        : writingPage?.editing ? "Writing" : "Settings"
+    onBackRequested: (reason) => {
+        if (subPage.length > 0 && page) {
+            wayBack = reason
+            page.backRequested()
+        } else if (!writingPage?.leaveEditor(reason)) {
+            steps.back(reason)
+        }
+    }
+
+    // How the header's way back was asked for, while it is gone; -1 for the page's own.
+    property int wayBack: -1
+
+    function leaveReason(): int {
+        const reason = wayBack >= 0 ? wayBack : page?.backButton.visualFocus ? Qt.TabFocusReason : Qt.OtherFocusReason
+        wayBack = -1
+        return reason
+    }
+
+    // To the first thing of the section that takes the keyboard.
+    function enterSection(reason: int) {
+        contentItem.Accessible.announce(section)
+        focusSection(reason)
+    }
+
+    function focusSection(reason: int) {
+        const first = rightSide.nextItemInFocusChain(true)
+        for (let at = first; at; at = at.parent) {
+            if (at === rightSide) {
+                first.forceActiveFocus(reason)
+                return
+            }
+        }
+        backButton.forceActiveFocus(reason)
+    }
+
+    // What had the keyboard is not there in this width (the arrow of one of the headers), or was closed and left it to
+    // nothing: it goes on in what is open.
+    readonly property Item focusItem: contentItem.Window.activeFocusItem
+    onFocusItemChanged: settle.start()
+    onNarrowChanged: settle.start()
+
+    readonly property Timer settle: Timer {
+        interval: 0
+        onTriggered: dialog.settleFocus()
+    }
+
+    function settleFocus() {
+        if (!opened || !engaged || !focusItem)
+            return
+        let nowhere = false
+        for (let at = contentItem; at; at = at.parent)
+            nowhere = nowhere || at === focusItem
+        if (focusItem.visible && !nowhere)
+            return
+        const reason = focusReason()
+        if (subPage.length > 0)
+            (narrow ? backButton : page?.backButton)?.forceActiveFocus(reason)
+        else if (steps.canGoBack || focusItem === backButton)
+            focusSection(reason)
+        else
+            navControl.forceActiveFocus(reason)
+    }
+
+    // The section comes at once, not the list; the keyboard waits on the way back until it is there.
+    function skipList() {
+        if (!narrow || steps.opened)
+            return
+        steps.show()
+        if (visible)
+            backButton.forceActiveFocus(focusReason())
+    }
+
+    function focusReason(): int {
+        return keyboardFocus ? Qt.TabFocusReason : Qt.OtherFocusReason
     }
 
     property string cardTitle: "Sign in again"
@@ -82,11 +175,12 @@ Dialog {
     readonly property alias navigation: navControl
     readonly property alias signInDialog: signInPopup
     readonly property AccountsPage accountsPage: accountsLoader.item as AccountsPage
+    readonly property SettingsWriting writingPage: writingLoader.item as SettingsWriting
 
     title: "Settings"
     preferredWidth: Theme.settingsWidth
     preferredHeight: Theme.settingsHeight
-    initialFocusItem: navControl
+    initialFocusItem: steps.firstShown ? navControl : backButton
 
     // The account to show once the sign-in dialog has given the focus back.
     property string pendingAccount
@@ -97,6 +191,7 @@ Dialog {
         const accountsIndex = dialog.settings.sections.indexOf("Accounts")
         if (accountsIndex >= 0)
             showSection(accountsIndex)
+        skipList()
         // Still opening (its own first focus would come after), or under the sign-in dialog:
         // shown once that is over.
         if (signInPopup.visible || !dialog.opened) {
@@ -124,6 +219,7 @@ Dialog {
             return
         subPage = ""
         showSection(index)
+        skipList()
         pendingSetting = settingId
         if (opened)
             showPendingSetting()
@@ -134,22 +230,25 @@ Dialog {
         pendingSetting = ""
         if (settingId.length > 0 && page)
             page.reveal(settingId)
+        else if (steps.canGoBack && backButton.activeFocus)
+            enterSection(focusReason())
     }
 
     // Into a page inside the section, and back to the button that led there.
     function openSubPage(name: string, fromKeyboard: bool) {
         subPage = name
-        page?.backButton.forceActiveFocus(fromKeyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
+        steps.show();
+        (narrow ? backButton : page?.backButton)?.forceActiveFocus(fromKeyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
     }
 
     function leaveSubPage(settingId: string) {
-        const keyboard = page?.backButton.visualFocus ?? false
+        const reason = leaveReason()
         subPage = ""
         const row = page?.rowOf(page.column, settingId) ?? null
         if (!row)
             return
         page.bringIntoSight(row)
-        row.controlItem?.forceActiveFocus(keyboard ? Qt.TabFocusReason : Qt.OtherFocusReason)
+        row.controlItem?.forceActiveFocus(reason)
     }
 
     onOpened: {
@@ -159,6 +258,14 @@ Dialog {
     onClosed: {
         subPage = ""
         accountPage.close()
+        steps.reset()
+    }
+
+    Binding {
+        target: dialog.page
+        when: dialog.page !== null
+        property: "backAbove"
+        value: dialog.narrow
     }
 
     function showSection(index: int) {
@@ -184,7 +291,9 @@ Dialog {
             spacing: 0
 
             Rectangle {
+                visible: steps.firstShown
                 Layout.fillHeight: true
+                Layout.fillWidth: steps.narrow
                 Layout.preferredWidth: Math.min(Math.max(Theme.settingsNavWidth, Theme.scaled(Theme.settingsNavText)),
                                                 Math.round(dialog.width / 3))
                 color: Theme.none
@@ -228,16 +337,20 @@ Dialog {
                             dialog.showSection(0)
                         else if (event.key === Qt.Key_End)
                             dialog.showSection(navList.count - 1)
+                        else if (steps.narrow && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                                                  || event.key === Qt.Key_Space))
+                            steps.open(navControl, Qt.TabFocusReason)
                         else
                             return
                         event.accepted = true
                     }
 
-                    Accessible.role: Accessible.PageTabList
+                    Accessible.role: steps.narrow ? Accessible.List : Accessible.PageTabList
                     Accessible.name: "Settings sections"
                 }
 
                 Rectangle {
+                    visible: !steps.narrow
                     anchors.right: parent.right
                     anchors.top: parent.top
                     anchors.bottom: parent.bottom
@@ -246,8 +359,11 @@ Dialog {
                 }
             }
 
-            Item {
+            FocusScope {
+                id: rightSide
+
                 objectName: "settingsPage"
+                visible: steps.secondShown
                 Layout.fillWidth: true
                 Layout.fillHeight: true
 
@@ -263,6 +379,7 @@ Dialog {
 
                     Label {
                         objectName: visible ? "sectionTitle" : ""
+                        visible: !dialog.writingPage?.editing
                         Layout.fillWidth: true
                         textStyle: Label.Title
                         text: dialog.section
@@ -300,6 +417,7 @@ Dialog {
                         active: dialog.section === "Writing" && dialog.writing !== null
                         sourceComponent: SettingsWriting {
                             writing: dialog.writing
+                            narrow: dialog.narrow
                         }
                     }
 
@@ -450,7 +568,7 @@ Dialog {
         readonly property bool selected: ListView.isCurrentItem
 
         width: ListView.view.width
-        implicitHeight: Theme.control
+        implicitHeight: steps.narrow ? Theme.controlLg : Theme.control
         radius: Theme.radiusControl
         color: selected ? Theme.selection : Theme.none
 
@@ -473,7 +591,7 @@ Dialog {
 
         Label {
             anchors.left: parent.left
-            anchors.right: parent.right
+            anchors.right: opens.visible ? opens.left : parent.right
             anchors.leftMargin: Theme.space10
             anchors.rightMargin: Theme.space10
             anchors.verticalCenter: parent.verticalCenter
@@ -482,6 +600,18 @@ Dialog {
             text: item.modelData
             elide: Text.ElideRight
             Accessible.ignored: true
+        }
+
+        Icon {
+            id: opens
+
+            visible: steps.narrow
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.space10
+            anchors.verticalCenter: parent.verticalCenter
+            glyph: "chevron-right"
+            size: Theme.iconSm
+            color: item.selected ? Theme.text : Theme.muted
         }
 
         FocusRing {
@@ -500,10 +630,12 @@ Dialog {
                 navControl.forceActiveFocus(Qt.MouseFocusReason)
                 // Already focused, the control keeps its old reason; a click never shows the ring.
                 navControl.focusReason = Qt.MouseFocusReason
+                if (steps.narrow)
+                    steps.open(navControl, Qt.OtherFocusReason)
             }
         }
 
-        Accessible.role: Accessible.PageTab
+        Accessible.role: steps.narrow ? Accessible.ListItem : Accessible.PageTab
         Accessible.name: modelData
         Accessible.selected: selected
         Accessible.selectable: true

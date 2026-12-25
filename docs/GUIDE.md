@@ -96,6 +96,10 @@ list has all the room. The arrows then only choose a message: nothing is opened,
 A click or `Enter` opens it in the list's place. The arrow at the top left of the message, `Esc` or
 `Alt+Left` goes back to the list. A double click opens it in its own window and leaves the list where it is.
 
+**In a narrow window** (less than 740 pixels wide; 500 is the least) there is one part at a time: the list, or the message
+you opened. The folders open over the list with `Ctrl+B`. The settings show the list of their pages first, and then the page.
+`Esc`, `Alt+Left` or the arrow at the top go one step back, to where you came from. With large text the search is a magnifier.
+
 my-mail ends when you close its last window. It does not go on in the background, so there are no
 notifications while it is closed.
 

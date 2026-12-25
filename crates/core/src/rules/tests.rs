@@ -248,7 +248,7 @@ struct Bench {
     events: Events,
     hub: JoinHandle<()>,
     page: Option<RulesPage>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 type Running = (
@@ -325,7 +325,7 @@ impl Bench {
             events,
             hub,
             page: None,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -473,6 +473,20 @@ impl Bench {
         for id in ids {
             assert_eq!(self.folder_of(*id).await, self.travel);
         }
+    }
+
+    /// What is wrong with each rule, as it is written down.
+    async fn problems(&self) -> Vec<Option<RuleProblem>> {
+        let rules = self.store.rules(self.account).await.unwrap();
+        rules.iter().map(|rule| rule.problem).collect()
+    }
+
+    /// Does this to the database, beside my-mail.
+    fn execute(&self, sql: &str) {
+        let file = self.dir.path().join("data").join("mail.db");
+        let database = rusqlite::Connection::open(file).unwrap();
+        database.busy_timeout(PATIENCE).unwrap();
+        database.execute_batch(sql).unwrap();
     }
 
     /// Nothing waits for a rule any more.
@@ -1269,20 +1283,52 @@ async fn mail_nobody_can_read_is_not_left_to_the_next_rule() {
     let bad = bench.arrives("bad", "a").await;
     bench.all_sorted().await;
     assert_eq!(bench.folder_of(bad).await, bench.inbox);
-    // The message is sorted in one step, and what was wrong with its rule is noted in the next.
-    let noted = async {
-        loop {
-            let rules = bench.store.rules(bench.account).await.unwrap();
-            let problems: Vec<_> = rules.iter().map(|rule| rule.problem).collect();
-            if problems == [Some(RuleProblem::TextUnread), None] {
-                break;
-            }
+    // Both are written in one step, so nobody has to wait for the second.
+    assert_eq!(
+        bench.problems().await,
+        [Some(RuleProblem::TextUnread), None]
+    );
+}
+
+/// The disk doesn't take the note, or my-mail ends right before it: then the message isn't sorted either, and both come later.
+#[tokio::test]
+async fn a_message_is_not_sorted_without_the_note_that_belongs_to_it() {
+    let mut bench = Bench::at_microsoft().await;
+    gates_then_delete(&mut bench).await;
+    let refused = ("bad".to_owned(), 400, String::new());
+    bench.microsoft.state().texts.push(refused);
+    bench.execute(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF problem ON rules WHEN NEW.problem IS NOT NULL \
+         BEGIN SELECT RAISE(FAIL, 'full'); END;",
+    );
+    let bad = bench.arrives("bad", "a").await;
+    let asked = async {
+        while bench.microsoft.asked("text bad") < 3 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(PATIENCE, noted)
+    tokio::time::timeout(PATIENCE, asked)
         .await
-        .expect("the rule doesn't say that a text could not be read");
+        .expect("the text was not asked for");
+    // The step after the last answer has its time.
+    tokio::time::sleep(PACE.again).await;
+    let far = Timestamp::from_unix_millis(i64::MAX);
+    let (waiting, _) = bench.store.rule_mail(bench.account, 10, far).await.unwrap();
+    assert_eq!(
+        waiting.iter().map(|mail| mail.id).collect::<Vec<_>>(),
+        [bad]
+    );
+    assert_eq!(bench.problems().await, [None, None]);
+
+    bench.stop().await;
+    bench.execute("DROP TRIGGER refuse;");
+    bench.start();
+    bench.all_sorted().await;
+    assert_eq!(bench.folder_of(bad).await, bench.inbox);
+    assert_eq!(
+        bench.problems().await,
+        [Some(RuleProblem::TextUnread), None]
+    );
 }
 
 /// The account has to be signed in again: that is no failure of a text. Mail waits, however long it takes, and is sorted afterwards.

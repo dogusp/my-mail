@@ -168,7 +168,7 @@ impl Records for Store {
     ) -> Result<bool, StoreError> {
         // Its calendars and contacts stay where they are.
         let dav = self.dav_servers(id).await?;
-        self.set_servers(id, mail, dav, anyway).await
+        Ok(self.set_servers(id, mail, dav, anyway).await?.mail)
     }
 
     fn note_entry(&self, entry: Identity) -> impl Future<Output = Result<(), StoreError>> + Send {
@@ -193,12 +193,10 @@ impl Records for Store {
         Store::dav_servers(self, id)
     }
 
-    fn set_dav_servers(
-        &self,
-        id: AccountId,
-        servers: DavServers,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        Store::set_dav_servers(self, id, servers)
+    async fn set_dav_servers(&self, id: AccountId, servers: DavServers) -> Result<(), StoreError> {
+        // Changes that wait for the server from before are not given up without a word: then nothing is changed.
+        Store::set_dav_servers(self, id, servers, false).await?;
+        Ok(())
     }
 
     fn permissions(

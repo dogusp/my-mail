@@ -14,6 +14,7 @@ futures-util = { workspace = true, features = ["alloc"] }
 # The jitter of the back-off comes from the operating system's random numbers.
 getrandom = { workspace = true, features = ["std"] }
 # Only for the access tokens a client asks for.
+my-mail-gmail.workspace = true
 my-mail-graph.workspace = true
 # The types both sides are mapped onto.
 my-mail-model.workspace = true
@@ -21,6 +22,8 @@ my-mail-model.workspace = true
 my-mail-provider.workspace = true
 # Where everything is kept, with the cursor of every sync.
 my-mail-store.workspace = true
+# What is still to be done after a change is stored as text.
+serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
 # Stopping an engine from its handle.
@@ -32,6 +35,9 @@ tracing.workspace = true
 base64.workspace = true
 # The fake token source hands out auth's access tokens; the live tests sign in with it.
 my-mail-auth.workspace = true
+# The calendars' engine at a made-up server of one's own, and at a made-up Google.
+my-mail-dav = { workspace = true, features = ["test-endpoints"] }
+my-mail-google = { workspace = true, features = ["test-endpoints"] }
 # The engine at a made-up Gmail.
 my-mail-gmail = { workspace = true, features = ["test-endpoints"] }
 # The tests' Microsoft Graph is a fake one on this computer.

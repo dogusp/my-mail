@@ -56,6 +56,25 @@ impl<'a> Db<'a> {
             .map_err(|error| self.sqlite(error))
     }
 
+    /// Goes through every row and keeps none.
+    pub(crate) fn each(
+        self,
+        sql: &str,
+        params: impl Params,
+        mut read: impl FnMut(&Row<'_>) -> rusqlite::Result<()>,
+    ) -> Result<(), StoreError> {
+        self.connection
+            .prepare_cached(sql)
+            .and_then(|mut statement| {
+                let mut rows = statement.query(params)?;
+                while let Some(row) = rows.next()? {
+                    read(row)?;
+                }
+                Ok(())
+            })
+            .map_err(|error| self.sqlite(error))
+    }
+
     /// Whether there is a row.
     pub(crate) fn exists(self, sql: &str, params: impl Params) -> Result<bool, StoreError> {
         Ok(self.first(sql, params, |_| Ok(()))?.is_some())

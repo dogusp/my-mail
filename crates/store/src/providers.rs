@@ -16,7 +16,7 @@ use my_mail_model::{
 use rusqlite::{Row, params};
 
 use crate::db::Db;
-use crate::{Store, StoreError, dav_servers, entries, mailbox, roles};
+use crate::{MovedServers, Store, StoreError, dav_servers, entries, mailbox, roles};
 
 /// Migration 19.
 ///
@@ -375,14 +375,14 @@ fn identity_of(db: Db<'_>, account: AccountId) -> Result<(String, String), Store
     .ok_or(StoreError::NotFound { id: account })
 }
 
-/// Everything that hangs on the servers of `account`. Answers whether it is another mailbox now. In the caller's transaction.
+/// Everything that hangs on the servers of `account`. Answers what is somewhere else now. In the caller's transaction.
 pub(crate) fn change_servers(
     db: Db<'_>,
     account: AccountId,
     mail: &MailServers,
     dav: &DavServers,
     anyway: bool,
-) -> Result<bool, StoreError> {
+) -> Result<MovedServers, StoreError> {
     let before = identity_of(db, account)?;
     // Servers that cannot be read are no reason to refuse new ones: this is how they are put right.
     let same_mailbox = match servers(db, account) {
@@ -409,12 +409,17 @@ pub(crate) fn change_servers(
         !same_mailbox
     };
     if is_other {
-        mailbox::leave(db, account, anyway)?;
+        let also = dav_servers::losses(db, account, dav)?;
+        mailbox::leave(db, account, &also, anyway)?;
         roles::forget(db, account)?;
     }
     write_capabilities(db, account, &Capabilities::of(MailAccess::Imap))?;
-    dav_servers::write(db, account, dav)?;
-    Ok(is_other)
+    // What is lost in both was asked about together.
+    let moved = dav_servers::write(db, account, dav, anyway || is_other)?;
+    Ok(MovedServers {
+        mail: is_other,
+        ..moved
+    })
 }
 
 pub(crate) fn permissions(db: Db<'_>, account: AccountId) -> Result<Permissions, StoreError> {
@@ -487,7 +492,7 @@ impl Store {
     ///
     /// [`StoreError::NotFound`]; [`StoreError::NoMailServers`] for an account that is not reached over IMAP;
     /// [`StoreError::AlreadyAdded`] when another account has this server and login; [`StoreError::MailboxNotDone`] when it is another mailbox
-    /// and something would be lost, unless this is to go on `anyway`; [`StoreError::TrustedTooMuch`] for a calendar server that is let in
+    /// and something would be lost, or it has another calendar server and changes wait in its calendars, unless this is to go on `anyway`; [`StoreError::TrustedTooMuch`] for a calendar server that is let in
     /// where the mail server is not. Nothing is changed then. And the write
     /// errors of [`Store::add_account`].
     pub async fn set_servers(
@@ -496,7 +501,7 @@ impl Store {
         mail: MailServers,
         dav: DavServers,
         anyway: bool,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<MovedServers, StoreError> {
         self.durable_step(move |db| change_servers(db, account, &mail, &dav, anyway))
             .await
     }

@@ -23,6 +23,10 @@ struct Kept {
     name: String,
     position: i64,
     content: Fragment,
+    /// Whether a part of it is missing in `content`.
+    is_cut: bool,
+    /// All of it, as it is stored, until the user changes it: a new name must not cut it short.
+    stored: Option<String>,
 }
 
 impl Kept {
@@ -30,7 +34,10 @@ impl Kept {
         Signature {
             id: self.id,
             name: self.name.clone(),
-            html: whole(&self.content, pictures),
+            html: match &self.stored {
+                Some(html) => html.clone(),
+                None => whole(&self.content, pictures),
+            },
             position: self.position,
         }
     }
@@ -73,6 +80,8 @@ impl Shelf {
                     name: row.name,
                     position: row.position,
                     content: read.fragment,
+                    is_cut: read.is_cut,
+                    stored: read.is_cut.then_some(row.html),
                 });
             }
             shelf
@@ -163,6 +172,7 @@ impl Shelf {
                     id: SignatureId(kept.id),
                     name: kept.name.clone(),
                     html: kept.content.for_editor(picture_name),
+                    is_missing: kept.is_cut,
                 })
                 .collect(),
             choices: accounts
@@ -189,6 +199,8 @@ impl Shelf {
             name: row.name,
             position: row.position,
             content: Fragment::default(),
+            is_cut: false,
+            stored: None,
         });
         Ok(())
     }
@@ -242,6 +254,7 @@ impl Shelf {
         };
         store.write_signature(row).await?;
         kept.content = content;
+        kept.stored = None;
         Ok(Ok(()))
     }
 
@@ -364,5 +377,44 @@ mod tests {
         assert_eq!(again.known()[0].1.text(), shelf.known()[0].1.text());
         assert_eq!(again.pictures().len(), 1);
         assert_eq!(again.pictures()[0].bytes, DOT);
+    }
+
+    /// Longer than an editor gets, with its last word at the end.
+    fn long() -> String {
+        format!("<p>Mara</p><p>{}</p><p>Weber</p>", "a".repeat(33 << 20))
+    }
+
+    #[tokio::test]
+    async fn a_signature_that_is_too_long_stays_whole_until_it_is_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("data")).await.unwrap();
+        let id = store.add_signature("Work".to_owned()).await.unwrap().id;
+        let row = Signature {
+            id,
+            name: "Work".to_owned(),
+            html: long(),
+            position: 0,
+        };
+        store.write_signature(row).await.unwrap();
+        let id = SignatureId(id);
+        let mut shelf = Shelf::load(&store).await.unwrap();
+        // A new name and an undone deletion write the row again.
+        shelf.rename(&store, id, "Office").await.unwrap();
+        shelf.remove(&store, id).await.unwrap();
+        shelf.undo_remove(&store).await.unwrap();
+        let kept = store.signatures().await.unwrap().0;
+        assert_eq!(kept[0].name, "Office");
+        assert!(kept[0].html == long(), "it was cut short");
+        let missing = |shelf: &Shelf| shelf.view(std::iter::empty()).all[0].is_missing;
+        assert!(missing(&shelf));
+
+        // What the user makes of it is all there is from then on, and what is missing does not come back.
+        let mine = "<p>Mara Weber</p>".to_owned();
+        shelf.change(&store, id, mine).await.unwrap().unwrap();
+        shelf.rename(&store, id, "Desk").await.unwrap();
+        assert!(missing(&shelf));
+        let again = Shelf::load(&store).await.unwrap();
+        assert_eq!(again.known()[0].1.text().trim(), "Mara Weber");
+        assert!(!missing(&again));
     }
 }

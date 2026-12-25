@@ -618,3 +618,123 @@ async fn an_earlier_day_that_comes_back_for_good_is_named() {
     assert_eq!(since.came_back, [key(3, 22, 9)]);
     assert_eq!(world.count(), 2);
 }
+
+/// A database from before the cut is put back after it ended, and meanwhile somebody worked with one of the two series: the meetings from
+/// the cut on stay whatever is asked, and so does what somebody wrote.
+#[tokio::test]
+async fn a_cut_that_ended_is_asked_for_from_an_older_database() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Since {
+        Nothing,
+        FirstRenamed,
+        FirstDeleted,
+        SecondRenamed,
+        SecondDeleted,
+        BothRenamed,
+    }
+    use Since::{BothRenamed, FirstDeleted, FirstRenamed, Nothing, SecondDeleted, SecondRenamed};
+    for which in 0..4 {
+        for since in [
+            Nothing,
+            FirstRenamed,
+            FirstDeleted,
+            SecondRenamed,
+            SecondDeleted,
+            BothRenamed,
+        ] {
+            for attempt in [Attempt::First, Attempt::Again] {
+                let mut world = World::gated(which).await;
+                furnish(&mut world).await;
+                let name = format!("{}: {since:?}, {attempt:?}", world.name);
+                let agreed = plan(&world, Some(&wish())).await;
+                let work = work(&world, wish());
+                let call = world.call(work, Telling::People);
+                let sent = world.send(&call, Some(&agreed.kept), Attempt::First).await;
+                assert!(
+                    matches!(sent, Ok(EventOutcome::Cut { .. })),
+                    "{name}: {sent:?}"
+                );
+                world.agenda_anew().await;
+                let first = world.shelf.event("Stand-up").event.id.clone();
+                let second = world.shelf.event("Short stand-up").event.id.clone();
+                if matches!(since, FirstRenamed | BothRenamed) {
+                    world.rename_elsewhere(&first, "Daily");
+                }
+                if matches!(since, SecondRenamed | BothRenamed) {
+                    world.rename_elsewhere(&second, "Weekly");
+                }
+                if since == FirstDeleted {
+                    world.delete_elsewhere(&first).await;
+                }
+                if since == SecondDeleted {
+                    world.delete_elsewhere(&second).await;
+                }
+                let mut attempt = attempt;
+                let mut sent = Err(());
+                for _ in 0..4 {
+                    match world.send(&call, Some(&agreed.kept), attempt).await {
+                        Ok(outcome) => {
+                            sent = Ok(outcome);
+                            break;
+                        }
+                        Err(_) => attempt = Attempt::Again,
+                    }
+                }
+                let now = world.agenda_anew().await;
+                let has = |line: &str| now.iter().any(|one| one.contains(line));
+                assert_eq!(
+                    has("04-05"),
+                    since != SecondDeleted,
+                    "{name}: {sent:?} {now:?}"
+                );
+                assert_eq!(
+                    has("03-15"),
+                    since != FirstDeleted,
+                    "{name}: {sent:?} {now:?}"
+                );
+                if matches!(since, FirstRenamed | BothRenamed) {
+                    assert!(has("Daily"), "{name}: {sent:?} {now:?}");
+                }
+                if matches!(since, SecondRenamed | BothRenamed) {
+                    assert!(has("Weekly"), "{name}: {sent:?} {now:?}");
+                }
+                let of_the_cut = now.iter().filter(|line| line.contains("04-05"));
+                assert!(of_the_cut.count() < 2, "{name}: {sent:?} {now:?}");
+            }
+        }
+    }
+}
+
+/// The cut broke off after the new series was made, and then somebody worked with both: neither goes.
+#[tokio::test]
+async fn a_new_series_somebody_works_with_stays() {
+    for which in 0..4 {
+        let mut world = World::gated(which).await;
+        furnish(&mut world).await;
+        let name = world.name;
+        let first = world.shelf.event("Stand-up").event.id.clone();
+        let agreed = plan(&world, Some(&wish())).await;
+        let work = work(&world, wish());
+        let call = world.call(work, Telling::People);
+        let mut calls = 0;
+        while world.count() < 2 {
+            world.cut_after(calls, Mishap::LostAnswer);
+            let sent = world.send(&call, Some(&agreed.kept), Attempt::First).await;
+            assert!(sent.is_err(), "{name}");
+            world.recover();
+            calls += 1;
+        }
+        world.agenda_anew().await;
+        let second = world.shelf.event("Short stand-up").event.id.clone();
+        world.rename_elsewhere(&first, "Daily");
+        world.rename_elsewhere(&second, "Weekly");
+        let sent = world.send(&call, Some(&agreed.kept), Attempt::Again).await;
+        let is_asked = matches!(sent, Ok(EventOutcome::ChangedElsewhere(_)));
+        assert!(is_asked, "{name}: {sent:?}");
+        let now = world.agenda_anew().await;
+        for title in ["Daily", "Weekly"] {
+            let is_there = now.iter().any(|line| line.ends_with(title));
+            assert!(is_there, "{name}: {now:?}");
+        }
+    }
+}

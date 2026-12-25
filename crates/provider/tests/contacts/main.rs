@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+mod after_own;
 #[path = "../../../sync/tests/common/fake.rs"]
 mod graph;
 mod missing;

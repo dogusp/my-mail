@@ -20,7 +20,7 @@ mod view;
 use my_mail_gmail::GmailConfig;
 use my_mail_graph::{AccessTokens, GraphConfig};
 use my_mail_imap::ImapServer;
-use my_mail_model::{AccountId, EmailAddress, FolderRole};
+use my_mail_model::{AccountId, DavServer, EmailAddress, FolderRole};
 use my_mail_net::TlsClient;
 use my_mail_provider::gmail::AnyTokens;
 use my_mail_provider::imap::AnyCredentials;
@@ -42,6 +42,7 @@ pub use view::{
 
 use crate::Event;
 use crate::accounts::tokens::{Mailboxes, Reached};
+use crate::calendar::clients::{CalendarsAt, NoCalendars};
 use crate::driver::Work;
 use crate::event::EventSink;
 use crate::notify;
@@ -119,6 +120,14 @@ pub(crate) trait Mailbox: AccessTokens + Clone {
         _address: &EmailAddress,
     ) -> impl Future<Output = Option<Beside>> + Send {
         std::future::ready(None)
+    }
+
+    /// Where the account's calendars are, with what signs in there. `server` is the one beside its mail server, if it has one.
+    fn calendars_at(
+        &self,
+        _server: Option<&DavServer>,
+    ) -> impl Future<Output = Result<CalendarsAt, NoCalendars>> + Send {
+        std::future::ready(Ok(CalendarsAt::Microsoft))
     }
 }
 

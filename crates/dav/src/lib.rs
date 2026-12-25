@@ -89,7 +89,7 @@ pub use client::Dav;
 pub use collections::{CardVersions, Collection, Collections, Following, Look, Rights};
 pub use error::{BadAnswer, Certificate, DavError, Network, OtherHost, Result};
 pub use fetch::{Fetched, Unreadable, Waiting};
-pub use file::{File, Item, Problem};
+pub use file::{File, Item, Problem, is_same};
 pub use finder::{Finder, Found, NotFound};
 pub use free_busy::Availability;
 pub use homes::{Abilities, Homes, Invitations};

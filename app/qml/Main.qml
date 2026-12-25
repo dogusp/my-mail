@@ -294,7 +294,9 @@ OwnWindow {
                 objectName: "headerTitle"
                 visible: Session.ownTitleBar
                 anchors.centerIn: parent
-                width: Theme.headerTitleWidth
+                // In the middle, and clear of the buttons in a narrow window.
+                width: Math.min(Theme.headerTitleWidth,
+                                2 * (windowButtonsZone.x + windowButtons.x - Theme.space8) - header.width)
                 horizontalAlignment: Text.AlignHCenter
                 elide: Text.ElideRight
                 text: Session.appName
@@ -388,11 +390,21 @@ OwnWindow {
         }
     }
 
-    // --- First start (DESIGN §3.3): the card, centred under the header. In a window too low
-    // for it (large text, a long explanation, a link that waits under it) it scrolls. -----------
+    // --- First start (DESIGN §3.3): the card, centred under the header; in a narrow window it fills what is under
+    // it (§3.44). In a window too low for it (large text, a long explanation, a link that waits under it) it scrolls.
+    Rectangle {
+        objectName: "firstStartGround"
+        anchors.fill: firstStartPage
+        visible: firstStartPage.visible && firstStartCard.narrow
+        color: Theme.pane
+        bottomLeftRadius: firstStartCard.corner
+        bottomRightRadius: firstStartCard.corner
+    }
+
     ScrollPage {
         id: firstStartPage
 
+        readonly property real margin: firstStartCard.narrow ? 0 : Theme.space16
         readonly property real needed: firstStartCard.height
             + (waitingLine.visible ? waitingLine.height + Theme.space16 : 0)
 
@@ -403,16 +415,20 @@ OwnWindow {
         height: window.height - y - window.frameWidth
         visible: window.shownScreen === "first-start"
         followed: firstStartCard
+        steady: firstStartCard.foot
+        covered: firstStartCard.foot.covered
         barLasts: true
-        contentHeight: Math.max(height, needed + 2 * Theme.space16)
+        contentHeight: Math.max(height, needed + (firstStartCard.narrow && !waitingLine.visible ? 0 : 2 * Theme.space16))
 
         AccountCard {
             id: firstStartCard
 
             anchors.horizontalCenter: parent.horizontalCenter
             // With the line under it, the two are centred together.
-            y: Math.round((firstStartPage.contentHeight - firstStartPage.needed) / 2)
-            width: Math.min(Theme.signInCardWidth, firstStartPage.width - 2 * Theme.space16)
+            y: narrow ? 0 : Math.round((firstStartPage.contentHeight - firstStartPage.needed) / 2)
+            width: Math.min(narrow ? Infinity : Theme.signInCardWidth, firstStartPage.width - 2 * firstStartPage.margin)
+            sight: narrow ? firstStartPage.contentY + firstStartPage.height : Infinity
+            corner: window.rounded ? Theme.radiusCard - window.frameWidth : 0
             height: implicitHeight
             adding: window.adding
             signIn: window.signIn
@@ -426,7 +442,7 @@ OwnWindow {
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.top: firstStartCard.bottom
             anchors.topMargin: Theme.space16
-            width: firstStartCard.width
+            width: firstStartCard.width - (firstStartCard.narrow ? 2 * Theme.space24 : 0)
             text: window.notices.waitingText
         }
     }

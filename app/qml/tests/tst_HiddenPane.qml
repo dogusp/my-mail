@@ -522,6 +522,260 @@ TestCase {
         verify(find(host, "readingArea").visible && find(host, "messageListPane").visible)
     }
 
+    // --- Getting narrow and wide while something is open (§3.44) ----------------------------------------------
+
+    // With the pane beside the list, and the keyboard on the message or on the list.
+    function beside(onMessage) {
+        const host = make({ width: 1280 })
+        host.mainView.readingPaneShown = true
+        host.reading.fill("plain")
+        host.messages.selectRow(1)
+        host.agenda.fill()
+        if (onMessage)
+            host.screen.focusReading(Qt.TabFocusReason)
+        else
+            host.screen.focusList(Qt.TabFocusReason)
+        verify(find(host, onMessage ? "readingArea" : "messageList").activeFocus)
+        return host
+    }
+
+    // What waits to happen after a change of width has happened.
+    function resize(host, width) {
+        host.width = width
+        waitForRendering(host)
+        wait(20)
+    }
+
+    function test_what_is_open_stays_in_every_width_data() {
+        const popups = [{ name: "mainMenu", open: host => keyClick(Qt.Key_F10) },
+                        { name: "moreMenu", open: host => mouseClick(find(host, "moreActions")), onMessage: true },
+                        { name: "messageMenu", open: host => mouseClick(row(host, 1), 60, 20, Qt.RightButton), onList: true },
+                        { name: "timePicker", open: host => host.commands.requested("snooze-date") },
+                        { name: "folderPicker", open: host => host.commands.requested("move") },
+                        { name: "commandPalette", open: host => host.commands.requested("command-palette") },
+                        { name: "shortcutSheet", open: host => host.commands.requested("shortcuts") },
+                        { name: "question", open: host => host.actions.asking = true }]
+        const data = []
+        for (const popup of popups) {
+            for (const onMessage of [true, false])
+                data.push(Object.assign({ tag: popup.name + (onMessage ? ", message" : ", list"), from: onMessage }, popup))
+        }
+        return data
+    }
+
+    function test_what_is_open_stays_in_every_width(data) {
+        const host = beside(data.from)
+        data.open(host)
+        const popup = find(host, data.name)
+        // The one for times is two in one.
+        tryVerify(() => popup.engaged && popup.opened !== false)
+        tryVerify(() => host.Window.activeFocusItem.parent !== null && !host.screen.within(host.Window.activeFocusItem, host.screen))
+        wait(Theme.fadeNormal)
+        const at = host.Window.activeFocusItem
+        // A menu belongs to what it was opened from, wherever the keyboard was before.
+        const message = data.onMessage || data.from && !data.onList
+        const there = () => {
+            verify(popup.engaged, "it is open")
+            verify(host.Window.activeFocusItem === at, "it has the keyboard")
+        }
+        resize(host, 700)
+        there()
+        compare(find(host, "readingArea").visible, message)
+        compare(find(host, "messageListPane").visible, !message)
+        resize(host, 1280)
+        there()
+        verify(find(host, "readingArea").visible && find(host, "messageListPane").visible)
+        resize(host, 700)
+        there()
+        compare(find(host, "readingArea").visible, message)
+        // Esc closes the topmost first.
+        keyClick(Qt.Key_Escape)
+        if (popup.engaged)
+            keyClick(Qt.Key_Escape)
+        tryVerify(() => !popup.engaged)
+        compare(host.mainView.messageOpened, message)
+        tryVerify(() => find(host, message ? "readingArea" : "messageList").activeFocus)
+        keyClick(Qt.Key_Escape)
+        inTheList(host)
+    }
+
+    // The message is read, and the keyboard is in the header or at its buttons.
+    function test_the_message_that_was_read_stays() {
+        const host = beside(true)
+        find(host, "folderToggle").forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 700)
+        verify(find(host, "readingArea").visible && find(host, "folderToggle").activeFocus)
+        // Another folder, and nothing is read any more.
+        resize(host, 1280)
+        find(host, "folderTree").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        host.reading.fill("none")
+        find(host, "folderToggle").forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 700)
+        verify(find(host, "messageListPane").visible)
+    }
+
+    // The way back has the keyboard and is not needed any more.
+    function test_the_keyboard_stays_in_the_message_without_the_arrow() {
+        const host = beside(true)
+        resize(host, 700)
+        find(host, "backToList").forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 1280)
+        verify(find(host, "readingArea").activeFocus && host.Window.activeFocusItem.visible)
+        // Neither is the button that hides the pane where there is one only.
+        find(host, "readingToggle").forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 700)
+        verify(host.Window.activeFocusItem.visible && find(host, "readingArea").activeFocus)
+    }
+
+    function test_the_agenda_stays_and_the_mail_as_it_was_data() {
+        return [{ tag: "list, agenda", mail: false, meeting: false }, { tag: "list, meeting", mail: false, meeting: true },
+                { tag: "message, agenda", mail: true, meeting: false }, { tag: "message, meeting", mail: true, meeting: true },
+                { tag: "meeting, menu", mail: false, meeting: true, menu: true },
+                { tag: "agenda, menu", mail: true, meeting: false, menu: true }]
+    }
+
+    function test_the_agenda_stays_and_the_mail_as_it_was(data) {
+        const host = beside(data.mail)
+        host.commands.run("show-calendar")
+        const agenda = find(host, "agendaPane")
+        const meeting = find(host, "meetingArea")
+        tryVerify(() => find(host, "agendaControl").activeFocus)
+        keyClick(Qt.Key_Down)
+        if (data.meeting)
+            keyClick(Qt.Key_Return)
+        const own = data.meeting ? meeting : agenda
+        tryVerify(() => own.activeFocus)
+        const menu = find(host, "mainMenu")
+        if (data.menu) {
+            keyClick(Qt.Key_F10)
+            tryVerify(() => menu.opened)
+        }
+        const at = host.Window.activeFocusItem
+        for (const width of [700, 1280, 700]) {
+            resize(host, width)
+            compare(host.screen.place, "calendar")
+            verify(own.visible && host.Window.activeFocusItem === at)
+            compare(agenda.visible && meeting.visible, width > 740)
+            compare(menu.engaged, data.menu === true)
+        }
+        if (data.menu) {
+            keyClick(Qt.Key_Escape)
+            tryVerify(() => !menu.visible && own.activeFocus)
+        }
+        verify(own.visible)
+        // Nothing was opened in the mail behind it, or closed.
+        host.commands.run("show-mail")
+        compare(find(host, "readingArea").visible, data.mail)
+        compare(find(host, "messageListPane").visible, !data.mail)
+    }
+
+    // The folder's menu lies over the folder list: that stays with it.
+    function test_a_folder_menu_keeps_its_list() {
+        const host = beside(false)
+        find(host, "folderTree").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Menu)
+        const menu = find(host, "folderMenu")
+        tryVerify(() => menu.engaged)
+        for (const width of [900, 700, 1280, 700]) {
+            resize(host, width)
+            verify(menu.engaged && find(host, "folderPane").visible, width)
+        }
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !menu.visible && find(host, "folderTree").activeFocus)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !find(host, "folderPane").visible)
+        verify(find(host, "messageList").activeFocus)
+    }
+
+    // A result that is read, and one of the outbox.
+    function test_a_result_and_a_waiting_mail_stay_data() {
+        return [{ tag: "search", start: host => host.search.setText("budget"), list: "resultsPane", area: "readingArea", own: "readingArea" },
+                { tag: "outbox", start: host => { host.outbox.fill(); host.outbox.selectRow(0); host.outbox.open() }, list: "outboxPane", area: "outboxArea", own: "outboxEdit" }]
+    }
+
+    function test_a_result_and_a_waiting_mail_stay(data) {
+        const host = beside(true)
+        data.start(host)
+        tryVerify(() => find(host, data.list).visible)
+        host.screen.focusList(Qt.TabFocusReason)
+        resize(host, 700)
+        verify(find(host, data.list).visible && !find(host, data.area).visible, "nothing of it was read")
+        resize(host, 1280)
+        host.screen.focusReading(Qt.TabFocusReason)
+        verify(find(host, data.own).activeFocus)
+        keyClick(Qt.Key_F10)
+        const menu = find(host, "mainMenu")
+        tryVerify(() => menu.engaged)
+        resize(host, 700)
+        verify(menu.engaged && find(host, data.area).visible && !find(host, data.list).visible)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => find(host, data.own).activeFocus)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => find(host, data.list).visible && find(host, data.list).activeFocus)
+    }
+
+    function test_the_macs_way_back() {
+        const host = make({ width: 700 })
+        opens(host, () => mouseClick(row(host, 1)))
+        keyClick(Qt.Key_BracketLeft, Qt.ControlModifier)
+        verify(find(host, "readingArea").visible, "only there")
+        Session.system = "macos"
+        keyClick(Qt.Key_BracketLeft, Qt.ControlModifier)
+        inTheList(host)
+    }
+
+    function test_the_agenda_stands_alone_in_a_narrow_window_data() {
+        return [{ tag: "arrow", back: host => mouseClick(find(host, "meetingBack")) },
+                { tag: "Esc", back: () => keyClick(Qt.Key_Escape) },
+                { tag: "Alt+Left", back: () => keyClick(Qt.Key_Left, Qt.AltModifier) }]
+    }
+
+    function test_the_agenda_stands_alone_in_a_narrow_window(data) {
+        const host = make({ width: 500 })
+        host.agenda.fill()
+        host.commands.run("show-calendar")
+        const agenda = find(host, "agendaPane")
+        const meeting = find(host, "meetingArea")
+        tryVerify(() => find(host, "agendaControl").activeFocus)
+        verify(agenda.visible && !meeting.visible && !find(host, "listSplitter").visible)
+        compare(agenda.width, 500)
+        keyClick(Qt.Key_Down)
+        verify(agenda.visible, "moving opens nothing")
+        const chosen = host.agenda.currentRow
+        keyClick(Qt.Key_Return)
+        tryVerify(() => meeting.visible && !agenda.visible && meeting.activeFocus)
+        compare(meeting.width, 500)
+        compare(find(host, "meetingBack").Accessible.name, "Back to Agenda")
+        compare(find(meeting, "placeName").text, "Agenda")
+        waitForRendering(meeting)
+        data.back(host)
+        tryVerify(() => agenda.visible && !meeting.visible)
+        verify(find(host, "agendaControl").activeFocus)
+        compare(host.agenda.currentRow, chosen)
+        // Wide again, both are there and nothing leads back.
+        host.width = 1280
+        verify(agenda.visible && meeting.visible && !find(host, "meetingBack").visible)
+    }
+
+    function test_a_click_opens_a_meeting_in_a_narrow_window() {
+        const host = make({ width: 500 })
+        host.agenda.fill()
+        host.commands.run("show-calendar")
+        const list = find(host, "agendaControl").contentItem
+        list.forceLayout()
+        let at = 0
+        while (host.agenda.get(at).kind !== "event")
+            ++at
+        mouseClick(list.itemAtIndex(at))
+        tryVerify(() => find(host, "meetingArea").visible)
+        verify(!find(host, "agendaPane").visible)
+        // Mail is as it was, and the agenda begins with its list again only when one goes back.
+        host.commands.run("show-mail")
+        verify(find(host, "messageListPane").visible && !find(host, "meetingArea").visible)
+    }
+
     // --- Search and outbox -----------------------------------------------------------------------------
 
     function test_a_result_opens_and_leads_back_to_the_results() {
@@ -640,6 +894,10 @@ TestCase {
         compare(bar.lines, 1, "in one line")
         const name = find(bar, "placeName")
         verify(name.width >= Theme.space32)
+        // Where only a letter of it would fit there is none; the arrow has it in its own name.
+        find(bar, "placeName").parent.room = Theme.space40
+        verify(!name.visible)
+        compare(find(bar, "backToList").Accessible.name, "Back to " + data.title)
         const more = find(bar, "moreActions")
         const last = find(bar, "markRead")
         tryVerify(() => last.mapToItem(bar, last.width, 0).x <= more.mapToItem(bar, 0, 0).x)

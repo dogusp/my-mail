@@ -194,6 +194,24 @@ impl Default for WorkWeek {
     }
 }
 
+/// When one works, in minutes since midnight: the lighter part of a work day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkHours {
+    /// When it begins.
+    pub from: u16,
+    /// When it ends.
+    pub until: u16,
+}
+
+impl Default for WorkHours {
+    fn default() -> Self {
+        Self {
+            from: 8 * 60,
+            until: 17 * 60,
+        }
+    }
+}
+
 fn monday_to_friday() -> Weekdays {
     Weekday::ALL.into_iter().take(5).collect()
 }

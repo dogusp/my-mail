@@ -6,13 +6,42 @@ import MyMail
 
 // Settings → Writing (DESIGN §3.9): the signatures, which one goes with which mail, and how long a
 // message can be taken back. Everything applies at once; the core keeps it (`writing`, ARCHITECTURE
-// §9.7) and offers Undo for a signature that was deleted.
+// §9.7) and offers Undo for a signature that was deleted. Where there is one pane at a time (§3.44) the signatures are
+// a list, and the one that is edited comes in place of the page.
 Flickable {
     id: page
 
     required property var writing
     readonly property bool any: writing.signatureNames.length > 0
     readonly property alias editor: signatureEditor
+    property bool narrow: false
+    // A signature stands in the page's place.
+    readonly property bool editing: steps.canGoBack
+
+    PaneSteps {
+        id: steps
+
+        narrow: page.narrow
+        area: page
+        secondPart: signatureSide
+        onSecond: page.any && (linkPanel.engaged || pictureMenu.menu.engaged)
+        onSecondEntered: (reason) => {
+            page.contentY = 0
+            signatureEditor.forceActiveFocus(reason)
+        }
+        onFirstEntered: (reason) => (page.any ? names : firstButton).forceActiveFocus(reason)
+    }
+
+    // Back to the list; false when it is there.
+    function leaveEditor(reason: int): bool {
+        if (!editing)
+            return false
+        keep()
+        return steps.back(reason)
+    }
+
+    // The last one is gone; what is shown instead is there a moment later.
+    onAnyChanged: if (!any) Qt.callLater(steps.back, Qt.OtherFocusReason)
 
     // What is written so far is kept before anything replaces it.
     function keep() {
@@ -31,6 +60,7 @@ Flickable {
     function add() {
         keep()
         writing.add()
+        steps.open(names, Qt.TabFocusReason)
         nameField.forceActiveFocus(Qt.TabFocusReason)
         // What is typed takes the place of the name it comes with.
         nameField.selectAll()
@@ -97,6 +127,7 @@ Flickable {
         bottomPadding: Theme.space8
 
         Heading {
+            visible: !page.editing
             text: "Signatures"
             topPadding: Theme.space6
         }
@@ -126,6 +157,8 @@ Flickable {
                 wrapMode: Text.Wrap
             }
             Button {
+                id: firstButton
+
                 objectName: "addFirstSignature"
                 anchors.horizontalCenter: parent.horizontalCenter
                 variant: Button.Primary
@@ -141,23 +174,28 @@ Flickable {
             objectName: "signatureBox"
             visible: page.any
             width: parent.width
-            height: (stacked ? side.ownHeight : 0) + nameRow.height + formatBar.height + Theme.signatureBoxHeight
+            height: steps.narrow && !page.editing ? side.ownHeight
+                  : (stacked && !page.editing ? side.ownHeight : 0)
+                    + Math.max(nameRow.height + formatBar.height + missing.space + Theme.signatureBoxHeight,
+                               page.editing ? page.height - column.bottomPadding : 0)
             radius: Theme.radiusCard
             color: Theme.window
             border.width: Theme.borderWidth
             border.color: Theme.border
 
             // Large text or a narrow window: the list stands above the editor, not beside it.
-            readonly property bool stacked: width - Theme.signatureListWidth < Theme.signatureEditorLeast
+            readonly property bool stacked: steps.narrow || width - Theme.signatureListWidth < Theme.signatureEditorLeast
 
             Item {
                 id: side
 
+                visible: steps.firstShown
                 width: box.stacked ? parent.width : Theme.signatureListWidth
                 height: box.stacked ? ownHeight : parent.height
 
                 // Above the editor: up to three names, and the button.
-                readonly property real ownHeight: Math.min(3, nameList.count) * Theme.control
+                readonly property real ownHeight: (steps.narrow ? nameList.count * Theme.controlLg
+                                                                : Math.min(3, nameList.count) * Theme.control)
                                                   + names.anchors.bottomMargin + 2 * names.padding
 
                 T.Control {
@@ -188,19 +226,31 @@ Flickable {
 
                             objectName: "signatureName" + index
                             width: ListView.view.width
-                            height: Theme.control
+                            height: steps.narrow ? Theme.controlLg : Theme.control
                             radius: Theme.radiusControl
                             color: current ? Theme.selection : hover.hovered ? Theme.hover : Theme.none
 
                             Label {
                                 x: Theme.space10
-                                width: parent.width - 2 * x
+                                width: parent.width - 2 * x - (opens.visible ? opens.width + Theme.space10 : 0)
                                 anchors.verticalCenter: parent.verticalCenter
                                 textStyle: Label.Base
                                 tone: entry.current ? Label.Normal : Label.Soft
                                 text: entry.modelData
                                 elide: Text.ElideRight
                                 Accessible.ignored: true
+                            }
+
+                            Icon {
+                                id: opens
+
+                                visible: steps.narrow
+                                anchors.right: parent.right
+                                anchors.rightMargin: Theme.space10
+                                anchors.verticalCenter: parent.verticalCenter
+                                glyph: "chevron-right"
+                                size: Theme.iconSm
+                                color: entry.current ? Theme.text : Theme.muted
                             }
 
                             FocusRing {
@@ -215,6 +265,8 @@ Flickable {
                                     page.select(entry.index)
                                     names.forceActiveFocus(Qt.MouseFocusReason)
                                     names.focusReason = Qt.MouseFocusReason
+                                    if (steps.narrow)
+                                        steps.open(names, Qt.OtherFocusReason)
                                 }
                             }
 
@@ -227,6 +279,12 @@ Flickable {
 
                     Keys.onUpPressed: page.select(page.writing.current - 1)
                     Keys.onDownPressed: page.select(page.writing.current + 1)
+                    Keys.onPressed: (event) => {
+                        event.accepted = steps.narrow && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                                                          || event.key === Qt.Key_Space)
+                        if (event.accepted)
+                            steps.open(names, Qt.TabFocusReason)
+                    }
 
                     Accessible.role: Accessible.List
                     Accessible.name: "Signatures"
@@ -245,6 +303,7 @@ Flickable {
                 }
 
                 Line {
+                    visible: !steps.narrow
                     width: box.stacked ? parent.width : Theme.borderWidth
                     height: box.stacked ? Theme.borderWidth : parent.height
                     anchors.right: parent.right
@@ -252,9 +311,12 @@ Flickable {
                 }
             }
 
-            Item {
+            FocusScope {
+                id: signatureSide
+
+                visible: steps.secondShown
                 x: box.stacked ? 0 : side.width
-                y: box.stacked ? side.ownHeight : 0
+                y: box.stacked && !page.editing ? side.ownHeight : 0
                 width: parent.width - x
                 height: parent.height - y
 
@@ -325,8 +387,10 @@ Flickable {
                         iconName: "delete"
                         text: "Delete this signature"
                         onClicked: {
+                            const reason = visualFocus ? Qt.TabFocusReason : Qt.OtherFocusReason
                             signatureEditor.dirty = false
                             page.writing.removeCurrent()
+                            steps.back(reason)
                         }
                     }
 
@@ -352,10 +416,27 @@ Flickable {
                     anchors.bottom: formatBar.bottom
                 }
 
+                NoticeBar {
+                    id: missing
+
+                    readonly property real space: message.length > 0 ? height + Theme.space8 : 0
+
+                    objectName: "signatureMissing"
+                    visible: page.any && message.length > 0
+                    anchors.top: formatBar.bottom
+                    anchors.topMargin: Theme.space8
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.space8
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.space8
+                    message: page.writing.textMissing
+                }
+
                 Flickable {
                     id: editorFlick
 
                     anchors.top: formatBar.bottom
+                    anchors.topMargin: missing.space
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
@@ -399,6 +480,7 @@ Flickable {
                         onLinkRequested: linkPanel.openFor(signatureEditor, formatBar.linkButton)
                         onPicturePasted: page.writing.takeClipboard(false)
                         onFilesPasted: page.writing.takeClipboard(false)
+                        onPastedInPart: page.writing.pastedInPart()
                         onPictureMenuRequested: pictureMenu.openAt(signatureEditor)
                     }
                 }
@@ -416,7 +498,7 @@ Flickable {
 
         // --- Which one goes where --------------------------------------------------------------------
         Heading {
-            visible: page.any
+            visible: page.any && !page.editing
             topPadding: Theme.space8
             text: "Which signature goes where"
         }
@@ -425,7 +507,7 @@ Flickable {
             id: choiceTable
 
             objectName: "signatureChoices"
-            visible: page.any
+            visible: page.any && !page.editing
             width: parent.width
 
             readonly property real choiceWidth: Math.min(Theme.signatureChoiceWidth, Math.floor(width / 3))
@@ -547,6 +629,7 @@ Flickable {
 
         // --- Undo send -------------------------------------------------------------------------------
         Column {
+            visible: !page.editing
             width: parent.width
             topPadding: Theme.space8
             spacing: Theme.space4
@@ -565,6 +648,7 @@ Flickable {
 
         OptionGroup {
             objectName: "undoTimes"
+            visible: !page.editing
             width: parent.width
             labels: page.writing.undoTimes
             currentIndex: page.writing.undoTime
@@ -573,6 +657,7 @@ Flickable {
         }
 
         SettingsSpelling {
+            visible: !page.editing
             width: parent.width
         }
     }

@@ -13,6 +13,7 @@ use crate::accounts::manager::Input;
 use crate::accounts::{AccountSummary, Bus};
 use crate::agenda;
 use crate::app;
+use crate::calendar;
 use crate::chooser;
 use crate::command::Message;
 use crate::event::EventSink;
@@ -80,10 +81,11 @@ pub(crate) struct AccountsLink {
     pub(crate) keys: Option<mpsc::UnboundedSender<keys::Input>>,
 }
 
-/// The hubs of the agenda, of the notifications, of what is kept here, of automatic replies and of rules.
+/// The hubs of the agenda, of the calendar, of the notifications, of what is kept here, of automatic replies and of rules.
 #[derive(Debug, Clone)]
 pub(crate) struct Daily {
     pub(crate) agenda: mpsc::UnboundedSender<agenda::Input>,
+    pub(crate) calendar: mpsc::UnboundedSender<calendar::Input>,
     pub(crate) notify: mpsc::UnboundedSender<notify::Input>,
     pub(crate) storage: mpsc::UnboundedSender<storage::Input>,
     pub(crate) replies: mpsc::UnboundedSender<replies::Input>,
@@ -111,6 +113,8 @@ impl Daily {
     async fn stop(self) {
         let (reply, agenda) = oneshot::channel();
         let _ = self.agenda.send(agenda::Input::Shutdown(reply));
+        let (reply, calendar) = oneshot::channel();
+        let _ = self.calendar.send(calendar::Input::Shutdown(reply));
         let (reply, notify) = oneshot::channel();
         let _ = self.notify.send(notify::Input::Shutdown(reply));
         let (reply, storage) = oneshot::channel();
@@ -119,7 +123,7 @@ impl Daily {
         let _ = self.replies.send(replies::Input::Shutdown(reply));
         let (reply, rules) = oneshot::channel();
         let _ = self.rules.send(rules::Input::Shutdown(reply));
-        let _ = tokio::join!(agenda, notify, storage, replies, rules);
+        let _ = tokio::join!(agenda, calendar, notify, storage, replies, rules);
     }
 }
 
@@ -235,6 +239,37 @@ impl MailCore {
             }
         })
     }
+
+    /// The commands of what goes on beside the reading and writing of mail. Every other one is none of these.
+    fn handle_daily(&self, command: Command, events: &EventSink) {
+        match command {
+            Command::Storage(command) => {
+                let hub = self.daily().map(|daily| &daily.storage);
+                route(hub, command, storage::Input::Command, |command| {
+                    storage::answer_without_mail(*command, events);
+                });
+            }
+            Command::Replies(command) => {
+                let hub = self.daily().map(|daily| &daily.replies);
+                route(hub, command, replies::Input::Command, |command| {
+                    replies::answer_without_mail(command, events);
+                });
+            }
+            Command::Rules(command) => {
+                let hub = self.daily().map(|daily| &daily.rules);
+                route(hub, command, rules::Input::Command, |command| {
+                    rules::answer_without_mail(command, events);
+                });
+            }
+            // Without mail there is nothing to be told of.
+            Command::Notify(command) => {
+                if let Some(daily) = self.daily() {
+                    daily.notify(command);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Gives `command` to its hub, as `input` wraps it; without one, `alone` answers it.
@@ -321,6 +356,12 @@ impl Handler for MailCore {
                 Some(daily) => daily.agenda(command),
                 None => agenda::answer_without_mail(&command, events),
             },
+            Command::Calendar(command) => {
+                let hub = self.daily().map(|daily| &daily.calendar);
+                route(hub, command, calendar::Input::Command, |command| {
+                    calendar::answer_without_mail(command, events);
+                });
+            }
             Command::App(command) => {
                 let hub = self.app.as_ref().map(|(hub, _)| hub);
                 route(hub, command, app::Input::Command, |_| {
@@ -338,33 +379,13 @@ impl Handler for MailCore {
                 let alone = |command: &_| keys::answer_without_mail(command, events);
                 route(hub, command, keys::Input::Command, alone);
             }
-            Command::Storage(command) => {
-                let hub = self.daily().map(|daily| &daily.storage);
-                route(hub, command, storage::Input::Command, |command| {
-                    storage::answer_without_mail(*command, events);
-                });
-            }
-            Command::Replies(command) => {
-                let hub = self.daily().map(|daily| &daily.replies);
-                route(hub, command, replies::Input::Command, |command| {
-                    replies::answer_without_mail(command, events);
-                });
-            }
-            Command::Rules(command) => {
-                let hub = self.daily().map(|daily| &daily.rules);
-                route(hub, command, rules::Input::Command, |command| {
-                    rules::answer_without_mail(command, events);
-                });
-            }
-            // Without mail there is nothing to be told of.
-            Command::Notify(command) => {
-                if let Some(daily) = self.daily() {
-                    daily.notify(command);
-                }
-            }
             Command::DescribeRemoval { account } if self.writing().is_some() => {
                 return self.describe_removal(account);
             }
+            command @ (Command::Storage(_)
+            | Command::Replies(_)
+            | Command::Rules(_)
+            | Command::Notify(_)) => self.handle_daily(command, events),
             command => match &self.accounts {
                 Some(accounts) => {
                     if accounts.inputs.send(Input::Command(command)).is_err() {
@@ -912,9 +933,20 @@ mod tests {
 
     #[test]
     fn the_agenda_and_the_notifications_get_their_commands_and_stop_first() {
+        use crate::calendar::CalendarCommand;
         use crate::{AgendaCommand, NotifyCommand, RepliesCommand, RulesCommand, StorageCommand};
+        // The hub hears that it is to stop, and answers.
+        macro_rules! is_told_to_stop {
+            ($hub:ident, $shutdown:path) => {
+                let Some($shutdown(reply)) = $hub.recv().await else {
+                    panic!("{} is told to stop", stringify!($hub));
+                };
+                reply.send(()).unwrap();
+            };
+        }
         let (inputs, mut manager) = mpsc::unbounded_channel();
         let (agenda, mut agenda_hub) = mpsc::unbounded_channel();
+        let (calendar, mut calendar_hub) = mpsc::unbounded_channel();
         let (notify, mut notify_hub) = mpsc::unbounded_channel();
         let (storage, mut storage_hub) = mpsc::unbounded_channel();
         let (replies, mut replies_hub) = mpsc::unbounded_channel();
@@ -928,6 +960,7 @@ mod tests {
             writing: None,
             daily: Some(Daily {
                 agenda,
+                calendar,
                 notify,
                 storage,
                 replies,
@@ -944,6 +977,7 @@ mod tests {
         for command in [
             Command::Agenda(show.clone()),
             Command::Notify(active.clone()),
+            Command::Calendar(CalendarCommand::Refresh),
             Command::Storage(StorageCommand::FreeUp),
             Command::Replies(RepliesCommand::Close),
             Command::Rules(RulesCommand::Close),
@@ -966,10 +1000,12 @@ mod tests {
                 notify_hub.recv().await,
                 Some(notify::Input::Command(command)) if command == active
             ));
-            let Some(agenda::Input::Shutdown(reply)) = agenda_hub.recv().await else {
-                panic!("the agenda is told to stop");
-            };
-            reply.send(()).unwrap();
+            is_told_to_stop!(agenda_hub, agenda::Input::Shutdown);
+            assert!(matches!(
+                calendar_hub.recv().await,
+                Some(calendar::Input::Command(CalendarCommand::Refresh))
+            ));
+            is_told_to_stop!(calendar_hub, calendar::Input::Shutdown);
             assert!(matches!(
                 storage_hub.recv().await,
                 Some(storage::Input::Command(StorageCommand::FreeUp))
@@ -978,29 +1014,17 @@ mod tests {
                 replies_hub.recv().await,
                 Some(replies::Input::Command(RepliesCommand::Close))
             ));
-            let Some(storage::Input::Shutdown(reply)) = storage_hub.recv().await else {
-                panic!("the storage hub is told to stop");
-            };
-            reply.send(()).unwrap();
-            let Some(replies::Input::Shutdown(reply)) = replies_hub.recv().await else {
-                panic!("the automatic replies are told to stop");
-            };
-            reply.send(()).unwrap();
+            is_told_to_stop!(storage_hub, storage::Input::Shutdown);
+            is_told_to_stop!(replies_hub, replies::Input::Shutdown);
             assert!(matches!(
                 rules_hub.recv().await,
                 Some(rules::Input::Command(RulesCommand::Close))
             ));
-            let Some(rules::Input::Shutdown(reply)) = rules_hub.recv().await else {
-                panic!("the rules are told to stop");
-            };
-            reply.send(()).unwrap();
+            is_told_to_stop!(rules_hub, rules::Input::Shutdown);
             // The other one is gone: that holds nothing up.
             assert!(manager.is_empty());
             drop(notify_hub);
-            let Some(Input::Shutdown(reply)) = manager.recv().await else {
-                panic!("the manager is told to stop");
-            };
-            reply.send(()).unwrap();
+            is_told_to_stop!(manager, Input::Shutdown);
             stopping.await.unwrap();
         });
         drop(agenda_hub);

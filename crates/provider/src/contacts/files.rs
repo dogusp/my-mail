@@ -52,6 +52,9 @@ struct KeptFile {
     listed: Option<String>,
     text: String,
     is_whole: bool,
+    /// The version it was made from by a change of ours alone, so that whoever knows that one knows everything in this one.
+    #[serde(default)]
+    made_from: Option<String>,
 }
 
 /// A file from what was kept of it, when it is the one with this id.
@@ -66,13 +69,24 @@ pub(super) fn read_kept<F: File>(kept: &Kept, id: &RemoteId) -> Result<Item<F>, 
         .map_err(|_| ContactRefusal::Kept)
 }
 
-pub(super) fn keep<F: File>(item: &Item<F>) -> Option<Kept> {
+/// Whether what was kept says that it was made from this version by a change of ours alone.
+pub(super) fn is_made_from<F>(kept: &Kept, seen: &Item<F>) -> bool
+where
+    F: File,
+{
+    let made: Option<KeptFile> = stored::read(FILE, FORM, kept.as_str()).ok();
+    let from = made.and_then(|file| file.made_from);
+    from.is_some() && from.as_deref() == seen.version()
+}
+
+pub(super) fn keep<F: File>(item: &Item<F>, made_from: Option<&str>) -> Option<Kept> {
     let file = KeptFile {
         href: item.href.as_str().to_owned(),
         version: item.version().map(str::to_owned),
         listed: item.listed().map(str::to_owned),
         text: item.to_text(),
         is_whole: item.is_whole(),
+        made_from: made_from.map(str::to_owned),
     };
     stored::write(FILE, FORM, &file).ok().map(Kept::new)
 }

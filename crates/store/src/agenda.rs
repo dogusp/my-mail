@@ -395,6 +395,10 @@ impl Store {
             folders::require_account(&transaction, path, agenda.account)?;
             let db = Db::new(&transaction, path);
             let account = agenda.account.to_string();
+            if crate::calendars::has_taken_over(db, &account)? {
+                // A reading that was on its way when the calendar itself was read through.
+                return Ok(());
+            }
             // Its events go with it.
             db.run("DELETE FROM agendas WHERE account_id = ?1", [&account])?;
             db.run(

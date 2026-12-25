@@ -27,6 +27,8 @@ FocusScope {
     signal topLeft()
     // The keyboard wants to go to the details.
     signal detailsRequested()
+    // One was clicked: where the details take the list's place, they come.
+    signal rowClicked()
 
     // Gives the list the keyboard focus, or what stands in its place.
     function focusList(reason: int) {
@@ -313,6 +315,8 @@ FocusScope {
         pane.agenda.selectRow(row)
         if (byKeyboard)
             pane.detailsRequested()
+        else
+            pane.rowClicked()
     }
 
     Connections {

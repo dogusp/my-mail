@@ -46,7 +46,7 @@ impl Hash {
         Self(Sha256::digest(content).into())
     }
 
-    fn hex(self) -> String {
+    pub(crate) fn hex(self) -> String {
         self.0.iter().fold(String::new(), |mut text, byte| {
             // Writing to a string cannot fail.
             let _ = write!(text, "{byte:02x}");
@@ -54,7 +54,7 @@ impl Hash {
         })
     }
 
-    fn from_hex(text: &str) -> Option<Self> {
+    pub(crate) fn from_hex(text: &str) -> Option<Self> {
         if text.len() != 64 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
         }
@@ -116,11 +116,17 @@ impl Contents {
 
     /// Writes `content` to a file of its own, to be put in its [place](Self::place) later.
     pub(crate) fn write(&self, content: &[u8]) -> Result<Incoming, StoreError> {
-        self.write_in(content)
+        self.write_in(content, false)
             .map_err(|error| self.data.name(error))
     }
 
-    fn write_in(&self, content: &[u8]) -> Result<Incoming, StoreError> {
+    /// The same for what no server could say again: it is on the disk when this returns.
+    pub(crate) fn write_durably(&self, content: &[u8]) -> Result<Incoming, StoreError> {
+        self.write_in(content, true)
+            .map_err(|error| self.data.name(error))
+    }
+
+    fn write_in(&self, content: &[u8], is_durable: bool) -> Result<Incoming, StoreError> {
         private_directory(&self.directory)?;
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         let path = self
@@ -134,6 +140,9 @@ impl Contents {
             placed: false,
         };
         file.write_all(content).map_err(failed)?;
+        if is_durable {
+            file.sync_all().map_err(failed)?;
+        }
         Ok(incoming)
     }
 

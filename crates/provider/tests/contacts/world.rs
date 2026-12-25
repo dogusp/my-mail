@@ -38,6 +38,9 @@ pub(crate) enum Mishap {
     LostAnswer,
     /// It fails before anything is done.
     Refused,
+    /// The server says that nobody may do this.
+    #[allow(dead_code, reason = "the engine's tests in crates/sync use it")]
+    Denied,
 }
 
 /// What somebody else changes about Lena.
@@ -131,7 +134,8 @@ impl Shelf {
     }
 
     fn take(&mut self, round: &ContactRound, is_first: bool) {
-        if round.is_full && is_first {
+        assert_eq!(round.begins, round.is_full && is_first);
+        if round.begins {
             self.named.clear();
             self.is_doubtful = false;
         }
@@ -396,6 +400,7 @@ impl World {
                 let trouble = match mishap {
                     Mishap::LostAnswer => Trouble::DoneButFailed,
                     Mishap::Refused => Trouble::Refused(500, "ErrorInternalServerError"),
+                    Mishap::Denied => Trouble::Refused(403, "ErrorAccessDenied"),
                 };
                 fake.mailbox().write_fails("/contacts", 1, trouble);
             }
@@ -403,6 +408,7 @@ impl World {
                 let fault = || match mishap {
                     Mishap::LostAnswer => GoogleFault::LostAnswer,
                     Mishap::Refused => GoogleFault::LostRequest,
+                    Mishap::Denied => GoogleFault::status(403, "forbidden"),
                 };
                 for what in ["POST", "PATCH", "DELETE", "PUT"] {
                     fake.fail(what, 1, fault());
@@ -413,6 +419,7 @@ impl World {
                     let fault = match mishap {
                         Mishap::LostAnswer => DavFault::LostAnswer,
                         Mishap::Refused => DavFault::LostRequest,
+                        Mishap::Denied => DavFault::status(403),
                     };
                     fake.fail(method, "people", fault, 1);
                 }

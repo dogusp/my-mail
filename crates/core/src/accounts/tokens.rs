@@ -34,9 +34,10 @@ use my_mail_gmail::{
     AccessTokens as GoogleTokens, GmailConfig, TokenProblem as GoogleTokenProblem,
     TokenUnavailable as GoogleUnavailable,
 };
+use my_mail_google::ServiceConfig;
 use my_mail_graph::{AccessTokens, TokenProblem, TokenUnavailable};
 use my_mail_imap::{CredentialProblem, CredentialUnavailable, Credentials, ImapServer, Security};
-use my_mail_model::{AccountId, Capabilities, EmailAddress, Identity, MailServer};
+use my_mail_model::{AccountId, Capabilities, DavServer, EmailAddress, Identity, MailServer};
 use my_mail_net::{Credential, Host, Reach, TlsClient};
 use my_mail_provider::gmail::AnyTokens;
 use my_mail_provider::imap::AnyCredentials;
@@ -46,7 +47,11 @@ use std::time::Duration;
 
 use tokio::sync::{Mutex, OnceCell, mpsc, watch};
 
+use super::beside::BesideKind;
+use super::manager::beside::service_of;
 use super::ports::Vault;
+use crate::calendar::clients::{CalendarsAt, NoCalendars};
+use crate::calendar::places::Places;
 use crate::mail::{At, Beside, Mailbox};
 
 /// Why no access token could be had.
@@ -151,6 +156,7 @@ impl<V: Vault> RefreshTokenStore for SessionVault<V> {
 pub(crate) struct Google {
     pub(crate) authenticator: GoogleAuthenticator,
     pub(crate) gmail: GmailConfig,
+    pub(crate) calendar: ServiceConfig,
 }
 
 impl Google {
@@ -158,6 +164,7 @@ impl Google {
         Ok(Self {
             authenticator: GoogleAuthenticator::new(SignInConfig::default())?,
             gmail: GmailConfig::default(),
+            calendar: ServiceConfig::calendar(),
         })
     }
 }
@@ -243,6 +250,8 @@ pub(crate) struct Shared<V> {
     pub(crate) outlook: OnceLock<ImapServer>,
     /// How long an account's work may take to end before its servers are changed, when it isn't the usual time.
     pub(crate) work_ends_within: OnceCell<Duration>,
+    /// Where the accounts' calendars are, for changing that while nobody works with them.
+    pub(crate) places: Places,
     /// What the accounts at Microsoft were allowed beside what all of them are ([`Shared::further`]).
     pub(super) further: std::sync::Mutex<HashMap<AccountId, Vec<String>>>,
     /// The manager's keyring lock (see [`SessionVault`]).
@@ -275,6 +284,7 @@ impl<V> Shared<V> {
             google: OnceLock::new(),
             outlook: OnceLock::new(),
             work_ends_within: OnceCell::new(),
+            places: Places::default(),
             further: std::sync::Mutex::new(HashMap::new()),
             writes,
             told,
@@ -1075,6 +1085,62 @@ impl<V: Vault> Mailbox for TokenService<V> {
                 given: Mutex::default(),
             }),
         })
+    }
+
+    async fn calendars_at(&self, server: Option<&DavServer>) -> Result<CalendarsAt, NoCalendars> {
+        if !self.is_alive() {
+            return Err(NoCalendars::Changing);
+        }
+        match &self.inner.way {
+            Way::Browser { .. } => Ok(CalendarsAt::Microsoft),
+            Way::Google { .. } => {
+                let google = self.inner.shared.google();
+                let google = google.map_err(|error| NoCalendars::Other(error.into()))?;
+                let config = Box::new(google.calendar.clone());
+                Ok(CalendarsAt::Google(config, AnyTokens::new(self.clone())))
+            }
+            Way::Password { identity, .. } => {
+                let server = server.ok_or(NoCalendars::Nowhere)?;
+                let client = self.calendar_server(identity, server).await?;
+                Ok(CalendarsAt::Server(Box::new(client)))
+            }
+            Way::Paused { .. } => Err(NoCalendars::Changing),
+        }
+    }
+}
+
+impl<V: Vault> TokenService<V> {
+    /// A client for the server of the account's calendars. The password is read from the keyring each time: this server can have got
+    /// one of its own since the account's work began. Without one only the calendars wait for the user, not the mail.
+    async fn calendar_server(
+        &self,
+        identity: &Identity,
+        server: &DavServer,
+    ) -> Result<Dav, NoCalendars> {
+        let shared = &self.inner.shared;
+        let other = |error: Box<dyn std::error::Error + Send + Sync>| NoCalendars::Other(error);
+        let kept = shared.vault.load_secret(identity).await;
+        if let Some(seen @ (Seen::Locked | Seen::Missing)) = Seen::of(&kept) {
+            self.tell(Told::Keyring(seen));
+        }
+        let secret = match kept {
+            Ok(secret) => secret.unwrap_or_default(),
+            Err(CredentialStoreError::Corrupt) => AccountSecret::default(),
+            Err(CredentialStoreError::Locked | CredentialStoreError::Dismissed) => {
+                return Err(NoCalendars::KeyringLocked);
+            }
+            Err(error) => return Err(other(error.into())),
+        };
+        let password = secret.for_dav(server).cloned();
+        let password = password.ok_or(NoCalendars::SignInAgain)?;
+        let credential = Credential::password(server.login(), password);
+        let credential = credential.map_err(|error| other(error.into()))?;
+        let service = service_of(BesideKind::Calendars, server);
+        let service = service.ok_or_else(|| other("no server has this address".into()))?;
+        let davs = shared.davs.get_or_try_init(Davs::load).await?;
+        Ok(davs
+            .client(service, credential, DavLimits::default())
+            .await?)
     }
 }
 

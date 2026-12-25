@@ -76,8 +76,10 @@ servers. Nothing has run against real Microsoft accounts yet, so it is not for d
   unless you choose. `--theme light`, `--theme dark` or `--theme system` (or the `MY_MAIL_THEME`
   environment variable) choose for one run.
 - The window's top has the search in the middle, a button that hides the reading pane (`Ctrl+Shift+B`), the
-  main menu (`F10`) and round window buttons. Without the reading pane, and in a narrow window, a message opens
-  in the list's place, and `Esc` goes back.
+  main menu (`F10`) and round window buttons. Without the reading pane a message opens in the
+  list's place, and `Esc` goes back.
+- The window can be as narrow as 500 pixels. Below 740 it shows one part at a time: the list or a message, the pages
+  of the settings or one of them.
 - Neutral greys and eight accent colours, or your desktop's own. The chosen message stands out in the full
   accent colour.
 - Everything can be reached from the keyboard, with a visible focus ring, and has a name for screen readers.

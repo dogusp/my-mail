@@ -1,9 +1,10 @@
-//! A second connection for searching, on a thread of its own.
+//! A connection that only reads, on a thread of its own. The store has two: one for searching and one for the calendar's views.
 //!
 //! Most searches take a millisecond, but one for the first three letters of a common word, or for the
 //! best matches, can take hundreds. On the store's own thread the lists and the sync would wait for
 //! it; in WAL mode a connection that only reads runs beside them and sees the database as it was when
-//! the search began. The thread starts with the first search.
+//! the search began. The thread starts with the first search. A view of the calendar would wait for the same things, and for a
+//! page of a calendar that is being written or an account that is being removed.
 //!
 //! A search nobody waits for any more (something else was typed) is interrupted: whoever drops the
 //! future of [`Reader::read`] ends it.
@@ -18,9 +19,6 @@ use tokio::sync::oneshot;
 
 use crate::files::DataDirectory;
 use crate::{StoreError, database};
-
-/// Its name, as debuggers and `top -H` show it.
-const THREAD_NAME: &str = "my-mail-search";
 
 /// Work for the thread. It gets the connection, or why there is none.
 type Job = Box<dyn FnOnce(Result<&mut Connection, StoreError>) + Send>;
@@ -46,8 +44,10 @@ enum Desk {
     Closed,
 }
 
-/// The connection for searching.
+/// A connection for reading.
 pub(crate) struct Reader {
+    /// Its thread's name, as debuggers and `top -H` show it.
+    name: &'static str,
     data: DataDirectory,
     path: Arc<Path>,
     desk: Mutex<Desk>,
@@ -89,8 +89,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Reader {
     /// For the database in `data`, which is open.
-    pub(crate) fn new(data: DataDirectory) -> Self {
+    pub(crate) fn new(data: DataDirectory, name: &'static str) -> Self {
         Self {
+            name,
             path: Arc::from(data.given_database()),
             data,
             desk: Mutex::new(Desk::Waiting),
@@ -138,7 +139,7 @@ impl Reader {
             let (end, ended) = oneshot::channel();
             let (data, current) = (self.data.clone(), Arc::clone(&self.current));
             thread::Builder::new()
-                .name(THREAD_NAME.to_owned())
+                .name(self.name.to_owned())
                 .spawn(move || {
                     serve(&data, &current, &received);
                     let _ = end.send(());
@@ -194,7 +195,7 @@ fn serve(data: &DataDirectory, current: &Current, orders: &mpsc::Receiver<Ordere
         }));
         *lock(current) = None;
         if worked.is_err() {
-            tracing::error!("a search panicked");
+            tracing::error!("reading panicked");
             // Whatever state it left is gone with the connection.
             open = None;
         }
@@ -299,7 +300,7 @@ mod tests {
     #[tokio::test]
     async fn a_database_that_cannot_be_opened_is_an_error_of_the_search() {
         let directory = tempfile::tempdir().unwrap();
-        let reader = Reader::new(DataDirectory::resolve(directory.path()).unwrap());
+        let reader = Reader::new(DataDirectory::resolve(directory.path()).unwrap(), "reader");
         assert!(reader.read(one).await.is_err());
         assert!(reader.read(one).await.is_err());
         reader.close().await;

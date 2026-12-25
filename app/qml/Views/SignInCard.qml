@@ -18,6 +18,14 @@ FocusScope {
 
     required property var signIn
     property bool framed: true
+    // See AccountCard.
+    property bool narrow: false
+    property real sight: Infinity
+    property real corner: 0
+    readonly property alias foot: footPart
+    readonly property bool drawsFrame: framed && !narrow
+    readonly property int marginX: narrow ? Theme.space24 : consent ? Theme.space32 : Theme.space36
+    readonly property int marginY: narrow ? Theme.space24 : consent ? Theme.space28 : Theme.space32
 
     readonly property string signInState: signIn.state
     readonly property bool firstStart: signInState === "first-start"
@@ -196,12 +204,12 @@ FocusScope {
         id: frame
 
         anchors.fill: parent
-        implicitHeight: card.consent ? consentContent.implicitHeight + 2 * Theme.space28
+        implicitHeight: card.consent ? consentContent.implicitHeight + 2 * card.marginY
                       : Math.max(Theme.signInCardMinHeight,
-                                 stateContent.implicitHeight + 2 * Theme.space32)
+                                 stateContent.implicitHeight + 2 * card.marginY)
         radius: Theme.radiusLarge
-        color: card.framed ? Theme.pane : Theme.none
-        border.width: card.framed ? Theme.borderWidth : 0
+        color: card.drawsFrame ? Theme.pane : Theme.none
+        border.width: card.drawsFrame ? Theme.borderWidth : 0
         border.color: Theme.border
 
         // --- The organisation must approve the app -------------------------------------------
@@ -212,10 +220,10 @@ FocusScope {
             objectName: "consent"
             visible: card.consent
             anchors.fill: parent
-            anchors.topMargin: Theme.space28
-            anchors.bottomMargin: Theme.space28
-            anchors.leftMargin: Theme.space32
-            anchors.rightMargin: Theme.space32
+            anchors.topMargin: card.marginY
+            anchors.bottomMargin: card.marginY
+            anchors.leftMargin: card.marginX
+            anchors.rightMargin: card.marginX
             spacing: Theme.space12
 
             CardBack {
@@ -284,7 +292,8 @@ FocusScope {
                 }
             }
 
-            Row {
+            Flow {
+                Layout.fillWidth: true
                 spacing: Theme.space8
 
                 Button {
@@ -332,9 +341,12 @@ FocusScope {
                     wrapMode: Text.Wrap
                 }
 
-                RowLayout {
+                // Below each other where there is less room.
+                GridLayout {
                     Layout.fillWidth: true
-                    spacing: Theme.space12
+                    columns: width < Theme.scaled(Theme.settingWordsLeast) * 1.8 ? 1 : 2
+                    columnSpacing: Theme.space12
+                    rowSpacing: Theme.space10
 
                     TextField {
                         id: clientField
@@ -381,10 +393,10 @@ FocusScope {
             objectName: "signInState"
             visible: card.stateShown
             anchors.fill: parent
-            anchors.topMargin: Theme.space32
-            anchors.bottomMargin: Theme.space32
-            anchors.leftMargin: Theme.space36
-            anchors.rightMargin: Theme.space36
+            anchors.topMargin: card.marginY
+            anchors.bottomMargin: card.marginY
+            anchors.leftMargin: card.marginX
+            anchors.rightMargin: card.marginX
             spacing: Theme.space14
 
             CardBack {
@@ -653,10 +665,16 @@ FocusScope {
                 }
             }
 
-            Row {
+            CardFoot {
+                id: footPart
+
                 objectName: "stateButtons"
+                Layout.fillWidth: true
                 visible: card.primaryText.length > 0 || card.secondaryText.length > 0
-                spacing: Theme.space8
+                sight: card.sight
+                corner: card.corner
+                margin: card.marginX
+                end: stateContent.y + y + height
 
                 Button {
                     id: primaryButton

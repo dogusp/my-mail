@@ -60,6 +60,9 @@ FocusScope {
 
     onCoveredChanged: if (hostWindow.chrome) hostWindow.chrome.covered = covered
     onCrampedChanged: searchOpened = cramped && searchBox.activeFocus
+    // It can also be ended from the results.
+    readonly property bool searching: search.active
+    onSearchingChanged: Qt.callLater(leaveEmptySearch)
 
     function focusSearch(reason: int) {
         searchOpened = cramped
@@ -136,6 +139,8 @@ FocusScope {
         x: header.covered ? coveredX
                           : Math.round(header.zoneLeft + (header.searchRoom - wanted) / 2)
         width: header.covered ? header.width - coveredX - Theme.space6 : wanted
+        // Large text makes it no higher than its place.
+        height: Math.min(implicitHeight, header.height - 2 * Theme.space4)
         search: header.search
         keys: Session.system === "macos" ? header.commands.keysOf("search") : header.commands.keysOf("search").replace("+", " ")
         resultsStart: header.resultsStart

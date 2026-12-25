@@ -993,6 +993,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             | Command::Reading(_)
             | Command::Writing(_)
             | Command::Agenda(_)
+            | Command::Calendar(_)
             | Command::App(_)
             | Command::Search(_)
             | Command::Storage(_)

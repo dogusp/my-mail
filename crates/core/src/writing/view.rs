@@ -1281,6 +1281,9 @@ pub struct SignatureRow {
     pub name: String,
     /// What it says, for the editor.
     pub html: String,
+    /// Whether a part of it is missing there, because it was too long to be read whole. It stays so when it is changed: what is
+    /// missing does not come back.
+    pub is_missing: bool,
 }
 
 /// The signatures an account starts with.

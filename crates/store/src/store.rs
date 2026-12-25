@@ -38,7 +38,10 @@ use crate::missing::{self, MissingMessage};
 use crate::pane::{Collapsed, PaneRow};
 use crate::search::reader::Reader;
 use crate::sync::SyncState;
-use crate::{StoreError, accounts, database, folders, list, messages, pane, paths, schema};
+use crate::{
+    StoreError, accounts, calendars, contacts, database, folders, list, messages, pane, paths,
+    schema,
+};
 
 /// How many requests may wait for the store's thread before callers wait to send theirs.
 pub(crate) const QUEUE_LENGTH: usize = 64;
@@ -83,6 +86,8 @@ pub struct Store {
     contents: Arc<Contents>,
     /// Where searches run, beside the store's thread.
     reader: Arc<Reader>,
+    /// Where the calendar's views are read, beside both.
+    views: Arc<Reader>,
     /// How many rows the store's thread has written; see [`Store::written`].
     written: watch::Receiver<u64>,
 }
@@ -135,7 +140,8 @@ impl Store {
         let path: Arc<Path> = Arc::from(data.given_database());
         Ok(Self {
             sender,
-            reader: Arc::new(Reader::new(data.clone())),
+            reader: Arc::new(Reader::new(data.clone(), "my-mail-search")),
+            views: Arc::new(Reader::new(data.clone(), "my-mail-views")),
             path,
             contents: Arc::new(Contents::new(data.clone())),
             data,
@@ -146,6 +152,11 @@ impl Store {
     /// The connection for searching.
     pub(crate) fn reader(&self) -> &Reader {
         &self.reader
+    }
+
+    /// The connection for what the calendar shows.
+    pub(crate) fn views(&self) -> &Reader {
+        &self.views
     }
 
     /// Changes whenever something was written to the database, whoever asked for it: for what follows
@@ -305,6 +316,8 @@ impl Store {
             .await?
             == PURGE_CHUNK
         {}
+        while self.step(move |db| calendars::purge(db, id)).await? {}
+        while self.step(move |db| contacts::purge(db, id)).await? {}
         let removed = self
             .call(move |connection, path| accounts::remove(connection, path, id))
             .await?;
@@ -1165,6 +1178,7 @@ impl Store {
     pub async fn close(self) -> Result<(), StoreError> {
         // First: the last connection to close is the one that tidies up the write-ahead log.
         self.reader.close().await;
+        self.views.close().await;
         end(&self.sender).await
     }
 
@@ -1390,7 +1404,7 @@ mod tests {
         let dav = my_mail_model::DavServers::default();
         durable!(
             store.set_servers(account, mail, dav.clone(), false),
-            store.set_dav_servers(account, dav),
+            store.set_dav_servers(account, dav, false),
             store.set_capabilities(account, my_mail_model::Capabilities::MICROSOFT),
             store.set_permissions(account, my_mail_model::Permissions::default()),
             store.set_confirmed_folders(account, my_mail_model::ConfirmedFolders::default()),

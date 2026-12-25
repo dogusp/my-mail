@@ -221,6 +221,11 @@ impl FakeGoogle {
         self.state().faults.push((what.to_owned(), times, fault));
     }
 
+    /// Nothing goes wrong any more.
+    pub fn mend(&self) {
+        self.state().faults.clear();
+    }
+
     /// Somebody else changes an event while the next request that contains `what` is on its way: before it is
     /// done, or not done when it is to go wrong.
     pub fn meanwhile(&self, what: &str, calendar: &str, id: &str, event: &Value) {

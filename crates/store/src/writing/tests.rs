@@ -934,6 +934,7 @@ async fn what_the_server_lacks_is_counted_for_each_account() {
     let facts = |changes, drafts: &[DraftId], unsent| NotOnServer {
         changes,
         drafts: drafts.to_vec(),
+        event_drafts: 0,
         unsent,
         snoozed: 0,
     };

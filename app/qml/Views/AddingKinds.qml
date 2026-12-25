@@ -9,10 +9,11 @@ Grid {
     id: grid
 
     required property var kinds
+    property bool narrow: false
 
     signal chosen(string kind)
 
-    columns: width < Theme.scaled(Theme.settingWordsLeast) * 2 ? 2 : 3
+    columns: narrow || width < Theme.scaled(Theme.settingWordsLeast) * 2 ? 2 : 3
     spacing: Theme.space8
 
     Repeater {

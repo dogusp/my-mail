@@ -32,7 +32,7 @@ use super::super::failure::error_details;
 use super::super::ports::{Browser, Records, Vault};
 use super::super::tokens::{Davs, Shared};
 use super::super::view::LocalProblem;
-use super::{CommitError, Input, Manager, adding::tidy, opened, settle_change};
+use super::{CommitError, Input, Manager, WORK_ENDS_WITHIN, adding::tidy, opened, settle_change};
 use crate::Event;
 use key::{Key, Shown};
 
@@ -228,7 +228,7 @@ fn keyring(error: &CredentialStoreError) -> BesideProblem {
 }
 
 /// The server of a stored one, for the client.
-fn service_of(kind: BesideKind, server: &DavServer) -> Option<Service> {
+pub(in crate::accounts) fn service_of(kind: BesideKind, server: &DavServer) -> Option<Service> {
     let others = server.others().iter();
     let others: Option<Vec<_>> = others
         .map(|(host, port)| Some((Host::new(host).ok()?, port.get())))
@@ -1007,6 +1007,20 @@ async fn write<R: Records, V: Vault>(
         Err(CommitError::Keyring(error)) => return Err(unkept(&error)),
         Err(CommitError::Store(error)) => return Err(unread(&error)),
     }
+    // First, as saving a new token takes the keyring's lock too. Whoever works with the calendars begins anew afterwards, with the
+    // server and the password there are then.
+    let _changing = match kind {
+        BesideKind::Calendars => {
+            let limit = shared.work_ends_within.get().copied();
+            let changing = shared.places.change(id, limit.unwrap_or(WORK_ENDS_WITHIN));
+            Some(changing.await.ok_or_else(|| {
+                Unwritten::Problem(BesideProblem::Other {
+                    details: error_details(&StillAtWork),
+                })
+            })?)
+        }
+        BesideKind::Contacts => None,
+    };
     let _writes = shared.writes.lock().await;
     let account = records.account(id).await.map_err(|error| unread(&error))?;
     let account = account.filter(|account| !account.removal_pending);
@@ -1086,6 +1100,10 @@ async fn tidy_up<V: Vault>(
 fn shown(secret: &SecretString) -> &str {
     secret.expose_secret()
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("the calendars are still being read or written")]
+struct StillAtWork;
 
 #[derive(Debug, thiserror::Error)]
 #[error("the account's password was changed meanwhile")]

@@ -306,7 +306,8 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 16] = [
+const CHANGED_SINCE: [&str; 18] = [
+    "accounts",
     "action_steps",
     "categories",
     "draft_files",
@@ -314,6 +315,7 @@ const CHANGED_SINCE: [&str; 16] = [
     "folder_changes",
     "folder_numberings",
     "folders",
+    "item_changes",
     "message_arrivals",
     "message_deletions",
     "message_shadows",
@@ -603,6 +605,13 @@ fn cut_off_after_every_statement(before: usize) {
         // Its table and its number.
         assert!(before != 23 || statements == 2, "{statements}");
         assert!(before != BEFORE || statements == 9, "{statements}");
+        // Calendars and contacts, which only add.
+        for (after_it, all) in [(2, 55), (1, 43)] {
+            assert!(
+                before + after_it != MIGRATIONS.len() || statements == all,
+                "{before}: {statements}"
+            );
+        }
     }
 }
 
@@ -628,6 +637,21 @@ fn an_older_my_mail_refuses_the_database_and_leaves_it_alone() {
 const CHILD: &str = "MY_MAIL_STORE_MIGRATION_CHILD";
 #[cfg(unix)]
 const REFUSED: i32 = 7;
+/// What the child says first. Without it the program never ran, and its end says nothing about the store: a shell and the
+/// system's loader end with 126 or 127 then.
+#[cfg(unix)]
+const STARTED: &[u8] = b"the child has started\n";
+
+/// The program of this test. On Linux it is the one that runs, also when a build has put another one in its place meanwhile:
+/// the name of that one leads nowhere then.
+#[cfg(unix)]
+fn this_program() -> std::path::PathBuf {
+    if cfg!(target_os = "linux") {
+        format!("/proc/{}/exe", std::process::id()).into()
+    } else {
+        std::env::current_exe().unwrap()
+    }
+}
 
 /// The child: brings the database up to date, and says by its end whether it could.
 #[cfg(unix)]
@@ -636,6 +660,7 @@ fn migration_child() {
     let Some(directory) = std::env::var_os(CHILD) else {
         return;
     };
+    std::io::Write::write_all(&mut std::io::stderr(), STARTED).unwrap();
     // Being killed is the point of it: no core dump each time.
     #[cfg(target_os = "linux")]
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable).unwrap();
@@ -678,13 +703,14 @@ fn a_death_or_a_full_disk_at_any_write_loses_nothing() {
         // How often it was cut off with the version before in the file, and with the new one.
         let (mut old, mut new, mut whole) = (0, 0, 0);
         // Every half page while the log grows; then the file itself, where only the checkpoint writes; and enough.
+        let program = this_program();
         let limits = (0..400).step_by(4).chain((400..blocks).step_by(80));
         for limit in limits.chain([blocks]) {
             copy(&source, &work);
             let output = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(format!("{trap}ulimit -f {limit}; exec \"$0\" \"$@\""))
-                .arg(std::env::current_exe().unwrap())
+                .arg(&program)
                 .args([
                     "--exact",
                     "migration_tests::migration_child",
@@ -695,6 +721,11 @@ fn a_death_or_a_full_disk_at_any_write_loses_nothing() {
                 .unwrap();
             let status = output.status;
             let when = format!("{limit} of {blocks} blocks, {status}");
+            assert!(
+                output.stderr.starts_with(STARTED),
+                "the child never started ({when}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let cut = if dies {
                 assert!(status.success() || status.signal().is_some(), "{when}");
                 status.signal().is_some()

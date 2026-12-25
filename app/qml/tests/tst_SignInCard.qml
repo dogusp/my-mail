@@ -574,6 +574,35 @@ TestCase {
         verify(Qt.colorEqual(h.card.children[0].color, Theme.pane))
     }
 
+    // In a narrow window (§3.44): 24 px around, the buttons wrap with the main one first and stay in sight.
+    function test_narrow() {
+        const h = make("already-here")
+        h.card.narrow = true
+        h.card.width = 300
+        waitForRendering(h)
+        compare(h.card.children[0].border.width, 0, "no frame")
+        const main = child(h, "primaryAction")
+        const other = child(h, "secondaryAction")
+        const at = item => item.mapToItem(h.card, 0, 0)
+        compare(at(main).x, Theme.space24)
+        verify(at(main).y <= at(other).y)
+        verify(at(other).x + other.width <= 300 - Theme.space24)
+        h.card.sight = h.card.height - 60
+        compare(Math.round(Math.max(at(main).y + main.height, at(other).y + other.height)), Math.round(h.card.sight) - Theme.space24)
+    }
+
+    function test_narrow_the_consent_fields() {
+        const h = make("consent")
+        h.card.narrow = true
+        h.card.width = 476
+        waitForRendering(h)
+        for (const name of ["copyMessage", "consentTryAgain", "signInWithThese", "clientIdField", "tenantField"]) {
+            const button = findChild(h.card, name)
+            if (button && button.visible)
+                verify(button.mapToItem(h.card, button.width, 0).x <= 476 - Theme.space24, name)
+        }
+    }
+
     function test_the_spinner_turns_only_while_shown() {
         const h = make("waiting")
         const spinner = child(h, "spinnerLine").children[0]

@@ -665,8 +665,8 @@ TestCase {
         const title = find("headerTitle")
         fuzzyCompare(title.mapToItem(null, title.width / 2, 0).x, window.width / 2, 1)
         verify(title.mapToItem(null, title.width, 0).x
-               < find("windowButtonsZone").mapToItem(null, 0, 0).x,
-               "the title stays clear of the window buttons' zone")
+               < find("minimiseButton").mapToItem(null, 0, 0).x, "the title stays clear of the window buttons")
+        verify(!title.truncated)
     }
 
     // --- Screens (ARCHITECTURE §9.2: `Session.screen`) -------------------------------------------
@@ -1113,7 +1113,7 @@ TestCase {
         verify(line.mapToItem(null, 0, 0).y >= card.mapToItem(null, 0, card.height).y)
     }
 
-    // The smallest window stays the one DESIGN promises (800 × 560); what does not fit scrolls.
+    // The smallest window is the one DESIGN promises (500 × 560); what does not fit scrolls.
     function test_the_first_start_in_the_smallest_window() {
         Session.screen = "first-start"
         Notices.waitingText = "Your message to mara.lindqvist@example.com opens when an account is added."
@@ -1124,7 +1124,8 @@ TestCase {
         window.width = Theme.windowMinWidth
         window.height = Theme.windowMinHeight
         tryVerify(() => page.contentHeight > page.height, 1000, page.contentHeight + " in " + page.height)
-        compare(card.mapToItem(page.contentItem, 0, 0).y, Theme.space16, "nothing is above the page's start")
+        compare(card.mapToItem(page.contentItem, 0, 0).y, 0, "the card begins under the header")
+        compare(card.width, page.width, "and fills the window")
         tryCompare(findChild(page, "scrollHandle"), "opacity", 1, 1000, "it says that there is more")
         // The keyboard brings each button on screen, and the wheel the line.
         const first = window.activeFocusItem

@@ -12,11 +12,11 @@
 use my_mail_model::{AccountId, DraftId, Timestamp};
 
 use crate::db::Db;
-use crate::{StoreError, losses, parcels, rules, writing};
+use crate::{StoreError, calendars, contacts, losses, parcels, rules, writing};
 
 /// The tables with nothing but copies from the server, and with what the user did to them that is not there yet, which is counted
 /// first. What hangs on their rows goes with them. A test knows the tables that stay, and fails for one that is in neither list.
-const COPIES: [&str; 16] = [
+const COPIES: [&str; 17] = [
     // What was learned about the outgoing server is asked again.
     "account_sending",
     "agenda_series",
@@ -29,6 +29,7 @@ const COPIES: [&str; 16] = [
     "mailbox_missing",
     "mailbox_sync",
     "meeting_answers",
+    "meetings_by_mail",
     "message_deletions",
     "sender_rules",
     "sending_pace",
@@ -52,6 +53,8 @@ pub struct Losses {
     pub favourites: u32,
     /// How many of its folders are collapsed in the folder pane. This alone is nothing to ask about.
     pub collapsed: u32,
+    /// How many people have a star that is only on this computer, when the contacts are at another server.
+    pub stars: u32,
 }
 
 impl Losses {
@@ -65,8 +68,9 @@ impl Losses {
             files,
             favourites,
             collapsed: _,
+            stars,
         } = *self;
-        [changes, maybe_sent, snoozed, files, favourites]
+        [changes, maybe_sent, snoozed, files, favourites, stars]
             .iter()
             .any(|count| *count > 0)
     }
@@ -75,12 +79,18 @@ impl Losses {
 /// What would be lost if `account` were another mailbox.
 fn losses(db: Db<'_>, account: &str) -> Result<Losses, StoreError> {
     let not_there = losses::of(db, account)?;
+    // Calendars and contacts have servers of their own, and stay.
+    let elsewhere = calendars::waiting_steps(db, account)?
+        .saturating_add(contacts::waiting_steps(db, account)?);
     let thrown_away = db.count(
         "SELECT count(*) FROM drafts WHERE account_id = ?1 AND dropped = 1 AND (server_id IS NOT NULL OR asked = 1)",
         [account],
     )?;
     Ok(Losses {
-        changes: not_there.changes.saturating_add(thrown_away),
+        changes: not_there
+            .changes
+            .saturating_sub(elsewhere)
+            .saturating_add(thrown_away),
         // What is known not to have left is named; every other state, one nobody can read among them, may have.
         maybe_sent: db.count(
             "SELECT count(*) FROM outbox AS o JOIN drafts AS d ON d.id = o.draft_id \
@@ -99,6 +109,7 @@ fn losses(db: Db<'_>, account: &str) -> Result<Losses, StoreError> {
         )?,
         favourites: folders_in(db, "favourite_folders", account)?,
         collapsed: folders_in(db, "collapsed_folders", account)?,
+        stars: 0,
     })
 }
 
@@ -112,11 +123,18 @@ fn folders_in(db: Db<'_>, table: &str, account: &str) -> Result<u32, StoreError>
     )
 }
 
-/// `account` is another mailbox now: forgets the old one. Refused while something would be lost, unless `anyway`. In the caller's
-/// transaction.
-pub(crate) fn leave(db: Db<'_>, account: AccountId, anyway: bool) -> Result<(), StoreError> {
+/// `account` is another mailbox now: forgets the old one. Refused while something would be lost, unless `anyway`; `also` is
+/// what would be lost of calendars and contacts beside it, so that all of it is asked about at once. In the caller's transaction.
+pub(crate) fn leave(
+    db: Db<'_>,
+    account: AccountId,
+    also: &Losses,
+    anyway: bool,
+) -> Result<(), StoreError> {
     let key = account.to_string();
-    let losses = losses(db, &key)?;
+    let mut losses = losses(db, &key)?;
+    losses.changes = losses.changes.saturating_add(also.changes);
+    losses.stars = also.stars;
     if !anyway && losses.has_to_be_asked() {
         return Err(StoreError::MailboxNotDone {
             id: account,

@@ -74,6 +74,7 @@ impl Bench {
                     id: SignatureId(id),
                     name: name.to_owned(),
                     html: String::new(),
+                    is_missing: false,
                 })
                 .to_vec(),
             choices: vec![AccountSignatures {

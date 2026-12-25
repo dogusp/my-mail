@@ -134,6 +134,9 @@ pub struct CutPlan {
     /// Later occurrences that were called off, in order. They stay so. Should the server not let my-mail do that, nothing is
     /// changed ([`EventOutcome::WouldComeBack`](crate::EventOutcome::WouldComeBack)).
     pub called_off: Vec<OccurrenceKey>,
+    /// The later occurrences that differ, as they are now. Whoever plans again compares them with what the user saw, as they go with an
+    /// end and lose what differs in a cut.
+    pub later: Vec<EventNews>,
     /// What is stored with the [`EventWork::Cut`](crate::EventWork::Cut) or
     /// [`EventWork::End`](crate::EventWork::End) as its kept text, in place of the event's: the series
     /// as it is and what the user agreed to.
@@ -154,7 +157,8 @@ pub enum CutStart {
 }
 
 /// What happened to the old series while it was cut, after the user had agreed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CutSince {
     /// Nothing.
     Nothing,
@@ -166,7 +170,7 @@ pub enum CutSince {
 }
 
 /// What happened while a series was cut.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SinceCut {
     /// What was changed of the old series itself.
     pub series: Vec<CutPart>,

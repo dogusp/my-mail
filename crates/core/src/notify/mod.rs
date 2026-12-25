@@ -29,7 +29,7 @@ pub use view::{Activation, NotifyCommand, NotifyEvent};
 use crate::accounts::Bus;
 use crate::driver::Work;
 use crate::event::EventSink;
-use crate::{Settings, agenda};
+use crate::{Settings, agenda, calendar};
 
 /// What the hub is told.
 #[derive(Debug)]
@@ -90,6 +90,8 @@ pub(crate) struct Parts {
     pub(crate) bus: Option<Bus>,
     /// The agenda, which hears of mail about meetings.
     pub(crate) agenda: Option<mpsc::UnboundedSender<agenda::Input>>,
+    /// The calendar, which hears the same.
+    pub(crate) calendar: Option<mpsc::UnboundedSender<calendar::Input>>,
     /// When my-mail started.
     pub(crate) since: Timestamp,
     pub(crate) pace: Pace,

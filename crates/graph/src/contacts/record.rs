@@ -53,6 +53,21 @@ pub struct ContactRecord {
     pub modified: Option<Timestamp>,
 }
 
+impl ContactRecord {
+    /// Says what `from` says in these fields, and nothing else of it. It keeps its own version.
+    pub fn take_over(&mut self, fields: &[ContactField], from: &Self) {
+        for field in fields {
+            self.card.take_over(*field, &from.card);
+        }
+        self.in_part.retain(|field| !fields.contains(field));
+        let cut = from.in_part.iter().filter(|field| fields.contains(field));
+        self.in_part.extend(cut);
+        if fields.contains(&ContactField::Groups) {
+            self.groups_as_written.clone_from(&from.groups_as_written);
+        }
+    }
+}
+
 /// `$select` for a [`ContactRecord`].
 pub(super) fn select() -> String {
     let fields = ContactField::ALL.iter().map(|field| field.graph_name());

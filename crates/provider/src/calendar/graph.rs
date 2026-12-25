@@ -229,6 +229,7 @@ impl<M: AccessTokens> Microsoft<M> {
                 span,
             })?,
             is_full,
+            begins: is_full,
             unnamed,
             has_more: false,
             stuck: Vec::new(),

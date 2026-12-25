@@ -8,7 +8,7 @@ use my_mail_model::{FolderId, ServerId, Timestamp};
 use rusqlite::{Connection, params};
 
 use crate::StoreError;
-use crate::actions::pace::LONGEST_RETRY_MILLIS;
+use crate::actions::pace::DOUBTED_RETRY_MILLIS;
 
 /// A message that is in a folder and could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +77,7 @@ pub(crate) fn due(
         .map_err(sqlite)?;
     let rows = statement
         .query_map(
-            params![folder.raw(), now.unix_millis(), limit, LONGEST_RETRY_MILLIS],
+            params![folder.raw(), now.unix_millis(), limit, DOUBTED_RETRY_MILLIS],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?)),
         )
         .map_err(sqlite)?;

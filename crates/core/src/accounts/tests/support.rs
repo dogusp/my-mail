@@ -984,7 +984,7 @@ impl Records for FaultyRecords {
 
     async fn set_dav_servers(&self, id: AccountId, servers: DavServers) -> Result<(), StoreError> {
         self.check(Call::SetDavServers)?;
-        self.store.set_dav_servers(id, servers).await
+        Records::set_dav_servers(&self.store, id, servers).await
     }
 
     async fn permissions(&self, id: AccountId) -> Result<Permissions, StoreError> {

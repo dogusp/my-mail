@@ -172,6 +172,10 @@ pub(crate) struct Face {
     pub(crate) servers_account: String,
     /// For the status bar: "Inbox · 214 messages, 7 unread".
     pub(crate) folder_text: String,
+    /// The same in a window with one pane: "Inbox · 7 unread".
+    pub(crate) brief_text: String,
+    /// Where the selected row is there, while its message is read: "1 of 214".
+    pub(crate) position_text: String,
     /// For the reading pane: "214 messages, 7 unread".
     pub(crate) counts: String,
 }
@@ -519,6 +523,8 @@ impl MessagesView {
         if open.state.is_some() {
             face.counts = counts(state);
             face.folder_text = format!("{} · {}", face.title, face.counts);
+            face.brief_text = format!("{} · {}", face.title, brief(state));
+            face.position_text = self.position().unwrap_or_default();
         }
         if open.failed {
             face.state = "empty";
@@ -827,6 +833,13 @@ impl MessagesView {
             .as_ref()
             .filter(|_| self.unread_draft.is_none())
             .map(Selected::target);
+    }
+
+    /// "1 of 214": a conversation counts once, and a message in it stands where its conversation does.
+    fn position(&self) -> Option<String> {
+        let rows = self.rows.rows();
+        let at = self.current.filter(|at| *at < rows.len())?;
+        Some(format!("{} of {}", rows.top_of(at) + 1, rows.tops()))
     }
 
     fn current_item(&self) -> Option<&Item> {
@@ -2023,13 +2036,25 @@ fn grouping(conversations: bool) -> Grouping {
 
 /// "214 messages, 7 unread".
 fn counts(state: ListState) -> String {
-    let messages = match state.messages {
-        1 => "1 message".to_owned(),
-        messages => format!("{messages} messages"),
-    };
+    let messages = messages(state);
     match state.unread {
         0 => messages,
         unread => format!("{messages}, {unread} unread"),
+    }
+}
+
+/// "7 unread", or "214 messages" when all are read.
+fn brief(state: ListState) -> String {
+    match state.unread {
+        0 => messages(state),
+        unread => format!("{unread} unread"),
+    }
+}
+
+fn messages(state: ListState) -> String {
+    match state.messages {
+        1 => "1 message".to_owned(),
+        messages => format!("{messages} messages"),
     }
 }
 

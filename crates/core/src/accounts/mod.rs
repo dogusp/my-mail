@@ -36,7 +36,7 @@ use std::sync::Arc;
 use my_mail_auth::{AuthConfig, AuthError, Authenticator};
 use my_mail_model::Timestamp;
 use my_mail_store::{KeyStore, Store, StoreError};
-use my_mail_sync::Connectivity;
+use my_mail_sync::{CalendarConfig, Connectivity};
 use tokio::sync::{mpsc, watch};
 
 pub use adding::{
@@ -59,6 +59,7 @@ use self::ports::{Browser, Keyring, Portal, Records, Vault};
 use self::tokens::{Shared, TokenService, Told};
 use crate::Settings;
 use crate::agenda;
+use crate::calendar;
 use crate::driver::{Daily, Work};
 use crate::event::EventSink;
 use crate::facts::SystemFacts;
@@ -302,12 +303,14 @@ impl Around {
         let replies = self.replies();
         let reading = self.reading(mail.reading.clone(), waited_for, locks);
         let agenda = self.agenda();
+        let calendar = self.calendar();
         let search = self.search();
         let notify = notify::open(notify::Parts {
             store: self.store.clone(),
             settings: self.settings.clone(),
             bus: notifications,
             agenda: Some(agenda.inputs.clone()),
+            calendar: Some(calendar.inputs.clone()),
             since: Timestamp::now(),
             pace: notify::Pace::default(),
             events: self.events.clone(),
@@ -354,6 +357,7 @@ impl Around {
         opened.search = Some(search.inputs);
         opened.daily = Some(Daily {
             agenda: agenda.inputs,
+            calendar: calendar.inputs,
             notify: notify.inputs,
             storage: storage.inputs,
             replies: replies.inputs,
@@ -365,6 +369,7 @@ impl Around {
             writing.run,
             search.run,
             agenda.run,
+            calendar.run,
             notify.run,
             storage.run,
             replies.run,
@@ -428,6 +433,21 @@ impl Around {
             network: self.network.clone(),
             settings: self.settings.clone(),
             desktop: reading::DesktopPortal(self.portal.clone()),
+            clock: agenda::clock::SystemClock::new(),
+            events: self.events.clone(),
+        })
+    }
+
+    fn calendar(&self) -> calendar::Opened {
+        calendar::open(calendar::Parts {
+            store: self.store.clone(),
+            clients: self.clients.clone(),
+            mailboxes: self.shared.mailboxes(),
+            places: self.shared.places.clone(),
+            network: self.network.clone(),
+            config: CalendarConfig::default(),
+            week: calendar::WorkWeek::default(),
+            work: calendar::WorkHours::default(),
             clock: agenda::clock::SystemClock::new(),
             events: self.events.clone(),
         })

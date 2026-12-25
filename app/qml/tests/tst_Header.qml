@@ -194,6 +194,7 @@ TestCase {
         verify(field.visible && field.activeFocus)
         verify(box(host, "closeSearch").right <= box(host, "searchField").left)
         verify(field.width > 400)
+        verify(box(host, "searchField").top >= 0 && field.height < host.header.height, "it stays inside the header")
         for (const name of ["folderToggle", "mainMenuButton", "windowButtons", "searchButton"])
             verify(!findChild(host, name).visible, name)
         keyClick(Qt.Key_Escape)
@@ -210,6 +211,13 @@ TestCase {
         mouseClick(close)
         verify(!host.search.active)
         tryVerify(() => !field.visible)
+        // Ended from the results, where the keyboard is.
+        host.header.focusSearch(Qt.ShortcutFocusReason)
+        host.search.setText("budget")
+        host.other.forceActiveFocus(Qt.TabFocusReason)
+        host.search.close()
+        verify(!host.search.active)
+        tryVerify(() => !field.visible && button.visible)
         // Left empty, it goes too.
         mouseClick(button)
         verify(field.visible)

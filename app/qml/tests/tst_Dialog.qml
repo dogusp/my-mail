@@ -167,6 +167,67 @@ TestCase {
         compare(h.dialog.x, Theme.dialogMargin)
     }
 
+    // Where there is one pane at a time it keeps 12 px (§3.44).
+    function test_a_narrow_window_leaves_it_more_room() {
+        const h = make()
+        h.dialog.preferredWidth = 2000
+        h.dialog.preferredHeight = 2000
+        const window = testCase.Window.window
+        window.width = 500
+        h.dialog.open()
+        tryVerify(() => h.dialog.opened)
+        tryCompare(h.dialog, "width", 476)
+        compare(h.dialog.x, Theme.dialogMarginNarrow)
+        compare(h.dialog.y, Theme.dialogMarginNarrow)
+        window.width = testCase.width
+        tryCompare(h.dialog, "x", Theme.dialogMargin)
+    }
+
+    function test_a_page_inside_has_a_way_back_data() {
+        return [{ tag: "arrow", back: h => mouseClick(h.dialog.backButton), reason: Qt.OtherFocusReason },
+                { tag: "Esc", back: () => keyClick(Qt.Key_Escape), reason: Qt.TabFocusReason },
+                { tag: "Alt+Left", back: () => keyClick(Qt.Key_Left, Qt.AltModifier), reason: Qt.ShortcutFocusReason },
+                { tag: "the Mac's", back: () => keyClick(Qt.Key_BracketLeft, Qt.ControlModifier),
+                  reason: Qt.ShortcutFocusReason, system: "macos" }]
+    }
+
+    function test_a_page_inside_has_a_way_back(data) {
+        Session.system = data.system ?? "linux"
+        const h = make()
+        const asked = []
+        h.dialog.backRequested.connect(reason => asked.push(reason))
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        verify(!h.dialog.backButton.visible)
+        const title = findChild(h.dialog.header, "dialogTitle")
+        compare(title.text, "Remove an account")
+        h.dialog.backText = "Settings"
+        compare(title.text, "Settings")
+        compare(h.dialog.backButton.Accessible.name, "Back to Settings")
+        waitForRendering(h.dialog.contentItem)
+        data.back(h)
+        compare(asked, [data.reason])
+        verify(h.dialog.opened, "it stays open")
+        h.dialog.backText = ""
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !h.dialog.visible)
+        compare(asked.length, 1)
+    }
+
+    // The arrow's hint says "Esc": pressed while the hint shows, it does that and doesn't only take the hint away.
+    function test_esc_goes_back_from_the_arrow_s_own_hint() {
+        const h = make()
+        const asked = []
+        h.dialog.backRequested.connect(reason => asked.push(reason))
+        h.dialog.backText = "Settings"
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened)
+        h.dialog.backButton.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => findChild(h.dialog.backButton, "toolTip").opened)
+        keyClick(Qt.Key_Escape)
+        compare(asked, [Qt.TabFocusReason])
+    }
+
     function test_focus_goes_in_and_comes_back_data() {
         return [
             { tag: "Esc", how: "esc", shown: true },

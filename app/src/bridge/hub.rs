@@ -774,6 +774,8 @@ fn change_room(change: impl FnOnce(&mut Room)) {
         );
     }
     tell_room(&now);
+    let (one_pane, opened) = (now.one_pane(), now.opened());
+    status(move |status| status.show_room(one_pane, opened));
     if before.reads() != now.reads() {
         read_now(selection());
     }

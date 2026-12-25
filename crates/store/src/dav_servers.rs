@@ -11,7 +11,7 @@ use my_mail_model::{
 use rusqlite::params;
 
 use crate::db::Db;
-use crate::{Store, StoreError, providers};
+use crate::{Losses, Store, StoreError, calendars, contacts, providers};
 
 const TABLE: &str = "account_dav_servers";
 const HOSTS: &str = "account_dav_hosts";
@@ -97,18 +97,88 @@ pub(crate) fn read(db: Db<'_>, account: AccountId) -> Result<DavServers, StoreEr
     Ok(found)
 }
 
+/// What is somewhere else from now on, or nowhere, so that everything of it has to be read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MovedServers {
+    /// The mail: it is another mailbox.
+    pub mail: bool,
+    /// The calendars.
+    pub calendars: bool,
+    /// The contacts.
+    pub contacts: bool,
+}
+
+/// Whether the calendars or contacts (`service`) are somewhere else, or nowhere, at `server`. Only its address and the login
+/// decide. A row nobody can use says nothing of the kind: it is compared as it stands.
+fn has_moved(
+    db: Db<'_>,
+    account: AccountId,
+    service: &str,
+    server: Option<&DavServer>,
+) -> Result<bool, StoreError> {
+    let before: Option<(String, String)> = db.first(
+        "SELECT address, login FROM account_dav_servers WHERE account_id = ?1 AND service = ?2",
+        [account.to_string().as_str(), service],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let now = server.map(|server| (server.address().to_owned(), server.login().to_owned()));
+    Ok(before != now)
+}
+
+/// What of its calendars and contacts would be lost with these servers.
+pub(crate) fn losses(
+    db: Db<'_>,
+    account: AccountId,
+    servers: &DavServers,
+) -> Result<Losses, StoreError> {
+    let id = account.to_string();
+    let mut losses = Losses::default();
+    if has_moved(db, account, CALENDARS, servers.calendars.as_ref())? {
+        losses.changes = calendars::waiting_steps(db, &id)?;
+    }
+    if has_moved(db, account, CONTACTS, servers.contacts.as_ref())? {
+        let changes = contacts::waiting_steps(db, &id)?;
+        losses.changes = losses.changes.saturating_add(changes);
+        losses.stars = contacts::stars_here(db, &id)?;
+    }
+    Ok(losses)
+}
+
 /// Writes where the calendars and contacts of `account` are, in place of what was there, and that it has them. In the
 /// caller's transaction, after its mail servers were written.
+///
+/// **With another server or login for one of the two** everything that is only a copy of the old one goes; refused while changes wait in it,
+/// unless `anyway`. Another address of the same server counts as another one, as an id is an address there: reading again is slow,
+/// mixing two is wrong.
 pub(crate) fn write(
     db: Db<'_>,
     account: AccountId,
     servers: &DavServers,
-) -> Result<(), StoreError> {
+    anyway: bool,
+) -> Result<MovedServers, StoreError> {
     if providers::access(db, account)? != MailAccess::Imap {
         return Err(StoreError::NoMailServers { id: account });
     }
     if is_trusted_too_much(db, account, servers)? {
         return Err(StoreError::TrustedTooMuch { id: account });
+    }
+    let losses = losses(db, account, servers)?;
+    if losses.has_to_be_asked() && !anyway {
+        return Err(StoreError::MailboxNotDone {
+            id: account,
+            losses,
+        });
+    }
+    let moved = MovedServers {
+        mail: false,
+        calendars: has_moved(db, account, CALENDARS, servers.calendars.as_ref())?,
+        contacts: has_moved(db, account, CONTACTS, servers.contacts.as_ref())?,
+    };
+    if moved.calendars {
+        calendars::forget(db, account)?;
+    }
+    if moved.contacts {
+        contacts::forget(db, account)?;
     }
     let id = account.to_string();
     // Their hosts go with them.
@@ -145,7 +215,8 @@ pub(crate) fn write(
         contacts: servers.contacts.is_some(),
         ..providers::capabilities(db, account)?
     };
-    providers::write_capabilities(db, account, &can)
+    providers::write_capabilities(db, account, &can)?;
+    Ok(moved)
 }
 
 impl Store {
@@ -162,18 +233,21 @@ impl Store {
     }
 
     /// Gives `account` other servers for its calendars and contacts, and leaves its mail as it is; [`Store::set_servers`]
-    /// changes all of them. Whether it has a calendar and contacts ([`Store::capabilities`]) follows. It is on the disk when this returns.
+    /// changes all of them. With another calendar server or login the calendars have to
+    /// be read anew, which the answer says; events that are being written stay. Whether it has a calendar and contacts ([`Store::capabilities`]) follows. It is on the disk when this returns.
     ///
     /// # Errors
     ///
     /// [`StoreError::NotFound`]; [`StoreError::NoMailServers`] for an account that is not reached over IMAP;
-    /// [`StoreError::TrustedTooMuch`] for a server that is let in where the mail server is not. Nothing is changed then. And the write errors of [`Store::add_account`].
+    /// [`StoreError::TrustedTooMuch`] for a server that is let in where the mail server is not; [`StoreError::MailboxNotDone`] when it is
+    /// another calendar server and changes wait in its calendars, unless this is to go on `anyway`. Nothing is changed then. And the write errors of [`Store::add_account`].
     pub async fn set_dav_servers(
         &self,
         account: AccountId,
         servers: DavServers,
-    ) -> Result<(), StoreError> {
-        self.durable_step(move |db| write(db, account, &servers))
+        anyway: bool,
+    ) -> Result<MovedServers, StoreError> {
+        self.durable_step(move |db| write(db, account, &servers, anyway))
             .await
     }
 }
@@ -223,7 +297,7 @@ mod tests {
             },
             DavServers::default(),
         ] {
-            write(db, account, &wanted).unwrap();
+            write(db, account, &wanted, false).unwrap();
             assert_eq!(read(db, account).unwrap(), wanted);
             let can = providers::capabilities(db, account).unwrap();
             assert_eq!(can.calendar, wanted.calendars.is_some());
@@ -235,7 +309,7 @@ mod tests {
                 calendars: Some(dav("https://example.com/", "me", origin)),
                 contacts: None,
             };
-            write(db, account, &wanted).unwrap();
+            write(db, account, &wanted, false).unwrap();
             assert_eq!(read(db, account).unwrap(), wanted);
         }
         assert_eq!(
@@ -258,7 +332,7 @@ mod tests {
                         .with_only_public(only_public),
                 )
             };
-            let refused = |servers: DavServers| matches!(write(db, account, &servers), Err(StoreError::TrustedTooMuch { id }) if id == account);
+            let refused = |servers: DavServers| matches!(write(db, account, &servers, false), Err(StoreError::TrustedTooMuch { id }) if id == account);
             let all = |only_public| {
                 [
                     DavServers {
@@ -281,7 +355,7 @@ mod tests {
                 assert_eq!(refused(servers), origin.is_outside(), "{origin:?}");
             }
             // One that was written so by somebody else is not used.
-            write(db, account, &all(true)[0]).unwrap();
+            write(db, account, &all(true)[0], false).unwrap();
             connection
                 .execute("UPDATE account_dav_servers SET only_public = 0", [])
                 .unwrap();
@@ -307,7 +381,7 @@ mod tests {
             ..Capabilities::IMAP
         };
         providers::write_capabilities(db, account, &more).unwrap();
-        write(db, account, &both()).unwrap();
+        write(db, account, &both(), false).unwrap();
         let can = providers::capabilities(db, account).unwrap();
         assert!(can.push && can.calendar && can.contacts);
     }
@@ -319,14 +393,14 @@ mod tests {
         let gmail = mailbox(&connection, 2, "google", "gmail");
         let db = Db::new(&connection, path());
         for account in [microsoft, gmail] {
-            let error = write(db, account, &both()).unwrap_err();
+            let error = write(db, account, &both(), false).unwrap_err();
             assert!(matches!(error, StoreError::NoMailServers { id } if id == account));
             assert_eq!(read(db, account).unwrap(), DavServers::default());
         }
         let nobody = AccountId::random();
         for error in [
             read(db, nobody).unwrap_err(),
-            write(db, nobody, &both()).unwrap_err(),
+            write(db, nobody, &both(), false).unwrap_err(),
         ] {
             assert!(matches!(error, StoreError::NotFound { id } if id == nobody));
         }
@@ -352,7 +426,7 @@ mod tests {
                 let first = server.others()[0].clone();
                 server.with_others([first]).unwrap()
             });
-            write(db, account, &one).unwrap();
+            write(db, account, &one, false).unwrap();
             let change =
                 format!("UPDATE {table} SET {column} = {value} WHERE service = 'calendars'");
             if by_table {
@@ -371,7 +445,7 @@ mod tests {
         let connection = database();
         let db = Db::new(&connection, path());
         let account = mailbox(&connection, 1, "mail_server", "imap");
-        write(db, account, &both()).unwrap();
+        write(db, account, &both(), false).unwrap();
         let change = "UPDATE account_dav_servers SET only_public = 0 WHERE origin = 'website'";
         let error = connection.execute(change, []).unwrap_err().to_string();
         assert!(error.contains("outside_is_public"), "{error}");
@@ -411,13 +485,13 @@ mod tests {
         );
         // By themselves they leave the mail alone.
         store
-            .set_dav_servers(first, DavServers::default())
+            .set_dav_servers(first, DavServers::default(), false)
             .await
             .unwrap();
         assert_eq!(store.mail_servers(first).await.unwrap(), Some(mail));
         assert!(!store.capabilities(first).await.unwrap().calendar);
         // They go with the account.
-        store.set_dav_servers(first, both()).await.unwrap();
+        store.set_dav_servers(first, both(), false).await.unwrap();
         store
             .call(|connection, path| {
                 connection.execute("DELETE FROM accounts", []).unwrap();
@@ -428,5 +502,59 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    /// Another address or login is another server; who named it, and which further hosts it has, is not.
+    #[tokio::test]
+    async fn only_the_address_and_the_login_make_another_server() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let account = store
+            .call(|connection, _| Ok(mailbox(connection, 1, "mail_server", "imap")))
+            .await
+            .unwrap();
+        let at = |address: &str, login: &str, origin| Some(dav(address, login, origin));
+        let (typed, website) = (DavOrigin::Typed, DavOrigin::Website);
+        let (cal, card) = ("https://cal.example.com/", "https://card.example.com/");
+        for (calendars, contacts, moved) in [
+            (at(cal, "me", typed), None, (true, false)),
+            (at(cal, "me", website), None, (false, false)),
+            (at(cal, "me", typed), at(card, "me", typed), (false, true)),
+            (
+                at(cal, "you", typed),
+                at(card, "me", website),
+                (true, false),
+            ),
+            (at(card, "you", typed), at(cal, "me", typed), (true, true)),
+            (None, None, (true, true)),
+            (None, None, (false, false)),
+        ] {
+            let servers = DavServers {
+                calendars,
+                contacts,
+            };
+            let answer = store.set_dav_servers(account, servers.clone(), false).await;
+            let (calendars, contacts) = moved;
+            let moved = MovedServers {
+                mail: false,
+                calendars,
+                contacts,
+            };
+            assert_eq!(answer.unwrap(), moved, "{servers:?}");
+        }
+        // A login nobody can have: whatever was there, it was another one.
+        store.set_dav_servers(account, both(), false).await.unwrap();
+        store
+            .step(|db| {
+                db.run(
+                    "UPDATE account_dav_servers SET login = 'a' || char(10) || 'b'",
+                    [],
+                )
+            })
+            .await
+            .unwrap();
+        assert!(store.dav_servers(account).await.is_err());
+        let moved = store.set_dav_servers(account, both(), false).await.unwrap();
+        assert!(moved.calendars && moved.contacts);
     }
 }

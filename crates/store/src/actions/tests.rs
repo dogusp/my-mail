@@ -2720,6 +2720,10 @@ fn a_very_long_pause_is_cut_to_a_day() {
     assert_eq!(bench.work(NOW), None);
     let next = bench.db(|db| queue::next_retry(db, &account, NOW));
     assert_eq!(next, Some(later(day)));
+    // Nor is the server asked early when the clock is set right by some minutes meanwhile.
+    assert_eq!(bench.work(later(-10 * 60_000)), None);
+    let next = bench.db(|db| queue::next_retry(db, &account, NOW));
+    assert_eq!(next, Some(later(day)));
     assert!(bench.work(later(day)).is_some());
 }
 

@@ -185,33 +185,13 @@ pub(super) fn check(time: &EventTime, is_new: bool, own: &TimeZone) -> Result<()
 }
 
 /// The day an event begins on, on its own clock.
-pub(super) fn first_day(time: &EventTime) -> Day {
-    match time {
-        EventTime::Timed { start, .. } => start.0.day(),
-        EventTime::AllDay { first, .. } => *first,
-    }
+pub(super) const fn first_day(time: &EventTime) -> Day {
+    time.first_day()
 }
 
 /// The same hours so many days later.
 pub(super) fn moved(time: &EventTime, by: i64) -> Option<EventTime> {
-    let later = |day: Day| Day::from_epoch_days(i64::from(day.epoch_days()) + by);
-    let clock = |(at, clock): &(LocalTime, Clock)| {
-        let second = at.second_of_day();
-        let part = |of: u32| u8::try_from(of).ok();
-        let (hour, minute) = (part(second / 3_600)?, part(second / 60 % 60)?);
-        let at = LocalTime::new(later(at.day())?, hour, minute, part(second % 60)?)?;
-        Some((at, clock.clone()))
-    };
-    Some(match time {
-        EventTime::Timed { start, end } => EventTime::Timed {
-            start: clock(start)?,
-            end: clock(end)?,
-        },
-        EventTime::AllDay { first, until } => EventTime::AllDay {
-            first: later(*first)?,
-            until: later(*until)?,
-        },
-    })
+    time.moved(by)
 }
 
 /// When an occurrence was to begin.

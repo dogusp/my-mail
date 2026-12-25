@@ -76,10 +76,14 @@ T.Button {
         objectName: "toolTip"
         text: control.toolTipText
         visible: control.toolTipText.length > 0 && control.toolTipWanted && !control.toolTipDismissed
+        // Esc takes it away first, but for a button whose own key that is: pressed, it does what the hint says.
+        closePolicy: control.shortcut === "Esc" ? T.Popup.NoAutoClose
+                                                : T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutsideParent
+                                                  | T.Popup.CloseOnReleaseOutsideParent
     }
 
     Keys.onEscapePressed: (event) => {
-        if (toolTip.visible) {
+        if (toolTip.visible && control.shortcut !== "Esc") {
             control.toolTipDismissed = true
             event.accepted = true
         } else {

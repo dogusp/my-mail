@@ -249,7 +249,7 @@ fn size_column(size: u64) -> i64 {
 }
 
 /// Runs work on files away from the runtime's threads.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
 ) -> Result<T, StoreError> {
     tokio::task::spawn_blocking(work)
@@ -779,7 +779,11 @@ fn sweep(db: Db<'_>) -> Result<Dropped, StoreError> {
         let unused = db.run(
             "DELETE FROM contents WHERE hash = ?1 \
              AND NOT EXISTS (SELECT 1 FROM message_bodies WHERE content = ?1) \
-             AND NOT EXISTS (SELECT 1 FROM message_attachments WHERE content = ?1)",
+             AND NOT EXISTS (SELECT 1 FROM message_attachments WHERE content = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM event_texts WHERE kept_file = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM contact_texts WHERE kept_file = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM change_kept WHERE file = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM change_own WHERE file = ?1)",
             [hash],
         )?;
         if unused > 0 {
@@ -817,7 +821,7 @@ pub(crate) fn total(db: Db<'_>) -> Result<u64, StoreError> {
     Ok(bytes.map_or(0, |bytes| u64::try_from(bytes).unwrap_or(0)))
 }
 
-fn add_content(db: Db<'_>, hash: Hash, size: u64) -> Result<(), StoreError> {
+pub(crate) fn add_content(db: Db<'_>, hash: Hash, size: u64) -> Result<(), StoreError> {
     db.run(
         "INSERT OR IGNORE INTO contents (hash, size) VALUES (?1, ?2)",
         params![hash.0, size_column(size)],
@@ -825,7 +829,7 @@ fn add_content(db: Db<'_>, hash: Hash, size: u64) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn loosen(db: Db<'_>, hash: Hash) -> Result<(), StoreError> {
+pub(crate) fn loosen(db: Db<'_>, hash: Hash) -> Result<(), StoreError> {
     db.run(
         "INSERT OR IGNORE INTO loose_contents (hash) VALUES (?1)",
         [hash.0],

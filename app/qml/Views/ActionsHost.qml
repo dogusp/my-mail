@@ -33,6 +33,12 @@ Item {
     readonly property bool capturing: messageMenu.engaged || folderMenu.engaged || moreMenu.engaged || programMenu.engaged
         || folders.engaged || categories.engaged || management.engaged || times.engaged || proposal.engaged || panel.engaged
         || sheet.engaged || source.engaged || question.engaged
+    // What the open menu or panel belongs to; null for one that belongs to nothing on screen.
+    readonly property var over: [messageMenu, folderMenu, moreMenu, programMenu, folders, categories, times, proposal]
+        .find(panel => panel.engaged) ?? null
+    readonly property Item anchor: over === times ? times.anchorItem : over?.parent ?? null
+    // It was opened there with the pointer, whatever had the keyboard; with the keyboard it belongs to what had that.
+    readonly property bool pointed: over !== null && !over.openedFromKeyboard
     // A command that came from the pointer moves the focus without showing it.
     property bool fromKeyboard: true
 
