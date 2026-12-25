@@ -15,6 +15,8 @@ T.Control {
     // It is the view that is open: only then are its days and events made.
     property bool live: true
 
+    // Events can be opened, made and changed here.
+    property bool editable: true
     readonly property int weekCount: Math.max(1, Math.ceil(calendar.days.length / 7))
     readonly property bool numbered: calendar.weeks.length > 0
     readonly property real daysX: numbered ? Theme.monthWeekWidth : 0
@@ -36,10 +38,23 @@ T.Control {
     // In a narrow month.
     readonly property int markStep: Theme.eventMark + Theme.eventMarkGap
     readonly property int markRow: Theme.textSmLine
+    // Without room for a second row of them, fewer stand there, and "+2" behind them. The core counts for a number of one digit.
+    readonly property bool marksWrap: weeksHeight / weekCount - numberHeight - 2 * (Theme.monthMarkLine + Theme.space2) >= 2 * markRow
+    readonly property int roomMarks: marksWrap ? 4 : Math.max(1,
+        Math.floor((daysWidth / 7 - Theme.space6 - Theme.borderWidth - moreSize.advanceWidth - 2 * Theme.space4) / markStep))
     readonly property int marksBeside: Math.max(1, Math.floor((daysWidth / 7 - Theme.space6 - Theme.eventMark) / markStep) + 1)
 
     padding: 0
     focusPolicy: Qt.StrongFocus
+
+    TextMetrics {
+        id: moreSize
+
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.textSm
+        font.weight: Theme.weightMedium
+        text: "+8"
+    }
 
     contentItem: Item {
         Rectangle {
@@ -146,7 +161,8 @@ T.Control {
                             month.takeByPointer()
                             if (mouse.button === Qt.RightButton) {
                                 month.calendar.chooseDay(cell.index)
-                                month.menuRequested(-1, cell, Qt.point(mouse.x, mouse.y), false)
+                                if (month.editable)
+                                    month.menuRequested(-1, cell, Qt.point(mouse.x, mouse.y), false)
                             } else {
                                 month.calendar.pressDay(cell.index)
                             }
@@ -158,8 +174,12 @@ T.Control {
 
                         objectName: "monthNumber"
                         x: Theme.space8
+                        // "30 Nov" in large letters gets as small as its day needs.
+                        width: Math.min(Math.ceil(numberSize.advanceWidth), cell.width - x - Theme.space2)
                         height: month.numberHeight
                         verticalAlignment: Text.AlignVCenter
+                        fontSizeMode: Text.HorizontalFit
+                        minimumPixelSize: Theme.textXs
                         text: cell.modelData.label
                         textFormat: Text.PlainText
                         font.family: Theme.fontFamily
@@ -170,6 +190,14 @@ T.Control {
                              : cell.modelData.outside ? Theme.muted : Theme.text
                         Accessible.ignored: true
 
+                        TextMetrics {
+                            id: numberSize
+
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.textMd
+                            font.weight: number.font.weight
+                            text: number.text
+                        }
                         MouseArea {
                             id: numberPress
 
@@ -240,7 +268,7 @@ T.Control {
                             listFocused: month.activeFocus
                             host: month
                             onPressed: month.openPiece(place.index)
-                            onDoubleClicked: month.calendar.openWindow(place.index)
+                            onDoubleClicked: if (month.editable) month.calendar.openWindow(place.index)
                         }
                     }
                     Component {
@@ -317,7 +345,7 @@ T.Control {
 
     // --- An event is moved, named, or its menu opened (§3.29) ---
 
-    // Over everything where events can go.
+    // Over everything where events can go. `null` is not connected: it waits for the core to move events.
     property CalendarDrag drag: null
 
     signal menuRequested(int row, Item item, var at, bool byKeyboard)
@@ -334,7 +362,8 @@ T.Control {
     }
     function menuAt(row: int, item: Item, point: point) {
         takeByPointer()
-        menuRequested(row, item, point, false)
+        if (editable)
+            menuRequested(row, item, point, false)
     }
     function named(text: string) {
         const mine = holdsKeys()

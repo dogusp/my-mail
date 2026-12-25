@@ -261,6 +261,8 @@ pub(crate) enum Offer {
     Outbox(my_mail_core::writing::DraftId),
     /// Opens these drafts again, which were open when my-mail stopped, then.
     OpenDrafts(Vec<my_mail_core::writing::DraftId>, Timestamp),
+    /// Settings → Accounts, at the page of this account.
+    AccountPage(my_mail_core::AccountId),
     /// Settings → Writing has changes of signatures that could not be written down: it asks for them again.
     SaveSignatures,
 }

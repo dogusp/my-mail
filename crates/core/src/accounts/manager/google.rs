@@ -306,7 +306,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     }
                     CredentialStoreError::Unavailable(_) => AddingState::NoKeyring,
                     error => AddingState::Local {
-                        problem: LocalProblem::Keyring,
+                        problem: LocalProblem::KeyringUnread,
                         details: error_details(&error),
                     },
                 };

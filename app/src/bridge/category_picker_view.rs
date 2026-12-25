@@ -21,6 +21,7 @@ pub(crate) struct Line {
     pub(crate) box_state: &'static str,
     pub(crate) count_text: String,
     pub(crate) marks: String,
+    messages: u32,
     pub(crate) messages_text: String,
     pub(crate) spoken_name: String,
 }
@@ -29,6 +30,8 @@ pub(crate) struct Line {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Face {
     pub(crate) page: &'static str,
+    /// The account has labels (Gmail): the same, with the other word.
+    pub(crate) labels: bool,
     pub(crate) manage_title: String,
     pub(crate) marked_row: i32,
     pub(crate) marked_text: String,
@@ -44,6 +47,8 @@ pub(crate) struct Face {
 #[derive(Debug, Default)]
 pub(crate) struct CategoryPickerView {
     account: Option<AccountId>,
+    /// The account has labels.
+    labels: bool,
     /// The list is managed, not put on messages.
     managing: bool,
     creating: bool,
@@ -69,6 +74,9 @@ impl CategoryPickerView {
             new_colour: "red",
             ..Self::default()
         };
+        self.labels = self
+            .account
+            .is_some_and(|account| acting.data.has_labels(account));
         self.fill(acting);
     }
 
@@ -107,6 +115,7 @@ impl CategoryPickerView {
                         _ => "some",
                     },
                     marks: marks(&name, query),
+                    messages: one.messages,
                     messages_text: message_count(one.messages),
                     spoken_name: if count_text.is_empty() {
                         name.clone()
@@ -175,7 +184,7 @@ impl CategoryPickerView {
         }
         self.problem.clear();
         if name.trim().is_empty() {
-            self.problem = category_problem(&CategoryProblem::NoName, name);
+            self.problem = category_problem(&CategoryProblem::NoName, name, self.labels);
             return None;
         }
         let command = ActionCommand::CreateCategory {
@@ -199,7 +208,7 @@ impl CategoryPickerView {
             return false;
         };
         if let Err(problem) = result {
-            self.problem = category_problem(problem, &name);
+            self.problem = category_problem(problem, &name, self.labels);
         }
         result.is_ok()
     }
@@ -212,6 +221,16 @@ impl CategoryPickerView {
         })
     }
 
+    /// A label is asked about before it goes, as it goes at Gmail too (DESIGN §3.36).
+    pub(crate) fn delete_question(&self, row: usize) -> Option<String> {
+        let line = self.lines.get(row).filter(|_| self.labels)?;
+        let stay = if line.messages == 1 { "stays" } else { "stay" };
+        Some(format!(
+            "Delete the label {}?\nIts {} {stay} in All Mail.",
+            line.name, line.messages_text
+        ))
+    }
+
     pub(crate) fn delete(&self, row: usize) -> Option<ActionCommand> {
         Some(ActionCommand::DeleteCategory {
             account: self.account?,
@@ -221,8 +240,14 @@ impl CategoryPickerView {
 
     pub(crate) fn face(&self, acting: &Acting) -> Face {
         let query = self.query.trim();
+        let labels = self.labels;
         let create_text = if query.is_empty() {
-            "New category…".to_owned()
+            if labels {
+                "New label…"
+            } else {
+                "New category…"
+            }
+            .to_owned()
         } else {
             format!("Create “{query}”…")
         };
@@ -231,7 +256,8 @@ impl CategoryPickerView {
             .find(|(name, ..)| *name == self.new_colour)
             .map_or_else(String::new, |(_, name, _)| name.to_lowercase());
         let empty_text = if self.lines.is_empty() && !query.is_empty() {
-            format!("No category matches “{query}”.")
+            let word = if labels { "label" } else { "category" };
+            format!("No {word} matches “{query}”.")
         } else {
             String::new()
         };
@@ -241,14 +267,19 @@ impl CategoryPickerView {
             } else {
                 "categories"
             },
+            labels,
             manage_title: self.account.map_or_else(
                 || "Categories".to_owned(),
-                |account| format!("Categories in {}", acting.data.name(account)),
+                |account| {
+                    let word = if labels { "Labels" } else { "Categories" };
+                    format!("{word} in {}", acting.data.name(account))
+                },
             ),
             marked_row: i32::try_from(self.marked).unwrap_or(-1),
             marked_text: match self.lines.get(self.marked) {
                 Some(line) => line.spoken_name.clone(),
                 None if self.marked == self.lines.len() => heard(&empty_text, &create_text),
+                None if labels => "Manage labels…".to_owned(),
                 None => "Manage categories…".to_owned(),
             },
             empty_text,
@@ -307,6 +338,36 @@ mod tests {
         let mut view = CategoryPickerView::default();
         view.open(false, &acting);
         (acting, view)
+    }
+
+    #[test]
+    fn gmail_has_labels_in_place_of_categories() {
+        let (mut acting, mut view) = with_categories();
+        assert_eq!(view.delete_question(1), None);
+        let mut accounts = acting.data.accounts().to_vec();
+        for account in &mut accounts {
+            account.kind = my_mail_core::AccountKind::Gmail;
+        }
+        acting.apply(&Event::Accounts(accounts));
+        view.open(true, &acting);
+        assert!(view.face(&acting).labels);
+        assert!(view.face(&acting).manage_title.starts_with("Labels in "));
+        assert_eq!(view.face(&acting).create_text, "New label…");
+        let asked = |row| view.delete_question(row).expect("a label is asked about");
+        assert_eq!(
+            asked(1),
+            "Delete the label Finance?\nIts 64 messages stay in All Mail."
+        );
+        assert_eq!(
+            asked(0),
+            "Delete the label Clients?\nIts 1 message stays in All Mail."
+        );
+        view.move_mark(9);
+        assert_eq!(view.face(&acting).marked_text, "Manage labels…");
+        view.search("xyz", &acting);
+        assert_eq!(view.face(&acting).empty_text, "No label matches “xyz”.");
+        assert_eq!(view.create(" ", 1, &acting), None);
+        assert_eq!(view.face(&acting).problem, "Give the label a name.");
     }
 
     #[test]

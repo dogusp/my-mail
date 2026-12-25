@@ -93,6 +93,11 @@ void mymail::followSystem()
     QTimer::singleShot(0, follower, [follower] { followNetwork(follower); });
 }
 
+std::int32_t mymail::doubleClickInterval()
+{
+    return QGuiApplication::styleHints()->mouseDoubleClickInterval();
+}
+
 void mymail::changeAccent(std::uint32_t accent)
 {
     QPalette palette = QGuiApplication::palette();

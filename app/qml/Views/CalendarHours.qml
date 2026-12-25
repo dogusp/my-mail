@@ -17,6 +17,10 @@ T.Control {
     // The menu of an event, its quick look and the like open beside this.
     readonly property Item cursorItem: cursor
 
+    // Events can be opened, made and changed here.
+    property bool editable: true
+    // How much of the day is on the screen.
+    readonly property int screenMinutes: Math.round(body.height * 60 / hourHeight)
     readonly property int dayCount: Math.max(1, calendar.days.length)
     readonly property bool secondZone: calendar.secondHours.length > 0
     readonly property real namesWidth: Math.max(Theme.hoursWidth, Math.ceil(timeMetrics.advanceWidth) + Theme.space12)
@@ -205,7 +209,7 @@ T.Control {
                             listFocused: hours.activeFocus
                             host: hours
                             onPressed: hours.openPiece(overPlace.index)
-                            onDoubleClicked: hours.calendar.openWindow(overPlace.index)
+                            onDoubleClicked: if (hours.editable) hours.calendar.openWindow(overPlace.index)
                         }
                     }
                 }
@@ -322,6 +326,16 @@ T.Control {
                         width: parent.width
                         height: hours.minuteY(hours.calendar.workUntil) - y
                         color: Theme.pane
+
+                        // Both grounds are one in a contrast theme (§3.45). At the right, where no event stands.
+                        Rectangle {
+                            objectName: "workHoursEdge" + column.index
+                            visible: Theme.contrast
+                            anchors.right: parent.right
+                            width: Theme.contrastFrame
+                            height: parent.height
+                            color: Theme.border
+                        }
                     }
                     Rectangle {
                         objectName: "clockChange" + column.index
@@ -429,7 +443,7 @@ T.Control {
                 onPressed: (mouse) => {
                     hours.takeByPointer()
                     hours.calendar.pressTime(dayAt(mouse.x), minuteAt(mouse.y))
-                    if (mouse.button === Qt.RightButton)
+                    if (hours.editable && mouse.button === Qt.RightButton)
                         hours.menuRequested(-1, freeRoom, Qt.point(mouse.x, mouse.y), false)
                 }
                 onPositionChanged: (mouse) => {
@@ -510,7 +524,7 @@ T.Control {
                             listFocused: hours.activeFocus
                             host: hours
                             onPressed: hours.openPiece(place.index)
-                            onDoubleClicked: hours.calendar.openWindow(place.index)
+                            onDoubleClicked: if (hours.editable) hours.calendar.openWindow(place.index)
                         }
                     }
                 }
@@ -632,7 +646,7 @@ T.Control {
 
     // --- An event is moved, named, or its menu opened (§3.29) ---
 
-    // Over everything where events can go.
+    // Over everything where events can go. `null` is not connected: it waits for the core to move events.
     property CalendarDrag drag: null
 
     signal menuRequested(int row, Item item, var at, bool byKeyboard)
@@ -649,7 +663,8 @@ T.Control {
     }
     function menuAt(row: int, item: Item, point: point) {
         takeByPointer()
-        menuRequested(row, item, point, false)
+        if (editable)
+            menuRequested(row, item, point, false)
     }
     function named(text: string) {
         const mine = holdsKeys()

@@ -2,6 +2,7 @@
 //! what the user sees, and what is left on the server.
 
 mod answered;
+mod copying;
 mod desk;
 mod elsewhere;
 mod graph;
@@ -35,4 +36,4 @@ mod windows;
 mod wire;
 mod world;
 
-pub(super) use support::{Death, WriteGate};
+pub(super) use support::{Death, StepGate, WriteGate};

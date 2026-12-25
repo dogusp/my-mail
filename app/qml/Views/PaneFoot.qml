@@ -21,6 +21,7 @@ ColumnLayout {
         Layout.topMargin: Theme.space8 - Theme.space2
         Layout.bottomMargin: Theme.space8 - Theme.space2
         nextMeeting: foot.nextMeeting
+        // `reminder` isn't connected yet: it waits for the core to snooze a reminder and to end it.
     }
 
     Rectangle {

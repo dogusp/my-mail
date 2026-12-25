@@ -14,8 +14,8 @@ use my_mail_core::{AccountId, AccountSummary, Command, Event, SignInState};
 use super::desktop::{ffi::copy_to_clipboard, parent_window};
 use super::hub;
 use super::sign_in_view::{
-    CONSENT_CLOSE, CONSENT_ID_LABEL, CONSENT_LEAD, Finished, SignInView, Start, client_id_problem,
-    organisation, state, tenant_problem,
+    CONSENT_ASKS, CONSENT_CLOSE, CONSENT_ID_LABEL, CONSENT_LEAD, Finished, SignInView, Start,
+    client_id_problem, organisation, state, tenant_problem,
 };
 use crate::context;
 use crate::dispatch::Delivery;
@@ -46,6 +46,8 @@ pub mod qobject {
         #[qproperty(QString, client_id, READ, NOTIFY)]
         #[qproperty(QString, consent_message, READ, NOTIFY)]
         #[qproperty(QString, consent_lead, READ, CONSTANT)]
+        #[qproperty(QString, consent_link, READ, NOTIFY)]
+        #[qproperty(QString, consent_asks, READ, CONSTANT)]
         #[qproperty(QString, consent_id_label, READ, CONSTANT)]
         #[qproperty(QString, consent_close, READ, CONSTANT)]
         type SignIn = super::SignInRust;
@@ -131,6 +133,8 @@ pub struct SignInRust {
     client_id: QString,
     consent_message: QString,
     consent_lead: QString,
+    consent_link: QString,
+    consent_asks: QString,
     consent_id_label: QString,
     consent_close: QString,
     view: SignInView,
@@ -155,6 +159,8 @@ impl Default for SignInRust {
             client_id: QString::from(&view.client_id),
             consent_message: QString::from(&view.consent_message),
             consent_lead: QString::from(CONSENT_LEAD),
+            consent_link: QString::from(&view.consent_link),
+            consent_asks: QString::from(CONSENT_ASKS),
             consent_id_label: QString::from(CONSENT_ID_LABEL),
             consent_close: QString::from(CONSENT_CLOSE),
             view,
@@ -353,6 +359,7 @@ impl qobject::SignIn {
         text!(account_kind, account_kind_changed);
         text!(client_id, client_id_changed);
         text!(consent_message, consent_message_changed);
+        text!(consent_link, consent_link_changed);
         if previous.link_ready != next.link_ready {
             self.as_mut().rust_mut().link_ready = next.link_ready;
             self.as_mut().link_ready_changed();

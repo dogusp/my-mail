@@ -96,6 +96,7 @@ fn courier(
         account: bench.account(),
         patience: Duration::from_millis(100),
         look_holds: my_mail_graph::CHECK_HOLDS,
+        save_gate: std::sync::Arc::default(),
     })
 }
 

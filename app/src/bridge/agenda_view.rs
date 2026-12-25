@@ -13,7 +13,6 @@ use my_mail_core::{
 };
 
 use super::agenda_text as words;
-use super::list_rows::common;
 use super::mail_data::MailData;
 use super::reading_view::{Notice, Offer};
 use super::when::Calendar;
@@ -97,54 +96,6 @@ impl Row {
     }
 }
 
-/// A step that turns the rows shown into new ones; positions are those of the moment it is made.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Step {
-    Remove { first: usize, count: usize },
-    Insert { first: usize, rows: Vec<Row> },
-    Change { at: usize, row: Row },
-}
-
-/// How `old` becomes `new`, in ranges: what stays keeps its place.
-pub(crate) fn plan(old: &[Row], new: &[Row]) -> Vec<Step> {
-    let keys = |rows: &[Row]| rows.iter().map(|row| row.key.clone()).collect::<Vec<_>>();
-    let stay = common(&keys(old), &keys(new));
-    let mut steps = Vec::new();
-    // From the end, so that the places before stay what they were.
-    let mut end = (old.len(), new.len());
-    let bounds = stay
-        .iter()
-        .rev()
-        .map(|&(from, to)| (Some(from), Some(to)))
-        .chain([(None, None)]);
-    for (from, to) in bounds {
-        let after = |at: Option<usize>| at.map_or(0, |at| at + 1);
-        let (first, first_new) = (after(from), after(to));
-        if first < end.0 {
-            steps.push(Step::Remove {
-                first,
-                count: end.0 - first,
-            });
-        }
-        if first_new < end.1 {
-            steps.push(Step::Insert {
-                first,
-                rows: new[first_new..end.1].to_vec(),
-            });
-        }
-        end = (from.unwrap_or(0), to.unwrap_or(0));
-    }
-    for (from, to) in stay {
-        if old[from] != new[to] {
-            steps.push(Step::Change {
-                at: to,
-                row: new[to].clone(),
-            });
-        }
-    }
-    steps
-}
-
 /// The properties besides the rows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Face {
@@ -185,8 +136,11 @@ pub(crate) struct AgendaView {
     agenda: Option<Agenda>,
     /// In how many minutes the next meeting starts, when that is soon: the card's.
     starts_in: Option<u8>,
-    /// The present minute, while somebody sees the agenda.
+    /// The present minute, while the calendar is open.
     now: Option<Timestamp>,
+    /// The calendar stands in the place of mail, in whichever view.
+    open: bool,
+    /// The list is seen: its view is the agenda.
     shown: bool,
     chosen: Option<Key>,
     /// The days whose events that last all day are all shown.
@@ -221,8 +175,8 @@ impl AgendaView {
                 };
             }
             Event::Agenda(AgendaEvent::Now(now)) => {
-                // One that was on its way when the agenda was left is old when it is seen again.
-                if self.shown {
+                // One that was on its way when the calendar was left is old when it is seen again.
+                if self.open {
                     self.now = Some(*now);
                 }
             }
@@ -371,9 +325,9 @@ impl AgendaView {
         )
     }
 
-    /// What the status bar says while the agenda is shown: "Today · 5 meetings, next in 12 min".
+    /// What the status bar says while the calendar is open: "Today · 5 meetings, next in 12 min".
     pub(crate) fn status_text(&self, calendar: &Calendar) -> Option<String> {
-        if !self.shown {
+        if !self.open {
             return None;
         }
         let agenda = self
@@ -481,15 +435,24 @@ impl AgendaView {
 
     // ----- What the user does -----
 
-    /// Somebody sees the agenda, or no longer does.
+    /// The calendar came to stand in the place of mail, or left it. The core tells of the minutes meanwhile, and lets the
+    /// notifications know that no mail is seen.
+    pub(crate) fn set_open(&mut self, open: bool) {
+        if self.open == open {
+            return;
+        }
+        self.open = open;
+        self.now = None;
+        self.effects
+            .push(Effect::Send(AgendaCommand::Show { shown: open }));
+    }
+
+    /// Somebody sees the list, or no longer does.
     pub(crate) fn set_shown(&mut self, shown: bool, calendar: &Calendar) {
         if self.shown == shown {
             return;
         }
         self.shown = shown;
-        self.now = None;
-        self.effects
-            .push(Effect::Send(AgendaCommand::Show { shown }));
         if shown {
             self.said = "";
             self.reveal.get_or_insert(Reveal::Now);
@@ -568,7 +531,10 @@ impl AgendaView {
 fn timed(day: Day, row: &AgendaRow, calendar: &Calendar) -> Row {
     let title = words::title(&row.title, row.private);
     let place = words::place_and_answer(&row.place, row.answer);
-    let overlap = words::overlaps(&row.overlaps);
+    let overlap = words::overlaps(
+        row.overlaps.first().map(String::as_str),
+        row.overlaps.len().saturating_sub(1),
+    );
     let past = row.phase == EventPhase::Past;
     let (start, end) = match row.time {
         CalendarTime::Timed { start, end } => {

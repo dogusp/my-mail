@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use my_mail_core::{
-    AccountKind, AddressProblem, CheckFailure, CheckStep, CheckSteps, ClientProblem,
-    ConfirmServers, GoogleProblem, LocalProblem, Losses, PasswordCard, ServerFields, ServerName,
-    ServerProblem,
+    AccountKind, AddressProblem, CheckStep, CheckSteps, ClientProblem, ConfirmServers,
+    GoogleProblem, LocalProblem, Losses, PasswordCard, ServerFields, ServerName,
 };
+
+use my_mail_net::{Fingerprint, Host};
 
 use super::*;
 use crate::bridge::mail_data::tests::account;
@@ -23,7 +24,16 @@ fn told(view: &mut AddingView, state: &AddingState) -> Vec<Effect> {
 }
 
 fn press(view: &mut AddingView, action: &str) -> Vec<Effect> {
-    view.press(action, TypedPassword::new("secret".to_owned()), window())
+    press_when(view, action, Press::after_reading())
+}
+
+fn press_when(view: &mut AddingView, action: &str, press: Press) -> Vec<Effect> {
+    view.press(
+        action,
+        TypedPassword::new("secret".to_owned()),
+        window(),
+        press,
+    )
 }
 
 /// What went to the core's adding flow.
@@ -48,6 +58,24 @@ fn server(before: &str, domain: &str) -> ServerName {
     }
 }
 
+fn names(domain: &str) -> MailServerNames {
+    MailServerNames {
+        incoming: server("imap.", domain),
+        outgoing: server("smtp.", domain),
+    }
+}
+
+/// The card for the password, for servers of this domain.
+fn password_at(domain: &str) -> AddingState {
+    let AddingState::Password(card) = password() else {
+        unreachable!("it is one");
+    };
+    AddingState::Password(PasswordCard {
+        servers: names(domain),
+        ..card
+    })
+}
+
 fn club() -> AccountSummary {
     AccountSummary {
         server: Some("mail.example.org".to_owned()),
@@ -62,6 +90,7 @@ fn password() -> AddingState {
         address: "club@example.org".to_owned(),
         renews: None,
         place: "example.net".to_owned(),
+        servers: names("example.net"),
         help: None,
         turn_on: None,
         confirm: None,
@@ -108,6 +137,7 @@ fn trouble(problem: ServerProblem) -> ServerTrouble {
 
 fn failed(problem: ServerProblem) -> AddingState {
     AddingState::Failed(Box::new(CheckFailure {
+        servers: names("example.net"),
         incoming: Some(trouble(problem)),
         outgoing: None,
         can_read: false,
@@ -421,18 +451,62 @@ fn a_refused_password_is_typed_again_on_the_same_card() {
     assert_eq!(view.card().details, "the details");
     // Nothing typed: nothing is sent.
     let empty = TypedPassword::new(String::new());
-    let effects = view.press(action::SIGN_IN_AGAIN, empty, window());
+    let effects = view.press(action::SIGN_IN_AGAIN, empty, window(), Press::at_once());
     assert_eq!(effects, [] as [Effect; 0]);
     let effects = press(&mut view, action::SIGN_IN_AGAIN);
     assert!(matches!(
         sent(&effects)[..],
-        [AddingCommand::TryAgain, AddingCommand::SignIn(_)]
+        [AddingCommand::TryAgain, AddingCommand::SignIn { .. }]
     ));
     // The core goes by the field; the card stays until the check begins.
     told(&mut view, &password());
     assert_eq!(view.card().state, "wrong-password");
     told(&mut view, &checking(CheckSteps::default()));
     assert_eq!(view.card().state, "checking");
+}
+
+#[test]
+fn a_password_is_for_the_servers_of_its_card() {
+    let to = |effects: &[Effect]| {
+        sent(effects).into_iter().find_map(|command| match command {
+            AddingCommand::SignIn { servers, .. } => Some(servers.clone()),
+            _ => None,
+        })
+    };
+    let mut view = started("club@example.org");
+    told(&mut view, &password_at("example.com"));
+    let effects = press(&mut view, action::SIGN_IN);
+    assert_eq!(to(&effects), Some(names("example.com")));
+
+    // Typed again under the refusal, but by then it is about other servers: that card is shown.
+    let mut view = after(&failed(ServerProblem::WrongPassword));
+    let effects = press(&mut view, action::SIGN_IN_AGAIN);
+    assert_eq!(to(&effects), Some(names("example.net")));
+    told(&mut view, &password_at("example.com"));
+    assert_eq!(view.card().state, "password");
+    let effects = press(&mut view, action::SIGN_IN);
+    assert_eq!(to(&effects), Some(names("example.com")));
+}
+
+#[test]
+fn a_yes_names_what_the_card_showed() {
+    let name = Host::new("host7.example.net").unwrap();
+    let mut view = after(&failed(ServerProblem::OtherName {
+        offer: Some(name.clone()),
+        names: vec![name.as_str().to_owned()],
+    }));
+    let effects = press(&mut view, action::USE_NAME);
+    assert_eq!(sent(&effects), [&AddingCommand::UseOfferedName(name)]);
+    let fingerprint = Fingerprint::of(b"a program");
+    for problem in [
+        ServerProblem::LocalProgram { fingerprint },
+        ServerProblem::CertificateChanged { fingerprint },
+    ] {
+        let mut view = after(&failed(problem));
+        assert_eq!(view.card().copy_text, fingerprint.to_string());
+        let effects = press(&mut view, action::TRUST);
+        assert_eq!(sent(&effects), [&AddingCommand::TrustProgram(fingerprint)]);
+    }
 }
 
 #[test]
@@ -461,6 +535,7 @@ fn an_outgoing_password_of_its_own() {
     told(&mut view, &by_hand());
     told(&mut view, &checking(CheckSteps::default()));
     let failure = CheckFailure {
+        servers: names("example.net"),
         incoming: None,
         outgoing: Some(ServerTrouble {
             server: server("smtp.", "example.net"),
@@ -559,6 +634,7 @@ fn every_trouble_with_a_server_has_its_card() {
 #[test]
 fn an_outgoing_server_inside_the_network_says_that_mail_can_be_read() {
     let failure = CheckFailure {
+        servers: names("example.net"),
         incoming: None,
         outgoing: Some(trouble(ServerProblem::PrivateServer)),
         can_read: true,
@@ -720,6 +796,7 @@ fn a_new_password_begins_again_where_the_core_has_nothing_left() {
         address: account.address.clone(),
         renews: Some(account.clone()),
         place: "example.net".to_owned(),
+        servers: names("example.net"),
         help: None,
         turn_on: None,
         confirm: None,
@@ -905,4 +982,34 @@ fn every_name_the_password_goes_to_is_in_the_sentence() {
         "example.org says that its mail is at example.net and example.com. Go on only if you know both names: your password \
          goes to both."
     );
+}
+
+/// The second press of a double click lands on the next question.
+#[test]
+fn a_double_click_is_one_yes() {
+    let one = Fingerprint::of(b"one");
+    let two = Fingerprint::of(b"two");
+    let mut view = after(&failed(ServerProblem::LocalProgram { fingerprint: one }));
+    let first = press(&mut view, action::TRUST);
+    assert_eq!(sent(&first), [&AddingCommand::TrustProgram(one)]);
+    told(&mut view, &checking(CheckSteps::default()));
+    for problem in [
+        ServerProblem::LocalProgram { fingerprint: two },
+        ServerProblem::CertificateChanged { fingerprint: two },
+    ] {
+        told(&mut view, &failed(problem));
+        let second = press_when(&mut view, action::TRUST, Press::at_once());
+        assert_eq!(second, [], "nobody had time to read it");
+        assert!(
+            view.card()
+                .buttons
+                .iter()
+                .any(|(id, _)| *id == action::TRUST)
+        );
+        // The way out needs no wait, and a yes to what was read names what was shown.
+        let read = press(&mut view, action::TRUST);
+        assert_eq!(sent(&read), [&AddingCommand::TrustProgram(two)]);
+    }
+    let cancelled = press_when(&mut view, action::CANCEL, Press::at_once());
+    assert_eq!(sent(&cancelled), [&AddingCommand::Cancel]);
 }

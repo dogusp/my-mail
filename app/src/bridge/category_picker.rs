@@ -48,6 +48,7 @@ pub mod qobject {
         #[base = QAbstractListModel]
         #[qml_element]
         #[qml_singleton]
+        #[qproperty(bool, labels, READ, NOTIFY)]
         #[qproperty(QString, manage_title, READ, NOTIFY)]
         #[qproperty(QString, new_name, READ, NOTIFY)]
         #[qproperty(QString, new_colour, READ, NOTIFY)]
@@ -105,6 +106,10 @@ pub mod qobject {
         /// Another colour for a category.
         #[qinvokable]
         fn recolour(self: Pin<&mut CategoryPicker>, row: i32, colour: &QString);
+
+        /// What is asked before the row's label is deleted, and what becomes of its messages: two lines. Empty for a category.
+        #[qinvokable]
+        fn delete_question(self: &CategoryPicker, row: i32) -> QString;
 
         /// Deletes a category; it can be undone.
         #[qinvokable]
@@ -169,6 +174,7 @@ const FIRST_ROLE: i32 = 256;
 
 /// The Rust side of `CategoryPicker`.
 pub struct CategoryPickerRust {
+    labels: bool,
     manage_title: QString,
     new_name: QString,
     new_colour: QString,
@@ -192,6 +198,7 @@ impl Default for CategoryPickerRust {
             .iter()
             .map(|(id, name, _)| object([("colour", text(id)), ("name", text(name))]));
         Self {
+            labels: false,
             manage_title: QString::default(),
             new_name: QString::default(),
             new_colour: QString::default(),
@@ -303,6 +310,12 @@ impl qobject::CategoryPicker {
         }
     }
 
+    fn delete_question(&self, row: i32) -> QString {
+        let row = usize::try_from(row).ok();
+        let words = row.and_then(|row| self.view.delete_question(row));
+        QString::from(&*words.unwrap_or_default())
+    }
+
     /// The core made the category, or says why not.
     pub(crate) fn answered(
         mut self: Pin<&mut Self>,
@@ -319,6 +332,10 @@ impl qobject::CategoryPicker {
         let before = std::mem::replace(&mut self.as_mut().rust_mut().face, next.clone());
         if before == *next {
             return;
+        }
+        if before.labels != next.labels {
+            self.as_mut().rust_mut().labels = next.labels;
+            self.as_mut().labels_changed();
         }
         if before.manage_title != next.manage_title {
             self.as_mut().rust_mut().manage_title = QString::from(&*next.manage_title);

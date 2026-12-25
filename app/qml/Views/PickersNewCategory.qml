@@ -24,7 +24,7 @@ Column {
     PickersHeader {
         visible: page.canGoBack
         width: parent.width
-        title: "New category"
+        title: page.picker.labels ? "New label" : "New category"
         onBackRequested: page.backRequested()
     }
 
@@ -34,7 +34,7 @@ Column {
         width: parent.width
         textStyle: Label.Base
         weight: Theme.weightSemiBold
-        text: "New category"
+        text: page.picker.labels ? "New label" : "New category"
         Accessible.role: Accessible.Heading
     }
 

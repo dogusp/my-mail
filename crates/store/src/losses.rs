@@ -9,6 +9,7 @@ use my_mail_model::{AccountId, DraftId};
 
 use crate::actions::steps;
 use crate::db::Db;
+use crate::parcels::CopyState;
 use crate::rules;
 use crate::sync;
 use crate::writing::drafts_not_on_server;
@@ -19,14 +20,15 @@ use crate::{Store, StoreError, calendars, contacts};
 pub struct NotOnServer {
     /// How many things the user did are not on the server yet: steps, counted as in
     /// [`Store::waiting_steps`]; those in calendars and contacts; answers to invitations on their way; automatic replies that
-    /// were changed and not saved; and rules the server does not have as they are here.
+    /// were changed and not saved; rules the server does not have as they are here; and mails that were sent and whose copy
+    /// for Sent is on this computer only.
     pub changes: u32,
     /// The drafts the server does not have as they are here (never saved, or with words, files or their
     /// deletion still to come), but for those in the outbox.
     pub drafts: Vec<DraftId>,
     /// How many events were written and never sent.
     pub event_drafts: u32,
-    /// How many mails are in the outbox, those that failed or may have been sent included.
+    /// How many mails are in the outbox, those that failed or may have been sent included. Not those that were sent.
     pub unsent: u32,
     /// How many messages wait in the Snoozed folder, on the server too. Only when they come back is
     /// lost: they would stay there.
@@ -60,6 +62,7 @@ pub(crate) fn of(db: Db<'_>, account: &str) -> Result<NotOnServer, StoreError> {
             .saturating_add(replies)
             .saturating_add(calendars::waiting_steps(db, account)?)
             .saturating_add(contacts::waiting_steps(db, account)?)
+            .saturating_add(copies_only_here(db, account)?)
             .saturating_add(rules::waiting(db, account)?),
         drafts: drafts_not_on_server(db, account)?,
         event_drafts: db.count(
@@ -68,11 +71,26 @@ pub(crate) fn of(db: Db<'_>, account: &str) -> Result<NotOnServer, StoreError> {
         )?,
         unsent: db.count(
             "SELECT count(*) FROM outbox AS o JOIN drafts AS d ON d.id = o.draft_id \
-             WHERE d.account_id = ?1",
+             WHERE d.account_id = ?1 AND o.state <> 'sent'",
             [account],
         )?,
         snoozed: snoozed(db, account)?,
     })
+}
+
+/// How many mails were sent whose copy is, for all anybody knows, on this computer only. One the user let go is not here any more.
+fn copies_only_here(db: Db<'_>, account: &str) -> Result<u32, StoreError> {
+    let states = db.all(
+        "SELECT copy FROM parcels WHERE account_id = ?1 AND state = 'sent' AND done_at IS NULL",
+        [account],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut count = 0_u32;
+    for state in states {
+        let state = CopyState::of(&state).ok_or_else(|| db.invalid("parcels", "copy"))?;
+        count = count.saturating_add(u32::from(state.is_only_here()));
+    }
+    Ok(count)
 }
 
 /// How many messages would stay snoozed for ever: those the server has in the Snoozed folder. One it does
@@ -121,9 +139,10 @@ mod tests {
 
     /// Every table. One that is new belongs here and in ARCHITECTURE §9.2, once it is decided whether
     /// the question before an account is removed has to count it.
-    const TABLES: [(&str, Fate); 91] = [
+    const TABLES: [(&str, Fate); 92] = [
         ("account_addresses", Elsewhere),
         ("account_capabilities", Elsewhere),
+        ("account_dav_declined", Taste),
         ("account_dav_hosts", Taste),
         ("account_dav_servers", Taste),
         ("account_permissions", Elsewhere),

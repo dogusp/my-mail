@@ -18,6 +18,7 @@ FocusScope {
 
     required property var nextMeeting
     // What can be done with a reminder: `snoozes`, `snooze(id)`, `done()`. Without it the card is the meeting's at that time too.
+    // Nothing gives it yet: it waits for the core's reminders.
     property var reminder: null
 
     readonly property bool shown: nextMeeting.state !== "hidden"

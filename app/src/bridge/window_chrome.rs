@@ -43,7 +43,7 @@ pub mod qobject {
         ///
         /// `window` is null or a living object, on Qt's thread.
         #[cxx_name = "windowRoom"]
-        unsafe fn window_room(window: *mut QObject) -> QSizeF;
+        unsafe fn window_room(window: *mut QObject) -> QRectF;
     }
 
     #[auto_cxx_name]
@@ -80,6 +80,15 @@ pub mod qobject {
         /// `window` is null or a living object, on Qt's thread.
         #[qinvokable]
         unsafe fn fitting(self: &WindowChrome, window: *mut QObject, wanted: &QSizeF) -> QSizeF;
+
+        /// Where a window that is made now is put, and how large: the `wanted` size as far as it fits, in the middle of the screen. Of
+        /// the place only a Mac makes use, where Qt adds the height of the system's title bar above it.
+        ///
+        /// # Safety
+        ///
+        /// `window` is null or a living object, on Qt's thread.
+        #[qinvokable]
+        unsafe fn opening(self: &WindowChrome, window: *mut QObject, wanted: &QSizeF) -> QRectF;
 
         /// Where the maximise button is in the window, whose pixels are `scale` of the screen's.
         #[qinvokable]
@@ -141,12 +150,25 @@ impl qobject::WindowChrome {
     unsafe fn fitting(&self, window: *mut qobject::QObject, wanted: &QSizeF) -> QSizeF {
         // SAFETY: as this function's own.
         let room = unsafe { qobject::window_room(window) };
-        let bar = if own_title_bar() { 0.0 } else { TITLE_BAR };
-        let (width, height) = fitting(
-            (wanted.width(), wanted.height()),
-            (room.width(), room.height() - bar),
-        );
+        let (width, height) = fitting((wanted.width(), wanted.height()), size_of_room(&room));
         QSizeF::new(width, height)
+    }
+
+    unsafe fn opening(&self, window: *mut qobject::QObject, wanted: &QSizeF) -> QRectF {
+        // SAFETY: as this function's own.
+        let room = unsafe { qobject::window_room(window) };
+        let added = if own_title_bar() {
+            chrome::title_bar_added()
+        } else {
+            0.0
+        };
+        let [x, y, width, height] = opening(
+            (wanted.width(), wanted.height()),
+            (room.x(), room.y()),
+            size_of_room(&room),
+            added,
+        );
+        QRectF::new(x, y, width, height)
     }
 
     fn maximise(mut self: Pin<&mut Self>, hovered: bool, pressed: bool, clicked: bool) {
@@ -177,6 +199,24 @@ impl qobject::WindowChrome {
     }
 }
 
+/// What a window can have of the screen's room.
+fn size_of_room(room: &QRectF) -> (f64, f64) {
+    let bar = if own_title_bar() { 0.0 } else { TITLE_BAR };
+    (room.width(), room.height() - bar)
+}
+
+/// The place and the size to ask for, so that the window is in the middle of the room after `added` came on top of it.
+fn opening(wanted: (f64, f64), corner: (f64, f64), room: (f64, f64), added: f64) -> [f64; 4] {
+    let (width, height) = fitting(wanted, room);
+    let before = |room: f64, taken: f64| ((room - taken) / 2.0).floor().max(0.0);
+    [
+        corner.0 + before(room.0, width),
+        corner.1 + before(room.1, height) + added,
+        width,
+        height - added,
+    ]
+}
+
 /// As much of `wanted` as there is `room` for; all of it where the room isn't known.
 fn fitting(wanted: (f64, f64), room: (f64, f64)) -> (f64, f64) {
     if room.0 <= 0.0 || room.1 <= 0.0 {
@@ -193,7 +233,7 @@ fn pixels(length: f64) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{fitting, pixels};
+    use super::{fitting, opening, pixels};
 
     #[test]
     fn a_window_opens_no_larger_than_the_screen_has_room() {
@@ -204,6 +244,21 @@ mod tests {
         for unknown in [(-1.0, -1.0), (0.0, 0.0), (1920.0, -41.0)] {
             assert_eq!(fitting(wanted, unknown), wanted);
         }
+    }
+
+    #[test]
+    fn a_window_opens_in_the_middle_with_what_is_added_above_it() {
+        let wanted = (1280.0, 800.0);
+        // A Mac with 1024 x 768: the menu bar is above, the Dock below. With the 32 that are added it fills the room.
+        let small = opening(wanted, (0.0, 30.0), (1024.0, 674.0), 32.0);
+        assert_eq!(small, [0.0, 62.0, 1024.0, 642.0]);
+        let large = opening(wanted, (0.0, 24.0), (1920.0, 971.0), 28.0);
+        assert_eq!(large, [320.0, 137.0, 1280.0, 772.0]);
+        // The second screen, left of the first.
+        let second = opening(wanted, (-1920.0, 0.0), (1920.0, 1080.0), 0.0);
+        assert_eq!(second, [-1600.0, 140.0, 1280.0, 800.0]);
+        let unknown = opening(wanted, (0.0, 0.0), (0.0, 0.0), 28.0);
+        assert_eq!(unknown, [0.0, 28.0, 1280.0, 772.0]);
     }
 
     #[test]

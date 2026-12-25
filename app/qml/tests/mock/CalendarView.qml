@@ -71,6 +71,7 @@ ListModel {
     signal dayListRequested(int row)
     signal lookRequested(int row)
     signal targetRequested()
+    signal accountWanted()
     signal quickRequested(int row)
 
     function record(call: string) {
@@ -87,7 +88,7 @@ ListModel {
     function goToday() { record("goToday") }
     function tallerHours(step: int) { record("tallerHours " + step) }
     function setWeekNumbers(on: bool) { record("setWeekNumbers " + on) }
-    function move(direction: string) { record("move " + direction) }
+    function move(direction: string, screen: int) { record("move " + direction) }
     function stretch(step: int) { record("stretch " + step) }
     function open(row: int) {
         record("open " + row)
@@ -238,9 +239,15 @@ ListModel {
         const minutes = { earlier: -15, later: 15 }[what] ?? 0
         place(held.day + ({ "day-before": -1, "day-after": 1 }[what] ?? 0), held.from + minutes, held.until + minutes)
     }
-    function pieceAt(row: int): string { return row >= 0 && row < rowCount() ? get(row).piece : "" }
-    function topAt(row: int): int { return get(row).topMinute }
-    function bottomAt(row: int): int { return get(row).bottomMinute }
+    function pieceAt(row: int): string {
+        return row >= 0 && row < rowCount() ? get(row).piece : ""
+    }
+    function topAt(row: int): int {
+        return get(row).topMinute
+    }
+    function bottomAt(row: int): int {
+        return get(row).bottomMinute
+    }
 
     // --- What the tests choose ---
 

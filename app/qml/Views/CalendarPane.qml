@@ -10,6 +10,8 @@ import MyMail
 //
 // The list is one Tab stop: Up, Down, Home and End move, Space shows or hides a calendar, Left and Right close and open an account, F2
 // renames, Delete deletes, Menu or Shift+F10 opens the menu (§4.4).
+//
+// Nothing in the app opens it yet: it waits for the core to show and hide a calendar and to say which days of the small month have events.
 FocusScope {
     id: pane
 

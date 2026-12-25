@@ -34,6 +34,18 @@ T.Dialog {
         open()
     }
 
+    // Opens it where `openUnder` would, but in `area`: `anchor` may go while it is open (a row whose place changes), and Qt closes
+    // what belongs to an item that goes.
+    function openWithin(area: Item, anchor: Item, fromKeyboard: bool) {
+        openUnder(anchor, fromKeyboard)
+        if (parent !== anchor || area === anchor)
+            return
+        const at = anchor.mapToItem(area, anchor.width / 2, anchor.height)
+        parent = area
+        x = Qt.binding(() => Math.round(at.x - width / 2))
+        y = at.y + Theme.space6
+    }
+
     // Opens it at the top of the window, centred (the palette's place).
     function openOnTop(fromKeyboard: bool) {
         openedFromKeyboard = fromKeyboard

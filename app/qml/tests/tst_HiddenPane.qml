@@ -27,6 +27,7 @@ TestCase {
             property alias commands: commands
             property alias mainView: mainView
             property alias agenda: agenda
+            property alias calendarView: calendarView
             property alias search: search
             property alias screen: screen
             property alias actions: actions
@@ -67,6 +68,9 @@ TestCase {
             Core.Toasts { id: toasts }
             Core.Agenda { id: agenda }
             Core.AgendaDetails { id: agendaDetails }
+            Core.CalendarView { id: calendarView }
+            Core.CalendarDay { id: calendarDay }
+            Core.CalendarDate { id: calendarDate }
             Core.NextMeeting { id: nextMeeting }
             Core.Search {
                 id: search
@@ -114,6 +118,9 @@ TestCase {
                 signIn: signIn
                 agenda: agenda
                 agendaDetails: agendaDetails
+                calendarView: calendarView
+                calendarDay: calendarDay
+                calendarDate: calendarDate
                 nextMeeting: nextMeeting
                 search: search
                 searchDates: searchDates
@@ -234,13 +241,13 @@ TestCase {
         verify(host.screen.narrow, "with the pane beside the list they do earlier")
     }
 
-    // The calendar has its meetings beside the agenda in every case.
-    function test_the_calendar_keeps_its_pane() {
+    // Whether the reading pane is hidden is the mail's.
+    function test_the_calendar_has_all_the_room() {
         const host = make()
         opens(host, () => mouseClick(row(host, 1)))
         host.commands.run("show-calendar")
-        verify(find(host, "meetingArea").visible && find(host, "agendaPane").visible)
-        verify(find(host, "listSplitter").visible && !find(host, "readingArea").visible)
+        verify(find(host, "calendarArea").visible)
+        verify(!find(host, "listSplitter").visible && !find(host, "readingArea").visible)
         verify(!find(host, "readingToggle").visible)
         host.commands.run("show-mail")
         verify(find(host, "readingArea").visible, "the message is still open")
@@ -638,8 +645,9 @@ TestCase {
 
     function test_the_agenda_stays_and_the_mail_as_it_was(data) {
         const host = beside(data.mail)
+        host.calendarView.view = "agenda"
         host.commands.run("show-calendar")
-        const agenda = find(host, "agendaPane")
+        const agenda = find(host, "calendarAgenda")
         const meeting = find(host, "meetingArea")
         tryVerify(() => find(host, "agendaControl").activeFocus)
         keyClick(Qt.Key_Down)
@@ -735,8 +743,9 @@ TestCase {
     function test_the_agenda_stands_alone_in_a_narrow_window(data) {
         const host = make({ width: 500 })
         host.agenda.fill()
+        host.calendarView.view = "agenda"
         host.commands.run("show-calendar")
-        const agenda = find(host, "agendaPane")
+        const agenda = find(host, "calendarAgenda")
         const meeting = find(host, "meetingArea")
         tryVerify(() => find(host, "agendaControl").activeFocus)
         verify(agenda.visible && !meeting.visible && !find(host, "listSplitter").visible)
@@ -762,6 +771,7 @@ TestCase {
     function test_a_click_opens_a_meeting_in_a_narrow_window() {
         const host = make({ width: 500 })
         host.agenda.fill()
+        host.calendarView.view = "agenda"
         host.commands.run("show-calendar")
         const list = find(host, "agendaControl").contentItem
         list.forceLayout()
@@ -770,7 +780,7 @@ TestCase {
             ++at
         mouseClick(list.itemAtIndex(at))
         tryVerify(() => find(host, "meetingArea").visible)
-        verify(!find(host, "agendaPane").visible)
+        verify(!find(host, "calendarAgenda").visible)
         // Mail is as it was, and the agenda begins with its list again only when one goes back.
         host.commands.run("show-mail")
         verify(find(host, "messageListPane").visible && !find(host, "meetingArea").visible)

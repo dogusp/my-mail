@@ -10,6 +10,7 @@
 mod desk;
 
 use desk::{App, Desk, first_sign_in, keysym};
+use serde_json::{Value, json};
 
 const F10: u32 = 0xffc7;
 const F1: u32 = 0xffbe;
@@ -22,12 +23,43 @@ const fn key(letter: u8) -> u32 {
     letter as u32
 }
 
+/// The day `after` days from today where the app is.
+fn day(after: u32) -> String {
+    let date = std::process::Command::new("date")
+        .args(["-d", &format!("{after} days"), "+%F"])
+        .output()
+        .expect("date runs");
+    String::from_utf8(date.stdout).unwrap().trim().to_owned()
+}
+
+fn meeting(number: u32, after: u32) -> Value {
+    json!({
+        "subject": format!("Meeting {number}"),
+        "location": {"displayName": "Room 4"},
+        "start": {"dateTime": format!("{}T{:02}:00:00", day(after), 9 + number), "timeZone": "UTC"},
+        "end": {"dateTime": format!("{}T{:02}:30:00", day(after), 9 + number), "timeZone": "UTC"},
+    })
+}
+
 fn begin(desk: &Desk) -> App {
     let mut mailbox = desk.graph.mailbox();
     mailbox.fill("f-inbox", 6);
     for message in mailbox.messages.values_mut() {
         message.received *= 3_600;
     }
+    let book = mailbox.calendar();
+    for (number, day) in [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 1)] {
+        book.put("c-main", &meeting(number, day));
+    }
+    book.put(
+        "c-main",
+        &json!({
+            "subject": "Release days",
+            "isAllDay": true,
+            "start": {"dateTime": format!("{}T00:00:00", day(0)), "timeZone": "UTC"},
+            "end": {"dateTime": format!("{}T00:00:00", day(2)), "timeZone": "UTC"},
+        }),
+    );
     drop(mailbox);
     let mut app = desk.app();
     desk.picture("01-first-start");
@@ -95,9 +127,32 @@ fn look_round(desk: &Desk, app: &mut App, size: &str) {
     app.press(&[keysym::ESCAPE]);
     app.focus("messageList");
 
+    look_at_the_calendar(app, &picture);
+}
+
+/// The views, a day of the month, and a meeting in the agenda's place. Back again, the keyboard is where it was.
+fn look_at_the_calendar(app: &mut App, picture: &impl Fn(&str)) {
     app.press(&[keysym::CONTROL, key(b'2')]);
-    app.focus("agendaWords");
-    picture("agenda-empty");
+    app.focus("calendarHours");
+    picture("calendar-work-week");
+    app.press(&[keysym::CONTROL, keysym::ALT, key(b'4')]);
+    app.focus("calendarMonth");
+    app.expect("state=\"ready\" view=\"month\"");
+    picture("calendar-month");
+    app.press(&[keysym::RETURN]);
+    app.expect("focus moved item=");
+    picture("calendar-day-list");
+    app.press(&[keysym::ESCAPE]);
+    app.focus("calendarMonth");
+    app.press(&[keysym::CONTROL, keysym::ALT, key(b'5')]);
+    app.focus("agendaControl");
+    app.press(&[keysym::END]);
+    picture("calendar-agenda");
+    app.press(&[keysym::RETURN]);
+    app.expect("focus moved item=agendaScroller ");
+    picture("calendar-meeting");
+    app.press(&[keysym::ALT, keysym::LEFT]);
+    app.focus("agendaControl");
     app.press(&[keysym::CONTROL, key(b'1')]);
     app.focus("messageList");
 }
@@ -209,6 +264,21 @@ fn the_panes_come_back_in_a_wider_window() {
     app.expect(BESIDE);
     width(&app, 500);
     app.expect(LISTED);
+
+    // The list of a day stays over the month in every width, and gives the keyboard back.
+    app.press(&[keysym::CONTROL, key(b'2')]);
+    app.focus("calendarHours");
+    app.press(&[keysym::CONTROL, keysym::ALT, key(b'4')]);
+    app.focus("calendarMonth");
+    app.expect("state=\"ready\" view=\"month\"");
+    app.press(&[keysym::RETURN]);
+    app.focus("dayListRows");
+    width(&app, 1000);
+    app.expect(BESIDE);
+    width(&app, 500);
+    app.expect(LISTED);
+    app.press(&[keysym::ESCAPE]);
+    app.focus("calendarMonth");
     end(app);
 }
 
@@ -247,7 +317,9 @@ fn what_is_open_stays_while_the_window_changes() {
 
     // The agenda, and the list of mail behind it.
     app.press(&[keysym::CONTROL, key(b'2')]);
-    app.focus("agendaWords");
+    app.focus("calendarHours");
+    app.press(&[keysym::CONTROL, keysym::ALT, key(b'5')]);
+    app.focus("agendaControl");
     width(&app, 500);
     app.expect(LISTED);
     width(&app, 1000);

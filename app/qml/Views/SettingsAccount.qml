@@ -3,7 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import MyMail
 
-// An account's own page (DESIGN §3.35), inside Settings → Accounts: its line, its rows with "Change…", and what
+// An account's own page (DESIGN §3.35), inside Settings → Accounts: its line, its rows with what changes them, and what
 // works with it. The words are the core's (`AccountPage`, ARCHITECTURE §9.2).
 SettingsPage {
     id: page
@@ -12,6 +12,13 @@ SettingsPage {
 
     // The core opens the card for it; `title` is what the dialog is called.
     signal cardRequested(string action, string title)
+    // Before it is closed: what was typed is kept.
+    signal leaving()
+
+    function press(action: string, title: string) {
+        page.cardRequested(action, title)
+        page.account.press(action)
+    }
 
     title: account.title
     backText: "Accounts"
@@ -26,38 +33,146 @@ SettingsPage {
         text: page.account.line
     }
 
+    // What the user has to look at (`AccountPage.notice`).
+    Rectangle {
+        objectName: "accountNotice"
+        width: parent.width
+        visible: page.account.notice.title.length > 0
+        implicitHeight: noticeWords.implicitHeight + 2 * Theme.space12
+        radius: Theme.radiusCard
+        color: Theme.window
+        border.width: Theme.borderWidth
+        border.color: Theme.border
+
+        Icon {
+            x: Theme.roomyBoxPaddingHorizontal
+            y: Theme.space12 + Math.round((Theme.textBaseLine - height) / 2)
+            glyph: "info"
+            color: Theme.muted
+        }
+
+        Column {
+            id: noticeWords
+
+            x: Theme.roomyBoxPaddingHorizontal + Theme.icon + Theme.space12
+            y: Theme.space12
+            width: parent.width - x - Theme.roomyBoxPaddingHorizontal
+            spacing: Theme.space4
+
+            Label {
+                width: parent.width
+                textStyle: Label.Base
+                weight: Theme.weightSemiBold
+                wrapMode: Text.Wrap
+                text: page.account.notice.title
+                Accessible.role: Accessible.Heading
+            }
+            Label {
+                width: parent.width
+                bottomPadding: Theme.space6
+                textStyle: Label.Paragraph
+                tone: Label.Soft
+                wrapMode: Text.Wrap
+                text: page.account.notice.text
+            }
+            Button {
+                objectName: "noticeButton"
+                size: Button.Small
+                text: page.account.notice.button
+                onClicked: page.press(page.account.notice.action, page.account.notice.title)
+            }
+        }
+
+        Accessible.role: Accessible.Grouping
+        Accessible.name: page.account.notice.title
+    }
+
     Column {
         width: parent.width
 
         Repeater {
             id: rows
 
-            // The rows stay when what they say changes, and the keyboard stays on "Change…".
+            // The rows stay when what they say changes, and the keyboard stays where it is.
             model: page.account.rows.length
 
             delegate: SettingRow {
                 id: row
 
                 required property int index
-                readonly property var modelData: page.account.rows[index] ?? ({ action: "", title: "", line: "" })
+                readonly property var modelData: page.account.rows[index] ?? ({ action: "", title: "", line: "", button: "", warning: false, control: "button", value: "", checked: false })
 
                 objectName: "accountSetting" + index
                 width: parent?.width ?? 0
                 settingId: modelData.action
                 name: modelData.title
-                note: modelData.line
+                note: modelData.warning ? "" : modelData.line
+                warning: modelData.warning ? modelData.line : ""
                 last: index === rows.count - 1
 
-                Button {
-                    objectName: "change-" + row.modelData.action
-                    visible: row.modelData.action.length > 0
-                    implicitWidth: visible ? implicitContentWidth + leftPadding + rightPadding : 0
-                    size: Button.Small
-                    text: "Change…"
-                    Accessible.name: "Change… " + row.modelData.title
-                    onClicked: {
-                        page.cardRequested(row.modelData.action, row.modelData.title)
-                        page.account.press(row.modelData.action)
+                Loader {
+                    sourceComponent: row.modelData.control === "text" ? nameField
+                                     : row.modelData.control === "check" ? checkBox
+                                     : row.modelData.button.length > 0 ? changeButton : null
+                }
+
+                Component {
+                    id: changeButton
+
+                    Button {
+                        objectName: "change-" + row.modelData.action
+                        focus: true
+                        size: Button.Small
+                        text: row.modelData.button
+                        Accessible.name: row.modelData.button + " " + row.modelData.title
+                        onClicked: page.press(row.modelData.action, row.modelData.title)
+                    }
+                }
+
+                Component {
+                    id: checkBox
+
+                    CheckBox {
+                        objectName: "check-" + row.modelData.action
+                        focus: true
+                        showText: true
+                        text: row.modelData.value
+                        value: row.modelData.checked ? CheckMark.On : CheckMark.Off
+                        Accessible.description: row.modelData.title
+                        onToggleRequested: page.account.check(row.modelData.action, !row.modelData.checked)
+                    }
+                }
+
+                // It holds when it is left or `Enter` is pressed, as every setting that is typed.
+                Component {
+                    id: nameField
+
+                    TextField {
+                        id: nameInput
+
+                        readonly property string kept: row.modelData.value
+
+                        function keep() {
+                            if (text !== kept)
+                                page.account.rename(text)
+                        }
+
+                        objectName: "accountName"
+                        focus: true
+                        implicitWidth: Theme.scaled(Theme.settingWordsLeast)
+                        text: kept
+                        input.Accessible.name: row.modelData.title
+                        input.maximumLength: 256
+                        onKeptChanged: text = kept
+                        input.onEditingFinished: keep()
+
+                        Connections {
+                            target: page
+
+                            function onLeaving() {
+                                nameInput.keep()
+                            }
+                        }
                     }
                 }
             }

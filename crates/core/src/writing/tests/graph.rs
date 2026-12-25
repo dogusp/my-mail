@@ -19,6 +19,7 @@ const fn requests(what: Moment) -> &'static str {
         Moment::Upload => "POST /messages/*/attachments",
         Moment::Look => "GET /messages",
         Moment::TakeOut => "DELETE",
+        Moment::Copy => "nothing of ours",
     }
 }
 

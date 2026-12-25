@@ -39,6 +39,7 @@ OwnWindow {
     property var adding: AddAccount
     property var accounts: Accounts
     property var accountPage: AccountPage
+    property var besideCard: BesideCard
     property var folderRoles: FolderRoles
     // Of the card that the core opens next.
     property string cardTitle: "Sign in again"
@@ -52,6 +53,9 @@ OwnWindow {
     property var mainView: MainView
     property var agenda: Agenda
     property var agendaDetails: AgendaDetails
+    property var calendarView: CalendarView
+    property var calendarDay: CalendarDay
+    property var calendarDate: CalendarDate
     property var nextMeeting: NextMeeting
     property var search: Search
     property var searchDates: SearchDates
@@ -236,6 +240,18 @@ OwnWindow {
         }
     }
 
+    // "Show" of the toast about a calendar and contacts: Settings, at the page of that account.
+    Connections {
+        target: window.accountPage
+
+        function onWanted(accountId: string) {
+            if (window.shownScreen !== "accounts")
+                return
+            window.openSettings()
+            settingsPopup.showAccountPage(accountId)
+        }
+    }
+
     // The same for every provider but Microsoft; and a card for an account that is here opens over what is shown.
     Connections {
         target: window.adding
@@ -352,6 +368,9 @@ OwnWindow {
             signIn: window.signIn
             agenda: window.agenda
             agendaDetails: window.agendaDetails
+            calendarView: window.calendarView
+            calendarDay: window.calendarDay
+            calendarDate: window.calendarDate
             nextMeeting: window.nextMeeting
             search: window.search
             searchDates: window.searchDates
@@ -456,6 +475,7 @@ OwnWindow {
         signIn: window.signIn
         adding: window.adding
         accountPage: window.accountPage
+        beside: window.besideCard
         notifications: window.notifications
         writing: window.writing
         preferences: window.preferences

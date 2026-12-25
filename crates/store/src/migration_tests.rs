@@ -306,7 +306,9 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 18] = [
+const CHANGED_SINCE: [&str; 20] = [
+    "account_dav_servers",
+    "account_servers",
     "accounts",
     "action_steps",
     "categories",
@@ -551,10 +553,32 @@ fn copy(from: &Path, to: &Path) {
 
 #[test]
 fn a_death_after_any_statement_leaves_the_version_before() {
-    for before in BEFORE..MIGRATIONS.len() {
+    for before in BEFORE..CALENDARS {
         cut_off_after_every_statement(before);
     }
 }
+
+/// The large ones by themselves, beside the others.
+#[test]
+fn a_death_while_the_calendars_come_leaves_the_version_before() {
+    cut_off_after_every_statement(CALENDARS);
+}
+
+#[test]
+fn a_death_while_the_contacts_come_leaves_the_version_before() {
+    cut_off_after_every_statement(CONTACTS);
+}
+
+#[test]
+fn a_death_in_what_came_after_the_contacts_leaves_the_version_before() {
+    for before in CONTACTS + 1..MIGRATIONS.len() {
+        cut_off_after_every_statement(before);
+    }
+}
+
+/// The version before the calendars, and the one before the contacts.
+const CALENDARS: usize = 29;
+const CONTACTS: usize = 30;
 
 /// Of the migration that brings `before` to the next version.
 fn cut_off_after_every_statement(before: usize) {
@@ -606,11 +630,8 @@ fn cut_off_after_every_statement(before: usize) {
         assert!(before != 23 || statements == 2, "{statements}");
         assert!(before != BEFORE || statements == 9, "{statements}");
         // Calendars and contacts, which only add.
-        for (after_it, all) in [(2, 55), (1, 43)] {
-            assert!(
-                before + after_it != MIGRATIONS.len() || statements == all,
-                "{before}: {statements}"
-            );
+        for (at, all) in [(CALENDARS, 55), (CONTACTS, 43)] {
+            assert!(before != at || statements == all, "{before}: {statements}");
         }
     }
 }

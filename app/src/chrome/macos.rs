@@ -26,7 +26,7 @@ fn handle(window: u64) -> isize {
 
 pub(crate) fn dress(window: u64, own: bool, _told: Told) -> Dressed {
     // Our header stands where it would be written.
-    title_bar::show_title(handle(window), !own);
+    title_bar::draw(handle(window), !own);
     let end = if own {
         title_bar::buttons_end(handle(window))
     } else {
@@ -36,6 +36,11 @@ pub(crate) fn dress(window: u64, own: bool, _told: Told) -> Dressed {
         corners: true,
         buttons_end: end,
     }
+}
+
+/// Qt makes a window that reaches under the title bar as high as if it had one besides (`QCocoaWindow::initialize`, 6.12).
+pub(crate) fn title_bar_added() -> f64 {
+    title_bar::height()
 }
 
 /// The menu bar and the Dock's menu, and my-mail stays when its last window is closed.

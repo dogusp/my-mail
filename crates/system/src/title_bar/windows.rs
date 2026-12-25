@@ -9,34 +9,40 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::Shell::{
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DefSubclassProc,
+    RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnableMenuItem, GWL_STYLE, GetCursorPos, GetSystemMenu, GetWindowLongPtrW, HTMAXBUTTON,
-    IsZoomed, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MOVE,
-    SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetMenuDefaultItem, SetWindowLongPtrW,
-    SetWindowPos, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_STYLECHANGING, WM_SYSCOMMAND, WS_CAPTION, WS_THICKFRAME,
+    IsZoomed, KillTimer, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS, PostMessageW,
+    SC_CLOSE, SC_MAXIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetMenuDefaultItem,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_TIMER,
+    WS_CAPTION, WS_THICKFRAME, WindowFromPoint,
 };
 
-use super::{Button, Did, Pointer};
+use super::{Area, Button, Did, Pointer, maximised};
 
 /// Whom the changes are told: how the button looks now, and whether it was clicked.
 pub type Told = Box<dyn Fn(Pointer, bool)>;
 
 /// Our procedure among those of a window.
 const OURS: usize = 0x6D6D;
+
+/// How often it is looked whether the pointer is still on the maximise button, in milliseconds, while it is.
+const LOOKS: u32 = 50;
 
 const FRAME: u32 = WS_THICKFRAME.0 | WS_CAPTION.0;
 
@@ -213,6 +219,64 @@ fn of(window: HWND) -> Option<*mut Dressed> {
     DRESSED.with_borrow(|all| all.get(&(window.0 as isize)).copied())
 }
 
+/// Whether the pointer is on the maximise button, and nothing of another window over it.
+fn is_on_button(window: HWND, button: Button) -> bool {
+    let mut at = POINT::default();
+    // SAFETY: the window is there, and the point outlives the calls.
+    unsafe {
+        GetCursorPos(&raw mut at).is_ok()
+            && WindowFromPoint(at) == window
+            && ScreenToClient(window, &raw mut at).as_bool()
+            && button.holds(at.x, at.y)
+    }
+}
+
+/// The part of `window`, a maximised one, that is on its screen.
+fn on_the_screen(window: RECT) -> RECT {
+    let mut known = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    // SAFETY: the structure says its size, and all that is pointed to outlives the calls.
+    let is_known = unsafe {
+        GetMonitorInfoW(
+            MonitorFromRect(&raw const window, MONITOR_DEFAULTTONEAREST),
+            &raw mut known,
+        )
+    };
+    if !is_known.as_bool() {
+        return window;
+    }
+    let area = |of: RECT| Area {
+        left: of.left,
+        top: of.top,
+        right: of.right,
+        bottom: of.bottom,
+    };
+    let hiding = [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM].map(|edge| {
+        let mut asked = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            uEdge: edge,
+            rc: known.rcMonitor,
+            ..APPBARDATA::default()
+        };
+        // SAFETY: as above.
+        unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &raw mut asked) != 0 }
+    });
+    let room = maximised(
+        area(window),
+        area(known.rcMonitor),
+        area(known.rcWork),
+        hiding,
+    );
+    RECT {
+        left: room.left,
+        top: room.top,
+        right: room.right,
+        bottom: room.bottom,
+    }
+}
+
 /// The two halves of a point in a message, which may be left of or above the first screen.
 fn point(position: LPARAM) -> POINT {
     POINT {
@@ -245,6 +309,20 @@ unsafe extern "system" fn procedure(
             // SAFETY: with this message comes a `STYLESTRUCT`, which may be changed.
             unsafe { (*(more.0 as *mut STYLESTRUCT)).styleNew |= FRAME };
         }
+        // Qt lets the window draw on all of itself.
+        WM_NCCALCSIZE if what.0 != 0 => {
+            // SAFETY: the message goes on as it came, and with it comes an `NCCALCSIZE_PARAMS`, which may be changed. Asking for the
+            // taskbars can let another message in, so nothing of it is held meanwhile.
+            unsafe {
+                let answer = DefSubclassProc(window, message, what, more);
+                if IsZoomed(window).as_bool() {
+                    let sizes = more.0 as *mut NCCALCSIZE_PARAMS;
+                    let whole = (*sizes).rgrc[0];
+                    (*sizes).rgrc[0] = on_the_screen(whole);
+                }
+                return answer;
+            }
+        }
         WM_NCHITTEST => {
             let mut at = point(more);
             // SAFETY: the window is there, and the point outlives the call.
@@ -254,18 +332,25 @@ unsafe extern "system" fn procedure(
             }
         }
         WM_NCMOUSEMOVE if on_button => {
-            let mut leaving = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE | TME_NONCLIENT,
-                hwndTrack: window,
-                dwHoverTime: 0,
-            };
-            // SAFETY: it is whole and outlives the call. Without it the button would only look hovered too long.
-            let _ = unsafe { TrackMouseEvent(&raw mut leaving) };
+            // Windows can say that the pointer left while it rests there, so that is looked at. SAFETY: a plain call; without the
+            // timer the button would only look hovered too long.
+            unsafe { SetTimer(Some(window), OURS, LOOKS, None) };
             tell(Did::Over);
         }
         // From the button to the rest of the window.
-        WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_MOUSELEAVE => tell(Did::Gone),
+        WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_MOUSELEAVE => {
+            if !is_on_button(window, dressed.button.get()) {
+                tell(Did::Gone);
+            }
+        }
+        WM_TIMER if what.0 == OURS => {
+            if !is_on_button(window, dressed.button.get()) {
+                // SAFETY: the timer is ours.
+                let _ = unsafe { KillTimer(Some(window), OURS) };
+                tell(Did::Gone);
+            }
+            return LRESULT(0);
+        }
         // The system would draw its own button, pressed.
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if on_button => {
             tell(Did::Down);

@@ -3651,10 +3651,11 @@ returns to the row or button one came from. Dialogs and account cards keep 12 px
 their text scrolls and their buttons stay in sight.
 
 - **The calendar.** Work week and Week show three days as long as each has `dayMinWidth` × `textScale`, otherwise one (so at 500 and 150 %); in the
-  present week they begin with today. The title is short ("15–17 Dec", "December") and without the week number; the views are one button with a menu.
+  present week they begin with today. The title is short ("15–17 Dec", "December") and without the week number; the views are one button with a menu, its icon
+  alone where the title would be cut (150 %).
   The left pane lies over the grid and closes after a choice in the month or `Esc`. The quick look is as in §3.28.
 - **The month** has marks in place of titles: under the day's number the shapes of its events in their calendars' colours (9 px, 5 apart), four at
-  most, then "+2" (12/500 `accent`); an all-day event is a line of 4 px in its colour across its days. A press or `Enter` on a day opens the day's
+  most, then "+2" (12/500 `accent`; in large letters, where a day has one row for them, fewer marks and a higher number); an all-day event is a line of 4 px in its colour across its days. A press or `Enter` on a day opens the day's
   list (§3.27, "+3 more"), a second one or "Open the day" the day itself. New events are made with `Ctrl+N`, in the left pane or in the days. Heard as
   "Tuesday 15 December, today, 5 events, Enter for the list."
 - **The agenda** is the list alone; an event opens over the width, with the arrow. In an event's own window what stood at the right comes below the
@@ -3663,7 +3664,8 @@ their text scrolls and their buttons stay in sight.
   send it" goes into the tooltip of Send and is still read out. Category is its icon alone. The column "When everybody can" becomes a line under When:
   check, "All free · Sam Lee isn't known" (`positive`; or the warnings of §3.29) and **"Find a time…"**. That opens a page over the form: toolbar with
   the arrow ("Back to the event"), "Event" and "When everybody can" (14/600); the suggestions, the day and the columns over the whole width; at the
-  foot **Use this time** (primary, 32) and the chosen time (13 `muted`). The arrow and `Esc` leave the time as it was. Without people the line is only
+  foot **Use this time** (primary, 32) and the chosen time (13 `muted`). The arrow and `Esc` leave the time as it was. When the window gets wide
+  meanwhile, the foot stays under the column until one of them is pressed: a width changes no time. Without people the line is only
   "Your day…". The focus starts on the chosen suggestion.
 - **Contacts**: the list, then the person or group. The toolbar begins with the arrow and "All contacts" (or the group's name); "Groups…" is its icon
   alone; labels are 76 wide; the main buttons wrap. The contact form has one column.
@@ -3695,7 +3697,7 @@ Everything is as in §3.1 to §3.44 but for this. Nothing here ran on Windows ye
   selected row all text is HighlightText; avatars are outlines; a state is always said by a sign or a word too. **In the calendar** the shape tells whose
   an event is and the frame how its time is meant: 2 px where it is filled otherwise, 1 px where it is an outline, dashed as ever, and the stripes of
   "maybe" in a strip of 6 px at the left, where no words stand. The chosen event and the days on screen in the small month are Highlight; the free time
-  that is chosen has a 2 px frame in it.
+  that is chosen has a 2 px frame in it. The work hours have a 2 px line at the right edge of their days.
 - Windows' own store for sign-ins has no approved words yet; until then it is "your system's keyring", as on the first card. The same holds for the Mac.
 - **Removing my-mail** (words approved by the owner without a drawing, 2026-12-24), in Windows' own message boxes. While it runs: "my-mail is running.
   Close it, then go on." Then one question, "No" chosen beforehand: "Remove your mail from this computer too?" / "This deletes the copy of your mail,
@@ -3742,7 +3744,7 @@ Everything is as in §3.1 to §3.44 but for this. Nothing here ran on a Mac yet.
 - **Closing the last window** leaves my-mail running, and the Dock brings it back. ⌘Q ends it: a message in its undo time is sent right away, what
   can't go stays in the Outbox (§3.8).
 
-**Seen on macOS 26** (2026-12-25): the Mac's buttons stand 6 px higher than ours. Qt does not centre them in 44 px.
+**Seen on macOS 26** (2026-12-25): the Mac's buttons stand 6 px higher than ours. Qt does not centre them in 44 px. On macOS 15 they stand 8 px higher.
 
 **To try on the real systems**: what macOS asks and whether it shows notifications for a program without a paid signature; whether the number on the Windows taskbar works for a program installed by a plain
 `.exe`; keys with `Ctrl+Alt` on Windows keyboards whose AltGr types signs.

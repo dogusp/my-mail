@@ -12,11 +12,12 @@ mod desk;
 
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::{EVERYTHING, Fake, Folder};
 use desk::{App, Desk, keysym};
 use my_mail_model::ConfirmedFolders;
-use my_mail_store::Store;
+use my_mail_store::{SentCopies, Store};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -177,6 +178,31 @@ fn enter_servers(app: &mut App, servers: &Servers, password: &str) {
     replace(app, &servers.smtp_port.to_string());
 }
 
+/// So long somebody looks at a certificate: a yes that comes with the question counts for nothing.
+const READ: Duration = Duration::from_millis(1500);
+
+/// The two servers have a certificate each, so there are two to compare: a yes is for the one on the card. The key is still held when the
+/// second comes, which takes a yes of its own.
+fn trust_both(app: &mut App) {
+    let shown = |app: &mut App| {
+        app.expect(&adding("trust-program"));
+        app.focus("button-trust");
+    };
+    shown(app);
+    std::thread::sleep(READ);
+    app.hold(keysym::RETURN, 2 * READ);
+    app.expect(&adding("checking"));
+    shown(app);
+    let later = app.drain();
+    assert!(
+        !later.iter().any(|line| line.contains(&adding("checking"))),
+        "a key that was held said yes to the second certificate"
+    );
+    std::thread::sleep(READ);
+    app.press(&[keysym::RETURN]);
+    app.expect(&adding("checking"));
+}
+
 /// With the keyboard on a drop-down: takes the choice so many before its last.
 fn choose_before_the_last(app: &mut App, before: usize) {
     app.press(&[keysym::RETURN]);
@@ -205,6 +231,76 @@ fn named(desk: &Desk) -> Vec<String> {
     })
 }
 
+/// Tab until the keyboard is on `item`.
+fn tab_to(app: &mut App, item: &str) {
+    for _ in 0..40 {
+        app.press(&[keysym::TAB]);
+        let moved = app.expect("focus moved item=");
+        if moved.contains(&format!("item={item} ")) {
+            return;
+        }
+    }
+    panic!("Tab never reaches {item}");
+}
+
+/// The account's name, and what is noted about the copy in Sent.
+fn account_now(desk: &Desk) -> (String, SentCopies) {
+    let mail = desk.folder.join("data").join("my-mail");
+    desk.runtime.block_on(async move {
+        let store = Store::open(mail).await.unwrap();
+        let account = store.accounts().await.unwrap().remove(0);
+        let copies = store.sent_copies(account.id).await.unwrap();
+        store.close().await.unwrap();
+        (account.display_name.as_str().to_owned(), copies)
+    })
+}
+
+/// The account's own page (DESIGN §3.35): its name, the copy in Sent, and the folders that nobody looked at.
+#[test]
+fn the_page_of_a_mail_server_changes_the_account() {
+    let Some(desk) = Desk::new() else {
+        return;
+    };
+    let servers = servers(&desk);
+    let mut app = desk.app();
+    enter_servers(&mut app, &servers, PASSWORD);
+    app.press(&[keysym::RETURN]);
+    trust_both(&mut app);
+    app.expect_each(&[
+        "the account's card is over with_account=true",
+        "focus moved item=roleFolder0 ",
+    ]);
+    // Closed without an answer: the page asks for one.
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    app.press(&[keysym::CONTROL, u32::from(b',')]);
+    app.focus("settingsNavigation");
+    app.press(&[keysym::HOME]);
+    tab_to(&mut app, "accountList");
+    app.press(&[keysym::RETURN]);
+    app.focus("menuSignInAgain");
+    app.press(&[keysym::DOWN]);
+    app.focus("menuSettings");
+    app.press(&[keysym::RETURN]);
+    app.focus("settingsBack");
+    tab_to(&mut app, "noticeButton");
+    let (_, before) = account_now(&desk);
+    assert_eq!(before, SentCopies::default(), "nothing was sent yet");
+    tab_to(&mut app, "fieldInput");
+    replace(&mut app, "club");
+    app.press(&[keysym::RETURN]);
+    desk.wait_until("the name is kept", |desk| account_now(desk).0 == "club");
+    tab_to(&mut app, "check-sent-copy");
+    app.press(&[keysym::SPACE]);
+    desk.wait_until("the choice is kept", |desk| {
+        account_now(desk).1.chosen.is_some()
+    });
+    app.press(&[keysym::ESCAPE]);
+    app.focus("messageList");
+    app.quit();
+    assert_eq!(servers.imap.state().violations, [] as [String; 0]);
+}
+
 #[test]
 fn an_account_at_a_mail_server_is_added_by_hand() {
     let Some(desk) = Desk::new() else {
@@ -213,11 +309,9 @@ fn an_account_at_a_mail_server_is_added_by_hand() {
     let servers = servers(&desk);
     let mut app = desk.app();
     enter_servers(&mut app, &servers, "wrong");
-    // Return in a field adds the account. The certificates of both are compared on one card.
+    // Return in a field adds the account.
     app.press(&[keysym::RETURN]);
-    app.expect(&adding("trust-program"));
-    app.focus("button-trust");
-    app.press(&[keysym::RETURN]);
+    trust_both(&mut app);
     app.expect(&adding("wrong-password"));
     assert_eq!(
         desk.rows(),
@@ -245,19 +339,27 @@ fn an_account_at_a_mail_server_is_added_by_hand() {
         "nothing was sent: {told:?}"
     );
 
-    // The two are the last before "Make a new one".
+    // "Letters" and "Scrap" are the last before "Make a new one: Sent". For junk a new one is made.
     choose_before_the_last(&mut app, 2);
     for role in 1..4 {
         next(&mut app, &format!("roleFolder{role}"));
     }
-    choose_before_the_last(&mut app, 1);
+    choose_before_the_last(&mut app, 0);
     next(&mut app, "roleFolder4");
     next(&mut app, "looksRight");
     app.press(&[keysym::RETURN]);
     app.focus("messageList");
     desk.wait_until("the folders are named", |desk| {
-        named(desk) == ["Letters", "Drafts", "Trash", "Scrap", "Archive"]
+        named(desk) == ["Letters", "Drafts", "Trash", "Junk", "Archive"]
     });
+    desk.wait_until("the server has the new one", |_| {
+        servers.imap.state().folders.contains_key("Junk")
+    });
+    assert_eq!(
+        named(&desk),
+        ["Letters", "Drafts", "Trash", "Junk", "Archive"],
+        "it is the same one there"
+    );
     assert_eq!(desk.rows(), [("ann@fastmail.com".to_owned(), false)]);
     app.drain();
     let broken: Vec<_> = app

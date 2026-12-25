@@ -449,6 +449,101 @@ TestCase {
         compare(host.times.calls[host.times.calls.length - 1], "putBack")
     }
 
+    // --- Getting narrow and wide while something is open (§3.44) ---
+
+    function resize(host: var, width: int) {
+        host.width = width
+        waitForRendering(host)
+        wait(20)
+    }
+
+    // A time that is only looked at is neither taken nor put back by a width.
+    function test_the_page_of_the_times_stays_in_every_width() {
+        const host = make(500)
+        const page = part(host, "formFindPage"), use = part(host, "formUseTime")
+        mouseClick(part(host, "formFind"))
+        keyClick(Qt.Key_Down)
+        const at = testCase.Window.window.activeFocusItem
+        host.times.calls = []
+        for (const width of [1040, 500, 1040]) {
+            resize(host, width)
+            verify(page.visible && use.visible && testCase.Window.window.activeFocusItem === at, width)
+            compare(part(host, "formBody").visible, width === 1040)
+            compare(host.times.calls, [])
+            compare(host.times.timeText, "11:00–12:00")
+        }
+        keyClick(Qt.Key_Escape)
+        compare(host.times.calls, ["putBack"])
+        verify(page.visible && !use.visible && at.activeFocus)
+        // Sent as it is read there: what was only looked at isn't meant.
+        resize(host, 500)
+        resize(host, 1040)
+        host.view.find()
+        host.times.calls = []
+        host.view.send()
+        compare(host.times.calls, ["putBack"])
+        verify(!use.visible)
+    }
+
+    function test_the_times_beside_the_form_become_a_page_data(): var {
+        return [{ tag: "nothing chosen", chosen: false }, { tag: "another time", chosen: true }]
+    }
+    function test_the_times_beside_the_form_become_a_page(data: var) {
+        const host = make(1040)
+        const grid = part(host, "freeGrid"), use = part(host, "formUseTime")
+        grid.forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 500)
+        verify(part(host, "formFindPage").visible && !part(host, "formBody").visible && grid.activeFocus && use.visible)
+        if (data.chosen)
+            keyClick(Qt.Key_Down)
+        resize(host, 1040)
+        verify(grid.activeFocus && part(host, "formBody").visible)
+        compare(use.visible, data.chosen)
+        if (data.chosen) {
+            mouseClick(use)
+            compare(host.times.calls[host.times.calls.length - 1], "use 11:15–12:15")
+        }
+        // From the form there is no page.
+        part(host, "formTitle").forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 500)
+        verify(!part(host, "formFindPage").visible && part(host, "formTitle").activeFocus)
+    }
+
+    function test_what_is_open_over_the_form_stays_in_every_width_data(): var {
+        return [{ tag: "menu", button: "formReminder" }, { tag: "days", button: "formDay", panel: "formDayPanel" },
+                { tag: "zones", button: "formZone", panel: "formZonePanel" }]
+    }
+    function test_what_is_open_over_the_form_stays_in_every_width(data: var) {
+        const host = make(1040)
+        const button = part(host, data.button)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        const popup = data.panel ? part(host.view, data.panel) : button.menu
+        tryVerify(() => popup.opened)
+        const at = testCase.Window.window.activeFocusItem
+        for (const width of [500, 1040, 500]) {
+            resize(host, width)
+            verify(popup.engaged && testCase.Window.window.activeFocusItem === at, width)
+            verify(part(host, "formBody").visible)
+        }
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !popup.visible && button.activeFocus)
+    }
+
+    // The button that opens the page is not there beside the times.
+    function test_the_keyboard_goes_on_from_what_a_width_hides() {
+        const host = make(500)
+        part(host, "formFind").forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 1040)
+        verify(testCase.Window.window.activeFocusItem.visible)
+        part(host, "formFindPage")
+        host.width = 500
+        host.view.find()
+        part(host, "formFindBack").forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 1040)
+        verify(testCase.Window.window.activeFocusItem.visible && part(host, "formFindPage").activeFocus)
+    }
+
     function test_nothing_leaves_a_narrow_form_data(): var {
         return [{ tag: "500", width: 500, scale: 1 }, { tag: "500 at 150 %", width: 500, scale: 1.5 }, { tag: "1040 at 150 %", width: 1040, scale: 1.5 }]
     }

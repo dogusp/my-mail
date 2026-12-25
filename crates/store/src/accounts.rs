@@ -818,6 +818,7 @@ mod tests {
         for table in [
             "account_servers",
             "account_dav_servers",
+            "account_dav_declined",
             "account_capabilities",
             "account_permissions",
             "confirmed_folders",

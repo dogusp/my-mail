@@ -14,6 +14,12 @@ Item {
     property bool narrow: false
 
     // What other parts of the calendar show.
+    // The days can go on; the agenda's are the coming ones where the core knows no others.
+    property bool goes: true
+    // There is a second time zone to choose, and a week to set.
+    property bool hasZones: true
+    property bool hasSettings: true
+
     signal dateRequested(Item button, bool byKeyboard)
     signal zoneRequested(Item button, bool byKeyboard)
     signal settingsRequested()
@@ -22,9 +28,20 @@ Item {
     readonly property list<string> names: ["Day", "Work week", "Week", "Month", "Agenda"]
     readonly property int viewIndex: Math.max(0, views.indexOf(calendar.view))
     readonly property real leftWidth: today.width + earlier.width + later.width + Theme.space12 + Theme.space4
-    readonly property bool folded: narrow
+    // The views don't fit beside the title. `folded` follows it once it is known whether they have the keyboard.
+    readonly property bool folds: narrow
         || width < leftWidth + title.implicitWidth + week.shownWidth + group.lineWidth + more.width + 2 * Theme.space12
                    + 3 * Theme.space8
+    property bool folded: false
+    onFoldsChanged: fold()
+    Component.onCompleted: fold()
+    // The keyboard goes from the views to their button, and back.
+    function fold() {
+        const hadKeys = group.activeFocus || viewButton.activeFocus
+        folded = folds
+        if (hadKeys)
+            (folds ? viewButton : group).forceActiveFocus(Qt.OtherFocusReason)
+    }
 
     implicitHeight: Theme.viewBarHeight
 
@@ -59,6 +76,7 @@ Item {
         iconName: "chevron-left"
         text: "Earlier"
         shortcut: "Ctrl+Left"
+        enabled: bar.goes
         onClicked: bar.calendar.go(-1)
     }
     IconButton {
@@ -71,6 +89,7 @@ Item {
         iconName: "chevron-right"
         text: "Later"
         shortcut: "Ctrl+Right"
+        enabled: bar.goes
         onClicked: bar.calendar.go(1)
     }
 
@@ -127,12 +146,31 @@ Item {
         anchors.rightMargin: Theme.space4
         anchors.verticalCenter: parent.verticalCenter
         visible: bar.folded
-        iconName: "chevron-down"
-        text: bar.names[bar.viewIndex]
+        iconName: wordless ? "calendar" : "chevron-down"
+        // Its words give way to the title (§3.44), and are in the tooltip then.
+        readonly property bool wordless: bar.folded
+            && more.x - Theme.space4 - spelled.implicitWidth - later.x - later.width - Theme.space10 - Theme.space8
+               < Math.ceil(title.implicitWidth)
+
+        text: wordless ? "" : bar.names[bar.viewIndex]
         onClicked: viewMenu.openAt(viewButton, visualFocus)
 
-        Accessible.name: "View: " + text
+        Accessible.name: "View: " + bar.names[bar.viewIndex]
         Accessible.role: Accessible.ButtonMenu
+
+        ToolTip {
+            objectName: "calendarViewTip"
+            visible: viewButton.wordless && (viewButton.hovered || viewButton.visualFocus) && !viewMenu.visible
+            text: viewButton.Accessible.name
+        }
+    }
+    // As wide as the button with its words.
+    Button {
+        id: spelled
+
+        visible: false
+        iconName: "chevron-down"
+        text: bar.names[bar.viewIndex]
     }
     IconButton {
         id: more
@@ -214,23 +252,38 @@ Item {
             enabled: bar.calendar.canShrink
             onTriggered: bar.calendar.tallerHours(-1)
         }
-        MenuSeparator {}
+        MenuSeparator {
+            visible: bar.hasSettings || bar.hasZones
+            height: visible ? implicitHeight : 0
+        }
         MenuItem {
             objectName: "more-weeks"
             text: "Week numbers"
+            visible: bar.hasSettings
+            enabled: visible
+            height: visible ? implicitHeight : 0
             markable: true
-            marked: bar.calendar.weekNumbers
+            marked: bar.hasSettings && bar.calendar.weekNumbers
             onTriggered: bar.calendar.setWeekNumbers(!bar.calendar.weekNumbers)
         }
         MenuItem {
             objectName: "more-zone"
             text: "Second time zone…"
+            visible: bar.hasZones
+            enabled: visible
+            height: visible ? implicitHeight : 0
             onTriggered: bar.zoneRequested(more, moreMenu.openedFromKeyboard)
         }
-        MenuSeparator {}
+        MenuSeparator {
+            visible: bar.hasSettings
+            height: visible ? implicitHeight : 0
+        }
         MenuItem {
             objectName: "more-settings"
             text: "Calendar settings…"
+            visible: bar.hasSettings
+            enabled: visible
+            height: visible ? implicitHeight : 0
             onTriggered: bar.settingsRequested()
         }
     }

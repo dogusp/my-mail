@@ -25,6 +25,9 @@ pub(super) enum Step {
     UndoDiscard,
     /// The same, and my-mail is killed, or quits, when that is done and nobody has heard it.
     UndoUnheard(bool),
+    /// However long it takes, there is a draft of the mail; or its window is closed.
+    UntilKept,
+    UntilClosed,
     /// The mail is opened again: from this computer, from the list, or both at once.
     Open(u8),
     TakeBack,
@@ -79,6 +82,8 @@ pub(super) enum Step {
     SlowOutbox,
     /// The next conversation with an outgoing server ends at one of its steps before the whole message is there.
     Cut(u8),
+    /// The servers keep copies of what is sent, or not.
+    Keeps(u8),
     /// The disk takes one of the notes about a mail that goes through an outgoing server no more, until there is room.
     Full(u8),
     Room,
@@ -90,7 +95,7 @@ pub(super) enum End {
     Kill,
 }
 
-const MOMENTS: [Moment; 7] = [
+const MOMENTS: [Moment; 8] = [
     Moment::Write,
     Moment::Make,
     Moment::Send,
@@ -98,6 +103,7 @@ const MOMENTS: [Moment; 7] = [
     Moment::Files,
     Moment::Look,
     Moment::TakeOut,
+    Moment::Copy,
 ];
 
 fn moment() -> impl Strategy<Value = Moment> {
@@ -157,6 +163,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => moment().prop_map(Step::Slow),
         1 => Just(Step::SlowTokens),
         1 => any::<bool>().prop_map(Step::UndoTime),
+        2 => n().prop_map(Step::Keeps),
         1 => Just(Step::Quit),
         1 => Just(Step::Kill),
         9 => (0_u8..60).prop_map(Step::Run),
@@ -453,7 +460,10 @@ pub(super) fn story_here() -> impl Strategy<Value = Vec<Step>> {
 
 /// What went wrong once without a connection.
 pub(super) fn cases_here() -> Vec<Vec<Step>> {
-    use Step::{Attach, Discard, Kill, Quit, Run, Send, TakeBack, Type, UndoTime, UndoUnheard};
+    use Step::{
+        Attach, Discard, Kill, Quit, Run, Send, TakeBack, Type, UndoTime, UndoUnheard, UntilClosed,
+        UntilKept,
+    };
     vec![
         // It ends while Send can still be undone, and at the next start nothing has to be written down.
         vec![UndoTime(true), Type, Attach, Send, Run(60), Kill],
@@ -461,8 +471,22 @@ pub(super) fn cases_here() -> Vec<Vec<Step>> {
         // It ends before it hears that the mail is taken back.
         vec![Type, Attach, Send, Run(60), TakeBack, Kill],
         // It ends before it is heard that a mail is not thrown away after all.
-        vec![Type, Attach, Run(59), Discard, Run(200), UndoUnheard(true)],
-        vec![Type, Attach, Run(59), Discard, Run(200), UndoUnheard(false)],
+        vec![
+            Type,
+            Attach,
+            UntilKept,
+            Discard,
+            UntilClosed,
+            UndoUnheard(true),
+        ],
+        vec![
+            Type,
+            Attach,
+            UntilKept,
+            Discard,
+            UntilClosed,
+            UndoUnheard(false),
+        ],
     ]
 }
 

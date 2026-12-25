@@ -245,6 +245,7 @@ fn notes_value(notes: &Notes) -> QVariant {
         ("junk", QVariant::from(&notes.junk)),
         ("flag", text(&notes.flag)),
         ("snooze", text(&notes.snooze)),
+        ("labels", QVariant::from(&notes.labels)),
         (
             "categories",
             list(notes.categories.iter().map(|(name, colour)| {

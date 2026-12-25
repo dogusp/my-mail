@@ -15,10 +15,10 @@ use my_mail_auth::{
     IdentityPlatform, KeyEntry, RefreshToken, RetryPolicy, SystemError,
 };
 use my_mail_model::{
-    Account, AccountId, Capabilities, DavServers, Identity, IdentityKey, MailServers, NewAccount,
-    Permissions,
+    Account, AccountId, Capabilities, DavServers, DisplayName, Identity, IdentityKey, MailServers,
+    NewAccount, Permissions, SentCopy,
 };
-use my_mail_store::{NotOnServer, Store, StoreError};
+use my_mail_store::{DavDeclined, NotOnServer, SentCopies, Store, StoreError};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -848,6 +848,11 @@ pub(super) enum Call {
     SetDavServers,
     SetGranted,
     NotOnServer,
+    SetDavDeclined,
+    SentCopies,
+    ChooseSentCopy,
+    Rename,
+    NoteGuessed,
 }
 
 /// The real store, with failures where a test asks for them.
@@ -951,6 +956,7 @@ impl Records for FaultyRecords {
         &self,
         id: AccountId,
         mail: MailServers,
+        dav: DavServers,
         anyway: bool,
     ) -> Result<bool, StoreError> {
         self.anyway.lock().unwrap().push(anyway);
@@ -959,7 +965,7 @@ impl Records for FaultyRecords {
             let _ = gate.await;
         }
         self.check(Call::ChangeServers)?;
-        Records::change_servers(&self.store, id, mail, anyway).await
+        Records::change_servers(&self.store, id, mail, dav, anyway).await
     }
 
     async fn note_entry(&self, entry: Identity) -> Result<(), StoreError> {
@@ -1003,6 +1009,39 @@ impl Records for FaultyRecords {
 
     async fn capabilities(&self, id: AccountId) -> Result<Capabilities, StoreError> {
         self.store.capabilities(id).await
+    }
+
+    async fn dav_declined(&self, id: AccountId) -> Result<DavDeclined, StoreError> {
+        self.store.dav_declined(id).await
+    }
+
+    async fn set_dav_declined(&self, id: AccountId, wanted: DavDeclined) -> Result<(), StoreError> {
+        self.check(Call::SetDavDeclined)?;
+        self.store.set_dav_declined(id, wanted).await
+    }
+
+    async fn sent_copies(&self, id: AccountId) -> Result<SentCopies, StoreError> {
+        self.check(Call::SentCopies)?;
+        self.store.sent_copies(id).await
+    }
+
+    async fn choose_sent_copy(&self, id: AccountId, choice: SentCopy) -> Result<(), StoreError> {
+        self.check(Call::ChooseSentCopy)?;
+        self.store.choose_sent_copy(id, choice).await
+    }
+
+    async fn rename(&self, id: AccountId, name: DisplayName) -> Result<Account, StoreError> {
+        self.check(Call::Rename)?;
+        self.store.rename_account(id, name).await
+    }
+
+    async fn folders_are_guessed(&self, id: AccountId) -> Result<bool, StoreError> {
+        self.store.folders_are_guessed(id).await
+    }
+
+    async fn note_folders_guessed(&self, id: AccountId) -> Result<(), StoreError> {
+        self.check(Call::NoteGuessed)?;
+        self.store.note_folders_guessed(id).await
     }
 
     async fn not_on_server(&self, id: AccountId) -> Result<NotOnServer, StoreError> {

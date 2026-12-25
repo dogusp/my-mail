@@ -12,7 +12,7 @@ use my_mail_sync::Connectivity;
 use super::super::*;
 use super::office::Office;
 use super::stories::{End, Step};
-use super::support::{Act, Bench, Mail, Refusal};
+use super::support::{Act, Bench, Mail, PATIENCE, Refusal};
 use super::world::{Moment, World, Wrong};
 use crate::Event as CoreEvent;
 
@@ -1074,8 +1074,14 @@ impl<W: World> Desk<W> {
             Step::PastStore(act, is_discarded) => self.past_store(act, is_discarded).await,
             Step::SlowOutbox => self.bench.slow_outbox(2, LAST_MOMENT + LAST_MOMENT / 2),
             Step::Cut(at) => self.world.cut(at),
+            Step::Keeps(how) => self.world.keeps(how),
             Step::Full(what) => {
-                let all = [Refusal::Begin, Refusal::Mark, Refusal::Settle];
+                let all = [
+                    Refusal::Begin,
+                    Refusal::Mark,
+                    Refusal::Settle,
+                    Refusal::SetCopy,
+                ];
                 let what = all[usize::from(what) % all.len()];
                 if !self.refused.contains(&what) {
                     self.bench.refuse(what);
@@ -1083,9 +1089,29 @@ impl<W: World> Desk<W> {
                 }
             }
             Step::Room => self.allow_all(),
+            Step::UntilKept => {
+                let is_kept = |desk: &Self| {
+                    let letter = desk.last().map(|letter| &desk.letters[letter]);
+                    letter.is_some_and(|letter| letter.draft.is_some())
+                };
+                self.until("there is a draft", is_kept).await;
+            }
+            Step::UntilClosed => {
+                self.until("the window is closed", |desk| desk.window.is_none())
+                    .await;
+            }
             Step::Run(millis) => self.hear(Duration::from_millis(millis.into())).await,
         }
         self.hear(Duration::from_millis(1)).await;
+    }
+
+    /// Goes on until this is so.
+    async fn until(&mut self, what: &str, is_so: impl Fn(&Self) -> bool) {
+        let end = tokio::time::Instant::now() + PATIENCE;
+        while !is_so(self) {
+            assert!(tokio::time::Instant::now() < end, "never: {what}");
+            self.hear(Duration::from_millis(5)).await;
+        }
     }
 
     fn allow_all(&mut self) {
@@ -1700,7 +1726,17 @@ impl<W: World> Desk<W> {
         for (is_ours, mail) in &record.went {
             // Sent Items says what was sent.
             let now = self.world.copy_of(mail);
-            let now = now.expect("Sent has a copy of what was sent");
+            let Some(now) = now else {
+                // Of what nobody could know there is none, and the user had to say what became of it.
+                let was_unsure = self.letters.iter().any(|letter| {
+                    letters_of(&mail.html, "mine").contains(&letter.words[0])
+                        && letter
+                            .draft
+                            .is_some_and(|draft| self.unsure.contains(&draft))
+                });
+                assert!(*is_ours && was_unsure, "Sent has no copy of {mail:?}");
+                continue;
+            };
             assert!(
                 (&now.html, &now.to, files_of(&now)) == (&mail.html, &mail.to, files_of(mail))
                     || is_excused(&mail.id),

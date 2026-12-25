@@ -423,10 +423,13 @@ void lookAtMailView(QObject* view)
         if (view)
             QMetaObject::invokeMethod(view, "looked", Qt::QueuedConnection, Q_ARG(bool, drawn));
     };
+    // Without a window (the next message is shown already), or in one that is being closed, there is
+    // nothing to look at, and Qt would warn of it.
+    const auto* window = item->window();
+    const bool seen = window && window->isVisible();
     // A few pixels tell as much as all.
     const QSharedPointer<QQuickItemGrabResult> grab =
-        // Without a window (the next message is shown already) there is nothing to look at.
-        item->window() ? item->grabToImage(QSize(8, 8)) : QSharedPointer<QQuickItemGrabResult>();
+        seen ? item->grabToImage(QSize(8, 8)) : QSharedPointer<QQuickItemGrabResult>();
     if (!grab) {
         say(false);
         return;

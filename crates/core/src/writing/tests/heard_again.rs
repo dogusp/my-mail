@@ -221,6 +221,68 @@ async fn another_account_chosen_while_it_is_put_in_the_outbox_sends_it() {
     bench.stop().await;
 }
 
+/// The mail changes accounts at the very moment at which a save of it learns what the first account has. What the
+/// save still writes down is about the message that stays behind, which my-mail deletes itself.
+async fn a_save_that_ends_late(is_sending: bool) {
+    let mut bench = Bench::new().await;
+    let second = bench.second_account().await;
+    bench.mailboxes.send_modify(|all| all[1].1 = Tokens::of(2));
+    // It waits there until the save has ended, so that is what it goes by.
+    bench
+        .settings
+        .send_modify(|all| all.undo_send = UndoWindow::Seconds5);
+    let compose = bench.written("first").await;
+    bench.saved(compose).await;
+    bench.config.save_gate.hold();
+    bench.write(compose, "first and last");
+    bench.config.save_gate.is_reached().await;
+    if is_sending {
+        presses_send(&mut bench, compose, 1).await;
+    }
+    bench.send(WritingCommand::SetAccount {
+        compose,
+        account: second,
+    });
+    if is_sending {
+        bench.outbox_goes_on();
+    }
+    // Long enough for the mail to be in the other account, if nobody waited for the save.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bench.config.save_gate.open();
+    let draft = if is_sending {
+        let Closed::Sending(draft) = bench.closed(compose).await else {
+            panic!("it is not sent");
+        };
+        draft
+    } else {
+        bench.sends(compose).await
+    };
+    let became = bench
+        .notice(|told| !matches!(told, Notice::Sending { .. }))
+        .await;
+    assert_eq!(became, Notice::Sent { draft });
+    let sent = bench.graph.sent();
+    assert_eq!((sent.len(), sent[0].owner), (1, 2));
+    assert!(sent[0].html.contains("first and last"));
+    bench
+        .until("the first account's copy goes", async || {
+            bench.graph.drafts().is_empty()
+        })
+        .await;
+    bench.outbox_is_empty().await;
+    bench.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_account_chosen_while_a_save_ends_and_it_is_put_in_the_outbox_sends_it() {
+    a_save_that_ends_late(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_account_chosen_while_a_save_ends_sends_it() {
+    a_save_that_ends_late(false).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_that_is_added_while_it_is_put_in_the_outbox_goes_along() {
     let mut bench = Bench::new().await;

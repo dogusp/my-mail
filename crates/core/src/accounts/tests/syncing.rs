@@ -312,7 +312,10 @@ pub(super) async fn end(world: &mut World) -> AddingState {
             | Event::Accounts(_)
             | Event::Status(_)
             | Event::Keyring(_) => {}
-            Event::Adding(state) => return state,
+            Event::Adding(state) => {
+                world.saw(&state);
+                return state;
+            }
             other => panic!("expected a card, got {other:?}"),
         }
     }
@@ -350,7 +353,7 @@ async fn a_new_password_starts_the_mail_again() {
     assert_eq!(card.confirm, None);
 
     // A wrong one changes nothing, and the field is there again.
-    world.press(AddingCommand::SignIn(typed("not this one")));
+    world.type_password("not this one");
     let AddingState::Failed(failure) = end(&mut world).await else {
         panic!("expected a failure");
     };
@@ -361,7 +364,7 @@ async fn a_new_password_starts_the_mail_again() {
     assert!(matches!(world.state().await, AddingState::Password(_)));
 
     // The same password was typed for both servers once, so the new one is for both.
-    world.press(AddingCommand::SignIn(typed("new at the provider")));
+    world.type_password("new at the provider");
     let AddingState::Renewed {
         account: renewed, ..
     } = end(&mut world).await

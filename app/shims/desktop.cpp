@@ -85,11 +85,11 @@ void followScreenReader(rust::Fn<void(bool)> changed)
     QAccessible::installActivationObserver(&observer);
 }
 
-QSizeF windowRoom(QObject* object)
+QRectF windowRoom(QObject* object)
 {
     const auto* window = qobject_cast<QWindow*>(object);
     const QScreen* screen = window && window->screen() ? window->screen() : QGuiApplication::primaryScreen();
-    return screen ? QSizeF(screen->availableGeometry().size()) : QSizeF();
+    return screen ? QRectF(screen->availableGeometry()) : QRectF();
 }
 
 std::uint64_t raiseMainWindow(const QString& token, bool activate)

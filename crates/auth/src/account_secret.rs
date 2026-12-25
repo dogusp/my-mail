@@ -187,6 +187,12 @@ impl AccountSecret {
         }
     }
 
+    /// Whether this server of calendars or contacts has a password of its own, not the incoming server's.
+    #[must_use]
+    pub fn has_own_for(&self, server: &DavServer) -> bool {
+        matches!(self.dav.get(&dav_place(server)), Some(Some(_)))
+    }
+
     /// Notes what signs in at `server`: a password of its own, or `None` for the incoming server's. Servers that are neither this
     /// one nor among `servers` lose theirs.
     #[must_use]
@@ -608,6 +614,7 @@ mod tests {
         let before = of_password("old").with_dav(&DavServers::default(), &calendar, None);
         let renewed = of_password("new").with_the_rest_of(&before);
         assert_eq!(at(&again(&renewed), &calendar), Some("new"));
+        assert!(!renewed.has_own_for(&calendar));
         let elsewhere = MailServers::new(
             server("imap.example.net", 993),
             server("smtp.example.net", 465),

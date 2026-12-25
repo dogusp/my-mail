@@ -41,8 +41,13 @@ T.Button {
         }
     }
 
-    Keys.onReturnPressed: (event) => { control.animateClick(); event.accepted = true }
-    Keys.onEnterPressed: (event) => { control.animateClick(); event.accepted = true }
+    // While a key is held it presses once. A press that is still shown is not begun again: its click would wait for the last of them.
+    Keys.onReturnPressed: (event) => { if (!hold.repeats(event) && !control.down) control.animateClick(); event.accepted = true }
+    Keys.onEnterPressed: (event) => { if (!hold.repeats(event) && !control.down) control.animateClick(); event.accepted = true }
+    Keys.onSpacePressed: (event) => { event.accepted = hold.repeats(event) }
+    Keys.onReleased: (event) => { event.accepted = event.isAutoRepeat && event.key === Qt.Key_Space }
+
+    readonly property KeyHold hold: KeyHold {}
 
     Accessible.role: Accessible.Link
     Accessible.name: text

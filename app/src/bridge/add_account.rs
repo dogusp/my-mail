@@ -13,6 +13,7 @@ use my_mail_core::{
 use super::acting;
 use super::adding_card::{Boxed, Button, Choice, Fields, Form, Line, Step, Word};
 use super::adding_view::{AddingView, Effect, KINDS};
+use super::consent::Press;
 use super::desktop::ffi::copy_to_clipboard;
 use super::desktop::parent_window;
 use super::hub;
@@ -189,7 +190,7 @@ struct Face {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Buttons(Vec<Button>);
+pub(crate) struct Buttons(pub(crate) Vec<Button>);
 
 impl ToQt for Buttons {
     type Qt = QVariant;
@@ -556,7 +557,14 @@ impl qobject::AddAccount {
     }
 
     fn press(self: Pin<&mut Self>, action: &QString, password: &QString) {
-        self.with(|view| view.press(&action.to_string(), typed(password), parent_window()));
+        self.with(|view| {
+            view.press(
+                &action.to_string(),
+                typed(password),
+                parent_window(),
+                Press::now(),
+            )
+        });
     }
 
     fn use_servers(self: Pin<&mut Self>, incoming: &Values, outgoing: &Values, same: bool) {

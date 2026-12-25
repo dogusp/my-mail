@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use my_mail_discover::{Address, AddressProblem, Help, Problem, Server, Side, Trouble, split_host};
 use my_mail_model::{AccountId, Encryption};
-use my_mail_net::Host;
+use my_mail_net::{Fingerprint, Host};
 use my_mail_store::Losses;
 use secrecy::{ExposeSecret as _, SecretString};
 
@@ -123,11 +123,17 @@ pub enum AddingCommand {
     /// The servers as they were typed, with the passwords; "Add account".
     UseServers(Box<TypedServers>),
     /// "Add account" under a password. Where the card asks whether these are the user's servers, this is the yes.
-    SignIn(TypedPassword),
-    /// "Use host7.example.org".
-    UseOfferedName,
-    /// "Trust it": the certificate of a program on this computer.
-    TrustProgram,
+    SignIn {
+        /// The servers of the card it was typed on ([`PasswordCard::servers`], [`CheckFailure::servers`]). It goes to no others:
+        /// where they changed meanwhile, the card comes again.
+        servers: MailServerNames,
+        /// What was typed.
+        password: TypedPassword,
+    },
+    /// "Use host7.example.org": the name on the card. One that was not shown is not used.
+    UseOfferedName(Host),
+    /// "Trust it": the certificate of a program on this computer, by the fingerprint that was shown.
+    TrustProgram(Fingerprint),
     /// "Try again": with what was typed, or back at the field where the password was wrong.
     TryAgain,
     /// "Continue" once the keyring is open.
@@ -153,9 +159,9 @@ impl fmt::Debug for AddingCommand {
             Self::AskThunderbird => "AskThunderbird",
             Self::EnterServers => "EnterServers",
             Self::UseServers(_) => "UseServers",
-            Self::SignIn(_) => "SignIn",
-            Self::UseOfferedName => "UseOfferedName",
-            Self::TrustProgram => "TrustProgram",
+            Self::SignIn { .. } => "SignIn",
+            Self::UseOfferedName(_) => "UseOfferedName",
+            Self::TrustProgram(_) => "TrustProgram",
             Self::TryAgain => "TryAgain",
             Self::Continue => "Continue",
             Self::Cancel => "Cancel",
@@ -270,6 +276,15 @@ impl fmt::Debug for ServerName {
     }
 }
 
+/// The two servers a password is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailServerNames {
+    /// Incoming mail.
+    pub incoming: ServerName,
+    /// Outgoing mail.
+    pub outgoing: ServerName,
+}
+
 /// The card with a password field.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PasswordCard {
@@ -279,6 +294,8 @@ pub struct PasswordCard {
     pub renews: Option<AccountSummary>,
     /// Where the password goes: the provider's name, or the domain that is said to have the mail.
     pub place: String,
+    /// The same by the names of the servers.
+    pub servers: MailServerNames,
     /// A provider's own card: its title, its steps, its field.
     pub help: Option<&'static Help>,
     /// The provider's page about turning on access for mail apps, when it has to be turned on first.
@@ -376,6 +393,8 @@ impl fmt::Debug for ServerTrouble {
 /// Why the servers did not let the user in. Nothing was kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckFailure {
+    /// Which servers were asked.
+    pub servers: MailServerNames,
     /// What is wrong with incoming mail.
     pub incoming: Option<ServerTrouble>,
     /// What is wrong with outgoing mail.

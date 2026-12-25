@@ -24,13 +24,16 @@ FocusScope {
     required property var files
     required property var words
 
-    readonly property bool wide: width >= Theme.scaled(Theme.onePaneBelow)
+    readonly property bool wide: steps.firstShown && steps.secondShown
     readonly property bool roomy: body.width >= Theme.composeLabelsMinWidth
     readonly property bool fixed: form.held || form.ownPart
     readonly property real labelWidth: Theme.scaled(Theme.composeLabelWidth)
     readonly property real valueX: Theme.space16 + labelWidth + Theme.space8
-    // The page "When everybody can" lies over the form.
+    // Another time is being looked for on the page "When everybody can": it counts once it is used. The page stays what it is when the
+    // window gets wide and has the times beside the form.
     property bool finding: false
+    // Only the width opened the page, with this time chosen.
+    property string foundWith
     readonly property var inputMethod: Qt.inputMethod
 
     function focusStart() {
@@ -41,6 +44,8 @@ FocusScope {
     function settle() {
         if (Window.active)
             inputMethod.commit()
+        // The form goes as it is read there.
+        dropFinding()
         for (const field of [peopleField, optionalField]) {
             if (field.input.text.length > 0)
                 field.commit()
@@ -52,17 +57,58 @@ FocusScope {
         form.send()
     }
     function find() {
+        startFinding("")
+        steps.open(findButton, Qt.TabFocusReason)
+    }
+    function startFinding(chosen: string) {
+        if (finding)
+            return
         freeTimes.begin()
+        foundWith = chosen
         finding = true
-        page.focusTimes(Qt.TabFocusReason)
+    }
+    function dropFinding() {
+        if (!finding)
+            return
+        freeTimes.putBack()
+        finding = false
     }
     function leaveFinding(use: bool) {
-        if (use)
+        if (!use)
+            dropFinding()
+        else if (finding)
             freeTimes.use()
-        else
-            freeTimes.putBack()
         finding = false
-        findButton.forceActiveFocus(Qt.TabFocusReason)
+        if (!steps.back(Qt.TabFocusReason))
+            times.focusTimes(Qt.TabFocusReason)
+    }
+
+    // The form, and the times beside it or in its place (§3.44).
+    PaneSteps {
+        id: steps
+
+        narrow: view.width < Theme.scaled(Theme.onePaneBelow)
+        area: view
+        secondPart: page
+        onSecondEntered: (reason) => times.focusTimes(reason)
+        onFirstEntered: (reason) => findButton.forceActiveFocus(reason)
+        onOpenedChanged: {
+            if (opened)
+                view.startFinding(view.freeTimes.chosenText)
+            else if (!narrow && view.finding && view.foundWith === view.freeTimes.chosenText)
+                view.dropFinding()
+        }
+    }
+    // What had the keyboard is not there in this width: the button of the times and the times themselves.
+    onWideChanged: Qt.callLater(view.keepFocus)
+    function keepFocus() {
+        const item = Window.activeFocusItem
+        if (!activeFocus || (item.visible && item !== view && item !== page))
+            return
+        if (steps.secondShown)
+            times.focusTimes(Qt.OtherFocusReason)
+        else
+            title.forceActiveFocus(Qt.OtherFocusReason)
     }
 
     // What has to be put right gets the keyboard.
@@ -136,6 +182,7 @@ FocusScope {
         id: actionBar
 
         objectName: "formBar"
+        visible: steps.firstShown
         width: parent.width
         height: implicitHeight
         form: view.form
@@ -151,9 +198,10 @@ FocusScope {
         id: body
 
         objectName: "formBody"
+        visible: steps.firstShown
         anchors.top: actionBar.bottom
         anchors.bottom: tray.top
-        width: parent.width - (view.wide ? panel.width : 0)
+        width: parent.width - (view.wide ? page.width : 0)
         contentWidth: width
         // The text takes what is left and never less than some lines of it; then the form scrolls as a whole.
         contentHeight: rows.height + formatBar.height + writing.height
@@ -692,6 +740,7 @@ FocusScope {
         id: tray
 
         objectName: "formFiles"
+        visible: steps.firstShown && files.count > 0
         width: body.width
         anchors.bottom: parent.bottom
         files: view.files
@@ -701,43 +750,22 @@ FocusScope {
     }
 
     // --- When everybody can ---
-    EventFreeTimes {
-        id: panel
-
-        objectName: "formFreeTimes"
-        visible: view.wide
-        anchors.top: actionBar.bottom
-        anchors.bottom: parent.bottom
-        anchors.right: parent.right
-        width: Theme.scaled(Theme.freeTimesWidth)
-        times: view.freeTimes
-        enabled: !view.fixed
-
-        Rectangle {
-            width: Theme.borderWidth
-            height: parent.height
-            color: Theme.border
-        }
-    }
-
     FocusScope {
         id: page
 
-        function focusTimes(reason: int) {
-            pageTimes.focusTimes(reason)
-        }
-
         objectName: "formFindPage"
-        anchors.fill: parent
-        visible: view.finding && !view.wide
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        width: view.wide ? Theme.scaled(Theme.freeTimesWidth) : parent.width
+        height: parent.height - (view.wide ? actionBar.height : 0)
+        visible: steps.secondShown
 
-        Keys.onEscapePressed: view.leaveFinding(false)
-
-        // The form behind it hears nothing.
-        MouseArea {
-            anchors.fill: parent
-            hoverEnabled: true
+        Keys.onEscapePressed: (event) => {
+            event.accepted = view.finding
+            if (view.finding)
+                view.leaveFinding(false)
         }
+
         Rectangle {
             anchors.fill: parent
             color: Theme.pane
@@ -745,8 +773,9 @@ FocusScope {
         Item {
             id: pageBar
 
+            visible: !view.wide
             width: parent.width
-            height: Theme.toolbarHeight
+            height: visible ? Theme.toolbarHeight : 0
 
             IconButton {
                 id: back
@@ -785,21 +814,23 @@ FocusScope {
             }
         }
         EventFreeTimes {
-            id: pageTimes
+            id: times
 
-            objectName: "formPageTimes"
+            objectName: "formFreeTimes"
             anchors.top: pageBar.bottom
             anchors.bottom: pageFoot.top
             width: parent.width
-            titled: false
+            titled: view.wide
             times: view.freeTimes
+            enabled: !view.fixed
         }
         Item {
             id: pageFoot
 
+            visible: view.finding
             anchors.bottom: parent.bottom
             width: parent.width
-            height: Theme.control + 2 * Theme.space10
+            height: visible ? Theme.control + 2 * Theme.space10 : 0
 
             Line {}
             Button {
@@ -824,6 +855,12 @@ FocusScope {
                 text: view.freeTimes.chosenText
                 elide: Text.ElideRight
             }
+        }
+        Rectangle {
+            visible: view.wide
+            width: Theme.borderWidth
+            height: parent.height
+            color: Theme.border
         }
     }
 
@@ -873,7 +910,7 @@ FocusScope {
 
     // As in the writing window, before a button or a field can take them; a panel or a menu that is open has the keys itself.
     component Key: Shortcut {
-        enabled: view.activeFocus && !view.form.held && !view.finding
+        enabled: view.activeFocus && !view.form.held && steps.firstShown
     }
     Key {
         sequences: ["Ctrl+Return", "Ctrl+Enter", "Alt+S"]

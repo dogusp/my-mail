@@ -695,10 +695,19 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     crate::calendars::SCHEMA,
     // 31: contacts: people and their groups, what waits to be written to them, and what is shown (`contacts/`).
     crate::contacts::SCHEMA,
+    // 32: what the pages of an account say: whether my-mail guessed which folder is which, and nobody has looked at it (`roles.rs`); whether a
+    // server of calendars or contacts has a password of its own, and whether the user wants none (`dav_servers.rs`).
+    "ALTER TABLE account_servers ADD COLUMN folders_guessed INTEGER NOT NULL DEFAULT 0 CHECK (folders_guessed IN (0, 1));
+    ALTER TABLE account_dav_servers ADD COLUMN own_sign_in INTEGER NOT NULL DEFAULT 0 CHECK (own_sign_in IN (0, 1));
+    CREATE TABLE account_dav_declined (
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        service    TEXT NOT NULL CHECK (service IN ('calendars', 'contacts')),
+        PRIMARY KEY (account_id, service)
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 31;
+pub const SCHEMA_VERSION: u32 = 32;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -947,9 +956,10 @@ pub(crate) mod tests {
     }
 
     /// Every table, in the order of the alphabet.
-    const TABLES: [&str; 110] = [
+    const TABLES: [&str; 111] = [
         "account_addresses",
         "account_capabilities",
+        "account_dav_declined",
         "account_dav_hosts",
         "account_dav_servers",
         "account_permissions",
@@ -1108,7 +1118,7 @@ pub(crate) mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    pub(crate) const ROWS: [&str; 31] = [
+    pub(crate) const ROWS: [&str; SCHEMA_VERSION as usize] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1190,11 +1200,14 @@ pub(crate) mod tests {
             "UPDATE drafts SET version = 2;",
             // Its columns belong to other providers' accounts (`migration_tests.rs`).
             "",
-            "INSERT INTO account_servers SELECT id, 'typed', 'imap.example.com', 993, 'tls', 'me', NULL, \
+            "INSERT INTO account_servers (account_id, origin, incoming_host, incoming_port, incoming_encryption, \
+                incoming_login, incoming_pinned, outgoing_host, outgoing_port, outgoing_encryption, outgoing_login, outgoing_pinned) \
+                SELECT id, 'typed', 'imap.example.com', 993, 'tls', 'me', NULL, \
                 'smtp.example.com', 587, 'start_tls', 'me', zeroblob(32) FROM accounts;
              INSERT INTO account_capabilities SELECT id, 'folder', 0, 0, 0, 'none', 0, 1, 'parcel', 'ours', 0, 1, 0, \
                 0, 0 FROM accounts;
-             INSERT INTO account_dav_servers SELECT id, 'calendars', 'https://dav.example.com/', 'me', 'dns', 1 \
+             INSERT INTO account_dav_servers (account_id, service, address, login, origin, only_public) \
+                SELECT id, 'calendars', 'https://dav.example.com/', 'me', 'dns', 1 \
                 FROM accounts;
              INSERT INTO account_dav_hosts SELECT account_id, service, 'cal.example.com', 443 FROM account_dav_servers;
              INSERT INTO account_permissions SELECT id, 'openid' FROM accounts;
@@ -1284,6 +1297,9 @@ pub(crate) mod tests {
                 SELECT i.id, 0, c.id FROM item_changes AS i JOIN contacts AS c ON c.account_id = i.account_id \
                 WHERE i.kind = 'contact';
              INSERT INTO contact_index (rowid, name) SELECT id, 'lena' FROM contacts;",
+            "UPDATE account_servers SET folders_guessed = 1;
+             UPDATE account_dav_servers SET own_sign_in = 1;
+             INSERT INTO account_dav_declined SELECT id, 'contacts' FROM accounts;",
     ];
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.
@@ -1462,7 +1478,7 @@ pub(crate) mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 94);
+        assert_eq!(tables.len(), 95);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

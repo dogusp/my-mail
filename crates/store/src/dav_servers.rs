@@ -41,13 +41,21 @@ fn others(
 }
 
 fn server(db: Db<'_>, account: &str, service: &str) -> Result<Option<DavServer>, StoreError> {
-    let found: Option<(String, String, String, bool)> = db.first(
-        "SELECT address, login, origin, only_public FROM account_dav_servers \
+    let found: Option<(String, String, String, bool, bool)> = db.first(
+        "SELECT address, login, origin, only_public, own_sign_in FROM account_dav_servers \
          WHERE account_id = ?1 AND service = ?2",
         [account, service],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
-    let Some((address, login, origin, only_public)) = found else {
+    let Some((address, login, origin, only_public, own_password)) = found else {
         return Ok(None);
     };
     let origin = DavOrigin::from_name(&origin).ok_or_else(|| db.invalid(TABLE, "origin"))?;
@@ -57,6 +65,7 @@ fn server(db: Db<'_>, account: &str, service: &str) -> Result<Option<DavServer>,
             _ => db.invalid(TABLE, "address"),
         })?
         .with_only_public(only_public)
+        .with_own_password(own_password)
         .with_others(others(db, account, service)?)
         .map(Some)
         .map_err(|_| db.invalid(HOSTS, "host"))
@@ -191,16 +200,18 @@ pub(crate) fn write(
         (CONTACTS, &servers.contacts),
     ] {
         let Some(server) = server else { continue };
+        decline(db, &id, service, false)?;
         db.run(
-            "INSERT INTO account_dav_servers (account_id, service, address, login, origin, only_public) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO account_dav_servers (account_id, service, address, login, origin, only_public, own_sign_in) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 id,
                 service,
                 server.address(),
                 server.login(),
                 server.origin().as_str(),
-                server.only_public()
+                server.only_public(),
+                server.own_password()
             ],
         )?;
         for (host, port) in server.others() {
@@ -219,7 +230,77 @@ pub(crate) fn write(
     Ok(moved)
 }
 
+/// Which of the two the user wants none of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DavDeclined {
+    /// The calendars.
+    pub calendars: bool,
+    /// The contacts.
+    pub contacts: bool,
+}
+
+fn decline(db: Db<'_>, account: &str, service: &str, declined: bool) -> Result<(), StoreError> {
+    let sql = if declined {
+        "INSERT INTO account_dav_declined (account_id, service) VALUES (?1, ?2) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM account_dav_declined WHERE account_id = ?1 AND service = ?2"
+    };
+    db.run(sql, [account, service])?;
+    Ok(())
+}
+
+pub(crate) fn declined(db: Db<'_>, account: AccountId) -> Result<DavDeclined, StoreError> {
+    let id = account.to_string();
+    let is_declined = |service: &str| {
+        db.exists(
+            "SELECT 1 FROM account_dav_declined WHERE account_id = ?1 AND service = ?2",
+            [&*id, service],
+        )
+    };
+    Ok(DavDeclined {
+        calendars: is_declined(CALENDARS)?,
+        contacts: is_declined(CONTACTS)?,
+    })
+}
+
+/// The user's word: none of these. One that has a server keeps it.
+fn set_declined(db: Db<'_>, account: AccountId, wanted: DavDeclined) -> Result<(), StoreError> {
+    let has = read(db, account)?;
+    let id = account.to_string();
+    decline(
+        db,
+        &id,
+        CALENDARS,
+        wanted.calendars && has.calendars.is_none(),
+    )?;
+    decline(db, &id, CONTACTS, wanted.contacts && has.contacts.is_none())
+}
+
 impl Store {
+    /// Whether the user wants no calendar or no contacts beside the mail of `account` ("You chose to have none here").
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn dav_declined(&self, account: AccountId) -> Result<DavDeclined, StoreError> {
+        self.call(move |connection, path| declined(Db::new(connection, path), account))
+            .await
+    }
+
+    /// Keeps which of them the user wants none of. Giving the account a server for one ends it for that one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::set_dav_servers`].
+    pub async fn set_dav_declined(
+        &self,
+        account: AccountId,
+        declined: DavDeclined,
+    ) -> Result<(), StoreError> {
+        self.durable_step(move |db| set_declined(db, account, declined))
+            .await
+    }
+
     /// Where the calendars and contacts of `account` are, when they have servers of their own. An account behind an API of
     /// Microsoft or Google has none here.
     ///
@@ -273,9 +354,45 @@ mod tests {
             ),
             contacts: Some(
                 dav("https://card.example.com/", "other", DavOrigin::MailServer)
-                    .with_only_public(true),
+                    .with_only_public(true)
+                    .with_own_password(true),
             ),
         }
+    }
+
+    #[test]
+    fn what_the_user_wants_none_of_is_kept_until_there_is_a_server() {
+        let connection = database();
+        let db = Db::new(&connection, path());
+        let account = mailbox(&connection, 1, "mail_server", "imap");
+        assert_eq!(declined(db, account).unwrap(), DavDeclined::default());
+        let neither = DavDeclined {
+            calendars: true,
+            contacts: true,
+        };
+        for _ in 0..2 {
+            set_declined(db, account, neither).unwrap();
+            assert_eq!(declined(db, account).unwrap(), neither);
+        }
+        let only_contacts = DavServers {
+            calendars: None,
+            ..both()
+        };
+        write(db, account, &only_contacts, false).unwrap();
+        let calendars = DavDeclined {
+            contacts: false,
+            ..neither
+        };
+        assert_eq!(declined(db, account).unwrap(), calendars);
+        // What is there can't be unwanted at the same time.
+        set_declined(db, account, neither).unwrap();
+        assert_eq!(declined(db, account).unwrap(), calendars);
+        set_declined(db, account, DavDeclined::default()).unwrap();
+        assert_eq!(declined(db, account).unwrap(), DavDeclined::default());
+        assert!(matches!(
+            set_declined(db, AccountId::random(), neither),
+            Err(StoreError::NotFound { .. })
+        ));
     }
 
     #[test]

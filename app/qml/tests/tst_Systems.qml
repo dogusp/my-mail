@@ -193,23 +193,59 @@ TestCase {
         compare(small.width, 700)
     }
 
+    // Qt adds the title bar's height above it, and leaves a large window at the screen's upper edge: it would begin beyond it.
+    function test_a_window_on_a_mac_has_its_place_from_us() {
+        Session.system = "macos"
+        Session.room = Qt.size(1024, 674)
+        const large = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(1280, 800), leastSize: Qt.size(500, 560) })
+        compare([large.x, large.y, large.width, large.height], [0, 24 + 28, 1024, 674 - 28])
+        compare([large.minimumWidth, large.minimumHeight], [500, 560])
+        const small = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(624, 474), leastSize: Qt.size(0, 0) })
+        compare([small.x, small.y, small.width, small.height], [200, 24 + 100 + 28, 624, 474 - 28])
+        Session.system = "linux"
+        verify(!createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(624, 474), leastSize: Qt.size(0, 0) }).placed)
+    }
+
     // A laptop's 1366 × 768 at 200 %: less room than the window may be made small elsewhere.
     function test_a_window_fits_a_screen_smaller_than_its_least_size() {
         for (const system of ["linux", "windows", "macos"]) {
             Session.system = system
             Session.room = Qt.size(683, 384)
             const window = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(1280, 800), leastSize: Qt.size(800, 560) })
-            compare([window.width, window.height], [683, 384], system)
-            compare([window.minimumWidth, window.minimumHeight], [683, 384], system)
+            // What Qt adds above it on a Mac is not there in these tests.
+            const added = system === "macos" ? 28 : 0
+            compare([window.width, window.height], [683, 384 - added], system)
+            compare([window.minimumWidth, window.minimumHeight], [683, 384 - added], system)
             Session.room = Qt.size(1024, 500)
             const low = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(1280, 800), leastSize: Qt.size(800, 560) })
-            compare([low.width, low.height], [1024, 500], system)
-            compare([low.minimumWidth, low.minimumHeight], [800, 500], system)
+            compare([low.width, low.height], [1024, 500 - added], system)
+            compare([low.minimumWidth, low.minimumHeight], [800, 500 - added], system)
             Session.room = Qt.size(1920, 1032)
             // Moved to a larger screen, it may no longer be made that small.
             compare(low.leastOn(1920, 1080), Qt.size(800, 560))
             compare(low.leastOn(0, 0), Qt.size(800, 560), "no screen is known")
         }
+    }
+
+    Component {
+        id: shownComponent
+
+        OwnWindow {
+            // Where it was when it began to show: only then is it made with that place.
+            property point shownAt: Qt.point(-1, -1)
+
+            firstSize: Qt.size(624, 474)
+            leastSize: Qt.size(0, 0)
+            visible: true
+            onVisibleChanged: shownAt = Qt.point(x, y)
+        }
+    }
+
+    function test_a_window_on_a_mac_has_its_place_before_it_shows() {
+        Session.system = "macos"
+        Session.room = Qt.size(1024, 674)
+        const window = createTemporaryObject(shownComponent, testCase)
+        compare(window.shownAt, Qt.point(200, 152))
     }
 
     Component {

@@ -880,7 +880,10 @@ async fn links_open_in_the_browser_or_are_given_back() {
     elsewhere["onlineMeeting"] = json!({"joinUrl": "https://meet.example.com/1"});
     elsewhere["webLink"] = json!("http://outlook.example.com/");
     let stand_up = event("Stand-up", "2026-12-22T09:30", "2026-12-22T10:00");
-    let mut bench = Bench::new(1, calendar(&[stand_up, elsewhere])).await;
+    // A service that is known, but not over https.
+    let mut plain = event("Plain", "2026-12-22T13:00", "2026-12-22T14:00");
+    plain["onlineMeeting"] = json!({"joinUrl": TEAMS.replace("https:", "http:")});
+    let mut bench = Bench::new(1, calendar(&[stand_up, elsewhere, plain])).await;
     bench.current().await;
     let join = |event| AgendaCommand::Join {
         event,
@@ -895,6 +898,7 @@ async fn links_open_in_the_browser_or_are_given_back() {
     // Neither has a link that may be opened.
     bench.send(join(bench.key("Elsewhere")));
     bench.send(browse(bench.key("Elsewhere")));
+    bench.send(join(bench.key("Plain")));
     bench.settle().await;
     let mut opened = std::mem::take(&mut *bench.desktop.opened.lock().unwrap());
     opened.sort();

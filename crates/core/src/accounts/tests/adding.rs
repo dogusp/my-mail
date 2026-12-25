@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use my_mail_discover::{AddressProblem, Discoverer, Limits, Outcome, Problem, TestNetwork};
 use my_mail_model::{AccountKind, Encryption, Identity, MailAccess, Origin};
-use my_mail_net::TlsClient;
+use my_mail_net::{Fingerprint, Host, TlsClient};
 use my_mail_store::StoreError;
 use my_mail_sync::Connectivity;
 use secrecy::ExposeSecret as _;
@@ -16,8 +16,9 @@ use super::support::{Bench, Call, Door, Op, Person, failed, unavailable};
 use crate::accounts::manager::{Input, adding::Step};
 use crate::accounts::tokens::{Davs, Google, Shared};
 use crate::accounts::{
-    AddingCommand, AddingState, CheckFailure, CheckStep, FieldProblems, LocalProblem, ParentWindow,
-    PasswordCard, ServerFields, SignInState, TypedPassword, TypedServers,
+    AddingCommand, AddingState, CheckFailure, CheckStep, FieldProblems, LocalProblem,
+    MailServerNames, ParentWindow, PasswordCard, ServerFields, ServerName, SignInState,
+    TypedPassword, TypedServers,
 };
 use crate::{Command, Event};
 
@@ -36,6 +37,19 @@ pub(super) struct World {
     pub(super) google: Option<Google>,
     /// Who has calendars and contacts, once a test has somebody.
     pub(super) dav: Option<Davs>,
+    /// The servers of the last card that had some: what is typed is for them.
+    shown: MailServerNames,
+}
+
+fn no_servers() -> MailServerNames {
+    let none = ServerName {
+        before: String::new(),
+        domain: String::new(),
+    };
+    MailServerNames {
+        incoming: none.clone(),
+        outgoing: none,
+    }
 }
 
 /// Every folder with its role.
@@ -67,6 +81,7 @@ impl World {
             smtp,
             google: None,
             dav: None,
+            shown: no_servers(),
         };
         world.connect(&world.bench).await;
         world
@@ -131,12 +146,27 @@ impl World {
     }
 
     pub(super) fn type_password(&self, password: &str) {
-        self.press(AddingCommand::SignIn(typed(password)));
+        self.press(AddingCommand::SignIn {
+            servers: self.shown.clone(),
+            password: typed(password),
+        });
+    }
+
+    /// The user reads the card.
+    pub(super) fn saw(&mut self, state: &AddingState) {
+        match state {
+            AddingState::Password(card) => self.shown = card.servers.clone(),
+            AddingState::Failed(failure) => self.shown = failure.servers.clone(),
+            _ => {}
+        }
     }
 
     pub(super) async fn state(&mut self) -> AddingState {
         match self.bench.next().await {
-            Event::Adding(state) => state,
+            Event::Adding(state) => {
+                self.saw(&state);
+                state
+            }
             other => panic!("expected a card, got {other:?}"),
         }
     }
@@ -643,6 +673,32 @@ async fn a_name_that_moves_into_the_network_is_not_followed() {
 }
 
 #[tokio::test]
+async fn a_password_goes_only_to_the_servers_of_its_card() {
+    let mut world = World::new().await;
+    let card = world.find().await;
+    let other = Host::new("mail.example.com").unwrap();
+    for servers in [
+        MailServerNames {
+            incoming: ServerName::of_host(&other),
+            ..card.servers.clone()
+        },
+        MailServerNames {
+            outgoing: ServerName::of_host(&other),
+            ..card.servers.clone()
+        },
+    ] {
+        world.press(AddingCommand::SignIn {
+            servers,
+            password: typed(PASSWORD),
+        });
+        assert_eq!(world.state().await, AddingState::Password(card.clone()));
+    }
+    assert_eq!(world.imap.sign_ins(), []);
+    world.type_password(PASSWORD);
+    world.added().await;
+}
+
+#[tokio::test]
 async fn the_name_the_server_proves_is_used_on_the_users_word() {
     let mut world = World::new().await;
     world
@@ -652,13 +708,19 @@ async fn the_name_the_server_proves_is_used_on_the_users_word() {
     world.find().await;
     world.type_password(PASSWORD);
     let failure = world.failed().await;
-    assert!(
-        matches!(&failure.incoming.unwrap().problem, Problem::OtherName { offer: Some(name), .. } if name.as_str() == HOST)
-    );
+    let Problem::OtherName {
+        offer: Some(name), ..
+    } = failure.incoming.unwrap().problem
+    else {
+        panic!("no other name");
+    };
+    assert_eq!(name.as_str(), HOST);
     assert!(failure.keeps_password);
     // Only the button that was offered does something.
-    world.press(AddingCommand::TrustProgram);
-    world.press(AddingCommand::UseOfferedName);
+    world.press(AddingCommand::TrustProgram(Fingerprint::of(b"other")));
+    let unseen = Host::new("other.example.net").unwrap();
+    world.press(AddingCommand::UseOfferedName(unseen));
+    world.press(AddingCommand::UseOfferedName(name));
     let (account, _) = world.added().await;
     assert_eq!(account.server.as_deref(), Some(HOST));
     let kept = world.bench.records.store.mail_servers(account.id).await;
@@ -683,12 +745,45 @@ async fn a_program_on_this_computer_is_trusted_by_its_fingerprint() {
         panic!("not a program");
     };
     assert_eq!(world.imap.sign_ins(), []);
-    world.press(AddingCommand::TrustProgram);
+    // Another certificate than the one that was compared is not trusted.
+    world.press(AddingCommand::TrustProgram(Fingerprint::of(b"other")));
+    world.press(AddingCommand::TrustProgram(fingerprint));
     let (account, _) = world.added().await;
     let kept = world.bench.records.store.mail_servers(account.id).await;
     let kept = kept.unwrap().unwrap();
     assert_eq!(kept.incoming().pinned(), Some(fingerprint.as_bytes()));
     assert_eq!(kept.outgoing().pinned(), Some(fingerprint.as_bytes()));
+}
+
+/// The card shows one fingerprint. The yes to it is none to the other server's certificate, which nobody has seen.
+#[tokio::test]
+async fn two_certificates_on_this_computer_are_two_questions() {
+    let mut world = World::with(|imap, smtp| {
+        imap.tls = Tls::First(Authority::new("One program").server(&["127.0.0.1"]));
+        smtp.tls = Tls::Later(Authority::new("Another").server(&["127.0.0.1"]));
+    })
+    .await;
+    by_hand(&mut world, ANN, servers("127.0.0.1")).await;
+    let failure = world.failed().await;
+    let of = |trouble: Option<crate::ServerTrouble>| match trouble.map(|one| one.problem) {
+        Some(Problem::LocalProgram { fingerprint }) => Some(fingerprint),
+        _ => None,
+    };
+    let (first, second) = (of(failure.incoming).unwrap(), of(failure.outgoing).unwrap());
+    assert_ne!(first, second);
+    world.press(AddingCommand::TrustProgram(first));
+    let failure = world.failed().await;
+    assert_eq!(
+        (of(failure.incoming), of(failure.outgoing)),
+        (None, Some(second))
+    );
+    assert_eq!(world.imap.sign_ins(), []);
+    world.press(AddingCommand::TrustProgram(second));
+    let (account, _) = world.added().await;
+    let kept = world.bench.records.store.mail_servers(account.id).await;
+    let kept = kept.unwrap().unwrap();
+    assert_eq!(kept.incoming().pinned(), Some(first.as_bytes()));
+    assert_eq!(kept.outgoing().pinned(), Some(second.as_bytes()));
 }
 
 #[tokio::test]
@@ -703,11 +798,10 @@ async fn a_certificate_is_not_asked_about_again_for_a_mistyped_password() {
     mistyped.password = typed("not this");
     by_hand(&mut world, ANN, mistyped).await;
     let failure = world.failed().await;
-    assert!(matches!(
-        failure.incoming.unwrap().problem,
-        Problem::LocalProgram { .. }
-    ));
-    world.press(AddingCommand::TrustProgram);
+    let Problem::LocalProgram { fingerprint } = failure.incoming.unwrap().problem else {
+        panic!("not a program");
+    };
+    world.press(AddingCommand::TrustProgram(fingerprint));
     let failure = world.failed().await;
     assert_eq!(failure.incoming.unwrap().problem, Problem::WrongPassword);
 
@@ -931,7 +1025,13 @@ async fn nothing_of_a_person_is_printed() {
     world.press(AddingCommand::EnterServers);
     let mut printed = format!(
         "{:?}",
-        Command::Adding(AddingCommand::SignIn(typed(PASSWORD)))
+        Command::Adding(AddingCommand::SignIn {
+            servers: MailServerNames {
+                incoming: ServerName::of_host(&Host::new(HOST).unwrap()),
+                outgoing: ServerName::of_host(&Host::new(HOST).unwrap()),
+            },
+            password: typed(PASSWORD),
+        })
     );
     write!(printed, "{:?}{:?}", servers(HOST), world.state().await).unwrap();
     write!(printed, "{:?}", world.state().await).unwrap();
@@ -944,4 +1044,62 @@ async fn nothing_of_a_person_is_printed() {
     for private in ["ann", "example", PASSWORD, "wrong"] {
         assert!(!printed.contains(private), "{private} in {printed}");
     }
+}
+
+/// The program has another certificate between the question and the answer.
+#[tokio::test]
+async fn a_certificate_changes_between_the_question_and_the_answer() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let old = Authority::new("One program").server(&["127.0.0.1"]);
+    let mut world = World::with(|imap, smtp| {
+        imap.tls = Tls::First(old.clone());
+        smtp.tls = Tls::Later(old);
+    })
+    .await;
+    let before = world.imap.clone();
+    let mut after = world.imap.clone();
+    after.tls = Tls::First(Authority::new("Somebody else").server(&["127.0.0.1"]));
+    let has_changed = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    world.internet.ports.insert(993, port);
+    let (flag, one, other) = (Arc::clone(&has_changed), before.clone(), after.clone());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let server = if flag.load(Ordering::SeqCst) {
+                &other
+            } else {
+                &one
+            };
+            tokio::spawn(server.clone().serve(stream));
+        }
+    });
+    world.renew().await;
+    by_hand(&mut world, ANN, servers("127.0.0.1")).await;
+    let Problem::LocalProgram { fingerprint: shown } =
+        world.failed().await.incoming.unwrap().problem
+    else {
+        panic!("not a program");
+    };
+    has_changed.store(true, Ordering::SeqCst);
+    world.press(AddingCommand::TrustProgram(shown));
+    let failure = world.failed().await;
+    assert!(failure.outgoing.is_none());
+    let Problem::CertificateChanged { fingerprint: new } = failure.incoming.unwrap().problem else {
+        panic!("the other certificate was taken");
+    };
+    assert_ne!(new, shown);
+    assert!(before.sign_ins().is_empty() && after.sign_ins().is_empty());
+    // The old yes once more counts for nothing.
+    world.press(AddingCommand::TrustProgram(shown));
+    world.press(AddingCommand::TrustProgram(new));
+    let (account, _) = world.added().await;
+    let kept = world.bench.records.store.mail_servers(account.id).await;
+    let kept = kept.unwrap().unwrap();
+    assert_eq!(kept.incoming().pinned(), Some(new.as_bytes()));
+    assert_eq!(kept.outgoing().pinned(), Some(shown.as_bytes()));
 }

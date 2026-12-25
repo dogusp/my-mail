@@ -3,6 +3,8 @@ import MyMail
 
 // An event in its own window (DESIGN §3.28): what it is at the left, the people and its settings at the right. It has `EventDetails`
 // and a question of its own, so nothing in it follows the calendar behind it.
+//
+// Nothing in the app opens it yet: it waits for the core's details of one event.
 CalendarWindow {
     id: window
 

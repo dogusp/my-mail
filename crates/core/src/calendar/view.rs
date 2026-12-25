@@ -13,6 +13,7 @@ use my_mail_model::{
 };
 
 use super::days::{Direction, View, Wall, WallTime, WorkHours};
+use super::drag::Overlapped;
 use super::keys::{Cursor, Press};
 use super::layout::{Grid, MonthGrid, Room};
 use super::look::Look;
@@ -398,8 +399,8 @@ pub struct Row {
     pub joins: bool,
     /// Nobody can say when it takes place after this day.
     pub is_first_only: bool,
-    /// What it overlaps with, as places in the rows, the earliest first.
-    pub overlaps: Vec<usize>,
+    /// What it overlaps with.
+    pub overlaps: Option<Overlapped>,
 }
 
 impl fmt::Debug for Row {
@@ -559,7 +560,7 @@ mod tests {
             has_people: false,
             joins: false,
             is_first_only: false,
-            overlaps: Vec::new(),
+            overlaps: None,
         };
         let shown = format!("{row:?}");
         assert!(!shown.contains("Ben"), "{shown}");

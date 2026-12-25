@@ -193,6 +193,16 @@ pub enum CopyState {
     Left,
 }
 
+impl CopyState {
+    /// Whether nobody knows of a copy but the one on this computer, which would be lost with its account.
+    pub(crate) const fn is_only_here(self) -> bool {
+        match self {
+            Self::Looking | Self::Putting | Self::Missing => true,
+            Self::None | Self::There | Self::Left => false,
+        }
+    }
+}
+
 words!(CopyState {
     None => "none",
     Looking => "looking",

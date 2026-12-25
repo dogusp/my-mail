@@ -2,13 +2,14 @@
 //! The cards themselves are written in [`super::adding_card`]. Plain Rust, tested without Qt.
 
 use my_mail_core::{
-    AccountId, AccountSummary, AddingCommand, AddingState, AddressProblem, Chosen, Command,
-    FieldProblems, FileChoice, LeftOut, ParentWindow, ServerTrouble, SignInState, Timestamp,
-    TypedPassword, TypedServers,
+    AccountId, AccountSummary, AddingCommand, AddingState, AddressProblem, CheckFailure, Chosen,
+    Command, FieldProblems, FileChoice, LeftOut, MailServerNames, ParentWindow, ServerProblem,
+    ServerTrouble, SignInState, Timestamp, TypedPassword, TypedServers,
 };
 
 use super::accounts_view::name_of;
 use super::adding_card::{self as cards, Around, Card, action};
+use super::consent::{Press, Standing};
 use super::sign_in_view::Start;
 
 /// The numbers of this object's file choosers; other objects have their own.
@@ -71,6 +72,12 @@ pub(crate) struct AddingView {
     leaving: u32,
     /// The choice on the card that has some.
     choice: usize,
+    /// Whose servers the card shows. What the user types or says yes to is for them alone.
+    servers: Option<MailServerNames>,
+    /// What was wrong with them.
+    failure: Option<Box<CheckFailure>>,
+    /// Since when the core's last question is there.
+    standing: Standing,
     /// The core goes back to the password field and on again: that field is not shown.
     resending: bool,
     /// What to say under the ports of incoming and outgoing mail, once the fields are there.
@@ -92,6 +99,9 @@ impl Default for AddingView {
             wants_fields: false,
             leaving: 0,
             choice: 0,
+            servers: None,
+            failure: None,
+            standing: Standing::begin(),
             resending: false,
             ports: [None, None],
             account: None,
@@ -300,12 +310,21 @@ impl AddingView {
         action: &str,
         password: TypedPassword,
         window: ParentWindow,
+        press: Press,
     ) -> Vec<Effect> {
         let has = |(known, _): &&(&str, String)| *known == action;
         let Some((action, _)) = self.card.buttons.iter().chain(&self.card.links).find(has) else {
             tracing::debug!("a button that is not on the card");
             return Vec::new();
         };
+        // A yes that can't be taken back is for what somebody has read.
+        let is_consent = matches!(
+            *action,
+            action::TRUST | action::USE_NAME | action::ASK_THUNDERBIRD | action::CHANGE_ANYWAY
+        );
+        if is_consent && !self.standing.takes(press) {
+            return Vec::new();
+        }
         let one = |command| vec![adding(command)];
         match *action {
             action::CANCEL => self.cancel(),
@@ -316,21 +335,34 @@ impl AddingView {
                 one(AddingCommand::TryAgain)
             }
             action::RESTART => self.restart(window),
-            action::SIGN_IN => one(AddingCommand::SignIn(password)),
+            action::SIGN_IN => self.servers.clone().map_or_else(Vec::new, |servers| {
+                one(AddingCommand::SignIn { servers, password })
+            }),
             action::SIGN_IN_AGAIN => {
-                if password.is_empty() {
+                let Some(servers) = self.servers.clone().filter(|_| !password.is_empty()) else {
                     return Vec::new();
-                }
+                };
                 self.resending = true;
                 vec![
                     adding(AddingCommand::TryAgain),
-                    adding(AddingCommand::SignIn(password)),
+                    adding(AddingCommand::SignIn { servers, password }),
                 ]
             }
             action::ENTER_SERVERS => one(AddingCommand::EnterServers),
             action::ASK_THUNDERBIRD => one(AddingCommand::AskThunderbird),
-            action::USE_NAME => one(AddingCommand::UseOfferedName),
-            action::TRUST => one(AddingCommand::TrustProgram),
+            action::USE_NAME => match self.problem() {
+                Some(ServerProblem::OtherName {
+                    offer: Some(name), ..
+                }) => one(AddingCommand::UseOfferedName(name.clone())),
+                _ => Vec::new(),
+            },
+            action::TRUST => match self.problem() {
+                Some(
+                    ServerProblem::LocalProgram { fingerprint }
+                    | ServerProblem::CertificateChanged { fingerprint },
+                ) => one(AddingCommand::TrustProgram(*fingerprint)),
+                _ => Vec::new(),
+            },
             action::APP_PASSWORD => one(AddingCommand::UseAppPassword),
             action::OWN_CLIENT => one(AddingCommand::UseOwnClient),
             action::CHOOSE_FILE => self.choose_file(window),
@@ -369,6 +401,12 @@ impl AddingView {
             // The view gives these what stands in more than one field.
             _ => Vec::new(),
         }
+    }
+
+    /// The one the card is about.
+    fn problem(&self) -> Option<&ServerProblem> {
+        let (trouble, _) = cards::first(self.failure.as_deref()?)?;
+        Some(&trouble.problem)
     }
 
     /// "Open" beside a step.
@@ -480,6 +518,7 @@ impl AddingView {
             }
             return Vec::new();
         }
+        self.standing = Standing::begin();
         let before = self.card.clone();
         let mut effects = Vec::new();
         match state {
@@ -498,7 +537,9 @@ impl AddingView {
             AddingState::BadServers { incoming, outgoing } => {
                 self.mark(*incoming, *outgoing);
             }
-            AddingState::Password(_) if self.resending => {}
+            // Another card than the one that is on screen is shown: what was typed was not for those servers.
+            AddingState::Password(card)
+                if self.resending && self.servers.as_ref() == Some(&card.servers) => {}
             AddingState::Added {
                 account,
                 asks_folders,
@@ -549,6 +590,7 @@ impl AddingView {
     ) {
         self.resending = false;
         match state {
+            AddingState::Password(card) => self.servers = Some(card.servers.clone()),
             AddingState::Checking { place, .. } => {
                 match self.card.state {
                     "by-hand" => self.around.from_form = true,
@@ -560,6 +602,8 @@ impl AddingView {
                 self.around.forget_refusal();
             }
             AddingState::Failed(failure) => {
+                self.servers = Some(failure.servers.clone());
+                self.failure = Some(failure.clone());
                 let is_refused = |trouble: &Option<ServerTrouble>| {
                     trouble
                         .as_ref()

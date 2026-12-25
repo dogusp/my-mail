@@ -25,6 +25,7 @@ Dialog {
     required property var signIn
     property var adding: AddAccount
     property var accountPage: AccountPage
+    property var beside: BesideCard
     // The other sections' objects. The core lists a section only once it has its object.
     property var preferences: null
     property var senders: null
@@ -34,6 +35,7 @@ Dialog {
     property var shortcuts: null
     property var about: null
     // `CalendarSettings`, and `CalendarZones` for the second time zone.
+    // Neither is connected yet: they wait for the core to keep these settings, and until then the section isn't listed.
     property var calendar: null
     property var calendarZones: null
     property var licences: null
@@ -44,8 +46,29 @@ Dialog {
         openSubPage("account", fromKeyboard)
     }
 
+    // The page of an account from outside Settings (a toast): it opens at the page.
+    property string pendingPage
+
+    function showAccountPage(accountId: string) {
+        const index = settings.sections.indexOf("Accounts")
+        if (index < 0)
+            return
+        showSection(index)
+        pendingPage = accountId
+        if (opened)
+            showPendingPage()
+    }
+
+    function showPendingPage() {
+        const accountId = pendingPage
+        pendingPage = ""
+        if (accountId.length > 0)
+            openAccount(accountId, keyboardFocus)
+    }
+
     function leaveAccount() {
         const reason = leaveReason()
+        ;(page as SettingsAccount)?.leaving()
         subPage = ""
         accountPage.close()
         accountsPage?.listControl.forceActiveFocus(reason)
@@ -174,6 +197,7 @@ Dialog {
 
     readonly property alias navigation: navControl
     readonly property alias signInDialog: signInPopup
+    readonly property alias besideDialog: besidePopup
     readonly property AccountsPage accountsPage: accountsLoader.item as AccountsPage
     readonly property SettingsWriting writingPage: writingLoader.item as SettingsWriting
 
@@ -254,8 +278,10 @@ Dialog {
     onOpened: {
         Qt.callLater(dialog.showPendingAccount)
         Qt.callLater(dialog.showPendingSetting)
+        Qt.callLater(dialog.showPendingPage)
     }
     onClosed: {
+        (page as SettingsAccount)?.leaving()
         subPage = ""
         accountPage.close()
         steps.reset()
@@ -466,7 +492,12 @@ Dialog {
         SettingsAccount {
             account: dialog.accountPage
             onBackRequested: dialog.leaveAccount()
-            onCardRequested: (action, title) => dialog.cardTitle = title
+            onCardRequested: (action, title) => {
+                if (action === "calendar" || action === "contacts")
+                    besidePopup.title = title
+                else
+                    dialog.cardTitle = title
+            }
         }
     }
 
@@ -558,6 +589,13 @@ Dialog {
         onClosed: {
             dialog.showPendingAccount()
         }
+    }
+
+    // The calendar and the contacts beside a mail server, from their rows (DESIGN §3.35).
+    BesideDialog {
+        id: besidePopup
+
+        beside: dialog.beside
     }
 
     component NavigationItem: Rectangle {

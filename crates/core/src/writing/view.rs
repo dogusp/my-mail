@@ -287,6 +287,11 @@ pub enum WritingCommand {
         /// The message.
         draft: DraftId,
     },
+    /// Puts the copy of a mail that was sent into Sent once more ([`OutboxState::CopyMissing`]).
+    CopyAgain {
+        /// The message.
+        draft: DraftId,
+    },
     /// Send it without its files: all of them while they are uploaded ([`OutboxState::Files`]); after a failure
     /// the ones [`OutboxState::Failed`] names, or all of them when it names none. They are taken off the draft at
     /// the server first; when that cannot be done nothing is sent and it fails. [`Notice::TooLate`] when it is on
@@ -391,6 +396,7 @@ impl WritingCommand {
             Self::Look { .. } => "Look",
             Self::SendAgain { .. } => "SendAgain",
             Self::WasSent { .. } => "WasSent",
+            Self::CopyAgain { .. } => "CopyAgain",
             Self::SendWithoutFiles { .. } => "SendWithoutFiles",
             Self::DeleteUnsent { .. } => "DeleteUnsent",
             Self::DiscardDraft { .. } => "DiscardDraft",
@@ -606,6 +612,8 @@ pub enum OutboxTask {
     WasSent,
     /// [`WritingCommand::SendAgain`].
     SendAgain,
+    /// [`WritingCommand::CopyAgain`].
+    CopyAgain,
     /// [`WritingCommand::SendWithoutFiles`].
     SendWithoutFiles,
     /// [`WritingCommand::Look`].
@@ -1029,7 +1037,15 @@ impl OutboxMessage {
                 | OutboxState::SignIn
                 | OutboxState::AlreadySent
                 | OutboxState::DeletedElsewhere
+                | OutboxState::CopyMissing
         )
+    }
+
+    /// Whether it needs the user as a mail that could not be sent. One that lacks only its copy in Sent was sent, and must not be
+    /// announced as if it was not.
+    #[must_use]
+    pub const fn is_unsent(&self) -> bool {
+        self.needs_you() && !matches!(self.state, OutboxState::CopyMissing)
     }
 }
 
@@ -1096,6 +1112,9 @@ pub enum OutboxState {
     /// [`WritingCommand::SendAgain`] sends it all the same, [`WritingCommand::TakeBack`] and
     /// [`WritingCommand::DeleteUnsent`] are the other two ways.
     DeletedElsewhere,
+    /// It was sent, but the server did not take the copy for Sent: the only one is here. Needs the user:
+    /// [`WritingCommand::CopyAgain`] tries it again, and [`WritingCommand::DeleteUnsent`] deletes it.
+    CopyMissing,
 }
 
 /// Something to say in a toast. Those of a `draft` replace what was said of it before.

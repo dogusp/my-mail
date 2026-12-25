@@ -20,6 +20,7 @@ pub(super) fn look(stage: &Stage, row: &str, found: &mut Findings) {
     stage.hands.come_to_the_front();
     names_and_roles(stage, row, found);
     menu_bar(stage, found);
+    title_area(stage, found);
     window_buttons(stage, found);
     icon_and_windows(stage, found);
 }
@@ -166,6 +167,53 @@ fn menu_bar(stage: &Stage, found: &mut Findings) {
             format!("View > {now} is chosen, then it is {next}"),
         );
     }
+}
+
+/// Nothing of the system's is drawn over our title area: beside the folder button, the ground is the same as below the system's
+/// title bar, which ends at 32 at the latest.
+fn title_area(stage: &Stage, found: &mut Findings) {
+    let (Some(window), Some(button)) = (
+        window(stage).and_then(|window| place(&window)),
+        folder_button(stage),
+    ) else {
+        found.check(false, "there is a window with a folder button");
+        return;
+    };
+    let picture = stage.folder.join("title-area.bmp");
+    let part = format!(
+        "{},{},8,42",
+        button.x + button.width + 8.0,
+        window.y.round()
+    );
+    let taken = Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "bmp", "-R", &part])
+        .arg(&picture)
+        .status();
+    let bytes = std::fs::read(&picture).unwrap_or_default();
+    let colours = [6, 14, 38].map(|row| pixel(&bytes, (1, 2), (row, 42)));
+    found.check(
+        colours[0].is_some() && colours.iter().all(|colour| *colour == colours[2]),
+        format!("the title area has one ground ({taken:?}): {colours:?}"),
+    );
+}
+
+/// The colour in an uncompressed BMP at this part of its width and height.
+fn pixel(bmp: &[u8], right: (u32, u32), down: (u32, u32)) -> Option<[u8; 3]> {
+    let number = |at: usize| Some(i32::from_le_bytes(bmp.get(at..at + 4)?.try_into().ok()?));
+    if bmp.get(..2)? != b"BM" {
+        return None;
+    }
+    let (start, width, height) = (number(10)?, number(18)?, number(22)?);
+    let bytes = usize::from(u16::from_le_bytes(bmp.get(28..30)?.try_into().ok()?)) / 8;
+    let place = |(part, of): (u32, u32), whole: i32| (whole.unsigned_abs() * part / of) as usize;
+    let (column, mut row) = (place(right, width), place(down, height));
+    // From the lowest line up, unless the height is negative.
+    if height > 0 {
+        row = usize::try_from(height).ok()?.checked_sub(row + 1)?;
+    }
+    let line = (usize::try_from(width).ok()? * bytes).next_multiple_of(4);
+    let at = usize::try_from(start).ok()? + row * line + column * bytes;
+    bmp.get(at..at + 3)?.try_into().ok()
 }
 
 fn window(stage: &Stage) -> Option<Element> {

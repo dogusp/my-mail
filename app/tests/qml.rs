@@ -92,7 +92,8 @@ fn test_import_tree() -> PathBuf {
 
 /// The core's objects besides `Session` that Main.qml takes as `MyMail` singletons; the tests
 /// register their stand-ins (`qml/tests/mock/singletons/`) under the same names.
-const STAND_IN_SINGLETONS: [&str; 40] = [
+const STAND_IN_SINGLETONS: [&str; 44] = [
+    "BesideCard",
     "AddAccount",
     "AccountPage",
     "FolderRoles",
@@ -131,6 +132,9 @@ const STAND_IN_SINGLETONS: [&str; 40] = [
     "MainView",
     "Agenda",
     "AgendaDetails",
+    "CalendarView",
+    "CalendarDay",
+    "CalendarDate",
     "NextMeeting",
     "Notifications",
 ];
@@ -504,6 +508,9 @@ fn stand_in_members(source: &str, helpers: &[&str]) -> BTreeSet<Member> {
             });
         } else if let Some(rest) = line.strip_prefix("signal ") {
             let (name, parameters) = rest.split_once('(').unwrap_or((rest, ")"));
+            if helpers.contains(&name.trim()) {
+                continue;
+            }
             members.insert(Member {
                 kind: "Signal",
                 name: name.trim().to_owned(),
@@ -612,7 +619,7 @@ fn the_stand_ins_match_the_real_objects() {
         .expect("the built module has plugin.qmltypes");
     // What each stand-in adds for the tests, and what its base type brings (a ListModel has
     // `count`).
-    let cases: [(&str, &[&str], &[Member]); 13] = [
+    let cases: [(&str, &[&str], &[Member]); 14] = [
         (
             "AddAccount",
             &[
@@ -632,7 +639,12 @@ fn the_stand_ins_match_the_real_objects() {
             ],
             &[],
         ),
-        ("AccountPage", &["calls", "record"], &[]),
+        ("AccountPage", &["calls", "record", "row", "guess"], &[]),
+        (
+            "BesideCard",
+            &["calls", "record", "show", "blank", "sentence"],
+            &[],
+        ),
         ("FolderRoles", &["calls", "record"], &[]),
         (
             "Editor",
@@ -1149,6 +1161,110 @@ const DAILY: [(&str, &[&str], &str, &str); 6] = [
     ),
 ];
 
+/// The parts of §9.14, as in [`WRITING`]. The stand-ins do what the core will answer for as well: the views are tested with it, and the
+/// application's have no way to it (`CalendarScreen.editable`).
+const CALENDAR: [(&str, &[&str], &str, &str); 3] = [
+    (
+        "CalendarView",
+        &[
+            // The tests' own.
+            "calls",
+            "record",
+            "signInBar",
+            "seriesBars",
+            "choose",
+            "chooseFree",
+            "clock",
+            "item",
+            "block",
+            "bar",
+            "makeDays",
+            "makeHours",
+            "say",
+            "page",
+            "place",
+            "lift",
+            "putDown",
+            "heldRow",
+            "heldEnd",
+            "grabbedAt",
+            "fillWorkWeek",
+            "fillDay",
+            "fillMonth",
+            "fillNothing",
+            "fillLoading",
+            "fillCrowd",
+            "fillClocksForward",
+            // Still to come from the core.
+            "weekNumbers",
+            "setWeekNumbers",
+            "dragging",
+            "dragDayText",
+            "dragTimeText",
+            "editRow",
+            "editText",
+            "editProblem",
+            "menu",
+            "lookRequested",
+            "targetRequested",
+            "quickRequested",
+            "openWindow",
+            "typeTitle",
+            "rename",
+            "acceptTitle",
+            "cancelTitle",
+            "deleteChosen",
+            "moveToCalendar",
+            "openMenu",
+            "runMenu",
+            "grab",
+            "dragTo",
+            "drop",
+            "putBack",
+            "dropOnCalendar",
+            "nudge",
+        ],
+        "",
+        "",
+    ),
+    (
+        "CalendarDay",
+        &["calls", "record", "choose", "fill"],
+        "",
+        "",
+    ),
+    ("CalendarDate", &["calls", "record"], "", ""),
+];
+
+#[test]
+fn the_calendar_s_contract_is_kept() {
+    let read = |path: &str| fs::read_to_string(app_dir().join(path)).expect("the file exists");
+    let architecture = read("../docs/ARCHITECTURE.md");
+    let section = architecture
+        .split("\n### 9.14 ")
+        .nth(1)
+        .and_then(|tail| tail.split("\n##").next());
+    let section = section.expect("ARCHITECTURE has §9.14");
+    let mut piece = required_properties(&read("qml/Views/CalendarPiece.qml"));
+    piece.remove("index");
+    let place = &required_properties(&read("qml/Views/CalendarPlace.qml")) | &piece;
+    let (_, day) = contract_of(section, "CalendarDay");
+    assert_eq!(
+        day, piece,
+        "the list of a day: §9.14 (left), the view (right)"
+    );
+    let (_, view) = contract_of(section, "CalendarView");
+    // Nothing draws the key: it tells the pieces of an event from those of others.
+    let drawn: BTreeSet<String> = place
+        .iter()
+        .cloned()
+        .chain(["eventKey".to_owned()])
+        .collect();
+    assert_eq!(view, drawn, "the pieces: §9.14 (left), the views (right)");
+    assert_eq!(view, bridge_roles("src/bridge/calendar.rs"));
+    check_contract("9.14", &CALENDAR);
+}
+
 #[test]
 fn the_daily_contract_is_kept() {
     check_contract("9.10", &DAILY);
@@ -1263,7 +1379,9 @@ fn check_contract(number: &str, parts: &[(&str, &[&str], &str, &str)]) {
             "{name}: §{number} (left), the stand-in (right)"
         );
         if view.is_empty() {
-            assert!(roles.is_empty(), "{name} has no rows");
+            // The pieces of the calendar are drawn by two views, which its own test puts together.
+            let is_checked = matches!(*name, "CalendarView" | "CalendarDay");
+            assert!(roles.is_empty() || is_checked, "{name} has no rows");
             continue;
         }
         let source = read(format!("qml/{view}"));

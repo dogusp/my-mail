@@ -160,12 +160,22 @@ impl Keyboard {
         let presses = keys.iter().map(|key| (*key, 1_u32));
         let releases = keys.iter().rev().map(|key| (*key, 0_u32));
         for (key, state) in presses.chain(releases) {
-            let mut body = code(key).to_ne_bytes().to_vec();
-            body.extend(state.to_ne_bytes());
-            // org_kde_kwin_fake_input.keyboard_key.
-            self.ask(INPUT, 10, &body);
+            self.key(key, state);
         }
         std::thread::sleep(Duration::from_millis(150));
+    }
+
+    fn key(&mut self, key: u32, state: u32) {
+        let mut body = code(key).to_ne_bytes().to_vec();
+        body.extend(state.to_ne_bytes());
+        // org_kde_kwin_fake_input.keyboard_key.
+        self.ask(INPUT, 10, &body);
+    }
+
+    pub(crate) fn hold(&mut self, key: u32, long: Duration) {
+        self.key(key, 1);
+        std::thread::sleep(long);
+        self.key(key, 0);
     }
 }
 

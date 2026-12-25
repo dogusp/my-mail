@@ -248,7 +248,7 @@ TestCase {
     // What was done with its message stays over it when another window is in front.
     function test_what_was_done_stays_with_its_message() {
         const h = make()
-        const nothing = { junk: false, flag: "", snooze: "", categories: [] }
+        const nothing = { labels: false, junk: false, flag: "", snooze: "", categories: [] }
         h.actions.notes = Object.assign({}, nothing, { flag: "Flagged for Friday" })
         const first = shown(h.open("a", "text"))
         compare(first.pane.notes.flag, "Flagged for Friday")

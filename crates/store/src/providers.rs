@@ -16,7 +16,7 @@ use my_mail_model::{
 use rusqlite::{Row, params};
 
 use crate::db::Db;
-use crate::{MovedServers, Store, StoreError, dav_servers, entries, mailbox, roles};
+use crate::{MovedServers, Store, StoreError, dav_servers, entries, mailbox, roles, sent_copies};
 
 /// Migration 19.
 ///
@@ -257,10 +257,16 @@ pub(crate) fn write_servers(
         )?;
     }
     db.run(
-        "INSERT OR REPLACE INTO account_servers (account_id, origin, incoming_host, incoming_port, \
+        "INSERT INTO account_servers (account_id, origin, incoming_host, incoming_port, \
          incoming_encryption, incoming_login, incoming_pinned, outgoing_host, outgoing_port, \
          outgoing_encryption, outgoing_login, outgoing_pinned) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         ON CONFLICT (account_id) DO UPDATE SET origin = excluded.origin, incoming_host = \
+         excluded.incoming_host, incoming_port = excluded.incoming_port, incoming_encryption = \
+         excluded.incoming_encryption, incoming_login = excluded.incoming_login, incoming_pinned = \
+         excluded.incoming_pinned, outgoing_host = excluded.outgoing_host, outgoing_port = \
+         excluded.outgoing_port, outgoing_encryption = excluded.outgoing_encryption, outgoing_login = \
+         excluded.outgoing_login, outgoing_pinned = excluded.outgoing_pinned",
         params![
             id,
             servers.origin().as_str(),
@@ -306,14 +312,21 @@ pub(crate) fn capabilities(db: Db<'_>, account: AccountId) -> Result<Capabilitie
             Ok((words, rest))
         },
     )?;
+    let known = sent_copies::sent_copies(db, account)?.who();
     let Some(([scope, tags, sending, sent_copy], rest)) = found else {
-        return Ok(Capabilities::of(access));
+        let usual = Capabilities::of(access);
+        return Ok(Capabilities {
+            sent_copy: known.unwrap_or(usual.sent_copy),
+            ..usual
+        });
     };
+    let sent_copy = value(&SENT_COPY, &sent_copy).ok_or_else(|| invalid("sent_copy"))?;
     Ok(Capabilities {
         sync_scope: value(&SCOPES, &scope).ok_or_else(|| invalid("sync_scope"))?,
         tags: value(&TAGS, &tags).ok_or_else(|| invalid("tags"))?,
         sending: value(&SENDING, &sending).ok_or_else(|| invalid("sending"))?,
-        sent_copy: value(&SENT_COPY, &sent_copy).ok_or_else(|| invalid("sent_copy"))?,
+        // What the mails showed, or the user chose, comes before what the server announced, which is nothing.
+        sent_copy: known.unwrap_or(sent_copy),
         ..rest
     })
 }
@@ -385,12 +398,14 @@ pub(crate) fn change_servers(
 ) -> Result<MovedServers, StoreError> {
     let before = identity_of(db, account)?;
     // Servers that cannot be read are no reason to refuse new ones: this is how they are put right.
-    let same_mailbox = match servers(db, account) {
-        Ok(Some(old)) => {
-            let (old, new) = (old.incoming(), mail.incoming());
-            old.host() == new.host() && old.login() == new.login()
+    let (same_mailbox, same_servers) = match servers(db, account) {
+        Ok(Some(before)) => {
+            let (old, new) = (before.incoming(), mail.incoming());
+            let is_same = old.host() == new.host() && old.login() == new.login();
+            let goes_out_alike = before.outgoing().host() == mail.outgoing().host();
+            (is_same, is_same && goes_out_alike)
         }
-        Ok(None) | Err(StoreError::InvalidRow { .. }) => false,
+        Ok(None) | Err(StoreError::InvalidRow { .. }) => (false, false),
         Err(error) => return Err(error),
     };
     write_servers(db, account, mail)?;
@@ -408,6 +423,10 @@ pub(crate) fn change_servers(
     } else {
         !same_mailbox
     };
+    if is_other || !same_servers {
+        // Another server may keep copies where the old one kept none. What the user chose goes with it: it was about that one.
+        sent_copies::forget(db, account)?;
+    }
     if is_other {
         let also = dav_servers::losses(db, account, dav)?;
         mailbox::leave(db, account, &also, anyway)?;
@@ -865,13 +884,43 @@ pub(crate) mod tests {
             .set_servers(account, first.clone(), DavServers::default(), false)
             .await
             .unwrap();
+        store.note_folders_guessed(account).await.unwrap();
+        store
+            .note_sent_copy(account, SentCopy::Server)
+            .await
+            .unwrap();
+        // The same servers once more, by another way: what was learned stays.
+        let origin =
+            |origin| MailServers::new(first.incoming().clone(), first.outgoing().clone(), origin);
+        store
+            .set_servers(account, origin(Origin::Typed), DavServers::default(), false)
+            .await
+            .unwrap();
+        let learned = async || {
+            let copies = store.sent_copies(account).await.unwrap();
+            (
+                store.folders_are_guessed(account).await.unwrap(),
+                copies.seen,
+            )
+        };
+        assert_eq!(learned().await, (true, Some(SentCopy::Server)));
+        store
+            .set_servers(account, first.clone(), DavServers::default(), false)
+            .await
+            .unwrap();
         let more = Capabilities {
             push: true,
             delete_forever: true,
             ..Capabilities::IMAP
         };
         store.set_capabilities(account, more).await.unwrap();
-        assert_eq!(store.capabilities(account).await.unwrap(), more);
+        assert_eq!(
+            store.capabilities(account).await.unwrap(),
+            Capabilities {
+                sent_copy: SentCopy::Server,
+                ..more
+            }
+        );
         assert_eq!(store.mail_servers(account).await.unwrap(), Some(first));
         store
             .set_servers(
@@ -886,6 +935,7 @@ pub(crate) mod tests {
             store.capabilities(account).await.unwrap(),
             Capabilities::IMAP
         );
+        assert_eq!(learned().await, (false, None));
         // Both go with the account.
         store.set_capabilities(account, more).await.unwrap();
         store

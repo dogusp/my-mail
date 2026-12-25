@@ -52,6 +52,8 @@ pub(crate) fn write(
         }
     }
     db.run("DELETE FROM confirmed_folders WHERE account_id = ?1", [&id])?;
+    // Somebody has looked, whatever came of it.
+    set_guessed(db, account, false)?;
     // First nobody has any of these roles, so that two folders can change places.
     for (role, folder) in confirmed.iter() {
         db.run(
@@ -132,7 +134,50 @@ pub(crate) fn drop_gone(db: Db<'_>, account: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Whether the server of `account` doesn't say which folder is which, and nobody has looked at my-mail's guesses.
+pub(crate) fn are_guessed(db: Db<'_>, account: AccountId) -> Result<bool, StoreError> {
+    db.exists(
+        "SELECT 1 FROM account_servers WHERE account_id = ?1 AND folders_guessed = 1",
+        [account.to_string()],
+    )
+}
+
+fn set_guessed(db: Db<'_>, account: AccountId, guessed: bool) -> Result<bool, StoreError> {
+    let changed = db.run(
+        "UPDATE account_servers SET folders_guessed = ?2 WHERE account_id = ?1",
+        params![account.to_string(), guessed],
+    )?;
+    Ok(changed > 0)
+}
+
 impl Store {
+    /// Whether my-mail guessed which folder of `account` is which, as its server doesn't say, and nobody has looked at it yet.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn folders_are_guessed(&self, account: AccountId) -> Result<bool, StoreError> {
+        self.call(move |connection, path| are_guessed(Db::new(connection, path), account))
+            .await
+    }
+
+    /// Notes that the server of `account` doesn't say which folder is which. [`Store::set_confirmed_folders`] ends it, whatever is
+    /// confirmed; so does another mailbox.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when there is no such account at a mail server, and the write errors of [`Store::add_account`].
+    pub async fn note_folders_guessed(&self, account: AccountId) -> Result<(), StoreError> {
+        self.durable_step(move |db| {
+            if set_guessed(db, account, true)? {
+                Ok(())
+            } else {
+                Err(StoreError::NotFound { id: account })
+            }
+        })
+        .await
+    }
+
     /// The folders of `account` the user confirmed.
     ///
     /// # Errors
@@ -411,5 +456,39 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn guesses_are_guesses_until_somebody_has_looked() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let (account, other) = store
+            .call(|connection, path| {
+                let imap = |number| {
+                    crate::providers::tests::mailbox(connection, number, "mail_server", "imap")
+                };
+                let (account, other) = (imap(1), imap(2));
+                let servers =
+                    crate::providers::tests::some_servers("me", my_mail_model::Origin::Dns);
+                providers::write_servers(Db::new(connection, path), account, &servers)?;
+                Ok((account, other))
+            })
+            .await
+            .unwrap();
+        assert!(!store.folders_are_guessed(account).await.unwrap());
+        store.note_folders_guessed(account).await.unwrap();
+        assert!(store.folders_are_guessed(account).await.unwrap());
+        assert!(!store.folders_are_guessed(other).await.unwrap());
+        // "Looks right", also when no folder has any of the roles.
+        store
+            .set_confirmed_folders(account, ConfirmedFolders::default())
+            .await
+            .unwrap();
+        assert!(!store.folders_are_guessed(account).await.unwrap());
+        // One without servers has nobody who could say.
+        assert!(matches!(
+            store.note_folders_guessed(other).await,
+            Err(StoreError::NotFound { id }) if id == other
+        ));
     }
 }

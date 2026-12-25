@@ -8,6 +8,7 @@ use cxx_qt_lib::QString;
 use my_mail_core::{AgendaCommand, AgendaEvent, Command, Event, Timestamp};
 
 use super::agenda::qobject::Agenda;
+use super::calendar::qobject::CalendarView;
 use super::desktop::parent_window;
 use super::hub;
 use super::next_meeting_view::{CardView, Face};
@@ -159,6 +160,7 @@ impl qobject::NextMeeting {
     fn open(&self) {
         match self.view.event().cloned() {
             Some(event) => {
+                hub::calendar_view(CalendarView::show_agenda);
                 hub::agenda(move |agenda| agenda.open_at(&event));
                 hub::run_command("show-calendar");
             }
@@ -167,6 +169,7 @@ impl qobject::NextMeeting {
     }
 
     fn open_today(&self) {
+        hub::calendar_view(CalendarView::show_agenda);
         hub::agenda(Agenda::open_today);
         hub::run_command("show-calendar");
     }

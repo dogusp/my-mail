@@ -13,6 +13,7 @@
 //!
 //! - **the wall clock and the days of a view** ([`days`]);
 //! - **where everything stands** ([`layout`]): bars, columns, lines and what has no room, in minutes and places, never pixels;
+//! - **the days the clocks change** ([`clocks`]);
 //! - **dragging** ([`drag`]), with the pointer and with the keys;
 //! - **where the keys go** ([`keys`]) from one stop to the next;
 //! - **days and times in what is typed** ([`typed`]);
@@ -24,6 +25,7 @@
 mod allowed;
 mod chosen;
 pub(crate) mod clients;
+mod clocks;
 mod days;
 mod drag;
 mod engines;
@@ -54,10 +56,11 @@ use crate::mail::Mailbox;
 use crate::mail::clients::Clients;
 
 pub use allowed::{Allowed, Deletes, Edits, Facts, Moves, NotNow, Times, allowed};
+pub use clocks::ClockChange;
 pub use days::{Direction, Stretch, View, Wall, WallTime, WorkHours, WorkWeek, week_number};
 pub use drag::{
-    Nudge, Pull, Step, nudged, on_own_clock, overlapping, pulled, series_nudged, series_pulled,
-    series_time,
+    Nudge, Overlapped, Pull, Step, nudged, on_own_clock, overlapping, pulled, series_nudged,
+    series_pulled, series_time,
 };
 pub use keys::{
     Cursor, Hours, On, Press, Went, found, landed, pressed, pressed_in_month, stretched,

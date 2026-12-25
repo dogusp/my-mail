@@ -247,8 +247,10 @@ fn a_day_with_meetings_and_mail() {
     }
     assert_eq!(desktop.count(), 0, "a first load is no news");
 
-    // The agenda, at the present time; the first meeting and its details.
+    // The calendar opens at the work week; the agenda is its fifth view, at the present time: the first meeting and its details.
     app.press(&[keysym::CONTROL, u32::from(b'2')]);
+    app.focus("calendarHours");
+    app.press(&[keysym::CONTROL, keysym::ALT, u32::from(b'5')]);
     app.expect_each(&["focus moved item=agendaControl ", "agenda row revealed"]);
     app.press(&[keysym::DOWN]);
     app.expect_each(&[

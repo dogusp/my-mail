@@ -17,7 +17,7 @@ Window {
     readonly property int frameWidth: floating ? Theme.borderWidth : 0
     // The size it opens with; less where the screen has no room for it.
     required property size firstSize
-    readonly property size fittingSize: systemChrome.fitting(window, firstSize)
+    readonly property rect opening: systemChrome.opening(window, firstSize)
     // How small it may be made. Where the screen has not even that much room, at a high scaling, it may be as small as the
     // screen: else it would open larger, with its lower end out of reach.
     required property size leastSize
@@ -42,10 +42,11 @@ Window {
         systemChrome.placeMaximise(maximiseRect, scaling)
     }
 
-    width: fittingSize.width
-    height: fittingSize.height
+    width: opening.width
+    height: opening.height
     minimumWidth: fittingLeast.width
-    minimumHeight: fittingLeast.height
+    // Never more than it is made with, or Qt would make it larger at once.
+    minimumHeight: placed ? Math.min(fittingLeast.height, opening.height) : fittingLeast.height
     flags: !Session.ownTitleBar ? Qt.Window
          : Session.system === "macos" ? Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint
          : Session.system === "windows" ? Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint
@@ -61,6 +62,21 @@ Window {
     onVisibilityChanged: if (window.visible) systemChrome.dress(window, Session.ownTitleBar)
     onMaximiseRectChanged: placeMaximise()
     onScalingChanged: placeMaximise()
+
+    // Elsewhere a window's place is the desktop's to choose. A Mac has it from Qt, which would not count what it adds above the
+    // window: a large one would begin over the screen's upper edge.
+    readonly property bool placed: Session.ownTitleBar && Session.system === "macos"
+
+    Binding on x {
+        when: window.placed
+        value: window.opening.x
+        restoreMode: Binding.RestoreNone
+    }
+    Binding on y {
+        when: window.placed
+        value: window.opening.y
+        restoreMode: Binding.RestoreNone
+    }
 
     WindowChrome {
         id: systemChrome

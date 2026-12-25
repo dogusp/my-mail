@@ -57,7 +57,7 @@ use self::adding::Wants;
 use self::google::OwnClient;
 use super::adding::{AddingCommand, AddingState, LeftOut};
 use super::failure::{error_details, sign_in_failure};
-use super::page::{AccountPage, PageServers};
+use super::page::{AccountChange, AccountPage, PageServers};
 use super::permission::PermissionCommand;
 use super::portal::BrowserError;
 use super::ports::{Browser, Records, Vault};
@@ -660,6 +660,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         }
     }
 
+    /// Notes that nobody has looked yet at which folder is which. Without the note only the page's notice is missing.
+    async fn folders_guessed(&self, id: AccountId) {
+        if let Err(error) = self.records.note_folders_guessed(id).await {
+            tracing::warn!(%error, "that the folders were guessed could not be noted");
+        }
+    }
+
     /// Reads the list again from the database. A failure keeps the list as it was (the next
     /// change reads it again).
     async fn reload(&mut self) {
@@ -784,7 +791,12 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     Told::OldMailRefused(id) => self.old_mail_refused(id).await,
                     Told::Keyring(seen) => self.keyring_seen(seen),
                 },
-                Ok(()) = self.network.changed() => self.network_changed().await,
+                Ok(()) = self.network.changed() => {
+                    if *self.network.borrow() == Connectivity::Online {
+                        self.beside_online();
+                    }
+                    self.network_changed().await;
+                }
                 Some(_) = self.essential.join_next(), if !self.essential.is_empty() => {}
                 Some(_) = self.incidental.join_next(), if !self.incidental.is_empty() => {}
                 // Without a keyring only the user's press looks for one: opening one that has just been started can make it
@@ -972,7 +984,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Command::MoveAccount { account, position } => {
                 self.move_account(account, position).await;
             }
-            Command::ShowAccount { account } => self.show_account(account).await,
+            Command::ShowAccount { account } => self.show_account(account, None).await,
+            Command::ChangeAccount { account, change } => {
+                self.change_account(account, change).await;
+            }
             Command::DescribeRemoval { account } => self.describe_removal(account).await,
             Command::RemoveAccount { account } => self.remove(account).await,
             Command::UndoRemoveAccount { account } => self.undo_remove(account).await,
@@ -1491,6 +1506,9 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 let (asks_folders, left_out) = (signed_in.asks_folders(), signed_in.left_out());
                 let is_at_server = matches!(signed_in, Fresh::Mailbox(_));
                 self.install(account.id, signed_in).await;
+                if asks_folders {
+                    self.folders_guessed(account.id).await;
+                }
                 self.publish();
                 if is_at_server {
                     self.look_beside(account.id).await;
@@ -1515,7 +1533,11 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 signed_in,
                 is_other_mailbox,
             } => {
+                let asks_folders = is_other_mailbox && signed_in.asks_folders();
                 self.install(id, signed_in).await;
+                if asks_folders {
+                    self.folders_guessed(id).await;
+                }
                 self.publish();
                 self.mailbox_changed(id).await;
                 Some(self.ending(id, |account| Ending::ServersChanged {
@@ -1709,7 +1731,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
 
     /// What would be lost with an account, when nobody holds mails that are open.
     /// Looked up each time: what a mail server can do is learned while its mail is fetched.
-    async fn show_account(&self, id: AccountId) {
+    async fn show_account(&self, id: AccountId, not_saved: Option<String>) {
         if self.visible(id).is_none() {
             return;
         }
@@ -1718,6 +1740,9 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             let servers = self.records.mail_servers(id).await?;
             Ok(AccountPage {
                 can,
+                sent_copies: self.records.sent_copies(id).await?,
+                folders_guessed: self.records.folders_are_guessed(id).await?,
+                not_saved,
                 servers: servers.map(|servers| PageServers {
                     incoming: servers.incoming().host().to_owned(),
                     outgoing: servers.outgoing().host().to_owned(),
@@ -1732,6 +1757,38 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 error_details(&error)
             }),
         });
+    }
+
+    /// What the user changed on the account's page. It is told anew whatever came of it, so that it shows what there is.
+    async fn change_account(&mut self, id: AccountId, change: AccountChange) {
+        if self.visible(id).is_none() {
+            return;
+        }
+        let changed = match change {
+            AccountChange::Name(name) => self.rename(id, &DisplayName::new(&name)).await,
+            AccountChange::SentCopy(choice) => self.records.choose_sent_copy(id, choice).await,
+        };
+        let not_saved = changed.err().map(|error| {
+            tracing::warn!(%error, "a change on an account's page could not be written down");
+            error_details(&error)
+        });
+        self.show_account(id, not_saved).await;
+    }
+
+    async fn rename(&mut self, id: AccountId, name: &DisplayName) -> Result<(), StoreError> {
+        if self
+            .find(id)
+            .is_none_or(|account| account.display_name == *name)
+        {
+            return Ok(());
+        }
+        let renamed = self.records.rename(id, name.clone()).await?;
+        if let Some(account) = self.accounts.iter_mut().find(|one| one.id == id) {
+            account.display_name = renamed.display_name;
+        }
+        self.publish();
+        self.shared.accounts_renamed();
+        Ok(())
     }
 
     async fn describe_removal(&mut self, id: AccountId) {
@@ -2454,6 +2511,17 @@ async fn write_change<R: Records, V: Vault>(
     if let Some(before) = &before {
         mailbox.secret = mailbox.secret.with_the_rest_of(before);
     }
+    let mut dav = match records.dav_servers(id).await {
+        Ok(dav) => dav,
+        Err(error) => return Outcome::storage(&error),
+    };
+    // Those that had the mail's password keep the old one, as one of their own.
+    for server in [&mut dav.calendars, &mut dav.contacts] {
+        *server = server.take().map(|server| {
+            let is_own = mailbox.secret.has_own_for(&server);
+            server.with_own_password(is_own)
+        });
+    }
     let identity = mailbox.identity.clone();
     let mut secret = mailbox.secret.clone();
     let entered = if identity == *was {
@@ -2475,7 +2543,7 @@ async fn write_change<R: Records, V: Vault>(
         clear_after_change(records, shared, Ask::Nobody).await;
         return keyring_outcome(error, plan, Fresh::Mailbox(mailbox));
     }
-    let error = match records.change_servers(id, *servers, anyway).await {
+    let error = match records.change_servers(id, *servers, dav, anyway).await {
         Ok(is_other_mailbox) => {
             if matches!(entered, Entered::Own(_)) {
                 let settled = &mailbox.secret;

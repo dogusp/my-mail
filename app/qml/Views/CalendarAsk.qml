@@ -14,6 +14,8 @@ Item {
     property Item anchorItem: null
     property bool byKeyboard: true
     readonly property alias menu: which
+    // It waits for an answer.
+    readonly property bool engaged: which.engaged || asked.keeper.engaged
     readonly property alias dialog: asked
 
     function show() {

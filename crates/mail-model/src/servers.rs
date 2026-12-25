@@ -306,6 +306,7 @@ pub struct DavServer {
     login: String,
     origin: DavOrigin,
     only_public: bool,
+    own_password: bool,
     others: Vec<(String, NonZeroU16)>,
 }
 
@@ -329,6 +330,7 @@ impl DavServer {
             login: login.to_owned(),
             origin,
             only_public: origin.is_outside(),
+            own_password: false,
             others: Vec::new(),
         })
     }
@@ -338,6 +340,14 @@ impl DavServer {
     #[must_use]
     pub const fn with_only_public(mut self, only_public: bool) -> Self {
         self.only_public = only_public || self.origin.is_outside();
+        self
+    }
+
+    /// The same server, and whether a password of its own signs in there, not that of the mail. The password itself is in the
+    /// keyring; this is for the words about it.
+    #[must_use]
+    pub const fn with_own_password(mut self, own_password: bool) -> Self {
+        self.own_password = own_password;
         self
     }
 
@@ -385,6 +395,12 @@ impl DavServer {
     #[must_use]
     pub const fn only_public(&self) -> bool {
         self.only_public
+    }
+
+    /// Whether a password of its own signs in there.
+    #[must_use]
+    pub const fn own_password(&self) -> bool {
+        self.own_password
     }
 
     /// The further servers the user agreed to, sorted.

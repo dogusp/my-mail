@@ -28,6 +28,8 @@ pub(super) enum Moment {
     Look,
     /// A file is taken out.
     TakeOut,
+    /// The copy of what was sent is put into Sent, where the server does not do it.
+    Copy,
 }
 
 /// How that goes wrong.
@@ -75,6 +77,9 @@ pub(super) trait World: Sized {
 
     /// The message in Sent for one that went.
     fn copy_of(&self, went: &Mail) -> Option<Mail>;
+
+    /// From now on its servers put copies into Sent by themselves, some time later, or not, where that is not the same for all.
+    fn keeps(&self, _how: u8) {}
 
     /// What holds at the end of every story at these servers besides, and is broken loudly. `is_doubled`: the user wanted a
     /// mail to go although it may have gone.

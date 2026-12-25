@@ -8,7 +8,7 @@ use my_mail_core::{
 };
 
 use super::accounts_view::name_of;
-use super::sign_in_view::{CONSENT_CLOSE, kind_word};
+use super::sign_in_view::kind_word;
 
 /// The pages at Google that the steps name.
 const GOOGLE_PERSONAL: &str = "https://console.cloud.google.com/auth/overview/personal";
@@ -103,7 +103,7 @@ pub(crate) struct Word {
 }
 
 impl Word {
-    fn plain(text: &str) -> Vec<Self> {
+    pub(super) fn plain(text: &str) -> Vec<Self> {
         let words = text.split(' ').map(|word| Self {
             text: word.to_owned(),
             ..Self::default()
@@ -111,7 +111,7 @@ impl Word {
         words.collect()
     }
 
-    fn strong(text: &str, after: &'static str) -> Self {
+    pub(super) fn strong(text: &str, after: &'static str) -> Self {
         Self {
             text: text.to_owned(),
             strong: true,
@@ -212,7 +212,7 @@ pub(crate) struct Card {
 }
 
 impl Card {
-    fn new(state: &'static str, title: impl Into<String>) -> Self {
+    pub(super) fn new(state: &'static str, title: impl Into<String>) -> Self {
         Self {
             state,
             title: title.into(),
@@ -220,17 +220,17 @@ impl Card {
         }
     }
 
-    fn sign(mut self, sign: &'static str) -> Self {
+    pub(super) fn sign(mut self, sign: &'static str) -> Self {
         self.sign = sign;
         self
     }
 
-    fn text(mut self, text: impl Into<String>) -> Self {
+    pub(super) fn text(mut self, text: impl Into<String>) -> Self {
         self.text = text.into();
         self
     }
 
-    fn words(mut self, words: Vec<Word>) -> Self {
+    pub(super) fn words(mut self, words: Vec<Word>) -> Self {
         let whole = words
             .iter()
             .map(|word| format!("{}{}", word.text, word.after));
@@ -239,22 +239,22 @@ impl Card {
         self
     }
 
-    fn note(mut self, note: impl Into<String>) -> Self {
+    pub(super) fn note(mut self, note: impl Into<String>) -> Self {
         self.note = note.into();
         self
     }
 
-    fn details(mut self, details: &str) -> Self {
+    pub(super) fn details(mut self, details: &str) -> Self {
         details.clone_into(&mut self.details);
         self
     }
 
-    fn buttons<const N: usize>(mut self, buttons: [(&'static str, &str); N]) -> Self {
+    pub(super) fn buttons<const N: usize>(mut self, buttons: [(&'static str, &str); N]) -> Self {
         self.buttons = buttons.map(|(action, text)| button(action, text)).into();
         self
     }
 
-    fn links<const N: usize>(mut self, links: [(&'static str, &str); N]) -> Self {
+    pub(super) fn links<const N: usize>(mut self, links: [(&'static str, &str); N]) -> Self {
         self.links = links.map(|(action, text)| button(action, text)).into();
         self
     }
@@ -684,7 +684,7 @@ fn at_google(url: &str, browser_failed: bool) -> Card {
 fn google_message(client_id: &str) -> String {
     format!(
         "Hello, I would like to use my-mail, a free and open-source mail client, with my work account. Please mark this \
-         client as trusted under Security, API controls, App access control:\n{client_id}\n{CONSENT_CLOSE}"
+         client as trusted under Security, API controls, App access control:\n{client_id}\nThank you."
     )
 }
 
@@ -944,7 +944,12 @@ fn password(card: &PasswordCard, refused: bool) -> Card {
     shown
 }
 
-fn server_line(label: &str, server: &ServerName, state: &'static str, word: &str) -> Line {
+pub(super) fn server_line(
+    label: &str,
+    server: &ServerName,
+    state: &'static str,
+    word: &str,
+) -> Line {
     Line {
         label: label.to_owned(),
         before: server.before.clone(),
@@ -1133,7 +1138,7 @@ fn checking(place: &str, steps: CheckSteps) -> Card {
 }
 
 /// The trouble a card is about: with incoming mail first, since nothing works without it.
-fn first(failure: &CheckFailure) -> Option<(&ServerTrouble, bool)> {
+pub(crate) fn first(failure: &CheckFailure) -> Option<(&ServerTrouble, bool)> {
     let incoming = failure.incoming.as_ref().map(|trouble| (trouble, false));
     incoming.or_else(|| failure.outgoing.as_ref().map(|trouble| (trouble, true)))
 }
@@ -1428,6 +1433,9 @@ fn local(problem: LocalProblem, details: &str) -> Card {
     match problem {
         LocalProblem::Keyring => Card::new("keyring-refused", "Couldn't save your sign-in")
             .text("Your keyring didn't accept it, so nothing was changed. The sign-in itself worked."),
+        LocalProblem::KeyringUnread => {
+            Card::new("keyring-unread", "Couldn't sign in").text("Nothing was changed.")
+        }
         LocalProblem::Storage => Card::new("storage-failed", "Couldn't save the account").text(
             "my-mail couldn't use its data on this computer; the disk may be full. Nothing was changed.",
         ),

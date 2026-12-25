@@ -53,9 +53,9 @@ pub(crate) fn place_and_answer(at: &Place, answer: CalendarAnswer) -> String {
     }
 }
 
-/// "Overlaps with Supplier call and 2 more".
-pub(crate) fn overlaps(titles: &[String]) -> String {
-    let Some((first, rest)) = titles.split_first() else {
+/// "Overlaps with Supplier call and 2 more", by the title of the first and the number of the others.
+pub(crate) fn overlaps(first: Option<&str>, more: usize) -> String {
+    let Some(first) = first else {
         return String::new();
     };
     let first = if first.is_empty() {
@@ -63,7 +63,7 @@ pub(crate) fn overlaps(titles: &[String]) -> String {
     } else {
         first
     };
-    match rest.len() {
+    match more {
         0 => format!("Overlaps with {first}"),
         more => format!("Overlaps with {first} and {more} more"),
     }
@@ -461,12 +461,13 @@ mod tests {
 
     #[test]
     fn overlaps_name_the_first() {
-        let titles =
-            |titles: &[&str]| overlaps(&titles.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>());
-        assert_eq!(titles(&[]), "");
-        assert_eq!(titles(&["Supplier call"]), "Overlaps with Supplier call");
-        assert_eq!(titles(&["A", "B", "C"]), "Overlaps with A and 2 more");
-        assert_eq!(titles(&[""]), "Overlaps with another meeting");
+        assert_eq!(overlaps(None, 0), "");
+        assert_eq!(
+            overlaps(Some("Supplier call"), 0),
+            "Overlaps with Supplier call"
+        );
+        assert_eq!(overlaps(Some("A"), 2), "Overlaps with A and 2 more");
+        assert_eq!(overlaps(Some(""), 0), "Overlaps with another meeting");
     }
 
     #[test]

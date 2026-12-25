@@ -87,6 +87,12 @@ impl AccountKind {
         matches!(self, Self::WorkOrSchool | Self::Personal)
     }
 
+    /// Whether what the user sorts mail by is called a label there, not a category (DESIGN §3.36).
+    #[must_use]
+    pub const fn has_labels(self) -> bool {
+        matches!(self, Self::Gmail | Self::GoogleWorkspace)
+    }
+
     /// Whether my-mail can have the server answer while the user is away: at Microsoft so far.
     #[must_use]
     pub const fn has_automatic_replies(self) -> bool {

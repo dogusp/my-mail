@@ -7,6 +7,8 @@ import MyMail
 // The reminders that came while my-mail was closed (DESIGN §3.28), in one list at the lower left and never as many notifications:
 // a row for each with its calendar's shape, its title and when it is, "Join" where it is time, then "Show the day" and "Got it".
 // The core (`Reminders`) says what is in it and leaves out what is over. It takes the keyboard from nobody; `F6` and Tab come to it.
+//
+// Nothing in the app opens it yet: it waits for the core's reminders.
 FocusScope {
     id: panel
 

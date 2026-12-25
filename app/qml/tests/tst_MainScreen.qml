@@ -32,6 +32,7 @@ TestCase {
             property alias toasts: toasts
             property alias agenda: agenda
             property alias agendaDetails: agendaDetails
+            property alias calendarView: calendarView
             property alias nextMeeting: nextMeeting
             property alias search: search
             property alias toastHost: toastHost
@@ -61,6 +62,9 @@ TestCase {
             Core.Toasts { id: toasts }
             Core.Agenda { id: agenda }
             Core.AgendaDetails { id: agendaDetails }
+            Core.CalendarView { id: calendarView }
+            Core.CalendarDay { id: calendarDay }
+            Core.CalendarDate { id: calendarDate }
             Core.NextMeeting { id: nextMeeting }
             Core.Search { id: search }
             Core.SearchDates { id: searchDates }
@@ -91,6 +95,9 @@ TestCase {
                 signIn: signIn
                 agenda: agenda
                 agendaDetails: agendaDetails
+                calendarView: calendarView
+                calendarDay: calendarDay
+                calendarDate: calendarDate
                 nextMeeting: nextMeeting
                 search: search
                 searchDates: searchDates
@@ -612,38 +619,93 @@ TestCase {
 
     // --- Mail and calendar -------------------------------------------------------------------------------------------------------
 
-    function test_the_agenda_takes_the_list_s_place() {
+    function test_the_calendar_takes_the_place_of_the_mail() {
+        const host = make()
+        host.calendarView.fillWorkWeek()
+        const list = find(host, "messageListPane")
+        const calendar = find(host, "calendarArea")
+        verify(list.visible && !calendar.visible)
+        // Not seen: that may be said, and changes nothing.
+        verify(!host.calendarView.calls.includes("setShown true"))
+        host.calendarView.calls = []
+        keyClick(Qt.Key_2, Qt.ControlModifier)
+        verify(!list.visible && !find(host, "readingArea").visible && calendar.visible)
+        verify(host.calendarView.calls.includes("setShown true"))
+        verify(find(host, "calendarHours").activeFocus)
+        // It has all the room beside the folders, and nothing to pull at in between.
+        compare(calendar.x, host.screen.listX)
+        compare(calendar.width, host.screen.width - host.screen.listX)
+        verify(!find(host, "listSplitter").visible)
+        verify(find(host, "showCalendar").current && !find(host, "showMail").current)
+        // The same command again changes nothing.
+        find(host, "folderTree").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_2, Qt.ControlModifier)
+        verify(find(host, "folderTree").activeFocus)
+        keyClick(Qt.Key_1, Qt.ControlModifier)
+        verify(list.visible && !calendar.visible)
+        verify(find(host, "messageList").activeFocus)
+        compare(host.calendarView.calls[host.calendarView.calls.length - 1], "setShown false")
+    }
+
+    // Making and changing events, a second time zone and the settings of the week come with the objects that answer for them.
+    function test_the_calendar_offers_only_what_the_core_answers() {
+        const host = make()
+        host.calendarView.fillWorkWeek()
+        keyClick(Qt.Key_2, Qt.ControlModifier)
+        const calendar = find(host, "calendarArea")
+        verify(!calendar.editable)
+        mouseClick(find(host, "calendarMoreButton"))
+        const menu = findChild(find(host, "calendarMoreButton"), "calendarMoreMenu") ?? find(host, "calendarMoreMenu")
+        tryVerify(() => menu.opened)
+        const line = (name) => findChild(menu.contentItem, name)
+        verify(line("more-date").visible && line("more-taller").visible)
+        for (const name of ["more-weeks", "more-zone", "more-settings"])
+            verify(!line(name).visible && line(name).height === 0, name)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !menu.visible)
+        const hours = find(host, "calendarHours")
+        hours.forceActiveFocus(Qt.TabFocusReason)
+        host.calendarView.choose(0)
+        host.calendarView.calls = []
+        for (const key of [Qt.Key_F2, Qt.Key_Delete, Qt.Key_Menu, Qt.Key_A])
+            keyClick(key)
+        mouseClick(hours, hours.width / 2, hours.height / 2, Qt.RightButton)
+        verify(!host.calendarView.calls.some(call => /rename|delete|openMenu|typeTitle/.test(call)), host.calendarView.calls.join())
+    }
+
+    function test_an_account_can_be_added_from_the_calendar_s_page() {
+        const host = make()
+        const asked = spy(host.screen, "signInRequested")
+        keyClick(Qt.Key_2, Qt.ControlModifier)
+        host.calendarView.accountWanted()
+        compare(asked.count, 1)
+        compare(asked.signalArguments[0][0], true)
+    }
+
+    // The agenda is one of the calendar's views, with the chosen meeting beside it.
+    function test_the_agenda_has_its_meeting_beside_it() {
         const host = make()
         host.agenda.fill()
         host.agendaDetails.fill()
-        const list = find(host, "messageListPane")
-        const agenda = find(host, "agendaPane")
-        const details = find(host, "meetingArea")
-        verify(list.visible && !agenda.visible && !details.visible)
-        // Not seen: that may be said, and changes nothing.
-        verify(!host.agenda.calls.includes("setShown true"))
         host.agenda.calls = []
+        host.calendarView.view = "agenda"
+        host.calendarView.state = "ready"
         keyClick(Qt.Key_2, Qt.ControlModifier)
-        verify(!list.visible && !find(host, "readingArea").visible && agenda.visible && details.visible)
+        const agenda = find(host, "calendarAgenda")
+        const details = find(host, "meetingArea")
+        verify(agenda.visible && details.visible)
         compare(host.agenda.calls, ["setShown true"])
         verify(find(host, "agendaControl").activeFocus)
-        compare(agenda.x, list.x)
-        compare(agenda.width, list.width)
-        compare(details.x, find(host, "readingArea").x)
-        verify(find(host, "showCalendar").current && !find(host, "showMail").current)
+        // It has the coming days and no others.
+        verify(!find(host, "calendarEarlier").enabled && !find(host, "calendarLater").enabled)
         // Enter goes to the meeting, Esc back.
         keyClick(Qt.Key_Down)
         keyClick(Qt.Key_Return)
         verify(find(host, "detailsJoin").activeFocus)
         keyClick(Qt.Key_Escape)
         verify(find(host, "agendaControl").visualFocus)
-        // The same command again changes nothing.
-        find(host, "folderTree").forceActiveFocus(Qt.TabFocusReason)
-        keyClick(Qt.Key_2, Qt.ControlModifier)
-        verify(find(host, "folderTree").activeFocus)
         keyClick(Qt.Key_1, Qt.ControlModifier)
-        verify(list.visible && !agenda.visible && !details.visible)
-        verify(find(host, "messageList").activeFocus)
+        verify(!agenda.visible && !details.visible)
         compare(host.agenda.calls[host.agenda.calls.length - 1], "setShown false")
     }
 
@@ -651,8 +713,10 @@ TestCase {
         const host = make()
         host.agenda.fill()
         host.agendaDetails.fill()
+        host.calendarView.view = "agenda"
+        host.calendarView.state = "ready"
         keyClick(Qt.Key_2, Qt.ControlModifier)
-        for (const name of ["meetingArea", "mainHeader", "folderPane", "agendaPane"]) {
+        for (const name of ["meetingArea", "mainHeader", "folderPane", "calendarAgenda"]) {
             keyClick(Qt.Key_F6)
             verify(host.screen.within(host.screen.focusItem, find(host, name)), name)
         }
@@ -666,14 +730,25 @@ TestCase {
         verify(find(host, "messageList").activeFocus)
     }
 
+    // The week is one pane.
+    function test_f6_goes_round_the_week() {
+        const host = make()
+        host.calendarView.fillWorkWeek()
+        keyClick(Qt.Key_2, Qt.ControlModifier)
+        for (const name of ["mainHeader", "folderPane", "calendarArea"]) {
+            keyClick(Qt.Key_F6)
+            verify(host.screen.within(host.screen.focusItem, find(host, name)), name)
+        }
+    }
+
     function test_a_folder_brings_mail_back() {
         const host = make()
-        host.agenda.fill()
+        host.calendarView.fillWorkWeek()
         mouseClick(find(host, "showCalendar"))
-        verify(find(host, "agendaPane").visible)
+        verify(find(host, "calendarArea").visible)
         find(host, "folderTree").forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Down)
-        verify(find(host, "agendaPane").visible, "moving opens nothing")
+        verify(find(host, "calendarArea").visible, "moving opens nothing")
         keyClick(Qt.Key_Return)
         verify(find(host, "messageListPane").visible)
         verify(find(host, "messageList").visualFocus)
@@ -681,14 +756,14 @@ TestCase {
 
     function test_the_calendar_in_a_narrow_window() {
         const host = make({ width: 800 })
-        host.agenda.fill()
+        host.calendarView.fillWorkWeek()
         keyClick(Qt.Key_B, Qt.ControlModifier)
         tryCompare(find(host, "folderPane"), "x", 0)
         mouseClick(find(host, "showCalendar"))
         verify(!host.screen.folderOverlay)
-        verify(find(host, "agendaPane").visible)
-        verify(find(host, "agendaControl").activeFocus)
-        compare(leftOf(host, "agendaPane"), 0)
+        verify(find(host, "calendarArea").visible)
+        verify(find(host, "calendarHours").activeFocus)
+        compare(leftOf(host, "calendarArea"), 0)
     }
 
     function test_settings_are_asked_for() {
@@ -983,7 +1058,7 @@ TestCase {
         host.reading.fill("plain")
         for (const name of ["messageCategories", "snoozeNote", "flagNote", "junkBar"])
             verify(!find(host, name).visible, name)
-        host.actions.notes = { junk: true, flag: "Flagged · due Friday 18 December",
+        host.actions.notes = { labels: false, junk: true, flag: "Flagged · due Friday 18 December",
                                snooze: "Back in Inbox tomorrow at 08:00",
                                categories: [{ name: "Travel", colour: "blue" }] }
         waitForRendering(host)

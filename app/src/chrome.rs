@@ -7,7 +7,7 @@ mod system;
 
 pub(crate) use system::{
     HAS_PART, before_raise, dress, icon_number, name_program, place_maximise, show_menu, started,
-    title_double_clicked,
+    title_bar_added, title_double_clicked,
 };
 
 /// Whom the system's part tells of the maximise button: whether the pointer is over it, whether it is held down, and whether it

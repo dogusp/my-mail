@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 
 use crate::CoreError;
 use crate::accounts::{
-    AddingCommand, BesideCommand, ParentWindow, PermissionCommand, SignInTarget,
+    AccountChange, AddingCommand, BesideCommand, ParentWindow, PermissionCommand, SignInTarget,
 };
 use crate::agenda::AgendaCommand;
 use crate::app::AppCommand;
@@ -91,6 +91,15 @@ pub enum Command {
     ShowAccount {
         /// The account.
         account: AccountId,
+    },
+
+    /// Change something on an account's own page. Answered as [`Command::ShowAccount`], and with
+    /// [`Event::Accounts`](crate::Event::Accounts) when its name is another now.
+    ChangeAccount {
+        /// The account.
+        account: AccountId,
+        /// What.
+        change: AccountChange,
     },
 
     /// Move an account to `position` among the visible accounts (0 is the top; a position past

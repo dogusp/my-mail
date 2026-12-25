@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::looking::Behind;
-use super::{Job, Parcel, Pause, STORE_AGAIN, What, later};
+use super::{Job, Parcel, Pause, STORE_AGAIN, What, Work, later};
 use crate::mail::Mailbox;
 use crate::reading::Problem;
 use crate::writing::carrier::{Handed, Load, Pauses, hand_over};
@@ -253,7 +253,7 @@ impl<M: Mailbox> Hub<M> {
         let store = self.store.clone();
         #[cfg(test)]
         let dies = std::sync::Arc::clone(&self.config.handing_dies);
-        let work = self.tasks.spawn(async move {
+        let work = Work::begin(&mut self.tasks, async move {
             let handed = attempt_once(
                 &store,
                 &outlet,
@@ -354,7 +354,7 @@ impl<M: Mailbox> Hub<M> {
         parcel.pause = Pause::Nothing;
         let end = match state {
             // Where its copy is, is a question of its own.
-            State::Sent => ParcelEnd::Sent(CopyState::None),
+            State::Sent => ParcelEnd::Sent(CopyState::Looking),
             State::Sending(_) | State::Unknown(_) => ParcelEnd::Unknown,
             State::Failed(_) => ParcelEnd::Refused { refused },
             State::Held { .. } | State::Queued(_) | State::TakenBack => {
@@ -403,7 +403,6 @@ impl<M: Mailbox> Hub<M> {
         &mut self,
         id: DraftId,
         item: OutboxItem,
-        now: Instant,
     ) -> Result<(), Problem> {
         let parcel = self.parcels.get_mut(&id).ok_or_else(Problem::not_found)?;
         let before = (
@@ -414,7 +413,7 @@ impl<M: Mailbox> Hub<M> {
         let parcels = parcel.row.parcels.iter();
         let not_sent = parcels.filter(|one| one.state != ParcelState::Sent);
         parcel.ends = not_sent
-            .map(|one| (one.id, ParcelEnd::Sent(CopyState::None)))
+            .map(|one| (one.id, ParcelEnd::Sent(CopyState::Looking)))
             .collect();
         parcel.item = Some(item);
         if let Err(problem) = self.write_item(id).await {
@@ -424,8 +423,7 @@ impl<M: Mailbox> Hub<M> {
             }
             return Err(problem);
         }
-        // Should its row stay for now, it is known by itself that it was sent.
-        self.forget_sent(id, now).await;
+        // It goes on with its copy.
         Ok(())
     }
 }

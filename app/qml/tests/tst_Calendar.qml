@@ -14,6 +14,15 @@ TestCase {
     when: windowShown
 
     Component {
+        id: swatchesComponent
+
+        CalendarSwatches {
+            swatches: [{ colour: "blue", name: "Blue" }, { colour: "teal", name: "Teal" }]
+            current: "blue"
+        }
+    }
+
+    Component {
         id: hostComponent
 
         Item {
@@ -456,6 +465,29 @@ TestCase {
         // A press on a number is a press on its day.
         mouseClick(part(part(host, "monthDay8"), "monthNumber"))
         compare(host.calendar.calls[host.calendar.calls.length - 1], "pressDay 8")
+    }
+
+    // Large letters: nothing leaves its day, and nothing is cut.
+    function test_a_narrow_month_in_large_letters() {
+        const host = make("narrowMonth", { width: 500, height: 560 })
+        host.screen.narrow = true
+        const bar = part(host, "calendarViewButton"), title = part(host, "calendarTitle")
+        const month = part(host, "calendarMonth")
+        verify(bar.text.length > 0)
+        compare(month.roomMarks, 4)
+        Session.textScale = 1.5
+        waitForRendering(host)
+        tryVerify(() => !month.marksWrap)
+        verify(month.roomMarks >= 1 && month.roomMarks < 4)
+        const last = host.calendar.calls[host.calendar.calls.length - 1].split(" ")
+        compare(last[3] + " " + last[4], month.roomMarks + " true")
+        const number = part(part(host, "monthDay0"), "monthNumber")
+        compare(number.text, "30 Nov")
+        verify(number.contentWidth <= part(host, "monthDay0").width - number.x)
+        verify(!title.truncated && bar.text === "")
+        compare(bar.Accessible.name, "View: Month")
+        bar.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => part(bar, "calendarViewTip").visible)
     }
 
     // --- What has room ---
@@ -1356,7 +1388,7 @@ TestCase {
 
     function test_the_agenda_has_the_signs_of_its_calendars() {
         const host = agenda(false)
-        const list = part(host, "agendaEvent").parent
+        const list = host.screen.eventPane.parent
         const bars = [], marks = []
         const walk = (item) => {
             if (item.objectName === "agendaBarEdge" && item.visible)
@@ -1377,7 +1409,7 @@ TestCase {
         verify(event.visible)
         verify(!part(event, "eventBack").visible)
         compare(part(event, "eventPageTitle").text, host.details.title)
-        verify(event.x >= Theme.listPaneWidth)
+        verify(host.screen.eventPane.x >= Theme.listPaneWidth)
         host.screen.focusBody(Qt.TabFocusReason)
         keyClick(Qt.Key_Return)
         tryVerify(() => event.activeFocus)
@@ -1390,10 +1422,116 @@ TestCase {
         host.screen.focusBody(Qt.TabFocusReason)
         keyClick(Qt.Key_Return)
         tryVerify(() => event.visible && event.activeFocus)
-        mouseClick(part(event, "eventBack"))
+        const back = part(event, "eventBack")
+        compare(back.Accessible.name, "Back to Agenda")
+        compare(part(event, "placeName").text, "Agenda")
+        // Its buttons begin after the name.
+        const first = part(event, "eventToolbar").stop
+        verify(first.mapToItem(event, 0, 0).x >= back.x + back.width)
+        mouseClick(back)
         tryCompare(event, "visible", false)
+        verify(host.screen.body.visible && host.screen.body.activeFocus)
+        // Another view, and the agenda begins with its list again.
+        keyClick(Qt.Key_Return)
+        tryVerify(() => event.visible)
+        host.calendar.view = "month"
+        verify(!host.screen.canGoBack)
+        host.calendar.view = "agenda"
+        verify(!event.visible && host.screen.list.visible)
+    }
+
+    function test_a_click_opens_the_event_in_a_narrow_window() {
+        const host = agenda(true)
+        const list = findChild(host.screen, "agendaControl").contentItem
+        list.forceLayout()
+        mouseClick(list.itemAtIndex(4))
+        tryVerify(() => part(host, "agendaEvent").visible)
+        // With room for both again, both are there.
+        host.width = 990
+        host.screen.narrow = false
+        verify(host.screen.list.visible && part(host, "agendaEvent").visible && !host.screen.canGoBack)
+    }
+
+    // --- Getting narrow and wide while something is open (§3.44) ---
+
+    function resize(host: var, width: int) {
+        host.width = width
+        host.screen.narrow = width < 740
+        waitForRendering(host)
+        wait(20)
+    }
+
+    function test_what_is_open_over_the_agenda_stays_in_every_width_data(): var {
+        return [{ tag: "event, pointer", onEvent: true, byKeys: false }, { tag: "event, keys", onEvent: true, byKeys: true },
+                { tag: "agenda", onEvent: false, byKeys: true }, { tag: "bar", onEvent: true, byKeys: true, bar: true }]
+    }
+    function test_what_is_open_over_the_agenda_stays_in_every_width(data: var) {
+        const host = agenda(false)
+        const event = part(host, "agendaEvent")
+        const button = data.bar || !data.onEvent ? part(host, "calendarMoreButton") : part(event, "tool-more")
+        const menu = part(host.screen, data.bar || !data.onEvent ? "calendarMoreMenu" : "calendarEventMenu")
         host.screen.focusBody(Qt.TabFocusReason)
-        verify(host.screen.body.visible)
+        if (data.onEvent && data.byKeys)
+            host.screen.eventPane.focusPage(Qt.TabFocusReason)
+        if (data.byKeys) {
+            button.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Space)
+        } else {
+            mouseClick(button)
+        }
+        tryVerify(() => menu.opened)
+        const at = testCase.Window.window.activeFocusItem
+        for (const width of [500, 990, 500]) {
+            resize(host, width)
+            verify(menu.engaged && testCase.Window.window.activeFocusItem === at, width)
+            compare(event.visible, width > 740 || data.onEvent)
+            compare(host.screen.list.visible, width > 740 || !data.onEvent)
+        }
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !menu.visible)
+        verify(testCase.Window.window.activeFocusItem.visible)
+        compare(event.visible, data.onEvent)
+    }
+
+    // The views have a button of their own in a narrow window.
+    function test_the_views_keep_the_keyboard_and_their_menu() {
+        const host = make("fillWorkWeek", { width: 990, height: 740 })
+        const group = part(host, "calendarViews"), button = part(host, "calendarViewButton")
+        group.forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 500)
+        verify(button.activeFocus)
+        keyClick(Qt.Key_Space)
+        const menu = part(host.screen, "calendarViewMenu")
+        tryVerify(() => menu.opened)
+        const at = testCase.Window.window.activeFocusItem
+        resize(host, 990)
+        verify(menu.engaged && testCase.Window.window.activeFocusItem === at)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !menu.visible)
+        resize(host, 500)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        resize(host, 990)
+        verify(group.activeFocus && testCase.Window.window.activeFocusItem.visible)
+    }
+
+    // The "+2" it was opened at has another place, or there is room for all of them now.
+    function test_the_list_of_a_day_stays_when_its_place_is_gone() {
+        const host = make("fillMonth", { width: 990, height: 740 })
+        let row = 0
+        while (host.calendar.get(row).piece !== "more")
+            ++row
+        host.day.fill()
+        host.screen.focusBody(Qt.TabFocusReason)
+        host.calendar.dayListRequested(row)
+        const list = part(host.screen, "calendarDayList")
+        tryVerify(() => list.opened)
+        const at = testCase.Window.window.activeFocusItem
+        host.calendar.remove(row)
+        resize(host, 500)
+        verify(list.engaged && testCase.Window.window.activeFocusItem === at)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !list.visible)
+        verify(testCase.Window.window.activeFocusItem.visible)
     }
 
     // --- A contrast theme of Windows ---
@@ -1432,6 +1570,25 @@ TestCase {
         verify(Qt.colorEqual(part(event, "eventGround").color, Session.contrastHighlight))
         for (const name of ["eventTitle", "eventMark", "eventBar"])
             verify(Qt.colorEqual(part(event, name).color, Session.contrastHighlightText), name)
+    }
+
+    // What is said by a ground or an overlay otherwise.
+    function test_a_contrast_theme_shows_the_work_hours_and_the_keyboard() {
+        const host = make("fillWorkWeek")
+        const edge = part(host.screen, "workHoursEdge1")
+        verify(!edge.visible)
+        Session.contrastTheme = true
+        verify(edge.visible)
+        verify(Qt.colorEqual(edge.color, Session.contrastWindowText))
+        const hours = part(host.screen, "workHours1")
+        compare(edge.height, hours.height)
+        compare(edge.width, Theme.contrastFrame)
+        const swatches = createTemporaryObject(swatchesComponent, testCase)
+        compare(swatches.background.border.width, 0)
+        swatches.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => swatches.visualFocus)
+        compare(swatches.background.border.width, Theme.borderWidth)
+        verify(Qt.colorEqual(swatches.background.border.color, Session.contrastWindowText))
     }
 
     // --- What a new event and a question open at ---
@@ -1590,7 +1747,7 @@ TestCase {
         host.search.choices.calendar[0] = []
         mouseClick(chip)
         tryCompare(menu, "opened", true)
-        compare(part(menu.contentItem, "filterNothing").text, "No calendar in these results")
+        compare(part(menu.contentItem, "filterNothing").text, "No calendar")
         menu.close()
         tryCompare(menu, "visible", false)
     }
@@ -1615,7 +1772,8 @@ TestCase {
         host.details.show("standUp", true)
         keyClick(Qt.Key_Return)
         tryCompare(list, "visible", false)
-        verify(host.screen.agendaOpen)
+        verify(host.screen.canGoBack)
+        compare(part(host.screen.eventPane.item, "eventBack").Accessible.name, "Back to the results")
         // Another search begins with its list.
         host.search.close()
         host.search.find()

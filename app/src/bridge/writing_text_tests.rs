@@ -107,7 +107,7 @@ fn what_stops_a_message_names_it() {
             "A file isn't in the message. Try it again, or send without it.".to_owned()
         )
     );
-    let no_way = "my-mail can't send from this account yet. Choose another one under From.";
+    let no_way = "Couldn't send this message.";
     assert_eq!(
         stop(&SendBlocker::NoWay, nothing, &[]),
         Stop::Said(no_way.to_owned())
@@ -458,6 +458,26 @@ fn refused_when_it_was_sent_again_it_can_be_taken_as_sent() {
             assert_eq!(says_so, keeps_copy);
         }
     }
+}
+
+/// It is certain that it was sent, so nothing offers to send it.
+#[test]
+fn a_copy_that_is_missing_can_be_tried_again() {
+    let state = OutboxState::CopyMissing;
+    let server = AtServer {
+        place: "mail.example.org".to_owned(),
+        needs: String::new(),
+        keeps_copy: false,
+    };
+    let card = explained_at(Some(&server), &state, "Work", &calendar(NOW));
+    assert_eq!(card.title, "Sent. The copy is missing.");
+    assert_eq!(
+        card.text,
+        "It was sent, but mail.example.org didn't take the copy for Sent. This one is on this computer only."
+    );
+    assert_eq!(card.actions, [("copy", "Try the copy again")]);
+    let row = outbox_state(&state, "Work", &calendar(NOW));
+    assert_eq!(row, ("unsure", "Sent. The copy is missing.".to_owned()));
 }
 
 #[test]

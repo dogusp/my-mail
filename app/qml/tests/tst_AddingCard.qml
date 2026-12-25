@@ -711,7 +711,12 @@ TestCase {
         compare(asked.signalArguments[0][1], "Servers and password")
         compare(h.account.calls, ["open a1", "press servers"])
         // A row that only tells has no button.
-        verify(!findChild(page, "accountSetting2").controlItem.visible)
+        verify(!findChild(page, "change-sent-copy"))
+        // One that waits for the user says so, with the words of its own button.
+        const contacts = findChild(page, "accountSetting5")
+        compare(contacts.warning, "example.org names a server for them. Is it yours?")
+        compare(contacts.note, "")
+        compare(findChild(page, "change-contacts").text, "Look at it…")
         const works = findChild(page, "accountWorks")
         compare(findChild(works, "works0").Accessible.name, "Mail, folders and flags, yes")
         compare(findChild(works, "works3").Accessible.name, "Focused and Other, no")
@@ -730,6 +735,68 @@ TestCase {
         h.account.problem = "my-mail couldn't read its data on this computer."
         verify(findChild(page, "accountProblem").visible)
         verify(!works.visible)
+    }
+
+    function test_your_name_is_kept_when_it_is_left() {
+        const h = createTemporaryObject(pageHarness, testCase)
+        h.account.open("a1")
+        waitForRendering(h)
+        const name = findChild(h.page, "accountName")
+        compare(name.text, "Club")
+        compare(name.input.Accessible.name, "Your name")
+        name.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => name.input.activeFocus)
+        name.input.selectAll()
+        for (const key of [Qt.Key_A, Qt.Key_N, Qt.Key_N])
+            keyClick(key)
+        compare(h.account.calls, ["open a1"])
+        keyClick(Qt.Key_Return)
+        compare(h.account.calls, ["open a1", "rename ann"])
+        h.account.rows = h.account.rows.map(row => row.action === "name" ? Object.assign({}, row, { value: "ann" }) : row)
+        compare(name.text, "ann")
+        // The same name again asks for nothing, and leaving the page keeps what was typed.
+        keyClick(Qt.Key_Return)
+        compare(h.account.calls.length, 2)
+        keyClick(Qt.Key_E)
+        h.page.leaving()
+        compare(h.account.calls[2], "rename anne")
+    }
+
+    function test_the_copy_in_sent_is_a_check_box() {
+        const h = createTemporaryObject(pageHarness, testCase)
+        h.account.open("a1")
+        waitForRendering(h)
+        const check = findChild(h.page, "check-sent-copy")
+        compare(check.text, "Put one into Sent")
+        compare(check.value, CheckMark.On)
+        check.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(h.account.calls[1], "check sent-copy false")
+        // It shows what the core has, not what was clicked.
+        compare(check.value, CheckMark.On)
+        h.account.rows = h.account.rows.map(row => Object.assign({}, row, { checked: false }))
+        compare(check.value, CheckMark.Off)
+        verify(check.activeFocus)
+    }
+
+    function test_folders_that_were_guessed_are_asked_about() {
+        const h = createTemporaryObject(pageHarness, testCase)
+        h.account.open("a1")
+        waitForRendering(h)
+        const notice = findChild(h.page, "accountNotice")
+        verify(!notice.visible)
+        h.account.guess()
+        tryVerify(() => notice.visible)
+        compare(notice.Accessible.name, "Which folder is which?")
+        asked.signalName = "cardRequested"
+        asked.target = h.page
+        asked.clear()
+        const look = findChild(h.page, "noticeButton")
+        compare(look.text, "Look at them…")
+        look.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(asked, "count", 1)
+        compare(h.account.calls[1], "press folders")
     }
 
     // --- "Which folder is which?" -------------------------------------------------------------------

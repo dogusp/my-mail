@@ -7,6 +7,7 @@ use my_mail_core::{
 };
 use proptest::prelude::*;
 
+use super::super::list_rows::{Step, plan};
 use super::super::mail_data::tests::account;
 use super::super::when::tests::{NOW, american, calendar};
 use super::*;
@@ -121,7 +122,7 @@ impl Run {
     fn with(&mut self, call: impl FnOnce(&mut AgendaView, &Calendar)) {
         call(&mut self.view, &self.calendar);
         let new = self.view.rows(&self.calendar);
-        let changes = plan(&self.rows, &new);
+        let changes = plan(&self.rows, &new, |row| row.key.clone());
         replay(&mut self.rows, changes);
         assert_eq!(self.rows, new);
         self.did.extend(self.view.take_effects());
@@ -138,7 +139,10 @@ impl Run {
     }
 
     fn show(&mut self) {
-        self.with(|view, calendar| view.set_shown(true, calendar));
+        self.with(|view, calendar| {
+            view.set_open(true);
+            view.set_shown(true, calendar);
+        });
     }
 
     fn now(&mut self) {
@@ -188,7 +192,7 @@ impl Run {
     }
 }
 
-fn replay(rows: &mut Vec<Row>, steps: Vec<Step>) {
+fn replay(rows: &mut Vec<Row>, steps: Vec<Step<Row>>) {
     for step in steps {
         match step {
             Step::Remove { first, count } => {
@@ -367,13 +371,19 @@ fn the_line_at_the_present_time_comes_with_the_time() {
     run.told(later);
     assert_eq!(run.rows[4].kind, "now");
     // Left and opened again: the old time is not shown.
-    run.with(|view, calendar| view.set_shown(false, calendar));
+    let leave = |run: &mut Run| {
+        run.with(|view, calendar| {
+            view.set_shown(false, calendar);
+            view.set_open(false);
+        });
+    };
+    leave(&mut run);
     assert!(run.rows.iter().all(|row| row.kind != "now"));
     assert_eq!(
         run.did(),
         [Effect::Send(AgendaCommand::Show { shown: false })]
     );
-    run.with(|view, calendar| view.set_shown(false, calendar));
+    leave(&mut run);
     assert_eq!(run.did(), [], "said once");
     run.show();
     run.now();
@@ -643,6 +653,30 @@ fn a_page_is_said_once_and_only_while_it_is_seen() {
     assert_eq!(run.did(), [Effect::Send(AgendaCommand::Refresh)]);
 }
 
+/// The week stands in the place of mail as the agenda does: the status bar speaks of today, and no mail is seen.
+#[test]
+fn another_view_of_the_calendar_keeps_it_open() {
+    let mut run = Run::hidden();
+    run.told(week());
+    run.with(|view, _| view.set_open(true));
+    assert_eq!(
+        run.did(),
+        [Effect::Send(AgendaCommand::Show { shown: true })]
+    );
+    run.now();
+    assert_eq!(run.did(), [], "nobody sees the list");
+    assert_eq!(
+        run.view.status_text(&run.calendar).as_deref(),
+        Some("Today · 3 meetings")
+    );
+    // Then the agenda, which has the time already, and the week again.
+    run.with(|view, calendar| view.set_shown(true, calendar));
+    assert_eq!(run.did(), [Effect::Reveal(3)]);
+    run.with(|view, calendar| view.set_shown(false, calendar));
+    assert_eq!(run.did(), []);
+    assert!(run.view.status_text(&run.calendar).is_some());
+}
+
 #[test]
 fn the_status_bar_says_what_today_holds() {
     let mut run = Run::hidden();
@@ -792,6 +826,6 @@ proptest! {
     fn the_same_again_changes_nothing(agenda in some_days()) {
         let mut run = Run::new(agenda.clone());
         run.told(agenda);
-        prop_assert_eq!(plan(&run.rows, &run.view.rows(&run.calendar)), Vec::new());
+        prop_assert_eq!(plan(&run.rows, &run.view.rows(&run.calendar), |row| row.key.clone()), Vec::new());
     }
 }

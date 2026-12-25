@@ -261,3 +261,7 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   long to show in full (§6).
 - **More words for an import approved by the owner without a drawing** (2026-12-24), in `docs/DESIGN.md` §3.43: messages nobody could
   look for, what is lost from events and contacts, and a server after which an import can't be taken out again by itself.
+- **The new words of four groups approved by the owner without a drawing** (2026-12-25), as long as they follow the approved design's voice:
+  the rules' screens (§3.42), import and saving (§3.43), contacts (§3.36 to §3.38, with "Add a number") and keys (§3.41, with people's keys
+  and a damaged file with keys). Each is written into `docs/DESIGN.md` with the change that shows it. The open questions about invitations by
+  mail are not among them.

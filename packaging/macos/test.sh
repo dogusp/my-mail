@@ -67,12 +67,19 @@ cp "$packages/tests/my-mail" "$packages/tests/tour" "$programs/"
 MY_MAIL_TOUR_PROGRAM=$programs/my-mail MY_MAIL_TOUR_FOLDER=$kept "$programs/tour" --nocapture
 
 say "needs its one exception from the hardened runtime"
+# It is about what macOS itself enforces, on both kinds of Mac (my-mail.entitlements). Where System Integrity Protection is off, a start
+# without the exception shows nothing about a user's Mac, where it is on.
+protection=$(csrutil status)
+echo "$protection"
 cp "$packages/tests/my-mail-without" "$programs/"
-if "$programs/my-mail-without" --version 2> "$kept/without.txt"; then
+if ! "$programs/my-mail-without" --version 2> "$kept/without.txt"; then
+  grep -i 'team id\|code signature' "$kept/without.txt"
+elif [[ $protection == *": enabled."* ]]; then
   echo "error: it starts without the exception too: take it out of my-mail.entitlements" >&2
   exit 1
+else
+  echo "not shown: this machine starts it without the exception, and does not protect itself as a user's does"
 fi
-grep -i 'team id\|code signature' "$kept/without.txt"
 
 say "is removed, and the mail stays"
 rm -r /Applications/my-mail.app

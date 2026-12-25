@@ -29,8 +29,8 @@ use tokio::task::AbortHandle;
 
 use super::super::adding::{
     AddingCommand, AddingState, CheckFailure, CheckStep, CheckSteps, ClientProblem, ConfirmServers,
-    FieldProblems, PasswordCard, ServerFields, ServerName, ServerTrouble, TypedPassword,
-    TypedServers,
+    FieldProblems, MailServerNames, PasswordCard, ServerFields, ServerName, ServerTrouble,
+    TypedPassword, TypedServers,
 };
 use super::super::failure::error_details;
 use super::super::ports::{Browser, Records, Vault};
@@ -282,6 +282,7 @@ impl Adding {
             address: self.address.email().as_str().to_owned(),
             renews: self.known.as_ref().map(|known| known.account.clone()),
             place: place(settings),
+            servers: names(settings),
             help: settings.provider().and_then(Provider::help),
             turn_on: settings.turn_on(),
             confirm,
@@ -327,6 +328,13 @@ impl Adding {
             settings.incoming().user != settings.outgoing().user
         });
         typed.or(kept) == Some(true) || other_user
+    }
+}
+
+fn names(settings: &Settings) -> MailServerNames {
+    MailServerNames {
+        incoming: ServerName::of(settings.incoming()),
+        outgoing: ServerName::of(settings.outgoing()),
     }
 }
 
@@ -434,7 +442,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Err(CredentialStoreError::Unavailable(_)) => return Err(Unknown::NoKeyring),
             Err(error) => {
                 return Err(Unknown::Failed(
-                    LocalProblem::Keyring,
+                    LocalProblem::KeyringUnread,
                     error_details(&error),
                 ));
             }
@@ -555,21 +563,23 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 self.adding_state(fields);
             }
             (AddingCommand::UseServers(typed), Card::ByHand) => self.servers_typed(adding, *typed),
-            (AddingCommand::SignIn(password), Card::Password) => {
-                self.password_typed(adding, password);
+            (AddingCommand::SignIn { servers, password }, Card::Password) => {
+                self.password_typed(adding, &servers, password);
             }
-            (AddingCommand::UseOfferedName, Card::Failed) => {
+            (AddingCommand::UseOfferedName(shown), Card::Failed) => {
                 self.change_servers(adding, |ready, side, problem| match problem {
                     Problem::OtherName {
                         offer: Some(name), ..
-                    } => ready.with_offered(side, name.clone()),
+                    } if *name == shown => ready.with_offered(side, name.clone()),
                     _ => ready,
                 });
             }
-            (AddingCommand::TrustProgram, Card::Failed) => {
+            (AddingCommand::TrustProgram(shown), Card::Failed) => {
                 self.change_servers(adding, |ready, side, problem| match problem {
                     Problem::LocalProgram { fingerprint }
-                    | Problem::CertificateChanged { fingerprint } => {
+                    | Problem::CertificateChanged { fingerprint }
+                        if *fingerprint == shown =>
+                    {
                         ready.with_trust(side, Trust::Pinned(*fingerprint))
                     }
                     _ => ready,
@@ -666,8 +676,19 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     }
 
     /// "Add account" under the password. The card showed whose servers they are, so this is also the user's word that they
-    /// are theirs.
-    fn password_typed(&mut self, adding: &mut Adding, password: TypedPassword) {
+    /// are theirs: for the servers in `shown`, and for no others.
+    fn password_typed(
+        &mut self,
+        adding: &mut Adding,
+        shown: &MailServerNames,
+        password: TypedPassword,
+    ) {
+        let are_shown = |servers: &Servers| names(servers.settings()) == *shown;
+        if !adding.servers.as_ref().is_some_and(are_shown) {
+            tracing::debug!("a password for servers that are no longer asked about");
+            self.ask_password(adding);
+            return;
+        }
         let own = adding.address.domain();
         let ready = match adding.servers.take() {
             // An empty field says nothing.
@@ -1054,6 +1075,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             trouble.map(|trouble| ServerTrouble::of(servers.settings().server(side), trouble))
         };
         let failure = CheckFailure {
+            servers: names(servers.settings()),
             incoming: shown(Side::Incoming, incoming),
             outgoing: shown(Side::Outgoing, outgoing),
             can_read,
@@ -1081,7 +1103,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             }
         };
         if let Some(known) = adding.known {
-            self.checked_known(generation, &known, &servers, passwords);
+            self.checked_known(
+                generation,
+                &known,
+                &servers,
+                passwords,
+                checked.asks_folders,
+            );
             return;
         }
         let identity = servers.mailbox().into();
@@ -1120,6 +1148,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         known: &Known,
         servers: &MailServers,
         passwords: Passwords,
+        asks_folders: bool,
     ) {
         let id = known.account.id;
         if self.visible(id).is_none() {
@@ -1144,7 +1173,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let mailbox = Mailbox {
             identity: servers.mailbox().into(),
             secret,
-            asks_folders: false,
+            asks_folders,
         };
         self.save(generation, plan, Fresh::Mailbox(Box::new(mailbox)));
     }

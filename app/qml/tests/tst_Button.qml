@@ -235,6 +235,32 @@ TestCase {
         tryCompare(spy, "count", 1)
     }
 
+    // Only the system can hold a key, so what tells it is asked itself; app/tests/mail_server.rs holds a real one.
+    Component { id: holdComponent; KeyHold {} }
+    function test_a_key_that_is_held_presses_once() {
+        const hold = createTemporaryObject(holdComponent, testCase)
+        const press = { isAutoRepeat: false }
+        const repeat = { isAutoRepeat: true }
+        verify(!hold.repeats(press))
+        verify(!hold.repeats(press), "two presses are two")
+        verify(hold.repeats(repeat))
+        verify(hold.repeats(press), "a repeat that says it is a press")
+        wait(hold.gap + 20)
+        verify(!hold.repeats(press))
+    }
+    function test_keys_that_come_while_it_is_pressed_are_one_press() {
+        const button = makeButton()
+        const spy = clickSpy(button)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        for (let i = 0; i < 3; ++i)
+            keyClick(Qt.Key_Return)
+        tryCompare(spy, "count", 1)
+        wait(150)
+        compare(spy.count, 1)
+        keyClick(Qt.Key_Return)
+        tryCompare(spy, "count", 2)
+    }
+
     function test_focus_ring_only_for_keyboard_focus() {
         const button = makeButton()
         verify(!ring(button).visible)

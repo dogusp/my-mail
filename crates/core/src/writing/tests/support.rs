@@ -1043,6 +1043,49 @@ impl WriteGate {
     }
 }
 
+/// Holds a task in the middle of a step. Unlike at a [`WriteGate`] it does not hear there that it is to end, as one that
+/// runs at that moment does not.
+#[derive(Debug, Default)]
+pub(crate) struct StepGate {
+    is_shut: Mutex<bool>,
+    opened: std::sync::Condvar,
+    is_due: std::sync::atomic::AtomicBool,
+    reached: Notify,
+}
+
+impl StepGate {
+    /// The next one that comes is held.
+    pub(super) fn hold(&self) {
+        *self.is_shut.lock().unwrap() = true;
+        self.is_due.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) async fn is_reached(&self) {
+        let held = tokio::time::timeout(PATIENCE, self.reached.notified());
+        held.await.expect("a task comes to this step");
+    }
+
+    pub(super) fn open(&self) {
+        *self.is_shut.lock().unwrap() = false;
+        self.opened.notify_all();
+    }
+
+    pub(crate) fn pass(&self) {
+        if !self.is_due.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.reached.notify_one();
+        // The other tasks of this thread go on elsewhere.
+        tokio::task::block_in_place(|| {
+            let shut = self.is_shut.lock().unwrap();
+            let waited = self
+                .opened
+                .wait_timeout_while(shut, PATIENCE, |is_shut| *is_shut);
+            assert!(!waited.unwrap().1.timed_out(), "nobody let it go on");
+        });
+    }
+}
+
 /// Lets the next task that comes to this place die, as a fault of ours would.
 #[derive(Debug, Default)]
 pub(crate) struct Death(Mutex<Option<bool>>);
@@ -1315,7 +1358,9 @@ impl Refusal {
             }
             Self::Again => "UPDATE OF may_be_out ON parcels WHEN NEW.may_be_out > OLD.may_be_out",
             Self::Unseal => "DELETE ON parcels",
-            Self::SetCopy => "UPDATE OF copy ON parcels WHEN NEW.copy <> OLD.copy",
+            Self::SetCopy => {
+                "UPDATE OF copy ON parcels WHEN NEW.copy <> OLD.copy AND NEW.state = OLD.state"
+            }
         }
     }
 }
@@ -1329,7 +1374,9 @@ pub(super) struct Bench {
     pub(super) settings: watch::Sender<Settings>,
     /// What the mail hub is told.
     pub(super) mail: mpsc::UnboundedReceiver<crate::mail::Input>,
-    tell_mail: mpsc::UnboundedSender<crate::mail::Input>,
+    /// What the accounts are told.
+    pub(super) accounts: mpsc::UnboundedReceiver<crate::accounts::manager::Input>,
+    tell: Told,
     pub(super) inputs: mpsc::UnboundedSender<Input>,
     pub(super) events: Events,
     hub: JoinHandle<()>,
@@ -1358,6 +1405,9 @@ fn quick() -> WritingConfig {
         look_quietly: Duration::from_millis(400),
         look_patience: Duration::from_secs(5),
         end_patience: Duration::from_secs(5),
+        copy_pauses: [10, 30].map(Duration::from_millis),
+        copy_pauses_kept: [60, 120].map(Duration::from_millis),
+        copy_late: [30, 80].map(Duration::from_millis),
         undo_second: Duration::from_secs(1),
         // As it is: a busy machine draws out what the tests hear, and nobody is quicker.
         time_to_see: Duration::from_secs(1),
@@ -1366,6 +1416,7 @@ fn quick() -> WritingConfig {
         copy_gate: Arc::default(),
         seal_gate: Arc::default(),
         open_gate: Arc::default(),
+        save_gate: Arc::default(),
         handing_dies: Arc::default(),
     }
 }
@@ -1417,8 +1468,12 @@ impl Bench {
         let config = quick();
         let follow = (&mailboxes, &network, &settings);
         let (tell_mail, mail) = mpsc::unbounded_channel();
-        let (inputs, events, hub) =
-            start(&config, &store, &server, follow, tell_mail.clone(), true);
+        let (tell_accounts, accounts) = mpsc::unbounded_channel();
+        let tell = Told {
+            mail: tell_mail,
+            accounts: tell_accounts,
+        };
+        let (inputs, events, hub) = start(&config, &store, &server, follow, &tell, true);
         Self {
             graph,
             server,
@@ -1427,7 +1482,8 @@ impl Bench {
             network,
             settings,
             mail,
-            tell_mail,
+            accounts,
+            tell,
             inputs,
             events,
             hub,
@@ -1447,7 +1503,7 @@ impl Bench {
             &self.store,
             &self.server,
             follow,
-            self.tell_mail.clone(),
+            &self.tell,
             !self.is_unsynced,
         );
         (self.inputs, self.events, self.hub) = (inputs, events, hub);
@@ -1760,6 +1816,20 @@ impl Bench {
         }
     }
 
+    /// One byte of every sealed file is another one, and its length is the same.
+    pub(super) fn spoil_parcels(&self) {
+        let database = self.database();
+        let mut rows = database.prepare("SELECT file FROM parcels").unwrap();
+        let names = rows.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        for name in names {
+            let path = self.data().join("drafts").join(name.unwrap());
+            let mut bytes = std::fs::read(&path).unwrap();
+            let last = bytes.len() - 5;
+            bytes[last] ^= 1;
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
     fn database(&self) -> rusqlite::Connection {
         let database = rusqlite::Connection::open(self.data().join("mail.db")).unwrap();
         // Longer than any write that is slow on purpose.
@@ -1935,6 +2005,12 @@ fn learn_folders(clients: &Clients<Tokens>, account: AccountId, tokens: &Tokens)
     }
 }
 
+/// Where the hub tells the others.
+struct Told {
+    mail: mpsc::UnboundedSender<crate::mail::Input>,
+    accounts: mpsc::UnboundedSender<crate::accounts::manager::Input>,
+}
+
 type Running = (mpsc::UnboundedSender<Input>, Events, JoinHandle<()>);
 
 fn start(
@@ -1946,7 +2022,7 @@ fn start(
         &watch::Sender<Connectivity>,
         &watch::Sender<Settings>,
     ),
-    mail: mpsc::UnboundedSender<crate::mail::Input>,
+    tell: &Told,
     is_synced: bool,
 ) -> Running {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -1962,7 +2038,8 @@ fn start(
         network: network.subscribe(),
         settings: settings.subscribe(),
         notify: None,
-        mail,
+        mail: tell.mail.clone(),
+        accounts: Some(tell.accounts.downgrade()),
         events: EventSink::new(tx),
     });
     (opened.inputs, Events::new(rx), tokio::spawn(opened.run))

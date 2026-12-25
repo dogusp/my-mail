@@ -488,7 +488,8 @@ TestCase {
     function test_the_consent_message_shown_is_the_one_copied() {
         const h = make("needs-consent")
         h.signIn.clientId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-        const shown = child(h, "consentLead").text + "\n" + child(h, "consentIdLabel").text
+        const shown = ["consentLead", "consentLink", "consentAsks"].map(name => child(h, name).text).join("\n")
+                      + "\n" + child(h, "consentIdLabel").text
                       + child(h, "consentClientId").text + "\n" + child(h, "consentClose").text
         compare(shown, h.signIn.consentMessage)
         mouseClick(child(h, "copyMessage"))

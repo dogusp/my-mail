@@ -3,6 +3,8 @@ import MyMail
 
 // The window of a new event, or of one that is changed (DESIGN §3.29). Closing it keeps what was written on this computer and asks
 // nothing; the toast behind it says so.
+//
+// Nothing in the app opens it yet: it waits for the core's drafts of an event.
 CalendarWindow {
     id: window
 

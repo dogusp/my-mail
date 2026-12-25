@@ -20,6 +20,7 @@ mod live;
 mod model;
 mod offline;
 mod old_mail;
+mod page;
 mod permission;
 mod races;
 mod sign_in;

@@ -19,7 +19,7 @@ use my_mail_provider::{Client, ProviderError};
 use my_mail_store::{CopyState, ParcelEnd, ParcelRow, ParcelState, SentEnd, Store, StoreError};
 use tokio::time::Instant;
 
-use super::{Job, Parcel, What};
+use super::{Job, Parcel, What, Work};
 use crate::mail::Mailbox;
 use crate::reading::Problem;
 use crate::writing::courier::Way;
@@ -72,25 +72,31 @@ pub(in crate::writing) enum Sought {
 
 /// Why a look had no answer.
 #[derive(Debug, thiserror::Error)]
-enum NotSeen {
+pub(in crate::writing) enum NotSeen {
     #[error(transparent)]
     Provider(#[from] ProviderError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("there is no mailbox to look in")]
     NoMailbox,
+    #[error("the mailbox has no folder for sent mail")]
+    NoFolder,
 }
 
 /// The mailbox behind an outgoing server.
 pub(super) struct Behind {
-    store: Store,
+    pub(super) store: Store,
     account: AccountId,
     /// `None`: it cannot be reached now.
     mailbox: Option<ImapMailbox>,
 }
 
 impl Behind {
-    async fn folder(&self, role: FolderRole) -> Result<Option<ServerId>, StoreError> {
+    pub(super) fn mailbox(&self) -> Result<&ImapMailbox, NotSeen> {
+        self.mailbox.as_ref().ok_or(NotSeen::NoMailbox)
+    }
+
+    pub(super) async fn folder(&self, role: FolderRole) -> Result<Option<ServerId>, StoreError> {
         let folders = self.store.folders(self.account).await?;
         let mut folders = folders.into_iter();
         let folder = folders.find(|folder| folder.role == role);
@@ -151,29 +157,14 @@ impl Behind {
         if parcel.is_certainly_here() {
             return Ok(false);
         }
-        let mailbox = self.mailbox.as_ref().ok_or(NotSeen::NoMailbox)?;
-        let copy_size = parcel.for_sent.as_ref().unwrap_or(&parcel.bytes).size;
-        let sent = |since| SentMessage {
-            internet_id: &parcel.internet_id,
-            written_at: parcel.written_at,
-            size: parcel.bytes.size,
-            copy_size,
-            since,
-        };
+        let mailbox = self.mailbox()?;
         let says_so = |look| matches!(look, SentLook::Copy(_) | SentLook::Somewhere);
         let in_sent = async {
             let Some(folder) = self.folder(FolderRole::SentItems).await? else {
                 return Ok(false);
             };
-            let end = parcel.sent_end.as_ref();
-            let end = end.filter(|end| end.folder == folder);
-            let since = end
-                .and_then(|end| end.numbers)
-                .map(|(validity, next)| FolderPosition {
-                    validity,
-                    next: Some(next),
-                });
-            Ok(says_so(mailbox.was_sent(&folder, &sent(since)).await?))
+            let sent = sent_message(parcel, &folder);
+            Ok(says_so(mailbox.was_sent(&folder, &sent).await?))
         };
         let in_sent: Result<bool, NotSeen> = in_sent.await;
         if matches!(in_sent, Ok(true)) {
@@ -184,14 +175,33 @@ impl Behind {
                 return Ok(false);
             };
             // It comes back when the user is among those it went to, or by a list.
-            Ok(says_so(mailbox.was_sent(&folder, &sent(None)).await?)
-                || mailbox.is_told_of(&folder, &sent(None)).await?)
+            let sent = sent_message(parcel, &folder);
+            Ok(says_so(mailbox.was_sent(&folder, &sent).await?)
+                || mailbox.is_told_of(&folder, &sent).await?)
         };
         let in_inbox: Result<bool, NotSeen> = in_inbox.await;
         match in_inbox {
             Ok(true) => Ok(true),
             in_inbox => in_sent.and(in_inbox),
         }
+    }
+}
+
+/// What a mail is known by in `folder`, with where that ended before it left, when that is known of this folder.
+pub(super) fn sent_message<'a>(parcel: &'a ParcelRow, folder: &ServerId) -> SentMessage<'a> {
+    let end = parcel.sent_end.as_ref();
+    let numbers = end
+        .filter(|end| end.folder == *folder)
+        .and_then(|end| end.numbers);
+    SentMessage {
+        internet_id: &parcel.internet_id,
+        written_at: parcel.written_at,
+        size: parcel.bytes.size,
+        copy_size: parcel.for_sent.as_ref().unwrap_or(&parcel.bytes).size,
+        since: numbers.map(|(validity, next)| FolderPosition {
+            validity,
+            next: Some(next),
+        }),
     }
 }
 
@@ -220,10 +230,14 @@ impl<M> Parcel<M> {
         }
     }
 
-    /// my-mail ends: a look can be made at the next start.
+    /// my-mail ends: a look can be made at the next start, and what is done for a copy in Sent goes on there. An upload that is
+    /// cut off is noted, so it is looked for before another one.
     pub(in crate::writing) fn end_search(&mut self) {
         if self.way == Way::Parcel {
             self.end_look();
+        }
+        if let Some(job) = self.job.take_if(|job| job.what == What::Copy) {
+            job.work.abort();
         }
     }
 }
@@ -274,7 +288,7 @@ impl<M: Mailbox> Hub<M> {
             .cloned()
             .collect();
         let patience = self.config.look_patience;
-        let work = self.tasks.spawn(async move {
+        let work = Work::begin(&mut self.tasks, async move {
             let sought = tokio::time::timeout(patience, behind.seek(parcels)).await;
             Report::Ended(id, End::Sought(sought.unwrap_or(Sought::NoAnswer)))
         });
@@ -325,7 +339,7 @@ impl<M: Mailbox> Hub<M> {
         parcel.search = None;
         let parcels = parcel.row.parcels.iter();
         let found = parcels.filter(|one| one.state != ParcelState::Sent);
-        let ends = found.map(|one| (one.id, ParcelEnd::Sent(CopyState::None)));
+        let ends = found.map(|one| (one.id, ParcelEnd::Sent(CopyState::Looking)));
         parcel.ends.extend(ends.collect::<Vec<_>>());
         // What the store refuses is offered to it again, and until then it says that nobody knows, which sends nothing.
         let _ = self.write_item(id).await;

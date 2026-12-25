@@ -50,7 +50,7 @@ use tokio::time::Instant;
 use super::carrier::Handed;
 use super::copies::{HashWriter, is_damaged};
 use super::fetching::Sources;
-use super::parcels::Sought;
+use super::parcels::{Filed, Sought};
 use super::record::{AnswerWord, Fields, graph_id, read_outbox, seen, words_sent, words_there};
 use super::seal::NotSealed;
 use super::view::FileFault;
@@ -318,6 +318,8 @@ pub(super) enum End<M> {
     Looked(Result<Found, Trouble>),
     /// The same of one that was sealed here.
     Sought(Sought),
+    /// What came of a step for its copy in Sent.
+    Filed(Box<Filed>),
     /// It is whole, in a file of its own, and stored so.
     Sealed(Result<(), NotSealed>),
     /// With what became of it on the server that the user has to hear, and what of the mail lists changed.
@@ -485,6 +487,9 @@ pub(super) struct Courier<M> {
     pub(super) patience: std::time::Duration,
     /// How long a look holds ([`super::WritingConfig::look_holds`]).
     pub(super) look_holds: Duration,
+    /// Where a test holds a save that is about to write down what the server has.
+    #[cfg(test)]
+    pub(super) save_gate: std::sync::Arc<super::tests::StepGate>,
 }
 
 impl<M: Mailbox> Courier<M> {
@@ -834,6 +839,10 @@ impl<M: Mailbox> Courier<M> {
             seen_at: seen.and_then(|(at, _)| at),
             seen: seen.map(|(_, hash)| hash),
         };
+        #[cfg(test)]
+        if revision.is_some() {
+            self.save_gate.pass();
+        }
         Ok(self.store.draft_saved(self.draft, copy, revision).await?)
     }
 

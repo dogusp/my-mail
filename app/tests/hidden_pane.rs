@@ -420,8 +420,7 @@ fn what_is_open_stays_under_the_calendar() {
     app.expect_each(&[OPENED, "focus moved item=readingScroller "]);
     let mark = app.seen.len();
     app.press(&[keysym::CONTROL, key(b'2')]);
-    // The calendar is empty: its words have the keyboard (DESIGN §4.3).
-    app.focus("agendaWords");
+    app.focus("calendarHours");
     wait_for_nothing();
     app.press(&[keysym::CONTROL, key(b'1')]);
     app.focus("readingScroller");

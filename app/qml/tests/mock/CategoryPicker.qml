@@ -7,6 +7,7 @@ ListModel {
     id: model
 
     property string page: "categories"
+    property bool labels: false
     property string manageTitle: "Categories in Work"
     property int markedRow: -1
     property string markedText
@@ -139,6 +140,9 @@ ListModel {
     function recolour(row: int, colour: string) {
         record("recolour " + row + " " + colour)
         setProperty(row, "colour", colour)
+    }
+    function deleteQuestion(row: int): string {
+        return labels ? "Delete the label " + get(row).name + "?\nIts " + get(row).messagesText + " stay in All Mail." : ""
     }
     function deleteCategory(row: int) {
         record("deleteCategory " + row)

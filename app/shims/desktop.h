@@ -5,7 +5,7 @@
 #include <cstdint>
 
 #include <QtCore/QObject>
-#include <QtCore/QSizeF>
+#include <QtCore/QRectF>
 #include <QtCore/QString>
 
 #include "rust/cxx.h"
@@ -42,9 +42,9 @@ void allowNewWindow(const QString& token);
 QString systemDateFormat();
 QString systemTimeFormat();
 
-// How large a window can be on the screen that `window` opens on, beside the taskbar and the like, in its own pixels; an empty
-// size where there is no screen.
-QSizeF windowRoom(QObject* window);
+// Where a window can be on the screen that `window` opens on, beside the taskbar and the like, in its own pixels; empty where
+// there is no screen.
+QRectF windowRoom(QObject* window);
 
 // Puts `number` on the application's icon where the system shows its windows; 0 takes it away.
 void setIconNumber(int number);

@@ -41,12 +41,12 @@ use tokio::sync::{mpsc, watch};
 
 pub use adding::{
     AddingCommand, AddingState, CheckFailure, CheckStep, CheckSteps, ClientProblem, ConfirmServers,
-    FieldProblems, GoogleProblem, LeftOut, PasswordCard, ServerFields, ServerName, ServerTrouble,
-    TypedPassword, TypedServers,
+    FieldProblems, GoogleProblem, LeftOut, MailServerNames, PasswordCard, ServerFields, ServerName,
+    ServerTrouble, TypedPassword, TypedServers,
 };
 pub use beside::{Beside, BesideCommand, BesideKind, BesideProblem, BesideState};
 pub(crate) use failure::error_details;
-pub use page::{AccountPage, PageServers};
+pub use page::{AccountChange, AccountPage, PageServers};
 pub use permission::{AccountPermissions, Permission, PermissionCommand, PermissionState};
 pub use view::{
     AccountAction, AccountSummary, AccountsProblem, KeyringState, LocalProblem, ParentWindow,
@@ -349,6 +349,7 @@ impl Around {
             settings: self.settings,
             notify: Some(notify.inputs.clone()),
             mail: mail.inputs.clone(),
+            accounts: Some(opened.inputs.downgrade()),
             events: self.events,
         });
         opened.mail = Some(mail.inputs);

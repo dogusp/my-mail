@@ -18,6 +18,8 @@ FocusScope {
     // The search was closed: the view is back, and the keyboard with it.
     signal backRequested()
     signal detailsRequested()
+    // One was clicked: in a narrow window its event comes.
+    signal rowClicked()
 
     function focusList(reason: int) {
         list.focusList(reason)
@@ -98,6 +100,7 @@ FocusScope {
         footText: pane.search.footText
         onTopLeft: pane.boxRequested()
         onDetailsRequested: pane.detailsRequested()
+        onRowClicked: pane.rowClicked()
     }
 
     Accessible.role: Accessible.Pane

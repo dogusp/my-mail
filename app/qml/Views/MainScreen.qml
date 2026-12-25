@@ -32,6 +32,10 @@ FocusScope {
     required property var signIn
     required property var agenda
     required property var agendaDetails
+    // `CalendarView`, `CalendarDay` and `CalendarDate`.
+    required property var calendarView
+    required property var calendarDay
+    required property var calendarDate
     required property var nextMeeting
     required property var search
     required property var searchDates
@@ -90,7 +94,7 @@ FocusScope {
     readonly property bool paneBeside: (calendar || mainView.readingPaneShown) && !onePane
     // A message stands in the list's place, or a meeting in the agenda's.
     readonly property bool messageOpened: mainView.messageOpened && !paneBeside && !calendar
-    readonly property bool canGoBack: messageOpened || (calendar && agendaSteps.canGoBack)
+    readonly property bool canGoBack: messageOpened || (calendar && calendarScreen.canGoBack)
     // No room for the folders beside the others; `narrow` follows it once it is known whether they stay.
     readonly property bool tight: cramped || ((calendar || mainView.readingPaneShown) && hostWindow.width < Theme.folderPaneAutoHide)
     property bool narrow: tight
@@ -154,22 +158,10 @@ FocusScope {
     function focusAfterLayout() {
         if (!visible || !listening || elsewhere || (focusItem?.visible && paneOf(focusItem) !== ""))
             return
-        if (paneBeside && (calendar ? meetingPane : outboxShown ? outboxMessage : readingPane) === lastArea)
+        if (paneBeside && (calendar ? calendarScreen.eventPane : outboxShown ? outboxMessage : readingPane) === lastArea)
             focusReading(Qt.OtherFocusReason)
         else
             focusMain(Qt.OtherFocusReason)
-    }
-
-    // The agenda and its meeting where there is one pane at a time (§3.44).
-    PaneSteps {
-        id: agendaSteps
-
-        narrow: screen.onePane
-        area: panes
-        secondPart: meetingPane
-        onSecond: host.pointed && screen.within(host.anchor, meetingPane)
-        onSecondEntered: (reason) => meetingPane.focusPane(reason)
-        onFirstEntered: (reason) => agendaList.focusList(reason)
     }
 
     function toggleFolders() {
@@ -245,7 +237,7 @@ FocusScope {
 
     // Esc, the arrow or Alt+Left in a message or a meeting: back to its row.
     function leaveMessage(reason: int) {
-        if (calendar && agendaSteps.back(reason))
+        if (calendar && calendarScreen.goBack(reason))
             return
         if (messageOpened) {
             moveReason = reason
@@ -359,7 +351,7 @@ FocusScope {
         if (searching)
             results.focusResults(reason)
         else if (calendar)
-            agendaList.focusList(reason)
+            calendarScreen.focusBody(reason)
         else if (outboxShown)
             outboxList.forceActiveFocus(reason)
         else
@@ -368,7 +360,7 @@ FocusScope {
 
     function focusReading(reason: int) {
         if (calendar)
-            meetingPane.focusPane(reason)
+            calendarScreen.eventPane.focusPage(reason)
         else if (outboxShown)
             outboxMessage.focusPane(reason)
         else
@@ -395,7 +387,7 @@ FocusScope {
         if (!calendar && (name === "list" || name === "reading"))
             mailPart = name
         if (name.length > 0)
-            lastArea = name !== "reading" ? null : [meetingPane, outboxMessage, readingPane].find(area => within(focusItem, area))
+            lastArea = name !== "reading" ? null : [calendarScreen.eventPane, outboxMessage, readingPane].find(area => within(focusItem, area))
         // What had it is gone and left it to the screen, where no key does anything.
         if (focusItem === screen)
             leftFocus.start()
@@ -415,10 +407,10 @@ FocusScope {
         if (!item)
             return ""
         return within(item, folderPane) ? "folders"
-             : within(item, messageList) || within(item, agendaList)
+             : calendarScreen.hasEventPane && within(item, calendarScreen.eventPane) ? "reading"
+             : within(item, messageList) || within(item, calendarScreen)
                || within(item, results) || within(item, outboxList) ? "list"
-             : within(item, readingPane) || within(item, meetingPane)
-               || within(item, outboxMessage) ? "reading"
+             : within(item, readingPane) || within(item, outboxMessage) ? "reading"
              : within(item, header) ? "header" : ""
     }
 
@@ -446,7 +438,7 @@ FocusScope {
             panes.push("folders")
         if (!canGoBack)
             panes.push("list")
-        if (paneBeside || canGoBack)
+        if (calendar ? calendarScreen.hasEventPane : paneBeside || messageOpened)
             panes.push("reading")
         panes.push("header")
         if (toastHost && toastHost.toast.opened)
@@ -785,19 +777,33 @@ FocusScope {
             onRowClicked: (at) => screen.rowClicked(at)
         }
 
-        AgendaList {
-            id: agendaList
+        CalendarScreen {
+            id: calendarScreen
 
-            objectName: "agendaPane"
-            x: messageList.x
-            width: messageList.width
+            objectName: "calendarArea"
+            x: screen.listX
+            width: parent.width - x
             height: parent.height
-            visible: screen.calendar && agendaSteps.firstShown
+            visible: screen.calendar
+            narrow: screen.onePane
+            calendar: screen.calendarView
+            calendarDay: screen.calendarDay
+            date: screen.calendarDate
             agenda: screen.agenda
-            onDetailsRequested: agendaSteps.open(null, Qt.TabFocusReason)
-            onRowClicked: {
-                if (screen.onePane)
-                    agendaSteps.open(null, Qt.OtherFocusReason)
+            agendaDetails: screen.agendaDetails
+            eventPointed: host.pointed && screen.within(host.anchor, calendarScreen.eventPane)
+            // Not connected yet, and so not offered. Each waits for its part of the core's calendar (`my_mail_core::calendar`):
+            // `details` for one event of any provider (`agendaDetails` knows Microsoft's coming days alone); `question` and `target`
+            // for changing, moving and deleting; `quick` for making events; `zones` and `hasSettings` for the week's settings;
+            // `search` for the events in a search. The list of calendars and the small month (`CalendarPane`) wait for the
+            // commands that show and hide a calendar; until then the folders stay beside the calendar.
+            hasSettings: false
+        }
+        Connections {
+            target: screen.calendarView
+
+            function onAccountWanted() {
+                screen.addAccount()
             }
         }
 
@@ -805,11 +811,11 @@ FocusScope {
             id: listSplitter
 
             objectName: "listSplitter"
-            visible: screen.paneBeside
+            visible: screen.paneBeside && !screen.calendar
             z: 1
             x: screen.listX + screen.listWidth - Theme.splitterLine - Math.floor(width / 2)
             height: parent.height
-            name: screen.calendar ? "Agenda width" : screen.outboxShown ? "Outbox width"
+            name: screen.outboxShown ? "Outbox width"
                 : screen.searching ? "Search results width" : "Message list width"
             size: screen.listWidth
             minimum: Theme.listPaneMin
@@ -855,19 +861,6 @@ FocusScope {
             outbox: screen.outbox
             backText: screen.backText
             onLeaveRequested: screen.leaveMessage(Qt.TabFocusReason)
-        }
-
-        AgendaMeeting {
-            id: meetingPane
-
-            objectName: "meetingArea"
-            x: readingPane.x
-            width: readingPane.width
-            height: parent.height
-            visible: screen.calendar && agendaSteps.secondShown
-            details: screen.agendaDetails
-            backText: agendaSteps.canGoBack ? "Back to Agenda" : ""
-            onBackRequested: screen.leaveMessage(Qt.TabFocusReason)
         }
 
         Timer {

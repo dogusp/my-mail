@@ -62,6 +62,7 @@ mod roles;
 mod rules;
 mod schema;
 mod search;
+mod sent_copies;
 mod space;
 mod store;
 mod sync;
@@ -103,7 +104,7 @@ pub use contacts::{
     ContactToRead, ContactsOf, FileFrom, Lately, MessageWith, OpenContact, OpenGroup, PLACE_GONE,
     SameBy, ShownGroup, SuggestedContact, Twins, fields_changed_elsewhere,
 };
-pub use dav_servers::MovedServers;
+pub use dav_servers::{DavDeclined, MovedServers};
 pub use draft_answers::DraftAnswer;
 pub use draft_files::{Copied, CopyError};
 pub use draft_rows::{DraftListing, DraftToList, ListedDraft};
@@ -144,6 +145,7 @@ pub use search::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, MailQuery, SNIPPET_CHARS,
     SearchOrder,
 };
+pub use sent_copies::SentCopies;
 pub use space::ToFetch;
 pub use store::{PURGE_CHUNK, Store};
 pub use sync::SyncState;

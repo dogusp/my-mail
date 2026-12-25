@@ -10,9 +10,10 @@ use cxx_qt_lib::{
 };
 use my_mail_core::{AgendaCommand, AgendaEvent, Command, Event, EventKey, Timestamp};
 
-use super::agenda_view::{AgendaView, Effect, Face, Row, Step, next, plan};
+use super::agenda_view::{AgendaView, Effect, Face, Row, next};
 use super::desktop::parent_window;
 use super::hub;
+use super::list_rows::{Step, plan};
 use super::sign_in::send;
 use super::when::Calendar;
 use crate::context;
@@ -181,7 +182,7 @@ pub struct AgendaRust {
     face: Face,
     /// What the status bar was told.
     status: Option<String>,
-    shown: bool,
+    open: bool,
     view: AgendaView,
 }
 
@@ -200,7 +201,7 @@ impl Default for AgendaRust {
             rows: Vec::new(),
             face,
             status: None,
-            shown: false,
+            open: false,
             view,
         }
     }
@@ -263,7 +264,7 @@ impl qobject::Agenda {
     /// that whoever hears of it sees everything in place.
     fn show(mut self: Pin<&mut Self>, calendar: &Calendar) {
         let new = self.view.rows(calendar);
-        for step in plan(&self.rows, &new) {
+        for step in plan(&self.rows, &new, |row| row.key.clone()) {
             self.as_mut().replay(step);
         }
         debug_assert_eq!(self.rows, new, "Qt sees the view's rows");
@@ -314,7 +315,7 @@ impl qobject::Agenda {
     }
 
     /// Makes one step, with Qt's notifications around it.
-    fn replay(mut self: Pin<&mut Self>, step: Step) {
+    fn replay(mut self: Pin<&mut Self>, step: Step<Row>) {
         let root = QModelIndex::default();
         // SAFETY: each begin call is paired with its end call right after the rows change; a step's
         // range is not empty and is in the rows (tested).
@@ -370,7 +371,7 @@ impl qobject::Agenda {
 
     /// A minute went by: the clock's conventions or its time zone may be others now.
     pub(crate) fn minute(self: Pin<&mut Self>) {
-        if self.shown {
+        if self.open {
             self.with(|_, _| {});
         }
     }
@@ -385,11 +386,16 @@ impl qobject::Agenda {
         self.with(AgendaView::open_today);
     }
 
-    fn set_shown(mut self: Pin<&mut Self>, shown: bool) {
-        self.as_mut().rust_mut().shown = shown;
+    /// The calendar stands in the place of mail, in whichever view: no key acts on the mail behind it.
+    pub(crate) fn calendar_open(mut self: Pin<&mut Self>, open: bool) {
+        self.as_mut().rust_mut().open = open;
+        self.with(|view, _| view.set_open(open));
+        hub::set_agenda_shown(open);
+    }
+
+    fn set_shown(self: Pin<&mut Self>, shown: bool) {
         self.with(|view, calendar| view.set_shown(shown, calendar));
         hub::agenda_details(move |details| details.set_seen(shown));
-        hub::set_agenda_shown(shown);
     }
 
     fn try_again(self: Pin<&mut Self>) {

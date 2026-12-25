@@ -946,6 +946,9 @@ async fn what_the_server_lacks_is_counted_for_each_account() {
             .await
             .unwrap();
     }
+    // Nor is one that was sent and waits only for its copy in Sent.
+    let sent = store.add_draft(new(one, "sent")).await.unwrap();
+    store.write_outbox(sent, queued("sent")).await.unwrap();
     // A draft that is not to be sent is no unsent mail.
     let d = store.add_draft(new(one, "d")).await.unwrap();
     for name in ["Red", "Blue"] {

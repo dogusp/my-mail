@@ -793,7 +793,7 @@ nothing goes out from such an account). The way says when a file is where it has
   counts as "may have been sent".
 
 *Sending through a mail server.* The hub has the message made (a **parcel**) as soon as the mail is in the outbox and its window is gone, with or without a connection, and
-then hands it to the outgoing server. This way is for accounts at mail servers; Gmail's comes on top of it. Not built yet: my-mail's own copy in Sent, and drafts kept at a
+then hands it to the outgoing server. This way is for accounts at mail servers; Gmail's comes on top of it. Not built yet: drafts kept at a
 mail server (its window says until then that they are only here). From an account whose way is not built (Gmail's API) Send says so (`SendBlocker::NoWay`), and nothing gets into the outbox.
 
 - A parcel says what it was made of, and is the mail's only while that is what is agreed to. After any other agreement it is made anew; Undo and "Take back" delete it with its bytes.
@@ -812,7 +812,13 @@ mail server (its window says until then that they are only here). From an accoun
   sends nothing when the first is found; when nobody answers it, the mail goes, as the user decided.
 - Where Sent ends is asked for beside the transfer and noted with the mark (`parcels.sent_end`), as a server's search can be behind: what came since is looked at one by one. A mailbox that does not say so in 5 s
   (`end_patience`) holds nothing back.
-- Quitting waits for no look; the next start looks again. How long nobody knew is counted from the mark, so a mail of yesterday is looked for once before the user is asked.
+- **The copy in Sent** (`parcels/copying.rs`) is a step of its own after "Sent", which nobody waits for and which never leads to another sending. Many servers put one there by themselves and don't say so. It is looked for at once, after 3 s
+  and 15 s, and where the server is known to keep copies also after 1 and 5 min. Then ours is put there, read, with Bcc; that is written down first, so after a lost answer or a crash it is looked for before anything is uploaded
+  again. When the server's own comes after ours, ours goes, but only when exactly these two are there and each is known (`ImapMailbox::yield_in_sent`).
+- Who keeps copies is learned from the first mail (`Store::note_sent_copy`, `account_sending`), and what the user chose comes before it: `Server` chosen where nobody keeps one means that there is to be none.
+- A mailbox that is full, five refusals, a damaged file or a mailbox without a folder for sent mail: `CopyMissing` in the outbox, with `CopyAgain` ("Try the copy again"). The only copy is here then. A look in Sent that is refused five times ends the same way: the server is asked once to take ours, and its no is what the user hears; with `Server` chosen there is nothing to miss. It is not counted among the mails that could not be sent, as it was; it counts as a change that
+  hasn't reached the server when the account is removed. The row of a mail stays until its copy is settled.
+- Quitting waits for no look and for no copy; the next start goes on with both. How long nobody knew is counted from the mark, so a mail of yesterday is looked for once before the user is asked.
 - Refused for good after that, it is `NotSentAgain`: the first one may have arrived, so nobody says that it did not, and "It was sent" takes it out. When the sealed bytes turn out damaged, "Try again" makes them
   anew from what was written, but only while nothing of the mail may be out: another one beside it would be a second mail.
 - An account sends one mail after the other. A refused password for sending is not tried again until the account's sign-in changes: servers lock an account after a few.
@@ -830,7 +836,7 @@ mail server (its window says until then that they are only here). From an accoun
 - An answer names what it answers itself (`record::Thread`): from the original's header, or, when only its text is kept, by its own `Message-ID`.
 
 `tests/sealed.rs` holds both against a store and an outgoing server that does something wrong at each step; `tests/sealing.rs` holds what the hub does with the first,
-and `tests/handing.rs` what it does with the second. `tests/looking.rs` has the looks. `tests/upgraded.rs`
+and `tests/handing.rs` what it does with the second. `tests/looking.rs` has the looks and `tests/copying.rs` the copy in Sent. `tests/upgraded.rs`
 opens the outbox of an earlier version and proves that what waited there goes once.
 
 `tests/steps.rs` ends the hub, and fails a request, at each request of a sending in turn, whether the
@@ -865,6 +871,8 @@ server did it or not.
   that were not on this computer are fetched from there. The old one may have been sent from another device: which draft took its place is
   written down in the same step (`drafts.left_for`, migration 16), and that one is not sent until the old one was looked at, also after a restart. It does not wait for
   what only a sign-in helps, or once asking again did not help: the user may have left that account for that reason.
+  Before the draft moves, whatever still runs for it is stopped *and waited for* (`parcels::Work::stop`): a save that wrote down its message only
+  afterwards would give the new draft the old account's message, and our own deletion would look like one made elsewhere.
 - *What was agreed to is one record.* The outbox keeps what the user agreed to send: this version of the text, from this account, with these files
   (`outbox.agreed_*`, migration 17). It is written in the same step as the message's state and as whatever changes it ("Send without the files" takes the
   files out in that step), and the check right before the sending clears nothing else: what does not match it exactly fails (`NotAsAgreed`) and
@@ -1890,7 +1898,8 @@ for every later one.
 | `accountName`, `accountAddress`, `accountInitials`, `accountKind` | `QString` | The account a state is about: state 3 (signed in), 5 (already here), 11 (the account the sign-in was for), 12 (the account "Sign in again" was started for; empty after an add or a held sign-in that met a removal, and the card then says "This account"); `accountKind` is "Work" or "Personal". Shown as plain text: state 3 draws "Signed in as", the name (500 `text`) and "<address>." as separate plain runs; nothing the server sends is ever markup. |
 | `clientId` | `QString` | The application (client) id the administrator approves in the consent card: the one the core's `AdminApprovalNeeded` names, which is my-mail's own or the organisation's own registration. my-mail's own before any. |
 | `consentMessage` | `QString` | The message for the IT team with `clientId` (DESIGN §3.3), what `copyMessage` copies. |
-| `consentLead`, `consentIdLabel`, `consentClose` | `QString`, constant | The message's fixed parts, so the card draws the same words with the id in `mono` between them: `consentLead + "\n" + consentIdLabel + clientId + "\n" + consentClose` is `consentMessage` (the words are written once, in Rust; `tst_SignInCard` checks shown = copied). |
+| `consentLink` | `QString` | The page where an administrator approves `clientId` for the whole organisation. |
+| `consentLead`, `consentAsks`, `consentIdLabel`, `consentClose` | `QString`, constant | The message's fixed parts, so the card draws the same words with the page and the id in `mono`: lead, `consentLink`, asks, id label with `clientId`, close, a line each, are `consentMessage` (the words are written once, in Rust; `tst_SignInCard` checks shown = copied). |
 | `finished(accountId)` | signal | The sign-in shown is over, decided by the core's states: signed in (the account), "Go to it" (the account already here), or back to `first-start` from any other state (empty). The sign-in dialog closes on it; with an account, the window (`Main.qml`, its only handler) makes it the current row of Settings → Accounts when that is open, and after Add an account in the folder pane opens its Inbox (`Folders.showAccount`). |
 | `start()` | invokable | Sign in with my-mail's registration: Add a Microsoft account (first start), Settings → Add an account, Add another account, Add it again (12). Shows `waiting` without links before it returns, so a view that opens the sign-in dialog right after never shows first start's words in it. Names no account (an earlier sign-in's account is cleared). |
 | `signInAgain(accountId)` | invokable | "Sign in again" for that account (a row of Settings → Accounts): `SignInAgain`, `waiting` at once, and the account is remembered with the start, so states 11 and 12 name it, also after "Try again". An id not in the core's last list starts nothing. |
@@ -1969,6 +1978,10 @@ opens on what was started. The dialog never shows first start's welcome.
 **`AddAccount`** (QObject; 2026-12-24, DESIGN §3.32 to §3.35). One card at a time: the address, every provider but
 Microsoft, a new password, changed servers. `adding_view.rs` decides which card comes, `adding_card.rs` holds the words;
 `AddingCard` draws the parts. `AccountCard` shows `SignIn`'s card instead while `SignIn.state` is not `first-start`.
+A yes that can't be taken back ("Trust it", "Use …", "Ask", "Change anyway", and "Use …" of `BesideCard`) counts only once its question has stood
+there for longer than the system's double click, a second at least (`consent.rs`): the second press of a double click, or a key that is held,
+was meant for the question before. One that comes too soon does nothing and begins the wait again. The answer names the server or the fingerprint
+that was on the card.
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
@@ -1991,9 +2004,25 @@ Microsoft, a new password, changed servers. `adding_view.rs` decides which card 
 | `opened()` | signal | The core shows a card for an account that is here: the window opens the dialog, over Settings if that is open. |
 | `announcement(text)` | signal | Words for screen readers. |
 
-**`AccountPage`** (QObject): a mail account's own page. `shown`, `title`, `line`, `works` (`{text, works}`), `rows`
-(`{action, title, line}`; without an action the row only tells), `problem`, `details`; `open(accountId)`,
-`press(action)`, `close()`. It closes itself when the account goes.
+**`AccountPage`** (QObject): a mail account's own page. `shown`, `title`, `line`, `works` (`{text, works}`), `problem`,
+`details`, and what it says is always what the core has, never what was just clicked:
+
+- `notice` (`{title, text, action, button}`; an empty title: none): what the user has to look at, "Which folder is which?" while the
+  folders are only guessed.
+- `rows` (`{action, title, line, warning, control, button, value, checked}`). `control` is `button` (without a word of it the row only
+  tells), `text` (the name, `value`) or `check` (`value` beside the box); `warning` shows `line` as one.
+- `open(accountId)`, `press(action)`, `rename(name)`, `check(action, checked)`, `close()`; `wanted(accountId)`: the page is asked for from
+  outside Settings, by the toast about a calendar and contacts.
+
+It closes itself when the account goes. "my-mail found out that this server keeps none" is said only once the store knows it.
+
+**`BesideCard`** (QObject; DESIGN §3.35): the cards about the calendar and the contacts beside a mail server, opened by their rows on the
+page. `shown`, `state`, `sign`, `title`, `text`, `words`, `note`, `busyText`, `details`, `lines`, `buttons`, `links`, `fieldLabel`,
+`fieldProblem` and `canGoBack` are those of `AddAccount`; `user` is what stands beside the password; `form` is `{label, hasBoth, address,
+user, problem, contactsProblem}`, there when servers are typed (it has a label). `press(action)`, `signIn(user, password)`,
+`connectTo(address, user, password)`, `connectApart(…)` with a server of their own for the contacts, `back()`, `close()`, after which
+what is being tried goes on, `copyDetails()`. `beside_view.rs` decides which card there is; one server that serves both has one card. Its
+fields are empty for each new question, and a password is kept nowhere.
 
 **`FolderRoles`** (QObject): "Which folder is which?". `shown`, `busy`, `canConfirm`, `problem`, `rows` (`{label,
 choices, choice, problem}`); `open(accountId)`, `choose(row, choice)`, `confirm()`, `close()`, which answers nothing.
@@ -2059,7 +2088,7 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `automatic_replies` | `changes`, when there is `unsaved` | What the user wrote and has not saved, or what could not be saved. `known` is the server's; `turned_off` only serves the Undo of "Turn off", which the user did on purpose. |
 | `drafts`, `draft_files`, `draft_answers` | `changes`, one for each draft that differs from the server's | See *Drafts* above. The files under `drafts/` are copies that belong to them. |
 | `drafts_to_list` | no | Which drafts' rows in Drafts are to be written again; the drafts themselves are counted above. |
-| `outbox`, `parcels` | `unsent` | Mail that would never be sent, and what it was sealed as; one that may have been sent is counted too. |
+| `outbox`, `parcels` | `unsent`; `changes` for one that was sent and whose copy is only here | Mail that would never be sent, and what it was sealed as; one that may have been sent is counted too. A copy is only here while it is looked for, on its way to Sent or missing there (`CopyState::is_only_here`, which every new state has to answer). |
 | `parcel_ids` | no | Which mail of ours an answer from somebody in Bcc belongs to. The answers go with the account. |
 | `draft_copies` | no | Which versions of a draft are on the server. |
 | `account_sending` | no | What was learned about the outgoing server. It is asked again. |
@@ -2082,6 +2111,7 @@ until nobody reads it. The test `losses::tests::somebody_decided_about_every_tab
 | `step_changes` | no | What Undo and "Try again" go by. What was done is on the server; what was not is counted above. |
 | `account_servers` | no | Which mail servers the account has. They are found or typed again when it is added again. |
 | `account_dav_servers`, `account_dav_hosts` | no | Where its calendars and contacts are, and the further hosts the user agreed to. Found or typed again as well. |
+| `account_dav_declined` | no | That the user wants no calendar or no contacts beside the mail ("Don't use it"). Asked again. |
 | `account_capabilities`, `account_permissions` | no | What the servers announced or the user permitted; asked again. |
 | `confirmed_folders` | no | Which folder is which, where the server doesn't say. my-mail asks again. |
 | `favourite_folders`, `collapsed_accounts`, `collapsed_folders`, `recent_folders` | no | How the folder pane looks. |
@@ -2252,7 +2282,7 @@ read completely; until then its list is whole.
 | --- | --- | --- |
 | `state` | `QString` property | `synced`, `syncing`, `offline`, `slow`, `needs-sign-in`, `problem` (mail could not be read or saved) or `first-load`: the dot's colour. Several accounts share the bar: offline first, then what needs the user, then what is slow, then what goes on. |
 | `text` | `QString` property | What it says; empty before the core has answered (no dot then). |
-| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. With one pane at a time "Inbox · 7 unread", and "1 of 214" while a message is open. While the agenda is shown: "Today · 5 meetings, next in 12 min". |
+| `folderText` | `QString` property | "Inbox · 214 messages, 7 unread"; empty during the first load. With one pane at a time "Inbox · 7 unread", and "1 of 214" while a message is open. While the calendar is shown, in any view: "Today · 5 meetings, next in 12 min". |
 | `waitingText` | `QString` property | "3 changes waiting", while they cannot be sent; `text` says "Syncing 3 changes…" when they are. |
 | `outboxText` | `QString` property | "2 messages waiting to send · 2 need you", empty for none: a link to the outbox (§9.7). |
 | `ageText` | `QString` property | "my-mail is 3 months old", once a month from three months after the release on (DESIGN §3.47); else empty. A click opens Settings → About. |
@@ -3171,7 +3201,7 @@ wrote: untrusted, plain text, as in §9.5. Invokables given a row that does not 
 | `nextRow(row, step)` | invokable, `int` | The next row that can be chosen (`event`, `all-day`, `more`), up (-1) or down (1); -1 for none. |
 | `isMore(row)`, `showMore(row)` | invokables | `showMore` puts the folded all-day events in the place of the row. |
 | `join(row)` | invokable | |
-| `setShown(shown)` | invokable | Somebody sees it: the core tells the time (`AgendaCommand::Show`). |
+| `setShown(shown)` | invokable | Somebody sees the list. That the calendar is open at all is said by `CalendarView.setShown` (§9.14). |
 | `revealRequested(row)` | signal | The row goes a third from the top: the present time when the agenda opens and on "Today", the meeting when the card opened it. |
 | `announcement(text)` | signal | For screen readers. |
 
@@ -3597,11 +3627,12 @@ too late has only `TooLate`, which ends its opening too, and `UndoDiscard` with 
 names what was not done (another account, a pasted picture without room, a picture as a file, a file taken out or tried again), and the mail's state follows as it still is. A failed `SetAccount` or `RemoveFile` is no failed
 saving, and `SaveState::Error` is not used for it. `SignaturePictureRefused` is for a picture no signature can show. `tests/answered.rs` has each.
 
-Three states have a sentence of their own, all among those that need the user. Two are about what another device did while the message waited:
+Four states have a sentence of their own, all among those that need the user. Two are about what another device did while the message waited:
 
 | `OutboxState` and `Notice` | What happened | What helps |
 | --- | --- | --- |
 | `NotSentAgain` | It was refused when it was sent again, and an attempt before that had no answer. | `Look`; `SendAgain`; `WasSent` ("It was sent, remove it"). When its sealed bytes are damaged, `TakeBack` ("Open as a draft") in place of `SendAgain`: what is written becomes another message. |
+| `CopyMissing` | It was sent, and the server did not take the copy for Sent. | `CopyAgain`; `DeleteUnsent` lets it go |
 | `AlreadySent` | It was sent there, perhaps with another text. Also when an attempt of ours had no answer and what went out is not what is written here. | `WasSent` ("It was sent, remove it"); `TakeBack` opens what is written here as a new draft. `SendAgain` does nothing: the recipients would have it twice. |
 | `DeletedElsewhere` | It was deleted there, so it was not sent. | `SendAgain` ("Send anyway"), `TakeBack`, `DeleteUnsent`. |
 
@@ -3901,6 +3932,78 @@ empty space under the folders (-1), and an entry may have `available: false`: it
 (`Shown::folded`, §9.11) `Reading` has the sentence of `ConversationLine`, a row for `ConversationMore` and the sentence of
 `ConversationMissing` (§9.5: `countText`, `moreText`, `missingText`), `orderText` with `turnRound()`, and `heading` for the date headings. `Messages` has `moreText` and `showMore(row)` (§9.3) for `ConversationListMore`, which stands under the last message shown.
 
+### 9.14 The interface of the calendar
+
+Written from the approved boards (DESIGN §3.27 to §3.31). `CalendarView`, `CalendarDay` and `CalendarDate` stand on the calendar's hub (`calendar::view`): it
+knows the days, what stands where, what is chosen and the present time. The bridge (`calendar_view.rs`, `calendar_rows.rs`, `calendar_text.rs`) joins them
+into pieces and writes the words; QML turns minutes, columns and lanes into places. **No pixels in Rust, no dates in QML.** Titles, places and names are
+what others wrote: plain text, as in §9.5. Rows are known by their event and day, so that a change touches only what changed.
+
+An answer with a smaller request number than the last one is old and dropped; the same number comes again whenever something changed. The hub ticks, not
+the interface.
+
+`CalendarScreen` takes the objects of what the core doesn't answer yet as `null` (events' details, making and changing them, search, the second time zone);
+their lines, keys and panels are not there then. Its stand-ins in `app/qml/tests/mock/` have more than the tables below for that reason, and
+`tests/qml.rs` names what. The agenda view shows `Agenda` and `AgendaDetails` (§9.10) until the hub answers for an event's details.
+
+**`CalendarView`** (`QAbstractListModel`): what is drawn; an event of three days in two weeks of a month is two rows.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `piece` | `QString` | `block` (among the hours), `bar` (whole days), `line` (month), `mark` and `mark-bar` (narrow month), `more` ("+2", "+3 more"), `more-bars` ("2 more" over the hours). |
+| `eventKey` | `QString` | The same for all pieces of an event; empty for a "more". |
+| `week`, `day`, `days`, `lane` | `int` | Its week in a month, its first column, how many it covers, its row from the top. |
+| `topMinute`, `bottomMinute` | `int` | The room it takes, in minutes since midnight. |
+| `from`, `until` | `int` | Its true time on this day. |
+| `column`, `wide`, `columns` | `int` | Beside others: its column, how many it takes, how many there are. `column` is its place among the marks in a narrow month. |
+| `crowded` | `bool` | It shares its day with a "+2". |
+| `fromEarlier`, `goesOn` | `bool` | It is cut at that end. |
+| `title`, `timeText`, `rangeText`, `placeText` | `QString` | "10:00", "10:00–10:15"; on a day of 25 hours with the zone. |
+| `shape`, `colour`, `meaning` | `QString` | The calendar's look, and how the time is meant. |
+| `over`, `current` | `bool` | It is over; it is the chosen event. |
+| `signs` | `QString` | Names of icons from left to right, separated by spaces. |
+| `moreText`, `spokenName` | `QString` | "+2"; the sentence of DESIGN §3.30. |
+| `held`, `movable` | `QString` | While it is dragged, and what a drag does. Empty until the core moves events. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `state`, `pageTitle`, `pageNote`, `pageAction`, `pageActed()` | `QString` properties, invokable | `loading`, `ready`, or a page: `offline` (nothing is here yet), `none` (no account has a calendar). |
+| `view`, `titleText`, `weekText` | `QString` properties | `day`, `work-week`, `week`, `month`, `agenda`; "14–18 December 2026", "Week 51". |
+| `days` | list of objects | `key`, `number`, `label`, `weekday`, `today`, `work`, `outside`, `spoken`, and `clockFrom`, `clockUntil`, `clockText` for the hour that is missing or comes twice. |
+| `weeks`, `hours`, `secondHours`, `zoneHere`, `zoneThere` | `QStringList` and `QString` properties | The names at the sides; the second hours are empty for none. |
+| `workFrom`, `workUntil`, `hourHeight`, `canGrow`, `canShrink`, `lanes` | properties | Minutes; the height before the text size; the rows over the hours. |
+| `nowDay`, `nowMinute`, `nowText` | properties | The present; -1 when it is on none of the days. |
+| `emptyText`, `widestTime`, `marks`, `bars` | properties | "Nothing this week."; the width of the hours' column; the narrow month; `{ id, icon, text, actions }` under the view bar. |
+| `currentRow`, `cursorDay`, `cursorFrom`, `cursorUntil`, `cursorSpoken` | properties | The chosen piece, or the chosen free time or day; -1 for the other one. |
+| `setShown(shown)`, `setRoom(days, columns, lines, narrow)` | invokables | The calendar stands in the place of mail: the core tells the time (`AgendaCommand::Show`), no key acts on the mail behind it, notifications count that mail as unseen, and the status bar speaks of today. What has room. |
+| `showView(view)`, `go(step)`, `goBy(what, step)`, `goToday()`, `tallerHours(step)` | invokables | `what` is `week` or `month`. |
+| `move(direction, screen)`, `stretch(step)`, `openChosen()` | invokables | The keys; `screen` is how many minutes of the day are on it. |
+| `open(row)`, `pressDay(day)`, `chooseDay(day)`, `openDay(day)` | invokables | The pointer on a piece, and on a day of a month. |
+| `pressTime(day, minute)`, `pullTime(day, minute)`, `releaseTime()`, `letGoTime()` | invokables | The pointer on free time; the core makes half hours of it. |
+| `barActed(bar, action)` | invokable | "Sign in". |
+| `pieceAt(row)`, `topAt(row)`, `bottomAt(row)` | invokables | Read a row. |
+| `keyMoved()`, `revealRequested(minute, atThird)`, `dayListRequested(row)`, `accountWanted()`, `announcement(text)` | signals | What the keys came to is brought on screen; the hours scroll; the list of a day opens at a piece (-1: in the middle); "Add a calendar account". |
+
+**`CalendarDay`** (`QAbstractListModel`): everything one day has.
+
+| Role | Type | Meaning |
+| --- | --- | --- |
+| `piece`, `title`, `timeText`, `rangeText`, `placeText`, `shape`, `colour`, `meaning`, `over`, `signs`, `current`, `fromEarlier`, `goesOn`, `spokenName` | | As above; `piece` is `bar` or `line`. |
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `title`, `currentRow` | properties | "Tuesday 15 December". |
+| `move(step)`, `open(row)`, `openDay()`, `close()` | invokables | `move` stops at the ends; `openDay` shows the day alone. |
+| `finished()` | signal | The list closes. |
+
+**`CalendarDate`** (`QObject`): going to a date.
+
+| Member | Kind | Meaning |
+| --- | --- | --- |
+| `understood`, `problem`, `canGo` | properties | "Monday 4 January 2027", or "No date matches “xyz”". |
+| `openWith()`, `setText(text)`, `go()` | invokables | |
+| `finished()` | signal | |
+
 ### 9.17 What is asked of the operating system
 
 Everything that is another thing on each system stands behind an interface that names none, with one file for each system behind it, chosen by
@@ -3966,7 +4069,14 @@ Neither Windows nor macOS counts as supported yet: my-mail has not run there.
   `MY_MAIL_TEST_SYSTEM`, so that the two other looks can be seen and tested on Linux.
 - **Windows' title area.** The window has no frame for Qt. `title_bar` gives its style the frame back, for which Windows draws shadow and corners and runs
   its animations, while Qt still answers that nothing of it takes room. Whatever answers `HTMAXBUTTON` gets the snap layouts, and then Windows tells of the
-  pointer there as of its own title bar: so the button's hover, press and click come from `WindowChrome` and not from Qt.
+  pointer there as of its own title bar: so the button's hover, press and click come from `WindowChrome` and not from Qt. Windows also said that the pointer
+  had left while it rested there, which took clicks away: whether it left is asked of the pointer's place. A maximised window's frame is put beyond the
+  screen's edges, as wide as the scaling makes it; ours draws only on what of it is on the screen (`title_bar::maximised`), with a pixel left free for
+  a taskbar that hides itself.
+- **The Mac's title area.** Qt lets the window reach under the title bar, and needs help with two things (6.12, `qcocoawindow.mm`). It makes such a window as
+  high as if it had a title bar besides, above its place: so `WindowChrome.opening` asks for that much less, and for a place, because a window that nearly
+  fills the screen would otherwise begin over the upper edge. And its flag for a bar without a ground does nothing on Intel, where Apple's `BOOL` has 8 bits:
+  so `title_bar::draw` tells AppKit itself, and that no title is to be written.
 - **The Mac's menu bar** is described in plain Rust, tested on every system against the table in DESIGN §3.46, and only put into `NSMenu` on a Mac. Its lines never
   change, their words and whether they can be done do, when a menu opens. **Keys stay the windows'**: each key has one owner, and what it does depends on where the
   keyboard is, which the bar can't know. So the bar shows the keys and answers them only while no window has the keyboard. "Copy", "Bold" and their like press

@@ -176,13 +176,18 @@ pub(crate) struct Davs {
     /// The tests' own network.
     #[cfg(test)]
     pub(crate) network: my_mail_dav::TestNetwork,
+    /// How long after a try that nobody answered the next one comes. It grows from there.
+    pub(crate) first_pause: Duration,
 }
 
 impl Davs {
     #[cfg(not(test))]
     pub(crate) async fn load() -> Result<Self, DavError> {
         let finder = Finder::load().await?;
-        Ok(Self { finder })
+        Ok(Self {
+            finder,
+            first_pause: Duration::from_secs(30),
+        })
     }
 
     /// In a test nothing is reached that the test didn't put up.
@@ -318,6 +323,11 @@ impl<V> Shared<V> {
             }
             !same
         });
+    }
+
+    /// Has everybody who follows the accounts read them again: the services are the same, but the accounts are called something else.
+    pub(crate) fn accounts_renamed(&self) {
+        self.mailboxes.send_modify(|_| {});
     }
 
     /// The token services, for the manager to change. Held only for a moment, never across an

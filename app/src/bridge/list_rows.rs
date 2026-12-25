@@ -625,6 +625,58 @@ impl<R: Row> Planned<R> {
     }
 }
 
+/// A step that turns the rows shown into new ones; positions are those of the moment it is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step<R> {
+    Remove { first: usize, count: usize },
+    Insert { first: usize, rows: Vec<R> },
+    Change { at: usize, row: R },
+}
+
+/// How `old` becomes `new`, in ranges: what stays keeps its place. A row is the same when its `key` is.
+pub(crate) fn plan<R: Clone + PartialEq, K: Eq + Hash>(
+    old: &[R],
+    new: &[R],
+    key: impl Fn(&R) -> K,
+) -> Vec<Step<R>> {
+    let keys = |rows: &[R]| rows.iter().map(&key).collect::<Vec<_>>();
+    let stay = common(&keys(old), &keys(new));
+    let mut steps = Vec::new();
+    // From the end, so that the places before stay what they were.
+    let mut end = (old.len(), new.len());
+    let bounds = stay
+        .iter()
+        .rev()
+        .map(|&(from, to)| (Some(from), Some(to)))
+        .chain([(None, None)]);
+    for (from, to) in bounds {
+        let after = |at: Option<usize>| at.map_or(0, |at| at + 1);
+        let (first, first_new) = (after(from), after(to));
+        if first < end.0 {
+            steps.push(Step::Remove {
+                first,
+                count: end.0 - first,
+            });
+        }
+        if first_new < end.1 {
+            steps.push(Step::Insert {
+                first,
+                rows: new[first_new..end.1].to_vec(),
+            });
+        }
+        end = (from.unwrap_or(0), to.unwrap_or(0));
+    }
+    for (from, to) in stay {
+        if old[from] != new[to] {
+            steps.push(Step::Change {
+                at: to,
+                row: new[to].clone(),
+            });
+        }
+    }
+    steps
+}
+
 /// The longest run of ids that `old` and `new` have in the same order, as pairs of their places:
 /// what moved between two readings of a list is the least it can be.
 pub(crate) fn common<K: Eq + Hash>(old: &[K], new: &[K]) -> Vec<(usize, usize)> {

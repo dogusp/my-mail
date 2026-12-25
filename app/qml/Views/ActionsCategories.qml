@@ -10,8 +10,11 @@ Flow {
 
     // `name` and `colour` of each, in the core's order.
     required property var categories
+    // They are Gmail's labels (DESIGN §3.36).
+    property bool labels: false
 
     signal removeRequested(string name)
+    signal addRequested()
 
     spacing: Theme.space8
 
@@ -65,7 +68,7 @@ Flow {
                 anchors.right: parent.right
                 anchors.rightMargin: chip.inset
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Remove " + chip.modelData.name
+                text: (chips.labels ? "Remove the label " : "Remove ") + chip.modelData.name
                 onClicked: chips.removeRequested(chip.modelData.name)
             }
 
@@ -74,6 +77,17 @@ Flow {
         }
     }
 
+    // One more, from the picker.
+    Button {
+        objectName: "chipAdd"
+        visible: chips.labels
+        size: Button.Small
+        iconName: "plus"
+        text: "Label"
+        height: Theme.controlSm
+        onClicked: chips.addRequested()
+    }
+
     Accessible.role: Accessible.List
-    Accessible.name: "Categories"
+    Accessible.name: labels ? "Labels" : "Categories"
 }

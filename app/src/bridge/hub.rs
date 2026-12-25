@@ -22,12 +22,16 @@ use my_mail_core::{
     ReadingTarget, SearchCommand, SelectionFacts, SettingChange, Settings,
 };
 
+use super::account_page::qobject::AccountPage;
 use super::acting::{self, Read};
 use super::actions::qobject::Actions;
 use super::actions_text::act;
 use super::add_account::qobject::AddAccount;
 use super::agenda::qobject::Agenda;
 use super::agenda_details::qobject::AgendaDetails;
+use super::beside_card::qobject::BesideCard;
+use super::calendar::qobject::CalendarView;
+use super::calendar_day::qobject::CalendarDay;
 use super::category_picker::qobject::CategoryPicker;
 use super::command_palette::qobject::CommandPalette;
 use super::commands::{perform, qobject::Commands};
@@ -191,6 +195,8 @@ struct Hub {
     windows_told: (Vec<DraftId>, Vec<MessageId>),
     toasts: Vec<CxxQtThread<Toasts>>,
     agendas: Vec<CxxQtThread<Agenda>>,
+    calendar_views: Vec<CxxQtThread<CalendarView>>,
+    calendar_days: Vec<CxxQtThread<CalendarDay>>,
     agenda_details: Vec<CxxQtThread<AgendaDetails>>,
     next_meetings: Vec<CxxQtThread<NextMeeting>>,
     notifications: Vec<CxxQtThread<Notifications>>,
@@ -201,6 +207,8 @@ struct Hub {
     folder_pickers: Vec<CxxQtThread<FolderPicker>>,
     category_pickers: Vec<CxxQtThread<CategoryPicker>>,
     message_sources: Vec<CxxQtThread<MessageSource>>,
+    account_pages: Vec<CxxQtThread<AccountPage>>,
+    beside_cards: Vec<CxxQtThread<BesideCard>>,
     add_accounts: Vec<CxxQtThread<AddAccount>>,
     folder_roles: Vec<CxxQtThread<FolderRoles>>,
     meeting_proposals: Vec<CxxQtThread<MeetingProposal>>,
@@ -371,6 +379,14 @@ pub(crate) fn attach_agenda(thread: CxxQtThread<Agenda>) {
     with(|hub| hub.agendas.push(thread));
 }
 
+pub(crate) fn attach_calendar_view(thread: CxxQtThread<CalendarView>) {
+    with(|hub| hub.calendar_views.push(thread));
+}
+
+pub(crate) fn attach_calendar_day(thread: CxxQtThread<CalendarDay>) {
+    with(|hub| hub.calendar_days.push(thread));
+}
+
 pub(crate) fn attach_agenda_details(thread: CxxQtThread<AgendaDetails>) {
     with(|hub| hub.agenda_details.push(thread));
 }
@@ -415,6 +431,14 @@ pub(crate) fn attach_meeting_proposal(thread: CxxQtThread<MeetingProposal>) {
 
 pub(crate) fn attach_message_source(thread: CxxQtThread<MessageSource>) {
     with(|hub| hub.message_sources.push(thread));
+}
+
+pub(crate) fn attach_account_page(thread: CxxQtThread<AccountPage>) {
+    with(|hub| hub.account_pages.push(thread));
+}
+
+pub(crate) fn attach_beside_card(thread: CxxQtThread<BesideCard>) {
+    with(|hub| hub.beside_cards.push(thread));
 }
 
 pub(crate) fn attach_add_account(thread: CxxQtThread<AddAccount>) {
@@ -578,6 +602,16 @@ pub(crate) fn meeting_proposal(
     post(|hub| &mut hub.meeting_proposals, call);
 }
 
+/// Calls `AccountPage` after the current call.
+pub(crate) fn account_page(call: impl FnOnce(Pin<&mut AccountPage>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.account_pages, call);
+}
+
+/// Calls `BesideCard` after the current call.
+pub(crate) fn beside_card(call: impl FnOnce(Pin<&mut BesideCard>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.beside_cards, call);
+}
+
 /// Calls `AddAccount` after the current call.
 pub(crate) fn add_account(call: impl FnOnce(Pin<&mut AddAccount>) + Clone + Send + 'static) {
     post(|hub| &mut hub.add_accounts, call);
@@ -652,6 +686,16 @@ pub(crate) fn agenda(call: impl FnOnce(Pin<&mut Agenda>) + Clone + Send + 'stati
     post(|hub| &mut hub.agendas, call);
 }
 
+/// Calls `CalendarView` after the current call.
+pub(crate) fn calendar_view(call: impl FnOnce(Pin<&mut CalendarView>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.calendar_views, call);
+}
+
+/// Calls `CalendarDay` after the current call.
+pub(crate) fn calendar_day(call: impl FnOnce(Pin<&mut CalendarDay>) + Clone + Send + 'static) {
+    post(|hub| &mut hub.calendar_days, call);
+}
+
 /// Calls `AgendaDetails` after the current call.
 pub(crate) fn agenda_details(call: impl FnOnce(Pin<&mut AgendaDetails>) + Clone + Send + 'static) {
     post(|hub| &mut hub.agenda_details, call);
@@ -666,6 +710,7 @@ pub(crate) fn notifications(call: impl FnOnce(Pin<&mut Notifications>) + Clone +
 pub(crate) fn agenda_minute() {
     agenda(Agenda::minute);
     agenda_details(AgendaDetails::minute);
+    calendar_view(CalendarView::minute);
     post(|hub| &mut hub.next_meetings, NextMeeting::minute);
 }
 

@@ -64,6 +64,7 @@ use super::view::{
     ShownSignature, SignatureChange, Start, WritingCommand, WritingEvent,
 };
 use super::{Input, Parts, WritingConfig};
+use crate::accounts::manager;
 use crate::accounts::tokens::Mailboxes;
 use crate::event::EventSink;
 use crate::mail::clients::Clients;
@@ -379,6 +380,8 @@ pub(super) struct Hub<M> {
     settings: watch::Receiver<Settings>,
     notify: Option<mpsc::UnboundedSender<notify::Input>>,
     mail: mpsc::UnboundedSender<mail::Input>,
+    /// The accounts' own hub.
+    manager: Option<mpsc::WeakUnboundedSender<manager::Input>>,
     pub(super) events: EventSink,
     /// Those that are shown, in order.
     pub(super) accounts: Vec<Own<M>>,
@@ -453,6 +456,7 @@ impl Queued {
             | WritingCommand::Look { draft }
             | WritingCommand::SendAgain { draft }
             | WritingCommand::WasSent { draft }
+            | WritingCommand::CopyAgain { draft }
             | WritingCommand::SendWithoutFiles { draft, .. }
             | WritingCommand::DeleteUnsent { draft } => *draft == self.draft,
             WritingCommand::Open { .. }
@@ -523,6 +527,7 @@ impl<M: Mailbox> Hub<M> {
             settings: parts.settings,
             notify: parts.notify,
             mail: parts.mail,
+            manager: parts.accounts,
             events: parts.events,
             accounts: Vec::new(),
             left: Vec::new(),
@@ -545,6 +550,20 @@ impl<M: Mailbox> Hub<M> {
             refused_outlets: BTreeSet::new(),
             withheld: Withheld::default(),
             leftovers: Vec::new(),
+        }
+    }
+
+    /// What the account's own page says has changed.
+    pub(super) fn show_account(&self, account: AccountId) {
+        let accounts = self
+            .manager
+            .as_ref()
+            .and_then(mpsc::WeakUnboundedSender::upgrade);
+        if let Some(accounts) = accounts {
+            // Nobody has the page open once they have ended.
+            let _ = accounts.send(manager::Input::Command(crate::Command::ShowAccount {
+                account,
+            }));
         }
     }
 
@@ -875,7 +894,7 @@ impl<M: Mailbox> Hub<M> {
             Err(error) => {
                 tracing::error!(%error, "the accounts to write from cannot be read");
                 self.read_again_at = Some(Instant::now() + self.config.retry_after);
-                return self.follow_mailboxes(&mailboxes);
+                return self.follow_mailboxes(&mailboxes).await;
             }
         };
         let mut accounts = Vec::new();
@@ -920,7 +939,7 @@ impl<M: Mailbox> Hub<M> {
 
     /// What the mailboxes alone say of the accounts: nothing goes out from one that was removed, and one that was
     /// signed in again goes on with that.
-    fn follow_mailboxes(&mut self, mailboxes: &Mailboxes<M>) {
+    async fn follow_mailboxes(&mut self, mailboxes: &Mailboxes<M>) {
         let mut renewed = Vec::new();
         let mut left = Vec::new();
         self.accounts.retain_mut(|own| {
@@ -940,7 +959,7 @@ impl<M: Mailbox> Hub<M> {
             self.signed_in(account);
         }
         for account in left {
-            self.halt_account(account);
+            self.halt_account(account).await;
             self.left.push(account);
         }
     }
@@ -969,7 +988,7 @@ impl<M: Mailbox> Hub<M> {
 
     /// The account was removed; "Undo" may bring it back.
     async fn account_left(&mut self, account: AccountId) {
-        self.halt_account(account);
+        self.halt_account(account).await;
         for compose in self.window_ids() {
             if self
                 .windows
@@ -1132,6 +1151,7 @@ impl<M: Mailbox> Hub<M> {
             WritingCommand::Look { draft } => self.look_again(draft),
             WritingCommand::SendAgain { draft } => self.send_again(draft).await,
             WritingCommand::WasSent { draft } => self.was_sent(draft).await,
+            WritingCommand::CopyAgain { draft } => self.copy_again(draft).await,
             WritingCommand::SendWithoutFiles { draft, files } => {
                 self.send_without_files(draft, &files).await;
             }
@@ -1577,7 +1597,7 @@ impl<M: Mailbox> Hub<M> {
             match self.store.give_way(old).await {
                 Ok(true) => {
                     if let Some(mut parcel) = self.parcels.remove(&old.id) {
-                        parcel.halt();
+                        parcel.halt().await;
                     }
                 }
                 Ok(false) => {
@@ -1932,7 +1952,7 @@ impl<M: Mailbox> Hub<M> {
             return;
         }
         if let Some(id) = window.id {
-            self.halt(id);
+            self.halt(id).await;
             match self.store.move_draft(id, account, new_key()).await {
                 Ok(left) => {
                     if let Some(left) = left {
@@ -3426,7 +3446,7 @@ impl<M: Mailbox> Hub<M> {
         let unsent = self
             .told_outbox
             .iter()
-            .filter(|message| message.needs_you())
+            .filter(|message| message.is_unsent())
             .count();
         let unsent = u32::try_from(unsent).unwrap_or(u32::MAX);
         if unsent != self.told_unsent {

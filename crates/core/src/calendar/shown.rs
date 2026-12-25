@@ -10,7 +10,7 @@ use my_mail_store::{
 };
 
 use super::days::{Direction, Stretch, View, Wall, WorkHours, WorkWeek, week_number};
-use super::drag::overlapping;
+use super::drag::all_overlapping;
 use super::layout::{self, DayCounts, MARKS, Room};
 use super::look::{Look, SHAPES, SWATCHES, looks, nearest_swatch};
 use super::view::{
@@ -225,7 +225,7 @@ fn stored_row(row: &ViewRow, first_only: &[EventId], listed: &Listed, here: &Her
         has_people: signs.has_people,
         joins: joins(signs.is_online, meaning, row.time, here.now),
         is_first_only: first_only.contains(&row.event),
-        overlaps: Vec::new(),
+        overlaps: None,
     })
 }
 
@@ -266,7 +266,7 @@ fn old_row(kept: &KeptEvent, look: Look, here: &Here) -> Row {
         has_people: !entry.people.is_empty(),
         joins: joins(is_online, meaning, time, here.now),
         is_first_only: false,
-        overlaps: Vec::new(),
+        overlaps: None,
     }
 }
 
@@ -366,15 +366,17 @@ fn gather(
         days.iter().zip(counts).map(with_old).collect()
     });
     let mut rows: Vec<Row> = found.into_iter().map(|(_, row)| row).collect();
-    let busy: Vec<(usize, OccurrenceTime)> = rows
+    let busy: Vec<(usize, Timestamp, Timestamp)> = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| row.meaning.takes_time())
-        .map(|(place, row)| (place, row.time))
+        .filter_map(|(place, row)| match row.time {
+            OccurrenceTime::Timed(start, end) if start < end => Some((place, start, end)),
+            _ => None,
+        })
         .collect();
-    for (place, time) in &busy {
-        let others = busy.iter().copied().filter(|(other, _)| other != place);
-        rows[*place].overlaps = overlapping(*time, others);
+    for (place, found) in all_overlapping(&busy) {
+        rows[place].overlaps = Some(found);
     }
     Gathered { rows, counts }
 }

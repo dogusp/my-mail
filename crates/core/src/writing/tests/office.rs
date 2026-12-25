@@ -354,6 +354,7 @@ fn spots(what: Moment) -> Option<Spot> {
         Moment::Send => Spot::End,
         Moment::Bin => Spot::Bin,
         Moment::Look => Spot::Look,
+        Moment::Copy => Spot::Copy,
         // A draft goes with its files or not at all.
         Moment::Files | Moment::Upload | Moment::TakeOut => return None,
     })
@@ -943,7 +944,13 @@ impl<const IS_MIXED: bool> Office<IS_MIXED> {
 
     /// What the servers were promised and what the user is: true at the end of every story.
     fn check(&self, is_doubled: bool) {
-        for side in &self.0.sides {
+        for (number, side) in self.0.sides.iter().enumerate() {
+            let copies = self.0.folder(number, SENT);
+            let mut in_sent = BTreeSet::new();
+            for copy in copies.iter().filter(|copy| !copy.is_deleted) {
+                let is_new = in_sent.insert(copy.internet_id.clone());
+                assert!(is_new || is_doubled, "a copy is in Sent twice: {copy:?}");
+            }
             let mut names = BTreeSet::new();
             for taken in side.post.taken().iter().filter(|taken| taken.by == By::Us) {
                 let mail = read(&taken.message);
@@ -987,7 +994,7 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
     /// Step 8 of the plan for parcels saves them.
     const SAVES_DRAFTS: bool = false;
 
-    /// The server puts a copy of what it takes into Sent by itself: my-mail puts none there before step 7 of the plan for parcels.
+    /// The server puts a copy of what it takes into Sent by itself, until a story says something else.
     async fn open() -> (Self, Bench) {
         Self::with(EVERYTHING, Keeps::AtOnce).await
     }
@@ -1191,6 +1198,14 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
             graph.heal();
         }
         self.0.time.send_modify(|(_, heals)| *heals += 1);
+    }
+
+    fn keeps(&self, how: u8) {
+        let late = Duration::from_millis(u64::from(how / 3));
+        let keeps = [Keeps::Nothing, Keeps::AtOnce, Keeps::After(late)][usize::from(how % 3)];
+        for side in &self.0.sides {
+            side.post.keeps(keeps);
+        }
     }
 
     fn check(&self, is_doubled: bool) {

@@ -299,17 +299,18 @@ pub(crate) fn folder_problem(problem: &FolderProblem, name: &str) -> String {
     .to_owned()
 }
 
-/// Why a category cannot have this name.
-pub(crate) fn category_problem(problem: &CategoryProblem, name: &str) -> String {
+/// Why a category, or a label where the account has those, cannot have this name.
+pub(crate) fn category_problem(problem: &CategoryProblem, name: &str, labels: bool) -> String {
+    let word = if labels { "label" } else { "category" };
     match problem {
         CategoryProblem::NameTaken => {
-            return format!("There is already a category called {}.", name.trim());
+            return format!("There is already a {word} called {}.", name.trim());
         }
-        CategoryProblem::NoName => "Give the category a name.",
+        CategoryProblem::NoName => return format!("Give the {word} a name."),
         CategoryProblem::NameTooLong => "The name is too long.",
         CategoryProblem::Gone => "The account is gone.",
         CategoryProblem::Storage { .. } => STORAGE,
-        _ => "The category can't be changed that way.",
+        _ => return format!("The {word} can't be changed that way."),
     }
     .to_owned()
 }
@@ -682,7 +683,11 @@ mod tests {
             (CategoryProblem::Gone, "The account is gone."),
             (CategoryProblem::Storage { details: details() }, STORAGE),
         ] {
-            assert_eq!(category_problem(&problem, "Travel"), text);
+            assert_eq!(category_problem(&problem, "Travel", false), text);
+            assert_eq!(
+                category_problem(&problem, "Travel", true),
+                text.replace("category", "label")
+            );
         }
     }
 

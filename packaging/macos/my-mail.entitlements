@@ -3,8 +3,10 @@
 <plist version="1.0">
 <dict>
 	<!-- The hardened runtime lets a program load only libraries of Apple and of its own team, and a signature without a
-	     certificate has no team: my-mail could not load Qt. Everything else it forbids stays forbidden. test.sh tries
-	     whether this is still needed. -->
+	     certificate has no team: my-mail could not load Qt. Apple asks it of both kinds of Mac
+	     (https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.disable-library-validation).
+	     Everything else it forbids stays forbidden. test.sh tries
+	     whether this is still needed, where the machine enforces it. -->
 	<key>com.apple.security.cs.disable-library-validation</key>
 	<true/>
 </dict>

@@ -352,3 +352,54 @@ async fn a_sign_is_found_by_the_search_or_without_it() {
     let error = is_told_of(&mailbox, &folder).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Offline);
 }
+
+fn thing(id: &InternetId) -> SentMessage<'_> {
+    let size = ours().len() as u64;
+    SentMessage {
+        internet_id: id,
+        written_at: Timestamp::from_unix_millis(WRITTEN),
+        size,
+        copy_size: size,
+        since: None,
+    }
+}
+
+/// The server's own copy came after ours: ours goes, and only when it is certain which of the two that is.
+#[tokio::test(start_paused = true)]
+async fn of_two_copies_ours_goes_and_only_when_both_are_known() {
+    let id = InternetId::new(&format!("<{NAME}>")).unwrap();
+    let later = letter("Thu, 24 Dec 2026 08:00:01 +0000", NAME, "At one?");
+    for capabilities in [EVERYTHING, BARE] {
+        let fake = Fake::new(capabilities);
+        let (mailbox, holder, _) = ready(&fake).await;
+        let folder = holder.token("Archive");
+        // The first is ours, by its number.
+        for (mails, is_one_gone) in [
+            (vec![ours(), as_kept(40)], true),
+            (vec![ours(), ours()], true),
+            (vec![ours()], false),
+            (vec![ours(), as_kept(40), as_kept(40)], false),
+            (vec![ours(), later.clone()], false),
+            (vec![later.clone(), ours()], false),
+            (vec![ours(), as_kept(70_000)], false),
+        ] {
+            put(&fake, &mails);
+            let first = fake.folder("Archive", |folder| folder.mails[0].uid);
+            let at = |uid: u32| format!("{folder}.7.{uid}").parse::<ServerId>().unwrap();
+            let yielded = mailbox
+                .yield_in_sent(&folder, &thing(&id), &at(first))
+                .await;
+            let stays = is_one_gone.then(|| at(first + 1));
+            assert_eq!(yielded.unwrap(), stays, "{mails:?}");
+            let there = super::keeping::there(&fake);
+            let expected = if is_one_gone { &mails[1..] } else { &mails[..] };
+            assert_eq!(there, expected);
+        }
+        // One by a number that is in the folder no more: nobody knows which is ours.
+        put(&fake, &[ours(), ours()]);
+        let gone = format!("{folder}.7.4000").parse().unwrap();
+        let yielded = mailbox.yield_in_sent(&folder, &thing(&id), &gone).await;
+        assert_eq!(yielded.unwrap(), None);
+        assert_eq!(super::keeping::there(&fake).len(), 2);
+    }
+}

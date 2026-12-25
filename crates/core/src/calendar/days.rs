@@ -45,7 +45,7 @@ impl WallTime {
 /// The clock on the user's wall, which is one of a time zone.
 #[derive(Debug, Clone)]
 pub struct Wall {
-    zone: TimeZone,
+    pub(super) zone: TimeZone,
 }
 
 fn civil_date(day: Day) -> Option<civil::Date> {

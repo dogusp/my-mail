@@ -145,9 +145,7 @@ pub(crate) fn stop(
         SendBlocker::TooLong => Stop::Said(
             "The text is too long for a message. Shorten it, or attach it as a file.".to_owned(),
         ),
-        SendBlocker::NoWay => Stop::Said(
-            "my-mail can't send from this account yet. Choose another one under From.".to_owned(),
-        ),
+        SendBlocker::NoWay => Stop::Said("Couldn't send this message.".to_owned()),
         SendBlocker::NotKept(problem) => Stop::Said(format!(
             "my-mail couldn't put this message in the Outbox. {}",
             reason(problem.reason)
@@ -508,6 +506,7 @@ pub(crate) fn not_answered(to: OutboxTask, why: ProblemReason, is_draft: bool) -
         }
         OutboxTask::DeleteUnsent => ("delete the message", STILL_THERE),
         OutboxTask::WasSent => ("remove the message", STILL_THERE),
+        OutboxTask::CopyAgain => ("try the copy again", STILL_THERE),
         OutboxTask::SendAgain => ("send the message", STILL_THERE),
         OutboxTask::SendWithoutFiles => ("send the message without its files", STILL_THERE),
         OutboxTask::Look => ("look in Sent Items again", STILL_THERE),
@@ -656,6 +655,7 @@ pub(crate) fn outbox_state(
         OutboxState::Unsure => ("unsure", "Not sure whether it was sent".to_owned()),
         OutboxState::NotSentAgain { .. } => ("unsure", "Couldn't send it again".to_owned()),
         OutboxState::AlreadySent => ("unsure", "Already sent from another device".to_owned()),
+        OutboxState::CopyMissing => ("unsure", "Sent. The copy is missing.".to_owned()),
         OutboxState::DeletedElsewhere => {
             ("unsure", "Deleted on another device, not sent".to_owned())
         }
@@ -767,6 +767,11 @@ pub(crate) fn explained_at(
                 "{broke} is looking in Sent; it does so for five minutes before it asks you."
             );
         }
+        OutboxState::CopyMissing => {
+            card.text = format!(
+                "It was sent, but {place} didn't take the copy for Sent. This one is on this computer only."
+            );
+        }
         OutboxState::SignIn => {
             card.title.clone_from(needs);
             card.actions = vec![("sign-in", "Enter password")];
@@ -819,6 +824,11 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
             ],
         ),
         OutboxState::NotSentAgain { reason } => refused_again(*reason),
+        OutboxState::CopyMissing => say(
+            "Sent. The copy is missing.",
+            "It was sent, but the mail server didn't take the copy for Sent. This one is on this computer only.",
+            &[("copy", "Try the copy again")],
+        ),
         OutboxState::AlreadySent => say(
             "Already sent from another device",
             "It is in Sent Items, perhaps with another text. What is written here was not sent, so that \

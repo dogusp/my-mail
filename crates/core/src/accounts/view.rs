@@ -400,6 +400,8 @@ pub enum LocalProblem {
     /// The keyring (the Secret Service) failed; not locked and not missing, which have states of
     /// their own (9 and 10).
     Keyring,
+    /// The same before anybody signed in: what it holds could not be read.
+    KeyringUnread,
     /// The mail database failed (the disk, its permissions, a damaged file).
     Storage,
 }

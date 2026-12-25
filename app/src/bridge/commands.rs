@@ -9,6 +9,7 @@ use cxx_qt_lib::{
     QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QStringList, QVariant,
     QVector,
 };
+use my_mail_core::calendar::CalendarCommand;
 use my_mail_core::commands::{CommandId, find};
 use my_mail_core::{ActionCommand, Command, FolderId, MailAction, MailCommand, SettingChange};
 
@@ -162,7 +163,10 @@ pub(crate) fn perform(id: CommandId, folder: Option<FolderId>) {
     tracing::debug!(command = id.id(), "command");
     match does {
         Does::Window => hub::request(id.id()),
-        Does::SyncNow => send(Command::Mail(MailCommand::Refresh)),
+        Does::SyncNow => {
+            send(Command::Mail(MailCommand::Refresh));
+            send(Command::Calendar(CalendarCommand::Refresh));
+        }
         Does::SwitchTab => hub::messages(super::messages::qobject::Messages::switch_tab),
         Does::GoToInbox => {
             hub::folders(super::folders::qobject::Folders::go_to_inbox);

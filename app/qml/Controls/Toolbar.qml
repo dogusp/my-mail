@@ -94,7 +94,8 @@ FocusScope {
 
         anchors.right: parent.right
         anchors.rightMargin: Theme.space12
-        anchors.top: leadingRow.top
+        // On the first line of the leading buttons, or where that would be when there are none.
+        y: Math.round((Theme.toolbarHeight - Theme.control) / 2)
         spacing: Theme.space2
     }
 

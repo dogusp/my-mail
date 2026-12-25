@@ -615,6 +615,26 @@ TestCase {
         compare(flow.removed, ["Travel"])
     }
 
+    // Gmail's are labels: their own word, and a chip that adds one.
+    function test_label_chips() {
+        const w = open()
+        const flow = createTemporaryObject(chips, w, { y: 100, width: 300, labels: true,
+                                                       categories: [{ name: "Family", colour: "orange" }] })
+        waitForPolish(flow)
+        const remove = findChild(flow, "chipRemove")
+        compare(remove.text, "Remove the label Family")
+        const add = findChild(flow, "chipAdd")
+        verify(add.visible)
+        verify(add.x > remove.x)
+        compare(add.height, Theme.controlSm)
+        const asked = createTemporaryQmlObject("import QtTest; SignalSpy { signalName: 'addRequested' }", w)
+        asked.target = flow
+        mouseClick(add)
+        compare(asked.count, 1)
+        flow.labels = false
+        verify(!add.visible)
+    }
+
     Component {
         id: rowCategory
 

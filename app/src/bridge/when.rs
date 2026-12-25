@@ -523,6 +523,80 @@ impl Calendar {
         Local::on(day).day < self.now.day
     }
 
+    // ----- The calendar's views (DESIGN §3.27) -----
+
+    /// "Tuesday 15 December 2026", its year always.
+    pub(crate) fn in_full(&self, day: Day) -> String {
+        self.long(Local::on(day), true)
+    }
+
+    /// "Tuesday 15 December", never its year: the title of the view has it.
+    pub(crate) fn long_date(&self, day: Day) -> String {
+        self.long(Local::on(day), false)
+    }
+
+    /// "Tue".
+    pub(crate) fn weekday_short(day: Day) -> &'static str {
+        short(Self::weekday(day))
+    }
+
+    /// "30 Nov", "Dec 1".
+    pub(crate) fn month_and_day(&self, day: Day) -> String {
+        let day = Local::on(day);
+        let month = short(day.month_name());
+        if self.style.month_first {
+            format!("{month} {}", day.date)
+        } else {
+            format!("{} {month}", day.date)
+        }
+    }
+
+    /// The days of a view: "14–18 December 2026", "30 November – 4 December 2026", "December 14–18, 2026"; `brief` as short as a
+    /// narrow window needs it: "14–18 Dec".
+    pub(crate) fn stretch(&self, first: Day, last: Day, brief: bool) -> String {
+        let (first, last) = (Local::on(first), Local::on(last));
+        let month = |day: Local| {
+            if brief {
+                short(day.month_name())
+            } else {
+                day.month_name()
+            }
+        };
+        let same_year = first.year == last.year;
+        let day = |day: Local, year: bool| {
+            let (month, date, of) = (month(day), day.date, day.year);
+            match (self.style.month_first, year && !brief) {
+                (false, false) => format!("{date} {month}"),
+                (false, true) => format!("{date} {month} {of}"),
+                (true, false) => format!("{month} {date}"),
+                (true, true) => format!("{month} {date}, {of}"),
+            }
+        };
+        if first.day == last.day {
+            return day(last, true);
+        }
+        if !same_year || first.month != last.month {
+            return format!("{} – {}", day(first, !same_year), day(last, true));
+        }
+        let (from, to, month) = (first.date, last.date, month(last));
+        match (self.style.month_first, brief) {
+            (false, true) => format!("{from}–{to} {month}"),
+            (false, false) => format!("{from}–{to} {month} {}", last.year),
+            (true, true) => format!("{month} {from}–{to}"),
+            (true, false) => format!("{month} {from}–{to}, {}", last.year),
+        }
+    }
+
+    /// The name of a full hour at the side of a day: "08:00", "8 AM".
+    pub(crate) fn hour_name(&self, hour: u8) -> String {
+        let name = self.hour(hour, 0);
+        if self.style.twelve_hours {
+            name.replace(":00", "")
+        } else {
+            name
+        }
+    }
+
     fn clock(&self, at: Local) -> String {
         let Local { hour, minute, .. } = at;
         if self.style.twelve_hours {
@@ -922,5 +996,52 @@ pub(crate) mod tests {
         assert_eq!(us.hour(13, 5), "1:05 PM");
         assert_eq!(us.short_date(friday), "Fri, Dec 18");
         assert_eq!(us.ahead(at(NOW + 7 * DAY)).0, "December 24");
+    }
+
+    #[test]
+    fn the_title_of_a_view_says_its_days() {
+        let day = |year, month, date| Day::new(year, month, date).unwrap();
+        let (ours, theirs) = (calendar(NOW), american(NOW));
+        let title = |first, last| {
+            let of = |calendar: &Calendar| {
+                (
+                    calendar.stretch(first, last, false),
+                    calendar.stretch(first, last, true),
+                )
+            };
+            (of(&ours), of(&theirs))
+        };
+        let both = |long: &str, brief: &str| (long.to_owned(), brief.to_owned());
+        assert_eq!(
+            title(day(2026, 12, 14), day(2026, 12, 18)),
+            (
+                both("14–18 December 2026", "14–18 Dec"),
+                both("December 14–18, 2026", "Dec 14–18")
+            )
+        );
+        assert_eq!(
+            title(day(2026, 11, 30), day(2026, 12, 4)),
+            (
+                both("30 November – 4 December 2026", "30 Nov – 4 Dec"),
+                both("November 30 – December 4, 2026", "Nov 30 – Dec 4")
+            )
+        );
+        assert_eq!(
+            title(day(2026, 12, 28), day(2027, 1, 1)).0.0,
+            "28 December 2026 – 1 January 2027"
+        );
+        assert_eq!(
+            title(day(2026, 12, 15), day(2026, 12, 15)).0,
+            both("15 December 2026", "15 Dec")
+        );
+        assert_eq!(ours.in_full(day(2026, 12, 15)), "Tuesday 15 December 2026");
+        assert_eq!(ours.long_date(day(2027, 1, 4)), "Monday 4 January");
+        assert_eq!(theirs.month_and_day(day(2026, 11, 30)), "Nov 30");
+        assert_eq!(ours.month_and_day(day(2026, 11, 30)), "30 Nov");
+        assert_eq!(
+            (ours.hour_name(8), theirs.hour_name(20)),
+            ("08:00".to_owned(), "8 PM".to_owned())
+        );
+        assert_eq!(Calendar::weekday_short(day(2026, 12, 15)), "Tue");
     }
 }

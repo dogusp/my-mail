@@ -124,7 +124,7 @@ async fn a_new_password_saved_while_a_change_waits_is_the_one_that_counts() {
     let gate = world.bench.vault.hold(Op::Save);
     world.press(AddingCommand::NewPassword { account });
     assert!(matches!(end(&mut world).await, AddingState::Password(_)));
-    world.press(AddingCommand::SignIn(typed(NEW)));
+    world.type_password(NEW);
     assert_eq!(world.checked().await, AddingState::Saving);
     cancel(&mut world).await;
 
@@ -373,7 +373,7 @@ async fn a_locked_keyring_is_opened_before_the_card_and_loses_nothing() {
         password.expose_secret().to_owned()
     };
     vault.set_door(Door::Locked);
-    world.press(AddingCommand::SignIn(typed(PASSWORD)));
+    world.type_password(PASSWORD);
     assert_eq!(end(&mut world).await, AddingState::KeyringLocked);
     vault.will_answer(true);
     world.press(AddingCommand::Continue);
@@ -394,6 +394,51 @@ async fn a_locked_keyring_is_opened_before_the_card_and_loses_nothing() {
     assert_eq!(calendar(secret_of(&world, account).await), "calendar");
 }
 
+/// Calendars that had the mail's password keep that one, which is one of their own once the mail is at another server.
+#[tokio::test]
+async fn calendars_with_the_mails_password_have_their_own_after_the_mail_moved() {
+    let mut world = World::new().await;
+    let (old, new) = (
+        Fake::with_mails(EVERYTHING, 1),
+        Fake::with_mails(EVERYTHING, 1),
+    );
+    let old_port = put_up(&world, &old).await;
+    let new_port = put_up(&world, &new).await;
+    let account = add(&mut world, old_port).await.id;
+    let store = world.bench.records.store.clone();
+    let servers = DavServers {
+        calendars: Some(calendars()),
+        ..DavServers::default()
+    };
+    store
+        .set_dav_servers(account, servers, false)
+        .await
+        .unwrap();
+    let secret = secret_of(&world, account).await;
+    let secret = secret.with_dav(&DavServers::default(), &calendars(), None);
+    let identity = servers_of(&world, account).await.mailbox().into();
+    world.bench.vault.has_again([(identity, secret)].into());
+    let has_own = async || {
+        let servers = store.dav_servers(account).await.unwrap();
+        servers.calendars.unwrap().own_password()
+    };
+    assert!(!has_own().await);
+    servers_card(&mut world, account).await;
+    world.press(AddingCommand::UseServers(Box::new(other(new_port))));
+    let state = end(&mut world).await;
+    assert!(
+        matches!(state, AddingState::ServersChanged { .. }),
+        "{state:?}"
+    );
+    assert!(has_own().await);
+    assert!(
+        secret_of(&world, account)
+            .await
+            .for_dav(&calendars())
+            .is_some()
+    );
+}
+
 #[tokio::test]
 async fn a_calendar_password_that_came_while_the_card_was_open_stays() {
     let mut world = World::new().await;
@@ -404,7 +449,7 @@ async fn a_calendar_password_that_came_while_the_card_was_open_stays() {
     assert!(matches!(end(&mut world).await, AddingState::Password(_)));
     let servers = servers_of(&world, account).await;
     put_calendar(&world, secret_of(&world, account).await, &servers);
-    world.press(AddingCommand::SignIn(typed(PASSWORD)));
+    world.type_password(PASSWORD);
     assert!(matches!(end(&mut world).await, AddingState::Renewed { .. }));
     assert!(
         secret_of(&world, account)
@@ -426,7 +471,7 @@ async fn a_card_that_cannot_open_says_why() {
     assert!(matches!(
         end(&mut world).await,
         AddingState::Local {
-            problem: LocalProblem::Keyring,
+            problem: LocalProblem::KeyringUnread,
             ..
         }
     ));
@@ -476,7 +521,7 @@ async fn outgoing_mail_keeps_its_own_password() {
     fake.state().password = "new at the provider".to_owned();
     world.press(AddingCommand::NewPassword { account });
     assert!(matches!(end(&mut world).await, AddingState::Password(_)));
-    world.press(AddingCommand::SignIn(typed("new at the provider")));
+    world.type_password("new at the provider");
     let state = end(&mut world).await;
     assert!(matches!(state, AddingState::Renewed { .. }), "{state:?}");
     let servers = servers_of(&world, account).await;
@@ -614,10 +659,10 @@ async fn a_password_for_servers_the_account_has_no_longer_is_not_saved() {
         before.origin(),
     );
     let records = &world.bench.records;
-    Records::change_servers(records, account, moved, false)
+    Records::change_servers(records, account, moved, DavServers::default(), false)
         .await
         .unwrap();
-    world.press(AddingCommand::SignIn(typed(PASSWORD)));
+    world.type_password(PASSWORD);
     let state = end(&mut world).await;
     let AddingState::Local { details, .. } = &state else {
         panic!("expected the reason, got {state:?}");

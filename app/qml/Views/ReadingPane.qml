@@ -97,7 +97,7 @@ FocusScope {
         return hasMessage && scroller.scrollBy(pages * scroller.page)
     }
 
-    property var notes: actions?.notes ?? ({ junk: false, flag: "", snooze: "", categories: [] })
+    property var notes: actions?.notes ?? ({ junk: false, flag: "", snooze: "", labels: false, categories: [] })
 
     Rectangle {
         objectName: "readingGround"
@@ -465,9 +465,11 @@ FocusScope {
 
             ActionsCategories {
                 objectName: "messageCategories"
-                visible: pane.notes.categories.length > 0
+                visible: pane.notes.categories.length > 0 || pane.notes.labels
                 width: parent.width
                 categories: pane.notes.categories
+                labels: pane.notes.labels
+                onAddRequested: pane.commands.run("categories")
                 onRemoveRequested: (name) => pane.actions.removeCategory(name)
             }
 

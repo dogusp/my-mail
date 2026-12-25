@@ -13,8 +13,9 @@ FocusScope {
     required property var details
     // The people and the settings have a column of their own, where there is room for one.
     property bool aside: false
-    // It stands in the place of a list, and there is a way back to it.
-    property bool leaving: false
+    // It stands in the place of a list: the list's name, for the way back to it.
+    property string backTo
+    readonly property bool leaving: backTo.length > 0
     readonly property bool parted: aside && width >= Theme.eventAsideWidth * 2
     readonly property bool shown: details.state === "event"
     readonly property real sideWidth: parted ? Theme.scaled(Theme.eventAsideWidth) : 0
@@ -84,16 +85,25 @@ FocusScope {
         y: Math.round((Theme.toolbarHeight - height) / 2)
         z: 1
         iconName: "chevron-left"
-        text: "Back to the agenda"
+        text: "Back to " + page.backTo
         shortcut: "Esc"
         onClicked: page.backRequested()
+    }
+    ToolbarPlace {
+        id: place
+
+        x: back.x + back.width
+        y: back.y
+        // The results have no short name.
+        text: page.backTo === "Agenda" ? page.backTo : ""
+        room: page.width
     }
     EventToolbar {
         id: toolbar
 
         objectName: "eventToolbar"
         visible: page.shown
-        x: page.leaving ? back.x + back.width : 0
+        x: !page.leaving ? 0 : place.visible ? place.x + place.width - inset : back.x + back.width
         width: parent.width - x
         height: implicitHeight
         name: "Event"

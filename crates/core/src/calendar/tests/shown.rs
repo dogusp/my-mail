@@ -243,15 +243,12 @@ fn only_what_takes_time_overlaps() {
     );
     let of = |title: &str| {
         let row = shown.rows.iter().find(|row| row.title == title).unwrap();
-        let names = row
-            .overlaps
-            .iter()
-            .map(|row| shown.rows[*row].title.as_str());
-        names.collect::<Vec<_>>()
+        let first = |found: Overlapped| (shown.rows[found.first].title.as_str(), found.more);
+        row.overlaps.map(first)
     };
-    assert_eq!(of("Event 1"), ["Event 2"]);
-    assert_eq!(of("Event 2"), ["Event 1"]);
-    assert!(of("Event 3").is_empty() && of("Event 4").is_empty());
+    assert_eq!(of("Event 1"), Some(("Event 2", 0)));
+    assert_eq!(of("Event 2"), Some(("Event 1", 0)));
+    assert_eq!((of("Event 3"), of("Event 4")), (None, None));
 }
 
 #[test]

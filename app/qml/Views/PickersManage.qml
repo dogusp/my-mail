@@ -31,7 +31,7 @@ Dialog {
     contentItem: Item {
         id: body
 
-        implicitHeight: note.height + rows.contentHeight + foot.height + Theme.space14 + Theme.space10
+        implicitHeight: (note.visible ? note.height : 0) + rows.contentHeight + foot.height + Theme.space14 + Theme.space10
 
         Label {
             id: note
@@ -39,6 +39,8 @@ Dialog {
             x: Theme.space20
             y: Theme.space14
             width: parent.width - 2 * x
+            // At Gmail they are no categories of Outlook.
+            visible: !dialog.picker.labels
             textStyle: Label.Note
             tone: Label.Muted
             text: "They are kept in your mailbox, so Outlook shows the same ones."
@@ -49,7 +51,7 @@ Dialog {
             id: rows
 
             objectName: "manageList"
-            anchors.top: note.bottom
+            anchors.top: note.visible ? note.bottom : note.top
             anchors.topMargin: Theme.space10
             anchors.bottom: foot.top
             x: Theme.space20
@@ -68,6 +70,16 @@ Dialog {
 
             // The keys stay where the deleted row was.
             function deleteRow(row: int) {
+                const words = dialog.picker.deleteQuestion(row)
+                if (words.length === 0) {
+                    deleteNow(row)
+                    return
+                }
+                [question.title, question.message] = words.split("\n")
+                question.openFromKeyboard()
+            }
+
+            function deleteNow(row: int) {
                 dialog.picker.deleteCategory(row)
                 currentIndex = Math.min(row, count - 1)
             }
@@ -114,7 +126,7 @@ Dialog {
                 y: Theme.space16
                 size: Button.Small
                 iconName: "plus"
-                text: "New category"
+                text: dialog.picker.labels ? "New label" : "New category"
                 onClicked: {
                     dialog.picker.startCreate()
                     newPage.start()
@@ -237,6 +249,23 @@ Dialog {
         Accessible.focused: cursor && rows.activeFocus
     }
 
+    // A label goes at Gmail too: that is asked first.
+    ConfirmDialog {
+        id: question
+
+        objectName: "labelQuestion"
+        actionText: "Delete the label"
+        onConfirmed: {
+            for (let row = 0; row < rows.count; ++row) {
+                // The list may have changed meanwhile: the title names the label.
+                if (dialog.picker.deleteQuestion(row).split("\n")[0] === title) {
+                    rows.deleteNow(row)
+                    return
+                }
+            }
+        }
+    }
+
     // The colours of one category, under its button.
     PickerPopup {
         id: colourPanel
@@ -264,7 +293,7 @@ Dialog {
         id: newPanel
 
         objectName: "manageNew"
-        name: "New category"
+        name: dialog.picker.labels ? "New label" : "New category"
         width: Theme.pickerWidth
         padding: Theme.space14
         initialFocusItem: newPage.nameInput

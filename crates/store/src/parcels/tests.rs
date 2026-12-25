@@ -826,9 +826,33 @@ async fn a_mail_goes_when_all_of_it_is_settled() {
     bench.store.parcel_told(ids[0]).await.unwrap();
     let row = bench.parcels().await.remove(0);
     assert_eq!((row.copy, row.told), (copy(CopyState::Missing), true));
+    let changes = async || {
+        let lost = bench.store.not_on_server(row.made_of.account).await;
+        lost.unwrap().changes
+    };
+    // Whether the only copy is here, and is lost with the account. A look has not found another yet.
+    for (state, is_only_here) in [
+        (CopyState::None, false),
+        (CopyState::Looking, true),
+        (CopyState::Putting, true),
+        (CopyState::There, false),
+        (CopyState::Left, false),
+        (CopyState::Missing, true),
+    ] {
+        let written = bench.store.set_parcel_copy(ids[0], copy(state), None).await;
+        assert!(written.unwrap());
+        assert_eq!(changes().await, u32::from(is_only_here), "{state:?}");
+    }
+    let lost = bench
+        .store
+        .not_on_server(row.made_of.account)
+        .await
+        .unwrap();
+    assert_eq!((lost.changes, lost.unsent), (1, 0));
     bench.store.delete_draft(bench.draft).await.unwrap();
     assert_eq!(bench.store.draft(bench.draft).await.unwrap(), None);
     assert_eq!(bench.files(), 0);
+    assert_eq!(changes().await, 0, "the user let it go");
     let found = bench
         .store
         .parcel_by_internet_id(bench.account, id("one"))

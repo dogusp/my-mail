@@ -7,6 +7,8 @@ import MyMail
 // "Open a shared calendar…" (DESIGN §3.27): whose calendar, and what comes of asking for it. The core (`SharedCalendar`) knows at
 // which step it is: the question (`form`), the permission in the browser (`waiting`), only busy times (`busy`) or no way in
 // (`refused`), and writes every word but the fixed ones of the form.
+//
+// Nothing in the app opens it yet: it waits for the core to ask for a colleague's calendar.
 Dialog {
     id: dialog
 

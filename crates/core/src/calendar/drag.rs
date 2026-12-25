@@ -205,6 +205,43 @@ pub fn overlapping(
         .collect()
 }
 
+/// What an event overlaps with, as far as that is said: "Overlaps with Supplier call and 2 more".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overlapped {
+    /// The earliest of them, as its place in the rows.
+    pub first: usize,
+    /// How many others there are.
+    pub more: usize,
+}
+
+/// What each of many events overlaps with; those that overlap with nothing are left out. `spans` are places, starts and ends,
+/// each longer than nothing, by the time they start.
+///
+/// The pairs are never gone through: two thousand events at the same time are two million of them.
+pub(super) fn all_overlapping<T: Ord + Copy>(spans: &[(usize, T, T)]) -> Vec<(usize, Overlapped)> {
+    let mut ends: Vec<T> = spans.iter().map(|(_, _, end)| *end).collect();
+    ends.sort_unstable();
+    // The latest end of all up to each one.
+    let mut latest: Vec<T> = Vec::with_capacity(spans.len());
+    for (_, _, end) in spans {
+        latest.push(latest.last().map_or(*end, |before| *end.max(before)));
+    }
+    let overlapped = |(at, (place, start, end)): (usize, &(usize, T, T))| {
+        let begun = spans.partition_point(|(_, from, _)| from < end);
+        let over = ends.partition_point(|until| until <= start);
+        // Itself is among those that have begun and are not over.
+        let count = begun.saturating_sub(over + 1);
+        let more = count.checked_sub(1)?;
+        let first = match latest[..at].partition_point(|until| until <= start) {
+            before if before < at => before,
+            _ => at + 1,
+        };
+        let first = spans.get(first)?.0;
+        Some((*place, Overlapped { first, more }))
+    };
+    spans.iter().enumerate().filter_map(overlapped).collect()
+}
+
 /// A moment as the clock of `clock` shows it, to the second.
 fn shown_on(at: Timestamp, clock: &Clock, wall: &Wall) -> Option<(LocalTime, Clock)> {
     let zone = match clock {
@@ -414,6 +451,10 @@ fn as_far(first: &OnClock, was: &OnClock, now: &OnClock) -> Option<OnClock> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::cmp::Ordering;
+
+    use proptest::collection::vec;
     use proptest::prelude::*;
 
     use super::super::days::tests::{ZONES, day, time, wall};
@@ -436,6 +477,83 @@ mod tests {
                 format!("{} {}–{}", from.day.date().2, clock(from), clock(to))
             }
         }
+    }
+
+    /// Every pair, compared.
+    fn pairs(spans: &[(usize, u32, u32)]) -> Vec<(usize, Overlapped)> {
+        let all = spans.iter().filter_map(|(place, start, end)| {
+            let mut others = spans
+                .iter()
+                .filter(|(other, from, until)| other != place && from < end && start < until);
+            let first = others.next()?.0;
+            let more = others.count();
+            Some((*place, Overlapped { first, more }))
+        });
+        all.collect()
+    }
+
+    proptest! {
+        #[test]
+        fn overlaps_are_those_of_every_pair(times in vec((0_u32..40, 1_u32..20), 0..40)) {
+            let mut times = times;
+            times.sort_unstable();
+            // Their places have gaps: what is free is not among them.
+            let spans: Vec<_> = times
+                .iter()
+                .enumerate()
+                .map(|(at, (start, length))| (at * 2, *start, start + length))
+                .collect();
+            prop_assert_eq!(all_overlapping(&spans), pairs(&spans));
+        }
+    }
+
+    thread_local! {
+        static COMPARED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A time that counts how often it is compared.
+    #[derive(Clone, Copy)]
+    struct Counted(u32);
+
+    impl Ord for Counted {
+        fn cmp(&self, other: &Self) -> Ordering {
+            COMPARED.set(COMPARED.get() + 1);
+            self.0.cmp(&other.0)
+        }
+    }
+    impl PartialOrd for Counted {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other).is_eq()
+        }
+    }
+    impl Eq for Counted {}
+
+    #[test]
+    fn a_crowd_is_not_compared_pair_by_pair() {
+        let crowd: Vec<_> = (0..2_000).map(|at| (at, Counted(9), Counted(10))).collect();
+        let found = all_overlapping(&crowd);
+        assert_eq!(found.len(), 2_000);
+        assert_eq!(
+            found[0].1,
+            Overlapped {
+                first: 1,
+                more: 1_998
+            }
+        );
+        assert_eq!(
+            found[7].1,
+            Overlapped {
+                first: 0,
+                more: 1_998
+            }
+        );
+        // Four million by pairs.
+        assert!(COMPARED.get() < 2_000 * 60, "{} steps", COMPARED.get());
     }
 
     #[test]

@@ -74,6 +74,7 @@ fn writes(
         settings: settings.subscribe(),
         notify: None,
         mail: bench.inputs.clone(),
+        accounts: None,
         events: EventSink::new(tx),
     });
     for command in [

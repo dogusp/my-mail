@@ -1123,6 +1123,14 @@ impl Keys {
             Self::Wayland(keyboard) => keyboard.borrow_mut().chord(keys),
         }
     }
+
+    /// Holds `key` so long. It repeats meanwhile: the X server does that, or Qt itself on Wayland.
+    pub(crate) fn hold(&self, key: u32, long: Duration) {
+        match self {
+            Self::X11(own) => own.hold(key, long),
+            Self::Wayland(keyboard) => keyboard.borrow_mut().hold(key, long),
+        }
+    }
 }
 
 /// XTEST on the app's window.
@@ -1347,6 +1355,18 @@ impl XKeys {
         std::thread::sleep(Duration::from_millis(150));
     }
 
+    fn hold(&self, key: u32, long: Duration) {
+        self.activate();
+        for (kind, wait) in [
+            (xproto::KEY_PRESS_EVENT, long),
+            (xproto::KEY_RELEASE_EVENT, Duration::ZERO),
+        ] {
+            self.fake(kind, key);
+            self.connection.get_input_focus().unwrap().reply().unwrap();
+            std::thread::sleep(wait);
+        }
+    }
+
     pub(crate) fn fake(&self, kind: u8, keysym: u32) {
         self.connection
             .xtest_fake_input(
@@ -1441,6 +1461,11 @@ impl App {
 
     pub(crate) fn press(&self, keys: &[u32]) {
         self.keys.as_ref().unwrap().chord(keys);
+    }
+
+    /// Holds `key` so long: it repeats meanwhile.
+    pub(crate) fn hold(&self, key: u32, long: Duration) {
+        self.keys.as_ref().unwrap().hold(key, long);
     }
 
     /// Ends the app the way the session does, and checks it closed cleanly.

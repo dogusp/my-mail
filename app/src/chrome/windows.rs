@@ -18,8 +18,15 @@ pub(crate) fn dress(window: u64, own: bool, told: Told) -> Dressed {
         title_bar::undress(window);
         return Dressed::default();
     }
-    let told =
-        Box::new(move |now: title_bar::Pointer, clicked| told(now.hovered, now.pressed, clicked));
+    let told = Box::new(move |now: title_bar::Pointer, clicked| {
+        tracing::debug!(
+            hovered = now.hovered,
+            pressed = now.pressed,
+            clicked,
+            "maximise button"
+        );
+        told(now.hovered, now.pressed, clicked);
+    });
     let corners = title_bar::dress(window, told).unwrap_or_else(|error| {
         tracing::warn!(%error, "Windows gives the window no shadow and no snap layouts");
         false
@@ -28,6 +35,11 @@ pub(crate) fn dress(window: u64, own: bool, told: Told) -> Dressed {
         corners,
         ..Dressed::default()
     }
+}
+
+/// A window is as high as it was asked for.
+pub(crate) fn title_bar_added() -> f64 {
+    0.0
 }
 
 pub(crate) fn place_maximise(window: u64, [left, top, width, height]: [i32; 4]) {

@@ -11,6 +11,11 @@ pub(crate) fn dress(_window: u64, _own: bool, _told: Told) -> Dressed {
     Dressed::default()
 }
 
+/// A window is as high as it was asked for.
+pub(crate) fn title_bar_added() -> f64 {
+    0.0
+}
+
 pub(crate) fn place_maximise(_window: u64, _place: [i32; 4]) {}
 
 /// The desktop entry is what menus and docks know of us.

@@ -17,6 +17,7 @@
 //! makes no difference: only "it was sent" is believed, everything else the user decides. The same goes
 //! for a message that was sent or deleted on another device while it waited.
 
+mod copying;
 mod handing;
 mod looking;
 
@@ -33,9 +34,11 @@ use my_mail_store::{
     Agreed, DraftFile, DraftRow, OutboxRow, ParcelEnd, ParcelState, StoreError, Touched, Withheld,
 };
 use tokio::sync::oneshot;
-use tokio::task::{AbortHandle, Id};
+use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 
+use self::copying::Copying;
+pub(super) use self::copying::Filed;
 use self::handing::Handing;
 use self::looking::Search;
 pub(super) use self::looking::Sought;
@@ -89,17 +92,59 @@ enum What {
     Discard,
     /// The message is made, whole, for the outgoing server.
     Seal,
+    /// Something for the copy in Sent of one that was sent.
+    Copy,
+}
+
+/// Something that runs for a draft.
+struct Work {
+    task: AbortHandle,
+    /// Closed when the task is over, however it ended.
+    over: oneshot::Receiver<()>,
+}
+
+impl Work {
+    /// Runs `work`, which can be waited for when it is stopped.
+    fn begin<R: Send + 'static>(
+        tasks: &mut JoinSet<R>,
+        work: impl Future<Output = R> + Send + 'static,
+    ) -> Self {
+        let (running, over) = oneshot::channel::<()>();
+        let task = tasks.spawn(async move {
+            // It goes after everything `work` holds.
+            let _running = running;
+            work.await
+        });
+        Self { task, over }
+    }
+
+    fn id(&self) -> Id {
+        self.task.id()
+    }
+
+    /// Asks it to end, which it does at its next pause: until then it may still write something down.
+    fn abort(&self) {
+        self.task.abort();
+    }
+
+    /// Ends it, and returns when nothing more comes of it. What it handed to the store was handed over by then, so
+    /// whatever is asked of the store from here on comes after that.
+    async fn stop(self) {
+        self.task.abort();
+        // Nobody sends anything: the other end goes with the task.
+        let _ = self.over.await;
+    }
 }
 
 struct Job<M> {
     what: What,
-    work: AbortHandle,
+    work: Work,
     /// Of a [`What::Send`] by which bytes of ours leave.
     handing: Option<Handing<M>>,
 }
 
 impl<M> Job<M> {
-    const fn new(what: What, work: AbortHandle) -> Self {
+    const fn new(what: What, work: Work) -> Self {
         Self {
             what,
             work,
@@ -111,7 +156,7 @@ impl<M> Job<M> {
 struct FileJob {
     file: i64,
     sent: u64,
-    work: AbortHandle,
+    work: Work,
     /// Dropping it stops the upload.
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -149,6 +194,8 @@ pub(super) struct Parcel<M> {
     search: Option<Search>,
     /// When it was looked for right before it is to go once more. That holds for one attempt.
     looked_at: Option<Instant>,
+    /// How far its copy in Sent is, once it was sent through an outgoing server.
+    filing: Option<Copying>,
     /// What the user wants left behind: a copy that may be out, or one that was deleted (whoever opens
     /// it in Deleted Items and presses Send wants it sent).
     leave: Leave,
@@ -216,6 +263,7 @@ impl<M> Parcel<M> {
             looked: false,
             search: None,
             looked_at: None,
+            filing: None,
             leave: Leave::default(),
             cleared: None,
             partings: 0,
@@ -660,13 +708,19 @@ impl<M> Parcel<M> {
     }
 
     /// Ends what runs, but never a sending that may have come through: its answer is wanted whatever happens.
-    pub(super) fn halt(&mut self) {
+    ///
+    /// It is over when this returns. A save that still wrote down which message it made, after the draft had gone to
+    /// another account, would make that message the new draft's: it is thrown away in the old account, and would be
+    /// taken for one that somebody else deleted.
+    pub(super) async fn halt(&mut self) {
         self.stop_handing();
-        if let Some(job) = self.job.take_if(|job| !matches!(job.what, What::Send(_))) {
-            job.work.abort();
-        }
-        if let Some(job) = self.file.take() {
-            job.work.abort();
+        let job = self
+            .job
+            .take_if(|job| !matches!(job.what, What::Send(_)))
+            .map(|job| job.work);
+        let file = self.file.take().map(|job| job.work);
+        for work in [job, file].into_iter().flatten() {
+            work.stop().await;
         }
     }
 
@@ -689,12 +743,20 @@ impl<M> Parcel<M> {
             Pause::Nothing | Pause::SignIn => None,
         };
         let seal = self.seal_again.map(|(at, _)| at);
-        let look = self.looks_at();
-        [tick, pause, seal, look, self.discard_at, self.unwritten]
-            .into_iter()
-            .flatten()
-            .filter(|at| *at > now)
-            .min()
+        let (look, copy) = (self.looks_at(), self.copies_at());
+        [
+            tick,
+            pause,
+            seal,
+            look,
+            copy,
+            self.discard_at,
+            self.unwritten,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|at| *at > now)
+        .min()
     }
 
     /// Tries it again after `after`, or after the next of `pauses`.
@@ -739,6 +801,7 @@ impl<M> Parcel<M> {
     fn outbox_state(&self, offline: bool) -> Option<OutboxState> {
         let item = self.item.as_ref().filter(|_| !self.row.dropped)?;
         Some(match item.state() {
+            State::Sent if self.is_copy_missing() => OutboxState::CopyMissing,
             State::Sent | State::TakenBack => return None,
             // Without a connection nobody looks, and the user need not wait for it.
             State::Unknown(_) | State::Failed(_)
@@ -859,9 +922,9 @@ impl<M: Mailbox> Hub<M> {
             return;
         }
         let state = parcel.item.map(|item| item.state());
-        if state == Some(State::Sent) {
+        if state == Some(State::Sent) && !parcel.row.dropped {
             if parcel.pause == Pause::Nothing && parcel.unwritten.is_none() {
-                self.forget_sent(id, now).await;
+                self.copy_next(id, now, offline).await;
             }
             return;
         }
@@ -1145,6 +1208,8 @@ impl<M: Mailbox> Hub<M> {
             account,
             patience: self.config.send_patience,
             look_holds: self.config.look_holds,
+            #[cfg(test)]
+            save_gate: Arc::clone(&self.config.save_gate),
         })))
     }
 
@@ -1170,7 +1235,7 @@ impl<M: Mailbox> Hub<M> {
         let store = self.store.clone();
         #[cfg(test)]
         let gate = Arc::clone(&self.config.seal_gate);
-        let work = self.tasks.spawn(async move {
+        let work = Work::begin(&mut self.tasks, async move {
             #[cfg(test)]
             gate.pass().await;
             Report::Ended(id, End::Sealed(seal_and_keep(&store, id, from).await))
@@ -1216,13 +1281,13 @@ impl<M: Mailbox> Hub<M> {
             (What::Text, _) => Errand::Text(leave),
             (What::Send(attempt), Some(cleared)) => Errand::Send(cleared, attempt),
             // Nothing is sent that was not compared.
-            (What::Check | What::Send(_) | What::Seal, _) => Errand::Check,
+            (What::Check | What::Send(_) | What::Seal | What::Copy, _) => Errand::Check,
             (What::Discard, _) => Errand::Discard { is_last },
             (What::Look, _) => Errand::Look,
         };
-        let work = self
-            .tasks
-            .spawn(async move { Report::Ended(id, courier.run(errand, row).await) });
+        let work = Work::begin(&mut self.tasks, async move {
+            Report::Ended(id, courier.run(errand, row).await)
+        });
         parcel.job = Some(Job::new(what, work));
     }
 
@@ -1265,7 +1330,7 @@ impl<M: Mailbox> Hub<M> {
         let upload = parcel.uploads.remove(&number).map(|(_, upload)| upload);
         let (cancel, cancelled) = oneshot::channel::<()>();
         let row = parcel.row.clone();
-        let work = self.tasks.spawn(async move {
+        let work = Work::begin(&mut self.tasks, async move {
             let progress = move |sent| {
                 let _ = told.send((id, number, sent));
             };
@@ -1294,7 +1359,7 @@ impl<M: Mailbox> Hub<M> {
         };
         let number = file.id;
         let (cancel, cancelled) = oneshot::channel::<()>();
-        let work = self.tasks.spawn(async move {
+        let work = Work::begin(&mut self.tasks, async move {
             let result = tokio::select! {
                 result = sources.settle(id, file) => result,
                 // It is known by then that nobody wants it, and what came of it is not asked.
@@ -1353,6 +1418,10 @@ impl<M: Mailbox> Hub<M> {
             Some(What::Look) if parcel.way == Way::Parcel => {
                 parcel.job = None;
                 self.sought(id, Sought::NoAnswer, now).await;
+            }
+            Some(What::Copy) => {
+                parcel.job = None;
+                self.filed(id, Filed::Nothing, now).await;
             }
             // It does not wait for a server, so not for its pauses either.
             Some(What::Seal) => {
@@ -1425,6 +1494,7 @@ impl<M: Mailbox> Hub<M> {
             }
             End::Looked(result) => self.look_ended(id, result, now).await,
             End::Sought(sought) => self.sought(id, sought, now).await,
+            End::Filed(filed) => self.filed(id, *filed, now).await,
             End::Sealed(result) => self.seal_ended(id, result, now).await,
             End::Discarded(Ok(discarded)) => self.discarded(id, discarded, now).await,
             End::Discarded(Err(Trouble::NotMadeYet)) => {
@@ -1859,7 +1929,7 @@ impl<M: Mailbox> Hub<M> {
     /// A file that does not go along may still arrive in the server's copy, and nothing could stop it then: ours
     /// becomes a new draft, and that copy is thrown away with whatever comes.
     async fn leave_behind(&mut self, id: DraftId, now: Instant) {
-        self.halt_work(id);
+        self.halt_work(id).await;
         let Some(account) = self.parcels.get(&id).map(|parcel| parcel.row.account) else {
             return;
         };
@@ -1884,9 +1954,9 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Ends what is done for a draft, for the server's copy is not its own any more.
-    fn halt_work(&mut self, id: DraftId) {
+    async fn halt_work(&mut self, id: DraftId) {
         if let Some(parcel) = self.parcels.get_mut(&id) {
-            parcel.halt();
+            parcel.halt().await;
         }
     }
 
@@ -2095,6 +2165,14 @@ impl<M: Mailbox> Hub<M> {
             self.wrote(parcel.row.account, SENT);
         }
         self.emit(WritingEvent::Notice(Notice::Sent { draft: id }));
+        if self
+            .parcels
+            .get(&id)
+            .is_some_and(|one| one.way == Way::Parcel)
+        {
+            // Where its copy is comes next, which is nothing the user waits for.
+            return;
+        }
         self.forget_sent(id, now).await;
     }
 
@@ -2132,7 +2210,7 @@ impl<M: Mailbox> Hub<M> {
             }
             Ok(None) => {
                 if let Some(mut parcel) = self.parcels.remove(&id) {
-                    parcel.halt();
+                    parcel.halt().await;
                     self.orphaned(&parcel.row);
                 }
             }
@@ -2156,18 +2234,18 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Ends what is done for a draft that goes to another account.
-    pub(super) fn halt(&mut self, id: DraftId) {
+    pub(super) async fn halt(&mut self, id: DraftId) {
         if let Some(parcel) = self.parcels.get_mut(&id) {
-            parcel.halt();
+            parcel.halt().await;
             parcel.go_on();
             parcel.lift();
         }
     }
 
-    pub(super) fn halt_account(&mut self, account: AccountId) {
+    pub(super) async fn halt_account(&mut self, account: AccountId) {
         for parcel in self.parcels.values_mut() {
             if parcel.row.account == account {
-                parcel.halt();
+                parcel.halt().await;
             }
         }
     }
@@ -2197,6 +2275,7 @@ impl<M: Mailbox> Hub<M> {
         let now = Instant::now();
         for parcel in self.parcels.values_mut() {
             parcel.look_soon(now);
+            parcel.copy_soon(now);
             if parcel.waits_for_connection() || parcel.waits_since_reached() {
                 parcel.lift();
                 parcel.trouble = None;
@@ -2556,7 +2635,7 @@ impl<M: Mailbox> Hub<M> {
             return Err(Problem::not_found());
         }
         if !parcel.row.parcels.is_empty() {
-            return self.take_sealed_as_sent(id, item, Instant::now()).await;
+            return self.take_sealed_as_sent(id, item).await;
         }
         if let Err(error) = self.store.delete_draft(id).await {
             parcel.looked = false;
@@ -2636,7 +2715,8 @@ impl<M: Mailbox> Hub<M> {
                 ..
             })
         );
-        if is_sending || matches!(state, None | Some(State::Sending(_) | State::Sent)) {
+        let is_gone = matches!(state, None | Some(State::Sending(_) | State::Sent));
+        if is_sending || (is_gone && !parcel.is_copy_missing()) {
             self.emit(WritingEvent::Notice(Notice::TooLate { draft: id }));
             return;
         }

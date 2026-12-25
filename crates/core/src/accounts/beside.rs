@@ -39,6 +39,8 @@ pub enum BesideCommand {
         account: AccountId,
         /// Which.
         kind: BesideKind,
+        /// The server the user was shown. Where another one is asked about by now, nothing is sent and the question comes again.
+        server: ServerName,
     },
     /// The user names the server.
     Enter {
@@ -60,6 +62,8 @@ pub enum BesideCommand {
         account: AccountId,
         /// Which.
         kind: BesideKind,
+        /// The server the user was shown, as in [`Self::Use`].
+        server: ServerName,
         /// The user name there; empty for the usual one.
         user: String,
         /// The password.
@@ -71,6 +75,10 @@ pub enum BesideCommand {
         account: AccountId,
         /// Which.
         kind: BesideKind,
+        /// The server the user was shown, as in [`Self::Use`].
+        server: ServerName,
+        /// Its port.
+        port: u16,
     },
     /// Once more what did not work, with what was typed.
     TryAgain {
@@ -116,6 +124,11 @@ pub struct Beside {
     pub calendars: BesideState,
     /// Its contacts.
     pub contacts: BesideState,
+    /// The server that was asked last for the calendars, named or typed: whom [`BesideState::Failed`] is about. `None`
+    /// before there is one.
+    pub calendars_at: Option<ServerName>,
+    /// The same for the contacts.
+    pub contacts_at: Option<ServerName>,
 }
 
 /// How it stands with one of them.
@@ -128,6 +141,8 @@ pub enum BesideState {
     Looking,
     /// Nobody names any, or the server has none for this account.
     Nothing,
+    /// The user wants none here ([`BesideCommand::Leave`]). Nothing is looked for until [`BesideCommand::Enter`].
+    Declined,
     /// Somebody else than the user and my-mail named the server, which could be forged: [`BesideCommand::Use`] or
     /// [`BesideCommand::Leave`]. Nothing was sent there.
     Confirm {
@@ -141,12 +156,14 @@ pub enum BesideState {
         /// The server.
         server: ServerName,
     },
-    /// The server did not take the password; it wants one of its own.
+    /// The server did not take the password; it wants one of its own, or another than the one that was typed for it.
     NeedsPassword {
         /// The server.
         server: ServerName,
         /// The user name it was tried with.
         user: String,
+        /// The password it refused was one of its own, not the mail's.
+        refused_own: bool,
     },
     /// The server sends my-mail to another one, which has seen nothing: [`BesideCommand::Allow`] or
     /// [`BesideCommand::Leave`].
@@ -160,6 +177,8 @@ pub enum BesideState {
     There {
         /// Where.
         server: ServerName,
+        /// With a password of its own, not that of the mail.
+        own_password: bool,
     },
     /// It did not work. Nothing was changed.
     Failed(BesideProblem),
@@ -171,6 +190,7 @@ impl fmt::Debug for BesideState {
             Self::Unknown => "Unknown",
             Self::Looking => "Looking",
             Self::Nothing => "Nothing",
+            Self::Declined => "Declined",
             Self::Confirm { .. } => "Confirm",
             Self::Checking { .. } => "Checking",
             Self::NeedsPassword { .. } => "NeedsPassword",

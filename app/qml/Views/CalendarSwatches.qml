@@ -90,6 +90,9 @@ T.MenuItem {
     background: Rectangle {
         radius: Theme.radiusControl
         color: control.visualFocus ? Theme.hover : Theme.none
+        // A contrast theme has no overlay to see (§3.45), so the line has a frame, as every menu's has.
+        border.width: Theme.contrast && control.visualFocus ? Theme.borderWidth : 0
+        border.color: Theme.accent
     }
 
     // Over the whole line, so that no press on it closes the menu.

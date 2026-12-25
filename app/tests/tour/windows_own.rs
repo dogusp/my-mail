@@ -5,6 +5,11 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_PATH_INFO, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, ClientToScreen, GetDC, GetMonitorInfoW, GetPixel, GetSysColor,
@@ -15,7 +20,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_EditControlTypeId, UIA_ListItemControlTypeId,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS,
@@ -24,8 +29,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowRect, HTCLIENT, HTMAXBUTTON, IsZoomed, SMTO_ABORTIFHUNG,
-    SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST, SPIF_SENDCHANGE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageTimeoutW, SetCursorPos, SystemParametersInfoW, WM_NCHITTEST,
+    SPI_GETHIGHCONTRAST, SPI_SETHIGHCONTRAST, SPIF_SENDCHANGE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
+    SetCursorPos, SetWindowPos, SystemParametersInfoW, WM_NCHITTEST,
 };
 use windows::core::PWSTR;
 
@@ -40,6 +46,7 @@ pub(super) fn look(stage: &Stage, row: &str, found: &mut Findings) {
     names_and_roles(stage, row, found);
     tasks(found);
     title_bar(stage, window, found);
+    another_scaling(stage, window, found);
     contrast_theme(stage, window, found);
 }
 
@@ -262,6 +269,8 @@ fn title_bar(stage: &Stage, window: HWND, found: &mut Findings) {
     fills_the_screen(stage, window, "Win+Up", found);
     restore("Win+Up", found);
 
+    smallest(window, before, found);
+
     with_windows(VK_LEFT);
     let work = work_area(window);
     let half = RECT {
@@ -288,6 +297,148 @@ fn title_bar(stage: &Stage, window: HWND, found: &mut Findings) {
     // Windows offers what could stand in the other half.
     key(VK_ESCAPE, false);
     key(VK_ESCAPE, true);
+}
+
+/// Asks the window to be this large.
+fn resize(window: HWND, width: i32, height: i32) {
+    let how = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    // SAFETY: a plain call.
+    unsafe { SetWindowPos(window, None, 0, 0, width, height, how) }.unwrap();
+}
+
+/// It can be made as small as `Theme.windowMinWidth` and `windowMinHeight` say, and no smaller. It needs less than half of a screen
+/// that is 1024 wide.
+fn smallest(window: HWND, before: RECT, found: &mut Findings) {
+    let size = || {
+        let now = whole(window);
+        (now.right - now.left, now.bottom - now.top)
+    };
+    // SAFETY: a plain call.
+    let dpi = i32::try_from(unsafe { GetDpiForWindow(window) }).unwrap();
+    let wanted = (500 * dpi / 96, 560 * dpi / 96);
+    resize(window, 100, 100);
+    let is_so = comes_true(|| size() == wanted);
+    found.check(
+        is_so,
+        format!(
+            "the smallest window is {:?}, it should be {wanted:?}",
+            size()
+        ),
+    );
+    resize(
+        window,
+        before.right - before.left,
+        before.bottom - before.top,
+    );
+    let is_back = comes_true(|| whole(window) == before);
+    found.check(is_back, "it can be made large again");
+}
+
+/// The scaling of a screen in the steps that Windows offers, beside the one it recommends: from, now, to. Windows' own settings use these two
+/// questions, which its headers don't name; so this is for a machine for tests only.
+#[repr(C)]
+#[derive(Default)]
+struct Steps {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    least: i32,
+    now: i32,
+    most: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Step {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    wanted: i32,
+}
+
+/// The first screen, as Windows' questions about screens want it.
+fn screen() -> Option<DISPLAYCONFIG_DEVICE_INFO_HEADER> {
+    let (mut paths, mut modes) = (0, 0);
+    // SAFETY: the numbers and the lists outlive the calls, and the lists are as long as the numbers say.
+    unsafe {
+        let asked =
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &raw mut paths, &raw mut modes);
+        if asked.0 != 0 {
+            return None;
+        }
+        let mut all = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut ways = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        let asked = QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &raw mut paths,
+            all.as_mut_ptr(),
+            &raw mut modes,
+            ways.as_mut_ptr(),
+            None,
+        );
+        let first = all.first().filter(|_| asked.0 == 0)?;
+        Some(DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            adapterId: first.sourceInfo.adapterId,
+            id: first.sourceInfo.id,
+            ..DISPLAYCONFIG_DEVICE_INFO_HEADER::default()
+        })
+    }
+}
+
+/// Maximised at another scaling, where the frame that Windows puts beyond the edges has another width.
+fn another_scaling(stage: &Stage, window: HWND, found: &mut Findings) {
+    let Some(screen) = screen() else {
+        found.note("not tried at another scaling: Windows doesn't tell of its screens");
+        return;
+    };
+    let mut steps = Steps {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(-3),
+            size: u32::try_from(size_of::<Steps>()).unwrap(),
+            ..screen
+        },
+        ..Steps::default()
+    };
+    // SAFETY: the structure begins with its header, says its size and outlives the call.
+    let asked = unsafe { DisplayConfigGetDeviceInfo((&raw mut steps).cast()) };
+    let next = if steps.now < steps.most {
+        steps.now + 1
+    } else {
+        steps.now - 1
+    };
+    if asked != 0 || next < steps.least {
+        found.note(format!(
+            "not tried at another scaling: this screen has none ({asked}, {} to {})",
+            steps.least, steps.most
+        ));
+        return;
+    }
+    let set = |wanted: i32| {
+        let step = Step {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(-4),
+                size: u32::try_from(size_of::<Step>()).unwrap(),
+                ..screen
+            },
+            wanted,
+        };
+        // SAFETY: as above.
+        unsafe { DisplayConfigSetDeviceInfo((&raw const step).cast()) }
+    };
+    // SAFETY: a plain call.
+    let dpi = || unsafe { GetDpiForWindow(window) };
+    let before = dpi();
+    let done = set(next);
+    let is_other = comes_true(|| dpi() != before);
+    let how = format!("Win+Up at {} dpi", dpi());
+    found.check(is_other, format!("{how}, it was {before} ({done})"));
+    if is_other {
+        with_windows(VK_UP);
+        // From the half of the screen it goes to the upper quarter first.
+        if !comes_true(|| is_large(window)) {
+            with_windows(VK_UP);
+        }
+        fills_the_screen(stage, window, &how, found);
+        stage.picture("6-other-scaling");
+    }
+    set(steps.now);
+    found.check(comes_true(|| dpi() == before), "the scaling is as before");
 }
 
 fn pixel(at: POINT) -> COLORREF {

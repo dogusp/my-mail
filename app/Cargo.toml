@@ -133,6 +133,7 @@ serde_json.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 # The same there: a file that tells when it is opened, and what a page's process may do. And what a screen reader sees.
 windows = { version = "0.101.0", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",

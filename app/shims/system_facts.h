@@ -11,6 +11,9 @@ namespace mymail {
 // application object exists.
 void followSystem();
 
+// How many milliseconds apart two clicks are still a double one, as the system has it.
+std::int32_t doubleClickInterval();
+
 // Another accent colour (`0xAARRGGBB`) in the application's palette, as when the user chooses one in the
 // system. For the tests.
 void changeAccent(std::uint32_t accent);

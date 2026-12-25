@@ -13,10 +13,10 @@ use my_mail_auth::{
     RefreshToken,
 };
 use my_mail_model::{
-    Account, AccountId, Capabilities, DavServers, Identity, IdentityKey, MailServers, NewAccount,
-    Permissions,
+    Account, AccountId, Capabilities, DavServers, DisplayName, Identity, IdentityKey, MailServers,
+    NewAccount, Permissions, SentCopy,
 };
-use my_mail_store::{NotOnServer, Store, StoreError};
+use my_mail_store::{DavDeclined, NotOnServer, SentCopies, Store, StoreError};
 use secrecy::SecretString;
 use tokio::sync::Mutex;
 
@@ -58,11 +58,13 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<MailServers>, StoreError>> + Send;
 
     /// Gives an account at a mail server other servers for its mail; whether it is another mailbox now
-    /// ([`Store::set_servers`]). The account's work has to be over.
+    /// ([`Store::set_servers`]). `dav` are those of its calendars and contacts, which stay where they are. The account's work has
+    /// to be over.
     fn change_servers(
         &self,
         id: AccountId,
         mail: MailServers,
+        dav: DavServers,
         anyway: bool,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
@@ -87,6 +89,19 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
         servers: DavServers,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Which of calendars and contacts the user wants none of.
+    fn dav_declined(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<DavDeclined, StoreError>> + Send;
+
+    /// Keeps which of them the user wants none of.
+    fn set_dav_declined(
+        &self,
+        id: AccountId,
+        declined: DavDeclined,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
     /// What an account allowed when it signed in last.
     fn permissions(
         &self,
@@ -106,6 +121,33 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
         &self,
         id: AccountId,
     ) -> impl Future<Output = Result<Capabilities, StoreError>> + Send;
+    /// Who puts the copies of what is sent into Sent, as far as anybody knows.
+    fn sent_copies(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<SentCopies, StoreError>> + Send;
+    /// Keeps who is to put them there, as the user chose it.
+    fn choose_sent_copy(
+        &self,
+        id: AccountId,
+        choice: SentCopy,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Gives an account another name.
+    fn rename(
+        &self,
+        id: AccountId,
+        name: DisplayName,
+    ) -> impl Future<Output = Result<Account, StoreError>> + Send;
+    /// Whether nobody has looked yet at my-mail's guesses which folder is which.
+    fn folders_are_guessed(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Notes that the server doesn't say which folder is which.
+    fn note_folders_guessed(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// What only this computer has of an account.
     fn not_on_server(
         &self,
@@ -164,10 +206,9 @@ impl Records for Store {
         &self,
         id: AccountId,
         mail: MailServers,
+        dav: DavServers,
         anyway: bool,
     ) -> Result<bool, StoreError> {
-        // Its calendars and contacts stay where they are.
-        let dav = self.dav_servers(id).await?;
         Ok(self.set_servers(id, mail, dav, anyway).await?.mail)
     }
 
@@ -199,6 +240,21 @@ impl Records for Store {
         Ok(())
     }
 
+    fn dav_declined(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<DavDeclined, StoreError>> + Send {
+        Store::dav_declined(self, id)
+    }
+
+    fn set_dav_declined(
+        &self,
+        id: AccountId,
+        declined: DavDeclined,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        Store::set_dav_declined(self, id, declined)
+    }
+
     fn permissions(
         &self,
         id: AccountId,
@@ -221,6 +277,43 @@ impl Records for Store {
         id: AccountId,
     ) -> impl Future<Output = Result<Capabilities, StoreError>> + Send {
         Store::capabilities(self, id)
+    }
+
+    fn sent_copies(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<SentCopies, StoreError>> + Send {
+        Store::sent_copies(self, id)
+    }
+
+    fn choose_sent_copy(
+        &self,
+        id: AccountId,
+        choice: SentCopy,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        Store::choose_sent_copy(self, id, choice)
+    }
+
+    fn rename(
+        &self,
+        id: AccountId,
+        name: DisplayName,
+    ) -> impl Future<Output = Result<Account, StoreError>> + Send {
+        Store::rename_account(self, id, name)
+    }
+
+    fn folders_are_guessed(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        Store::folders_are_guessed(self, id)
+    }
+
+    fn note_folders_guessed(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        Store::note_folders_guessed(self, id)
     }
 
     fn not_on_server(

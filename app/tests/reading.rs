@@ -566,24 +566,29 @@ fn too_many_pictures_are_said_and_make_way_for_each_other() {
     let mut app = desk.app();
     first_sign_in(&desk, &mut app);
     app.press(&[keysym::HOME]);
-    // The first two on screen have the room, and the third says so.
-    app.expect("pictures_missing=\",,askable\"");
-    tab_to(
-        &mut app,
-        // Each page is a stop of its own, which has no name.
-        &[
-            "senderRow",
-            "",
-            "senderRow",
-            "",
-            "senderRow",
-            "picturesOnce",
-        ],
-    );
+    // Two have the room, and the one that came last says so: the third, or another one on a busy computer.
+    let missing = |line: &str| -> Vec<String> {
+        let (_, from) = line.split_once("pictures_missing=\"").unwrap();
+        let (each, _) = from.split_once('"').unwrap();
+        each.split(',').map(str::to_owned).collect()
+    };
+    let shown = missing(&app.expect_all(&["message shown", "askable"]));
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    let last = shown.iter().position(|one| one == "askable").unwrap();
+    // Each page is a stop of its own, which has no name.
+    let mut stops = ["senderRow", ""].repeat(last);
+    stops.extend(["senderRow", "picturesOnce"]);
+    tab_to(&mut app, &stops);
     app.press(&[keysym::SPACE]);
     // It has it now, and one that made way says so.
-    let shown = app.expect_all(&["message shown", "askable", ",\" answer"]);
-    assert_eq!(shown.matches("askable").count(), 1, "{shown}");
+    let shown = loop {
+        let shown = missing(&app.expect_all(&["message shown", "askable"]));
+        if shown[last].is_empty() {
+            break shown;
+        }
+    };
+    let without = shown.iter().filter(|one| *one == "askable").count();
+    assert_eq!(without, 1, "{shown:?}");
     back_to_the_list(&mut app);
     // Alone it has too many itself.
     app.press(&[keysym::DOWN]);

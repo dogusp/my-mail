@@ -16,7 +16,9 @@ use crate::{StoreError, calendars, contacts, losses, parcels, rules, writing};
 
 /// The tables with nothing but copies from the server, and with what the user did to them that is not there yet, which is counted
 /// first. What hangs on their rows goes with them. A test knows the tables that stay, and fails for one that is in neither list.
-const COPIES: [&str; 17] = [
+const COPIES: [&str; 18] = [
+    // What the user didn't want was beside the old mailbox.
+    "account_dav_declined",
     // What was learned about the outgoing server is asked again.
     "account_sending",
     "agenda_series",

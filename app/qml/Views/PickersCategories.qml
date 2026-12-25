@@ -53,7 +53,7 @@ PickerPopup {
             manage()
     }
 
-    name: creating ? "New category" : "Categories"
+    name: creating ? picker.labels ? "New label" : "New category" : picker.labels ? "Labels" : "Categories"
     width: Theme.pickerWidth
     padding: creating ? Theme.space14 : Theme.menuPadding
     initialFocusItem: creating ? createPage.nameInput : find
@@ -112,7 +112,7 @@ PickerPopup {
                     x: Theme.space4
                     y: Theme.space4
                     width: parent.width - 2 * x
-                    placeholderText: "Find or create a category"
+                    placeholderText: popup.picker.labels ? "Find or make a label" : "Find or create a category"
                     onTextEdited: {
                         popup.browsing = length === 0
                         popup.picker.search(text)
@@ -154,7 +154,7 @@ PickerPopup {
                 maximumHeight: Math.min(Theme.pickerRows * (Theme.menuRowHeight + Theme.menuGap),
                                         popup.roomBelow)
                 onChosen: (row) => popup.run(row)
-                Accessible.name: "Categories"
+                Accessible.name: popup.picker.labels ? "Labels" : "Categories"
 
                 delegate: PickerRow {
                     id: entry
@@ -228,7 +228,7 @@ PickerPopup {
                 objectName: "categoryManage"
                 width: parent.width
                 iconName: "settings"
-                text: "Manage categories…"
+                text: popup.picker.labels ? "Manage labels…" : "Manage categories…"
                 marked: popup.footMark === 1
                 onActivated: popup.manage()
             }

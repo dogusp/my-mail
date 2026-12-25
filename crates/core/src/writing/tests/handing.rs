@@ -67,14 +67,16 @@ impl Hand {
         taken.iter().map(|one| read(&one.message).html).collect()
     }
 
+    /// It is in the outbox no more, and once its copy in Sent is settled nothing of it is here.
+    pub(super) async fn is_gone(&mut self, draft: DraftId) {
+        self.bench.outbox_is_empty().await;
+        let is_so = async || self.stored(draft).await.is_none();
+        self.bench.until("it is gone from here", is_so).await;
+    }
+
     /// It was sent once, and nothing is left of it here.
     pub(super) async fn is_over(&mut self, draft: DraftId, words: &str) {
-        self.bench.outbox_is_empty().await;
-        self.bench
-            .until("it is gone from here", async || {
-                self.stored(draft).await.is_none()
-            })
-            .await;
+        self.is_gone(draft).await;
         let taken = self.taken();
         assert_eq!(taken.len(), 1);
         assert!(taken[0].contains(words));
@@ -248,8 +250,7 @@ async fn without_an_answer_the_user_is_asked_and_nothing_goes_twice() {
 
         hand.bench.send(WritingCommand::WasSent { draft });
         assert_eq!(hand.answered(OutboxTask::WasSent).await, Ok(()));
-        hand.bench.outbox_is_empty().await;
-        assert!(hand.stored(draft).await.is_none());
+        hand.is_gone(draft).await;
         assert_eq!(hand.taken().len(), count);
         hand.bench.stop().await;
     }
@@ -540,7 +541,11 @@ async fn quitting_sends_what_is_held_and_waits_for_the_answer() {
     };
     tokio::join!(hand.bench.stop(), open);
     assert_eq!(hand.taken().len(), 1);
-    assert!(hand.stored(draft).await.is_none());
+    // Only its copy in Sent is left to the next start.
+    assert_eq!(state_of(&hand.row(draft).await), "sent");
+    hand.bench.start();
+    hand.is_over(draft, WORDS).await;
+    hand.bench.stop().await;
 }
 
 /// A server that says nothing keeps my-mail from ending no longer than that, and what did not reach its end goes at the next start.
@@ -593,9 +598,9 @@ async fn an_answer_that_came_last_is_not_lost() {
         0,
         "the hub was busy with the other"
     );
-    assert!(hand.stored(first).await.is_none(), "it is known to be sent");
+    assert_eq!(state_of(&hand.row(first).await), "sent");
     assert_eq!(hand.taken().len(), 1);
-    assert_eq!(hand.bench.store.drafts().await.unwrap().len(), 1);
+    assert_eq!(hand.bench.store.drafts().await.unwrap().len(), 2);
 }
 
 /// Nobody is stuck with it: the user looked, and says that the first one was sent. Also after a restart.
@@ -611,8 +616,7 @@ async fn refused_after_a_doubt_it_can_be_taken_as_sent() {
         }
         hand.bench.send(WritingCommand::WasSent { draft });
         assert_eq!(hand.answered(OutboxTask::WasSent).await, Ok(()));
-        hand.bench.outbox_is_empty().await;
-        assert!(hand.stored(draft).await.is_none());
+        hand.is_gone(draft).await;
         assert_eq!(hand.taken().len(), 1);
         hand.bench.stop().await;
     }

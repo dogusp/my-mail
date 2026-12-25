@@ -63,7 +63,7 @@ impl NotificationsView {
     pub(crate) fn outbox(&mut self, messages: &[OutboxMessage]) -> Option<Effect> {
         let unsent = messages
             .iter()
-            .filter(|message| message.needs_you())
+            .filter(|message| message.is_unsent())
             .count();
         let count = u32::try_from(unsent).unwrap_or(u32::MAX);
         let before = std::mem::replace(&mut self.unsent, count);
@@ -143,6 +143,8 @@ mod tests {
             message(OutboxState::Sending),
             message(OutboxState::Unsure),
             message(OutboxState::SignIn),
+            // It was sent.
+            message(OutboxState::CopyMissing),
         ];
         assert_eq!(view.outbox(&waiting), told(2));
         assert_eq!(view.outbox(&waiting), None);

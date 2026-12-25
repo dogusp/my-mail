@@ -22,7 +22,7 @@ QtObject {
     property string editText
     property string editProblem
     property string dragText
-    property var notes: ({ junk: false, flag: "", snooze: "", categories: [] })
+    property var notes: ({ junk: false, flag: "", snooze: "", labels: false, categories: [] })
 
     signal accountRequested(string command, string accountId)
     signal takenBack()

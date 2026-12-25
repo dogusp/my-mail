@@ -64,6 +64,7 @@ pub use view::{
 };
 
 use crate::Settings;
+use crate::accounts::manager;
 use crate::accounts::tokens::Mailboxes;
 use crate::driver::Work;
 use crate::event::EventSink;
@@ -108,6 +109,12 @@ pub struct WritingConfig {
     pub look_quietly: Duration,
     /// The longest such a look takes. One before the message goes once more holds it up that long at most.
     pub look_patience: Duration,
+    /// When it is looked for the copy of a mail in Sent before my-mail puts one there, besides at once.
+    pub copy_pauses: [Duration; 2],
+    /// The same after that where the server is known to put them there.
+    pub copy_pauses_kept: [Duration; 2],
+    /// When it is looked, after my-mail put its own there, whether the server's came as well.
+    pub copy_late: [Duration; 2],
     /// How long a message waits for the note where the folder for sent mail ends, from the beginning of the attempt.
     pub end_patience: Duration,
     /// How long each second of the time to undo a sending takes: a second, but in tests.
@@ -125,6 +132,9 @@ pub struct WritingConfig {
     /// The same for a mail that is about to be sealed.
     #[cfg(test)]
     pub(crate) seal_gate: std::sync::Arc<tests::WriteGate>,
+    /// Where a test holds a save in the middle of a step, which ends only when it is let go.
+    #[cfg(test)]
+    pub(crate) save_gate: std::sync::Arc<tests::StepGate>,
     /// Where a test lets the task die that hands a mail over: before or after the mark.
     #[cfg(test)]
     pub(crate) handing_dies: std::sync::Arc<tests::Death>,
@@ -166,6 +176,9 @@ impl Default for WritingConfig {
             look_quietly: Duration::from_mins(15),
             look_patience: Duration::from_secs(45),
             end_patience: Duration::from_secs(5),
+            copy_pauses: [Duration::from_secs(3), Duration::from_secs(15)],
+            copy_pauses_kept: [Duration::from_mins(1), Duration::from_mins(5)],
+            copy_late: [Duration::from_mins(1), Duration::from_mins(5)],
             undo_second: Duration::from_secs(1),
             time_to_see: Duration::from_secs(1),
             // The core's whole shutdown has five.
@@ -178,6 +191,8 @@ impl Default for WritingConfig {
             seal_gate: std::sync::Arc::default(),
             #[cfg(test)]
             open_gate: std::sync::Arc::default(),
+            #[cfg(test)]
+            save_gate: std::sync::Arc::default(),
             #[cfg(test)]
             handing_dies: std::sync::Arc::default(),
         }
@@ -219,6 +234,8 @@ pub(crate) struct Parts<M> {
     pub(crate) notify: Option<mpsc::UnboundedSender<notify::Input>>,
     /// The mail hub, which looks for what was written.
     pub(crate) mail: mpsc::UnboundedSender<mail::Input>,
+    /// The accounts, whose page shows who keeps copies in Sent. They end on their own.
+    pub(crate) accounts: Option<mpsc::WeakUnboundedSender<manager::Input>>,
     pub(crate) events: EventSink,
 }
 

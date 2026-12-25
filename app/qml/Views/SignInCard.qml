@@ -262,11 +262,25 @@ FocusScope {
                     anchors.leftMargin: Theme.roomyBoxPaddingHorizontal
                     anchors.rightMargin: Theme.roomyBoxPaddingHorizontal
 
-                    // The words are SignIn's (what Copy message copies), the id in `mono`.
+                    // The words are SignIn's (what Copy message copies), the page and the id in `mono`.
                     CardMessage {
                         objectName: "consentLead"
                         width: parent.width
                         text: card.signIn.consentLead
+                    }
+
+                    CardMessage {
+                        objectName: "consentLink"
+                        width: parent.width
+                        mono: true
+                        wrapMode: TextEdit.WrapAnywhere
+                        text: card.signIn.consentLink
+                    }
+
+                    CardMessage {
+                        objectName: "consentAsks"
+                        width: parent.width
+                        text: card.signIn.consentAsks
                     }
 
                     Row {

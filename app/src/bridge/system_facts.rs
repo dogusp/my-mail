@@ -48,6 +48,10 @@ pub mod ffi {
         #[cxx_name = "followSystem"]
         fn follow_system();
 
+        /// How many milliseconds apart two clicks are still a double one, as the system has it.
+        #[cxx_name = "doubleClickInterval"]
+        fn double_click_interval() -> i32;
+
         /// Another accent colour in the application's palette, as when the user chooses one in the system. For
         /// the tests.
         #[cxx_name = "changeAccent"]

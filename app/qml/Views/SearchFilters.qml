@@ -116,7 +116,7 @@ FocusScope {
             visible: filters.search.choiceTexts.length === 0
             height: visible ? implicitHeight : 0
             text: choiceMenu.filter === "from" ? "Nobody in these results"
-                : choiceMenu.filter === "calendar" ? "No calendar in these results" : "No folder in these results"
+                : choiceMenu.filter === "calendar" ? "No calendar" : "No folder in these results"
         }
 
         Instantiator {

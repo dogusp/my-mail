@@ -120,20 +120,32 @@ pub(crate) fn kind_word(kind: AccountKind) -> &'static str {
     kind.word().unwrap_or("Mail server")
 }
 
-/// The message for the IT team (DESIGN §3.3), before the client id: its paragraph.
+/// The message for the IT team (DESIGN §3.3): what is before the page to approve on.
 pub(crate) const CONSENT_LEAD: &str = "Hello, I would like to use my-mail, a free and open-source \
-     mail client, with my work account. It needs administrator consent in Microsoft Entra ID to \
-     sign me in and keep me signed in, read my profile, read and write my mail and my calendar, send \
-     mail as me and change my mailbox settings.";
+     mail program, with my work account. It needs an administrator's approval in Microsoft Entra ID, \
+     once for our organisation. You can read what it asks for and approve it here:";
+/// What it asks for, after that page.
+pub(crate) const CONSENT_ASKS: &str = "It signs me in and keeps me signed in, and reads my \
+     profile. It reads and writes my mail, calendar and contacts, sends mail as me, changes my \
+     mailbox settings, and finds names and addresses in our directory. It acts only for the person \
+     who signs in. The mail goes from Microsoft to that person's computer and nowhere else.";
 /// The words just before the client id.
 pub(crate) const CONSENT_ID_LABEL: &str = "Application (client) ID: ";
-/// The message's last line.
-pub(crate) const CONSENT_CLOSE: &str = "Thank you.";
+/// The message's last lines.
+pub(crate) const CONSENT_CLOSE: &str = "Source code: github.com/dogusp/my-mail\nThank you.";
+
+/// The page where an administrator approves this registration for the whole organisation.
+pub(crate) fn consent_link(client_id: &str) -> String {
+    format!("https://login.microsoftonline.com/organizations/adminconsent?client_id={client_id}")
+}
 
 /// The message for the IT team (DESIGN §3.3), with the client id they approve: what Copy
-/// message copies. The card draws the same parts, with the id in `mono`.
+/// message copies. The card draws the same parts, with the page and the id in `mono`.
 pub(crate) fn consent_message(client_id: &str) -> String {
-    format!("{CONSENT_LEAD}\n{CONSENT_ID_LABEL}{client_id}\n{CONSENT_CLOSE}")
+    let link = consent_link(client_id);
+    format!(
+        "{CONSENT_LEAD}\n{link}\n{CONSENT_ASKS}\n{CONSENT_ID_LABEL}{client_id}\n{CONSENT_CLOSE}"
+    )
 }
 
 /// The `SignIn` properties.
@@ -151,6 +163,7 @@ pub(crate) struct SignInView {
     /// The message for the IT team with `client_id` (DESIGN §3.3): the card draws it and
     /// `copyConsentMessage` copies it, so what is copied is what is shown.
     pub(crate) consent_message: String,
+    pub(crate) consent_link: String,
     /// The sign-in page's link exists and can be opened again or copied: false while a sign-in
     /// is starting (no link yet) and while it finishes (the link would start nothing now).
     pub(crate) link_ready: bool,
@@ -175,6 +188,7 @@ impl Default for SignInView {
             account_kind: String::new(),
             client_id: OUR_CLIENT_ID.to_string(),
             consent_message: consent_message(&OUR_CLIENT_ID.to_string()),
+            consent_link: consent_link(&OUR_CLIENT_ID.to_string()),
             link_ready: false,
             auto_retry: false,
             account: None,
@@ -276,6 +290,7 @@ impl SignInView {
                 // The registration the administrator approves: ours, or the organisation's own.
                 self.client_id.clone_from(client_id);
                 self.consent_message = consent_message(client_id);
+                self.consent_link = consent_link(client_id);
                 self.details.clone_from(details);
                 state::NEEDS_CONSENT
             }
@@ -289,6 +304,8 @@ impl SignInView {
                 self.details.clone_from(details);
                 match problem {
                     LocalProblem::Keyring => state::KEYRING_REFUSED,
+                    // Microsoft's sign-in reads nothing first.
+                    LocalProblem::KeyringUnread => state::FAILED,
                     LocalProblem::Storage => state::STORAGE_FAILED,
                 }
             }
@@ -597,21 +614,19 @@ mod tests {
     }
 
     #[test]
-    fn the_consent_message_is_its_parts_around_the_id() {
-        assert_eq!(
-            consent_message("X"),
-            format!("{CONSENT_LEAD}\n{CONSENT_ID_LABEL}X\n{CONSENT_CLOSE}")
-        );
-    }
-
-    #[test]
     fn the_consent_message_is_worded_as_drawn() {
         assert_eq!(
             consent_message("X"),
-            "Hello, I would like to use my-mail, a free and open-source mail client, with my work \
-             account. It needs administrator consent in Microsoft Entra ID to sign me in and keep \
-             me signed in, read my profile, read and write my mail and my calendar, send mail as me \
-             and change my mailbox settings.\nApplication (client) ID: X\n\
+            "Hello, I would like to use my-mail, a free and open-source mail program, with my work \
+             account. It needs an administrator's approval in Microsoft Entra ID, once for our \
+             organisation. You can read what it asks for and approve it here:\n\
+             https://login.microsoftonline.com/organizations/adminconsent?client_id=X\n\
+             It signs me in and keeps me signed in, and reads my profile. It reads and writes my \
+             mail, calendar and contacts, sends mail as me, changes my mailbox settings, and finds \
+             names and addresses in our directory. It acts only for the person who signs in. The \
+             mail goes from Microsoft to that person's computer and nowhere else.\n\
+             Application (client) ID: X\n\
+             Source code: github.com/dogusp/my-mail\n\
              Thank you."
         );
     }
@@ -619,23 +634,19 @@ mod tests {
     /// An administrator approves what is asked for, so the message has to name all of it.
     #[test]
     fn the_consent_message_names_every_scope() {
-        let asked = CONSENT_LEAD
-            .split_once("Microsoft Entra ID to ")
-            .expect("what is asked for")
-            .1;
         for scope in my_mail_auth::SCOPES {
             let words: &[&str] = match *scope {
-                "openid" => &["sign me in"],
-                "offline_access" => &["keep me signed in"],
-                "profile" | "User.Read" => &["read my profile"],
-                "Mail.ReadWrite" => &["read and write my mail"],
-                "Calendars.ReadWrite" => &["read and write", "and my calendar"],
-                "Mail.Send" => &["send mail as me"],
-                "MailboxSettings.ReadWrite" => &["change my mailbox settings"],
+                "openid" => &["signs me in"],
+                "offline_access" => &["keeps me signed in"],
+                "profile" | "User.Read" => &["reads my profile"],
+                "Mail.ReadWrite" => &["reads and writes my mail"],
+                "Calendars.ReadWrite" => &["reads and writes", "calendar"],
+                "Mail.Send" => &["sends mail as me"],
+                "MailboxSettings.ReadWrite" => &["changes my mailbox settings"],
                 other => panic!("the message for the IT team has no words for {other}"),
             };
             for words in words {
-                assert!(asked.contains(words), "{scope}: {words}");
+                assert!(CONSENT_ASKS.contains(words), "{scope}: {words}");
             }
         }
     }

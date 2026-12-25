@@ -51,6 +51,41 @@ TestCase {
         }
     }
 
+    // At Gmail: the other word, and a question before a label goes there too.
+    function test_labels() {
+        const w = open()
+        w.category.picker.labels = true
+        w.category.show(w.anchor, true)
+        tryVerify(() => w.category.opened)
+        compare(w.category.name, "Labels")
+        compare(part(w.category, "categoryField").placeholderText, "Find or make a label")
+        compare(part(w.category, "categoryManage").text, "Manage labels…")
+        w.category.close()
+        tryVerify(() => !w.category.visible)
+        w.manage.show(true)
+        tryVerify(() => w.manage.opened)
+        compare(part(w.manage, "manageCreate").text, "New label")
+        const picker = w.manage.picker
+        picker.calls = []
+        const question = findChild(w.manage, "labelQuestion")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Delete)
+        tryVerify(() => question.opened)
+        compare(question.title, "Delete the label Finance?")
+        compare(question.message, "Its 64 messages stay in All Mail.")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !question.visible)
+        compare(picker.calls, [])
+        verify(w.manage.opened)
+        // One before it goes meanwhile: still Finance.
+        keyClick(Qt.Key_Delete)
+        tryVerify(() => question.opened)
+        picker.all = picker.all.slice(1)
+        picker.fill()
+        question.finish(true, true)
+        compare(picker.calls, ["deleteCategory 0"])
+    }
+
     function init() {
         Session.reset()
     }

@@ -20,7 +20,7 @@ use my_mail_model::{Day, InternetId, ServerId, Timestamp};
 use super::act::{named, read};
 use super::ids::{Mark, message_id};
 use super::keep::newest_in;
-use super::{ImapMailbox, map, validity_of};
+use super::{ImapMailbox, OldDraft, OwnCopy, map, validity_of};
 use crate::error::ProviderError;
 
 /// How many bytes a server may add to a message it keeps: lines about its way.
@@ -124,6 +124,49 @@ impl ImapMailbox {
             None if records.is_empty() && !others => SentLook::Nothing,
             None => SentLook::Unsure,
         })
+    }
+
+    /// Removes the copy we put into Sent, when the server's own came after it. Only when exactly these two have the name, and each is seen
+    /// to be what it is said to be: ours by its number and size, the other by its date and size. In doubt both stay.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ProviderError`]; then nothing is known to be removed.
+    pub async fn yield_in_sent(
+        &self,
+        folder: &ServerId,
+        sent: &SentMessage<'_>,
+        ours: &ServerId,
+    ) -> Result<Option<ServerId>, ProviderError> {
+        let (validity, records, others) = {
+            let place = self.place(folder)?;
+            let mut connection = self.connection_for(&place.name).await?;
+            let validity = validity_of(&mut connection, &place.name).await?;
+            let since = newest_in(&mut connection, &place.name, validity).await?;
+            named(&mut connection, &place.name, sent.internet_id, since).await?
+        };
+        let is_ours = |record: &MessageRecord| message_id(folder, validity, record.uid) == *ours;
+        let (ours, theirs) = match records.as_slice() {
+            // The guard is asked for each order.
+            [one, other] | [other, one] if !others && is_ours(one) && !is_ours(other) => {
+                (one, other)
+            }
+            _ => return Ok(None),
+        };
+        // Both say when it was written, and each has a size that a copy of it can have.
+        let own = |record: &MessageRecord| {
+            let fits = is_dated(record, sent) && has_its_size(record, sent);
+            record.size.filter(|_| fits).map(|size| OwnCopy {
+                server_id: message_id(folder, validity, record.uid),
+                internet_id: sent.internet_id.clone(),
+                size,
+            })
+        };
+        let Some((goes, stays)) = own(ours).zip(own(theirs)) else {
+            return Ok(None);
+        };
+        let said = self.remove_old(&goes, &stays).await?;
+        Ok((said == OldDraft::Removed).then_some(stays.server_id))
     }
 
     /// Whether a message in this folder, which is the Inbox, shows that one was sent: it answers it, or has it attached, as the report

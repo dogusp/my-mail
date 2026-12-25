@@ -324,6 +324,21 @@ TestCase {
         compare(host.backs, 1)
     }
 
+    // Nobody was invited, so nothing stands at the left of the bar.
+    function test_the_button_at_the_right_stands_in_the_middle_alone_too() {
+        const host = make()
+        host.details.fill()
+        const bar = part(host.pane, "agendaToolbar")
+        const button = part(host.pane, "openInBrowser")
+        const middle = () => button.mapToItem(bar, 0, button.height / 2).y
+        for (const several of [true, false]) {
+            host.details.canMailEveryone = several
+            waitForRendering(host.pane)
+            compare(part(host.pane, "mailEveryone").visible, several)
+            fuzzyCompare(middle(), bar.height / 2, 0.5)
+        }
+    }
+
     function test_narrow_details() {
         const host = make()
         host.details.fill()

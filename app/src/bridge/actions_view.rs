@@ -106,6 +106,8 @@ pub(crate) struct Notes {
     pub(crate) flag: String,
     /// "Back in Inbox tomorrow at 08:00".
     pub(crate) snooze: String,
+    /// They are labels.
+    pub(crate) labels: bool,
     /// Its categories, with their colours in `Theme`.
     pub(crate) categories: Vec<(CategoryName, &'static str)>,
 }
@@ -133,6 +135,9 @@ pub(crate) fn notes(acting: &Acting, calendar: &Calendar) -> Notes {
         snooze: facts
             .snoozed_until
             .map_or_else(String::new, |until| snoozed(until, calendar)),
+        labels: facts
+            .account
+            .is_some_and(|account| acting.data.has_labels(account)),
         categories: categories.collect(),
     }
 }

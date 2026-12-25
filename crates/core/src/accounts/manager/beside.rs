@@ -22,7 +22,7 @@ use my_mail_dav::{DavError, Found, Kind, Limits, NotFound, OtherHost, Service, U
 use my_mail_discover::{Domain, Provider, Ready};
 use my_mail_model::{AccountId, DavOrigin, DavServer, DavServers, MailServers, Origin};
 use my_mail_net::{Credential, Host};
-use my_mail_store::StoreError;
+use my_mail_store::{DavDeclined, StoreError};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::task::AbortHandle;
 
@@ -56,6 +56,8 @@ struct Place {
     /// The further server that does.
     other: Option<OtherHost>,
     task: Option<AbortHandle>,
+    /// How often nobody answered, one after the other.
+    unanswered: u32,
     /// What "Try again" does where that is not `attempt` once more.
     again: Option<Again>,
 }
@@ -134,6 +136,8 @@ enum Step {
     Ended(Box<Attempt>, End),
     /// It is written; whether the account has one now.
     Written(Result<bool, Unwritten>),
+    /// Nobody answered, and the pause after that is over.
+    Again,
 }
 
 impl std::fmt::Debug for Step {
@@ -142,6 +146,7 @@ impl std::fmt::Debug for Step {
             Self::Checking(_) => "Checking",
             Self::Ended(..) => "Ended",
             Self::Written(_) => "Written",
+            Self::Again => "Again",
         })
     }
 }
@@ -196,6 +201,22 @@ const fn place_in(servers: &mut DavServers, kind: BesideKind) -> &mut Option<Dav
     }
 }
 
+const fn declined_of(declined: &mut DavDeclined, kind: BesideKind) -> &mut bool {
+    match kind {
+        BesideKind::Calendars => &mut declined.calendars,
+        BesideKind::Contacts => &mut declined.contacts,
+    }
+}
+
+/// The longest pause between two tries.
+const LONGEST_PAUSE: Duration = Duration::from_secs(3600);
+
+/// How long to wait after nobody answered for the `unanswered`th time.
+fn pause(first: Duration, unanswered: u32) -> Duration {
+    let longer = 4_u32.saturating_pow(unanswered.saturating_sub(1));
+    first.saturating_mul(longer).min(LONGEST_PAUSE)
+}
+
 const BOTH: [BesideKind; 2] = [BesideKind::Calendars, BesideKind::Contacts];
 
 /// Somebody waits for the answer.
@@ -214,14 +235,15 @@ fn storage(error: &StoreError) -> BesideProblem {
     }
 }
 
-fn keyring(error: &CredentialStoreError) -> BesideProblem {
+/// `failed` is what it is called when the keyring is neither locked nor missing.
+fn keyring(error: &CredentialStoreError, failed: LocalProblem) -> BesideProblem {
     match error {
         CredentialStoreError::Locked | CredentialStoreError::Dismissed => {
             BesideProblem::KeyringLocked
         }
         CredentialStoreError::Unavailable(_) => BesideProblem::NoKeyring,
         error => BesideProblem::Local {
-            problem: LocalProblem::Keyring,
+            problem: failed,
             details: error_details(error),
         },
     }
@@ -336,10 +358,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     pub(super) async fn beside(&mut self, command: BesideCommand) {
         let (id, kind) = match &command {
             BesideCommand::Show { account } | BesideCommand::Look { account } => (*account, None),
-            BesideCommand::Use { account, kind }
+            BesideCommand::Use { account, kind, .. }
             | BesideCommand::Enter { account, kind, .. }
             | BesideCommand::SignIn { account, kind, .. }
-            | BesideCommand::Allow { account, kind }
+            | BesideCommand::Allow { account, kind, .. }
             | BesideCommand::TryAgain { account, kind }
             | BesideCommand::Leave { account, kind } => (*account, Some(*kind)),
         };
@@ -380,6 +402,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     /// Those that are kept, where nothing happened in this run yet.
     async fn know_places(&mut self, id: AccountId) {
         let stored = self.records.dav_servers(id).await;
+        let declined = self.records.dav_declined(id).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "whether an account is to have calendars and contacts cannot be read");
+            DavDeclined::default()
+        });
         let places = self.beside.entry(id).or_default();
         for kind in BOTH {
             let place = places.of(kind);
@@ -394,6 +420,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     {
                         place.state = BesideState::There {
                             server: name(&service),
+                            own_password: server.own_password(),
                         };
                         place.attempt = Some(Attempt {
                             from: Start::Server(Box::new(service), server.origin()),
@@ -401,6 +428,8 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                             key: None,
                             asks: true,
                         });
+                    } else if *declined_of(&mut declined.clone(), kind) {
+                        place.state = BesideState::Declined;
                     }
                 }
                 Err(error) => {
@@ -428,6 +457,71 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 self.begin_beside(id, &[kind], Attempt::by_address(true))
                     .await;
             }
+        }
+    }
+
+    /// The computer is online again: whoever didn't answer is asked at once.
+    pub(super) fn beside_online(&mut self) {
+        let waiting: Vec<(AccountId, BesideKind)> = self
+            .beside
+            .iter_mut()
+            .flat_map(|(id, places)| {
+                let is_waiting = |kind: &BesideKind| {
+                    places.of(*kind).state == BesideState::Failed(BesideProblem::Offline)
+                };
+                BOTH.into_iter()
+                    .filter(is_waiting)
+                    .map(|kind| (*id, kind))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for (id, kind) in waiting {
+            self.ask_again(id, kind);
+        }
+    }
+
+    /// The same once more, without the user.
+    fn ask_again(&mut self, id: AccountId, kind: BesideKind) {
+        let Some(place) = self.beside.get_mut(&id).map(|places| places.of(kind)) else {
+            return;
+        };
+        let Some(before) = place.attempt.clone() else {
+            return;
+        };
+        let unanswered = place.unanswered;
+        let attempt = Attempt {
+            asks: false,
+            ..before
+        };
+        self.attempt(id, kind, attempt);
+        if let Some(places) = self.beside.get_mut(&id) {
+            places.of(kind).unanswered = unanswered;
+        }
+        self.tell_beside(id);
+    }
+
+    /// Asks again after a while, unless something else happened meanwhile.
+    fn wait_and_ask(&mut self, id: AccountId, kind: BesideKind) {
+        let Some(first) = self.shared.davs.get().map(|davs| davs.first_pause) else {
+            return;
+        };
+        let Some(place) = self.beside.get_mut(&id).map(|places| places.of(kind)) else {
+            return;
+        };
+        place.unanswered = place.unanswered.saturating_add(1);
+        let (generation, pause) = (place.generation, pause(first, place.unanswered));
+        let inputs = self.inputs.clone();
+        let task = self.incidental.spawn(async move {
+            tokio::time::sleep(pause).await;
+            let _ = inputs.send(Input::Beside(Told {
+                account: id,
+                kind,
+                generation,
+                step: Step::Again,
+            }));
+        });
+        if let Some(places) = self.beside.get_mut(&id) {
+            places.of(kind).task = Some(task);
         }
     }
 
@@ -464,8 +558,10 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let place = places.of(kind);
         let before = place.attempt.clone();
         let attempt = match command {
-            BesideCommand::Use { .. } => {
-                let (Some(named), Some(before)) = (place.named.take(), before) else {
+            BesideCommand::Use { server, .. } => {
+                let is_shown =
+                    |named: &mut Unconfirmed| ServerName::of_host(named.host()) == server;
+                let (Some(named), Some(before)) = (place.named.take_if(is_shown), before) else {
                     return;
                 };
                 let origin = origin_of(named.origin());
@@ -475,10 +571,13 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     ..before
                 }
             }
-            BesideCommand::Allow { .. } => {
+            BesideCommand::Allow { server, port, .. } => {
+                let is_shown = |other: &mut OtherHost| {
+                    ServerName::of_host(other.host()) == server && other.port() == port
+                };
                 let Some(before) = before else { return };
                 let (Some(other), Start::Server(service, origin)) =
-                    (place.other.take(), before.from)
+                    (place.other.take_if(is_shown), before.from)
                 else {
                     return;
                 };
@@ -488,7 +587,12 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     ..before
                 }
             }
-            BesideCommand::SignIn { user, password, .. } => {
+            BesideCommand::SignIn {
+                server,
+                user,
+                password,
+                ..
+            } => {
                 let (Some(before), Some(password)) = (before, own(Some(password))) else {
                     return;
                 };
@@ -496,7 +600,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 let Start::Server(service, _) = &before.from else {
                     return;
                 };
-                if place.other.is_some() {
+                if place.other.is_some() || name(service) != server {
                     return;
                 }
                 let key = Some(Key::for_server(service, password));
@@ -561,6 +665,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         let place = places.of(kind);
         place.stop();
         place.generation = generation;
+        place.unanswered = 0;
         place.named = None;
         place.other = None;
         place.again = None;
@@ -613,7 +718,12 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
         if place.generation != generation {
             return;
         }
+        let is_unanswered = matches!(step, Step::Ended(_, End::Problem(BesideProblem::Offline)));
         match step {
+            Step::Again => {
+                self.ask_again(id, kind);
+                return;
+            }
             Step::Checking(server) => place.state = BesideState::Checking { server },
             Step::Ended(attempt, end) => {
                 let server = match &attempt.from {
@@ -643,10 +753,12 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     }
                     (End::Refused, Some(server)) => {
                         // It was wrong, so it isn't kept.
-                        if let Some(attempt) = &mut place.attempt {
-                            attempt.key = None;
+                        let key = place.attempt.as_mut().and_then(|tried| tried.key.take());
+                        BesideState::NeedsPassword {
+                            server,
+                            user,
+                            refused_own: key.is_some_and(|key| key.is_own()),
                         }
-                        BesideState::NeedsPassword { server, user }
                     }
                     (End::Works(now), _) => {
                         self.write_beside(id, kind, generation, Some(*now));
@@ -656,7 +768,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 };
             }
             Step::Written(Ok(false)) => {
-                place.state = BesideState::Unknown;
+                place.state = BesideState::Declined;
                 place.attempt = None;
                 place.again = None;
             }
@@ -665,7 +777,15 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     Some(Start::Server(service, _)) => name(service),
                     _ => return,
                 };
-                place.state = BesideState::There { server: service };
+                let own_password = place
+                    .attempt
+                    .as_ref()
+                    .and_then(|has| has.key.as_ref())
+                    .is_some_and(Key::is_own);
+                place.state = BesideState::There {
+                    server: service,
+                    own_password,
+                };
                 self.same_password(id, kind);
             }
             Step::Written(Err(Unwritten::Gone)) => {
@@ -675,6 +795,9 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Step::Written(Err(Unwritten::Problem(problem))) => {
                 place.state = BesideState::Failed(problem);
             }
+        }
+        if is_unanswered {
+            self.wait_and_ask(id, kind);
         }
         self.tell_beside(id);
     }
@@ -747,6 +870,8 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 account: id,
                 calendars: places.calendars.state.clone(),
                 contacts: places.contacts.state.clone(),
+                calendars_at: places.calendars.asked(),
+                contacts_at: places.contacts.asked(),
             }));
         }
     }
@@ -759,6 +884,25 @@ impl Places {
             BesideKind::Contacts => &mut self.contacts,
         }
     }
+}
+
+impl Place {
+    /// The server that was asked last.
+    fn asked(&self) -> Option<ServerName> {
+        match &self.attempt.as_ref()?.from {
+            Start::Address => None,
+            Start::Server(service, _) => Some(name(service)),
+            Start::Typed(typed) => typed_host(typed),
+        }
+    }
+}
+
+/// The server in what was typed, a name or an address with one.
+fn typed_host(typed: &str) -> Option<ServerName> {
+    let typed = typed.trim();
+    let after = typed.split_once("://").map_or(typed, |(_, after)| after);
+    let host = after.split(['/', ':', '?', '#']).next()?;
+    Host::new(host).ok().map(|host| ServerName::of_host(&host))
 }
 
 impl Attempt {
@@ -895,7 +1039,7 @@ impl<R: Records, V: Vault> Trying<'_, R, V> {
         };
         match looked.await {
             Ok(()) => Ok(End::Works(Box::new(Now {
-                server,
+                server: server.with_own_password(own.is_some()),
                 own,
                 of_mail,
             }))),
@@ -983,7 +1127,7 @@ impl<R: Records, V: Vault> Trying<'_, R, V> {
         let secret = match secret {
             Ok(secret) => secret,
             Err(CredentialStoreError::Corrupt) => None,
-            Err(error) => return Err(End::Problem(keyring(&error))),
+            Err(error) => return Err(End::Problem(keyring(&error, LocalProblem::KeyringUnread))),
         };
         let password = secret.and_then(|secret| secret.for_incoming(servers.incoming()).cloned());
         password.ok_or(End::Problem(BesideProblem::MailNeedsPassword))
@@ -1000,7 +1144,12 @@ async fn write<R: Records, V: Vault>(
     now: Option<Now>,
 ) -> Result<bool, Unwritten> {
     let unread = |error: &StoreError| Unwritten::Problem(storage(error));
-    let unkept = |error: &CredentialStoreError| Unwritten::Problem(keyring(error));
+    // To have none takes no sign-in, so none worked.
+    let failed = match now {
+        Some(_) => LocalProblem::Keyring,
+        None => LocalProblem::KeyringUnread,
+    };
+    let unkept = |error: &CredentialStoreError| Unwritten::Problem(keyring(error, failed));
     // What an older change left has one entry too many: only then it is clear what belongs to the account.
     match settle_change(records, shared, id).await {
         Ok(()) => {}
@@ -1067,16 +1216,26 @@ async fn write<R: Records, V: Vault>(
             });
         }
         tidy_up(shared, &identity, &secret, &after).await;
-    } else if before != after {
-        let set = records.set_dav_servers(id, after.clone()).await;
-        set.map_err(|error| unread(&error))?;
-        match shared.vault.load_secret(&identity).await {
-            Ok(Some(secret)) => tidy_up(shared, &identity, &secret, &after).await,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(%error, "the password of a server the account has no longer stays for now");
+    } else {
+        let declined = records.dav_declined(id).await;
+        let mut declined = declined.map_err(|error| unread(&error))?;
+        *declined_of(&mut declined, kind) = true;
+        if before != after {
+            let set = records.set_dav_servers(id, after.clone()).await;
+            set.map_err(|error| unread(&error))?;
+            match shared.vault.load_secret(&identity).await {
+                Ok(Some(secret)) => tidy_up(shared, &identity, &secret, &after).await,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "the password of a server the account has no longer stays for now");
+                }
             }
         }
+        let set = records.set_dav_declined(id, declined).await;
+        set.map_err(|error| match error {
+            StoreError::NotFound { .. } => Unwritten::Gone,
+            error => unread(&error),
+        })?;
     }
     Ok(now.is_some())
 }
@@ -1139,4 +1298,32 @@ fn failed(error: &DavError) -> End {
             details: error_details(error),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_typed_names_its_server() {
+        for typed in [
+            " dav.example.org ",
+            "https://dav.example.org/calendars/",
+            "dav.example.org:8443",
+        ] {
+            let host = typed_host(typed).expect(typed);
+            assert_eq!(format!("{}{}", host.before, host.domain), "dav.example.org");
+        }
+        for typed in ["", "https://", "two words"] {
+            assert_eq!(typed_host(typed), None, "{typed}");
+        }
+    }
+
+    #[test]
+    fn who_doesnt_answer_is_asked_more_and_more_seldom() {
+        let first = Duration::from_secs(30);
+        let pauses: Vec<u64> = (1..=6).map(|time| pause(first, time).as_secs()).collect();
+        assert_eq!(pauses, [30, 120, 480, 1920, 3600, 3600]);
+        assert_eq!(pause(first, u32::MAX), LONGEST_PAUSE);
+    }
 }

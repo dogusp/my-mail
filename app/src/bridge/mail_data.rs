@@ -53,6 +53,12 @@ impl MailData {
         self.accounts.iter().find(|account| account.id == id)
     }
 
+    /// Whether an account has labels in place of categories.
+    pub(crate) fn has_labels(&self, id: AccountId) -> bool {
+        self.account(id)
+            .is_some_and(|account| account.kind.has_labels())
+    }
+
     /// An account's folders; `None` before the core has told them.
     pub(crate) fn tree(&self, id: AccountId) -> Option<&AccountFolders> {
         self.trees.get(&id)
