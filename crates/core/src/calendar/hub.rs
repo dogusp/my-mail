@@ -246,6 +246,7 @@ struct Hub<M, D, C> {
 }
 
 /// Runs the hub until it is told to shut down, or nobody can tell it anything any more.
+#[allow(clippy::too_many_lines, reason = "one loop over all that can happen")]
 pub(super) async fn run<M: Mailbox, D: Desktop, C: Clock>(
     parts: Parts<M, D, C>,
     notes: mpsc::UnboundedSender<Note>,
@@ -487,6 +488,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
 
     // ----- Commands -----
 
+    #[allow(clippy::too_many_lines, reason = "a table of commands")]
     async fn command(&mut self, command: &CalendarCommand) {
         match command {
             CalendarCommand::Show {
@@ -609,7 +611,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             return details::said(&self.store, id, Said::Telling).await;
         };
         // What happened to a series while it was cut is another matter.
-        let (cut, others): (Vec<_>, Vec<_>) =
+        let (cut, others): (Vec<&&After>, Vec<&&After>) =
             asked.iter().partition(|one| one.since != CutSince::Nothing);
         for one in cut {
             details::said(&self.store, one.id, Said::Telling).await?;

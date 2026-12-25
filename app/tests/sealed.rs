@@ -87,7 +87,7 @@ async fn sealed(keys: &Path, helper: &Path) -> String {
     let form = store.own_key(own[0].id).await.unwrap().form;
     let (seals, now) = (Seals::at(helper), SystemTime::now());
     let words = || PASSPHRASE.to_owned().into();
-    let until = now + Duration::from_secs(365 * 24 * 60 * 60);
+    let until = now + Duration::from_hours(365 * 24);
     let mateo = seals
         .make_pgp("Mateo", MATEO, &words(), until, now)
         .await
@@ -220,7 +220,10 @@ fn an_encrypted_message_opens_and_leaves_nothing_readable_behind() {
     assert_eq!(found_in(&desk.folder, &INSIDE), nothing);
     assert_eq!(found_in(&desk.folder, &[PASSPHRASE]), nothing);
     // The subject is found, so the search does see what is readable.
-    assert!(!found_in(&desk.folder, &[SUBJECT]).is_empty());
+    assert_ne!(
+        found_in(&desk.folder, &[SUBJECT]),
+        [] as [(std::path::PathBuf, String); 0]
+    );
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -273,7 +276,7 @@ fn open_draft(app: &mut App) {
     app.focus("bodyArea");
 }
 
-/// The OpenPGP message in a mail that was sent.
+/// The `OpenPGP` message in a mail that was sent.
 fn message_in(whole: &str) -> Message {
     let start = whole.find("-----BEGIN PGP MESSAGE-----").unwrap();
     let end = whole.find("-----END PGP MESSAGE-----").unwrap();
@@ -341,7 +344,10 @@ fn a_mail_that_is_written_encrypted_is_readable_nowhere_else() {
     app.quit();
     assert_eq!(found_in(&desk.folder, &[TEXT, PASSPHRASE]), nothing);
     // The search does see what is readable: the subject is in the list, as every other.
-    assert!(!found_in(&desk.folder, &[TITLE]).is_empty());
+    assert_ne!(
+        found_in(&desk.folder, &[TITLE]),
+        [] as [(std::path::PathBuf, String); 0]
+    );
 
     let whole = desk.graph.mailbox().wholes("f-sent").remove(0);
     assert!(!whole.contains(TEXT) && !whole.contains(TITLE));

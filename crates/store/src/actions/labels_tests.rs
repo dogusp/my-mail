@@ -1025,7 +1025,7 @@ fn messages_of_an_account_without_labels_are_refused() {
         let theirs = messages::summary(&bench.connection, path(), theirs);
         let theirs = theirs.unwrap().unwrap();
         assert_eq!(theirs.folder, folders[0]);
-        assert!(theirs.categories.is_empty());
+        assert_eq!(theirs.categories, [] as [my_mail_model::CategoryName; 0]);
     };
 
     let done = bench.db(|db| act(db, &Chosen::Messages(vec![ours, theirs]), &to, NOW));

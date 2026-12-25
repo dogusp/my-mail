@@ -4,7 +4,6 @@ use my_mail_model::{
     Answer, AttendeeKind, ClaimedAddress, DisplayName, Invited, Mailbox, PlaceName,
 };
 
-use super::super::*;
 use super::reviewed::{page, put, said};
 use super::world::{Kind, World, calendar_record, moment, time, window};
 

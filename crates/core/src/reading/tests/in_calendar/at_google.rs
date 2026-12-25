@@ -419,7 +419,7 @@ async fn a_meeting_google_does_not_have_is_answered_by_mail_alone() {
     beside.answers(InvitationAnswer::Accepted, None);
     assert_eq!(beside.hands_over().await, InvitationAnswer::Accepted);
     assert_eq!(beside.changes(), Vec::<String>::new());
-    assert!(beside.google.event_ids(ADDRESS).is_empty());
+    assert_eq!(beside.google.event_ids(ADDRESS), [] as [String; 0]);
 }
 
 /// Google puts it there a moment after the mail came, and my-mail has not read that yet.

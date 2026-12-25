@@ -210,7 +210,7 @@ pub struct EventsAhead {
     pub names: HashMap<EventId, EventName>,
 }
 
-/// What an event is called elsewhere. `Debug` shows neither.
+/// What an event is called elsewhere. `Debug` shows only what is known, and no name.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct EventName {
     /// The same in every calendar that has the event: a hash of what everybody calls it.
@@ -231,6 +231,7 @@ impl std::fmt::Debug for EventName {
             .debug_struct("EventName")
             .field("uid", &self.uid.is_some())
             .field("remote", &self.remote.is_some())
+            .field("calendar", &self.calendar.is_some())
             .field("is_series", &self.is_series)
             .field("reminders", &self.reminders)
             .finish()

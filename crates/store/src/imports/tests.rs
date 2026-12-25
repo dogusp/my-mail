@@ -885,6 +885,7 @@ async fn removed_and_undone(root: &Path, store: Store, account: AccountId) -> St
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one story, each step on the last")]
 async fn an_export_goes_message_by_message() {
     let (root, store, account) = bench().await;
     let folders = some_mail(&store, &account).await;

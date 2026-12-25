@@ -350,7 +350,10 @@ mod tests {
         assert_eq!(marked("Release planning"), "[Release] [planning]");
         assert_eq!(marked("Airplane"), "Airplane");
         let nothing = Highlighter::of_words("   ");
-        assert!(nothing.matches(Field::Subject, "Release").is_empty());
+        assert_eq!(
+            nothing.matches(Field::Subject, "Release"),
+            [] as [std::ops::Range<usize>; 0]
+        );
     }
 
     #[test]

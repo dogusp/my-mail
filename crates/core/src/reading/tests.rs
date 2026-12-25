@@ -2635,7 +2635,7 @@ async fn an_answer_that_was_on_the_wire_in_a_crash_is_asked_for_first() {
         &bench.clients,
         (&bench.mailboxes, &bench.network, &bench.settings),
         bench.desk.clone(),
-        bench.locks.clone(),
+        (bench.locks.clone(), None, None),
         (None, &bench.key_news),
     );
     (bench.inputs, bench.events, bench.hub) = (inputs, events, hub);

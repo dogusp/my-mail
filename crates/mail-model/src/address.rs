@@ -298,13 +298,13 @@ fn is_lookalike(letter: char) -> bool {
     if letter.is_ascii() {
         return false;
     }
-    let nfc = ComposingNormalizerBorrowed::new_nfc();
-    let nfkc = ComposingNormalizerBorrowed::new_nfkc();
-    let is_plain = |text: &str| nfkc.normalize(text) == nfc.normalize(text);
+    let composed = ComposingNormalizerBorrowed::new_nfc();
+    let compatible = ComposingNormalizerBorrowed::new_nfkc();
+    let is_plain = |text: &str| compatible.normalize(text) == composed.normalize(text);
     let small: String = letter.to_lowercase().collect();
     let mut own = [0; 4];
     let own = &*letter.encode_utf8(&mut own);
-    small.is_ascii() || nfc.normalize(own).is_ascii() || (is_plain(&small) && !is_plain(own))
+    small.is_ascii() || composed.normalize(own).is_ascii() || (is_plain(&small) && !is_plain(own))
 }
 
 /// `text` in small letters and composed; what only looks like another letter stays what it is.

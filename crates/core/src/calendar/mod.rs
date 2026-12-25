@@ -197,11 +197,11 @@ pub(crate) struct Parts<M, D, C> {
 /// Makes the hub.
 pub(crate) fn open<M: Mailbox, D: Desktop, C: Clock>(parts: Parts<M, D, C>) -> Opened {
     let (inputs, receiver) = mpsc::unbounded_channel();
-    let (noted, notes) = mpsc::unbounded_channel();
+    let (writer, notes) = mpsc::unbounded_channel();
     Opened {
         inputs,
         notes,
-        run: Box::pin(hub::run(parts, noted, receiver)),
+        run: Box::pin(hub::run(parts, writer, receiver)),
     }
 }
 

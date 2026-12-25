@@ -789,13 +789,12 @@ impl CalendarsView {
                     Naming::Calendar(id) => self.calendar(id).map(|one| one.account),
                 };
                 let server = account.map_or("", |account| self.server(account));
-                match words::name_problem(*why, &typed, server) {
-                    Some(problem) => self.problem = problem,
-                    None => {
-                        self.cancel_name();
-                        if let Some(text) = words::why_not(*why) {
-                            self.tell(text, None);
-                        }
+                if let Some(problem) = words::name_problem(*why, &typed, server) {
+                    self.problem = problem;
+                } else {
+                    self.cancel_name();
+                    if let Some(text) = words::why_not(*why) {
+                        self.tell(text, None);
                     }
                 }
             }

@@ -63,14 +63,14 @@ pub struct CalendarDateRust {
 }
 
 /// The day `text` names, and what is said under it: the day in full, or that there is none.
-fn read(text: &str, week: &WorkWeek, calendar: &Calendar) -> (Option<Day>, String, String) {
+fn read(text: &str, week: WorkWeek, calendar: &Calendar) -> (Option<Day>, String, String) {
     let text = text.trim();
     if text.is_empty() {
         return (None, String::new(), String::new());
     }
     let day = calendar
         .today()
-        .and_then(|today| day_named(text, today, calendar.date_order(), week));
+        .and_then(|today| day_named(text, today, calendar.date_order(), &week));
     match day {
         Some(day) => (Some(day), calendar.in_full(day), String::new()),
         None => (None, String::new(), format!("No date matches “{text}”")),
@@ -110,7 +110,7 @@ impl qobject::CalendarDate {
 
     fn set_text(mut self: Pin<&mut Self>, text: &QString) {
         let calendar = Calendar::system(Timestamp::now());
-        let (day, understood, problem) = read(&text.to_string(), &self.week, &calendar);
+        let (day, understood, problem) = read(&text.to_string(), self.week, &calendar);
         let (understood, problem) = (QString::from(&understood), QString::from(&problem));
         self.as_mut().rust_mut().day = day;
         if self.understood != understood {
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn a_date_is_said_in_full_before_one_goes_there() {
-        let read = |text| read(text, &WorkWeek::default(), &calendar(NOW));
+        let read = |text| read(text, WorkWeek::default(), &calendar(NOW));
         assert_eq!(read("  "), (None, String::new(), String::new()));
         let day = Day::new(2027, 1, 4).unwrap();
         assert_eq!(
@@ -161,7 +161,7 @@ mod tests {
                 starts,
                 ..WorkWeek::default()
             };
-            read("week 52", &week, &calendar(NOW)).0
+            read("week 52", week, &calendar(NOW)).0
         };
         let monday = first(RepeatDay::Monday).unwrap();
         assert_eq!(monday, Day::new(2026, 12, 21).unwrap());

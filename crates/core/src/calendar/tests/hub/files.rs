@@ -243,12 +243,12 @@ async fn a_file_that_is_too_large_is_refused_at_once() {
     bench.has(&[]).await;
     bench.opens_new(1);
     bench.form(1, |shown| shown.offers.files).await;
-    let film = bench.dir.path().join("film.mp4");
+    let path = bench.dir.path().join("film.mp4");
     let limit = my_mail_model::MAX_EVENT_FILE_BYTES;
     // It has a size and no content: the disk needs no room for it.
-    let file = std::fs::File::create(&film).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
     file.set_len(limit + 1).unwrap();
-    bench.attaches(1, vec![film]);
+    bench.attaches(1, vec![path]);
     let refused = FileProgress::Refused { limit };
     let shown = bench
         .form(1, |shown| {

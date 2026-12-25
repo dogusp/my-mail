@@ -460,6 +460,7 @@ pub enum FormEnd {
 }
 
 /// An event that was written and not sent, which only this computer has.
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct WrittenEvent {
     /// Its number, for [`FormAct::Resume`].

@@ -1083,6 +1083,10 @@ impl<M: Mailbox> Hub<M> {
         self.begin_next(id, now, offline).await;
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "every way a mail can go, side by side"
+    )]
     async fn begin_next(&mut self, id: DraftId, now: Instant, offline: bool) {
         let pauses = self.config.pauses;
         let Some(parcel) = self.parcels.get_mut(&id) else {

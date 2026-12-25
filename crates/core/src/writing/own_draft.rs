@@ -232,10 +232,10 @@ impl Closed {
         let mark = message.header(MARK).map(|mark| mark.trim().to_owned());
         let internet_id = message.message_id().as_ref().and_then(id_of);
         Some(Self {
+            around,
             mark,
             internet_id,
             data,
-            around,
         })
     }
 

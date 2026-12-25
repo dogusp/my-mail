@@ -118,20 +118,24 @@ impl GmailPost {
         if !names.contains(&text.internet_id) {
             names.push(text.internet_id.clone());
         }
-        let named = names.clone();
-        note(AtGmail(State::Asked { since, at, named }))
+        let asked = State::Asked {
+            since,
+            at,
+            named: names.clone(),
+        };
+        note(AtGmail(asked))
             .await
             .map_err(GmailPostError::NotMarked)?;
         let thread = thread.and_then(|id| ThreadId::new(id.as_str()));
-        let make = async |thread: Option<&ThreadId>| {
+        let begin = async |thread: Option<&ThreadId>| {
             let made = self
                 .client
                 .create_draft(text.bytes.clone(), thread, &|_| {});
             made.await
         };
-        let made = match make(thread.as_ref()).await {
+        let made = match begin(thread.as_ref()).await {
             // The conversation went meanwhile: the draft begins one of its own.
-            Err(GmailError::NotFound(_)) if thread.is_some() => make(None).await,
+            Err(GmailError::NotFound(_)) if thread.is_some() => begin(None).await,
             made => made,
         };
         match made {

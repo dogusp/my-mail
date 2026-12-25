@@ -656,7 +656,7 @@ fn a_key_that_drafts_need_is_removed_only_with_those_the_user_was_asked_about() 
         (desk.step(), desk.face().message),
         ("remove-anyway", face.message)
     );
-    assert!(desk.face().piece != face.piece);
+    assert_ne!(desk.face().piece, face.piece);
     desk.nothing_sent();
 
     // Something else went wrong: it is said here, and can be tried again.

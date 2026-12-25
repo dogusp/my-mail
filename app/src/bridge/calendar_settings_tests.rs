@@ -260,7 +260,7 @@ fn the_hours_are_typed() {
     assert_eq!(run.settings.hours, hours(420, 1020));
     assert!(run.type_hours(HoursEnd::From, "5:30"));
     assert_eq!(run.settings.hours, hours(330, 360));
-    assert!(run.face().hours_problem.is_empty());
+    assert_eq!(run.face().hours_problem, "");
     // The same time is no hours at all; midnight is the end of the day.
     assert!(!run.type_hours(HoursEnd::Until, "5:30"));
     assert!(run.type_hours(HoursEnd::Until, "0:00"));
@@ -269,7 +269,7 @@ fn the_hours_are_typed() {
     // What made no sense is forgotten with the page.
     assert!(!run.type_hours(HoursEnd::Until, "4"));
     run.view.turned();
-    assert!(run.face().hours_problem.is_empty());
+    assert_eq!(run.face().hours_problem, "");
     assert_eq!(run.face().until_text, "00:00");
 }
 

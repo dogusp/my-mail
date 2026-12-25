@@ -72,11 +72,9 @@ impl ToCalendar {
         if let Some(take) = answer_on_its_way(&self.takes, key) {
             let (progress, trouble) = answer_progress(take, false);
             match (progress, trouble) {
-                (AnswerProgress::Waiting { .. } | AnswerProgress::Sending, _) => {
-                    return take.reply.as_ref().map(gave);
-                }
-                // The calendar does not say it, but it was given.
-                (_, Some(CalendarTrouble::NotTaken | CalendarTrouble::NotTakenForGood)) => {
+                // Of the last two the calendar does not say it, but it was given.
+                (AnswerProgress::Waiting { .. } | AnswerProgress::Sending, _)
+                | (_, Some(CalendarTrouble::NotTaken | CalendarTrouble::NotTakenForGood)) => {
                     return take.reply.as_ref().map(gave);
                 }
                 _ => {}
@@ -147,7 +145,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
     }
 
     /// Judges the invitations in view once more, and says how the answers to them do.
-    pub(super) async fn judge_again(&mut self) {
+    pub(super) fn judge_again(&mut self) {
         let Some(calendars) = self.calendars.clone() else {
             return;
         };

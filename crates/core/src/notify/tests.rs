@@ -571,8 +571,8 @@ fn only_the_application_itself_uses_the_desktop() {
     assert_eq!(off.notifications, None);
 }
 
-fn ringing(can_join: bool) -> Box<calendar::Ringing> {
-    Box::new(calendar::Ringing {
+fn ringing(can_join: bool) -> calendar::Ringing {
+    calendar::Ringing {
         key: calendar::Key::Draft(7),
         title: "Stand-up".to_owned(),
         place: agenda::Place::default(),
@@ -582,7 +582,7 @@ fn ringing(can_join: bool) -> Box<calendar::Ringing> {
         days_ahead: 0,
         minutes: Some((840, 855)),
         countdown: Some(agenda::Countdown::StartsIn(15)),
-    })
+    }
 }
 
 /// Reminders come whether the window is in front or not, and whether mail is told of or not.
@@ -600,7 +600,10 @@ async fn a_reminder_can_be_joined_put_off_and_opened() {
         twelve_hours: true,
         month_first: true,
     });
-    bench.reminders.send(Note::Rings(ringing(true))).unwrap();
+    bench
+        .reminders
+        .send(Note::Rings(Box::new(ringing(true))))
+        .unwrap();
     let shown = bench.shown(1).await.remove(0);
     assert_eq!(shown.title, "Stand-up");
     let actions: Vec<&str> = shown.actions.iter().skip(2).map(String::as_str).collect();
@@ -624,7 +627,10 @@ async fn a_reminder_can_be_joined_put_off_and_opened() {
     assert_eq!(key, Key::Draft(7));
     bench.closed(1).await;
 
-    bench.reminders.send(Note::Rings(ringing(false))).unwrap();
+    bench
+        .reminders
+        .send(Note::Rings(Box::new(ringing(false))))
+        .unwrap();
     let shown = bench.shown(2).await.remove(1);
     assert_eq!(shown.actions.len(), 6, "there is no link");
     assert_eq!(shown.body, "2:00 PM–2:15 PM · in 15 min");
@@ -638,7 +644,10 @@ async fn a_reminder_can_be_joined_put_off_and_opened() {
     bench.closed(2).await;
 
     for (count, button) in [(3, "default"), (4, "open-event")] {
-        bench.reminders.send(Note::Rings(ringing(true))).unwrap();
+        bench
+            .reminders
+            .send(Note::Rings(Box::new(ringing(true))))
+            .unwrap();
         let shown = bench.shown(count).await.pop().unwrap();
         bench.desktop.press(&shown.id, button, Some("FAKE")).await;
         let opened = NotifyEvent::OpenEvent {
@@ -659,14 +668,20 @@ async fn a_reminder_goes_when_it_is_over_and_with_my_mail() {
     bench
         .settings
         .send_modify(|all| all.notification_content = NotificationContent::NewMailOnly);
-    bench.reminders.send(Note::Rings(ringing(true))).unwrap();
+    bench
+        .reminders
+        .send(Note::Rings(Box::new(ringing(true))))
+        .unwrap();
     let shown = bench.shown(1).await.remove(0);
     assert_eq!(shown.title, "An event starts in 15 minutes");
     assert_eq!(shown.actions.len(), 2, "a button would say something of it");
     bench.reminders.send(Note::Over(Key::Draft(8))).unwrap();
     bench.reminders.send(Note::Over(Key::Draft(7))).unwrap();
     assert_eq!(bench.closed(1).await, [shown.id]);
-    bench.reminders.send(Note::Rings(ringing(true))).unwrap();
+    bench
+        .reminders
+        .send(Note::Rings(Box::new(ringing(true))))
+        .unwrap();
     bench.shown(2).await;
     let desktop = bench.stop().await;
     assert_eq!(desktop.closed().len(), 2);

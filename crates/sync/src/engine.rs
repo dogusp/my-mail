@@ -273,25 +273,27 @@ impl<T: AccessTokens> Desk<T> {
         self.tell_status();
         let storing = Arc::clone(&worker.storing);
         let asks = Arc::clone(&worker.asks);
-        let mut doing = std::pin::pin!(worker.perform(&job));
-        let outcome = loop {
-            tokio::select! {
-                biased;
-                outcome = &mut doing => break outcome,
-                heard = self.listen(None) => match heard {
-                    Heard::Network(Connectivity::Online) if !storing.load(Ordering::SeqCst) => {
-                        // The connection the request went out on may be dead: ask again on the
-                        // new one instead of waiting for its timeout. Nothing was stored yet.
-                        self.take(&Heard::Network(Connectivity::Online));
-                        self.agenda.abandoned();
-                        return true;
-                    }
-                    Heard::Nobody => return false,
-                    heard => {
-                        self.take(&heard);
-                        self.tell_status();
-                    }
-                },
+        let outcome = {
+            let mut doing = std::pin::pin!(worker.perform(&job));
+            loop {
+                tokio::select! {
+                    biased;
+                    outcome = &mut doing => break outcome,
+                    heard = self.listen(None) => match heard {
+                        Heard::Network(Connectivity::Online) if !storing.load(Ordering::SeqCst) => {
+                            // The connection the request went out on may be dead: ask again on the
+                            // new one instead of waiting for its timeout. Nothing was stored yet.
+                            self.take(&Heard::Network(Connectivity::Online));
+                            self.agenda.abandoned();
+                            return true;
+                        }
+                        Heard::Nobody => return false,
+                        heard => {
+                            self.take(&heard);
+                            self.tell_status();
+                        }
+                    },
+                }
             }
         };
         let Some(outcome) = outcome else {

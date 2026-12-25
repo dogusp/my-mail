@@ -50,6 +50,7 @@ pub fn default_settings_directory() -> Option<PathBuf> {
 
 /// What the task is told.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant, reason = "few are ever on their way")]
 pub(super) enum Input {
     /// The settings are these now.
     Save(Settings),

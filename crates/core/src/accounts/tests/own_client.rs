@@ -500,7 +500,10 @@ async fn servers_of_ones_own_leave_only_after_a_yes() {
     renewed(&mut both.world).await;
     both.has_its_own_client().await;
     assert_eq!(both.servers().await, none);
-    assert!(!both.world.bench.browser.opened().is_empty());
+    assert_ne!(
+        both.world.bench.browser.opened(),
+        [] as [(String, crate::accounts::view::ParentWindow); 0]
+    );
 }
 
 /// They were added after the question: nothing of them is dropped without a word, however late they come.

@@ -86,6 +86,7 @@ fn long_lines_and_open_quotes() {
     let around = |line: String| {
         format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\n{line}\nEND:VEVENT\nEND:VCALENDAR")
     };
+    #[allow(clippy::type_complexity, reason = "a table of cases")]
     let lines: [(usize, fn(usize) -> String); 15] = [
         (1_000_001, |count| {
             format!("ATTENDEE;CN={}:mailto:a@example.com", "\"".repeat(count))

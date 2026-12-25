@@ -745,7 +745,7 @@ fn taking(
             text: text.to_owned(),
             delegates: delegates.iter().filter_map(acts_for).collect(),
         },
-        from: reading.from_address()?.parse().ok()?,
+        from: reading.sender_address()?.parse().ok()?,
         is_checked: mail.is_checked(),
         draft: match found {
             Found::Card(card) => card.draft(),
@@ -914,7 +914,6 @@ pub(super) fn answer_progress(
         return (AnswerProgress::None, Some(trouble));
     }
     match take.state {
-        ItemState::Held => (waits(false), None),
         ItemState::Ready => (waits(is_offline || take.problem.is_some()), None),
         ItemState::Asked => (AnswerProgress::Sending, None),
         // The server may have told the organiser, or not.
@@ -922,7 +921,7 @@ pub(super) fn answer_progress(
             (AnswerProgress::Unknown, None)
         }
         // The calendar asks the user, wherever they are.
-        ItemState::Question => (waits(false), None),
+        ItemState::Held | ItemState::Question => (waits(false), None),
         // How the mail does is said by the outbox.
         ItemState::Failed if take.is_mail_queued => {
             let trouble = if take.can_try_again {

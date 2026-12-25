@@ -316,7 +316,7 @@ fn add_change(db: Db<'_>, change: &NewItemChange) -> Result<Option<i64>, StoreEr
     }
     match changes::add(db, std::slice::from_ref(change), None)? {
         ItemsAdded::Step(step) => Ok(Some(step)),
-        ItemsAdded::StillMoving | ItemsAdded::Gone => Ok(None),
+        ItemsAdded::StillMoving | ItemsAdded::Changed | ItemsAdded::Gone => Ok(None),
     }
 }
 

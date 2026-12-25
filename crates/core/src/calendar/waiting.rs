@@ -363,12 +363,11 @@ const fn deed(call: &ItemCall) -> Deed {
     match call {
         ItemCall::Event(call) => match call.work {
             EventWork::Create { .. } => Deed::Make,
-            EventWork::Change { .. } => Deed::Change,
+            EventWork::Change { .. } | EventWork::Take { answer: None, .. } => Deed::Change,
             EventWork::Answer { .. }
             | EventWork::Take {
                 answer: Some(_), ..
             } => Deed::Answer,
-            EventWork::Take { answer: None, .. } => Deed::Change,
             EventWork::Delete { .. } => Deed::Delete,
             EventWork::Cut { .. } => Deed::ChangeLater,
             EventWork::End { .. } => Deed::DeleteLater,

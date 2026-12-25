@@ -230,6 +230,7 @@ pub enum Cannot {
 
 /// What becomes of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant, reason = "it is taken apart at once")]
 pub(super) enum Prepared {
     /// It is stored now.
     Ready(Ready),
@@ -1273,11 +1274,11 @@ impl<M: Mailbox> Desk<M> {
                     ..call.clone()
                 };
                 // What was made to the later part alone since then has nothing to be made to any more.
-                let with = stopped.item.needed_by.clone();
-                if !with.iter().all(|one| self.agreed_with().contains(one)) {
-                    return Err(goes_with(with));
+                let others = stopped.item.needed_by.clone();
+                if !others.iter().all(|one| self.agreed_with().contains(one)) {
+                    return Err(goes_with(others));
                 }
-                let instead = Instead::Another(stopped.item.id, with);
+                let instead = Instead::Another(stopped.item.id, others);
                 Ok(stopped.ready(ItemCall::Event(call), kept.clone(), instead))
             }
             CutStart::ChangedElsewhere(news) => Err(Stop::Changed(from.id, news)),

@@ -292,6 +292,7 @@ impl Connection {
     /// Runs a command that changes messages, portion by portion, and stops at the first failure.
     /// `validity` is the generation the UIDs belong to. `words` is what comes after the UIDs, and `proof`, for
     /// a change of flags or labels, what the messages have to show then.
+    #[allow(clippy::too_many_lines, reason = "one step after the other")]
     pub(crate) async fn in_portions(
         &mut self,
         validity: Option<UidValidity>,

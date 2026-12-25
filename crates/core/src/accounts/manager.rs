@@ -1634,7 +1634,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             Outcome::Added { .. } | Outcome::Renewed { .. } | Outcome::HasOwnClient { .. }
         ) {
             // The sign-in was saved in it.
-            self.keyring_seen(Seen::Open);
+            self.keyring_seen(Seen::Open).await;
         }
         if let Outcome::Added {
             account: Account { id, .. },
@@ -2142,7 +2142,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                 && let Some(seen @ (Seen::Locked | Seen::Missing)) = Seen::of_error(keyring)
             {
                 self.awaiting_keyring.insert(account.id);
-                self.keyring_seen(seen);
+                self.keyring_seen(seen).await;
                 if ask == Ask::Nobody {
                     // The user did nothing just now, and the bar says what is wrong with the keyring.
                     tracing::debug!(%error, "a removal waits for the keyring");

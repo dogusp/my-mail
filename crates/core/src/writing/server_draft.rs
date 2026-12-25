@@ -160,7 +160,9 @@ impl Trouble {
             | Self::Unmade(NotSealed::Disk(_) | NotSealed::Store(_) | NotSealed::Stopped) => {
                 Remedy::Later(None)
             }
-            Self::Unmade(NotSealed::Damaged(_)) => Remedy::None(FailureReason::FileDamaged),
+            Self::Unmade(NotSealed::Damaged(_)) | Self::File(FileFault::Damaged) => {
+                Remedy::None(FailureReason::FileDamaged)
+            }
             Self::AtGmail(_) | Self::Unmade(_) => Remedy::None(FailureReason::Refused),
             Self::Store(_)
             | Self::Restless
@@ -173,7 +175,6 @@ impl Trouble {
             | Self::Provider(_)
             | Self::Partial => Remedy::Later(None),
             Self::File(FileFault::TooLarge) => Remedy::None(FailureReason::TooLarge),
-            Self::File(FileFault::Damaged) => Remedy::None(FailureReason::FileDamaged),
             Self::File(_) => Remedy::None(FailureReason::AttachmentFailed),
         }
     }
@@ -181,9 +182,10 @@ impl Trouble {
     pub(super) fn problem(&self) -> Problem {
         match self {
             Self::Graph(error) => Problem::from_graph(error),
-            Self::Store(error) => Problem::from_store(error),
+            Self::Store(error) | Self::Unmade(NotSealed::Store(error)) => {
+                Problem::from_store(error)
+            }
             Self::Provider(error) | Self::Server(error) => Problem::from_provider(error),
-            Self::Unmade(NotSealed::Store(error)) => Problem::from_store(error),
             Self::Partial => Problem {
                 reason: crate::ProblemReason::NoAnswer,
                 details: crate::accounts::error_details(self),
@@ -1541,6 +1543,7 @@ impl<M: Mailbox> Courier<M> {
     ///
     /// One the server was asked for and does not have may still be made: that is [`Trouble::NotMadeYet`], unless
     /// `is_last`.
+    #[allow(clippy::too_many_lines, reason = "one step after the other")]
     pub(super) async fn discard(
         &self,
         row: &DraftRow,

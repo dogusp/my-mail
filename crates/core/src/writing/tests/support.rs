@@ -309,7 +309,7 @@ impl Mail {
     }
 
     /// Exchange shows nothing of a message that is encrypted, but a file with what is closed.
-    fn as_it_is_shown(mut self) -> Self {
+    fn shown_by_exchange(mut self) -> Self {
         if self.html.contains("multipart/encrypted") {
             self.html.clear();
             self.files = vec![Attached {
@@ -403,6 +403,7 @@ impl Served {
         id
     }
 
+    #[allow(clippy::too_many_lines, reason = "what the server does, call by call")]
     fn answer(
         &mut self,
         method: &str,
@@ -480,7 +481,7 @@ impl Served {
                     id: id.clone(),
                     owner: owner_of(request),
                     modified: self.last,
-                    ..Mail::whole(raw).as_it_is_shown()
+                    ..Mail::whole(raw).shown_by_exchange()
                 };
                 let json = mail.json();
                 self.mails.insert(id, mail);
@@ -725,6 +726,7 @@ impl Served {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = "what the server does, call by call")]
     fn about(
         &mut self,
         method: &str,

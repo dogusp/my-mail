@@ -20,8 +20,8 @@ use rusqlite::params;
 use crate::answers::{self, InvitationAnswer};
 use crate::calendars::hash_of;
 use crate::db::Db;
-use crate::parcels::{self, Ending};
-use crate::writing::{self, Agreed, NewDraft, OutboxRow, Protection};
+use crate::parcels::{self, Ending, Protection};
+use crate::writing::{self, Agreed, NewDraft, OutboxRow};
 use crate::{Store, StoreError};
 
 pub(crate) mod takes;

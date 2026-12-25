@@ -163,7 +163,7 @@ async fn of_an_encrypted_one_that_is_closed_nothing_is_quoted() {
         let state = bench.state(compose, is_told).await;
         let is_on = state.protection.wanted == MailProtection::Encrypted;
         assert_eq!(is_on, has_key);
-        assert!(state.files.is_empty());
+        assert_eq!(state.files, [] as [crate::writing::view::FileRow; 0]);
         bench.stop().await;
     }
 }

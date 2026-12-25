@@ -32,6 +32,7 @@ const DAY_MINUTES: u16 = 1_440;
 
 /// What the views draw besides the pieces.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub(crate) struct Face {
     pub(crate) state: &'static str,
     pub(crate) page_title: &'static str,
@@ -811,7 +812,7 @@ impl CalendarLogic {
 
     /// A press on a piece: it is chosen; on "+2" its day opens.
     pub(crate) fn open(&mut self, row: usize) {
-        self.press(row, Effect::Look);
+        self.press_on(row, Effect::Look);
     }
 
     /// A double click, or `Ctrl+O`: the event has a window of its own. What was written and not sent has its form, and what is known only from
@@ -825,13 +826,13 @@ impl CalendarLogic {
                 _ => None,
             })
             .is_some_and(|row| self.editing.is_only_busy(row));
-        self.press(row, |key, row| match key {
+        self.press_on(row, |key, row| match key {
             Key::Stored { .. } if !is_only_busy => Effect::Window(key),
             key => Effect::Look(key, row),
         });
     }
 
-    fn press(&mut self, row: usize, shows: impl FnOnce(Key, i32) -> Effect) {
+    fn press_on(&mut self, row: usize, shows: impl FnOnce(Key, i32) -> Effect) {
         let Some(piece) = self.pieces.get(row) else {
             return;
         };

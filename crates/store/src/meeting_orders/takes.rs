@@ -21,7 +21,7 @@ use my_mail_model::{
 };
 use rusqlite::{Row, params};
 
-use super::{NewMeetingOrder, NewMeetingReply, queue};
+use super::{NewMeetingOrder, NewMeetingReply};
 use crate::answers::{self, InvitationAnswer};
 use crate::calendars::changes::{self, ItemCall, ItemState, ItemsAdded, NewItemChange, Placed};
 use crate::calendars::hash_of;

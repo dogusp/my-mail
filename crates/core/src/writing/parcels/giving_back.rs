@@ -33,7 +33,7 @@ pub(in crate::writing) struct GivingBack {
 
 impl GivingBack {
     /// Something may lie there that is not wanted any more.
-    pub(super) fn soon(&mut self) {
+    pub(in crate::writing) fn soon(&mut self) {
         self.at = Some(Instant::now());
         self.tries = 0;
         self.is_more = true;

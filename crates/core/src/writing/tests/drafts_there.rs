@@ -866,7 +866,7 @@ async fn one_that_another_program_encrypted_is_not_taken_over() {
             _ => None,
         });
         assert_eq!(why.await, crate::ProblemReason::EncryptedElsewhere);
-        assert!(hand.rows().await.is_empty());
+        assert_eq!(hand.rows().await, [] as [my_mail_store::DraftRow; 0]);
         assert_eq!(hand.alone(&[]).await.id, before.id);
         hand.bench.stop().await;
     }

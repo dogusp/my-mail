@@ -60,6 +60,7 @@ enum Kept {
 
 /// What a mail comes to.
 #[derive(PartialEq, Eq)]
+#[allow(clippy::large_enum_variant, reason = "it is taken apart at once")]
 pub(in crate::reading) enum Found {
     /// No card: it is no invitation, or the mail says all there is to say.
     Nothing,
@@ -105,7 +106,7 @@ impl Reading {
     }
 
     /// The address the mail names as its sender's.
-    pub(in crate::reading) fn from_address(&self) -> Option<&str> {
+    pub(in crate::reading) fn sender_address(&self) -> Option<&str> {
         self.from.as_ref().map(|from| from.address.as_str())
     }
 

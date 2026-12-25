@@ -38,6 +38,10 @@ pub(in crate::writing) struct Without {
     sealed_from: Option<SealedFrom>,
 }
 
+#[allow(
+    clippy::option_option,
+    reason = "read or not, and then somebody or nobody"
+)]
 /// Whom a file that was just copied names. One that can't be read is not attached: nobody could say what is in it.
 pub(super) fn of_copy(store: &Store, copy: &Copied) -> Option<Option<HiddenPeople>> {
     let read = store.open_draft_copy(copy).map_err(|error| {

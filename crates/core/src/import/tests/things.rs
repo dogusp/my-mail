@@ -1385,7 +1385,7 @@ async fn an_export_reads_what_came_in() {
         world.ends(import, ImportState::Done).await;
         let [events, _] = world.targets(import).await;
         let calendar = |id| Thing::Calendar { id, is_own: true };
-        let id = events.remote_id.unwrap();
+        let id = events.remote_id.unwrap().parse().unwrap();
         let read = read_back(&world, world.account, calendar(id)).await;
         assert_eq!(read.unwrap(), ["Dinner", "Race", "Swim"]);
         let mut people = Vec::new();

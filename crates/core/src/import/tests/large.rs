@@ -311,6 +311,7 @@ impl Takers for ToBig {
         self.can(account).await
     }
 
+    #[allow(clippy::unused_async_trait_impl)] // The real one asks at the provider.
     async fn allow_contacts(&self, _account: AccountId, _window: ParentWindow) -> Option<String> {
         None
     }

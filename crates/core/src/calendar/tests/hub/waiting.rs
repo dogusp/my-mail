@@ -557,7 +557,7 @@ async fn nobody_said_later_of_a_move_silences_both_accounts() {
     }
     assert_eq!(bench.store.waiting_items().await.unwrap(), []);
     assert_eq!(bench.sent().await, []);
-    assert!(first.names("work").is_empty());
+    assert_eq!(first.names("work"), [] as [String; 0]);
     assert_eq!(second.names("work").len(), 1);
     bench.stop().await;
 }
@@ -600,7 +600,7 @@ async fn a_yes_to_one_server_is_none_to_an_account_that_is_always_silent() {
         }
         assert_eq!(bench.store.waiting_items().await.unwrap(), []);
         assert_eq!(bench.sent().await, [], "my-mail writes to nobody");
-        assert!(first.names("work").is_empty());
+        assert_eq!(first.names("work"), [] as [String; 0]);
         assert_eq!(second.names("work").len(), 1);
         bench.stop().await;
     }

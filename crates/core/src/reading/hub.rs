@@ -461,7 +461,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         }
         if self.judge_at.is_some_and(|at| at <= now) {
             self.judge_at = None;
-            self.judge_again().await;
+            self.judge_again();
         }
         if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;

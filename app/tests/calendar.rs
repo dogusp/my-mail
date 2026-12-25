@@ -224,7 +224,7 @@ fn ones_own_calendars() {
     let book = mailbox.calendar();
     assert!(book.named("rowing").is_some());
     assert_eq!(book.subjects("c-main"), ["Weekly stand-up"]);
-    assert!(book.subjects("c-team").is_empty());
+    assert_eq!(book.subjects("c-team"), [] as [String; 0]);
 }
 
 /// A colleague's calendar with the keyboard only: the browser is asked once, the calendar comes into the list with its events, is only shown

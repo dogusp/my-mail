@@ -1,5 +1,6 @@
 //! Tests of a sender's Focused/Other choice, against a server that answers as Microsoft's.
 
+use std::marker::Send;
 use std::time::{Duration, SystemTime};
 
 use my_mail_auth::AccessToken;
@@ -62,6 +63,7 @@ async fn a_rule_is_found_by_its_senders_address() {
     let done = send_sender(&graph, &work(written, false)).await.unwrap();
     assert_eq!(done, SenderResult::Done);
     // A Kelvin sign is no "k": there is no rule to delete.
-    let had = send_sender(&graph, &work("\u{212a}im@example.com", true));
+    let lookalike = work("\u{212a}im@example.com", true);
+    let had = send_sender(&graph, &lookalike);
     assert_eq!(had.await.unwrap(), SenderResult::Had(None));
 }

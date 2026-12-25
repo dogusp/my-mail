@@ -182,7 +182,10 @@ async fn nobody_in_the_bcc_of_an_attached_message_is_named_unasked() {
     let own = std::fs::read(bench.dir.path().join("offer.eml")).unwrap();
     assert_eq!(own, MAIL, "the file of the user is not touched");
     // It is not asked again, and nobody is shown any more.
-    assert!(who(&mut bench, compose).await.is_empty());
+    assert_eq!(
+        who(&mut bench, compose).await,
+        [] as [(String, Vec<String>); 0]
+    );
     bench.sends(compose).await;
     bench.outbox_is_empty().await;
     let sent = bench.graph.sent().remove(0);

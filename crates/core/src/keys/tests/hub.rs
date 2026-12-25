@@ -1012,6 +1012,7 @@ async fn a_key_that_drafts_need_is_not_removed() {
     let world = World::new().await;
     let key = world.keys.make("Alex", ME, None).await.unwrap();
     let mut hub = Running::start(&world);
+    #[allow(clippy::type_complexity, reason = "a table of cases")]
     let cases: [(Option<&[i64]>, &[i64], KeyTrouble); 6] = [
         (Some(&[1, 2]), &[], needed_by(&[1, 2])),
         // There are more by now than the user agreed to, or as many and another one among them, or only that one.
@@ -1037,7 +1038,10 @@ async fn a_key_that_drafts_need_is_not_removed() {
         with_drafts: BTreeSet::new(),
     });
     assert_eq!(hub.done().await, KeysDone::Removed(key));
-    assert!(world.keys.store.own_keys().await.unwrap().is_empty());
+    assert_eq!(
+        world.keys.store.own_keys().await.unwrap(),
+        [] as [my_mail_store::OwnKey; 0]
+    );
     let heard = std::mem::take(&mut hub.drafts.lock().unwrap().heard);
     let stayed = [Some(key), None].repeat(6);
     assert_eq!(heard, [stayed, vec![Some(key)]].concat());
@@ -1068,7 +1072,7 @@ async fn the_words_of_what_a_key_opened_go_with_it() {
     hub.send(remove());
     assert_eq!(hub.done().await, KeysDone::Removed(key));
     let forgotten = std::mem::take(&mut hub.people.1.lock().unwrap().forgotten);
-    assert!(!forgotten.is_empty());
+    assert_ne!(forgotten, [] as [Vec<u8>; 0]);
     assert!(forgotten.iter().all(|one| *one == name), "{forgotten:?}");
 }
 
@@ -1085,7 +1089,10 @@ async fn a_key_goes_with_the_drafts_the_user_agreed_to_lose() {
             with_drafts: drafts(&[1, 2, 3]),
         });
         assert_eq!(hub.done().await, KeysDone::Removed(key), "{lost:?}");
-        assert!(world.keys.store.own_keys().await.unwrap().is_empty());
+        assert_eq!(
+            world.keys.store.own_keys().await.unwrap(),
+            [] as [my_mail_store::OwnKey; 0]
+        );
         let heard = std::mem::take(&mut hub.drafts.lock().unwrap().heard);
         assert_eq!(heard, [Some(key)], "nobody is told that it stays");
     }

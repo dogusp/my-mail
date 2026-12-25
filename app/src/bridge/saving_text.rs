@@ -327,7 +327,7 @@ pub(crate) fn loss(own: &ExportThingLossRow) -> String {
     let before: Vec<String> = title.into_iter().chain(name.filter(|_| is_file)).collect();
     if before.is_empty() {
         let mut letters = what.chars();
-        let first = letters.next().map(|first| first.to_uppercase());
+        let first = letters.next().map(char::to_uppercase);
         return first.into_iter().flatten().chain(letters).collect();
     }
     format!("{} · {what}", before.join(" · "))

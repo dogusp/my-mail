@@ -97,8 +97,8 @@ impl<M: Mailbox> Sources<M> {
         let protection = self.store.draft(draft).await?.map(|row| row.protection);
         if protection == Some(Protection::Encrypted) {
             let closer = self.closer.as_ref().ok_or_else(stopped)?;
-            let closed = closer.turn(copy, None, true).await;
-            let (copy, from) = closed.map_err(|error| match error {
+            let turned = closer.turn(copy, None, true).await;
+            let (copy, from) = turned.map_err(|error| match error {
                 NotClosed::Store(error) => Trouble::Store(error),
                 error => {
                     tracing::warn!(%error, "a file that was fetched could not be encrypted");

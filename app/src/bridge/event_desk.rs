@@ -15,7 +15,7 @@ use my_mail_core::calendar::{
 use my_mail_core::writing::{RecipientEntry, RecipientList, WritingEvent, split_recipients};
 use my_mail_core::{
     AccountId, CalendarId, CategoryName, Day, EmailAddress, Event, OccurrenceTime, ParentWindow,
-    Recipient, address_key,
+    Recipient, Weekday, address_key,
 };
 
 use super::calendar_change::About;
@@ -503,8 +503,12 @@ fn meeting_day(key: Option<&Key>) -> Option<Day> {
 
 /// The first day of the desktop's week.
 fn desktop_starts(calendar: &Calendar) -> RepeatDay {
-    let day = calendar.week_start().to_monday_zero_offset();
-    let day = usize::try_from(day).ok();
+    day_of_week(calendar.week_start())
+}
+
+/// The same day of the week, as the calendar names it.
+pub(crate) fn day_of_week(day: Weekday) -> RepeatDay {
+    let day = usize::try_from(day.to_monday_zero_offset()).ok();
     day.and_then(|day| RepeatDay::ALL.get(day).copied())
         .unwrap_or(RepeatDay::Monday)
 }
@@ -677,7 +681,7 @@ impl EventDesk {
                 self.tell_error(why, &title, &calendar, What::Open);
             }
             // What was sent has a toast of its own, and nothing was written in the other.
-            FormEnd::Sent { .. } | FormEnd::Unchanged => {}
+            _ => {}
         }
     }
 
@@ -1185,7 +1189,6 @@ impl EventDesk {
                     sheet.asks_new = false;
                 }
             }
-            "discard" => self.act(form, FormAct::Discard),
             // An event is shown as it is; of a new one nothing is left.
             "start-over" if is_change => {
                 if let Some(sheet) = self.sheets.get_mut(&form) {
@@ -1198,7 +1201,7 @@ impl EventDesk {
                 }
                 self.act(form, FormAct::StartOver);
             }
-            "start-over" => self.act(form, FormAct::Discard),
+            "discard" | "start-over" => self.act(form, FormAct::Discard),
             _ => {}
         }
     }

@@ -59,7 +59,7 @@ async fn a_label_is_given_and_taken_off_and_the_message_stays_one() {
         .await
         .unwrap();
     assert_eq!(acted.done, uids([1]));
-    assert!(labels(&fake, 1).is_empty());
+    assert_eq!(labels(&fake, 1), [] as [std::string::String; 0]);
     assert_eq!(fake.count_at_gmail(), 3);
     assert_eq!(
         fake.count("EXPUNGE") + fake.count("COPY") + fake.count("MOVE"),
@@ -125,7 +125,7 @@ async fn what_was_not_shown_is_looked_at() {
         .await
         .unwrap();
     assert_eq!(acted.left, uids([4]));
-    assert!(labels(&fake, 4).is_empty());
+    assert_eq!(labels(&fake, 4), [] as [std::string::String; 0]);
 }
 
 #[tokio::test]
@@ -164,7 +164,8 @@ async fn a_change_that_was_cut_off_says_what_is_known() {
             continue;
         };
         let all = named(ALL_MAIL);
-        let change = connection.change_labels(at(&all), &uids([1]), &[own("Travel")], true);
+        let (first, travel) = (uids([1]), [own("Travel")]);
+        let change = connection.change_labels(at(&all), &first, &travel, true);
         let is_there = |fake: &Fake| labels(fake, 1).contains(&"Travel".to_owned());
         let Ok(acted) = change.await else {
             assert!(!is_there(&fake), "it was refused, and done");

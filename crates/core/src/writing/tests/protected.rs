@@ -1005,6 +1005,7 @@ async fn a_forward_takes_the_files_of_the_encrypted_message_along() {
 
 #[tokio::test]
 async fn what_must_not_be_quoted_is_left_out() {
+    #[allow(clippy::type_complexity, reason = "a table of cases")]
     let cases: [(fn() -> Opened, bool, QuoteNotice); 4] = [
         (|| opened(true, true), true, QuoteNotice::LeftOutUncertain),
         (|| opened(false, false), true, QuoteNotice::LeftOutClosed),

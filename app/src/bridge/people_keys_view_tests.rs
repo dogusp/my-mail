@@ -860,7 +860,7 @@ fn somebody_elses_key_is_shown_as_the_message_has_it() {
         assert_eq!((shown.step, &*shown.title), ("show", "Priya's certificate"));
         assert_eq!(shown.message, "Certificate from Example Ltd · S/MIME");
         assert_eq!(shown.groups.0.concat().len(), 16);
-        assert!(!shown.groups_note.is_empty());
+        assert_ne!(shown.groups_note, "");
     }
     // One that is here is shown with what is known of it.
     let shown = face(&helped(KeyHelp::Show(signed(2))));

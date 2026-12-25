@@ -545,8 +545,14 @@ async fn only_what_was_chosen_is_changed_or_deleted() {
                 let (mailbox, holder, _) = ready(&fake).await;
                 let bin = holder.token("Trash");
                 let attempt = mailbox.delete_forever(vec![deletion(chosen, &bin, Some(&bin))]);
-                let (deleted, happened_2) =
-                    renumbered_after((&fake, &mailbox), &["Trash"], shift, after, attempt).await;
+                let (deleted, happened_2) = Box::pin(renumbered_after(
+                    (&fake, &mailbox),
+                    &["Trash"],
+                    shift,
+                    after,
+                    attempt,
+                ))
+                .await;
                 let left = numbers(&fake, "Trash");
                 assert!(left == [2, 3, 4] || left == [2, 4], "{context}: {left:?}");
                 if deleted

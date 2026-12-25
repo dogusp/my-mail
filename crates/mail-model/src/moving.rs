@@ -73,8 +73,8 @@ impl MoveCall {
                 Telling::Chosen(choice)
             }
         };
-        let [always_there, always_here] = is_always;
-        let there = said(self.telling, always_there);
+        let [stays_there, always_here] = is_always;
+        let there = said(self.telling, stays_there);
         let here = said(self.telling_here(), always_here);
         Self {
             telling: there,

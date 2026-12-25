@@ -120,12 +120,12 @@ async fn once_more(fake: &Fake, holder: &Holder) -> ImapMailbox {
 }
 
 async fn only(mailbox: &ImapMailbox, server_id: &ServerId, send: Send) -> Sent {
-    let sent = mailbox
+    let acted = mailbox
         .act(vec![work(server_id, vec![send])])
         .await
         .unwrap();
-    assert!(sent.stopped.is_none(), "{sent:?}");
-    sent.report.into_iter().next().unwrap().1.remove(0)
+    assert!(acted.stopped.is_none(), "{acted:?}");
+    acted.report.into_iter().next().unwrap().1.remove(0)
 }
 
 fn labels(add: &[&str], remove: &[&str]) -> Send {
@@ -1114,7 +1114,7 @@ async fn a_draft_is_one_mail_through_all_its_versions() {
     };
     assert_eq!(raws(ALL_MAIL), [draft(2)]);
     assert_eq!(raws(DRAFTS), [draft(2)]);
-    assert!(raws(BIN).is_empty());
+    assert_eq!(raws(BIN), [] as [Vec<u8>; 0]);
     assert_eq!(mailbox.is_there(&old).await.unwrap(), StillThere::Gone);
     assert_eq!(mailbox.remove_draft(&new).await.unwrap(), OldDraft::Removed);
     assert_eq!(fake.count_at_gmail(), 0);

@@ -59,7 +59,7 @@ impl<W: World> Hand<W> {
         self.bench.stop().await;
         self.bench
             .execute("PRAGMA foreign_keys = ON; DELETE FROM drafts;");
-        assert!(self.rows().await.is_empty());
+        assert_eq!(self.rows().await, [] as [my_mail_store::DraftRow; 0]);
         self.bench.start();
         self.world.folders(&self.bench).await;
         let account = self.bench.account();
@@ -197,7 +197,7 @@ async fn without_the_key_it_stays_closed<W: World>() {
     });
     // It is ours, so nobody is told of another program.
     assert_ne!(why.await, crate::ProblemReason::EncryptedElsewhere);
-    assert!(hand.rows().await.is_empty());
+    assert_eq!(hand.rows().await, [] as [my_mail_store::DraftRow; 0]);
     assert_eq!(hand.world.drafts()[0].internet_id, mail.internet_id);
     hand.bench.locks.with(&[SAM, PAUL]);
     let (_, content) = hand.bench.open(start).await;
@@ -557,7 +557,7 @@ async fn one_for_our_key_that_another_program_wrote_is_not_taken_over() {
         _ => None,
     });
     assert_eq!(why.await, crate::ProblemReason::EncryptedElsewhere);
-    assert!(hand.rows().await.is_empty());
+    assert_eq!(hand.rows().await, [] as [my_mail_store::DraftRow; 0]);
     assert_eq!(hand.closed(&[WORDS]).await.id, there.id);
     hand.bench.stop().await;
 }

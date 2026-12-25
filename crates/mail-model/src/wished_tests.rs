@@ -672,9 +672,9 @@ fn an_event_shows_that_it_has_files_as_soon_as_one_is_on_its_way() {
     };
     let bare = event(EventWish::default());
     assert!(!bare.has_files);
-    let with = bare.with(&wish(vec![file], Vec::new()), &[]);
-    assert!(with.has_files);
+    let filed = bare.with(&wish(vec![file], Vec::new()), &[]);
+    assert!(filed.has_files);
     // Whether that was the last one, nobody here knows.
-    assert!(with.with(&wish(Vec::new(), vec![id("f")]), &[]).has_files);
+    assert!(filed.with(&wish(Vec::new(), vec![id("f")]), &[]).has_files);
     assert!(!bare.with(&wish(Vec::new(), vec![id("f")]), &[]).has_files);
 }

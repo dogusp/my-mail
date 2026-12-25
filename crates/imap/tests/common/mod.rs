@@ -27,6 +27,7 @@ use my_mail_net::{Credential, Host, SecureStream, TlsClient};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
+#[allow(unused_imports, reason = "each test file uses a different part")]
 pub use gmail::{BIN, DRAFTS, LABELLED, SENT, SPAM, words};
 
 pub const EVERYTHING: &str = "IMAP4rev1 SASL-IR AUTH=PLAIN LITERAL- ENABLE CONDSTORE QRESYNC UIDPLUS MOVE IDLE \
@@ -166,6 +167,10 @@ pub enum Trick {
     Late(Duration),
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "what a test asks for, one by one"
+)]
 pub struct State {
     pub greeting: String,
     pub capabilities: String,

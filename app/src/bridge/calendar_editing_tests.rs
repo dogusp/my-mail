@@ -91,18 +91,18 @@ impl Run {
             listed(READ_ONLY, "Holidays", false),
             listed(TEAM, "Team", true),
         ];
-        run.hear(Event::Accounts(vec![work]));
-        run.hear(Event::Calendar(CalendarEvent::Calendars(calendars)));
+        run.hear(&Event::Accounts(vec![work]));
+        run.hear(&Event::Calendar(CalendarEvent::Calendars(calendars)));
         run.show(a_week());
         run
     }
 
-    fn hear(&mut self, event: Event) {
-        self.logic.apply(&event, &self.calendar, &self.wall);
+    fn hear(&mut self, event: &Event) {
+        self.logic.apply(event, &self.calendar, &self.wall);
     }
 
     fn show(&mut self, view: ShownView) {
-        self.hear(Event::Calendar(CalendarEvent::Shown(Box::new(view))));
+        self.hear(&Event::Calendar(CalendarEvent::Shown(Box::new(view))));
         self.draw();
         self.logic.take_effects();
     }
@@ -115,7 +115,7 @@ impl Run {
     fn choose(&mut self, row: usize, day: usize) {
         let on = On::Event(row);
         let cursor = Cursor { day, minute: 0, on };
-        self.hear(Event::Calendar(CalendarEvent::Chosen(cursor)));
+        self.hear(&Event::Calendar(CalendarEvent::Chosen(cursor)));
         self.logic.take_effects();
     }
 
@@ -329,7 +329,7 @@ impl Run {
     /// The answer to a request.
     fn comes(&mut self, request: u64, view: ShownView) -> Vec<Effect> {
         let view = Box::new(ShownView { request, ..view });
-        self.hear(Event::Calendar(CalendarEvent::Shown(view)));
+        self.hear(&Event::Calendar(CalendarEvent::Shown(view)));
         self.logic.take_effects()
     }
 
@@ -700,7 +700,7 @@ fn a_new_event_begins_where_one_is() {
     // Nothing is chosen: the next full hour.
     run.logic.begin_new("", None, &run.calendar, &run.wall);
     assert_eq!(begun(&mut run), (timed(17, 11, 1), String::new()));
-    run.hear(Event::Calendar(CalendarEvent::Chosen(free(1, 840, 960))));
+    run.hear(&Event::Calendar(CalendarEvent::Chosen(free(1, 840, 960))));
     run.logic.take_effects();
     assert!(run.logic.type_title("l", &run.calendar, &run.wall));
     assert_eq!(begun(&mut run), (timed(15, 14, 2), "l".to_owned()));
@@ -711,7 +711,7 @@ fn a_new_event_begins_where_one_is() {
         );
     }
     // The last half hour ends with the day.
-    run.hear(Event::Calendar(CalendarEvent::Chosen(free(
+    run.hear(&Event::Calendar(CalendarEvent::Chosen(free(
         1, 1_380, 1_440,
     ))));
     run.logic.take_effects();
@@ -770,7 +770,7 @@ fn the_form_opens_for_a_new_meeting_and_for_an_event() {
     // Nothing is chosen: the next full hour.
     run.logic.new_meeting(&run.calendar, &run.wall);
     assert_eq!(run.logic.take_effects(), [new(timed(17, 11, 1))]);
-    run.hear(Event::Calendar(CalendarEvent::Chosen(free(1, 840, 960))));
+    run.hear(&Event::Calendar(CalendarEvent::Chosen(free(1, 840, 960))));
     run.logic.take_effects();
     run.logic.new_meeting(&run.calendar, &run.wall);
     assert_eq!(run.logic.take_effects(), [new(timed(15, 14, 2))]);

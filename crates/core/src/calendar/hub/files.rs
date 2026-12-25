@@ -477,17 +477,17 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             again_at: None,
             is_told: false,
         });
-        if list.at != at {
+        if list.at == at {
+            let is_known = has_files && list.files.is_some() && list.again_at.is_none();
+            if list.is_asked || is_known {
+                return;
+            }
+        } else {
             // What was known is shown until it is known better.
             if list.at.seen != at.seen {
                 (list.files, list.is_told) = (None, false);
             }
             (list.at, list.is_asked, list.again_at) = (at.clone(), false, None);
-        } else {
-            let is_known = has_files && list.files.is_some() && list.again_at.is_none();
-            if list.is_asked || is_known {
-                return;
-            }
         }
         // One that is not at its server yet has none there.
         if !has_files || at.kept.is_none() {

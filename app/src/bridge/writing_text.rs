@@ -722,6 +722,7 @@ pub(crate) fn not_done(task: MailTask, why: ProblemReason) -> String {
 }
 
 /// What a toast says about a message on its way. `place` is what takes its mail: [`MICROSOFT`], or [`AtServer::place`].
+#[allow(clippy::too_many_lines, reason = "a table of sentences")]
 pub(crate) fn notice(notice: &Notice, account: &str, place: &str) -> String {
     match notice {
         Notice::Sending {
@@ -732,7 +733,9 @@ pub(crate) fn notice(notice: &Notice, account: &str, place: &str) -> String {
             let are = if names.len() == 1 { "is" } else { "are" };
             format!("Will send when {} {are} uploaded", files(names))
         }
-        Notice::WaitsForConnection { .. } => "Will send when you're back online".to_owned(),
+        Notice::WaitsForConnection { .. } | Notice::MeetingWaits { .. } => {
+            "Will send when you're back online".to_owned()
+        }
         Notice::Sent { .. } => "Sent".to_owned(),
         Notice::SentChanged { subject, .. } => format!(
             "{} was sent with a change made on another device. Sent Items has what was sent.",
@@ -757,7 +760,6 @@ pub(crate) fn notice(notice: &Notice, account: &str, place: &str) -> String {
             let seconds = (*left > 0).then_some(*left);
             calendar_change_text::done(&doing(about), &about.title, about.to.len(), false, seconds)
         }
-        Notice::MeetingWaits { .. } => "Will send when you're back online".to_owned(),
         Notice::MeetingFailed { about, reason, .. } => {
             let what = match about.kind {
                 MeetingMailKind::Answer(_) => format!("your answer{}", quoted(&about.title)),

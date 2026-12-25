@@ -20,6 +20,8 @@
 //! contain: tokens, the authorisation code, ID tokens, and the people's names and addresses, the
 //! subjects and the folders' names.
 //!
+//! With `MY_MAIL_SCREEN=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` every desk is a window on the screen of whoever runs the tests, to be watched.
+//!
 //! The folder is new for every desk (`mm-<process>-<number>` in Cargo's directory for tests), so
 //! runs side by side never meet; it is removed with the desk unless the test failed. Whatever a
 //! desk starts ends with it, also when the test process is killed ([`guarded`]).
@@ -476,12 +478,22 @@ impl Display {
     }
 }
 
+/// Where a private `KWin` shows what is on it: nowhere, or in a window on the screen of whoever runs the tests, with `MY_MAIL_SCREEN` as the
+/// full path of that session's Wayland socket. Bus, keyring, folders and keys stay the desk's own either way.
+fn where_shown() -> Vec<std::ffi::OsString> {
+    std::env::var_os("MY_MAIL_SCREEN").map_or_else(
+        || vec!["--virtual".into()],
+        |screen| vec!["--wayland-display".into(), screen],
+    )
+}
+
 impl Display {
-    /// `KWin` with a virtual output, on the desk's bus and in its folders.
+    /// `KWin` with a virtual output, or in a window ([`where_shown`]), on the desk's bus and in its folders.
     fn compositor(folder: &Path, bus: &str, (width, height): Size) -> Command {
         let mut compositor = guarded("kwin_wayland");
         compositor
-            .args(["--virtual", "--no-lockscreen"])
+            .args(where_shown())
+            .arg("--no-lockscreen")
             .args(["--width", &width.to_string()])
             .args(["--height", &height.to_string()])
             .args(["--socket", WAYLAND_SOCKET])

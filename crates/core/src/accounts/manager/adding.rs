@@ -492,7 +492,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
     ) {
         match result {
             Ok(()) => {
-                self.keyring_seen(Seen::Open);
+                self.keyring_seen(Seen::Open).await;
                 self.open_known(account, wants).await;
             }
             Err(CredentialStoreError::Unavailable(_)) => {

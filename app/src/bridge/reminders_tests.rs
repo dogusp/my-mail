@@ -156,7 +156,10 @@ fn the_day_an_event_is_shown_on() {
 #[test]
 fn it_is_put_off_in_the_ways_there_are() {
     let mut view = ReminderView::default();
-    assert!(view.snoozes(&calendar(NOW)).is_empty());
+    assert_eq!(
+        view.snoozes(&calendar(NOW)),
+        [] as [crate::bridge::reminders_view::Choice; 0]
+    );
     assert_eq!((view.done(), view.snooze("5")), (None, None));
     view.told(Some(Box::new(reminder())));
     let lines = view.snoozes(&calendar(NOW));
@@ -316,7 +319,10 @@ fn those_without_a_notification_of_their_own() {
 fn a_list_of_one_and_of_none() {
     let none = MissedView::default();
     assert_eq!(none.title(), "");
-    assert!(none.rows(&calendar(NOW)).is_empty());
+    assert_eq!(
+        none.rows(&calendar(NOW)),
+        [] as [crate::bridge::reminders_view::MissedRow; 0]
+    );
     assert_eq!(none.day(at(0), &calendar(NOW)), None);
     let one = list(vec![missed("Dentist", timed(17, 17, 1), EventPhase::Ahead)]);
     assert_eq!(one.title(), "1 reminder came while my-mail was closed");

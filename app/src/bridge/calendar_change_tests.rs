@@ -354,7 +354,7 @@ fn which_ones_are_meant_goes_with_the_same_change() {
         ..agreed(Which::All)
     };
     assert_eq!(run.asked(), (5, delete(), both));
-    run.asks(5, Question::SeriesLoses(Box::new(WholeLosses::default())));
+    run.asks(5, Question::SeriesLoses(Box::default()));
     run.logic.other();
     assert_eq!(run.asked(), (6, delete(), agreed(Which::OnlyThis)));
     run.asks(6, Question::WholeSeries);
@@ -1021,7 +1021,7 @@ fn a_change_that_stopped_asks_what_it_has_to() {
         choice: TellingChoice::ByMail,
         always: false,
     };
-    assert_eq!(run.effects(), [decide(tell.clone(), ToldGuests::default())]);
+    assert_eq!(run.effects(), [decide(tell, ToldGuests::default())]);
     // The guests heard of it once: it goes again only when the user knows that.
     let mut heard = run.change(Deed::Delete, Stands::Asks(Asks::WouldTell));
     heard.told_before.invited = true;

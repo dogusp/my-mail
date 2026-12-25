@@ -161,10 +161,7 @@ impl CalendarStanding {
                 format!("Unlock your system's keyring to update {name}")
             }
             // The others are no problems of their own (`standing`).
-            None
-            | Some(
-                Trouble::NoAnswer | Trouble::Offline | Trouble::SignInAgain | Trouble::NoCalendar,
-            ) => format!("Couldn't update the calendars of {name}"),
+            _ => format!("Couldn't update the calendars of {name}"),
         }
     }
 

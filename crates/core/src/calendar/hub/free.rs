@@ -157,8 +157,11 @@ struct About {
     length: i64,
     people: Vec<Invitee>,
     /// When it is as the server has it, and what everybody in it said to it: they can be busy with it then.
-    before: Option<((Timestamp, Timestamp), Vec<(EmailAddress, Answer)>)>,
+    before: Option<Before>,
 }
+
+/// From when until when, and what everybody said to it.
+type Before = ((Timestamp, Timestamp), Vec<(EmailAddress, Answer)>);
 
 impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     /// Follows what the forms are about, asks for what is not known, and tells what is not as it was told last.

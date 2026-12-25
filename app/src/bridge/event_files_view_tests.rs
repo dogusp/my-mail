@@ -158,8 +158,14 @@ fn the_cards_of_a_form_are_those_of_the_writing_window() {
 #[test]
 fn what_was_chosen_is_what_is_attached() {
     let path = PathBuf::from("/tmp/a.pdf");
-    assert_eq!(chosen_files(&Chosen::Path(path.clone())), [path.clone()]);
+    assert_eq!(
+        chosen_files(&Chosen::Path(path.clone())),
+        std::slice::from_ref(&path)
+    );
     assert_eq!(chosen_files(&Chosen::Files(vec![path.clone()])), [path]);
-    assert!(chosen_files(&Chosen::Cancelled).is_empty());
-    assert!(chosen_files(&Chosen::Failed).is_empty());
+    assert_eq!(
+        chosen_files(&Chosen::Cancelled),
+        [] as [std::path::PathBuf; 0]
+    );
+    assert_eq!(chosen_files(&Chosen::Failed), [] as [std::path::PathBuf; 0]);
 }

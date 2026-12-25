@@ -322,6 +322,7 @@ mod tests {
         };
         let moving = with(|one| one.is_moving = true);
         assert_eq!(moving, (Removal::StillMoving, Removal::Offline));
+        #[allow(clippy::type_complexity, reason = "a table of cases")]
         let cases: [(fn(&mut ShownCalendar), Removal); 4] = [
             (|one| one.record.calendar.is_main = true, Removal::Main),
             (

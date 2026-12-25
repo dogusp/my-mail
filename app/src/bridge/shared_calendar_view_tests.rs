@@ -270,7 +270,7 @@ fn an_address_needs_its_end() {
         let mut run = Run::asking(typed);
         assert_eq!(run.view.face().problem, words::NO_END, "{typed}");
         let heard = Effect::Announce(words::NO_END.to_owned());
-        assert_eq!(run.view.take_effects(), [heard.clone()]);
+        assert_eq!(run.view.take_effects(), std::slice::from_ref(&heard));
         // The same once more is heard once more.
         run.view.open();
         assert_eq!(run.view.take_effects(), [heard]);
@@ -400,7 +400,7 @@ fn only_busy_times_are_opened_when_the_user_wants_them() {
     assert!(face.words.starts_with("Mara shares only"));
     assert_eq!(face.person_name, "Lindqvist, Mara");
     assert_eq!(face.person_address, MARA);
-    assert!(!face.person_initials.is_empty());
+    assert_ne!(face.person_initials, "");
     let actions: Vec<_> = face.actions.iter().map(|one| one.text.as_str()).collect();
     assert_eq!(actions, ["Show that", "Ask Mara for more…"]);
     run.view.act("show");

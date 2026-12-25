@@ -75,8 +75,13 @@ enum Part {
 fn sender(homes: &Homes, event: &Event) -> (Sender, Option<Part>) {
     let organizer = event.organizer().map(|organizer| organizer.address);
     let people = event.attendees();
-    let holds = organizer.as_ref().is_some_and(|who| homes.is_me(who));
-    let is_invited = !holds && people.iter().any(|person| homes.is_me(&person.address));
+    let holds = organizer
+        .as_ref()
+        .is_some_and(|who| homes.is_my_address(who));
+    let is_invited = !holds
+        && people
+            .iter()
+            .any(|person| homes.is_my_address(&person.address));
     let part = if holds {
         Some(Part::Holds)
     } else if is_invited && organizer.is_some() {
@@ -85,7 +90,7 @@ fn sender(homes: &Homes, event: &Event) -> (Sender, Option<Part>) {
         None
     };
     let has_others = people.iter().any(|person| {
-        !homes.is_me(&person.address)
+        !homes.is_my_address(&person.address)
             && organizer
                 .as_ref()
                 .is_none_or(|organizer| !organizer.is_same(&person.address))
@@ -271,7 +276,7 @@ fn left_out<F: File>(homes: &Homes, before: Option<&F>, after: Option<&F>) -> Ve
             continue;
         }
         for who in event.left_to_others() {
-            if !homes.is_me(&who)
+            if !homes.is_my_address(&who)
                 && !still.iter().any(|person| person.address.is_same(&who))
                 && !left.iter().any(|known| known.is_same(&who))
             {

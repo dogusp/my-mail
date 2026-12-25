@@ -2,7 +2,10 @@
 //! interface handles itself, is in it or among the exceptions here, with the reason. And the other way:
 //! what it lists for the calendar, the contacts and the rules is done there.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use my_mail_core::commands::{
@@ -403,14 +406,16 @@ fn the_stand_in_has_the_same_keys() {
     };
     let mut wanted = String::new();
     for one in PLACE_KEYS {
-        wanted.push_str(&format!(
-            "        [\"{}\", \"{}\", {}, {}, {}],\n",
+        writeln!(
+            wanted,
+            "        [\"{}\", \"{}\", {}, {}, {}],",
             one.place.id(),
             one.id,
             list(one.keys),
             list(one.keys_on(Keyboard::Mac)),
             one.in_form
-        ));
+        )
+        .unwrap();
     }
     assert!(
         written == wanted,

@@ -197,7 +197,10 @@ mod tests {
         // What a search finds keeps that order.
         let new = sheet("ctrl+n", false, Some(KeyPlace::Contacts));
         assert_eq!(names(&new), ["New contact", "New mail", "New event"]);
-        assert!(sheet("", true, Some(KeyPlace::Calendar)).sections[0].title == "Messages");
+        assert_eq!(
+            sheet("", true, Some(KeyPlace::Calendar)).sections[0].title,
+            "Messages"
+        );
     }
 
     #[test]

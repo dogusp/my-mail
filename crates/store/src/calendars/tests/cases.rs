@@ -3591,10 +3591,10 @@ async fn what_was_sent_waits_for_undo_as_long_as_there_is_one() {
             call: world.event_call(0, work),
             kept: None,
         };
-        let sent = world
+        let adding = world
             .store
             .send_event_draft(draft.unwrap(), new, None, Some(moment(9)));
-        let ItemsAdded::Step(step) = sent.await.unwrap() else {
+        let ItemsAdded::Step(step) = adding.await.unwrap() else {
             panic!("it is stored")
         };
         send.push(step);

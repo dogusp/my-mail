@@ -584,7 +584,10 @@ async fn what_the_disk_does_not_take_is_said_and_nothing_goes() {
     );
     assert!(asks(&hand.bench, Accepted, 1000).await.is_err());
     assert_eq!(given(&hand.bench).await, []);
-    assert!(hand.bench.store.drafts().await.unwrap().is_empty());
+    assert_eq!(
+        hand.bench.store.drafts().await.unwrap(),
+        [] as [my_mail_store::DraftRow; 0]
+    );
     hand.bench.execute("DROP TRIGGER no_order");
     let draft = answers(&hand.bench, Accepted, 1000).await;
     hand.was_answered(draft, "Accepted", Accepted).await;
@@ -622,7 +625,10 @@ async fn an_account_that_is_not_there_answers_nothing() {
     };
     hand.bench.inputs.send(Input::Meeting(task)).unwrap();
     assert_eq!(queued.await.unwrap(), Err(Problem::no_account().into()));
-    assert!(hand.bench.store.drafts().await.unwrap().is_empty());
+    assert_eq!(
+        hand.bench.store.drafts().await.unwrap(),
+        [] as [my_mail_store::DraftRow; 0]
+    );
     hand.bench.stop().await;
 }
 
@@ -709,8 +715,8 @@ fn calendar(bench: &Bench) -> mpsc::UnboundedReceiver<crate::calendar::Input> {
 }
 
 async fn is_told(hears: &mut mpsc::UnboundedReceiver<crate::calendar::Input>) {
-    let heard = tokio::time::timeout(PATIENCE, hears.recv()).await.unwrap();
-    assert!(matches!(heard, Some(crate::calendar::Input::Mailed)));
+    let input = tokio::time::timeout(PATIENCE, hears.recv()).await.unwrap();
+    assert!(matches!(input, Some(crate::calendar::Input::Mailed)));
 }
 
 /// The calendar stored them with what it did, and tells it more than once or not at all: each goes once, and at once.
@@ -890,7 +896,7 @@ async fn a_second_press_and_a_full_disk_send_nothing() {
 
 #[tokio::test]
 async fn an_account_that_is_not_there_tells_nobody() {
-    let hand = Hand::at(Keeps::Nothing, |_| ()).await;
+    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
     let notice = question(&hand.bench).await;
     let (done, queued) = oneshot::channel();
     let mut nobodys = letter(&hand.bench, MeetingMailKind::Change, "Changed: x");
@@ -932,9 +938,16 @@ async fn an_answer_to_somebody_marked_goes_only_after_a_second_yes() {
     is_marked(&hand.bench, &[PRIYA]);
     let marked = asked(asks(&hand.bench, Accepted, 1000).await);
     assert!(marked.is_certain);
-    let named: Vec<_> = marked.people.iter().map(|one| one.label()).collect();
+    let named: Vec<_> = marked
+        .people
+        .iter()
+        .map(my_mail_model::Mailbox::label)
+        .collect();
     assert_eq!(named, ["Priya Raman"]);
-    assert!(hand.bench.store.drafts().await.unwrap().is_empty());
+    assert_eq!(
+        hand.bench.store.drafts().await.unwrap(),
+        [] as [my_mail_store::DraftRow; 0]
+    );
     assert_eq!(given(&hand.bench).await, []);
     hand.bench.kill().await;
     hand.bench.start();
@@ -972,7 +985,10 @@ async fn whoever_nobody_can_ask_about_counts_as_marked() {
     let marked = asked(asks(&hand.bench, Accepted, 1000).await);
     assert!(!marked.is_certain);
     assert_eq!(marked.people.len(), 1);
-    assert!(hand.bench.store.drafts().await.unwrap().is_empty());
+    assert_eq!(
+        hand.bench.store.drafts().await.unwrap(),
+        [] as [my_mail_store::DraftRow; 0]
+    );
     // The user's yes counts, also when it is known by then.
     is_marked(&hand.bench, &[PRIYA]);
     hand.bench.locks.state().standing_fails = None;

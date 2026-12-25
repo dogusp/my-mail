@@ -45,9 +45,9 @@ async fn left(bench: &Bench, key: OwnKeyId) -> Vec<DraftId> {
     left.unwrap().into_iter().collect()
 }
 
-fn unlock(words: &str) -> Option<TypedPassphrase> {
+fn typed(words: &str) -> TypedPassphrase {
     let words = TypedPassword::new(words.to_owned());
-    Some(TypedPassphrase::new(words, false))
+    TypedPassphrase::new(words, false)
 }
 
 /// An encrypted draft with a file.
@@ -299,7 +299,7 @@ async fn the_passphrase_is_tried_on_the_key_that_is_asked_for() {
         let state = blocked(&mut bench, compose).await;
         assert!(state.protection.bar == ProtectionBar::OwnKey(OwnKeyTrouble::Ask(used)));
         for (words, is_right) in tries {
-            let words = unlock(words);
+            let words = Some(typed(words));
             bench.send(WritingCommand::UnlockForWriting { compose, words });
             let is_done = bench
                 .find(|event| match event {
@@ -319,7 +319,7 @@ async fn the_passphrase_is_tried_on_the_key_that_is_asked_for() {
         gate.open();
         failed(&mut bench, FailureReason::KeyLocked).await;
         for (words, is_right) in tries {
-            let words = unlock(words);
+            let words = Some(typed(words));
             bench.send(WritingCommand::UnlockToSend { draft, words });
             let is_done = bench
                 .find(|event| match event {
@@ -352,7 +352,7 @@ async fn what_waits_for_a_key_to_be_kept_says_which_and_goes_on() {
         .state(compose, |state| state.protection.bar == asks)
         .await;
     assert_eq!(row(&bench, draft).await.protection, Protection::Encrypted);
-    let words = unlock(PASSPHRASE);
+    let words = Some(typed(PASSPHRASE));
     bench.send(WritingCommand::UnlockForWriting { compose, words });
     let is_so = async || {
         let row = row(&bench, draft).await;

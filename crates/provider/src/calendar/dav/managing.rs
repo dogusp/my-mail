@@ -3,7 +3,7 @@
 use my_mail_dav::{Collection, DavError, Look};
 use my_mail_model::{CalendarOutcome, RemoteId, Rgb};
 
-use super::{CalDav, Listed, calendar};
+use super::{CalDav, Listed, Main, calendar};
 use crate::calendar::error::{CalendarError, Refusal};
 use crate::calendar::managing::{NewCalendar, saved};
 
@@ -36,7 +36,11 @@ impl CalDav {
             .create_collection(&homes, &new.key.id(), &look)
             .await?;
         self.remember(&made);
-        saved(calendar(&made, None, &homes), Some(new.name), new.colour)
+        saved(
+            calendar(&made, &Main::Unknown, &homes),
+            Some(new.name),
+            new.colour,
+        )
     }
 
     pub(in crate::calendar) async fn change_calendar(
@@ -56,7 +60,7 @@ impl CalDav {
         self.remember(&changed);
         let main = self.main(&self.list(&[at.href]).await?).await?;
         let homes = self.homes().await?;
-        saved(calendar(&changed, main.as_ref(), &homes), name, colour)
+        saved(calendar(&changed, &main, &homes), name, colour)
     }
 
     pub(in crate::calendar) async fn delete_calendar(
@@ -67,7 +71,7 @@ impl CalDav {
         // Which one is the main one, or the last, can have changed since the list was read.
         let found = self.list(std::slice::from_ref(&href)).await?;
         let main = self.main(&found).await?;
-        if main.as_ref() == Some(&href) {
+        if main.is(&href) {
             return Err(Refusal::MainCalendar.into());
         }
         let at = self.collection(&href, true).await?;

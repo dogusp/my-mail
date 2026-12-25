@@ -315,15 +315,15 @@ impl Bench {
 #[test]
 fn a_reminder_rings_once_and_stays_until_the_user_is_done() {
     let mut bench = Bench::begun(&[meeting(1, "Stand-up", "10:00", "10:15")], "09:00");
-    assert!(bench.rings("09:44").is_empty());
+    assert_eq!(bench.rings("09:44"), [] as [String; 0]);
     assert_eq!(bench.rings("09:45"), ["Stand-up"]);
-    assert!(bench.rings("09:46").is_empty());
+    assert_eq!(bench.rings("09:46"), [] as [String; 0]);
     let says = |minutes| Some(("Stand-up".to_owned(), Some(minutes)));
     assert_eq!(bench.shown("09:46"), says(Countdown::StartsIn(14)));
     assert_eq!(bench.shown("10:06"), says(Countdown::EndsIn(9)));
     bench.ends(0, None);
     assert_eq!(bench.shown("09:47"), None);
-    assert!(bench.rings("09:47").is_empty());
+    assert_eq!(bench.rings("09:47"), [] as [String; 0]);
     assert!(
         bench
             .reminding
@@ -336,7 +336,7 @@ fn a_reminder_rings_once_and_stays_until_the_user_is_done() {
 fn it_is_over_with_the_event() {
     let mut bench = Bench::begun(&[meeting(1, "Stand-up", "10:00", "10:15")], "09:00");
     bench.rings("09:45");
-    assert!(bench.rings("10:15").is_empty());
+    assert_eq!(bench.rings("10:15"), [] as [String; 0]);
     assert_eq!(bench.shown("10:15"), None);
     // A thing to remember has no length, and would be over when it rings.
     let mut call = meeting(2, "Call", "15:00", "15:00");
@@ -380,7 +380,7 @@ fn it_can_be_put_off_as_long_as_that_is_of_use() {
 
     bench.ends(0, Some(five.1));
     assert_eq!(bench.shown("09:46"), None);
-    assert!(bench.rings("09:49").is_empty());
+    assert_eq!(bench.rings("09:49"), [] as [String; 0]);
     assert_eq!(bench.rings("09:50"), ["Stand-up"]);
     bench.ends(0, Some(start.1));
     assert_eq!(bench.rings("10:00"), ["Stand-up"], "when it starts");
@@ -441,7 +441,7 @@ fn after_a_start_there_is_one_list() {
     );
     assert!(!format!("{list:?}").contains("Holidays"));
     // What is over goes by itself, and what comes later rings.
-    assert!(bench.rings("10:15").is_empty());
+    assert_eq!(bench.rings("10:15"), [] as [String; 0]);
     assert_eq!(
         bench.missed("10:15"),
         [going("Holidays"), ("Soon".to_owned(), Phase::Now)]
@@ -453,7 +453,10 @@ fn after_a_start_there_is_one_list() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].mark.until, None);
     bench.marks(&done[0]);
-    assert!(bench.missed("10:16").is_empty());
+    assert_eq!(
+        bench.missed("10:16"),
+        [] as [(String, crate::agenda::Phase); 0]
+    );
     assert_eq!(bench.rings("10:45"), ["Later"]);
     bench.ends(4, None);
 
@@ -465,7 +468,7 @@ fn after_a_start_there_is_one_list() {
         let missed = reminding.missed(&events, &at("10:50"));
         missed.into_iter().map(|one| one.title).collect::<Vec<_>>()
     };
-    assert!(titles(&again).is_empty());
+    assert_eq!(titles(&again), [] as [String; 0]);
     let put_off = Mark {
         minutes: 15,
         until: Some(local("2026-12-22T10:47")),
@@ -489,7 +492,10 @@ fn what_comes_late_reminds_only_of_what_is_to_come() {
         bench.rings("09:56").is_empty(),
         "and nobody hears of the other"
     );
-    assert!(bench.missed("09:56").is_empty());
+    assert_eq!(
+        bench.missed("09:56"),
+        [] as [(String, crate::agenda::Phase); 0]
+    );
 }
 
 #[test]
@@ -504,7 +510,7 @@ fn an_event_that_is_moved_reminds_anew() {
     let mut bench = Bench::begun(&[meeting(1, "Stand-up", "10:00", "10:30")], "09:00");
     bench.rings("09:45");
     bench.events = vec![meeting(1, "Stand-up", "11:00", "11:30")];
-    assert!(bench.rings("09:46").is_empty());
+    assert_eq!(bench.rings("09:46"), [] as [String; 0]);
     assert_eq!(bench.shown("09:46"), None);
     assert_eq!(bench.rings("10:45"), ["Stand-up"]);
     bench.events.clear();
@@ -522,7 +528,10 @@ fn nobody_is_reminded_who_does_not_want_it() {
     assert_eq!(bench.shown("09:51"), None);
     let mut none = meeting(2, "Quiet", "10:00", "10:30");
     none.reminders.clear();
-    assert!(Bench::begun(&[none], "09:00").rings("09:59").is_empty());
+    assert_eq!(
+        Bench::begun(&[none], "09:00").rings("09:59"),
+        [] as [String; 0]
+    );
 }
 
 /// Alarms before whole days go by midnight.
@@ -600,7 +609,7 @@ fn every_reminder_of_an_event_rings() {
     assert_eq!(bench.rings("10:00"), ["Flight"]);
     let first = bench.reminding.shown(&bench.events, &at("10:00")).unwrap();
     bench.ends(0, None);
-    assert!(bench.rings("11:29").is_empty());
+    assert_eq!(bench.rings("11:29"), [] as [String; 0]);
     assert_eq!(next(&bench, "11:29"), MINUTE);
     assert_eq!(bench.rings("11:30"), ["Flight"]);
     // The next one comes though nobody has dealt with this one, in its place.
@@ -609,7 +618,7 @@ fn every_reminder_of_an_event_rings() {
     let last = bench.reminding.shown(&bench.events, &at("11:55")).unwrap();
     assert_eq!(last.ring, first.ring + 2);
     bench.ends(0, None);
-    assert!(bench.rings("11:56").is_empty());
+    assert_eq!(bench.rings("11:56"), [] as [String; 0]);
     assert!(bench.shown("11:56").is_none());
 
     // Put off for ten minutes, another comes before that, and is all there is.
@@ -617,9 +626,9 @@ fn every_reminder_of_an_event_rings() {
     bench.rings("11:47");
     bench.ends(0, Some(local("2026-12-22T11:57")));
     assert_eq!(bench.rings("11:55"), ["Flight"]);
-    assert!(bench.rings("11:57").is_empty());
+    assert_eq!(bench.rings("11:57"), [] as [String; 0]);
     bench.ends(0, None);
-    assert!(bench.rings("11:58").is_empty());
+    assert_eq!(bench.rings("11:58"), [] as [String; 0]);
 
     // Slept through all of them: one, not three. After a start it is in the list, and the later one leaves it there no longer.
     let mut bench = Bench::begun(std::slice::from_ref(&trip), "09:00");
@@ -627,7 +636,10 @@ fn every_reminder_of_an_event_rings() {
     let mut bench = Bench::begun(std::slice::from_ref(&trip), "11:00");
     assert_eq!(bench.missed("11:00").len(), 1);
     assert_eq!(bench.rings("11:30"), ["Flight"]);
-    assert!(bench.missed("11:30").is_empty());
+    assert_eq!(
+        bench.missed("11:30"),
+        [] as [(String, crate::agenda::Phase); 0]
+    );
 }
 
 /// The same meeting in two accounts, each copy with a reminder of a quarter of an hour.
@@ -654,7 +666,7 @@ fn a_meeting_in_two_accounts_rings_once_whatever_is_answered() {
     // Now the other one weighs more.
     bench.events = twice(Answer::None, Answer::Accepted);
     assert_ne!(bench.events[0].key, before.key);
-    assert!(bench.rings("09:46").is_empty());
+    assert_eq!(bench.rings("09:46"), [] as [String; 0]);
     let after = bench.reminding.shown(&bench.events, &at("09:46")).unwrap();
     assert_eq!(
         (after.ring, &after.key),
@@ -671,7 +683,7 @@ fn a_meeting_in_two_accounts_rings_once_whatever_is_answered() {
         twice(Answer::Accepted, Answer::None),
     ] {
         bench.events = events;
-        assert!(bench.rings("09:47").is_empty());
+        assert_eq!(bench.rings("09:47"), [] as [String; 0]);
     }
     // Also when one account goes, and after a start.
     bench.events[0].held.pop();
@@ -691,14 +703,14 @@ fn any_copy_speaks_for_all() {
     for key in [&first, &second] {
         let mut bench = Bench::begun(&events, "09:00");
         bench.mark(key, done);
-        assert!(bench.rings("09:45").is_empty());
+        assert_eq!(bench.rings("09:45"), [] as [String; 0]);
     }
     let mut bench = Bench::begun(&events, "09:00");
     bench.rings("09:45");
     let held = bench.events[0].held.remove(1);
     bench.events[0].key = held.key.clone();
     bench.events[0].held = vec![held];
-    assert!(bench.rings("09:46").is_empty());
+    assert_eq!(bench.rings("09:46"), [] as [String; 0]);
     assert!(bench.shown("09:46").is_some());
 }
 
@@ -819,7 +831,10 @@ fn what_was_missed_can_have_been_dealt_with_elsewhere() {
         bench.hears(&there(&[], 0), &mut HashSet::new(), "09:51"),
         [(1, None)]
     );
-    assert!(bench.missed("09:51").is_empty());
+    assert_eq!(
+        bench.missed("09:51"),
+        [] as [(String, crate::agenda::Phase); 0]
+    );
     assert!(
         !bench
             .reminding
@@ -894,7 +909,7 @@ fn some_that_ring_are_put_in_a_list() {
         let more = bench.reminding.more(&bench.events, &at(time));
         more.into_iter().map(|one| one.title).collect::<Vec<_>>()
     };
-    assert!(more(&bench, "09:55").is_empty());
+    assert_eq!(more(&bench, "09:55"), [] as [String; 0]);
     let numbers: Vec<_> = bench
         .reminding
         .ringing()
@@ -907,15 +922,21 @@ fn some_that_ring_are_put_in_a_list() {
     let left = bench.reminding.ringing();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].key, bench.events[0].key);
-    assert!(bench.missed("09:56").is_empty());
+    assert_eq!(
+        bench.missed("09:56"),
+        [] as [(String, crate::agenda::Phase); 0]
+    );
     assert!(bench.rings("09:56").is_empty(), "nothing rings again");
     // One is over by itself, and "Got it" of the other list ends none of them.
-    assert!(bench.rings("10:11").is_empty());
+    assert_eq!(bench.rings("10:11"), [] as [String; 0]);
     assert_eq!(more(&bench, "10:11"), ["Third"]);
-    assert!(bench.reminding.got_it().is_empty());
+    assert_eq!(
+        bench.reminding.got_it(),
+        [] as [crate::calendar::ahead::ToMark; 0]
+    );
     let done = bench.reminding.got_more();
     assert_eq!(done.len(), 1);
     assert_eq!((done[0].mark.minutes, done[0].mark.until), (15, None));
-    assert!(more(&bench, "10:11").is_empty());
+    assert_eq!(more(&bench, "10:11"), [] as [String; 0]);
     assert_eq!(bench.reminding.ringing().len(), 1);
 }

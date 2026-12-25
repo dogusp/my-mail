@@ -387,11 +387,11 @@ fn the_menus_offer_what_can_be_done() {
 }
 
 /// Mara shares only when she is busy.
-fn of_mara(only_busy: bool) -> Option<Colleague> {
-    Some(Colleague {
+fn of_mara(only_busy: bool) -> Colleague {
+    Colleague {
         who: "mara.lindqvist@example.com".parse().expect("an address"),
         only_busy,
-    })
+    }
 }
 
 #[test]
@@ -404,17 +404,17 @@ fn a_colleague_can_be_written_to_and_asked_for_more() {
         of_hers.map(|entry| entry.text).collect::<Vec<_>>()
     };
     assert!(texts(&mut run).is_empty(), "nobody knows whose it is");
-    run.change(4, |one| one.colleague = of_mara(false));
+    run.change(4, |one| one.colleague = Some(of_mara(false)));
     assert_eq!(texts(&mut run), ["Write to Mara"]);
     run.change(4, |one| one.rights.see_details = false);
     assert_eq!(texts(&mut run), ["Write to Mara", "Ask Mara for more…"]);
     run.change(4, |one| {
         one.rights.see_details = true;
-        one.colleague = of_mara(true);
+        one.colleague = Some(of_mara(true));
     });
     assert_eq!(texts(&mut run), ["Write to Mara", "Ask Mara for more…"]);
 
-    let person = Person::of(&of_mara(true).expect("she"), "Mara Lindqvist");
+    let person = Person::of(&of_mara(true), "Mara Lindqvist");
     run.view.run_menu("write", false);
     let blank = Letter::blank(run.work, &person);
     assert_eq!(run.view.take_effects(), [Effect::Write(blank)]);

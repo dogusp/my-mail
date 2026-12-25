@@ -152,17 +152,14 @@ impl Holder {
             if let Some(places) = at.as_ref().and_then(Whereabouts::places) {
                 self.places.insert(id.as_str().to_owned(), places);
             }
-            match message {
-                Some(message) => {
-                    if let Some(pass) = &mut self.pass {
-                        pass.push(id.as_str().to_owned());
-                    }
-                    self.messages.insert(id.as_str().to_owned(), message);
+            if let Some(message) = message {
+                if let Some(pass) = &mut self.pass {
+                    pass.push(id.as_str().to_owned());
                 }
-                None => {
-                    self.messages.remove(id.as_str());
-                    self.places.remove(id.as_str());
-                }
+                self.messages.insert(id.as_str().to_owned(), message);
+            } else {
+                self.messages.remove(id.as_str());
+                self.places.remove(id.as_str());
             }
         }
         let more = !page.cursor.is_done();

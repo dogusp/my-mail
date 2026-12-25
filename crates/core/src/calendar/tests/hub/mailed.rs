@@ -72,7 +72,7 @@ impl Bench {
         mails.into_iter().map(|mail| mail.sent).collect()
     }
 
-    fn from_first(&self, subject: &str, people: &[&str]) -> Sent {
+    fn one_from_first(&self, subject: &str, people: &[&str]) -> Sent {
         let people = people.iter().map(|who| (*who).to_owned()).collect();
         (self.account(0), subject.to_owned(), people)
     }
@@ -231,6 +231,7 @@ async fn each_guest_hears_once_of_what_is_done_with_a_meeting() {
             ..EventWish::default()
         }),
     };
+    #[allow(clippy::type_complexity, reason = "a table of cases")]
     let cases: [(Does, &[(&str, &[&str])]); 4] = [
         (Box::new(later), &[("Changed: review", &[mara, sam])]),
         (
@@ -253,7 +254,7 @@ async fn each_guest_hears_once_of_what_is_done_with_a_meeting() {
         bench.goes().await;
         let wanted: Vec<_> = wanted
             .iter()
-            .map(|(subject, people)| bench.from_first(subject, people))
+            .map(|(subject, people)| bench.one_from_first(subject, people))
             .collect();
         assert_eq!(bench.sent().await, wanted);
         // It is known who was told, so there is nothing left to say.
@@ -288,7 +289,7 @@ async fn a_new_meeting_invites_and_one_without_guests_writes_to_nobody() {
         bench.goes().await;
         assert_eq!(bench.sent().await.len(), wanted);
     }
-    let invited = bench.from_first("Invitation: Lunch", &["mara@example.org"]);
+    let invited = bench.one_from_first("Invitation: Lunch", &["mara@example.org"]);
     assert_eq!(bench.sent().await, [invited]);
     bench.stop().await;
 }
@@ -317,7 +318,7 @@ async fn who_has_no_mail_address_is_left_to_say_and_the_others_hear_of_it() {
     let (_fake, mut bench, key) = with(text, "review").await;
     bench.does(&titled(key, "offsite"), Agreed::default()).await;
     bench.goes().await;
-    let changed = bench.from_first("Changed: offsite", &["mara@example.org"]);
+    let changed = bench.one_from_first("Changed: offsite", &["mara@example.org"]);
     assert_eq!(bench.sent().await, [changed]);
     let all = details_left(&bench).await;
     let [left] = &all[..] else { panic!("{all:?}") };
@@ -332,7 +333,10 @@ async fn who_has_no_mail_address_is_left_to_say_and_the_others_hear_of_it() {
     // The user knows it now.
     bench.send(CalendarCommand::Seen { id: left.id });
     bench.after(<[_]>::is_empty).await;
-    assert!(bench.store.item_notices().await.unwrap().is_empty());
+    assert_eq!(
+        bench.store.item_notices().await.unwrap(),
+        [] as [my_mail_store::ItemNotice; 0]
+    );
     // Nothing is left, and nothing is said.
     bench.send(CalendarCommand::TellAfter);
     let quiet = bench.settle().await;
@@ -410,7 +414,7 @@ async fn one_day_and_all_later_ones_are_told_as_what_they_are() {
     };
     bench.does(&delete(key), one).await;
     bench.goes().await;
-    let cancelled = bench.from_first("Cancelled: daily", mara);
+    let cancelled = bench.one_from_first("Cancelled: daily", mara);
     assert_eq!(bench.sent().await, [cancelled]);
     let text = mails(&bench.store).await.remove(0).text;
     assert!(text.contains("The other days stay."), "{text}");
@@ -424,7 +428,7 @@ async fn one_day_and_all_later_ones_are_told_as_what_they_are() {
     };
     bench.does(&delete(key), rest).await;
     bench.goes().await;
-    let changed = bench.from_first("Changed: daily", mara);
+    let changed = bench.one_from_first("Changed: daily", mara);
     assert_eq!(bench.sent().await, [changed]);
     bench.stop().await;
 
@@ -433,8 +437,8 @@ async fn one_day_and_all_later_ones_are_told_as_what_they_are() {
     bench.does(&later(key), only(Which::ThisAndLater)).await;
     bench.goes().await;
     let wanted = [
-        bench.from_first("Changed: daily", mara),
-        bench.from_first("Invitation: daily", mara),
+        bench.one_from_first("Changed: daily", mara),
+        bench.one_from_first("Invitation: daily", mara),
     ];
     assert_eq!(bench.sent().await, wanted);
     bench.stop().await;
@@ -452,8 +456,8 @@ async fn a_meeting_that_goes_to_another_account_is_called_off_by_one_and_made_by
     );
     bench.goes().await;
     let people = &["mara@example.org", "sam@example.org"];
-    let gone = bench.from_first("Cancelled: review", people);
-    let mut made = bench.from_first("Invitation: review", people);
+    let gone = bench.one_from_first("Cancelled: review", people);
+    let mut made = bench.one_from_first("Invitation: review", people);
     made.0 = bench.account(1);
     assert_eq!(bench.sent().await, [gone, made]);
     bench.stop().await;
@@ -464,8 +468,8 @@ async fn an_answer_goes_to_whoever_holds_the_meeting_and_is_remembered() {
     let (_fake, mut bench, key) = with(invitation("plan", ""), "plan").await;
     bench.does(&yes(key.clone()), Agreed::default()).await;
     bench.goes().await;
-    let accepted = bench.from_first("Accepted: plan", &["mara@example.org"]);
-    assert_eq!(bench.sent().await, [accepted.clone()]);
+    let accepted = bench.one_from_first("Accepted: plan", &["mara@example.org"]);
+    assert_eq!(bench.sent().await, std::slice::from_ref(&accepted));
     let uid = || "plan@example.org".to_owned();
     let given = bench.store.meeting_replies(bench.account(0), uid()).await;
     let given = given.unwrap();
@@ -478,7 +482,7 @@ async fn an_answer_goes_to_whoever_holds_the_meeting_and_is_remembered() {
     };
     bench.does(&act, Agreed::default()).await;
     bench.goes().await;
-    let declined = bench.from_first("Declined: plan", &["mara@example.org"]);
+    let declined = bench.one_from_first("Declined: plan", &["mara@example.org"]);
     assert_eq!(bench.sent().await, [accepted, declined]);
     let given = bench.store.meeting_replies(bench.account(0), uid()).await;
     let given = given.unwrap();
@@ -527,7 +531,8 @@ async fn nobody_knows_who_was_told_until_the_user_has_it_mailed() {
 
     bench.send(CalendarCommand::TellByMail { id: left.id });
     let queued = bench.queues(&mut hears).await;
-    let changed = bench.from_first("Changed: offsite", &["mara@example.org", "sam@example.org"]);
+    let changed =
+        bench.one_from_first("Changed: offsite", &["mara@example.org", "sam@example.org"]);
     assert_eq!(bench.sent().await, [changed]);
     bench.after(<[_]>::is_empty).await;
     bench.view(|view| !view.rows[0].is_untold).await;
@@ -926,7 +931,10 @@ async fn several_questions_about_one_event_are_one() {
     let queued = bench.queues(&mut hears).await;
     assert_eq!(queued.len(), 1);
     assert_eq!(bench.sent().await[0].1, "Changed: offsite");
-    assert!(details_left(&bench).await.is_empty());
+    assert_eq!(
+        details_left(&bench).await,
+        [] as [crate::calendar::details::After; 0]
+    );
     bench.stop().await;
 }
 
@@ -957,7 +965,7 @@ async fn whoever_is_always_encrypted_to_gets_no_mail_by_itself() {
     bench.marks.are(&[SAM]);
     bench.does(&titled(key, "offsite"), Agreed::default()).await;
     bench.goes().await;
-    let to_mara = bench.from_first("Changed: offsite", &[MARA]);
+    let to_mara = bench.one_from_first("Changed: offsite", &[MARA]);
     assert_eq!(bench.sent().await, slice(&to_mara));
     let all = bench.after(|all| !all.is_empty()).await;
     let [left] = &all[..] else { panic!("{all:?}") };
@@ -975,7 +983,7 @@ async fn whoever_is_always_encrypted_to_gets_no_mail_by_itself() {
     bench.send(send_anyway(&again[0]));
     let queued = bench.queues(&mut hears).await;
     assert_eq!(queued.len(), 1);
-    let to_sam = bench.from_first("Changed: offsite", &[SAM]);
+    let to_sam = bench.one_from_first("Changed: offsite", &[SAM]);
     assert_eq!(bench.sent().await, [to_mara.clone(), to_sam]);
     bench.after(<[_]>::is_empty).await;
 
@@ -1066,8 +1074,8 @@ async fn a_move_to_another_account_is_held_back_at_both_ends() {
     moved(&mut bench, key, to).await;
     bench.goes().await;
     let both = |bench: &Bench, who: &str| {
-        let gone = bench.from_first("Cancelled: review", &[who]);
-        let mut made = bench.from_first("Invitation: review", &[who]);
+        let gone = bench.one_from_first("Cancelled: review", &[who]);
+        let mut made = bench.one_from_first("Invitation: review", &[who]);
         made.0 = bench.account(1);
         [gone, made]
     };
@@ -1101,7 +1109,7 @@ async fn an_answer_to_somebody_marked_waits_for_the_user() {
     let mut hears = bench.writer();
     bench.send(send_anyway(left));
     assert_eq!(bench.queues(&mut hears).await.len(), 1);
-    let accepted = bench.from_first("Accepted: plan", &[MARA]);
+    let accepted = bench.one_from_first("Accepted: plan", &[MARA]);
     assert_eq!(bench.sent().await, [accepted]);
     let given = bench.store.meeting_replies(bench.account(0), uid()).await;
     assert_eq!(given.unwrap()[0].answer, InvitationAnswer::Accepted);
@@ -1126,9 +1134,12 @@ async fn two_changes_that_were_held_back_are_one_question() {
     let mut hears = bench.writer();
     bench.send(send_anyway(left));
     assert_eq!(bench.queues(&mut hears).await.len(), 1);
-    let to_sam = bench.from_first("Changed: retreat", &[SAM]);
+    let to_sam = bench.one_from_first("Changed: retreat", &[SAM]);
     assert!(bench.sent().await.contains(&to_sam));
-    assert!(details_left(&bench).await.is_empty());
+    assert_eq!(
+        details_left(&bench).await,
+        [] as [crate::calendar::details::After; 0]
+    );
     bench.stop().await;
 }
 

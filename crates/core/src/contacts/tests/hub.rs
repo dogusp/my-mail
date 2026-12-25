@@ -1445,8 +1445,8 @@ async fn a_form_that_is_open_is_not_taken_back() {
     // Whoever is gone is said to be, whatever the form showed.
     let gone = page(ContactNews::Removed("lena".parse().unwrap()));
     assert!(store.apply_contact_page(place, gone, at(5)).await.unwrap());
-    let last = form.read(&store, &accounts).await.unwrap();
-    assert_eq!(last.state, FormState::Gone);
+    let after = form.read(&store, &accounts).await.unwrap();
+    assert_eq!(after.state, FormState::Gone);
 }
 
 #[tokio::test]

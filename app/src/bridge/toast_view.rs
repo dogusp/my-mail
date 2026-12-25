@@ -206,6 +206,7 @@ impl Toasts {
 
     /// Something the reading pane has to say. The toast it replaces goes without its action; what is only news waits for a toast
     /// whose Undo would go with it.
+    #[cfg(test)]
     pub(crate) fn tell(&mut self, notice: Notice) -> Option<Command> {
         self.tell_with(notice, None)
     }

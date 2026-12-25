@@ -173,7 +173,7 @@ impl NotHanded {
         let next = match self {
             // The next start, or whoever stopped it, says when.
             Self::Stopped => return Outcome::NotMade(Wait::Nothing),
-            Self::Unread(_) | Self::NotMarked => {
+            Self::Unread(_) | Self::NotMarked | Self::Gmail(GmailPostError::NotMarked(_)) => {
                 return Outcome::NotMade(Wait::Until(pause(pauses.passing)));
             }
             Self::Damaged => return Outcome::Refused(FailureReason::NotAsAgreed),
@@ -182,9 +182,6 @@ impl NotHanded {
                 return Outcome::NotMade(Wait::Until(pause(pauses.passing)));
             }
             Self::Post(error) => error.next(),
-            Self::Gmail(GmailPostError::NotMarked(_)) => {
-                return Outcome::NotMade(Wait::Until(pause(pauses.passing)));
-            }
             Self::Microsoft(error) => {
                 return match remedy(error) {
                     Remedy::Connection => Outcome::NotAccepted(Wait::Connection),

@@ -8,7 +8,6 @@
 //! they tell each other, so that a key pressed right after a click already means what was clicked.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use my_mail_core::commands::{

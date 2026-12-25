@@ -34,6 +34,7 @@ fn mateo() -> ReadMessage {
     from("Mateo Ruiz", "mateo@example.org")
 }
 
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 struct Case {
     read: ReadMessage,
     view: ProtectionView,

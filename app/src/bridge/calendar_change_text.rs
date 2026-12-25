@@ -498,6 +498,7 @@ pub(crate) fn cannot(why: Cannot, title: &str, calendar: &str, what: What) -> St
         Cannot::Unfinished(FormProblem::FilesComing) => {
             because("One of its files is still being copied.")
         }
+        _ => couldnt,
     }
 }
 

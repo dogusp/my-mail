@@ -34,7 +34,9 @@ const HELD: &str = "held.ics";
 
 /// Which day, counted from today, as iCalendar writes it.
 fn day(from_today: i64) -> String {
-    let today = jiff::Timestamp::now().to_zoned(TimeZone::UTC).date();
+    let today = jiff::Timestamp::now()
+        .to_zoned_datetime(TimeZone::UTC)
+        .date();
     let day = today.saturating_add(jiff::Span::new().days(from_today));
     day.strftime("%Y%m%d").to_string()
 }
@@ -366,11 +368,11 @@ impl Bench {
                 }
             }
         });
-        let (writing, tasks) = mpsc::unbounded_channel();
-        self.inputs.send(Input::Writer(writing.clone())).unwrap();
+        let (writer, tasks) = mpsc::unbounded_channel();
+        self.inputs.send(Input::Writer(writer.clone())).unwrap();
         let mails = calendar::Input::Mails {
             reading: self.inputs.clone(),
-            writing,
+            writing: writer,
         };
         calendar.send(mails).unwrap();
         let look = CalendarCommand::Show {
@@ -542,7 +544,7 @@ async fn another_room_is_brought_in_by_the_button_and_nobody_gets_a_mail() {
     both.takes();
     let card = both.card(|_, calendar| calendar.is_up_to_date).await;
     assert_eq!(card.answer, Some(InvitationAnswer::Accepted));
-    assert!(card.notes.is_empty());
+    assert_eq!(card.notes, [] as [crate::reading::view::InvitationNote; 0]);
     let now = both.held().unwrap();
     assert!(now.contains("Room 2") && is_accepted(&now), "{now}");
     assert_eq!(both.orders().await, 0);

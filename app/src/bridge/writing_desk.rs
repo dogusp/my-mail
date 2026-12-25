@@ -1227,6 +1227,7 @@ impl Desk {
     }
 
     /// What is about one open mail.
+    #[allow(clippy::too_many_lines, reason = "a table of events")]
     fn hear_of_one(&mut self, event: &WritingEvent) {
         match event {
             WritingEvent::SignatureReplaced { compose, html } => {
@@ -1512,6 +1513,7 @@ impl Desk {
     }
 
     /// What becomes of a message that was sent.
+    #[allow(clippy::too_many_lines, reason = "a table of notices")]
     fn notice(&mut self, notice: &Notice) {
         if self.asks_over_text(notice) {
             return;

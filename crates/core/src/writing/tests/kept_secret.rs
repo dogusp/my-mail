@@ -708,7 +708,10 @@ async fn an_encrypted_draft_at_microsoft_is_not_taken_over() {
         _ => None,
     });
     assert_eq!(why.await, crate::ProblemReason::EncryptedElsewhere);
-    assert!(bench.store.drafts().await.unwrap().is_empty());
+    assert_eq!(
+        bench.store.drafts().await.unwrap(),
+        [] as [my_mail_store::DraftRow; 0]
+    );
     let drafts = bench.graph.drafts();
     assert_eq!((drafts.len(), drafts[0].files.len()), (1, 1));
 }

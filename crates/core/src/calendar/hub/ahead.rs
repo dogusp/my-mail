@@ -169,7 +169,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             };
             self.ahead.rests_until = Instant::now() + rest;
         }
-        self.tell_ahead(here).await
+        self.tell_ahead(here)
     }
 
     async fn read_ahead(&mut self, here: &Here) -> Result<(), StoreError> {
@@ -235,7 +235,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     }
 
     /// Tells the card, the reminders and the list when they are not as they were told last.
-    async fn tell_ahead(&mut self, here: &Here) -> Timestamp {
+    fn tell_ahead(&mut self, here: &Here) -> Timestamp {
         if !self.ahead.is_read {
             return here.wall.start_of(here.today().plus(1));
         }

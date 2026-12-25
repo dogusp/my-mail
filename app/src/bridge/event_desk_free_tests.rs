@@ -616,7 +616,7 @@ fn hear_places(run: &mut Run, form: FormId) {
 #[test]
 fn places_used_before_are_offered_and_a_room_is_invited() {
     let (mut run, form) = Run::open();
-    assert!(run.face(form).places.is_empty());
+    assert_eq!(run.face(form).places, [] as [String; 0]);
     hear_places(&mut run, form);
     run.desk.set_place(form, "roo");
     assert_eq!(run.face(form).places, ["Room 4", "Room 2"]);
@@ -744,22 +744,22 @@ fn people_are_found_for_what_is_typed() {
             ("jonas@example.com", AttendeeKind::Optional)
         ]
     );
-    assert!(names(&run, form).is_empty());
+    assert_eq!(names(&run, form), [] as [String; 0]);
     // What comes after it was chosen shows nothing.
     found(&mut run, 3, "Mara Lindqvist", "mara@example.com");
-    assert!(names(&run, form).is_empty());
+    assert_eq!(names(&run, form), [] as [String; 0]);
 
     run.desk.find_people(form, Row::People, "sam");
     found(&mut run, 4, "Sam Lee", "sam@example.org");
     run.effects();
     run.desk.find_people(form, Row::Optional, "s");
-    assert!(names(&run, form).is_empty());
+    assert_eq!(names(&run, form), [] as [String; 0]);
     found(&mut run, 5, "Sam Lee", "sam@example.org");
     run.desk.invite(form, 0);
     run.effects();
     run.desk.find_people(form, Row::People, " ");
     assert_eq!(run.effects(), [], "nothing is typed");
-    assert!(names(&run, form).is_empty());
+    assert_eq!(names(&run, form), [] as [String; 0]);
 }
 
 #[test]

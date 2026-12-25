@@ -71,7 +71,10 @@ impl Run {
         let mut run = Self { view, work };
         run.list(false);
         run.view.set_shown(true);
-        assert!(run.view.take_effects().is_empty());
+        assert_eq!(
+            run.view.take_effects(),
+            [] as [crate::bridge::calendar_search_view::Effect; 0]
+        );
         run
     }
 
@@ -156,7 +159,10 @@ fn nothing_is_searched_for_at_first() {
     assert!(!face.active && face.status.is_none() && face.dates.is_none());
     assert_eq!(face.filter_texts, ["Calendar", "Date"]);
     assert!(face.filters_set.is_empty() && face.choice_texts.is_empty());
-    assert!(run.rows().is_empty());
+    assert_eq!(
+        run.rows(),
+        [] as [crate::bridge::calendar_search_view::Line; 0]
+    );
 }
 
 #[test]
@@ -319,7 +325,10 @@ fn there_can_be_more_or_nothing() {
         face.status.expect("words for the status bar").0,
         "No results for “plannign”"
     );
-    assert!(run.rows().is_empty());
+    assert_eq!(
+        run.rows(),
+        [] as [crate::bridge::calendar_search_view::Line; 0]
+    );
 }
 
 #[test]
@@ -360,10 +369,16 @@ fn it_is_over_without_a_word() {
         let face = run.face();
         assert!(!face.active && face.text.is_empty() && face.filters_set.is_empty());
         assert!(face.status.is_none() && face.dates.is_none());
-        assert!(run.rows().is_empty());
+        assert_eq!(
+            run.rows(),
+            [] as [crate::bridge::calendar_search_view::Line; 0]
+        );
         // Once is enough.
         close(&mut run.view);
-        assert!(run.view.take_effects().is_empty());
+        assert_eq!(
+            run.view.take_effects(),
+            [] as [crate::bridge::calendar_search_view::Effect; 0]
+        );
     }
 }
 
@@ -383,7 +398,10 @@ fn an_event_that_was_found_is_looked_at() {
     // The same search again: it is over now, and still the one that is looked at.
     let past = || found(over(row(1, "Planning", timed(18, 9, 1))), "0+8");
     assert!(run.answer(vec![], vec![past()], false));
-    assert!(run.view.take_effects().is_empty());
+    assert_eq!(
+        run.view.take_effects(),
+        [] as [crate::bridge::calendar_search_view::Effect; 0]
+    );
     assert!(run.rows()[2].current);
     // It is found no more.
     assert!(run.answer(vec![], vec![], false));
@@ -442,7 +460,7 @@ fn only_in_one_calendar() {
     run.list(true);
     let (_, search) = run.asked().expect("another search");
     assert_eq!(search.calendar, None);
-    assert!(run.face().filters_set.is_empty());
+    assert_eq!(run.face().filters_set, [] as [&str; 0]);
 
     // What isn't there is not chosen.
     for index in [-1, 1, 7] {
@@ -452,7 +470,7 @@ fn only_in_one_calendar() {
     run.view.clear_filter("people");
     assert_eq!(run.asked(), None);
     run.view.open_filter("people");
-    assert!(run.face().choice_texts.is_empty());
+    assert_eq!(run.face().choice_texts, [] as [String; 0]);
 }
 
 #[test]
@@ -462,7 +480,7 @@ fn only_on_some_days() {
     let face = run.face();
     let choices = ["Today", "Next 7 days", "Next 30 days", "This year"];
     assert_eq!(face.choice_texts, choices);
-    assert!(face.choice_notes.is_empty());
+    assert_eq!(face.choice_notes, [] as [String; 0]);
     let ranges = [
         EventDates::Today,
         EventDates::Ahead(7),
@@ -497,7 +515,7 @@ fn only_on_some_days() {
     run.view.clear_filter("calendar");
     let (_, search) = run.asked().expect("another search");
     assert_eq!((search.calendar, search.dates), (None, EventDates::Any));
-    assert!(run.face().filters_set.is_empty());
+    assert_eq!(run.face().filters_set, [] as [&str; 0]);
 }
 
 #[test]
@@ -521,7 +539,10 @@ fn searches_of_before() {
     run.view.use_recent(-1);
     run.view.remove_recent(2);
     run.view.remove_recent(-1);
-    assert!(run.view.take_effects().is_empty());
+    assert_eq!(
+        run.view.take_effects(),
+        [] as [crate::bridge::calendar_search_view::Effect; 0]
+    );
     run.view.remove_recent(0);
     assert_eq!(run.face().recents, ["supplier"]);
     let forget = RecentsAct::Forget("planning".to_owned());
@@ -530,7 +551,7 @@ fn searches_of_before() {
         [Effect::Send(CalendarCommand::Recents(forget))]
     );
     run.view.clear_recents();
-    assert!(run.face().recents.is_empty());
+    assert_eq!(run.face().recents, [] as [String; 0]);
     assert_eq!(
         run.view.take_effects(),
         [Effect::Send(CalendarCommand::Recents(RecentsAct::Clear))]
@@ -568,5 +589,8 @@ fn the_rest_is_none_of_its_business() {
         !run.view
             .apply(&Event::Calendar(CalendarEvent::Changes(vec![])))
     );
-    assert!(run.view.take_effects().is_empty());
+    assert_eq!(
+        run.view.take_effects(),
+        [] as [crate::bridge::calendar_search_view::Effect; 0]
+    );
 }

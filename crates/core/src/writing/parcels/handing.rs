@@ -624,7 +624,7 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// What came of the last attempt is written down: only then can anything else be decided about the mail.
-    pub(super) async fn settled(&mut self, id: DraftId) -> Result<(), Problem> {
+    pub(in crate::writing) async fn settled(&mut self, id: DraftId) -> Result<(), Problem> {
         match self.parcels.get(&id) {
             Some(parcel) if !parcel.ends.is_empty() => self.write_item(id).await,
             _ => Ok(()),

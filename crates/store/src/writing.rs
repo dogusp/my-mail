@@ -69,6 +69,7 @@ pub struct ServerCopy {
 }
 
 /// A draft without its text.
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct DraftRow {
     /// Its id.
@@ -434,6 +435,7 @@ fn number(value: i64) -> u32 {
 }
 
 /// A `drafts` row before its values are checked.
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 struct RawDraft {
     id: i64,
     account: String,
@@ -994,7 +996,7 @@ impl Store {
             let id = insert_draft(db, &new)?;
             copy.files.clear();
             for file in &files {
-                let added = insert_file(db, id, file, None, (None, None))?;
+                let added = insert_file(db, id, file, None, (None, None, None))?;
                 copy.files.extend(added);
             }
             copy.revision = 1;

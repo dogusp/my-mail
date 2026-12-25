@@ -14,6 +14,7 @@ use my_mail_core::{Activation, Command, Event, MailEvent, SettingChange, Timesta
 use super::calendar;
 use super::desktop::ffi::follow_active_window;
 use super::desktop::raise_window;
+use super::event_desk::day_of_week;
 use super::hub;
 use super::notifications_view::{Effect, NotificationsView, asked, level, level_name};
 use super::sign_in::send;
@@ -69,6 +70,10 @@ pub mod qobject {
 }
 
 /// The Rust side of `Notifications`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is a property QML reads"
+)]
 pub struct NotificationsRust {
     show_notifications: bool,
     level: QString,
@@ -141,7 +146,8 @@ fn run(effects: impl IntoIterator<Item = Effect>) {
         match effect {
             Effect::Notify(command) => send(Command::Notify(command)),
             Effect::Mail(command) => send(Command::Mail(command)),
-            Effect::Week(week_starts) => {
+            Effect::Week(day) => {
+                let week_starts = day_of_week(day);
                 send(Command::Calendar(CalendarCommand::Desktop { week_starts }));
             }
             Effect::Raise(Activation(token)) => raise_window(token.as_deref().unwrap_or_default()),

@@ -71,12 +71,16 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
      file come one after the other. Agents never commit, stash, reset or check out; the main session looks through the whole and commits.
   4. When every part is in, **the main session builds once and runs the whole suite once**, in the repository and its own `target/`: fmt,
      clippy, all tests, the QML and desk tests, and the app itself. **It starts only on the owner's word** (2026-12-25); a commit and push
-     may come before it and then say that nothing was built. Always before a release. What falls goes back to
-     whoever wrote it, with the log; after the mend only what fell and what the mend touched runs again.
+     may come before it and then say that nothing was built. Always before a release. **What falls, the main session mends itself**, never an agent (the owner's permanent rule, 2026-12-25);
+     after the mend only what fell and what the mend touched runs again.
   Nothing is left out for speed: no test skipped, weakened or made smaller. A part says plainly that it is **not built** until
   that build was green; nobody writes "works" before. Live tests against the test accounts come at the end, before the release.
   CI runs the whole suite on every push, in another environment: nobody waits for it, a red CI is fixed first. This goes into
   every agent's brief.
+- **On the computer's own screen** (the owner's permanent rule, 2026-12-25): every test that opens the application, and every run to look at
+  it, happens on the screen of this computer, where the owner can watch, never on a hidden one. The tests with a desk of their own keep their
+  private keyring, bus, folders and keys, and show it as a window there: `MY_MAIL_SCREEN=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`. Only what has no
+  window at all stays without one, and CI, which has no screen. Made-up data only, never the owner's own accounts or files.
 - **At most five agents at the same time** (the owner's permanent rule, 2026-12-25), writers and reviewers counted together. What
   is left waits in a queue; a message to a finished agent wakes it and counts.
 - **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in

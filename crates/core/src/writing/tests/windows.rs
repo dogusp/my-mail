@@ -1198,7 +1198,10 @@ async fn people_are_found_without_a_mail() {
     assert_eq!(people[0].name_marks, [(0, 3)]);
     let there = found(&mut bench, "pri", &["PRIYA@example.com"]).await;
     assert!(there.is_empty(), "she is there already");
-    assert!(found(&mut bench, "nobody", &[]).await.is_empty());
+    assert_eq!(
+        found(&mut bench, "nobody", &[]).await,
+        [] as [crate::writing::view::Suggestion; 0]
+    );
     bench.stop().await;
 }
 

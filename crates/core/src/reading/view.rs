@@ -1029,6 +1029,7 @@ pub struct Invitation {
 }
 
 /// What the card of an invitation that my-mail judged itself says of the user's calendar.
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InvitationCalendar {
     /// Nobody can say yet whether the meeting is there. It is asked again by itself, and the buttons come then.

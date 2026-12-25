@@ -117,8 +117,8 @@ async fn close_anew(
     let text = match text {
         DraftText::Sealed(sealed) if row.sealed_for != Some(key) => {
             let open = closer.protects.open(sealed).await?;
-            let closed = closer.protects.close(closer.account.clone(), open).await?;
-            Some((closed.bytes, closed.key))
+            let anew = closer.protects.close(closer.account.clone(), open).await?;
+            Some((anew.bytes, anew.key))
         }
         _ => None,
     };

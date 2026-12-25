@@ -887,11 +887,10 @@ impl Reminding {
                         }
                         Some(due.at)
                     }
-                    Some(_) => continue,
                     None if there.unreadable == 0 && (held.is_in_main || seen.contains(name)) => {
                         None
                     }
-                    None => continue,
+                    Some(_) | None => continue,
                 };
                 changed.push(
                     self.end(&held.key, until)

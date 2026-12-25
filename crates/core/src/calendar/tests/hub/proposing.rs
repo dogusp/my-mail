@@ -97,10 +97,11 @@ async fn a_meeting_that_is_dropped_at_another_time_can_be_proposed_there() {
     // Nothing was done by that.
     bench.waits_out();
     bench.settle().await;
-    let mut mailbox = fake.mailbox();
-    let book = mailbox.calendar();
-    assert!(book.mails.is_empty() && book.proposed.is_empty());
-    drop(mailbox);
+    {
+        let mut mailbox = fake.mailbox();
+        let book = mailbox.calendar();
+        assert!(book.mails.is_empty() && book.proposed.is_empty());
+    }
     bench.stop().await;
 }
 
@@ -185,7 +186,10 @@ async fn a_proposal_goes_to_the_organiser_with_the_answer() {
     };
     assert!(undoes, "it can be taken back first");
     assert_eq!(tells, 1);
-    assert!(fake.mailbox().calendar().proposed.is_empty());
+    assert_eq!(
+        fake.mailbox().calendar().proposed,
+        [] as [serde_json::Value; 0]
+    );
     bench.waits_out();
     let sent = async {
         while fake.mailbox().calendar().proposed.is_empty() {
@@ -194,23 +198,24 @@ async fn a_proposal_goes_to_the_organiser_with_the_answer() {
     };
     let sent = tokio::time::timeout(PATIENCE, sent).await;
     sent.expect("it is sent");
-    let mut mailbox = fake.mailbox();
-    let book = mailbox.calendar();
-    let [proposed] = &book.proposed[..] else {
-        panic!("{:?}", book.proposed)
-    };
-    // Two o'clock in Berlin.
-    let start = proposed["start"]["dateTime"].as_str().unwrap();
-    let end = proposed["end"]["dateTime"].as_str().unwrap();
-    assert!(start.starts_with("2099-12-22T13:00:00"), "{start}");
-    assert!(end.starts_with("2099-12-22T14:00:00"), "{end}");
-    let mails: Vec<_> = book
-        .mails
-        .iter()
-        .map(|mail| (&*mail.to, &*mail.comment))
-        .collect();
-    assert_eq!(mails, [("priya@example.org", "Could we start later?")]);
-    drop(mailbox);
+    {
+        let mut mailbox = fake.mailbox();
+        let book = mailbox.calendar();
+        let [proposed] = &book.proposed[..] else {
+            panic!("{:?}", book.proposed)
+        };
+        // Two o'clock in Berlin.
+        let start = proposed["start"]["dateTime"].as_str().unwrap();
+        let end = proposed["end"]["dateTime"].as_str().unwrap();
+        assert!(start.starts_with("2099-12-22T13:00:00"), "{start}");
+        assert!(end.starts_with("2099-12-22T14:00:00"), "{end}");
+        let mails: Vec<_> = book
+            .mails
+            .iter()
+            .map(|mail| (&*mail.to, &*mail.comment))
+            .collect();
+        assert_eq!(mails, [("priya@example.org", "Could we start later?")]);
+    }
     bench.stop().await;
 }
 
@@ -253,11 +258,12 @@ async fn a_proposal_for_a_meeting_that_changed_meanwhile_is_not_just_sent() {
     for (change, stays) in [(moved, true), (json!({"isCancelled": true}), false)] {
         let (fake, mut bench, planning) = opened(&invitation(&json!({})), WORK).await;
         bench.does(&proposal(planning), Agreed::default()).await;
-        let mut mailbox = fake.mailbox();
-        let book = mailbox.calendar();
-        let id = book.event_named("c-main", "planning").unwrap();
-        book.change_elsewhere(&id, &change);
-        drop(mailbox);
+        {
+            let mut mailbox = fake.mailbox();
+            let book = mailbox.calendar();
+            let id = book.event_named("c-main", "planning").unwrap();
+            book.change_elsewhere(&id, &change);
+        }
         bench.waits_out();
         let stopped = bench.stopped_change().await;
         assert_eq!(
@@ -278,8 +284,8 @@ async fn a_proposal_for_a_meeting_that_changed_meanwhile_is_not_just_sent() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             };
-            let arrived = tokio::time::timeout(PATIENCE, arrives).await;
-            arrived.expect("it is sent");
+            let in_time = tokio::time::timeout(PATIENCE, arrives).await;
+            in_time.expect("it is sent");
             assert_eq!(sent(&fake), (1, 1));
         } else {
             // It stops once more, whatever is said of it then.
@@ -294,11 +300,12 @@ async fn a_proposal_for_a_meeting_that_changed_meanwhile_is_not_just_sent() {
 async fn a_proposal_for_a_meeting_that_is_gone_says_so() {
     let (fake, mut bench, planning) = opened(&invitation(&json!({})), WORK).await;
     bench.does(&proposal(planning), Agreed::default()).await;
-    let mut mailbox = fake.mailbox();
-    let book = mailbox.calendar();
-    let id = book.event_named("c-main", "planning").unwrap();
-    book.remove_elsewhere(&id);
-    drop(mailbox);
+    {
+        let mut mailbox = fake.mailbox();
+        let book = mailbox.calendar();
+        let id = book.event_named("c-main", "planning").unwrap();
+        book.remove_elsewhere(&id);
+    }
     bench.waits_out();
     let stopped = bench.stopped_change().await;
     assert_eq!(stopped.stands, Stands::Failed(WhyNot::Gone));
@@ -318,7 +325,10 @@ async fn an_acceptance_has_no_other_time() {
     };
     let refused = bench.acts(&act, Agreed::default()).await;
     assert_eq!(refused, Answer::Cannot(Cannot::NotOffered));
-    assert!(fake.mailbox().calendar().mails.is_empty());
+    assert_eq!(
+        fake.mailbox().calendar().mails,
+        [] as [crate::mail::tests::fake::Mail; 0]
+    );
     bench.stop().await;
 }
 

@@ -213,7 +213,7 @@ fn done(told: Told) -> EventOutcome {
 async fn the_answer_is_in_the_outbox_once_the_calendar_has_the_meeting() {
     let mut bench = Bench::new().await;
     let change = bench.takes(None, "one", Some(Answer::Accepted), None).await;
-    assert!(bench.mails().await.is_empty());
+    assert_eq!(bench.mails().await, [] as [String; 0]);
     let there = bench.there().await;
     assert_eq!(there.len(), 1);
     assert_eq!(there[0].state, ItemState::Ready);
@@ -228,13 +228,16 @@ async fn the_answer_is_in_the_outbox_once_the_calendar_has_the_meeting() {
     assert_eq!(screen, [(0, "Q1 planning".to_owned(), 48)]);
 
     bench.asks(change).await;
-    assert!(bench.mails().await.is_empty());
+    assert_eq!(bench.mails().await, [] as [String; 0]);
     assert_eq!(
         bench.answers(change, done(Told::ByMail)).await,
         ItemEnd::Over
     );
     assert_eq!(bench.mails().await, ["the mail one"]);
-    assert!(bench.there().await.is_empty());
+    assert_eq!(
+        bench.there().await,
+        [] as [crate::meeting_orders::takes::MeetingTake; 0]
+    );
     let replies = bench.replies().await;
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].about, "thursday");
@@ -270,7 +273,10 @@ async fn who_was_told_decides_whether_a_mail_goes() {
         let end = bench.ends(change, done(told.clone())).await;
         assert_eq!(end, ItemEnd::Over);
         assert_eq!(bench.mails().await.len(), mails, "{told:?}");
-        assert!(bench.there().await.is_empty());
+        assert_eq!(
+            bench.there().await,
+            [] as [crate::meeting_orders::takes::MeetingTake; 0]
+        );
     }
 }
 
@@ -293,13 +299,16 @@ async fn nothing_is_sent_for_another_time_than_the_one_that_was_answered() {
         assert_eq!(there[0].state, state);
         assert_eq!(there[0].problem.as_deref(), Some(problem));
         assert!(!there[0].is_mail_queued);
-        assert!(bench.mails().await.is_empty());
+        assert_eq!(bench.mails().await, [] as [String; 0]);
     }
     // The user lets it go: the answer was never given.
     let change = bench.there().await[0].id;
     assert!(bench.store().let_item_change_go(change).await.unwrap());
     assert!(bench.there().await.is_empty() && bench.mails().await.is_empty());
-    assert!(bench.replies().await.is_empty());
+    assert_eq!(
+        bench.replies().await,
+        [] as [crate::meeting_orders::MeetingReply; 0]
+    );
 }
 
 #[tokio::test]
@@ -320,7 +329,10 @@ async fn a_calendar_that_refuses_it_for_good_keeps_nobody_waiting() {
     let end = bench.ends(change, done(Told::ByMail)).await;
     assert_eq!(end, ItemEnd::Over);
     assert_eq!(bench.mails().await, ["the mail one"]);
-    assert!(bench.there().await.is_empty());
+    assert_eq!(
+        bench.there().await,
+        [] as [crate::meeting_orders::takes::MeetingTake; 0]
+    );
 }
 
 impl Bench {
@@ -378,7 +390,10 @@ async fn an_answer_the_server_delivers_has_a_mail_only_for_what_it_cannot_say() 
         let end = bench.ends(change, done(told.clone())).await;
         assert_eq!(end, ItemEnd::Over);
         assert_eq!(bench.mails().await.len(), mails, "{telling:?} {told:?}");
-        assert!(bench.there().await.is_empty());
+        assert_eq!(
+            bench.there().await,
+            [] as [crate::meeting_orders::takes::MeetingTake; 0]
+        );
     }
 }
 
@@ -490,7 +505,10 @@ async fn after_the_mail_trying_again_is_silent() {
     let end = bench.ends(change, done(Told::Nobody)).await;
     assert_eq!(end, ItemEnd::Over);
     assert_eq!(bench.mails().await, ["the mail one"]);
-    assert!(bench.there().await.is_empty());
+    assert_eq!(
+        bench.there().await,
+        [] as [crate::meeting_orders::takes::MeetingTake; 0]
+    );
 }
 
 /// A server that put the meeting there itself tells the organiser of whatever is written.
@@ -548,7 +566,7 @@ async fn after_an_unknown_end_a_refusal_sends_no_mail() {
             .item_change_failed(change, "NotInvited".to_owned());
         refused.await.unwrap();
         assert_eq!(bench.there().await[0].state, ItemState::Question);
-        assert!(bench.mails().await.is_empty());
+        assert_eq!(bench.mails().await, [] as [String; 0]);
     }
 }
 
@@ -565,7 +583,7 @@ async fn a_try_that_was_cut_off_counts_as_unknown() {
         bench.refuses(change).await;
     }
     assert_eq!(bench.there().await[0].state, ItemState::Question);
-    assert!(bench.mails().await.is_empty());
+    assert_eq!(bench.mails().await, [] as [String; 0]);
 }
 
 /// Where my-mail alone tells the organiser, nobody else can have.
@@ -598,8 +616,14 @@ async fn an_answer_by_mail_takes_the_place_of_one_that_stopped() {
         }
         assert_eq!(bench.there().await.len(), 1);
         bench.mails_alone("two", 9_000, Answer::Declined).await;
-        assert!(bench.there().await.is_empty());
-        assert!(bench.store().waiting_items().await.unwrap().is_empty());
+        assert_eq!(
+            bench.there().await,
+            [] as [crate::meeting_orders::takes::MeetingTake; 0]
+        );
+        assert_eq!(
+            bench.store().waiting_items().await.unwrap(),
+            [] as [crate::calendars::changes::WaitingItem; 0]
+        );
         assert_eq!(bench.mails().await, ["the mail two"]);
         let replies = bench.replies().await;
         assert_eq!(replies.len(), 1);
@@ -641,7 +665,7 @@ async fn undo_leaves_nothing_of_it() {
     assert_eq!(there[0].step, change.raw());
     assert!(bench.store().undo_item_step(there[0].step).await.unwrap());
     assert!(bench.there().await.is_empty() && bench.mails().await.is_empty());
-    assert!(bench.world.screen().await.is_empty());
+    assert_eq!(bench.world.screen().await, [] as [(usize, String, i64); 0]);
 }
 
 #[tokio::test]
@@ -692,7 +716,10 @@ async fn nothing_is_taken_by_itself_while_something_waits() {
     let news = EventOutcome::ChangedElsewhere(Vec::<EventNews>::new());
     bench.ends(change, news).await;
     assert_eq!(bench.store().let_takes_go().await.unwrap(), 1);
-    assert!(bench.there().await.is_empty());
+    assert_eq!(
+        bench.there().await,
+        [] as [crate::meeting_orders::takes::MeetingTake; 0]
+    );
     // What the user pressed waits for the user.
     let pressed = bench
         .takes(Some(&name), "one", Some(Answer::Accepted), None)
@@ -755,8 +782,14 @@ async fn only_what_came_by_mail_is_stored_this_way() {
         .store()
         .take_meeting(change, take("one", 1, None), None);
     assert!(refused.await.is_err());
-    assert!(bench.there().await.is_empty());
-    assert!(bench.store().waiting_items().await.unwrap().is_empty());
+    assert_eq!(
+        bench.there().await,
+        [] as [crate::meeting_orders::takes::MeetingTake; 0]
+    );
+    assert_eq!(
+        bench.store().waiting_items().await.unwrap(),
+        [] as [crate::calendars::changes::WaitingItem; 0]
+    );
 }
 
 #[tokio::test]

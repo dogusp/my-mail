@@ -320,11 +320,11 @@ fn earlier_meetings_that_were_set_back_are_said_with_microsofts_name() {
         ],
         ..SinceCut::default()
     });
-    let line = &face.lines[0];
-    assert_eq!(line.title, "3 meetings are like the others again");
-    assert_eq!(line.words, "Open them to change them again.");
+    let several = &face.lines[0];
+    assert_eq!(several.title, "3 meetings are like the others again");
+    assert_eq!(several.words, "Open them to change them again.");
     assert_eq!(
-        rows(line),
+        rows(several),
         [
             ("Tue 1 December", "Its own place is gone."),
             ("Wed 2 December", "Its own answers are gone."),
@@ -510,5 +510,8 @@ fn what_the_server_says_in_words_of_its_own_and_who_answered_are_named() {
         ..SinceCut::default()
     });
     assert_eq!(face.lines[0].title, "4 people answered meanwhile");
-    assert!(face.lines[0].people.is_empty());
+    assert_eq!(
+        face.lines[0].people,
+        [] as [(String, String, String, String); 0]
+    );
 }

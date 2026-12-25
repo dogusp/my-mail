@@ -1065,7 +1065,7 @@ fn a_window_shows_all_of_ones_own_meeting() {
         ]
     );
     assert_eq!(face.settings[0].shape, "square");
-    assert!(!face.settings[0].colour.is_empty());
+    assert_ne!(face.settings[0].colour, "");
     assert_eq!(ids(&face.foot), ["edit", "mail-everyone", "cancel-meeting"]);
     assert_eq!(face.foot[2].text, "Cancel the meeting");
 }
@@ -1575,7 +1575,7 @@ fn whoever_a_mail_was_held_back_from_is_named_at_the_event() {
         wish: Box::default(),
         loses: Box::default(),
     };
-    let mut details = doubted(meeting(), changed(), true);
+    let mut details = doubted(own(), changed(), true);
     let doubt = details.after[0].clone();
     details.after = vec![After {
         id: 5,

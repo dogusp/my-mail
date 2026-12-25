@@ -32,7 +32,7 @@ Nothing is "done" until it ran. Report real results, with output when something 
 **When they run** ("Write first, build once" in `CLAUDE.md`, the owner's permanent rule, 2026-12-25): agents write tests and
 run none. When all parts are in and the owner has said so, the main session runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
 and every row above except the live tests once, before the push. Independent suites run side by side as long as the computer
-carries it. What falls is mended by whoever wrote it, and only that and what the mend touched runs again. Live tests come at
+carries it. What falls the main session mends itself, never an agent, and only that and what the mend touched runs again. Live tests come at
 the end, before the release.
 
 ## Live tests
@@ -55,7 +55,8 @@ addresses, file names and content become placeholders. Commit only scrubbed fixt
 when a live test shows the provider's answer changed.
 
 ## Running the app
-Build and run it on this Fedora machine, on Wayland and on X11, in light and dark. Exercise the changed
+Build and run it on this Fedora machine, **on its own screen** (the owner's rule, 2026-12-25), on Wayland and on X11, in light and dark. The
+tests with a desk show it there with `MY_MAIL_SCREEN=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`; without it they run hidden, as in CI. Exercise the changed
 screens with mouse and with keyboard only, and say where it ran. Screenshots go to a scratch folder,
 not the repository.
 

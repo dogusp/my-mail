@@ -71,7 +71,7 @@ impl There {
             (EventTime::Timed { .. }, Some((start, _))) => {
                 Wall::new(TimeZone::system()).day_of(start)
             }
-            (EventTime::Timed { start, .. }, None) => start.0.day,
+            (EventTime::Timed { start, .. }, None) => start.0.day(),
         }
     }
 }
@@ -408,7 +408,7 @@ mod tests {
 
     use super::*;
 
-    fn day(number: i64) -> Day {
+    fn day(number: i32) -> Day {
         Day::EPOCH.plus(number)
     }
 

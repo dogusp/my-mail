@@ -93,8 +93,8 @@ impl Bench {
         let validity = fake.inbox(|inbox| inbox.validity);
         // The list says what the mail does.
         let text = String::from_utf8_lossy(raw);
-        let from = text.lines().filter_map(|line| line.strip_prefix("From: "));
-        let (name, address) = from.last().unwrap().split_once(" <").unwrap();
+        let mut from = text.lines().filter_map(|line| line.strip_prefix("From: "));
+        let (name, address) = from.next_back().unwrap().split_once(" <").unwrap();
         let from = person(name, address.trim_end_matches('>'));
         let message = self
             .message(&format!("inbox.{validity}.{uid}"), |message| {
@@ -582,7 +582,7 @@ async fn an_answer_to_somebody_marked_comes_back_as_a_question() {
     assert_eq!(card.progress, AnswerProgress::None);
     assert!(card.can_answer && card.answer.is_none() && draft_of(&card).is_none());
     let known = bench.store.meeting_replies(bench.account(), "a".to_owned());
-    assert!(known.await.unwrap().is_empty());
+    assert_eq!(known.await.unwrap(), [] as [my_mail_store::MeetingReply; 0]);
 
     bench.send(ReadingCommand::AnswerReadably {
         message: id,
@@ -617,6 +617,9 @@ async fn a_question_nobody_can_see_any_more_sends_nothing() {
     };
     tokio::join!(bench.stop(), asks);
     let known = store.meeting_replies(bench.account(), "a".to_owned()).await;
-    assert!(known.unwrap().is_empty());
-    assert!(store.drafts().await.unwrap().is_empty());
+    assert_eq!(known.unwrap(), [] as [my_mail_store::MeetingReply; 0]);
+    assert_eq!(
+        store.drafts().await.unwrap(),
+        [] as [my_mail_store::DraftRow; 0]
+    );
 }

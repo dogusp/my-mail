@@ -74,7 +74,11 @@ fn written(record: &Record) -> Option<String> {
     if let Kind::Occurrence { original, .. } = &record.kind {
         let _ = write!(all, "RECURRENCE-ID{}\r\n", place_of(original)?);
     }
-    for line in record.repeats.iter().flat_map(|repeats| repeats.lines()) {
+    for line in record
+        .repeats
+        .iter()
+        .flat_map(my_mail_google::Repeats::lines)
+    {
         // Each is one line, and a rule or a list of days: anything else was left out when it was read.
         let _ = write!(all, "{line}\r\n");
     }

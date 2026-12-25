@@ -1697,12 +1697,12 @@ fn mailbox(name: &str, address: &str) -> Mailbox {
 }
 
 /// The time the calendar has where the mail says another: an hour earlier.
-fn earlier() -> Option<InvitationTime> {
+fn earlier() -> InvitationTime {
     let at = |minutes: i64| Timestamp::from_unix_millis(NOW + minutes * 60_000);
-    Some(InvitationTime::Timed {
+    InvitationTime::Timed {
         start: at(180),
         end: at(240),
-    })
+    }
 }
 
 fn in_calendar(title: Option<&str>, location: Option<&str>) -> InvitationNote {
@@ -1731,7 +1731,7 @@ fn a_change_nobody_can_check_says_so_quietly() {
     for (change, differences, rest) in [
         (
             Invitation {
-                instead_of: earlier(),
+                instead_of: Some(earlier()),
                 notes: vec![uncertain(true)],
                 ..meeting()
             },
@@ -1741,7 +1741,7 @@ fn a_change_nobody_can_check_says_so_quietly() {
         // Without the buttons it can't say so.
         (
             Invitation {
-                instead_of: earlier(),
+                instead_of: Some(earlier()),
                 can_answer: false,
                 notes: vec![in_calendar(None, Some("Room 2")), uncertain(true)],
                 ..meeting()
@@ -1773,7 +1773,7 @@ fn a_change_nobody_can_check_says_so_quietly() {
             Invitation {
                 state: cancelled,
                 can_answer: false,
-                instead_of: earlier(),
+                instead_of: Some(earlier()),
                 notes: vec![uncertain(true)],
                 ..meeting()
             },
@@ -1833,13 +1833,13 @@ fn a_change_from_somebody_else_than_the_organiser_is_a_warning() {
     let proposal = |note| Invitation {
         state: InvitationState::Proposal,
         answer: Some(InvitationAnswer::Tentative),
-        ..open(earlier(), note)
+        ..open(Some(earlier()), note)
     };
     let organises =
         "Priya Raman organises this meeting, but this mail came from sam.lee@example.net.";
     for (change, differences, words) in [
         (
-            open(earlier(), other(priya(), false, true)),
+            open(Some(earlier()), other(priya(), false, true)),
             holds.as_str(),
             format!("{organises} Your calendar was not changed. If in doubt, ask Priya."),
         ),
@@ -1884,7 +1884,7 @@ fn a_change_from_somebody_else_than_the_organiser_is_a_warning() {
                 .to_owned(),
         ),
         (
-            open(earlier(), failed(priya(), true)),
+            open(Some(earlier()), failed(priya(), true)),
             holds.as_str(),
             "This may not be from Priya: the sender of this mail didn't pass the check. Your calendar was not changed. \
              If in doubt, ask Priya, by phone and not by answering."
@@ -2357,14 +2357,20 @@ fn an_answer_that_goes_into_the_calendar_is_told_once_it_is_held() {
     }
     invite(&mut run, 1, nowhere);
     run.view.answer_invitation(0, "declined");
-    assert!(notices(&run.settle()).is_empty());
+    assert_eq!(
+        notices(&run.settle()),
+        [] as [&crate::bridge::reading_view::Notice; 0]
+    );
     assert_eq!(invite(&mut run, 1, held), Vec::new(), "it was a mail");
     // The same with another time.
     run.view.propose(Proposal {
         by_mail: true,
         ..proposal(InvitationAnswer::Tentative)
     });
-    assert!(notices(&run.settle()).is_empty());
+    assert_eq!(
+        notices(&run.settle()),
+        [] as [&crate::bridge::reading_view::Notice; 0]
+    );
     let again = takes(InvitationCalendar {
         can_undo: true,
         ..InvitationCalendar::default()
@@ -2581,7 +2587,7 @@ fn an_answer_is_asked_about_where_it_was_given() {
 /// The toast of an answer that goes into the calendar waits for the yes, too.
 #[test]
 fn an_answer_that_goes_into_the_calendar_is_told_after_the_yes() {
-    let takes = |can_undo| Invitation {
+    let takes = |can_undo: bool| Invitation {
         answer: can_undo.then_some(InvitationAnswer::Accepted),
         ..beside(InvitationCalendar {
             takes_answer: true,
@@ -3603,7 +3609,7 @@ fn one_key_is_tried_at_a_time_and_only_one_that_was_offered() {
     assert_eq!((part.as_str(), *key), ("", OwnKeyId::from_bytes([2; 16])));
     run.view.try_key(0, "", 2);
     run.view.try_key(0, "3", 0);
-    assert!(run.commands().is_empty());
+    assert_eq!(run.commands(), [] as [my_mail_core::ReadingCommand; 0]);
 }
 
 #[test]

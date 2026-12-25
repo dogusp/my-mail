@@ -672,10 +672,13 @@ pub(super) async fn answer<M: Mailbox>(
     .map_err(|_| stopped())
 }
 
+/// What opens encrypted mail, and what encrypts it.
+type Locks = (Option<Arc<dyn Opens>>, Option<Arc<dyn Protects>>);
+
 /// The same for a message that is a file. Its own files are copied out of it: no server has them.
 pub(super) async fn answer_file(
     mail: Arc<FileMail>,
-    (opens, protects): (Option<Arc<dyn Opens>>, Option<Arc<dyn Protects>>),
+    (opens, protects): Locks,
     kind: AnswerKind,
     from: Sender,
     aliases: Vec<String>,
@@ -737,6 +740,7 @@ fn first_kept(secret: Option<&Secret>, lacks_part: bool, kind: AnswerKind) -> Ke
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one step after the other")]
 fn build_answer(
     message: MessageToRead,
     text: Text,
@@ -978,6 +982,7 @@ async fn own_message<M: Mailbox>(
 }
 
 /// Opens a message in Drafts of a server where each version is a message of its own, so that one that is `here` is as it is there.
+#[allow(clippy::too_many_lines, reason = "one step after the other")]
 pub(super) async fn version<M: Mailbox>(
     here_is: Stock,
     client: Client<M>,

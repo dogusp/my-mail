@@ -147,6 +147,7 @@ impl Collection {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = "one property after the other")]
     pub(crate) fn read(kind: Kind, href: Href, reply: &Reply) -> Option<Self> {
         let types = reply.property(Space::Dav, "resourcetype")?;
         let is_one = match kind {

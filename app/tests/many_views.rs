@@ -123,12 +123,18 @@ fn parent() {
     let bus = folder.join("bus.conf");
     std::fs::write(&bus, BUS_CONFIG).unwrap();
     let socket = format!("mm-views-{}", std::process::id());
+    // On the screen of whoever runs it, if they say which (`desk/mod.rs`).
+    let shown = std::env::var_os("MY_MAIL_SCREEN").map_or_else(
+        || vec!["--virtual".into()],
+        |screen| vec!["--wayland-display".into(), screen],
+    );
     let mut command = Command::new("setpriv");
     command
         .args(["--pdeathsig", "KILL", "--"])
         .arg("dbus-run-session")
         .arg(format!("--config-file={}", bus.display()))
-        .args(["--", "kwin_wayland", "--virtual", "--no-lockscreen"])
+        .args(["--", "kwin_wayland", "--no-lockscreen"])
+        .args(shown)
         .args(["--width", "1000", "--height", "950", "--socket", &socket])
         .arg("--exit-with-session")
         .arg(std::env::current_exe().unwrap())

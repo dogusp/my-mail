@@ -247,14 +247,17 @@ fn everybody(readers: &[Recipient], separate: &[Recipient], is_subject_readable:
     match first_names(separate).as_slice() {
         [] => {}
         [one] => {
-            text.push_str(&format!(
-                " {one} gets a separate copy, so nobody sees that {one} got it."
-            ));
+            text += " ";
+            text += one;
+            text += " gets a separate copy, so nobody sees that ";
+            text += one;
+            text += " got it.";
         }
-        several => text.push_str(&format!(
-            " {} get separate copies, so nobody sees that they got it.",
-            some(several)
-        )),
+        several => {
+            text += " ";
+            text += &some(several);
+            text += " get separate copies, so nobody sees that they got it.";
+        }
     }
     said("lock", text, &[])
 }

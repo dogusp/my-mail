@@ -1,6 +1,6 @@
 //! When everybody can, the places used before, and what was written and not sent: as the hub finds and tells them.
 
-use my_mail_model::{AttendeeKind, Invitee};
+use my_mail_model::{AttendeeKind, Invitee, OccurrenceTime};
 
 use super::form::{Sent, place, sam, title};
 use super::*;
@@ -81,7 +81,10 @@ async fn people_are_asked_about_once_they_are_in_the_form() {
     let mine = own.mine.as_deref().unwrap();
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].from, local("2026-12-22T09:30"));
-    assert!(own.suggestions.is_empty());
+    assert_eq!(
+        own.suggestions,
+        [] as [(my_mail_model::Timestamp, my_mail_model::Timestamp); 0]
+    );
     assert_eq!(asked(&fake), 0);
 
     bench.sets(1, FormValue::People(vec![jonas(), sam()]));
@@ -98,7 +101,10 @@ async fn people_are_asked_about_once_they_are_in_the_form() {
     assert_eq!(verdict.not_free[0].until, local("2026-12-22T15:00"));
     assert_eq!(known.suggestions.len(), 3);
     for (from, until) in &known.suggestions {
-        assert!(known.verdict(*from, *until).not_free.is_empty());
+        assert_eq!(
+            known.verdict(*from, *until).not_free,
+            [] as [crate::calendar::free::NotFreeThen; 0]
+        );
     }
     // Another time on the same days needs no other question.
     let before = asked(&fake);

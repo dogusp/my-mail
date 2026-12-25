@@ -44,6 +44,7 @@ fn titles(lines: &[Line]) -> Vec<&str> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "a table of sentences")]
 fn a_toast_says_what_was_done_and_who_hears_of_it() {
     let said = |doing: &Doing, tells, silent, seconds| {
         done(doing, "Design review", tells, silent, seconds)
@@ -687,7 +688,6 @@ fn a_move_names_its_mails_and_what_the_other_calendar_cant_keep() {
             EventField::Time,
             EventField::Repeats,
         ],
-        ..MoveLosses::default()
     };
     let mails = |two, only_cancelled| MoveMails {
         two,

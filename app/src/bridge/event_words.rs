@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QByteArray, QString};
+use cxx_qt_lib::QString;
 
 use super::clock;
 use super::event_desk::{self as desk, FormId, WordsFace};

@@ -16,8 +16,8 @@ pub(super) const fn keys(id: CommandId) -> Option<&'static [&'static str]> {
         C::MarkRead => &["Ctrl+T"],
         C::MarkUnread => &["Ctrl+Shift+T"],
         C::NewMail => &["Ctrl+N"],
-        // Apple has these two itself. The menu bar has the commands, and each place its ⌘N.
-        C::NewEvent | C::NewContact => &[],
+        // Apple has the first two itself: the menu bar has the commands, and each place its ⌘N. It has all of the main menu, too.
+        C::NewEvent | C::NewContact | C::MainMenu => &[],
         C::Forward => &["Ctrl+J"],
         C::Search => &["Ctrl+Alt+F"],
         C::NextMessage => &["Meta+]"],
@@ -26,8 +26,6 @@ pub(super) const fn keys(id: CommandId) -> Option<&'static [&'static str]> {
         C::PreviousTab => &["Meta+Shift+Tab"],
         C::NewFolder => &["Ctrl+Shift+N"],
         C::ToggleFolders => &["Ctrl+Meta+S"],
-        // The menu bar has it all.
-        C::MainMenu => &[],
         C::SyncNow => &["Ctrl+Meta+K"],
         // ⌘? opens the Help menu.
         C::Shortcuts => &["?"],

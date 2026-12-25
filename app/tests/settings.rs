@@ -12,6 +12,7 @@ mod desk;
 mod rules;
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 

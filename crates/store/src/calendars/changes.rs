@@ -1195,7 +1195,10 @@ fn place(db: Db<'_>, change: &NewItemChange) -> Result<Option<Place>, StoreError
                 return Ok(None);
             };
             let (event, makes) = match &call.work {
-                EventWork::Create { key, .. } => {
+                EventWork::Create { key, .. }
+                | EventWork::Take {
+                    seen: None, key, ..
+                } => {
                     let made = make(db, calendar, key)?;
                     (Some(made), Some(made))
                 }
@@ -1207,12 +1210,6 @@ fn place(db: Db<'_>, change: &NewItemChange) -> Result<Option<Place>, StoreError
                 EventWork::End { seen } => {
                     let series = EventRow::root(db, calendar, seen.id.as_str())?;
                     (series.map(|series| series.id), None)
-                }
-                EventWork::Take {
-                    seen: None, key, ..
-                } => {
-                    let made = make(db, calendar, key)?;
-                    (Some(made), Some(made))
                 }
                 EventWork::Change { seen, .. }
                 | EventWork::Answer { seen, .. }

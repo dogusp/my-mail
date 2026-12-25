@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use my_mail_core::calendar::{
     Act, After, Answer, Asks, AttendeeKind, CalendarCommand, CalendarEvent, ClaimedAddress, Deed,
-    Deletes, Details, Edits, EventKind, FileAct, Invited, Key, Looked, Meaning, Moves, Privacy,
-    Reminders, Reply, Stands, WaitingChange, Wall, WhyNot,
+    Deletes, Details, Edits, EventKind, FileAct, Invited, Key, Looked, Marked, Meaning, Moves,
+    Privacy, Reminders, Reply, Stands, WaitingChange, Wall, WhyNot,
 };
 use my_mail_core::commands::{KeyPlace, place_key};
 use my_mail_core::{
@@ -1216,15 +1216,15 @@ fn notice(change: &WaitingChange) -> Said {
         Stands::Asks(Asks::WhoTells { .. } | Asks::LosesSomething | Asks::WholeSeries) => {
             vec![secondary("keep", "Go on"), discard]
         }
-        // The time doesn't come back.
-        Stands::Failed(WhyNot::ProposalPassed) => vec![discard],
-        Stands::Asks(Asks::WasItDone) | Stands::Failed(_) => {
-            vec![secondary("again", "Try again"), discard]
-        }
-        Stands::Asks(
+        // The time of a proposal that has passed doesn't come back.
+        Stands::Failed(WhyNot::ProposalPassed)
+        | Stands::Asks(
             Asks::WouldComeBack | Asks::WhichMeeting | Asks::MailedInstead | Asks::Unknown,
         )
         | Stands::OnItsWay { .. } => vec![discard],
+        Stands::Asks(Asks::WasItDone) | Stands::Failed(_) => {
+            vec![secondary("again", "Try again"), discard]
+        }
     };
     let title = quoted(&change.title);
     let what = match change.deed {

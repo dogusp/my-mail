@@ -133,7 +133,7 @@ impl PeopleView {
     pub(crate) fn face(&self) -> Face {
         let lines = self.lines();
         let is_empty = self.people.as_ref().is_some_and(Vec::is_empty);
-        let marked = Some(self.marked).filter(|_| !self.is_asked && !lines.is_empty());
+        let marked = (!self.is_asked && !lines.is_empty()).then_some(self.marked);
         Face {
             title: "Add people…",
             can_search: true,

@@ -468,13 +468,12 @@ async fn microsoft_is_not_asked_for_a_proposal_it_cannot_take() {
         };
         let error = world.answer("Planning", reply, Telling::People).await;
         assert_eq!(error.unwrap_err().refusal(), Some(refusal), "{changes}");
-        let mut mailbox = microsoft(&world).mailbox();
-        let book = mailbox.calendar();
-        assert!(
-            book.mails.is_empty() && book.proposed.is_empty(),
-            "{changes}"
-        );
-        drop(mailbox);
+        {
+            let mut mailbox = microsoft(&world).mailbox();
+            let book = mailbox.calendar();
+            let is_quiet = book.mails.is_empty() && book.proposed.is_empty();
+            assert!(is_quiet, "{changes}");
+        }
         world.read().await;
         assert_eq!(world.agenda().len(), 1, "{changes}");
     }
@@ -754,7 +753,10 @@ async fn the_mailbox_says_when_the_user_works() {
     let client = Client::google(client.unwrap(), &some).unwrap();
     google(&world).take_asked();
     assert_eq!(client.work_times().await.unwrap(), None);
-    assert!(google(&world).asked().is_empty());
+    assert_eq!(
+        google(&world).asked(),
+        [] as [my_mail_google::fake::Asked; 0]
+    );
 
     let world = World::dav(true).await;
     assert_eq!(world.client.work_times().await.unwrap(), None);

@@ -21,7 +21,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek as _};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -186,7 +185,7 @@ impl Texts {
 pub(super) struct Window {
     pub(super) draft: Draft,
     /// As it was opened.
-    created: Draft,
+    pub(super) created: Draft,
     extra: Extra,
     fresh: Vec<Fresh>,
     pub(super) id: Option<DraftId>,
@@ -741,6 +740,7 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// Runs until it is told to shut down, or nobody can tell it anything any more.
+    #[allow(clippy::too_many_lines, reason = "one loop over all that can happen")]
     pub(super) async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<Input>) {
         match Shelf::load(&self.store).await {
             Ok(loaded) => self.shelf = loaded,
@@ -1700,7 +1700,7 @@ impl<M: Mailbox> Hub<M> {
             }
             None => return self.not_opened(compose, Problem::no_account()),
         };
-        let (store, known) = (self.store.clone(), self.shelf.known());
+        let known = self.shelf.known();
         let here_is = self.stock();
         let unmade = if here.is_none() && self.way(account) == Way::ServerDraft {
             self.unmade(account)
@@ -2060,10 +2060,10 @@ impl<M: Mailbox> Hub<M> {
         self.give_back(now);
         if self.read_again_at.take_if(|at| *at <= now).is_some() {
             self.follow_accounts().await;
-            if !self.is_restored {
-                self.restore().await;
-            } else {
+            if self.is_restored {
                 self.follow_queued().await;
+            } else {
+                self.restore().await;
             }
         }
         for compose in self.window_ids() {

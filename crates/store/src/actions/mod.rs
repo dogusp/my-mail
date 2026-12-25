@@ -717,13 +717,12 @@ fn by_labels(db: Db<'_>, ids: Vec<i64>) -> Result<(Vec<i64>, Vec<i64>), StoreErr
         let Some(identity) = overlay::identity(db, id)? else {
             continue;
         };
-        let has_labels = match accounts.get(&identity.account) {
-            Some(known) => *known,
-            None => {
-                let has = relabel::has_labels(db, &identity.account)?;
-                accounts.insert(identity.account, has);
-                has
-            }
+        let has_labels = if let Some(known) = accounts.get(&identity.account) {
+            *known
+        } else {
+            let has = relabel::has_labels(db, &identity.account)?;
+            accounts.insert(identity.account, has);
+            has
         };
         if has_labels {
             with.push(id);

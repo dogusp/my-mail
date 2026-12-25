@@ -128,7 +128,6 @@ impl<'a> Taking<'a> {
 
     /// What `message` from `from` does to `held`.
     fn verdict(
-        &self,
         message: &Message,
         from: &Address,
         held: Option<&Known>,
@@ -169,7 +168,7 @@ impl<'a> Taking<'a> {
         let there = held.map(|item| item.file.series.first().ok_or(Refusal::Kept));
         let there = there.transpose()?;
         let known = self.known(there);
-        let verdict = self.verdict(&self.message, &self.from, known.as_ref(), writer);
+        let verdict = Self::verdict(&self.message, &self.from, known.as_ref(), writer);
         let is_by_itself = self.by == TakenBy::Itself;
         if is_by_itself && !(self.is_checked && verdict.is_trusted()) {
             // What is there already needs nobody's word.
@@ -201,7 +200,7 @@ impl<'a> Taking<'a> {
             verdict
         } else {
             let nobody = Address::mailbox("");
-            self.verdict(&self.unproven(), &nobody, known.as_ref(), writer)
+            Self::verdict(&self.unproven(), &nobody, known.as_ref(), writer)
         };
         match verdict {
             Verdict::Update(update) => self.write(update.series, there, writer),
@@ -380,7 +379,7 @@ impl CalDav {
                         Outcome::ChangedElsewhere(there) => Some(*there),
                         // It is judged as one the calendar doesn't have.
                         Outcome::Gone => None,
-                        saved => return Ok(self.outcome(saved, writer.me)),
+                        saved @ Outcome::Saved(_) => return Ok(self.outcome(saved, writer.me)),
                     }
                 }
                 (Judged::Write(file), None) => {

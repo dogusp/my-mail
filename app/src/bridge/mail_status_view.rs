@@ -39,6 +39,7 @@ pub(crate) struct Face {
 
 /// The status bar.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub(crate) struct StatusView {
     data: MailData,
     /// Whether the sign-ins can be read.

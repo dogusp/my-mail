@@ -115,7 +115,9 @@ pub(super) async fn send(
     }
     match store.add_item_changes(changes, due_at).await? {
         ItemsAdded::Step(step) => Ok(Some(step)),
-        ItemsAdded::Gone | ItemsAdded::StillMoving => Err(NotDone::Gone.into()),
+        ItemsAdded::Gone | ItemsAdded::Changed | ItemsAdded::StillMoving => {
+            Err(NotDone::Gone.into())
+        }
     }
 }
 

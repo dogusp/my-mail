@@ -726,7 +726,7 @@ mod tests {
     fn an_order_reads_back_as_the_mail_it_was_made_of() {
         let stored = serde_json::to_string(&order()).unwrap();
         let read = Order::read(&stored).unwrap();
-        assert!(read.mail() == Some(mail()));
+        assert_eq!(read.mail(), Some(mail()));
         let about = read.about();
         assert_eq!(
             about.kind,

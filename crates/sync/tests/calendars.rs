@@ -1874,9 +1874,8 @@ async fn a_cut_that_was_taken_back_is_not_tried_again() {
     };
     let old = format!("/events/{}", open.event.id.as_str());
     let trouble = graph::Trouble::Refused(403, "ErrorAccessDenied");
-    let mut mailbox = bench.world.graph().mailbox();
-    mailbox.write_fails(&old, 99, trouble);
-    drop(mailbox);
+    let graph = bench.world.graph();
+    graph.mailbox().write_fails(&old, 99, trouble);
     let work = EventWork::Cut {
         seen: EventSeen {
             id: open.event.id,

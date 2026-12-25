@@ -176,7 +176,7 @@ fn a_window_comes_with_what_the_core_says() {
             title: "Lunch".to_owned(),
         }]
     );
-    assert_eq!(run.desk.windows(), []);
+    assert_eq!(run.desk.windows(), [] as [FormId; 0]);
     assert_eq!(around(|around| run.desk.face(form, around)), None);
     let shown = run.shown();
     run.hear(form, shown);
@@ -403,7 +403,10 @@ fn people_are_in_one_row_and_what_is_no_address_stays() {
     let face = run.face(form);
     assert_eq!(face.problem_field, "people");
     // It stands under its row and not under When.
-    assert!(face.warnings.0.is_empty());
+    assert_eq!(
+        face.warnings.0,
+        [] as [crate::bridge::event_form_text::Warning; 0]
+    );
     assert_eq!(run.desk.remove(form, Row::People, 0), "nobody");
     assert_eq!(run.desk.remove(form, Row::People, 4), "");
     assert_eq!(run.face(form).problem_field, "");
@@ -600,12 +603,12 @@ fn what_the_core_doesn_t_take_gets_the_keyboard_or_the_toast() {
     ));
     run.desk
         .stays(form, Some(Cannot::Unfinished(FormProblem::WordsTooLong)));
-    assert_eq!(run.effects(), [too_long.clone()]);
+    assert_eq!(run.effects(), std::slice::from_ref(&too_long));
     // The same, known beforehand.
     let mut shown = run.shown();
     shown.problems = vec![FormProblem::WordsTooLong];
     run.hear(form, shown.clone());
-    assert_eq!(run.effects(), [too_long.clone()], "at once");
+    assert_eq!(run.effects(), std::slice::from_ref(&too_long), "at once");
     run.hear(form, shown.clone());
     assert_eq!(run.effects(), [], "and once");
     assert_eq!(run.send(form), [too_long]);
@@ -725,7 +728,7 @@ fn a_form_ends_with_words_and_a_way_back() {
             false
         )]
     );
-    assert_eq!(run.desk.windows(), []);
+    assert_eq!(run.desk.windows(), [] as [FormId; 0]);
     assert_eq!(run.end(form, FormEnd::Unchanged), [], "it is gone already");
 
     let (mut run, form) = Run::open();
@@ -740,7 +743,7 @@ fn a_form_ends_with_words_and_a_way_back() {
     for end in [FormEnd::Unchanged, FormEnd::Sent { step: 4 }] {
         let (mut run, form) = Run::open();
         assert_eq!(run.end(form, end), []);
-        assert_eq!(run.desk.windows(), []);
+        assert_eq!(run.desk.windows(), [] as [FormId; 0]);
     }
     let (mut run, form) = Run::open();
     let second = run.desk.open(Opening::Edit {
@@ -993,7 +996,10 @@ fn what_is_kept_is_said_only_of_what_is_sent() {
     shown.is_held = true;
     run.hear(form, shown.clone());
     let face = run.face(form);
-    assert_eq!((face.kept_text, face.can_discard), ("Sending…", false));
+    assert_eq!(
+        (face.kept_text.as_str(), face.can_discard),
+        ("Sending…", false)
+    );
     run.desk.discard(form);
     assert_eq!(run.effects(), []);
     shown.is_held = false;
@@ -1025,7 +1031,7 @@ fn a_draft_is_thrown_away_without_a_window() {
     let mut run = Run::new();
     let form = run.desk.open(Opening::Drop(3, "Site visit".to_owned()));
     assert_eq!(run.acts(), [FormAct::Drop { draft: 3 }]);
-    assert_eq!(run.desk.windows(), []);
+    assert_eq!(run.desk.windows(), [] as [FormId; 0]);
     let effects = run.end(form, FormEnd::Discarded);
     let [Effect::Tell(notice)] = effects.as_slice() else {
         panic!("{effects:?}");

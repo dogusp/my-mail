@@ -1204,7 +1204,7 @@ async fn read(world: &World, title: &str) -> (Vec<(String, Option<u64>, FileAt)>
     let id = &all[0].id;
     let saved = client
         .save_event_file(calendar, &seen, Some(&kept), id, &mut content, 100, |now| {
-            heard = now.received
+            heard = now.received;
         })
         .await
         .unwrap();

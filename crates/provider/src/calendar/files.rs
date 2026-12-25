@@ -147,7 +147,7 @@ fn of_file(
         }
     };
     let (mut files, mut content) = (Vec::new(), None);
-    let all = event.into_iter().flat_map(|event| event.attachments());
+    let all = event.into_iter().flat_map(my_mail_ical::Event::attachments);
     for (at, one) in all.enumerate() {
         let Some(id) = numbered(at) else { continue };
         let inside = one.bytes();

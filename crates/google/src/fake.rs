@@ -1096,7 +1096,7 @@ impl State {
                     self.cancel(calendar, id);
                     return Reply::done();
                 }
-                self.patch(ask, calendar, id, event)
+                self.patch(ask, calendar, id, &event)
             }
             _ => Reply::refused(501, "unknown"),
         }
@@ -1127,7 +1127,7 @@ impl State {
         }))
     }
 
-    fn patch(&mut self, ask: &Ask, calendar: &str, id: &str, event: Value) -> Reply {
+    fn patch(&mut self, ask: &Ask, calendar: &str, id: &str, event: &Value) -> Reply {
         let mut change = ask.body.clone();
         let object = change.as_object_mut().unwrap();
         let is_answer = object.remove("attendeesOmitted") == Some(json!(true));

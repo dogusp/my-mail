@@ -157,7 +157,7 @@ fn not_saved(why: String, made: Made) -> Notice {
 /// Writes on it, in the calendar.
 pub(crate) fn bring_back(thrown: Thrown) {
     hub::run_command("show-calendar");
-    hub::quick_event(move |quick: Pin<&mut qobject::QuickEvent>| quick.again(thrown));
+    hub::quick_event(move |quick: Pin<&mut qobject::QuickEvent>| quick.again(&thrown));
 }
 
 /// An event that was sent off, until the core has answered.
@@ -616,8 +616,8 @@ impl qobject::QuickEvent {
     }
 
     /// "Undo" of that: the panel is there again, with what was typed.
-    fn again(mut self: Pin<&mut Self>, thrown: Thrown) {
-        self.as_mut().with(|logic, _, _| logic.bring_back(&thrown));
+    fn again(mut self: Pin<&mut Self>, thrown: &Thrown) {
+        self.as_mut().with(|logic, _, _| logic.bring_back(thrown));
         self.stand(true);
     }
 }

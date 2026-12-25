@@ -28,13 +28,12 @@ pub(crate) use open::{
     Again, Asked, Coming, Opening, Opens, ToKeep, Trying, has_written, is_inside, too_large,
 };
 pub(crate) use opened::Opened;
-#[cfg(test)]
-pub(crate) use sealing::Ready;
 pub use sealing::key_name;
 pub(crate) use sealing::{
-    NotProtected, OwnSealed, OwnState, Protecting, Protects, Reading, Standing, Unsure, Wish,
-    WithoutKeys,
+    NotProtected, OwnState, Protecting, Protects, Reading, Standing, Wish, WithoutKeys,
 };
+#[cfg(test)]
+pub(crate) use sealing::{OwnSealed, Ready, Unsure};
 pub use view::{
     CannotOpen, Doubt, EncryptionMark, FrameState, HowKnown, KeyChoice, LookedUp, NotKnown,
     ProtectedFrame, ProtectionDetails, ProtectionNotice, ProtectionView, SignatureMark, Signer,

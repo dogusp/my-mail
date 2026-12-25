@@ -89,7 +89,8 @@ impl Homes {
         &self.addresses
     }
 
-    pub(crate) fn is_me(&self, address: &Address) -> bool {
+    /// Whether this is one of the user's own [`addresses`](Homes::addresses).
+    pub(crate) fn is_my_address(&self, address: &Address) -> bool {
         self.addresses.iter().any(|own| own.is_same(address))
     }
 }

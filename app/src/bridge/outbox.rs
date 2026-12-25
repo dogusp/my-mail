@@ -169,6 +169,10 @@ const ROLES: [&str; 8] = [
 ];
 
 /// The Rust side of `Outbox`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is a property QML reads"
+)]
 pub struct OutboxRust {
     current_row: i32,
     count_text: QString,

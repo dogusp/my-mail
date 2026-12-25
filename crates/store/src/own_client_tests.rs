@@ -1214,7 +1214,7 @@ fn it_is_refused_for_others() {
     let with = bench.with.clone();
     let microsoft = crate::testing::add_account(&mut bench.connection, 3).id;
     let refused = transaction(&mut bench.connection, path(), |db| {
-        change(db, microsoft, &with, false)
+        change(db, microsoft, &with)
     });
     assert!(
         matches!(refused, Err(StoreError::NoMailServers { .. })),

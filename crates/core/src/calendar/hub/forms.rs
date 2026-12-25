@@ -54,6 +54,7 @@ pub(super) enum Reading {
 }
 
 /// One form.
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 #[derive(Clone)]
 pub(super) struct Form {
     pub(super) account: AccountId,
@@ -330,7 +331,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     }
 
     /// The calendars of the store, those that are just being deleted left out.
-    fn record(&self, calendar: Option<CalendarId>) -> Option<&ShownCalendar> {
+    pub(super) fn record(&self, calendar: Option<CalendarId>) -> Option<&ShownCalendar> {
         let calendar = calendar?;
         self.records.iter().find(|one| one.id == calendar)
     }

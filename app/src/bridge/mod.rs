@@ -109,6 +109,10 @@ pub(crate) mod event_suggestions;
 mod event_time;
 pub(crate) mod event_windows;
 mod event_windows_view;
+#[allow(
+    dead_code,
+    reason = "the editor listens for signals that an event's text never sends"
+)]
 pub(crate) mod event_words;
 pub(crate) mod event_zones;
 pub(crate) mod folder_picker;

@@ -263,7 +263,7 @@ fn the_colours_of_a_mail_servers_labels_are_the_users() {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        let trips = Some(3).filter(|_| stays);
+        let trips = stays.then_some(3);
         assert_eq!(
             rows,
             [(trips, trips, true), (Some(5), None, false)],

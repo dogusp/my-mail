@@ -1196,7 +1196,10 @@ async fn everything_in_a_calendar_is_read_page_after_page() {
     let client = client(&server);
     let first = client.every_event(&team(), None).await.unwrap();
     assert_eq!(first.events.len(), 1);
-    assert!(first.unreadable.is_empty());
+    assert_eq!(
+        first.unreadable,
+        [] as [std::option::Option<my_mail_graph::EventId>; 0]
+    );
     let second = client
         .every_event(&team(), first.next.as_ref())
         .await

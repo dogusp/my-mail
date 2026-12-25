@@ -198,6 +198,7 @@ pub(crate) struct Protected {
 }
 
 /// What the view knows around a message.
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub(crate) struct Around<'a> {
     pub(crate) read: &'a ReadMessage,
     pub(crate) calendar: &'a Calendar,
@@ -1157,13 +1158,13 @@ fn last_groups(fingerprint: &str) -> String {
 
 fn capital(word: &str) -> String {
     let mut letters = word.chars();
-    let first = letters.next().map(|first| first.to_uppercase());
+    let first = letters.next().map(char::to_uppercase);
     first.into_iter().flatten().chain(letters).collect()
 }
 
 fn small(text: &str) -> String {
     let mut letters = text.chars();
-    let first = letters.next().map(|first| first.to_lowercase());
+    let first = letters.next().map(char::to_lowercase);
     first.into_iter().flatten().chain(letters).collect()
 }
 

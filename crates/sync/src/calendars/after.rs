@@ -466,7 +466,7 @@ mod tests {
                 called_off: Some(called_off),
                 at: Timestamp::from_unix_millis(0),
             });
-            let outcome = ItemOutcome::Move(MoveOutcome::Done(Box::new(Moved {
+            let outcome = ItemOutcome::Move(MoveOutcome::Done(Box::new(my_mail_model::Moved {
                 here: Vec::new(),
                 there: Vec::new(),
                 told_here: not_reached.clone(),
