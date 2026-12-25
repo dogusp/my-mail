@@ -79,7 +79,7 @@ impl Hand {
 
 #[tokio::test]
 async fn found_in_sent_it_was_sent_and_nobody_is_asked() {
-    let mut hand = Hand::at(Keeps::AtOnce, patient).await;
+    let mut hand = Hand::unsaved_at(Keeps::AtOnce, patient).await;
     let draft = hand.sends_unheard().await;
     hand.found_unasked(draft).await;
     hand.bench.stop().await;
@@ -88,7 +88,7 @@ async fn found_in_sent_it_was_sent_and_nobody_is_asked() {
 /// The server's search does not know of it yet: what came into Sent since is looked at one by one.
 #[tokio::test]
 async fn a_search_that_is_behind_hides_nothing() {
-    let mut hand = Hand::at(Keeps::AtOnce, patient).await;
+    let mut hand = Hand::unsaved_at(Keeps::AtOnce, patient).await;
     hand.office.post(1).search_lags(LONG);
     let draft = hand.sends_unheard().await;
     hand.found_unasked(draft).await;
@@ -97,7 +97,7 @@ async fn a_search_that_is_behind_hides_nothing() {
 
 #[tokio::test]
 async fn where_sent_ended_is_written_down_with_the_attempt() {
-    let mut hand = Hand::at(Keeps::Nothing, asks_at_once).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, asks_at_once).await;
     let imap = &hand.office.post(1).imap;
     let next = imap.folder(SENT, |sent| sent.add(b"Subject: Older\r\n\r\n")) + 1;
     let draft = hand.sends_unheard().await;
@@ -112,7 +112,7 @@ async fn where_sent_ended_is_written_down_with_the_attempt() {
 /// A mailbox that does not say where Sent ends holds no mail back for long.
 #[tokio::test]
 async fn a_mailbox_that_is_silent_does_not_keep_a_mail_from_going() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.end_patience = Duration::from_millis(100);
     })
     .await;
@@ -132,7 +132,7 @@ async fn a_mailbox_that_is_silent_does_not_keep_a_mail_from_going() {
 /// The copy comes some time after the first look.
 #[tokio::test]
 async fn a_copy_that_comes_later_is_found_by_the_next_look() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.look_pauses = [SOON; 3];
     })
     .await;
@@ -152,7 +152,7 @@ async fn a_copy_that_comes_later_is_found_by_the_next_look() {
 #[tokio::test]
 async fn a_copy_that_comes_when_the_user_is_asked_already_closes_the_question() {
     for is_refused in [false, true] {
-        let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+        let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
         let draft = if is_refused {
             hand.sends_in_vain().await
         } else {
@@ -169,7 +169,7 @@ async fn a_copy_that_comes_when_the_user_is_asked_already_closes_the_question() 
 /// Whoever is told that it could not be delivered had sent it.
 #[tokio::test]
 async fn a_report_that_it_was_not_delivered_says_that_it_was_sent() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.look_pauses = [SOON; 3];
     })
     .await;
@@ -190,7 +190,7 @@ async fn a_report_that_it_was_not_delivered_says_that_it_was_sent() {
 /// The user cannot look for it before the connection is back, and then need not.
 #[tokio::test]
 async fn offline_nothing_is_looked_for_and_the_connection_brings_a_look() {
-    let mut hand = Hand::at(Keeps::Nothing, asks_at_once).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, asks_at_once).await;
     let draft = hand.sends_unheard().await;
     hand.unsure().await;
     hand.bench.network.send_replace(Connectivity::Offline);
@@ -216,7 +216,7 @@ async fn offline_nothing_is_looked_for_and_the_connection_brings_a_look() {
 
 #[tokio::test]
 async fn the_user_can_have_it_looked_for_now() {
-    let mut hand = Hand::at(Keeps::Nothing, asks_at_once).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, asks_at_once).await;
     let draft = hand.sends_unheard().await;
     hand.unsure().await;
     // Once for nothing: the user is asked again.
@@ -237,7 +237,7 @@ async fn the_user_can_have_it_looked_for_now() {
 #[tokio::test]
 async fn sent_again_it_does_not_go_when_the_first_is_found() {
     for is_refused in [false, true] {
-        let mut hand = Hand::at(Keeps::Nothing, asks_at_once).await;
+        let mut hand = Hand::unsaved_at(Keeps::Nothing, asks_at_once).await;
         let draft = if is_refused {
             hand.sends_in_vain().await
         } else {
@@ -255,7 +255,7 @@ async fn sent_again_it_does_not_go_when_the_first_is_found() {
 /// The user has decided: a mailbox that does not answer does not stand in the way.
 #[tokio::test]
 async fn sent_again_it_goes_when_nobody_can_look() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         asks_at_once(config);
         config.look_patience = MOMENT;
     })
@@ -274,7 +274,7 @@ async fn sent_again_it_goes_when_nobody_can_look() {
 /// my-mail ended in the middle of it. The next start finds it, also with an account that nothing was synced of yet.
 #[tokio::test]
 async fn after_a_crash_it_is_looked_for() {
-    let mut hand = Hand::at(Keeps::AtOnce, patient).await;
+    let mut hand = Hand::unsaved_at(Keeps::AtOnce, patient).await;
     let gate = hand.office.hold(Spot::End, 0, true);
     let draft = hand.sends(WORDS).await;
     gate.reached().await;
@@ -290,7 +290,7 @@ async fn after_a_crash_it_is_looked_for() {
 /// It is known that it was sent, and the disk does not take that: it is not sent again, and the store hears it later.
 #[tokio::test]
 async fn found_on_a_disk_that_refuses_it_is_not_forgotten() {
-    let mut hand = Hand::at(Keeps::Nothing, asks_at_once).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, asks_at_once).await;
     let draft = hand.sends_unheard().await;
     hand.unsure().await;
     hand.copy_comes();
@@ -307,7 +307,7 @@ async fn found_on_a_disk_that_refuses_it_is_not_forgotten() {
 /// Without a connection the user is not kept waiting for a look that cannot be made.
 #[tokio::test]
 async fn offline_after_a_crash_the_user_can_say_so() {
-    let mut hand = Hand::at(Keeps::Nothing, patient).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, patient).await;
     let gate = hand.office.hold(Spot::End, 0, true);
     let draft = hand.sends(WORDS).await;
     gate.reached().await;
@@ -326,7 +326,7 @@ async fn offline_after_a_crash_the_user_can_say_so() {
 /// Whoever ends my-mail does not wait for a mailbox: it is looked for at the next start.
 #[tokio::test]
 async fn ending_does_not_wait_for_a_look() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         patient(config);
         config.look_patience = LONG;
         config.quit_patience = LONG;
@@ -349,7 +349,7 @@ async fn ending_does_not_wait_for_a_look() {
 #[tokio::test]
 async fn what_certainly_did_not_leave_is_not_looked_for() {
     use super::post_office::{Moment as Step, Trouble};
-    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
     hand.office.post(1).trouble(Step::End, Trouble::Never);
     let draft = hand.sends(WORDS).await;
     let is_it = |state: &OutboxState| matches!(state, OutboxState::Failed { reason, .. } if *reason == FailureReason::Refused);

@@ -26,6 +26,11 @@ impl Hand {
         Self { google, bench }
     }
 
+    /// No draft of it is at Gmail before it is sent: nothing was saved yet.
+    async fn unsaved() -> Self {
+        Self::with(|config| (config.save_after, config.save_at_least) = (LONG, LONG)).await
+    }
+
     /// With other times.
     async fn with(change: impl FnOnce(&mut WritingConfig)) -> Self {
         let mut hand = Self::new().await;
@@ -36,6 +41,10 @@ impl Hand {
     }
 
     async fn sends(&mut self, words: &str) -> DraftId {
+        if self.bench.config.save_after == LONG {
+            let compose = self.bench.typed().await;
+            return self.bench.sends_typed(compose, words).await;
+        }
         let compose = self.bench.written(words).await;
         self.bench.sends(compose).await
     }
@@ -101,16 +110,16 @@ impl Hand {
 
 #[tokio::test]
 async fn it_goes_once_and_every_step_is_written_down_before_it() {
-    let mut hand = Hand::new().await;
+    let mut hand = Hand::unsaved().await;
     let making = hand.google.hold(Moment::Make, false);
     let sending = hand.google.hold(Moment::Send, false);
-    let compose = hand.bench.written(WORDS).await;
+    let compose = hand.bench.typed().await;
     hand.bench.send(WritingCommand::AddRecipients {
         compose,
         field: Field::Bcc,
         text: "di@example.com".to_owned(),
     });
-    let draft = hand.bench.sends(compose).await;
+    let draft = hand.bench.sends_typed(compose, WORDS).await;
     making.reached().await;
     let row = hand.row(draft).await;
     let one = &row.parcels[0];
@@ -147,7 +156,7 @@ async fn it_goes_once_and_every_step_is_written_down_before_it() {
 #[tokio::test]
 async fn what_cannot_be_written_down_is_not_asked_for() {
     for refusal in [Refusal::Begin, Refusal::Lay, Refusal::Mark] {
-        let mut hand = Hand::new().await;
+        let mut hand = Hand::unsaved().await;
         hand.bench.refuse(refusal);
         let draft = hand.sends(WORDS).await;
         let is_later = |state: &OutboxState| matches!(state, OutboxState::Later { .. });
@@ -268,7 +277,7 @@ async fn when_its_task_dies_or_my_mail_ends_it_goes_once() {
 #[tokio::test]
 async fn a_draft_changed_elsewhere_stays_and_the_mail_goes_in_another() {
     for at in [Moment::Look, Moment::Make] {
-        let mut hand = Hand::new().await;
+        let mut hand = Hand::unsaved().await;
         let word = "theirs-0".to_owned();
         let is_after = at == Moment::Make;
         hand.google.act_around(at, is_after, Act::Text, word);
@@ -298,7 +307,7 @@ async fn a_draft_sent_from_another_device_is_the_mail() {
     // The first: right after it was laid down, before anything else is known of it.
     for at in [Moment::Make, Moment::Look, Moment::Send] {
         for keeps in [true, false] {
-            let mut hand = Hand::new().await;
+            let mut hand = Hand::unsaved().await;
             hand.google.gmail(1).keep_message_ids(keeps);
             hand.google
                 .act_around(at, at == Moment::Make, Act::Sent, "theirs-0".to_owned());
@@ -444,7 +453,11 @@ async fn a_draft_that_goes_while_the_mail_waits_is_not_made_again() {
 #[tokio::test]
 async fn a_draft_that_is_gone_is_a_question() {
     for at in [Moment::Make, Moment::Look, Moment::Send] {
-        let mut hand = Hand::with(|config| config.look_pauses = [Duration::ZERO; 3]).await;
+        let mut hand = Hand::with(|config| {
+            config.look_pauses = [Duration::ZERO; 3];
+            (config.save_after, config.save_at_least) = (LONG, LONG);
+        })
+        .await;
         hand.google
             .act_around(at, at == Moment::Make, Act::Deleted, "theirs-0".to_owned());
         let draft = hand.sends(WORDS).await;

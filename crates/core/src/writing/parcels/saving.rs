@@ -70,6 +70,11 @@ impl Saving {
 }
 
 impl<M> Parcel<M> {
+    /// Something was taken out of it that may have been why its server would not have it.
+    pub(in crate::writing) const fn may_be_taken_now(&mut self) {
+        (self.saving.only_here_until, self.saving.only_here_of) = (None, None);
+    }
+
     /// Whether a file only a version of this draft has has to stay there: it could not be fetched yet, and still can be.
     fn holds_version(&self) -> bool {
         self.row.files.iter().any(|file| {
@@ -116,7 +121,9 @@ impl<M: Mailbox> Hub<M> {
         }
         if parcel.needs_text() {
             let is_early = saving.not_before.is_some_and(|at| at > now) || parcel.size() > LARGE;
-            let waits = is_open && !is_ending && is_early;
+            // About to go: a draft put there now would only have to be removed again.
+            let is_going = self.sending_window(id).is_some();
+            let waits = !is_ending && (is_going || is_open && is_early);
             if !waits && !parcel.fields.is_too_long && !parcel.holds_version() {
                 self.begin(id, What::Text);
             }

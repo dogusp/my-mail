@@ -120,7 +120,7 @@ pub(crate) fn answer_without_mail(command: &RulesCommand, events: &EventSink) {
         }
         RulesCommand::Check { request, rule, .. } => RulesEvent::Checked {
             request: *request,
-            checked: Box::new(form::check(rule, None)),
+            checked: Box::new(form::check(rule, None, &form::FolderIds::new())),
         },
         RulesCommand::Find { request, .. } => RulesEvent::Found {
             request: *request,

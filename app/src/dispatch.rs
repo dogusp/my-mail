@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use my_mail_core::contacts::ContactsEvent;
-use my_mail_core::{Event, Events, QuitReason, RulesEvent};
+use my_mail_core::{Event, Events, RulesEvent};
 
 /// Whether a sink could take an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +25,7 @@ pub(crate) enum Delivery {
 pub(crate) type Sink = Box<dyn FnMut(&Event) -> Delivery + Send>;
 
 /// What the core says once and nobody can ask for: an answer to something that began by itself. The core runs before the interface is there,
-/// so it waits here for the object that tells the user.
+/// so it waits here for the object that tells the user, or does it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Once {
     /// The removal of an account could not be finished.
@@ -34,6 +34,8 @@ pub(crate) enum Once {
     Contacts,
     /// A rule is gone, or may not be changed.
     Rules,
+    /// my-mail is asked to quit. Only `Session` closes the window; for any other object the request is nothing.
+    Quit,
 }
 
 impl Once {
@@ -42,6 +44,7 @@ impl Once {
             Event::AccountsProblem(_) => Some(Self::Accounts),
             Event::Contacts(ContactsEvent::Ended(_)) => Some(Self::Contacts),
             Event::Rules(RulesEvent::Gone | RulesEvent::Forbidden { .. }) => Some(Self::Rules),
+            Event::QuitRequested(_) => Some(Self::Quit),
             _ => None,
         }
     }
@@ -56,25 +59,10 @@ pub(crate) struct Dispatcher {
 #[derive(Default)]
 struct Inner {
     sinks: Vec<Sink>,
-    /// A quit request that arrived while nobody was attached (a signal during start-up). It is
-    /// handed to the first sink that attaches, so that early `SIGTERM` still closes the app.
-    pending_quit: Option<QuitReason>,
     /// What was said once before its object was there, each thing once.
     early: Vec<Event>,
     /// Whose object is there.
     present: Vec<Once>,
-}
-
-impl Inner {
-    fn attach(&mut self, mut sink: Sink) {
-        if let Some(reason) = self.pending_quit.take()
-            && sink(&Event::QuitRequested(reason)) == Delivery::Gone
-        {
-            self.pending_quit = Some(reason);
-            return;
-        }
-        self.sinks.push(sink);
-    }
 }
 
 impl Dispatcher {
@@ -83,9 +71,9 @@ impl Dispatcher {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Attaches `sink`. If a quit request is waiting, the sink receives it at once.
+    /// Attaches `sink`.
     pub(crate) fn attach(&self, sink: Sink) {
-        self.lock().attach(sink);
+        self.lock().sinks.push(sink);
     }
 
     /// The same for the object that tells the user of `once`: it receives what came of that before it was there, in its order.
@@ -99,7 +87,7 @@ impl Dispatcher {
             inner.early.remove(first);
         }
         inner.present.push(once);
-        inner.attach(sink);
+        inner.sinks.push(sink);
     }
 
     /// Hands `event` to every attached sink, in the order they attached, and forgets the sinks
@@ -109,15 +97,14 @@ impl Dispatcher {
         inner
             .sinks
             .retain_mut(|sink| sink(event) == Delivery::Delivered);
-        if let Event::QuitRequested(reason) = event
-            && inner.sinks.is_empty()
-        {
-            inner.pending_quit = Some(*reason);
-        }
         if let Some(once) = Once::of(event)
             && !inner.present.contains(&once)
             && !inner.early.contains(event)
         {
+            if once == Once::Quit {
+                // It is asked for once, for the last reason.
+                inner.early.retain(|early| Once::of(early) != Some(once));
+            }
             inner.early.push(event.clone());
         }
     }
@@ -152,7 +139,7 @@ mod tests {
 
     use my_mail_core::{
         AccountAction, AccountId, AccountKind, AccountSummary, AccountsProblem, Command, Core,
-        CoreConfig, Phase, Status,
+        CoreConfig, Phase, QuitReason, Status,
     };
 
     use super::*;
@@ -203,13 +190,20 @@ mod tests {
     }
 
     #[test]
-    fn events_without_sinks_are_dropped_except_a_quit_request() {
+    fn a_request_to_quit_waits_for_the_object_that_closes_the_window() {
         let dispatcher = Dispatcher::default();
+        let (other, other_rx) = recording();
+        dispatcher.attach(other);
         dispatcher.dispatch(&status(Phase::Ready));
         dispatcher.dispatch(&Event::QuitRequested(QuitReason::Terminate));
+        assert_eq!(other_rx.try_iter().count(), 2, "it is attached already");
+        // Others come first, and it is nothing to them.
+        let (second, second_rx) = recording();
+        dispatcher.attach(second);
+        assert!(second_rx.try_recv().is_err());
 
         let (sink, rx) = recording();
-        dispatcher.attach(sink);
+        dispatcher.attach_for(Once::Quit, sink);
         assert_eq!(
             rx.try_recv(),
             Ok(Event::QuitRequested(QuitReason::Terminate))
@@ -219,9 +213,9 @@ mod tests {
             "the status before attaching is not replayed"
         );
 
-        // Handed over once, not again to the next sink.
+        // Handed over once, not again to the next one.
         let (later, later_rx) = recording();
-        dispatcher.attach(later);
+        dispatcher.attach_for(Once::Quit, later);
         assert!(later_rx.try_recv().is_err());
     }
 
@@ -281,7 +275,7 @@ mod tests {
         dispatcher.dispatch(&Event::QuitRequested(QuitReason::Interrupt));
         dispatcher.dispatch(&Event::QuitRequested(QuitReason::Terminate));
         let (sink, rx) = recording();
-        dispatcher.attach(sink);
+        dispatcher.attach_for(Once::Quit, sink);
         assert_eq!(
             rx.try_recv(),
             Ok(Event::QuitRequested(QuitReason::Terminate))
@@ -290,21 +284,16 @@ mod tests {
     }
 
     #[test]
-    fn a_quit_request_whose_only_sink_is_gone_waits_for_the_next() {
+    fn a_quit_request_is_not_lost_with_an_object_that_is_gone() {
         let dispatcher = Dispatcher::default();
-        let (gone, gone_rx) = recording();
-        dispatcher.attach(gone);
-        drop(gone_rx);
         dispatcher.dispatch(&Event::QuitRequested(QuitReason::Interrupt));
-        assert_eq!(dispatcher.sink_count(), 0);
-
-        let (gone_again, gone_again_rx) = recording();
-        drop(gone_again_rx);
-        dispatcher.attach(gone_again);
+        let (gone, gone_rx) = recording();
+        drop(gone_rx);
+        dispatcher.attach_for(Once::Quit, gone);
         assert_eq!(dispatcher.sink_count(), 0, "a gone sink is not attached");
 
         let (sink, rx) = recording();
-        dispatcher.attach(sink);
+        dispatcher.attach_for(Once::Quit, sink);
         assert_eq!(
             rx.try_recv(),
             Ok(Event::QuitRequested(QuitReason::Interrupt))
@@ -316,7 +305,7 @@ mod tests {
     fn a_quit_request_delivered_to_a_sink_is_not_kept() {
         let dispatcher = Dispatcher::default();
         let (sink, rx) = recording();
-        dispatcher.attach(sink);
+        dispatcher.attach_for(Once::Quit, sink);
         dispatcher.dispatch(&Event::QuitRequested(QuitReason::Terminate));
         assert_eq!(
             rx.try_recv(),
@@ -324,7 +313,7 @@ mod tests {
         );
 
         let (later, later_rx) = recording();
-        dispatcher.attach(later);
+        dispatcher.attach_for(Once::Quit, later);
         assert!(later_rx.try_recv().is_err());
     }
 
@@ -389,31 +378,12 @@ mod tests {
         dispatcher.dispatch(&Event::QuitRequested(QuitReason::Terminate));
         dispatcher.dispatch(&status(Phase::Stopping));
         let (sink, rx) = recording();
-        dispatcher.attach(sink);
+        dispatcher.attach_for(Once::Quit, sink);
         assert_eq!(
             rx.try_recv(),
             Ok(Event::QuitRequested(QuitReason::Terminate))
         );
         assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_quit_request_is_not_kept_while_a_sink_took_it() {
-        // One of two sinks is gone; the other took the request, so nothing waits.
-        let dispatcher = Dispatcher::default();
-        let (gone, gone_rx) = recording();
-        let (alive, alive_rx) = recording();
-        dispatcher.attach(gone);
-        dispatcher.attach(alive);
-        drop(gone_rx);
-        dispatcher.dispatch(&Event::QuitRequested(QuitReason::Interrupt));
-        assert_eq!(
-            alive_rx.try_recv(),
-            Ok(Event::QuitRequested(QuitReason::Interrupt))
-        );
-        let (later, later_rx) = recording();
-        dispatcher.attach(later);
-        assert!(later_rx.try_recv().is_err());
     }
 
     #[test]
@@ -523,8 +493,7 @@ mod tests {
                 prop_assert_eq!(dispatcher.sink_count(), alive);
             }
 
-            /// With nobody attached, the last quit request is the one handed to the next sink,
-            /// and only to that one.
+            /// The last quit request is the one handed to the object that closes the window, and only to that one.
             #[test]
             fn the_last_unheard_quit_request_waits(events in proptest::collection::vec(event(), 0..12)) {
                 let dispatcher = Dispatcher::default();
@@ -537,10 +506,10 @@ mod tests {
                     .find(|event| matches!(event, Event::QuitRequested(_)))
                     .cloned();
                 let (sink, rx) = recording();
-                dispatcher.attach(sink);
+                dispatcher.attach_for(Once::Quit, sink);
                 prop_assert_eq!(rx.try_iter().collect::<Vec<_>>(), last_quit.into_iter().collect::<Vec<_>>());
                 let (second, second_rx) = recording();
-                dispatcher.attach(second);
+                dispatcher.attach_for(Once::Quit, second);
                 prop_assert!(second_rx.try_recv().is_err());
             }
         }

@@ -25,7 +25,7 @@ use super::session_view::{SessionView, screen};
 use crate::compositing;
 use crate::context;
 use crate::decorations;
-use crate::dispatch::Delivery;
+use crate::dispatch::{Delivery, Once};
 use crate::system;
 
 #[cxx_qt::bridge]
@@ -273,13 +273,15 @@ impl cxx_qt::Initialize for qobject::Session {
 
         // Attach first, then read the current appearance: whatever changes in between arrives
         // as an event after this reading, so the last value shown is always the latest.
-        context.dispatcher.attach(Box::new(move |event: &Event| {
+        let sink = Box::new(move |event: &Event| {
             let event = event.clone();
             match thread.queue(move |session| session.apply(&event)) {
                 Ok(()) => Delivery::Delivered,
                 Err(_) => Delivery::Gone,
             }
-        }));
+        });
+        // With a request to quit that came before this was there.
+        context.dispatcher.attach_for(Once::Quit, sink);
         self.as_mut().show_appearance(context.appearance.current());
 
         // Ask for the current status and list rather than assuming them: the answers come back

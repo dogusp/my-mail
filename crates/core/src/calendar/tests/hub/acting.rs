@@ -234,6 +234,56 @@ async fn a_new_event_shows_at_once_and_goes_when_undo_is_over() {
     bench.stop().await;
 }
 
+/// No server has it yet, as Undo is still there: it is changed, deleted and brought back like any other.
+#[tokio::test]
+async fn an_event_that_no_server_has_yet_is_changed_and_deleted() {
+    let fake = dav().await;
+    let mut bench = Bench::new(vec![at_dav(&fake).await]).await;
+    bench.show(View::Day, Goal::Today);
+    bench.has(&["stand-up"]).await;
+    let trip = Act::Make {
+        calendar: bench.first_calendar().await,
+        draft: Box::new(EventDraft {
+            time: EventTime::AllDay {
+                first: tuesday(),
+                until: tuesday().plus(1),
+            },
+            says: EventWish {
+                title: Some("Trip".to_owned()),
+                ..EventWish::default()
+            },
+        }),
+    };
+    bench.does(&trip, Agreed::default()).await;
+    let view = bench.has(&["Trip", "stand-up"]).await;
+    let made = key(&view, "Trip");
+    let gone = bench.does(&delete(made.clone()), Agreed::default()).await;
+    bench.has(&["stand-up"]).await;
+    assert!(bench.undoes(gone).await);
+    bench.has(&["Trip", "stand-up"]).await;
+    bench
+        .does(&titled(made.clone(), "Journey"), Agreed::default())
+        .await;
+    bench.has(&["Journey", "stand-up"]).await;
+    assert_eq!(fake.names("work").len(), 1, "nothing went out yet");
+
+    bench.waits_out();
+    holds(&fake, "work", 2).await;
+    let names_there = fake.names("work");
+    let name = names_there.iter().find(|name| *name != "stand-up.ics");
+    text_has(&fake, name.unwrap(), "SUMMARY:Journey").await;
+
+    // Made and deleted before anything goes out: nothing of it stays.
+    bench.does(&trip, Agreed::default()).await;
+    let view = bench.has(&["Journey", "Trip", "stand-up"]).await;
+    let made = key(&view, "Trip");
+    bench.does(&delete(made), Agreed::default()).await;
+    bench.has(&["Journey", "stand-up"]).await;
+    bench.goes().await;
+    holds(&fake, "work", 2).await;
+    bench.stop().await;
+}
+
 #[tokio::test]
 async fn an_event_is_dragged_nudged_renamed_and_deleted() {
     let fake = dav().await;

@@ -131,9 +131,17 @@ pub struct DraftWritten {
     pub left: Option<DraftId>,
 }
 
-/// Writes zeros over what is deleted from now on.
+/// Writes zeros over what is deleted from now on: all of it, or only within the pages that are written anyway, which costs nothing. What
+/// is left of an older version of a row in its page is never cleaned later, whatever is switched on by then.
 pub(crate) fn write_over(connection: &Connection, is_on: bool) -> rusqlite::Result<()> {
-    connection.pragma_update_and_check(None, "secure_delete", i64::from(is_on), |_| Ok(()))
+    let how = if is_on { "ON" } else { "FAST" };
+    connection.pragma_update_and_check(None, "secure_delete", how, |_| Ok(()))
+}
+
+/// Whether zeros are written over all that is deleted.
+pub(crate) fn writes_over(connection: &Connection) -> rusqlite::Result<bool> {
+    let how: i64 = connection.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
+    Ok(how == 1)
 }
 
 /// Empties the log, which has the pages from before. Not while somebody reads from it: then it goes with the next writing or at the end.

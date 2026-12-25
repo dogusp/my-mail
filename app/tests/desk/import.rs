@@ -47,8 +47,20 @@ pub(crate) fn bring_it_in(app: &mut App) {
 
 /// The page again, wherever its focus was: the keyboard on the button that chooses files.
 pub(crate) fn page_anew(app: &mut App) {
-    app.press(&[keysym::ESCAPE]);
-    app.focus("messageList");
+    app.drain();
+    // What is over the page closes first.
+    for _ in 0..4 {
+        app.press(&[keysym::ESCAPE]);
+        let moved = app.expect("focus moved item=");
+        if moved.contains("item=messageList ") {
+            return page_from_the_list(app);
+        }
+    }
+    panic!("Esc never reaches the messages");
+}
+
+/// The page, when the keyboard is on the messages and nothing is open.
+pub(crate) fn page_from_the_list(app: &mut App) {
     open_import_and_export(app);
     tab_to(app, "chooseFiles");
 }

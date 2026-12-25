@@ -475,6 +475,29 @@ async fn a_colleagues_calendar_that_fails_is_nothing_about_the_account() {
     assert_eq!((status.synced_at, status.read_at), (None, None));
 }
 
+/// It is read now and then while it is hidden, and whoever shows it sees how it is now.
+#[tokio::test]
+async fn a_calendar_that_is_shown_again_is_read_at_once() {
+    let mut day = Day::settled().await;
+    let page = Job::Page(day.windows[2]);
+    let now = day.now.wall;
+    let with = |day: &Day, is_hidden| -> Vec<Listed> {
+        let all = day.all().into_iter();
+        all.map(|one| Listed {
+            is_hidden: one.is_hidden && is_hidden,
+            synced_at: Some(now),
+            ..one
+        })
+        .collect()
+    };
+    for (is_hidden, is_read) in [(true, false), (false, true), (false, false)] {
+        let all = with(&day, is_hidden);
+        day.plan.looks();
+        day.does(Job::Windows, Done::Windows(all));
+        assert_eq!(day.settle().contains(&page), is_read, "{is_hidden}");
+    }
+}
+
 /// The list has to say that a calendar is gone.
 #[tokio::test]
 async fn a_calendar_that_is_not_there_has_the_list_read() {

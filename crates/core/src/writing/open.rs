@@ -39,7 +39,7 @@ use crate::mail::Mailbox;
 use crate::protection::{
     Asked, EncryptionMark, Opened, Opens, OwnState, Protects, Wish, is_inside,
 };
-use crate::reading::{FileMail, protected_by};
+use crate::reading::{FileMail, is_named_closed, protected_by};
 
 /// A file of a draft that is not in the store yet.
 #[derive(Debug, Clone)]
@@ -1180,6 +1180,15 @@ fn fields_of(record: &MessageRecord, body: &MessageBody) -> Fields {
     }
 }
 
+/// Whether a message at Microsoft is encrypted, by all of it.
+async fn is_closed<M: Mailbox>(
+    client: &GraphClient<M>,
+    id: &my_mail_graph::MessageId,
+) -> Result<bool, Trouble> {
+    let bytes = AtMicrosoft::whole(client, id).await?;
+    Ok(own_draft::payload_of(bytes).await?.is_some())
+}
+
 /// Reads a draft from the server; `None` when there is none, or it was sent.
 async fn fetch<M: Mailbox>(
     store: &Store,
@@ -1215,7 +1224,11 @@ async fn fetch<M: Mailbox>(
     let (read, parts) = read_text(&fields, &html, from, known, parts).await?;
     // With a text beside it, it is only a file that somebody attached.
     let has_text = read.draft.quote.is_some() || !read.draft.written.text().trim().is_empty();
-    if protection == Some(MessageProtection::Encrypted) && !has_text {
+    let is_named_closed = parts.iter().any(|part| is_named_closed(part.name.as_str()));
+    if !has_text
+        && (protection == Some(MessageProtection::Encrypted)
+            || is_named_closed && is_closed(client, &id).await?)
+    {
         return Err(Trouble::Encrypted);
     }
     Ok(Some(Fetched {

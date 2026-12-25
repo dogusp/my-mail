@@ -991,6 +991,7 @@ TestCase {
         go(["smallMonthPrevious", "smallMonthNext", "smallMonthDays", "calendarList", "showMail"])
         // Without a calendar the list is no stop, and there is no new event.
         host.calendars.clear()
+        tryCompare(part(host.pane, "calendarList"), "focusPolicy", Qt.NoFocus)
         go(["smallMonthPrevious", "smallMonthNext", "smallMonthDays", "showMail"])
         host.pane.canAdd = false
         verify(!part(host.pane, "newEvent").enabled)
@@ -1177,7 +1178,10 @@ TestCase {
         const { name, shape, colour } = host.calendars.get(2)
         host.calendars.remove(2)
         host.calendars.insert(2, host.calendars.calendar(name, shape, colour))
-        tryVerify(() => findChild(part(host.pane, "calendarRow2"), "renameInput")?.activeFocus ?? false)
+        tryVerify(() => {
+            const row = findChild(host.pane, "calendarRow2")
+            return row !== null && (findChild(row, "renameInput")?.activeFocus ?? false)
+        })
         keyClick(Qt.Key_Escape)
         tryCompare(part(host.pane, "calendarList"), "activeFocus", true)
     }
@@ -2253,6 +2257,8 @@ TestCase {
         compare(part(list, "calendarResultsCount").text, "4")
         compare(list.width, part(host, "agendaLine").x)
         const rows = part(list, "calendarResults")
+        // What was found has no day of its own: nothing is asked for it.
+        compare(part(rows, "agendaDate").text, "")
         const coming = part(rows, "agendaRow0")
         compare(coming.kind, "part")
         compare(coming.Accessible.role, Accessible.Heading)

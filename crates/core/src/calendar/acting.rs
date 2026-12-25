@@ -15,7 +15,7 @@ use my_mail_provider::ErrorKind;
 use my_mail_provider::calendar::{CalendarError, Calendars};
 use my_mail_store::{
     EventSight, ItemCall, ItemState, NewItemChange, OpenEvent, Store, StoreError, ToldGuests,
-    WaitingItem,
+    WaitingItem, Waits,
 };
 use my_mail_sync::{LOSES_SOMETHING, WHOLE_SERIES, WhyNot};
 
@@ -431,10 +431,14 @@ impl Subject {
         which == Which::ThisAndLater && first != Some(&self.open.event.time)
     }
 
-    /// What goes to the server for these meetings: which, and what was kept of it.
-    fn seen(&self, which: Which) -> Result<(EventSeen, Kept), Stop> {
+    /// What goes to the server for these meetings: which, and what was kept of it. Nothing is kept of what the user has just made and no
+    /// server has yet: the store gives such a change what is kept once it is made (`words_of`).
+    fn seen(&self, which: Which) -> Result<(EventSeen, Option<Kept>), Stop> {
         let of = self.of(which);
-        let kept = of.kept.clone().ok_or(Cannot::NotRead)?;
+        let kept = of.kept.clone();
+        if kept.is_none() && of.waits == Waits::Nothing {
+            return Err(Cannot::NotRead.into());
+        }
         let seen = EventSeen {
             id: of.event.id.clone(),
             occurrence: self.key.filter(|_| which != Which::All),
@@ -904,7 +908,7 @@ impl<M: Mailbox> Desk<M> {
         let change = NewItemChange {
             account,
             call: ItemCall::Event(call),
-            kept: Some(kept),
+            kept,
         };
         self.checked(change, heard, guests).await
     }
@@ -1038,7 +1042,7 @@ impl<M: Mailbox> Desk<M> {
         subject: &Subject,
         which: Which,
         plan: Plan,
-    ) -> Result<(EventWork, Kept), Stop> {
+    ) -> Result<(EventWork, Option<Kept>), Stop> {
         let (seen, kept) = subject.seen(which)?;
         let occurrence = seen.occurrence.filter(|_| which == Which::ThisAndLater);
         let Some(key) = occurrence else {
@@ -1058,8 +1062,10 @@ impl<M: Mailbox> Desk<M> {
             Plan::Answer(_) => return Err(Cannot::NotOffered.into()),
         };
         if let Some(agreed) = self.agreed_plan() {
-            return Ok((work, agreed));
+            return Ok((work, Some(agreed)));
         }
+        // Only a server can say where a series is cut.
+        let kept = kept.ok_or(Cannot::NotRead)?;
         let calendar = &subject.calendar;
         let client = self.client(calendar.account).ok_or(Cannot::Offline)?;
         let start = client.plan_cut(&calendar.remote, &kept, key, wish);
@@ -1075,7 +1081,7 @@ impl<M: Mailbox> Desk<M> {
                 }
                 .into())
             }
-            CutStart::Cut(cut) if cut.losses.is_empty() => Ok((work, cut.kept)),
+            CutStart::Cut(cut) if cut.losses.is_empty() => Ok((work, Some(cut.kept))),
             CutStart::Cut(cut) => {
                 let losses = Question::LaterLose(Box::new(cut.losses));
                 Err(asks(losses, Some(Terms::Plan(cut.kept))))
@@ -1095,9 +1101,9 @@ impl<M: Mailbox> Desk<M> {
         &self,
         subject: &Subject,
         seen: EventSeen,
-        kept: Kept,
+        kept: Option<Kept>,
         plan: Plan,
-    ) -> Result<(EventWork, Kept), Stop> {
+    ) -> Result<(EventWork, Option<Kept>), Stop> {
         match plan {
             Plan::Delete(note) => Ok((EventWork::Delete { seen, note }, kept)),
             Plan::Answer(reply) => Ok((EventWork::Answer { seen, reply }, kept)),
@@ -1109,10 +1115,12 @@ impl<M: Mailbox> Desk<M> {
                 {
                     files.seen_at = subject.key;
                 }
-                let loses = if subject.series.is_some() && seen.occurrence.is_none() {
-                    self.ask_of_all(&subject.calendar, &kept, &wish).await?
-                } else {
-                    Box::default()
+                // What no server has yet can lose nothing there. The engine looks once more before it asks for the change.
+                let loses = match &kept {
+                    Some(kept) if subject.series.is_some() && seen.occurrence.is_none() => {
+                        self.ask_of_all(&subject.calendar, kept, &wish).await?
+                    }
+                    _ => Box::default(),
                 };
                 Ok((EventWork::Change { seen, wish, loses }, kept))
             }
@@ -1341,9 +1349,11 @@ impl<M: Mailbox> Desk<M> {
             return Err(Cannot::NotNow(NotNow::ReadOnly).into());
         }
         let (seen, kept) = subject.seen(Which::All)?;
-        let kept = match self.agreed_plan() {
-            Some(agreed) => agreed,
-            None => self.planned(from, &kept, &to.remote, client, into).await?,
+        let kept = if let Some(agreed) = self.agreed_plan() {
+            agreed
+        } else {
+            let kept = kept.ok_or(Cannot::NotRead)?;
+            self.planned(from, &kept, &to.remote, client, into).await?
         };
         let event = &subject.of(Which::All).event;
         // Where the server moves it by itself nothing changes for the guests.

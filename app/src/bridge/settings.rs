@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(section_at(0), Some(0));
         assert_eq!(section_at(7), Some(7));
         assert_eq!(section_at(11), Some(11));
-        for outside in [-1, 11, i32::MAX, i32::MIN] {
+        for outside in [-1, 12, i32::MAX, i32::MIN] {
             assert_eq!(section_at(outside), None, "{outside}");
         }
     }

@@ -128,15 +128,13 @@ pub(crate) struct Upload<'a> {
     pub(crate) progress: &'a (dyn Fn(u64) + Send + Sync),
 }
 
-impl Upload<'_> {
-    /// The error an upload ends in: in doubt when the message may be there and must not be there
-    /// twice.
-    fn ends(&self, error: GmailError, in_doubt: bool) -> GmailError {
-        if in_doubt && self.repeat == Repeat::Never {
-            GmailError::unknown(error)
-        } else {
-            error
-        }
+/// The error an upload ends in: in doubt when the message may be there. Also one that may be repeated: whoever takes it for not done would
+/// take their own message for somebody else's.
+fn ends(error: GmailError, in_doubt: bool) -> GmailError {
+    if in_doubt && !matches!(error, GmailError::OutcomeUnknown(_)) {
+        GmailError::unknown(error)
+    } else {
+        error
     }
 }
 
@@ -163,7 +161,7 @@ impl<T: AccessTokens> GmailClient<T> {
             let session = self.begin(upload, size).await?;
             sessions += 1;
             match self.fill(upload, &mut message, &session, size).await? {
-                Ok(answer) => return answer.read(parse).map_err(|error| upload.ends(error, true)),
+                Ok(answer) => return answer.read(parse).map_err(|error| ends(error, true)),
                 Err(lost) if sessions >= MAX_SESSIONS => return Err(lost),
                 Err(_) => tracing::debug!("the upload's session is gone; beginning another"),
             }
@@ -236,19 +234,19 @@ impl<T: AccessTokens> GmailClient<T> {
                         let failed = unexpected(308, "a piece of the upload did not arrive");
                         self.wait(failed, retry)
                             .await
-                            .map_err(|error| upload.ends(error, in_doubt))?;
+                            .map_err(|error| ends(error, in_doubt))?;
                         retry += 1;
                         break;
                     }
                     Ok(Standing::Lost(lost)) if in_doubt && upload.repeat == Repeat::Never => {
-                        return Err(upload.ends(lost, true));
+                        return Err(ends(lost, true));
                     }
                     Ok(Standing::Lost(lost)) => return Ok(Err(lost)),
                     Err(failed) => failed,
                 };
                 self.wait(failed, retry)
                     .await
-                    .map_err(|error| upload.ends(error, in_doubt))?;
+                    .map_err(|error| ends(error, in_doubt))?;
                 retry += 1;
                 // How far did it get? The session knows, and asking changes nothing.
                 standing = self.standing(session, size).await;

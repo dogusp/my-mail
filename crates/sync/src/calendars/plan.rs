@@ -642,8 +642,12 @@ impl<W: Copy + Eq, C: Copy + Eq> Plan<W, C> {
             let at = known
                 .iter()
                 .position(|window| window.listed.window == listed.window);
+            let mut is_shown_again = false;
             let mut window = match at.map(|at| known.swap_remove(at)) {
-                Some(window) => Window { listed, ..window },
+                Some(window) => {
+                    is_shown_again = window.listed.is_hidden && !listed.is_hidden;
+                    Window { listed, ..window }
+                }
                 None => Window {
                     listed,
                     check: Check::default(),
@@ -659,6 +663,8 @@ impl<W: Copy + Eq, C: Copy + Eq> Plan<W, C> {
             let is_wanted = listed.is_main || listed.is_seen;
             window.check.asap |= is_wanted && listed.is_whole;
             window.check.asap |= listed.is_seen && !is_fresh;
+            // It was read now and then while it was hidden. Whoever shows it wants to see how it is now.
+            window.check.asap |= is_wanted && is_shown_again;
             window.check.asap |= listed.is_main && !is_restored;
             // One that comes back, as when an account's contacts are switched on again: nobody read it meanwhile.
             window.check.asap |= listed.is_main && at.is_none() && !is_fresh;

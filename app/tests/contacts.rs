@@ -296,7 +296,7 @@ fn allow_contacts(desk: &Desk, app: &mut App) {
     step(app, &[keysym::SHIFT, keysym::TAB], "action-allow");
     app.press(&[keysym::RETURN]);
     app.expect_each(&[
-        "sign-in finished with_account=true",
+        "kind=\"Permissions\"",
         &listed(5),
         "focus moved item=contactsList ",
     ]);

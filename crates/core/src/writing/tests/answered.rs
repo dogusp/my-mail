@@ -193,14 +193,14 @@ async fn what_undo_brought_back_stays() {
     let draft = waits(&mut bench).await;
     bench.send(WritingCommand::DeleteUnsent { draft });
     bench.outbox_is_empty().await;
-    bench.rename("draft_files", "size", "hidden");
+    bench.rename("draft_files", "size", "away");
     bench.send(WritingCommand::UndoDiscard {
         draft,
         compose: None,
     });
     let answered = answer(&mut bench, draft, OutboxTask::UndoDiscard).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    bench.rename("draft_files", "hidden", "size");
+    bench.rename("draft_files", "away", "size");
     assert_eq!(answered, Ok(()));
     bench.outbox(|state| *state == OutboxState::Offline).await;
     let row = bench.store.draft(draft).await.unwrap().unwrap();

@@ -67,7 +67,7 @@ T.Dialog {
     function takeFocus() {
         initialHold?.rest()
         if (initialFocusItem)
-            initialFocusItem.forceActiveFocus(openedFromKeyboard ? Qt.TabFocusReason : Qt.PopupFocusReason)
+            keeper.give(initialFocusItem, openedFromKeyboard ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }
 
     // Something of the panel has it already, the item it began with or one it was moved to.

@@ -828,6 +828,9 @@ async fn what_somebody_changed_or_added_stays() {
     assert!(left[0].contains("Swim with Ann"));
     let [events, people] = world.targets(import).await;
     assert_eq!((events.sums.removed, events.sums.changed), (2, 1));
+    // Three came in, so one stays: that is what the page says.
+    let result = super::super::hub::things_of(&events).result;
+    assert_eq!((result.there, result.removed, result.changed), (3, 2, 1));
     assert_eq!(people.sums.removed, 2);
     assert_eq!(said(&fake, "people"), Vec::<String>::new());
     world.stop().await;
@@ -1359,7 +1362,9 @@ async fn read_back(world: &World, account: AccountId, thing: Thing) -> Result<Ve
             }
             Portion::Contacts(own) => {
                 assert_eq!(own.unreadable, 0);
-                titles.extend(own.contacts.into_iter().map(|own| own.name));
+                // The group they came into is a card of its own at some servers.
+                let people = own.contacts.into_iter().filter(|own| !own.card.is_group());
+                titles.extend(people.map(|own| own.name));
             }
         }
     }

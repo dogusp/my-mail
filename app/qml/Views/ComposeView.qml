@@ -48,6 +48,16 @@ FocusScope {
         subject.forceActiveFocus(Qt.OtherFocusReason)
     }
 
+    // The keyboard is in one of the fields or in the text. A subject that is typed takes the question away with its first letter, and the
+    // others have to go into it too.
+    function isWriting(): bool {
+        for (let item = Window.window?.activeFocusItem ?? null; item && item !== view; item = item.parent) {
+            if (item === fields || item === textPart)
+                return true
+        }
+        return false
+    }
+
     // What is still in a field counts, and the core gets the text before it acts on it.
     function settle() {
         // A word that an input method still holds is written, too.
@@ -176,7 +186,7 @@ FocusScope {
                 view.focusSubject()
             else if (["files", "both", "file"].includes(view.draft.askKind))
                 notice.takeKeys(Qt.TabFocusReason)
-            else if (view.draft.askKind === "" && view.visible && notice.used)
+            else if (view.draft.askKind === "" && view.visible && notice.used && !view.isWriting())
                 textPart.focusText(Qt.OtherFocusReason)
             notice.used = view.draft.askKind !== "" && view.draft.askKind !== "people"
         }

@@ -253,6 +253,44 @@ async fn the_addresses_are_those_the_user_may_send_from() {
     assert_eq!(error.kind(), ErrorKind::ServiceUnavailable);
 }
 
+/// The list has nothing of a message but its headers.
+#[tokio::test]
+async fn the_list_says_what_is_signed_and_what_is_encrypted() {
+    use my_mail_model::MessageProtection::{Encrypted, Signed};
+
+    let gmail = FakeGmail::start().await;
+    let mailbox = mailbox(&gmail);
+    for (kind, protection) in [
+        (
+            "multipart/encrypted; protocol=\"application/pgp-encrypted\"",
+            Some(Encrypted),
+        ),
+        (
+            "Multipart/Signed; protocol=\"application/pgp-signature\"",
+            Some(Signed),
+        ),
+        (
+            "application/pkcs7-mime; smime-type=enveloped-data",
+            Some(Encrypted),
+        ),
+        (
+            "application/pkcs7-mime; smime-type=signed-data",
+            Some(Signed),
+        ),
+        ("multipart/mixed", None),
+        ("text/plain", None),
+        ("nonsense", None),
+    ] {
+        let raw = format!(
+            "From: bob@example.com\r\nSubject: Hello\r\nMIME-Version: 1.0\r\nContent-Type: {kind}; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nWords\r\n--b--\r\n"
+        );
+        let id = gmail.deliver(raw.as_bytes(), &["INBOX"]);
+        let placed = mailbox.message(&server(&id)).await.unwrap().unwrap();
+        assert_eq!(placed.message.protection, protection, "{kind}");
+    }
+}
+
 #[tokio::test]
 async fn one_message_is_read_as_it_is() {
     let gmail = FakeGmail::start().await;

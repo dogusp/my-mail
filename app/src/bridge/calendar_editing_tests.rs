@@ -592,7 +592,8 @@ fn the_menu_has_what_can_be_done() {
     let lunch = usize::try_from(run.piece("Lunch")).ok();
     let lines = run.logic.menu(lunch);
     assert_eq!(ids(&lines), ["edit", "rename", "move", "delete"]);
-    assert!(lines[2].destructive);
+    let destructive: Vec<bool> = lines.iter().map(|line| line.destructive).collect();
+    assert_eq!(destructive, [false, false, false, true]);
     let point = CalendarCommand::Point(Pointed::Event {
         key: key(2),
         day: day(17),

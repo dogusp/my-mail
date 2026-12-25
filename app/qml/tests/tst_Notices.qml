@@ -188,12 +188,13 @@ TestCase {
         h.notices.repliesText = "Automatic replies are on in Work and Personal."
         h.notices.repliesAction = "Show"
         keyClick(Qt.Key_Tab)
-        const link = find(h.bars, "noticeLink")
+        const bar = find(h.bars, "repliesBar")
+        const link = find(bar, "noticeLink")
         verify(link.activeFocus)
         compare(link.Accessible.role, Accessible.Link)
         keyClick(Qt.Key_Return)
         keyClick(Qt.Key_Tab)
-        verify(find(h.bars, "noticeBoxed").activeFocus)
+        verify(find(bar, "noticeBoxed").activeFocus)
         keyClick(Qt.Key_Space)
         compare(h.notices.calls, ["showReplies", "actOnReplies"])
         compare(h.pageSpy.count, 2)

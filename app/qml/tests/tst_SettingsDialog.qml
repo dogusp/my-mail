@@ -569,16 +569,16 @@ TestCase {
         compare(title.text, "Appearance")
         verify(!h.dialog.accountsPage, "a section without its object has no page")
         keyClick(Qt.Key_End)
-        compare(h.settings.section, 10)
+        compare(h.settings.section, 11)
         keyClick(Qt.Key_Down)
-        compare(h.settings.section, 10, "the last stays the last")
+        compare(h.settings.section, 11, "the last stays the last")
         keyClick(Qt.Key_Up)
-        compare(h.settings.section, 9)
+        compare(h.settings.section, 10)
         keyClick(Qt.Key_Home)
         compare(h.settings.section, 0)
         keyClick(Qt.Key_Up)
         compare(h.settings.section, 0)
-        compare(h.settings.calls, ["showSection 1", "showSection 8", "showSection 7", "showSection 0"])
+        compare(h.settings.calls, ["showSection 1", "showSection 11", "showSection 10", "showSection 0"])
         verify(h.dialog.navigation.activeFocus, "the navigation keeps the focus")
     }
 
@@ -586,10 +586,10 @@ TestCase {
         const h = make()
         openFromKeyboard(h)
         const list = h.dialog.navigation.contentItem
-        const item = list.itemAtIndex(4)
+        const item = list.itemAtIndex(5)
         compare(item.modelData, "Writing")
         mouseClick(item)
-        compare(h.settings.section, 4)
+        compare(h.settings.section, 5)
         verify(h.dialog.navigation.activeFocus)
         verify(!h.dialog.navigation.visualFocus)
     }

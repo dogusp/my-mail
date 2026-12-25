@@ -2831,6 +2831,10 @@ impl<M: Mailbox> Hub<M> {
         }
         window.touched = true;
         self.stop_file(id, file);
+        if let Some(parcel) = self.parcels.get_mut(&id) {
+            // Without it, the draft may be one that its server takes.
+            parcel.may_be_taken_now();
+        }
         self.reload(id).await;
         self.attachments_from_store(compose);
         self.mention(compose);

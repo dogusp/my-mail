@@ -370,7 +370,7 @@ fn a_meeting_begins_and_ends_with_its_people() {
     );
     let ended = changed(&held, &alone);
     let of = |who| ("No longer invited: Q1 planning".to_owned(), vec![who]);
-    assert_eq!(sent(&ended), [of(JONAS), of(LENA), of(SAM)]);
+    assert_eq!(sent(&ended), [of(LENA), of(JONAS), of(SAM)]);
     assert!(ended.mails.iter().all(|mail| mail.method == Method::Cancel));
     assert!(ended.mails[2].text.contains("When: Thursday 24 December"));
     // Neither before nor after: nobody holds it.

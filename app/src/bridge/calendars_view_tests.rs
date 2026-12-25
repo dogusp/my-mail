@@ -462,7 +462,10 @@ fn a_calendar_s_row_is_shown_whatever_is_folded_away() {
     // One that isn't listed yet is shown when it is, once.
     run.view.go_to(id(6));
     assert_eq!(run.view.take_effects(), []);
-    let new = one(6, run.work, "Paul Novak");
+    let new = ListedCalendar {
+        is_opened: true,
+        ..one(6, run.work, "Paul Novak")
+    };
     run.listed.insert(4, new);
     run.list();
     assert_eq!(run.view.take_effects(), [Effect::Reveal(5)]);

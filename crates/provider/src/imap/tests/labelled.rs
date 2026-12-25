@@ -1351,7 +1351,7 @@ async fn a_search_finds_each_mail_once() {
 
 fn listed(name: &str, role: Option<Role>) -> ServerFolder {
     ServerFolder {
-        name: MailboxName::from_address(name).unwrap(),
+        name: MailboxName::new(name).unwrap(),
         delimiter: Some('/'),
         role,
         selectable: true,

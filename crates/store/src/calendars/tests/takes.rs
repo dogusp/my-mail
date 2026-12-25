@@ -311,6 +311,24 @@ async fn nothing_is_sent_for_another_time_than_the_one_that_was_answered() {
     );
 }
 
+/// Another answer, given while the first is on its way, was given knowing all there is.
+#[tokio::test]
+async fn an_answer_behind_one_that_is_on_its_way_asks_nothing() {
+    let mut bench = Bench::new().await;
+    let name = bench.has_it().await;
+    let answer = bench
+        .takes(Some(&name), "one", Some(Answer::Accepted), None)
+        .await;
+    bench.asks(answer).await;
+    let later = bench
+        .takes(Some(&name), "two", Some(Answer::Declined), None)
+        .await;
+    bench.answers(answer, done(Told::ByMail)).await;
+    let there = bench.store().waiting_items().await.unwrap();
+    assert!(there.iter().all(|one| one.state != ItemState::Question));
+    bench.asks(later).await;
+}
+
 #[tokio::test]
 async fn a_calendar_that_refuses_it_for_good_keeps_nobody_waiting() {
     let mut bench = Bench::new().await;

@@ -16,7 +16,7 @@ QtObject {
     property bool canBePrivate: true
     property string keptText: sends ? "Kept on this computer until you send it" : ""
     property bool waits: false
-    property bool attaches: true
+    property bool attaches: !ownPart
     property bool ownPart: false
     property string startsAt: "title"
     property var calendars: [{ text: "Work · Calendar", shape: "square", colour: "blue", chosen: true },

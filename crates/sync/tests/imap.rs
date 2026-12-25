@@ -450,7 +450,17 @@ async fn what_waits_goes_on_when_folders_turn_into_labels() {
 
     bench.fake.state().folders.insert(SPAM.to_owned(), hidden);
     bench.start().await;
-    assert_eq!(bench.until_nothing_waits().await, 1);
+    // A try before that is one that failed.
+    let began = Instant::now();
+    loop {
+        let folders = bench.store.folders(bench.account).await.unwrap();
+        if folders.iter().all(|one| one.name.as_str() != "Travel") {
+            break;
+        }
+        assert!(began.elapsed() < PATIENCE, "it is still a folder");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Its mail is found under All mail before any of the tries, which are minutes apart, and each once.
     let labels: &[&str] = &["Travel"];
     bench
         .until_only(&[
@@ -460,6 +470,7 @@ async fn what_waits_goes_on_when_folders_turn_into_labels() {
             (FolderRole::Archive, 4, labels),
         ])
         .await;
+    assert_eq!(bench.until_nothing_waits().await, 1);
     let is_read = |number: u64| {
         bench.fake.folder(ALL_MAIL, |all| {
             let uid = all.uid_at_gmail(number).unwrap();

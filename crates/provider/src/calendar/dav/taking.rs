@@ -280,7 +280,7 @@ impl<'a> Taking<'a> {
         if there == Some(&series) {
             return Ok(Judged::Nothing);
         }
-        let mut file = series.to_calendar();
+        let mut file = series.to_calendar().without_method();
         if is_by_mail {
             file.answer_the_organizer_by_mail();
         }

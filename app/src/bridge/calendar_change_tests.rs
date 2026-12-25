@@ -2397,7 +2397,7 @@ fn what_cannot_come_along_into_the_whole_series_is_asked_about() {
     let (request, act, now) = run.asked();
     assert_eq!((act, now), (go_on, all));
 
-    // One more came meanwhile: it is asked again, and the way back does nothing.
+    // One more came meanwhile: it is asked again, and the way back changes nothing. The window stays.
     run.asks(request, Question::GoesWith { others: 2 });
     let face = run.face();
     assert!(
@@ -2406,7 +2406,10 @@ fn what_cannot_come_along_into_the_whole_series_is_asked_about() {
     );
     assert_eq!(face.focused, "back");
     run.logic.back();
-    assert_eq!((run.effects(), run.face()), (Vec::new(), Face::default()));
+    assert_eq!(
+        (run.effects(), run.face()),
+        (vec![Effect::WindowStays(WINDOW)], Face::default())
+    );
 }
 
 /// While "Got it" is open another change is made that needs this one. It was named nowhere, so it doesn't go either.

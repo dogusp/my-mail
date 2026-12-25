@@ -336,6 +336,30 @@ async fn a_session_lost_after_its_last_piece_leaves_it_open() {
     assert_eq!(gmail.drafts().len(), 2);
 }
 
+/// The draft holds the new message, and nobody said so: that is not the same as not done.
+#[tokio::test]
+async fn an_update_nobody_answers_for_is_open() {
+    let (gmail, client) = mailbox().await;
+    let draft = client
+        .create_draft(letter("1"), None, &quiet)
+        .await
+        .unwrap();
+    gmail.fail("PUT upload/gmail/v1/sessions", 1, Fault::LostAnswer);
+    gmail.fail(
+        "PUT upload/gmail/v1/sessions",
+        9,
+        Fault::status(503, "backendError"),
+    );
+    let error = client
+        .update_draft(&draft, letter("2"), &quiet)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::OutcomeUnknown);
+    let there = client.draft(&draft.id).await.unwrap().unwrap();
+    assert_ne!(there.message_id, draft.message_id);
+    assert_eq!(gmail.message(&there.message_id).unwrap().raw, letter("2"));
+}
+
 #[tokio::test]
 async fn sessions_that_are_always_lost_end() {
     let (gmail, client) = mailbox().await;

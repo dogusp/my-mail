@@ -822,7 +822,10 @@ impl<M: Mailbox> Hub<M> {
 
     pub(super) fn keys_were_changed(&mut self, what: KeysChange, is_done: bool) {
         self.ask_all_again();
-        self.keys_changed();
+        // A passphrase that was not the right one opened nothing: what waits for the key goes on waiting.
+        if is_done || matches!(what, KeysChange::Always(_)) {
+            self.keys_changed();
+        }
         let is_open =
             is_done && matches!(what, KeysChange::Unlock(_) | KeysChange::UnlockToSend(_));
         if is_open {

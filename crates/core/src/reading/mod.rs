@@ -60,7 +60,7 @@ pub use view::{
 
 pub(crate) use calendars::Calendars;
 pub(crate) use from_file::{FileMail, FromFiles};
-pub(crate) use load::{Locks, attached_file, protected_by};
+pub(crate) use load::{Locks, attached_file, is_named_closed, protected_by};
 pub(crate) use mailed::given_at;
 pub(crate) use meeting::by_mail::times_of;
 pub(crate) use plain::read as plain_text_body;

@@ -607,10 +607,10 @@ async fn the_subject_goes_with_the_switch() {
     bench.send(WritingCommand::RemoveQuote { compose });
     let is_there = async || {
         let drafts = bench.graph.drafts();
-        drafts.len() == 1 && drafts[0].raw.is_none()
+        // An answer is made with the subject of what it answers, and gets its own after that.
+        drafts.len() == 1 && drafts[0].raw.is_none() && drafts[0].subject == "Re: Encrypted message"
     };
     bench.until("it is saved there", is_there).await;
-    assert_eq!(bench.graph.drafts()[0].subject, "Re: Encrypted message");
 
     protect(&bench, compose, MailProtection::Encrypted);
     bench.state(compose, is_about(&real)).await;

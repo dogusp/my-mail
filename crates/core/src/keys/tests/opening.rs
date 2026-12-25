@@ -44,10 +44,11 @@ fn crlf(text: &str) -> String {
 }
 
 fn multipart(kind: &str, boundary: &str, parts: &[&str]) -> String {
-    let parts: String = parts
+    let parts: Vec<_> = parts
         .iter()
         .map(|part| format!("--{boundary}\n{part}\n"))
         .collect();
+    let parts = parts.concat();
     format!("Content-Type: multipart/{kind}; boundary={boundary}\n\n{parts}--{boundary}--\n")
 }
 
@@ -422,7 +423,7 @@ async fn a_message_that_hides_for_whom_it_is_asks_for_the_key_once() {
     let Notice::WhichKey { choices, tried } = notice(&opened) else {
         panic!("{:?}", opened.view.notice);
     };
-    assert!(tried.is_empty());
+    assert_eq!(tried.as_slice(), []);
     // That of the account comes first.
     let keys: Vec<_> = choices.iter().map(|choice| choice.key).collect();
     assert_eq!(keys, [desk.me, other]);
@@ -498,7 +499,7 @@ async fn an_encrypted_part_stands_in_a_frame() {
         .collect();
     assert_eq!(said, [(INSIDE, false), (INSIDE, true)]);
     // The closed forms aren't files beside them.
-    assert!(opened.body.as_ref().unwrap().attachments.is_empty());
+    assert_eq!(opened.body.as_ref().unwrap().attachments.as_slice(), []);
 }
 
 /// Signed as a whole, with one part in it that is encrypted: both are said, and the lock is not that of a whole message.

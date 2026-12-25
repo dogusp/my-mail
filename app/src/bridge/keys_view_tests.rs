@@ -909,10 +909,10 @@ fn a_key_is_the_accounts_however_the_address_is_written() {
         ("alex@munchen.example", 2),
     ] {
         let mut desk = Desk::with_key();
+        let mut key = own(2, &desk.club);
         desk.club.address = "Alex@m\u{fc}nchen.example".to_owned();
         let club = desk.club.clone();
         desk.hear(&Event::Accounts(vec![club]));
-        let mut key = own(2, &desk.club);
         key.accounts = Vec::new();
         key.facts = Some(facts(address));
         desk.page.keys = vec![key];

@@ -96,7 +96,8 @@ FocusScope {
             horizontalAlignment: Text.AlignLeft
             textStyle: Label.Md
             tone: Label.Muted
-            text: pane.agenda.dateText
+            // Under a bar the title is hidden, and what was found by a search has no day.
+            text: pane.barred ? "" : pane.agenda.dateText
             elide: Text.ElideRight
         }
     }

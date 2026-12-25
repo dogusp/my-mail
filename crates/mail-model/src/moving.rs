@@ -61,7 +61,9 @@ impl MoveCall {
     #[must_use]
     pub fn told_by(&self, choice: TellingChoice, is_always: [bool; 2]) -> Self {
         let is_chosen = |telling| matches!(telling, Telling::Chosen(_));
-        let is_new = is_chosen(self.telling) && is_chosen(self.telling_here());
+        // One that is left to its server is no question, so it does not count.
+        let is_settled = |telling| is_chosen(telling) || telling == Telling::ByServerOnly;
+        let is_new = is_settled(self.telling) && is_settled(self.telling_here());
         let said = |telling, is_always| {
             let stays = match choice {
                 TellingChoice::Nobody => is_always,

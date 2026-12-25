@@ -370,6 +370,16 @@ impl<M: Mailbox> Reader<M> {
         let source = if is_protected || protected(&body).is_some() {
             // Without it nobody could say what of it is protected, so it is not shown as if nothing were.
             self.fetch_source(&now).await?
+        } else if body
+            .attachments
+            .iter()
+            .any(|file| is_named_closed(&file.name))
+        {
+            // It may only be called so.
+            match self.fetch_source(&now).await? {
+                Source::TooLarge => Source::None,
+                source => source,
+            }
         } else {
             Source::None
         };
@@ -1007,6 +1017,12 @@ pub(crate) fn protected_by<'a>(
     } else {
         None
     }
+}
+
+/// Whether a file is called what every program calls the closed part of a message encrypted with `OpenPGP`. Exchange gives it without
+/// saying what it is. Anybody can call a file so: only the whole message says for certain.
+pub(crate) fn is_named_closed(name: &str) -> bool {
+    name.eq_ignore_ascii_case("encrypted.asc")
 }
 
 const SIGNED_SMIME: &str = "application/pkcs7-signature";

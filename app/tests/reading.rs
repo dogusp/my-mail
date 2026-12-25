@@ -260,7 +260,7 @@ fn text_pictures_links_and_a_conversation() {
     let shown = read(&mut app, PLAIN, "text");
     assert!(shown.contains("state=\"conversation\"") || shown.contains("state=\"message\""));
     desk.visits.lock().unwrap().push(Visit::Stay);
-    tab_to(&mut app, &["senderRow", "textLink"]);
+    tab_to(&mut app, &["senderRow", "senderDetailsArrow", "textLink"]);
     app.press(&[keysym::RETURN]);
     desk.wait_until("the link is opened", |desk| {
         desk.opened()
@@ -280,7 +280,10 @@ fn text_pictures_links_and_a_conversation() {
     let shown = read(&mut app, SHOP, "html");
     assert!(shown.contains("pictures_blocked=true"), "{shown}");
     assert_eq!(shop.requests(), Vec::<String>::new(), "nobody was asked");
-    tab_to(&mut app, &["senderRow", "picturesOnce"]);
+    tab_to(
+        &mut app,
+        &["senderRow", "senderDetailsArrow", "picturesOnce"],
+    );
     app.press(&[keysym::SPACE]);
     app.expect("pictures_blocked=false");
     desk.wait_until("the picture was fetched", |_| {
@@ -293,7 +296,15 @@ fn text_pictures_links_and_a_conversation() {
     assert_eq!(shop.requests().len(), 1, "blocked again");
 
     // Always from this sender: no more bar, for any message of theirs.
-    tab_to(&mut app, &["senderRow", "picturesOnce", "picturesAlways"]);
+    tab_to(
+        &mut app,
+        &[
+            "senderRow",
+            "senderDetailsArrow",
+            "picturesOnce",
+            "picturesAlways",
+        ],
+    );
     app.press(&[keysym::SPACE]);
     app.expect("pictures_blocked=false");
     back_to_the_list(&mut app);
@@ -307,7 +318,10 @@ fn text_pictures_links_and_a_conversation() {
         shown.contains("state=\"conversation\"") && shown.contains("messages=3 open=1"),
         "{shown}"
     );
-    tab_to(&mut app, &["senderRow", "foldedMessage"]);
+    tab_to(
+        &mut app,
+        &["senderRow", "senderDetailsArrow", "foldedMessage"],
+    );
     app.press(&[keysym::RETURN]);
     app.expect("messages=3 open=2");
     app.quit();
@@ -321,7 +335,10 @@ fn files_are_opened_and_saved_and_an_invitation_answered() {
     let mut app = start(&desk);
     read(&mut app, FILES, "text");
     app.expect("files=\"ready,program\"");
-    tab_to(&mut app, &["senderRow", "attachmentCard"]);
+    tab_to(
+        &mut app,
+        &["senderRow", "senderDetailsArrow", "attachmentCard"],
+    );
     app.press(&[keysym::RETURN]);
     desk.wait_until("the file is given to the portal", |desk| {
         *desk.files.lock().unwrap() == [b"The plan"]
@@ -363,7 +380,10 @@ fn files_are_opened_and_saved_and_an_invitation_answered() {
 
     // The invitation: accepted, taken back, and accepted for good.
     read(&mut app, MEETING, "text");
-    tab_to(&mut app, &["senderRow", "acceptButton"]);
+    tab_to(
+        &mut app,
+        &["senderRow", "senderDetailsArrow", "acceptButton"],
+    );
     app.press(&[keysym::SPACE]);
     app.expect("answer=\"accepted\"");
     app.expect("toast shown");
@@ -372,7 +392,10 @@ fn files_are_opened_and_saved_and_an_invitation_answered() {
     assert_eq!(desk.graph.mailbox().asked("/events/e/accept"), 0);
     app.press(&[keysym::ESCAPE]);
     app.focus("messageList");
-    tab_to(&mut app, &["senderRow", "acceptButton"]);
+    tab_to(
+        &mut app,
+        &["senderRow", "senderDetailsArrow", "acceptButton"],
+    );
     app.press(&[keysym::SPACE]);
     app.expect("answer=\"accepted\"");
     // Quitting sends it.
@@ -389,6 +412,7 @@ fn another_time_is_proposed_with_the_keyboard() {
     read(&mut app, MEETING, "text");
     let to_the_button = [
         "senderRow",
+        "senderDetailsArrow",
         "acceptButton",
         "maybeButton",
         "declineButton",
@@ -469,7 +493,7 @@ fn without_a_connection_and_without_the_account() {
     app.expect(&format!("message selected row={}", ROWS - 2));
     opens(&mut app, "error");
     desk.graph.mailbox().heal();
-    tab_to(&mut app, &["senderRow", "bodyRetry"]);
+    tab_to(&mut app, &["senderRow", "senderDetailsArrow", "bodyRetry"]);
     app.press(&[keysym::SPACE]);
     shows(&mut app, "text");
     back_to_the_list(&mut app);
@@ -576,8 +600,8 @@ fn too_many_pictures_are_said_and_make_way_for_each_other() {
     assert_eq!(shown.len(), 3, "{shown:?}");
     let last = shown.iter().position(|one| one == "askable").unwrap();
     // Each page is a stop of its own, which has no name.
-    let mut stops = ["senderRow", ""].repeat(last);
-    stops.extend(["senderRow", "picturesOnce"]);
+    let mut stops = ["senderRow", "senderDetailsArrow", ""].repeat(last);
+    stops.extend(["senderRow", "senderDetailsArrow", "picturesOnce"]);
     tab_to(&mut app, &stops);
     app.press(&[keysym::SPACE]);
     // It has it now, and one that made way says so.

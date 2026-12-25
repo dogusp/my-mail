@@ -64,7 +64,7 @@ TestCase {
 
     function make(): var {
         const h = createTemporaryObject(harness, testCase)
-        waitForRendering(h)
+        waitForPolish(h)
         return h
     }
 
@@ -74,7 +74,7 @@ TestCase {
         h.start.forceActiveFocus(keyboard ? Qt.TabFocusReason : Qt.MouseFocusReason)
         h.keys.show(step)
         tryVerify(() => h.dialog.opened)
-        waitForRendering(h)
+        waitForPolish(h)
         return h
     }
 
@@ -200,7 +200,7 @@ TestCase {
         verify(!buttons[2].enabled)
         const box = findChild(h.page, "encryptionDetailsBox")
         verify(!box.visible)
-        waitForRendering(h)
+        waitForPolish(h)
         click(findChild(h.page, "encryptionDetails"))
         verify(box.visible)
         box.copyRequested()
@@ -373,7 +373,7 @@ TestCase {
         compare(actions[1].Accessible.name, "Save again…, Backup")
         click(actions[0])
         compare(last(h), "press made")
-        waitForRendering(h)
+        waitForPolish(h)
         const lines = visibleAll(h.dialog.contentItem, "keyLine")
         compare(lines.length, 2)
         compare(lines[0].Accessible.name, "Line 1 of 2: 7, C, 4, 1.")
@@ -560,7 +560,7 @@ TestCase {
         const h = at("passphrase", false)
         type(part(h, "keyPassphrase"), "otter lamp quarry")
         h.keys.show("backup")
-        waitForRendering(h)
+        waitForPolish(h)
         compare(part(h, "keyPassphrase").text, "")
     }
 
@@ -650,12 +650,12 @@ TestCase {
         compare(look.text, "Look again")
         h.search.result = "Found a key for Paul Novak at example.com"
         h.search.found = true
-        waitForRendering(content)
+        waitForPolish(content)
         click(findChild(content, "findChoose"))
         compare(h.search.calls[2], "chooseFile")
         h.search.fileProblem = "This file has no key in it."
         verify(findChild(content, "findFileProblem").visible)
-        waitForRendering(content)
+        waitForPolish(content)
         click(findChild(content, "findUse"))
         tryVerify(() => !h.finder.visible)
         compare(h.search.calls.slice(3), ["useFound", "close"])
@@ -681,11 +681,11 @@ TestCase {
         const h = at(data.step, false)
         if (!data.wide) {
             h.dialog.parent = narrow
-            waitForRendering(h)
+            waitForPolish(h)
         }
         if (data.step === "manage") {
             h.keys.press("made")
-            waitForRendering(h)
+            waitForPolish(h)
         }
         const content = h.dialog.contentItem
         const check = (item) => {

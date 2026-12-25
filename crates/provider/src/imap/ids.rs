@@ -60,11 +60,31 @@ impl MessageAt {
 pub(super) struct Mark {
     validity: UidValidity,
     first: Uid,
+    /// What came before it counts too, when the server's search finds it.
+    is_only_looked_from: bool,
 }
 
 impl Mark {
     pub(super) const fn new(validity: UidValidity, first: Uid) -> Self {
-        Self { validity, first }
+        Self {
+            validity,
+            first,
+            is_only_looked_from: false,
+        }
+    }
+
+    /// From here on every message is looked at one by one, as a server's search can be behind. An older one is found by the search.
+    pub(super) const fn looked_from(validity: UidValidity, first: Uid) -> Self {
+        Self {
+            is_only_looked_from: true,
+            ..Self::new(validity, first)
+        }
+    }
+
+    /// The first number that counts at all, if the folder is still numbered as it was then.
+    pub(super) fn bound_in(self, validity: UidValidity) -> Option<Uid> {
+        self.in_numbering(validity)
+            .filter(|_| !self.is_only_looked_from)
     }
 
     /// The number, if the folder is still numbered as it was then.

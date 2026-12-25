@@ -321,6 +321,8 @@ async fn calendars_and_contacts_are_files_beside_the_mail() {
         ("", false, true),
     ];
     assert_eq!(seen, usual);
+    // What was told of the mail meanwhile is told again.
+    bench.send(ExportCommand::Query);
     bench
         .what(|what| what.sum.is_some_and(|sum| sum.messages == 4))
         .await;

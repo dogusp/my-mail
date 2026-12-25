@@ -59,10 +59,12 @@ pub(crate) fn waiting_steps(db: Db<'_>, account: &str) -> Result<u32, StoreError
     )
 }
 
-/// How many stars of an account are only on this computer.
+/// How many stars of an account are only on this computer. Those in an address book that is gone count no more: its contacts are not
+/// seen, and are deleted a few at a time.
 pub(crate) fn stars_here(db: Db<'_>, account: &str) -> Result<u32, StoreError> {
     db.count(
-        "SELECT count(*) FROM contacts WHERE is_star_here = 1 AND missed_since IS NULL AND account_id = ?1",
+        "SELECT count(*) FROM contacts AS c WHERE is_star_here = 1 AND missed_since IS NULL AND account_id = ?1 \
+           AND EXISTS (SELECT 1 FROM contact_places AS p WHERE p.id = c.place_id AND p.gone_since IS NULL)",
         [account],
     )
 }

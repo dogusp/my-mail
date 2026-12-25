@@ -329,11 +329,9 @@ async fn parts_say_what_the_whole_says() {
     let mut files = Vec::new();
     for (uid, raw) in (1..).zip(&kinds) {
         let one = id(&inbox, uid);
-        assert_eq!(
-            body(&mailbox, &one).await.content,
-            as_a_whole(raw).content,
-            "{uid}"
-        );
+        let (by_parts, whole) = (body(&mailbox, &one).await, as_a_whole(raw));
+        assert_eq!(by_parts.content, whole.content, "{uid}");
+        assert_eq!(by_parts.is_protected, whole.is_protected, "{uid}");
         files.push(mailbox.attachments(&one).await.unwrap());
     }
     // Where the server's words make no sense, the whole message is read: the same files, and their real sizes.

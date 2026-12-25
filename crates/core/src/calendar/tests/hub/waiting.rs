@@ -36,6 +36,11 @@ impl Bench {
     }
 
     async fn stopped(&mut self) -> WaitingChange {
+        for event in std::mem::take(&mut self.before) {
+            if let CalendarEvent::Stopped(change) = event {
+                return *change;
+            }
+        }
         // A server that refuses is asked a few times, with some time between them.
         for _ in 0..200 {
             while let Ok(event) =
@@ -599,7 +604,10 @@ async fn a_yes_to_one_server_is_none_to_an_account_that_is_always_silent() {
             bench.send(CalendarCommand::Refresh);
         }
         assert_eq!(bench.store.waiting_items().await.unwrap(), []);
-        assert_eq!(bench.sent().await, [], "my-mail writes to nobody");
+        // This server knows the user by another address, so my-mail writes in its place; the silent account writes to nobody.
+        let other = bench.account(1 - silent);
+        let sent = bench.sent().await;
+        assert!(sent.iter().all(|(from, ..)| *from == other), "{sent:?}");
         assert_eq!(first.names("work"), [] as [String; 0]);
         assert_eq!(second.names("work").len(), 1);
         bench.stop().await;

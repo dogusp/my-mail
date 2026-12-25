@@ -547,8 +547,8 @@ impl Courier {
                             .draft_copy_there(copy.id, seen(&found), DraftBefore::Stays);
                     there.await?;
                 }
-                // It was there, so another device took it away.
-                OwnLook::Nothing if was_taken(copy) && self.is_over(copy) => {
+                // It was there, so another device took it away, or made something else of it under the same name.
+                OwnLook::Nothing | OwnLook::Unsure if was_taken(copy) && self.is_over(copy) => {
                     let gone = self.store.draft_copies_gone(self.draft, vec![copy.id]);
                     gone.await?;
                 }
@@ -1102,6 +1102,11 @@ impl Courier {
                             Some(found)
                         }
                         OwnLook::Nothing if was_taken(copy) => {
+                            was_gone = true;
+                            continue;
+                        }
+                        // Something else has its name by now.
+                        OwnLook::Unsure if was_taken(copy) && (is_last || self.is_over(copy)) => {
                             was_gone = true;
                             continue;
                         }

@@ -85,14 +85,14 @@ impl Hand {
 
 #[tokio::test]
 async fn where_the_server_keeps_none_ours_is_put_there_with_bcc_and_read() {
-    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
-    let compose = hand.bench.written(WORDS).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
+    let compose = hand.bench.typed().await;
     hand.bench.send(WritingCommand::AddRecipients {
         compose,
         field: Field::Bcc,
         text: "Paul <paul@example.org>".to_owned(),
     });
-    let draft = hand.bench.sends(compose).await;
+    let draft = hand.bench.sends_typed(compose, WORDS).await;
     hand.sent(draft).await;
     hand.is_filed(draft).await;
     let copies = hand.copies();
@@ -128,7 +128,7 @@ async fn where_the_server_keeps_none_ours_is_put_there_with_bcc_and_read() {
 #[tokio::test]
 async fn where_the_server_keeps_one_ours_is_not_put_there() {
     for keeps in [Keeps::AtOnce, Keeps::After(Duration::from_millis(100))] {
-        let mut hand = Hand::at(keeps, |config| {
+        let mut hand = Hand::unsaved_at(keeps, |config| {
             config.copy_pauses = [Duration::from_secs(1), Duration::from_secs(5)];
         })
         .await;
@@ -144,7 +144,7 @@ async fn where_the_server_keeps_one_ours_is_not_put_there() {
 /// The server's own comes when ours is there already: ours goes, and the next mail waits longer.
 #[tokio::test]
 async fn a_copy_of_the_server_that_comes_late_takes_the_place_of_ours() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.copy_late = [Duration::from_secs(1), Duration::from_secs(4)];
     })
     .await;
@@ -164,7 +164,7 @@ async fn a_copy_of_the_server_that_comes_late_takes_the_place_of_ours() {
 /// The user does not want one of ours there.
 #[tokio::test]
 async fn none_is_put_there_against_the_user_s_wish() {
-    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
     let account = hand.bench.account();
     let chosen = hand
         .bench
@@ -183,7 +183,7 @@ async fn none_is_put_there_against_the_user_s_wish() {
 #[tokio::test]
 async fn an_upload_without_an_answer_is_not_made_twice() {
     for fate in [Fate::Lost, Fate::NotDone, Fate::Late] {
-        let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+        let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
         hand.office.goes_wrong(Spot::Copy, fate);
         let draft = hand.sends(WORDS).await;
         hand.sent(draft).await;
@@ -197,7 +197,7 @@ async fn an_upload_without_an_answer_is_not_made_twice() {
 #[tokio::test]
 async fn after_a_crash_the_copy_goes_on() {
     for is_after in [false, true] {
-        let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+        let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
         let gate = hand.office.hold(Spot::Copy, 0, is_after);
         let draft = hand.sends(WORDS).await;
         gate.reached().await;
@@ -223,7 +223,7 @@ async fn after_a_crash_the_copy_goes_on() {
 /// my-mail ends right after the upload, and the server's search does not know yet what came: it is found among the newest.
 #[tokio::test]
 async fn a_search_that_lags_makes_no_second_copy() {
-    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
     let gate = hand.office.hold(Spot::Copy, 0, true);
     let draft = hand.sends(WORDS).await;
     gate.reached().await;
@@ -247,7 +247,7 @@ async fn a_search_that_lags_makes_no_second_copy() {
 /// my-mail ends without waiting for it, and what was sent is not in the outbox meanwhile.
 #[tokio::test]
 async fn ending_does_not_wait_for_a_copy() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.copy_pauses = [LONG; 2];
         config.quit_patience = LONG;
     })
@@ -267,7 +267,7 @@ async fn ending_does_not_wait_for_a_copy() {
 /// Nor for an upload that has begun and gets no answer.
 #[tokio::test]
 async fn ending_does_not_wait_for_an_upload() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| config.quit_patience = LONG).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| config.quit_patience = LONG).await;
     let gate = hand.office.hold(Spot::Copy, 0, true);
     let draft = hand.sends(WORDS).await;
     gate.reached().await;
@@ -288,7 +288,7 @@ async fn ending_does_not_wait_for_an_upload() {
 /// Offline it waits, for as long as it takes.
 #[tokio::test]
 async fn without_a_connection_the_copy_waits() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.copy_pauses = [MOMENT; 2];
     })
     .await;
@@ -306,7 +306,7 @@ async fn without_a_connection_the_copy_waits() {
 /// A mailbox that is full takes none, and the user hears that the only copy is here. With room again it goes there.
 #[tokio::test]
 async fn a_copy_the_server_does_not_take_is_said_and_can_be_tried_again() {
-    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
     hand.append_goes_wrong("NO [OVERQUOTA] full");
     let draft = hand.sends(WORDS).await;
     hand.sent(draft).await;
@@ -338,7 +338,7 @@ async fn a_copy_the_server_does_not_take_is_said_and_can_be_tried_again() {
 /// Refused for another reason it is tried some times, and then said. The user can let it go.
 #[tokio::test]
 async fn a_copy_that_is_refused_again_and_again_can_be_deleted() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.pauses = [Duration::from_millis(5); 4];
         config.undo_discard = Duration::from_millis(50);
     })
@@ -361,7 +361,7 @@ async fn a_copy_that_is_refused_again_and_again_can_be_deleted() {
 /// Sent cannot even be looked into. That ends too: the user hears that the copy is only here, and it stays here.
 #[tokio::test]
 async fn a_look_that_is_always_refused_is_said() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.pauses = [Duration::from_millis(5); 4];
     })
     .await;
@@ -399,7 +399,7 @@ async fn a_look_that_is_always_refused_is_said() {
 /// The refusals are counted over a restart, and a few of them are no reason to say anything.
 #[tokio::test]
 async fn a_look_that_is_refused_a_few_times_goes_on() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.pauses = [Duration::from_millis(5), LONG, LONG, LONG];
     })
     .await;
@@ -422,7 +422,7 @@ async fn a_look_that_is_refused_a_few_times_goes_on() {
 /// Where the user wants none of ours, there is none to be missed.
 #[tokio::test]
 async fn a_look_that_is_refused_is_no_loss_when_the_server_is_to_keep_it() {
-    let mut hand = Hand::at(Keeps::Nothing, |config| {
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
         config.pauses = [Duration::from_millis(5); 4];
     })
     .await;
@@ -446,7 +446,7 @@ async fn a_look_that_is_refused_is_no_loss_when_the_server_is_to_keep_it() {
 #[tokio::test]
 async fn a_damaged_copy_is_not_put_there() {
     for is_cut in [true, false] {
-        let mut hand = Hand::at(Keeps::Nothing, |config| {
+        let mut hand = Hand::unsaved_at(Keeps::Nothing, |config| {
             config.copy_pauses = [Duration::from_secs(1); 2];
         })
         .await;
@@ -469,7 +469,7 @@ async fn a_damaged_copy_is_not_put_there() {
 /// The disk does not take where the copy is: nothing is uploaded that is not written down, and it is there once.
 #[tokio::test]
 async fn a_full_disk_makes_no_second_copy() {
-    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
     hand.bench.refuse(Refusal::SetCopy);
     let draft = hand.sends(WORDS).await;
     hand.sent(draft).await;
@@ -484,7 +484,7 @@ async fn a_full_disk_makes_no_second_copy() {
 /// The user says that it was sent, and nobody knows of a copy: then there is to be one.
 #[tokio::test]
 async fn what_the_user_takes_as_sent_gets_a_copy_too() {
-    let mut hand = Hand::at(Keeps::Nothing, |_| ()).await;
+    let mut hand = Hand::unsaved_at(Keeps::Nothing, |_| ()).await;
     hand.office.goes_wrong(Spot::End, Fate::Lost);
     let draft = hand.sends(WORDS).await;
     hand.unsure().await;

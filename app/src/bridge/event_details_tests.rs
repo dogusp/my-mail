@@ -840,10 +840,10 @@ fn it_can_be_moved_where_that_is_allowed() {
     );
     let mut logic = looking_at(invitation());
     logic.move_to_calendar();
-    assert_eq!(
-        (logic.take_effects(), logic.menu()),
-        (Vec::new(), Vec::new())
-    );
+    assert_eq!(logic.take_effects(), []);
+    // One's own part of it can be changed.
+    let menu: Vec<_> = logic.menu().iter().map(|line| line.id).collect();
+    assert_eq!(menu, ["edit"]);
 }
 
 /// An event of which the last change may not have reached the others.
@@ -1583,6 +1583,7 @@ fn whoever_a_mail_was_held_back_from_is_named_at_the_event() {
         held: Some(sam()),
         ..doubt.clone()
     }];
+    details.told_unknown = false;
     let mut logic = looking_at(details.clone());
     let shown = logic
         .face(&calendar(NOW), &wall(), &Whose::default())
@@ -1611,6 +1612,7 @@ fn whoever_a_mail_was_held_back_from_is_named_at_the_event() {
 
     // Whether the others were told is asked first; it is another notice.
     details.after.push(doubt);
+    details.told_unknown = true;
     let mut logic = looking_at(details);
     let shown = logic
         .face(&calendar(NOW), &wall(), &Whose::default())

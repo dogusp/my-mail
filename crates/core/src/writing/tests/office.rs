@@ -202,7 +202,7 @@ pub(super) fn read(raw: &[u8]) -> Mail {
         ..Mail::default()
     };
     let (mut html, mut text) = (None, None);
-    for part in mime.parts().filter(|part| !part.is_multipart()) {
+    for part in view.parts().filter(|part| !part.is_multipart()) {
         let kind = part.media_type();
         let is_file =
             part.disposition() == Some(Disposition::Attachment) || part.content_id().is_some();
@@ -510,7 +510,9 @@ impl Inner {
             word: word.to_owned(),
             sent: None,
         });
-        let mut is_unheard = false;
+        // Whatever else they made of it before they sent it.
+        let was_sent = matches!(act, Act::Sent | Act::TextAndSent);
+        let is_unheard = was_sent && Self::is_unheard(book, side, uid);
         match act {
             Act::Deleted => {
                 assert!(post.delete_elsewhere(uid));
@@ -522,10 +524,7 @@ impl Inner {
                     ..mail
                 });
             }
-            Act::Sent => {
-                assert!(post.send_elsewhere(uid));
-                is_unheard = Self::is_unheard(book, side, uid);
-            }
+            Act::Sent => assert!(post.send_elsewhere(uid)),
             _ => {
                 let new = post.edit_elsewhere(uid, &written(&mail)).unwrap();
                 if act == Act::TextAndSent {
@@ -534,7 +533,6 @@ impl Inner {
             }
         }
         self.look_around(book);
-        let was_sent = matches!(act, Act::Sent | Act::TextAndSent);
         if was_sent && let Some((_, mail)) = book.record.went.last() {
             let id = mail.id.clone();
             if is_unheard {

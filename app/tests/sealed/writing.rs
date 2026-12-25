@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::SystemTime;
 
-use my_mail_seal::pgp::{Fingerprint, Message, Pick, PublicKeys, Subkey};
+use my_mail_seal::pgp::{Fingerprint, Message, Pick, PublicKeys, SecretKey, Subkey};
 use my_mail_seal::protocol::Locked;
 use my_mail_seal::{Seals, Signers};
 use my_mail_store::KeyStore;
@@ -40,11 +40,11 @@ fn desk_aloud() -> Option<(Desk, Eyes)> {
 fn type_address(app: &App, name: &str) {
     app.type_text(name);
     app.press(&[keysym::SHIFT, key(b'2')]);
-    app.type_text("example.com");
+    app.type_text("example.org");
     app.press(&[keysym::RETURN]);
 }
 
-/// A mail to somebody at example.com, for which nothing was said of encryption; the keyboard is in its text.
+/// A mail to somebody at example.org, for which nothing was said of encryption; the keyboard is in its text.
 fn write_plain(app: &mut App, name: &str, subject: &str, text: &str) {
     app.press(&[keysym::CONTROL, key(b'n')]);
     app.expect("writing windows shown windows=1");
@@ -73,8 +73,8 @@ fn wholes(desk: &Desk, count: usize) -> Vec<String> {
     desk.graph.mailbox().wholes("f-sent")
 }
 
-/// What our own key finds in a mail that was sent.
-async fn opened(keys: &Path, helper: &Path, whole: &str) -> String {
+/// What our own key finds in a mail that was sent. It is opened with the key's backup: the one here has a passphrase that only the keyring knows.
+async fn opened(keys: &Path, backup: &Path, helper: &Path, whole: &str) -> String {
     let store = KeyStore::open(keys).await.unwrap();
     let own = store.own_keys().await.unwrap();
     let form = store.own_key(own[0].id).await.unwrap().form;
@@ -91,8 +91,9 @@ async fn opened(keys: &Path, helper: &Path, whole: &str) -> String {
     let Pick::Ours { key, header } = message.pick(&parts).unwrap() else {
         panic!("it is not for our own key");
     };
+    let saved = SecretKey::read(&std::fs::read(backup).unwrap()).unwrap();
     let locked = Locked {
-        key: form.sealed.into(),
+        key: saved[0].packets().to_vec().into(),
         passphrase: PASSPHRASE.to_owned().into(),
     };
     let signers = Signers {
@@ -120,7 +121,7 @@ async fn opened(keys: &Path, helper: &Path, whole: &str) -> String {
 /// pressed, and Send once more.
 #[test]
 fn a_mail_to_somebody_without_a_key_waits_for_the_user() {
-    const NO_KEY: &str = "my-mail has no key for sam@example.com, so they couldn't read this.";
+    const NO_KEY: &str = "my-mail has no key for sam@example.org, so they couldn't read this.";
     let Some((desk, eyes)) = desk_aloud() else {
         return;
     };
@@ -166,8 +167,8 @@ fn a_mail_to_somebody_without_a_key_waits_for_the_user() {
 /// Whoever can read encrypted mail is offered it. Marked "Always encrypt", the next mail to them is encrypted by itself.
 #[test]
 fn the_offer_is_taken_and_kept_for_these_people() {
-    const OFFER: &str = "paul@example.com can read encrypted mail.";
-    const ONLY: &str = "Only paul@example.com and you can read the text and files.";
+    const OFFER: &str = "paul@example.org can read encrypted mail.";
+    const ONLY: &str = "Only paul@example.org and you can read the text and files.";
     let Some((desk, eyes)) = desk_aloud() else {
         return;
     };
@@ -252,7 +253,9 @@ fn an_encrypted_mail_is_open_again_after_a_crash() {
     assert_eq!(found_in(&desk.folder, &[TEXT]), []);
     assert_eq!(desk.graph.mailbox().written("f-drafts"), []);
     let keys = keys_of(&desk.folder.join("data"));
-    let inside = desk.runtime.block_on(opened(&keys, &helper, &whole));
+    let inside = desk
+        .runtime
+        .block_on(opened(&keys, &folder.join("key.asc"), &helper, &whole));
     assert!(inside.contains(TEXT) && inside.contains("bandicoots"));
     std::fs::remove_dir_all(folder).unwrap();
 }

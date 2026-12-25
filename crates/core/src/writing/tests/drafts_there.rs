@@ -374,9 +374,10 @@ async fn one_that_is_gone_there_is_not_sent_unasked<W: World>() {
 }
 
 /// Send is pressed while a save finds out that the version before is gone. The one it made is there, and goes with the mail.
-async fn one_saved_beside_one_that_is_gone_goes_with_its_mail<W: World>() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_a_mail_server_one_saved_beside_one_that_is_gone_goes_with_its_mail() {
     for is_opened in [false, true] {
-        let mut hand = Hand::<W>::new().await;
+        let mut hand = Hand::<Office<false>>::new().await;
         let compose = hand.bench.written(WORDS).await;
         let mail = hand.alone(&[WORDS]).await;
         hand.is_settled().await;
@@ -436,8 +437,9 @@ async fn that_it_is_gone_is_said_after_the_next_start<W: World>() {
 }
 
 /// The same when Send was pressed before my-mail ended: the outbox asks after the next start.
-async fn that_it_is_gone_is_asked_after_the_next_start<W: World>() {
-    let mut hand = Hand::<W>::new().await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_a_mail_server_that_it_is_gone_is_asked_after_the_next_start() {
+    let mut hand = Hand::<Office<false>>::new().await;
     let compose = hand.bench.written(WORDS).await;
     let mail = hand.alone(&[WORDS]).await;
     hand.is_settled().await;
@@ -518,9 +520,7 @@ at_both!(
     it_moves_to_the_other_account,
     what_was_left_behind_and_is_gone_is_told,
     one_that_is_gone_there_is_not_sent_unasked,
-    one_saved_beside_one_that_is_gone_goes_with_its_mail,
     that_it_is_gone_is_said_after_the_next_start,
-    that_it_is_gone_is_asked_after_the_next_start,
     once_it_is_sent_nothing_of_it_is_in_drafts,
 );
 
@@ -611,6 +611,42 @@ async fn one_that_was_taken_and_never_seen_is_asked_about() {
     hand.is_nowhere().await;
     let went = hand.world.record().went;
     assert_eq!(went.iter().filter(|(is_ours, _)| *is_ours).count(), 1);
+    hand.bench.stop().await;
+}
+
+/// At Gmail it is known before the next version is there. Whoever presses Send meanwhile hears it first, and it goes when they press it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_gmail_send_stops_while_one_is_saved_beside_one_that_is_gone() {
+    let mut hand = Hand::<Google>::new().await;
+    let compose = hand.bench.written(WORDS).await;
+    let mail = hand.alone(&[WORDS]).await;
+    hand.is_settled().await;
+    hand.world.act(&mail.id, Act::Deleted, "theirs");
+    let gate = std::sync::Arc::clone(&hand.bench.config.save_gate);
+    gate.hold();
+    hand.bench.write(compose, &format!("{WORDS} {MORE}"));
+    gate.is_reached().await;
+    hand.bench.send(WritingCommand::Send {
+        compose,
+        anyway: false,
+    });
+    let blocker = hand.bench.find(|event| match event {
+        WritingEvent::Blocked { blocker, .. } => Some(blocker.clone()),
+        _ => None,
+    });
+    assert_eq!(blocker.await, SendBlocker::SentElsewhere);
+    gate.open();
+    hand.alone(&[WORDS, MORE]).await;
+    assert!(hand.world.record().went.is_empty());
+    // They have read it.
+    tokio::time::sleep(hand.bench.config.time_to_see).await;
+    let draft = hand.bench.sends(compose).await;
+    let sent = hand
+        .bench
+        .notice(|notice| *notice == Notice::Sent { draft });
+    sent.await;
+    hand.is_nowhere().await;
+    assert_eq!(hand.world.record().went.len(), 1);
     hand.bench.stop().await;
 }
 

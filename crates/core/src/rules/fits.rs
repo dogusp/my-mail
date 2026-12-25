@@ -855,7 +855,11 @@ mod tests {
                 T::Size { least: Some(least), most: Some(most) },
             ];
             for test in tests {
-                let checked = super::super::form::check(&rule(vec![test.clone()]), None);
+                let checked = super::super::form::check(
+                    &rule(vec![test.clone()]),
+                    None,
+                    &super::super::form::FolderIds::new(),
+                );
                 if !checked.mistakes.is_empty() || matches!(&test, T::InCategory(_)) && CategoryName::new(&word).is_none() {
                     continue;
                 }

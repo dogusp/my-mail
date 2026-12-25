@@ -42,7 +42,8 @@ FocusScope {
     function focusPage(reason: int) {
         if (shown)
             (actions.firstHold ?? toolbar.stopHold)?.rest()
-        (shown ? actions.first ?? toolbar.stop ?? scroller : restingPlace).forceActiveFocus(reason)
+        const next = shown ? actions.first ?? toolbar.stop ?? scroller : restingPlace
+        next.forceActiveFocus(reason)
     }
 
     // What had the keyboard isn't shown any more: another event was chosen, or it is gone.

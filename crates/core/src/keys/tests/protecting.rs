@@ -68,7 +68,8 @@ impl Desk {
         let desk = Self::new().await;
         let file = decoded(include_str!("me.p12.b64"))[..].into();
         let mine = addresses([ME]);
-        let came = desk.keys.bring_in(&file, &secret(WORDS), None, &mine);
+        let words = secret(WORDS);
+        let came = desk.keys.bring_in(&file, &words, None, &mine);
         assert_eq!(came.await.unwrap().keys.len(), 1);
         desk
     }
@@ -97,7 +98,7 @@ impl Desk {
 
     /// From now on this table can't be read.
     fn hide(&self, table: &str) {
-        let place = self.folder.path().join("keys.db");
+        let place = self.folder.path().join("keys/keys.db");
         let there = rusqlite::Connection::open(place).unwrap();
         let sql = format!("ALTER TABLE {table} RENAME TO hidden_{table}");
         there.execute_batch(&sql).unwrap();
@@ -322,7 +323,7 @@ async fn a_draft_for_the_server_can_be_read_by_its_writer_alone() {
 async fn a_certificate_counts_when_somebody_vouches_for_it_and_not_beside_a_key() {
     let desk = Desk::with_certificate().await;
     let public = decoded(include_str!("mateo.cer.b64"));
-    let identity = my_mail_seal::facts::Identity::of_certificate(&public).unwrap();
+    let identity = my_mail_cms_envelope::Identity::of_certificate(&public).unwrap();
     let key = KeyRef::smime(&identity.key, &public);
     desk.keep(MATEO, key, public, 1).await;
     // It stands there, and nobody says that it is his.
@@ -456,6 +457,13 @@ async fn a_passphrase_that_is_asked_for_stays_while_a_mail_needs_it() {
     assert!(!asks(&standing().await));
     desk.protecting.needed(false);
     assert!(asks(&standing().await));
+    // Nor does it lie anywhere else, for the next message.
+    let left = desk
+        .keys
+        .smith
+        .passphrase(key, None, my_mail_auth::Ask::Nobody)
+        .await;
+    assert!(matches!(left, Err(NoPassphrase::Ask)));
 }
 
 /// An account may have a key and a certificate. What is shut is what the people can read, not simply the first that it has.
@@ -466,8 +474,8 @@ async fn of_two_keys_the_one_that_is_used_is_named_and_opened() {
     // The certificate's stays with the system: nobody typed one for it.
     let rule = my_mail_store::AskPassphrase::EveryTime;
     desk.keys.ask_when(rule, None).await.unwrap();
-    let pgp = desk.keys.make("Alex", ME, Some(&secret(WORDS)));
-    let pgp = pgp.await.unwrap();
+    let words = secret(WORDS);
+    let pgp = desk.keys.make("Alex", ME, Some(&words)).await.unwrap();
     desk.meets(MATEO, 1).await;
     // Mateo has only a key of OpenPGP, so ours of that kind signs.
     let standing = desk.protecting.standing(wish(&[MATEO])).await.unwrap();
@@ -500,17 +508,20 @@ async fn of_two_keys_the_one_that_is_used_is_named_and_opened() {
 async fn a_key_that_goes_closes_no_draft() {
     let desk = Desk::with_certificate().await;
     let certificate = desk.keys.store.own_keys().await.unwrap()[0].id;
-    let closes = async || desk.protecting.closes_with(ME.to_owned()).await;
-    assert!(matches!(closes().await, Ok(key) if key == certificate));
+    let key_for_drafts = async || desk.protecting.closes_with(ME.to_owned()).await;
+    assert!(matches!(key_for_drafts().await, Ok(key) if key == certificate));
     let going = desk.keys.goes(certificate);
-    assert!(matches!(closes().await, Err(NotProtected::NoKeyOfOurs)));
+    assert!(matches!(
+        key_for_drafts().await,
+        Err(NotProtected::NoKeyOfOurs)
+    ));
     let pgp = desk.keys.make("Alex", ME, None).await.unwrap();
-    assert!(matches!(closes().await, Ok(key) if key == pgp));
+    assert!(matches!(key_for_drafts().await, Ok(key) if key == pgp));
     let closed = desk.protecting.close(ME.to_owned(), TEXT.into()).await;
     let closed = closed.unwrap();
-    assert!(closed.key == pgp);
+    assert_eq!(closed.key, pgp);
     drop(going);
-    assert!(matches!(closes().await, Ok(_)));
+    assert!(key_for_drafts().await.is_ok());
     let open = desk.protecting.open(closed.bytes).await;
     assert_eq!(open.unwrap(), TEXT.as_bytes());
 }

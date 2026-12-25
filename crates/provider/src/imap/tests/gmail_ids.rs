@@ -57,7 +57,7 @@ async fn known(fake: &Fake) -> (ImapMailbox, Holder) {
 
 fn token_at(holder: &Holder, path: &str) -> ServerId {
     let mut paths = holder.paths.iter();
-    let found = paths.find(|(_, known)| known.split_once(':').unwrap().1 == path);
+    let found = paths.find(|(_, known)| ids::read_path(known).unwrap().name.to_text() == path);
     found.unwrap_or_else(|| panic!("no {path}")).0.clone()
 }
 
@@ -91,7 +91,7 @@ async fn a_folder_is_what_gmail_says_and_not_what_it_is_called() {
         ("Sent", label("Sent")),
         ("Snoozed", FolderAtGmail::Place(GmailPlace::Snoozed)),
         ("Travel", label("Travel")),
-        ("Travel/K&APY-ln", label("Travel/K\u{f6}ln")),
+        ("Travel/K\u{f6}ln", label("Travel/K\u{f6}ln")),
         // Only a level: there is no such label.
         ("Work", FolderAtGmail::Nothing),
         ("Work/Plans", label("Work/Plans")),

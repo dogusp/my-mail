@@ -628,8 +628,14 @@ fn is_known(db: Db<'_>, change: &ChangeRow, written: &Written) -> Result<bool, S
         && now.is_still(&was, &Written::by(db, change)?))
 }
 
-/// Whether the user has to be asked before a change goes out for the first time: it was made without knowing what somebody else wrote.
+/// Whether the user has to be asked before a change goes out for the first time: it was made without knowing what somebody else wrote. What
+/// comes by mail never is: it says itself how the meeting is, and is judged against what the server has when it is written there.
 pub(super) fn is_blind(db: Db<'_>, change: &ChangeRow) -> Result<bool, StoreError> {
+    if let ItemCall::Event(call) = &change.call
+        && matches!(call.work, EventWork::Take { .. })
+    {
+        return Ok(false);
+    }
     Ok(!change.has_begun && noted(db, change.id)?.is_some_and(|seen| seen.is_hiding))
 }
 

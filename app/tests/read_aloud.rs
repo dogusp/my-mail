@@ -287,7 +287,12 @@ fn the_keyboard_goes_through_the_links_of_a_message() {
     });
     app.press(&[keysym::RETURN]);
     app.focus("readingAloud");
-    for item in ["senderRow", "picturesOnce", "picturesAlways"] {
+    for item in [
+        "senderRow",
+        "senderDetailsArrow",
+        "picturesOnce",
+        "picturesAlways",
+    ] {
         app.press(&[keysym::TAB]);
         app.focus(item);
     }

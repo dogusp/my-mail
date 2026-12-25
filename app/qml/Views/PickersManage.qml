@@ -31,10 +31,10 @@ Dialog {
     contentItem: Item {
         id: body
 
-        implicitHeight: (note.visible ? note.height : 0) + rows.contentHeight + foot.height + Theme.space14 + Theme.space10
+        implicitHeight: (hint.visible ? hint.height : 0) + rows.contentHeight + foot.height + Theme.space14 + Theme.space10
 
         Label {
-            id: note
+            id: hint
 
             x: Theme.space20
             y: Theme.space14
@@ -51,7 +51,7 @@ Dialog {
             id: rows
 
             objectName: "manageList"
-            anchors.top: note.visible ? note.bottom : note.top
+            anchors.top: hint.visible ? hint.bottom : hint.top
             anchors.topMargin: Theme.space10
             anchors.bottom: foot.top
             x: Theme.space20

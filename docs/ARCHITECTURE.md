@@ -1479,7 +1479,9 @@ of calendars and windows (2026-12-24).
   A text that comes while its key is being removed is looked at once more after it was written (`Opens::has_key`), and goes.
 - **Mail being written** (`crates/store/src/writing.rs`, `draft_files.rs`; migration 9): `drafts`, `draft_files`, `outbox`,
   `signatures` and `signature_choices`. This is the first copy of the user's own words and not a cache, so every
-  one of these writes is flushed to the disk (`synchronous=FULL`) before it counts. The core
+  one of these writes is flushed to the disk (`synchronous=FULL`) before it counts. Each of them also writes zeros over what it
+  replaces (`secure_delete`): a mail can be encrypted later, and then no earlier version of it may be left here. All other writes clean
+  only the pages they write anyway (`FAST`). The core
   writes the fields as JSON, the text as the HTML that is sent, and the outbox's state as a word; the store
   does not interpret them. `revision` and `saved_revision` say whether the server has the newest text. The copies of attached files
   are in `drafts/` (0700, files 0600), flushed before their row is written and removed after it is gone;
@@ -2942,6 +2944,10 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `proposeTime(row)` | invokable | Gives the meeting to `MeetingProposal` (§9.6), then asks the window for `propose-time`. |
 | `settleAnswer(goes)` | invokable | What the user says to `answerAsked`: the answer goes readable, or nothing is sent. |
 | `removeFromCalendar(row)` | invokable | For a cancelled meeting. |
+| `sendAnswerAgain(row)` | invokable | Sends the mail with the answer once more, which was not sent. |
+| `takeIntoCalendar(row)` | invokable | What the card's own button says (`offer`): what the mail says goes into the calendar. |
+| `tryCalendarAgain(row)` | invokable | Writes the answer into the calendar once more, which didn't take it. |
+| `showInCalendar(row)` | invokable | Shows the meeting where the calendar has it. |
 | `actOnProtection(row, part, action)` | invokable | A button of `protection`, of the message (`part` empty) or of one of its frames. An action the message doesn't offer does no harm: the core asks for a passphrase or a key only where it is wanted. |
 | `unlockKey(row, part, passphrase, kept)` | invokable | The passphrase of the key a notice asks for, `kept` until my-mail closes. The Rust side wipes its copy. Then the message opens by itself. |
 | `tryKey(row, part, choice)` | invokable | Tries the key at this place of the notice's `choices`, that one only. |
@@ -3002,6 +3008,13 @@ a last row "… more" without an address.
 | `differences` | `QString` | What the calendar has where a mail says something else, a line each: "instead of Thursday 17 December, 14:00–15:00", "Room 2 instead of Room 4". |
 | `doubt`, `doubtText` | `QString` | `warning` when something speaks against the sender, `info` when nobody can tell who it is or when there is something to know about the answer; empty for neither. And its words, from the core's `Invitation::notes`. |
 | `canSendAgain` | `bool` | The mail with the answer was not sent, as `answerText` says: "Send again" is offered (`sendAnswerAgain(row)`). |
+| `stays` | `QString` | The answer holds although something else of the meeting changed: its words. |
+| `guest`, `guestText` | `QString` | What a guest answered to the user's own meeting: `accepted`, `tentative` or `declined`, and the words. |
+| `calendarDone`, `calendarFailed` | `QString` | What was asked of the calendar is there, or could not be written: its words. |
+| `timeChanged` | `QString` | The answer was not sent, because the time changed meanwhile, and is asked for again: its words. |
+| `offer`, `show` | `QString` | The words of the button that changes the calendar (`takeIntoCalendar`), and of the one that shows it (`showInCalendar`); empty without them. |
+| `canTryCalendar` | `bool` | The organiser gets the answer, and the calendar didn't take it: "Try again" is offered (`tryCalendarAgain`). |
+| `calendarRefused` | `bool` | The same, whether or not it can be tried again. |
 
 **`quotes`** (a role of `Reading`), in UTF-16 positions of `bodyText`, whole lines, in order:
 
@@ -3336,6 +3349,11 @@ opening a draft are commands (§9.3).
 | `saveState`, `saveText`, `saveShort` | `QString` properties | `saving`, `saved`, `local`, `warning` or `error`, the sentence and its short form ("Saved 09:51"). |
 | `problemField`, `problemText` | `QString` properties | What stops the sending: the field to go to and the sentence under it. |
 | `askKind`, `askText`, `askAction`, `answerAsk(anyway)` | `QString` properties, invokable | A question above the text: `files`, `subject`, `both` or `people`, its words and its button; or what stops the sending and is no field: `file` (one could not be uploaded; "Remove the file") and `stopped` (no button). Only the first three can be sent anyway. `answerAsk(false)` does what the button says, except for `subject`, where the view goes to the field; `true` sends as it is. |
+| `hiddenBar` | `var` property | The bar about people in Bcc of an attached message (DESIGN §3.6): `lead`, `before`, `who`, `after`, `text`, and the words of its buttons `take`, `leave`, `remove`. |
+| `hiddenPeople` | `var` property | Who they are, by file, once they were asked for: `title` and the people. |
+| `hiddenWanted()` | signal | Send stopped there: the bar gets the keyboard. |
+| `hiddenPeopleWanted()` | signal | `hiddenPeople` has them now, as was asked. |
+| `actOnHidden(act)` | invokable | One of the bar's buttons. |
 | `attachFiles()`, `choosePicture()` | invokables | Through the portal's file chooser. |
 | `attachUrls(urls, inText)` | invokable | Files that were dropped; with `inText`, pictures for the text. |
 | `takeClipboard(primary)` | invokable | Files or a picture on the clipboard: attached, or put in the text. |
@@ -4591,7 +4609,7 @@ DESIGN §3.40). What it says is the core's (`WritingProtection`): a view never d
 | `act(action)` | invokable | One of those buttons. |
 | `unlock(passphrase, kept)` | invokable | Our key's passphrase. `piece` is another one once it was used, so the field empties. |
 | `barWanted()` | signal | Send stopped there: the bar gets the keyboard. |
-| `helpWanted(what, address, name)` | signal | Something outside the bar: `files`, `settings`, or `find` and `compare` for this person's key. |
+| `helpWanted(what, address, name, key)` | signal | Something outside the bar: `files`, `settings`, `find` for the key of this person, or `compare` for the one that is called `key`. |
 
 **`OpenMessages`** (`QAbstractListModel`): the messages with a window of their own (`OpenWindow`, `CloseWindow`).
 
@@ -5054,7 +5072,7 @@ company's rooms. One that was booked before is invited with the choice, and leav
 
 | Role | Type | Meaning |
 | --- | --- | --- |
-| `name`, `address`, `invalid`, `spokenName` | | As in `Recipients` (§9.7). |
+| `name`, `address`, `invalid`, `spokenName`, `readable` | | As in `Recipients` (§9.7). `readable` is always empty: mails about meetings can't be encrypted. |
 
 | Member | Kind | Meaning |
 | --- | --- | --- |
@@ -5454,7 +5472,7 @@ message has it, and can't be compared.
 | `person`, `personInitials`, `personAddress`, `personNote` | `QString` properties | Who is shown; `person` is empty when nobody is, also after the keys were removed. |
 | `personKeys`, `press(line)` | `var` property, invokable | The keys, the one that is used first: `{ name, text, icon, action }`. The button opens the step that compares it, or shows it. |
 | `personHint` | `QString` property | What a new key means until it is compared. |
-| `compare(address)` | invokable | "Compare the key…" where a mail is written: the same step over whatever is shown, without the page. |
+| `compare(address, key)` | invokable | "Compare the key…" where a mail is written: the same step over whatever is shown, without the page. |
 | `always`, `alwaysText`, `setAlways(on)` | `bool` and `QString` properties, invokable | "Always encrypt to Mateo". |
 | `save()`, `removePerson()` | invokables | The key that is used as a file; every key of this person goes, with Undo in the toast. |
 | `wanted` | `QString` property | Whom "Find a key…" is for: this person, or the address that was typed and that nobody here has. It opens `KeySearch`. |

@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{EVERYTHING, Fake, Folder, Trick};
-use desk::import::{bring_it_in, open_import_and_export, page_anew, stands, step, tab_to};
+use desk::import::{
+    bring_it_in, open_import_and_export, page_anew, page_from_the_list, stands, step, tab_to,
+};
 use desk::{App, Desk, keysym};
 use my_mail_dav::fake::{FakeDav, Fault, Manner};
 use my_mail_model::ConfirmedFolders;
@@ -636,6 +638,8 @@ fn use_dav(desk: &Desk, app: &mut App, dav: &FakeDav) {
             asked.any(|request| request.path.starts_with(home))
         })
     });
+    // The dialog is gone.
+    app.focus("settingsBack");
 }
 
 const FAMILY: [&str; 4] = ["Birthday", "Dentist", "Dinner", "School play"];
@@ -735,7 +739,8 @@ fn a_takeout_comes_into_an_account_with_a_calendar_server() {
 
     dav.recover();
     let mut app = desk.app();
-    app.expect(&stands(1, "Done"));
+    // What is left comes in while the window opens.
+    app.expect_each(&[&stands(1, "Done"), "focus moved item=messageList "]);
     let there = events_there(&dav);
     let text = |(calendar, name): &(String, String)| dav.text(calendar, name).unwrap();
     for title in FAMILY {
@@ -743,7 +748,15 @@ fn a_takeout_comes_into_an_account_with_a_calendar_server() {
         assert_eq!(named.count(), 1, "{title}");
     }
     assert_eq!(there.len(), FAMILY.len());
-    assert_eq!(dav.names("people").len(), 2);
+    // Two people, and the group that was made for them.
+    let cards = dav.names("people").into_iter();
+    let cards = cards.map(|name| dav.text("people", &name).unwrap());
+    let (groups, people): (Vec<_>, Vec<_>) = cards.partition(|card| card.contains("KIND:group"));
+    assert_eq!(
+        (people.len(), groups.len()),
+        (2, 1),
+        "{people:#?} {groups:#?}"
+    );
     assert_eq!(dav.told(), [] as [String; 0], "nobody was invited");
     assert_eq!(brought(&servers, "Imported from"), 2);
 
@@ -752,8 +765,7 @@ fn a_takeout_comes_into_an_account_with_a_calendar_server() {
     let play = play.unwrap();
     let later = text(play).replace("School play", "School play at seven");
     dav.put(&play.0, &play.1, later);
-    app.focus("messageList");
-    page_anew(&mut app);
+    page_from_the_list(&mut app);
     tab_to(&mut app, "filesAct-show");
     app.press(&[keysym::RETURN]);
     app.expect(&step("result"));

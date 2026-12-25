@@ -822,6 +822,22 @@ impl Store {
         .await
     }
 
+    /// The plan the user agreed to for a move or a cut that waits. `None` when it has none any more, and for every other change.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn item_plan(&self, id: ItemChangeId) -> Result<Option<Kept>, StoreError> {
+        self.call(move |connection, path| {
+            let db = Db::new(connection, path);
+            match ChangeRow::of(db, id.raw())? {
+                Some(change) if change.call.has_plan() => Ok(seen::of(db, change.id)?.kept),
+                _ => Ok(None),
+            }
+        })
+        .await
+    }
+
     /// Gives up a change that failed or asked something, and those that need what it would have made. `false` when it is on
     /// its way.
     ///
@@ -1057,7 +1073,9 @@ fn note_seen(
     let row = row.map(|event| EventRow::of(db, event)).transpose()?;
     let now = row.flatten().map(|row| kept_for(db, call, &row));
     let now = now.transpose()?;
-    if call.has_plan() || columns(now.flatten().as_ref()) == columns(kept) {
+    // With what comes by mail goes nothing that was seen, as it is judged against what the server has.
+    let goes_alone = !call.needs_kept();
+    if call.has_plan() || goes_alone || columns(now.flatten().as_ref()) == columns(kept) {
         if is_agreed {
             saw::note_agreed(db, id)?;
         } else {

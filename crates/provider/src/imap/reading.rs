@@ -50,6 +50,11 @@ const MOST_ASKED: usize = 20;
 const MOST_TEXTS: usize = 30;
 /// The start of a picture by which the reader knows it.
 const PICTURE_START: u64 = 512;
+
+/// The part before what is encrypted with `OpenPGP`: `Version: 1`. By it the reader knows that the message is encrypted.
+const VERSION: (&str, &str) = ("application", "pgp-encrypted");
+/// More than such a part ever has.
+const VERSION_START: u64 = 4096;
 /// How much of a file is on its way at once.
 const ON_THE_WAY: usize = 256 * 1024;
 
@@ -639,6 +644,7 @@ impl ImapMailbox {
                     Err(error) => return Err(error.into()),
                 }
             }
+            read_versions(&mut opened, structure, &mut contents).await?;
             let header = opened.record.header.0.clone();
             let mime = Mime::read(skeleton::write(&header, structure, &contents));
             let mut shown = Shown::of(&mime.map_err(|_| ImapError::Incomplete)?);
@@ -877,6 +883,7 @@ async fn read_body(opened: &mut Opened) -> Result<Body, ImapError> {
             Err(error) => return Err(error),
         }
     }
+    read_versions(opened, &structure, &mut contents).await?;
     let has_calendars = read_calendars(opened, &bare, &tree, &mut contents).await?;
     let size = opened.record.size;
     let incoming = opened.incoming.clone();
@@ -915,6 +922,29 @@ pub(crate) fn known_of(
         found.sender = SenderCheck::Unknown;
     }
     Some(found)
+}
+
+/// Fetches what says that a message is encrypted. Without it the message would be shown as an empty one with a file.
+async fn read_versions(
+    opened: &mut Opened,
+    structure: &Structure,
+    contents: &mut Contents,
+) -> Result<(), ImapError> {
+    let versions = map::own_parts(structure)
+        .filter(|part| (part.media.as_str(), part.subtype.as_str()) == VERSION && part.size > 0)
+        .filter_map(|part| part.path.as_ref());
+    for path in versions.take(MOST_ASKED) {
+        match opened.beginning(path, VERSION_START).await {
+            Ok(start) => {
+                contents.insert(path.as_str().to_owned(), start);
+            }
+            Err(error @ (ImapError::NoContent | ImapError::Refused(_))) => {
+                tracing::debug!(%error, "whether a message is encrypted could not be looked at");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Fetches the calendar texts that say what they are for. `false` when one could not be had: the text is shown all the same.

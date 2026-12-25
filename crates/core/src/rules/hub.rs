@@ -465,7 +465,8 @@ impl<M: Mailbox> Hub<M> {
                 rule,
             } => {
                 let server = self.accounts.get(&account).and_then(|own| own.server);
-                let checked = Box::new(form::check(&rule, server));
+                let folders = self.folder_ids(account).await?;
+                let checked = Box::new(form::check(&rule, server, &folders));
                 self.emit(RulesEvent::Checked { request, checked });
             }
             RulesCommand::Find {
@@ -596,7 +597,9 @@ impl<M: Mailbox> Hub<M> {
             self.saved(account, id, false, also_inbox).await?;
             return Ok(());
         }
-        let checked = form::check(&rule, own.server);
+        let server = own.server;
+        let folders = self.folder_ids(account).await?;
+        let checked = form::check(&rule, server, &folders);
         let Some(runs) = checked.runs else {
             let mistakes = checked.mistakes;
             self.emit(RulesEvent::NotSaved { account, mistakes });
@@ -711,9 +714,17 @@ impl<M: Mailbox> Hub<M> {
         }))
     }
 
+    async fn folder_ids(&self, account: AccountId) -> Result<form::FolderIds, StoreError> {
+        let folders = self.store.folders(account).await?;
+        let ids = folders.into_iter();
+        Ok(ids.map(|folder| (folder.id, folder.server_id)).collect())
+    }
+
     fn find(&mut self, account: AccountId, request: u64, rule: Rule<RuleFolder>) {
         let (store, events) = (self.store.clone(), self.events.clone());
-        let is_told = form::check(&rule, None).not_here.is_empty();
+        let is_told = form::check(&rule, None, &form::FolderIds::new())
+            .not_here
+            .is_empty();
         self.tasks.spawn(async move {
             let found = if is_told {
                 sort::find::<M>(&store, None, account, &rule, |_, _| {}).await

@@ -2,7 +2,7 @@
 
 use my_mail_compose::FailureReason;
 use my_mail_google::fake::{ADDRESS, FakeGoogle, Fault};
-use my_mail_model::DraftId;
+use my_mail_model::{DraftId, Permissions};
 use my_mail_store::NewMeetingOrder;
 
 use super::*;
@@ -54,6 +54,12 @@ impl Beside {
         bench
             .settings
             .send_modify(|settings| settings.undo_send = undo);
+        let account = bench.account();
+        let granted = Permissions::new(
+            "https://www.googleapis.com/auth/calendar.events \
+             https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+        );
+        bench.store.set_permissions(account, granted).await.unwrap();
         let tokens = Tokens {
             google: Some(Arc::clone(&google)),
             ..Tokens::default()

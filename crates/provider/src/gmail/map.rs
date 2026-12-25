@@ -25,9 +25,14 @@ const NO_DATE: Timestamp = Timestamp::from_unix_millis(0);
 
 /// What the kind of the whole message says.
 fn protection(message: &MessageView<'_>) -> Option<MessageProtection> {
-    let kind = message.root().media_type();
-    let (media, subtype) = kind.as_str().split_once('/')?;
-    protection_of(media, subtype, message.parameter("smime-type"))
+    // Only the header came: a multipart without its parts is read as a text.
+    let kind = message.header("content-type")?;
+    let (media, subtype) = kind.split(';').next()?.trim().split_once('/')?;
+    protection_of(
+        media.trim(),
+        subtype.trim(),
+        message.parameter("smime-type"),
+    )
 }
 
 /// A message with where it is; `None` when my-mail cannot keep its id.

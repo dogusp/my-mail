@@ -72,7 +72,8 @@ TestCase {
         picker.hiddenLabels = ["Clients"]
         picker.fill()
         const row = at => part(w.manage, "manageList").itemAtIndex(at)
-        tryVerify(() => row(0) !== null && row(1) !== null)
+        // The rows from before go a moment later.
+        tryVerify(() => row(1) && row(0)?.note.length > 0)
         const first = row(0)
         const note = findChild(first, "labelNote")
         verify(note.visible)

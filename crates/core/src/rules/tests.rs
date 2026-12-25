@@ -1151,7 +1151,10 @@ async fn at_google_a_rule_is_a_filter_or_runs_here() {
         .page(|page| page.rules.len() == 1 && !page.rules[0].is_waiting)
         .await;
     let row = &page.rules[0];
-    assert!(row.name.is_empty() && row.runs == RuleHome::Google);
+    assert!(
+        row.name.is_empty() && row.runs == RuleHome::Google,
+        "{row:?}"
+    );
     // It comes back as it was made.
     let kept = bench.store.rule(id).await.unwrap().unwrap();
     assert!(kept.rule.is_like(&travel), "{kept:?}");

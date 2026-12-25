@@ -305,7 +305,7 @@ TestCase {
             button(at).clicked()
         compare(details.calls, ["saveFile 0", "saveFile 1", "retryFile 5"])
         verify(!button(2).visible && !button(3).visible)
-        compare(card(3).Accessible.name, "Lunch")
+        compare(card(3).Accessible.name, "Lunch, Can't be opened from here")
         compare(card(3).focusPolicy, Qt.NoFocus)
         verify(findChild(card(4), "attachmentProgress").visible)
         for (let at = 0; at < 6; at++)

@@ -1724,7 +1724,8 @@ async fn read_all(
 }
 
 /// The messages of a folder with this `Message-ID`, of those from `since` on, but for those marked as deleted; and whether there are
-/// others nobody can read. When the folder was numbered anew after `since`, all of its messages count.
+/// others nobody can read. When the folder was numbered anew after `since`, or `since` only says from where on each is looked at
+/// ([`Mark::looked_from`]), all of its messages count.
 pub(super) async fn named(
     connection: &mut Connection,
     folder: &MailboxName,
@@ -1738,6 +1739,7 @@ pub(super) async fn named(
     };
     let text = format!("<{}>", name.as_str());
     let first = since.and_then(|mark| mark.in_numbering(validity));
+    let bound = since.and_then(|mark| mark.bound_in(validity));
     // The mark is of another numbering, so what came since can be anywhere. The search can be behind for the newest.
     let looks_from = match since {
         Some(_) if first.is_none() => {
@@ -1753,7 +1755,7 @@ pub(super) async fn named(
     };
     let found: UidSet = found
         .iter()
-        .filter(|uid| first.is_none_or(|first| *uid >= first))
+        .filter(|uid| bound.is_none_or(|bound| *uid >= bound))
         .collect();
     if found.is_empty() {
         return Ok((validity, Vec::new(), false));

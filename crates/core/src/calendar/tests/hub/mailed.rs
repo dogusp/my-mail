@@ -8,10 +8,10 @@ use my_mail_model::{
 use my_mail_store::{InvitationAnswer, ItemCall};
 use my_mail_sync::Afterwards;
 
-use super::acting::{between, daily, delete, key, later, meeting, moved, only, titled};
+use super::acting::{Answer, between, daily, delete, key, later, meeting, moved, only, titled};
 use super::details::{invitation, yes};
 use super::*;
-use crate::calendar::{Act, After, Agreed, Marked, Pull, Shift, Step, WallTime, Which};
+use crate::calendar::{Act, After, Agreed, Marked, Pull, Question, Shift, Step, WallTime, Which};
 use crate::reading::Problem;
 use crate::writing::{self, MeetingTask, NotQueued, order_of};
 
@@ -177,8 +177,16 @@ type Tell = (
 );
 
 async fn tells(hears: &mut mpsc::UnboundedReceiver<writing::Input>) -> Tell {
-    let asked = tokio::time::timeout(PATIENCE, hears.recv()).await.unwrap();
-    match asked.unwrap() {
+    // That mails were stored with a change is told on the way.
+    let asked = async {
+        loop {
+            match hears.recv().await.unwrap() {
+                writing::Input::Meeting(MeetingTask::Queued | MeetingTask::Stored(_)) => {}
+                other => return other,
+            }
+        }
+    };
+    match tokio::time::timeout(PATIENCE, asked).await.unwrap() {
         writing::Input::Meeting(MeetingTask::Tell {
             letters,
             notices,
@@ -434,7 +442,18 @@ async fn one_day_and_all_later_ones_are_told_as_what_they_are() {
 
     // It ends before that day, and another one begins.
     let (_fake, mut bench, key) = with(daily_with_mara(), "daily").await;
-    bench.does(&later(key), only(Which::ThisAndLater)).await;
+    // At another time their answers start over, which is asked first.
+    let agreed = Agreed {
+        losses: true,
+        ..only(Which::ThisAndLater)
+    };
+    assert!(matches!(
+        bench
+            .acts(&later(key.clone()), only(Which::ThisAndLater))
+            .await,
+        Answer::Asks(Question::LaterLose(_), _)
+    ));
+    bench.does(&later(key), agreed).await;
     bench.goes().await;
     let wanted = [
         bench.one_from_first("Changed: daily", mara),
@@ -646,10 +665,15 @@ async fn what_is_named_after_a_cut_is_found_in_the_series_it_is_in() {
         ..SinceCut::default()
     };
     let (_fake, mut bench) = cut_since(since.clone(), two_hours_later(22)).await;
-    // The new series is counted out a moment later.
+    // The new series is counted out a moment later, its first meeting too.
+    let first: OccurrenceKey = "20261222T103000Z".parse().unwrap();
     let is_found = |all: &[After]| {
-        let cut = all.first().and_then(|one| one.cut.as_ref());
-        cut.is_some_and(|cut| cut.meetings.len() == 4)
+        let after = all.first();
+        let cut = after.and_then(|one| one.cut.as_ref());
+        let is_counted = after.is_some_and(|one| {
+            matches!(&one.key, Some((Key::Stored { occurrence, .. }, _)) if *occurrence == Some(first))
+        });
+        is_counted && cut.is_some_and(|cut| cut.meetings.len() == 4)
     };
     let left = bench.after(is_found).await;
     let after = &left[0];
@@ -793,8 +817,15 @@ async fn a_neighbour_that_was_moved_there_is_not_the_meeting_that_was_named() {
     bench.does(&to_the_next_day, agreed).await;
     let left = bench.after(|all| certain(all) == [(named, false)]).await;
     let meeting = &left[0].cut.as_ref().unwrap().meetings[0];
-    // It can still be opened.
-    assert_eq!((&meeting.key, meeting.day), (&neighbour, day(2026, 12, 24)));
+    // It can still be opened: a meeting that is unlike its series has a row of its own.
+    let Key::Stored { event, occurrence } = meeting.key else {
+        panic!("it is stored")
+    };
+    let open = bench.store.open_event(event, occurrence).await.unwrap();
+    assert!(open.is_some());
+    let named_so = |key: &Key| matches!(key, Key::Stored { occurrence: Some(of), .. } if Some(*of) == occurrence);
+    assert!(named_so(&neighbour), "{occurrence:?}");
+    assert_eq!(meeting.day, day(2026, 12, 24));
     bench.stop().await;
 }
 

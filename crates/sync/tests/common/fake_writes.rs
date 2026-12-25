@@ -183,6 +183,7 @@ impl State {
         let parts = segments(path);
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let ["mailFolders", folder, kind, id] = parts.as_slice() else {
+            eprintln!("the made-up server doesn't know GET {path} in a batch");
             return refused(400, "BadRequest");
         };
         if self.is_at(folder, kind, id) {
@@ -269,6 +270,13 @@ impl State {
                 }
                 self.move_message(id, &to);
                 (201, json!({"id": id}))
+            }
+            ("POST", ["messages", id, "permanentDelete"]) => {
+                if !self.messages.contains_key(*id) {
+                    return gone();
+                }
+                self.destroy(id);
+                (204, Value::Null)
             }
             (
                 "POST",
@@ -366,7 +374,13 @@ impl State {
                     .retain(|address, _| format!("rule-{address}") != *id);
                 (204, Value::Null)
             }
-            _ => refused(400, "BadRequest"),
+            _ => {
+                eprintln!(
+                    "the made-up server doesn't know {method} /{}",
+                    parts.join("/")
+                );
+                refused(400, "BadRequest")
+            }
         }
     }
 

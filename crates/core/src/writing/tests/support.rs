@@ -1785,6 +1785,31 @@ impl Bench {
         compose
     }
 
+    /// A mail with a text that only the editor has yet. The first version goes to the server as soon as my-mail has the text, so nothing
+    /// is there before [`Self::sends_typed`] when `save_after` is long.
+    pub(super) async fn typed(&mut self) -> ComposeId {
+        let compose = self.open_new().await;
+        self.address(compose, "sam@example.com");
+        self.subject(compose, "Lunch");
+        self.send(WritingCommand::Edited { compose });
+        compose
+    }
+
+    /// Presses Send, and gives the text when it is asked for.
+    pub(super) async fn sends_typed(&mut self, compose: ComposeId, text: &str) -> DraftId {
+        self.send(WritingCommand::Send {
+            compose,
+            anyway: false,
+        });
+        self.find(|event| matches!(event, WritingEvent::ContentWanted { .. }).then_some(()))
+            .await;
+        self.write(compose, text);
+        match self.closed(compose).await {
+            Closed::Sending(draft) => draft,
+            other => panic!("{other:?}"),
+        }
+    }
+
     pub(super) fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();

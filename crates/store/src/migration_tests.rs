@@ -344,7 +344,7 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 27] = [
+const CHANGED_SINCE: [&str; 28] = [
     "account_dav_servers",
     "account_servers",
     "accounts",
@@ -368,6 +368,7 @@ const CHANGED_SINCE: [&str; 27] = [
     // Another hidden subject from the server is no other body (migration 40).
     "messages_body_changed",
     "outbox",
+    "reminder_marks",
     "search_index",
     "sender_rules",
     "snoozes",
@@ -625,6 +626,10 @@ fn a_death_in_what_came_after_the_contacts_leaves_the_version_before() {
 /// The version before the calendars, and the one before the contacts.
 const CALENDARS: usize = 29;
 const CONTACTS: usize = 30;
+/// The version before the drafts of events that were sent: a column, an index and two triggers.
+const SENT_DRAFTS: usize = 35;
+/// The versions before the migrations of one statement.
+const OF_ONE: [usize; 5] = [23, 37, 44, 46, 47];
 
 /// Of the migration that brings `before` to the next version.
 fn cut_off_after_every_statement(before: usize) {
@@ -672,17 +677,15 @@ fn cut_off_after_every_statement(before: usize) {
         }
         // Every statement of it was looked at.
         assert!(
-            statements > 2 || [23, 35].contains(&before),
+            statements > 2 || OF_ONE.contains(&before),
             "{before}: {statements}"
         );
-        // Its table and its number.
-        assert!(
-            ![23, 35].contains(&before) || statements == 2,
-            "{statements}"
-        );
+        // The one of its own and its number.
+        assert!(!OF_ONE.contains(&before) || statements == 2, "{statements}");
         assert!(before != BEFORE || statements == 9, "{statements}");
+        assert!(before != SENT_DRAFTS || statements == 5, "{statements}");
         // Calendars and contacts, which only add.
-        for (at, all) in [(CALENDARS, 55), (CONTACTS, 44)] {
+        for (at, all) in [(CALENDARS, 55), (CONTACTS, 43)] {
             assert!(before != at || statements == all, "{before}: {statements}");
         }
     }
@@ -756,9 +759,24 @@ fn a_death_or_a_full_disk_at_any_write_loses_nothing() {
 
     let root = tempfile::tempdir().unwrap();
     let source = directory(root.path(), BEFORE);
+    // The file of a mailbox that is used is larger than the log of its migrations. Only then can it be cut off while the log is
+    // brought into the file.
+    let log = {
+        let work = root.path().join("measured");
+        copy(&source, &work);
+        let _open = database::open(&work, MIGRATIONS).unwrap();
+        fs::metadata(work.join("mail.db-wal")).unwrap().len()
+    };
     let (columns, expected) = {
         let (connection, _) = database::open(&source, &MIGRATIONS[..BEFORE]).unwrap();
+        // Without the large table: no version has it.
         let columns = columns(&connection);
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE large (it BLOB) STRICT; INSERT INTO large VALUES (zeroblob({}));",
+                log + 256 * 1024
+            ))
+            .unwrap();
         // By the version it is cut off at, from the one before.
         let expected = (BEFORE..=MIGRATIONS.len())
             .map(|to| rows_on_the_way(&connection, &columns, BEFORE, to))

@@ -1576,8 +1576,10 @@ fn an_invitation_shows_its_card() {
     let mut run = Run::reading(read(1));
     assert_eq!(run.held[0].parts[1], Vec::<Vec<Cell>>::new());
     invite(&mut run, 1, meeting());
+    let shown = texts(&run.held[0].parts[1]);
+    let (said, others) = shown[0].split_at(7);
     assert_eq!(
-        texts(&run.held[0].parts[1])[0],
+        said,
         [
             "Q1 planning",
             "Thursday 17 December, 14:00–15:00 · Room 4",
@@ -1586,13 +1588,10 @@ fn an_invitation_shows_its_card() {
             "Thu",
             "free",
             "You are free then",
-            "",
-            "",
-            "",
-            "",
-            "",
         ]
     );
+    // What only other cards say has no text here.
+    assert!(others.iter().all(|text| text.is_empty()), "{others:?}");
     assert_eq!(card(&run, "canAnswer"), Cell::Flag(true));
     // A row's cells are as many as its roles.
     assert_eq!(run.held[0].parts[1][0].len(), INVITATION.len());

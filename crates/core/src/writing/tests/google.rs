@@ -79,6 +79,8 @@ struct Book {
     /// What the upload under way of each account does, and the draft its last request was about.
     uploads: [Option<Moment>; 2],
     about: [Option<String>; 2],
+    /// The uploads that were cut off. The client asks after one by itself, and hears nothing more of it either.
+    cut: BTreeSet<String>,
     /// The `Message-ID`s of what my-mail put there.
     ours: BTreeSet<String>,
     /// The drafts and what was sent, as they were at the last look.
@@ -412,6 +414,9 @@ impl Ear {
             inner.look_around(&mut book, true);
             let line = format!("{}: {request}", self.side + 1);
             book.log.push(line);
+            if book.cut.contains(request) {
+                return Some(Fault::status(503, "backendError"));
+            }
             let at = self.moment(&mut book, request)?;
             let is_slow = match &book.slow {
                 Some((Slow::At(what), _)) => *what == at,
@@ -447,6 +452,9 @@ impl Ear {
         if at == Moment::Send && is_unanswered {
             book.record.unanswered += 1;
         }
+        if request.starts_with(PIECE) && is_unanswered {
+            book.cut.insert(request.to_owned());
+        }
         if at == Moment::Send && matches!(due.wrong, Some(Wrong::NotDone)) {
             inner.tried(&mut book, self.side);
         }
@@ -468,8 +476,13 @@ impl Ear {
                 return;
             };
             if let Some((_, at, how)) = book.after.take_if(|(first, ..)| *first == at) {
-                // The client may ask a second time by itself.
-                for _ in 0..2 {
+                // The client may ask a second time by itself. An upload that is cut off stays so.
+                let times = if matches!(at, Moment::Make | Moment::Write) {
+                    1
+                } else {
+                    2
+                };
+                for _ in 0..times {
                     let what = Happening::Goes(how);
                     book.rules.push(Rule { at, what });
                 }

@@ -151,7 +151,8 @@ impl<T: AccessTokens> GmailClient<T> {
     /// # Errors
     ///
     /// Any [`GmailError`]; [`GmailError::DraftChanged`] when it holds another message, and
-    /// [`GmailError::NotFound`] when it is gone: sent or deleted.
+    /// [`GmailError::NotFound`] when it is gone: sent or deleted. After
+    /// [`GmailError::OutcomeUnknown`] it may hold the new message.
     pub async fn update_draft(
         &self,
         last_seen: &Draft,

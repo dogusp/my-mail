@@ -624,6 +624,25 @@ TestCase {
         tryVerify(() => ask.y >= bar.y + bar.height && view.text.y >= ask.y + ask.height)
     }
 
+    // The first letter of the subject answers the question; the others go into the subject too.
+    function test_a_subject_that_is_typed_keeps_the_keyboard() {
+        const view = make(["a@example.com"])
+        view.draft.askText = "There's no subject."
+        view.draft.askKind = "subject"
+        const subject = part(view, "subjectInput")
+        tryVerify(() => subject.activeFocus)
+        keyClick("p")
+        view.draft.askKind = ""
+        keyClick("l")
+        verify(subject.activeFocus)
+        compare(subject.text, "pl")
+        // From its button, which goes with it, the keyboard comes to the text.
+        view.draft.askKind = "files"
+        tryVerify(() => focusName() === "noticeAction")
+        view.draft.askKind = ""
+        tryVerify(() => view.text.bodyArea.activeFocus)
+    }
+
     function test_a_quote_that_is_not_whole_says_so_above_it() {
         const view = make(["a@example.com"])
         const bar = part(view, "quoteMissing")
@@ -749,7 +768,8 @@ TestCase {
             verify(view.draft.calls.includes("answerAsk false"))
         }
         verify(!bar.visible)
-        compare(focusName(), "bodyArea")
+        // Whoever is in the subject stays there.
+        compare(focusName(), data.tag === "subject" ? "subjectInput" : "bodyArea")
     }
 
     // --- People in the Bcc of an attached message ----------------------------------------------------

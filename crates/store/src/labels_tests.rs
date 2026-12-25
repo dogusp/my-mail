@@ -224,9 +224,12 @@ fn unread_messages_are_counted_where_the_list_has_them() {
 #[test]
 fn the_colours_of_a_mail_servers_labels_are_the_users() {
     for (access, stays) in [("imap", true), ("graph", false)] {
-        let provider = if stays { "mail_server" } else { "microsoft" };
-        let connection = database();
-        let account = crate::providers::tests::mailbox(&connection, 1, provider, access);
+        let mut connection = database();
+        let account = if stays {
+            crate::providers::tests::mailbox(&connection, 1, "mail_server", access)
+        } else {
+            crate::testing::add_account(&mut connection, 1).id
+        };
         let mut bench = Bench {
             connection,
             account,

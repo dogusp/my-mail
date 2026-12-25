@@ -41,6 +41,18 @@ fn spoken(day: &str, year: &str) -> String {
     String::from_utf8(date.stdout).unwrap().trim().to_owned()
 }
 
+/// What a clock shows here when it is `time` in UTC, which the made-up events are in.
+fn clock(time: &str) -> String {
+    let shown = std::process::Command::new("date")
+        .args([
+            format!("--date={} {time} UTC", today()),
+            "+%H:%M".to_owned(),
+        ])
+        .output()
+        .expect("date runs");
+    String::from_utf8(shown.stdout).unwrap().trim().to_owned()
+}
+
 fn event(title: &str, from: &str, until: &str) -> Value {
     json!({
         "subject": title,
@@ -98,9 +110,14 @@ fn types(app: &App, text: &str) {
     }
 }
 
-/// The keyboard goes to the first event of the day.
-fn choose(app: &App) {
+/// The keyboard goes to the first event of the day. The core chooses it: a key before that would be for the hour.
+fn choose(app: &mut App) {
+    app.drain();
+    // It looks on from where the keys are, which is the present.
+    app.press(&[keysym::HOME]);
+    app.expect("Calendar.Chosen");
     app.press(&[CONTROL, key(b'.')]);
+    app.expect("Calendar.Chosen");
 }
 
 fn starts(event: &Value, minutes: &str) -> bool {
@@ -138,7 +155,7 @@ fn one_event_from_its_beginning_to_its_end() {
     });
 
     // A quarter of an hour later, and back again.
-    choose(&app);
+    choose(&mut app);
     app.press(&[CONTROL, SHIFT, keysym::DOWN]);
     desk.picture("03-moving");
     app.press(&[keysym::RETURN]);
@@ -184,14 +201,14 @@ fn one_event_from_its_beginning_to_its_end() {
     });
 
     // Deleted, taken back, and deleted for good.
-    choose(&app);
+    choose(&mut app);
     app.press(&[keysym::DELETE]);
     sees("Deleted “Late lunch”");
     desk.picture("07-deleted");
     app.press(&[CONTROL, key(b'z')]);
     app.expect("calendar shown state=\"ready\" view=\"day\" pieces=1");
     assert_eq!(subjects(&desk, "c-team"), ["Late lunch"]);
-    choose(&app);
+    choose(&mut app);
     app.press(&[keysym::DELETE]);
     desk.wait_until("it is deleted", |desk| subjects(desk, "c-team").is_empty());
     end(app);
@@ -226,7 +243,7 @@ fn a_meeting_is_called_off_and_an_invitation_answered() {
     let sees = |words: &str| desk.wait_until(words, |desk| eyes.sees(desk, words));
 
     // Going back changes nothing.
-    choose(&app);
+    choose(&mut app);
     app.press(&[keysym::DELETE]);
     app.focus("questionMessage");
     sees("2 people are told, and it leaves their calendars.");
@@ -250,7 +267,7 @@ fn a_meeting_is_called_off_and_an_invitation_answered() {
     assert_eq!(subjects(&desk, "c-main"), ["Offer for the workshop"]);
 
     // The invitation. Accept is the first button, and has the keys.
-    choose(&app);
+    choose(&mut app);
     app.press(&[keysym::RETURN]);
     sees("Priya Raman");
     // Enter opened it, and a second one that comes with it answers nobody: the product rests for 250 ms.
@@ -284,10 +301,12 @@ fn what_the_keys_take_away_can_come_back() {
 
     // To the next day, which is shown before it is said, and back with Escape: the server hears nothing of it.
     let there = format!(
-        "{}, 09:00 to 10:00. Overlaps nothing.",
-        spoken("tomorrow", "")
+        "{}, {} to {}. Overlaps nothing.",
+        spoken("tomorrow", ""),
+        clock("09:00"),
+        clock("10:00")
     );
-    choose(&app);
+    choose(&mut app);
     app.press(&[CONTROL, SHIFT, keysym::RIGHT]);
     eyes.hears(&there);
     desk.picture("15-along-to-the-next-day");
@@ -341,7 +360,7 @@ fn what_the_server_does_not_take_is_said() {
     };
     let mut app = begin(&desk, 1);
     let sees = |words: &str| desk.wait_until(words, |desk| eyes.sees(desk, words));
-    choose(&app);
+    choose(&mut app);
     app.press(&[F2]);
     app.focus("renameInput");
     desk.graph.mailbox().calendar().remove_elsewhere(&id);
@@ -375,9 +394,9 @@ fn an_event_is_made_and_deleted_in_a_narrow_window() {
     app.press(&[keysym::RETURN]);
     app.focus("calendarHours");
     sees("Saved “Lunch with Sam” for");
-    choose(&app);
+    choose(&mut app);
     app.press(&[keysym::RETURN]);
-    app.focus("calendarLook");
+    app.focus("tool-edit");
     sees("Today, 12:00–13:00");
     desk.picture("31-narrow-looking");
     app.press(&[keysym::DELETE]);
@@ -404,6 +423,7 @@ fn back_from_the_form(app: &mut App) {
 
 /// Goes on with these keys until `item` has the keyboard.
 fn go_to(app: &mut App, keys: &[u32], item: &str) {
+    app.drain();
     for _ in 0..40 {
         app.press(keys);
         let moved = app.expect("focus moved item=");
@@ -485,10 +505,9 @@ fn an_event_is_changed_in_the_form_while_somebody_else_changes_it() {
     };
     let mut app = begin(&desk, 1);
     let sees = |words: &str| desk.wait_until(words, |desk| eyes.sees(desk, words));
-    choose(&app);
+    choose(&mut app);
     app.press(&[keysym::RETURN]);
-    app.focus("calendarLook");
-    go_to(&mut app, &[keysym::TAB], "action-edit");
+    app.focus_and_rest("tool-edit");
     app.press(&[keysym::RETURN]);
     to_the_form(&mut app, "formTitle");
     sees("Edit “Site visit”");

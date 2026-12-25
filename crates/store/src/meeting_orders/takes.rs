@@ -203,7 +203,9 @@ impl Store {
         self.durable_step(move |db| {
             db.run(
                 "UPDATE meeting_replies SET propose_start = NULL, propose_end = NULL \
-                 WHERE account_id = ?1 AND uid = ?2 AND occurrence = ?3 AND draft_id IS NULL AND propose_start IS NOT NULL",
+                 WHERE account_id = ?1 AND uid = ?2 AND occurrence = ?3 AND propose_start IS NOT NULL \
+                   AND (draft_id IS NULL OR EXISTS (SELECT 1 FROM outbox AS o \
+                     WHERE o.draft_id = meeting_replies.draft_id AND o.state = 'sent'))",
                 params![account.to_string(), hash_of(&uid), occurrence],
             )?;
             Ok(())

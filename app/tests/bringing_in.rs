@@ -11,7 +11,7 @@ mod desk;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use desk::import::{bring_it_in, page_anew, stands, step, tab_to};
+use desk::import::{bring_it_in, page_anew, page_from_the_list, stands, step, tab_to};
 use desk::pointer::Eyes;
 use desk::{App, Desk, first_sign_in, keysym};
 use serde_json::json;
@@ -119,6 +119,11 @@ fn choose(desk: &Desk, app: &mut App, button: &str, path: &Path) {
 /// Opens the result of the newest import, or of one further down.
 fn show(app: &mut App, down: usize) {
     page_anew(app);
+    show_here(app, down);
+}
+
+/// The same, on the page as it is just open.
+fn show_here(app: &mut App, down: usize) {
     for _ in 0..=down {
         tab_to(app, "filesAct-show");
     }
@@ -140,7 +145,7 @@ fn sees(desk: &Desk, eyes: &Eyes, words: &str) {
 /// my-mail ends while the events come in, and brings in the rest at its next start: none is missing and none is there twice.
 fn a_calendar_that_is_cut_off(desk: &Desk, eyes: &Eyes, mut app: App) -> App {
     let file = put(desk, "club.ics", &club());
-    page_anew(&mut app);
+    page_from_the_list(&mut app);
     choose(desk, &mut app, "chooseFiles", &file);
     desk.graph.mailbox().delay = Duration::from_millis(500);
     bring_it_in(&mut app);
@@ -156,7 +161,8 @@ fn a_calendar_that_is_cut_off(desk: &Desk, eyes: &Eyes, mut app: App) -> App {
 
     desk.graph.mailbox().delay = Duration::ZERO;
     let mut app = desk.app();
-    app.expect(&stands(1, "Done"));
+    // What is left comes in while the window opens.
+    app.expect_each(&[&stands(1, "Done"), "focus moved item=messageList "]);
     assert_eq!(brought(desk, "Imported from club"), sorted(&TITLES));
     for kind in ["invitation", "update", "cancellation"] {
         assert!(
@@ -164,8 +170,8 @@ fn a_calendar_that_is_cut_off(desk: &Desk, eyes: &Eyes, mut app: App) -> App {
             "{kind}"
         );
     }
-    app.focus("messageList");
-    show(&mut app, 0);
+    page_from_the_list(&mut app);
+    show_here(&mut app, 0);
     desk.picture("events-result");
     sees(desk, eyes, "6 events are in Work");
     sees(desk, eyes, "Dinner");
@@ -201,7 +207,19 @@ fn cards_need_a_permission(desk: &Desk, eyes: &Eyes, app: &mut App) {
     show(app, 0);
     desk.picture("contacts-result");
     sees(desk, eyes, "2 contacts are in Work");
-    sees(desk, eyes, "Ann Archer");
+    // The address Microsoft has no room for stands in the notes, so nothing is missing.
+    let notes = {
+        let mut mailbox = desk.graph.mailbox();
+        let book = mailbox.contacts();
+        let ann = book.named("Ann Archer").expect("she is there");
+        book.property(&ann, "personalNotes")
+    };
+    assert!(
+        notes
+            .as_str()
+            .is_some_and(|notes| notes.contains("ann4@example.net")),
+        "{notes}"
+    );
 }
 
 /// The mail of a Takeout stays in the file; its calendar and its contacts come in, each person once.
@@ -238,6 +256,7 @@ fn a_changed_event_stays(desk: &Desk, eyes: &Eyes, app: &mut App) {
         book.change_elsewhere(&regatta, &json!({"subject": "Regatta at the lake"}));
     }
     show(app, 2);
+    app.focus("files-save-list");
     tab_to(app, "filesNoteAct");
     app.press(&[keysym::RETURN]);
     // Keeping them has the keyboard: nothing brings them back.

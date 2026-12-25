@@ -33,6 +33,15 @@ QtObject {
         return !(own && isAbove(now, own))
     }
 
+    // Gives `target` the focus as the popup opens. Opened once more, Qt has put the focus back there by itself, and its reason would stay:
+    // the ring wouldn't show for the keyboard.
+    function give(target: Item, why: int) {
+        target.forceActiveFocus(why)
+        const control = target as T.Control
+        if (control && control.activeFocus)
+            control.focusReason = why
+    }
+
     // Something in the popup has the focus already, not only the popup itself.
     function isInside(): bool {
         const window = item ? item.Window.window : null

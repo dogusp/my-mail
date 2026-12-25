@@ -50,6 +50,7 @@ use self::handing::Handing;
 use self::looking::Search;
 pub(super) use self::looking::Sought;
 use self::saving::Saving;
+use super::closed_for;
 use super::copies::damaged;
 use super::courier::{Courier, Errand, Way};
 use super::fetching::Sources;
@@ -784,6 +785,10 @@ impl<M> Parcel<M> {
             && !self.needs_text()
             && !self.waits_for_files()
             && !versions::is_untidy(&self.row)
+            // The user has to hear of it first.
+            && !self.row.held_back
+            // Whoever wants to remove a key hears of it only by what is known here.
+            && !closed_for::has_closed(&self.row)
     }
 
     /// The server has what is here. What the user wanted left behind is.

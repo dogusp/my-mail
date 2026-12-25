@@ -15,16 +15,23 @@ impl Bench {
             request: asked,
             act,
         });
+        let mut before = VecDeque::new();
         let answered = async {
             loop {
-                if let CalendarEvent::ListAnswer { request, answer } = self.event().await {
-                    assert_eq!(request, asked);
-                    return answer;
+                match self.event().await {
+                    CalendarEvent::ListAnswer { request, answer } => {
+                        assert_eq!(request, asked);
+                        return answer;
+                    }
+                    // What it brings can be shown before it is answered.
+                    other => before.push_back(other),
                 }
             }
         };
         let answered = tokio::time::timeout(PATIENCE, answered).await;
-        answered.expect("it is answered")
+        let answered = answered.expect("it is answered");
+        self.before = before;
+        answered
     }
 
     /// The calendars once they are as wanted.
@@ -91,13 +98,14 @@ async fn calendars_are_hidden_shown_and_coloured_from_the_left_pane() {
 
     let colour = ListAct::Colour {
         calendar: home,
-        swatch: 5,
+        swatch: 2,
     };
     fake.clear_requests();
     assert_eq!(bench.lists(colour).await, ListAnswer::Done);
-    let is_red = |all: &[ListedCalendar]| one(all, "Home").is_some_and(|one| one.look.swatch == 5);
-    bench.listed(is_red).await;
-    let view = bench.view(|view| view.rows[1].look.swatch == 5).await;
+    let is_green =
+        |all: &[ListedCalendar]| one(all, "Home").is_some_and(|one| one.look.swatch == 2);
+    bench.listed(is_green).await;
+    let view = bench.view(|view| view.rows[1].look.swatch == 2).await;
     assert_eq!(view.rows[1].look.shape, shape, "it keeps its shape");
     bench.settle().await;
     assert_eq!(fake.count("PROPPATCH"), 0, "only this computer knows");
@@ -140,8 +148,9 @@ async fn new_events_go_to_the_calendar_that_was_chosen_for_them() {
             names.map(|one| one.name.as_str()).eq([name])
         }
     };
-    assert_eq!(bench.lists(chosen(home)).await, ListAnswer::Done);
-    bench.listed(is_for("Home")).await;
+    // Without a choice it is the first one.
+    assert_eq!(bench.lists(chosen(work)).await, ListAnswer::Done);
+    bench.listed(is_for("Work")).await;
     bench.send(CalendarCommand::Form {
         form: 1,
         act: FormAct::New {
@@ -158,9 +167,9 @@ async fn new_events_go_to_the_calendar_that_was_chosen_for_them() {
             break shown;
         }
     };
-    assert_eq!(shown.calendar, Some(home));
-    assert_eq!(bench.lists(chosen(work)).await, ListAnswer::Done);
-    bench.listed(is_for("Work")).await;
+    assert_eq!(shown.calendar, Some(work));
+    assert_eq!(bench.lists(chosen(home)).await, ListAnswer::Done);
+    bench.listed(is_for("Home")).await;
     bench.stop().await;
 }
 
@@ -244,7 +253,9 @@ async fn a_calendar_is_deleted_once_the_user_knows_what_goes_with_it() {
     // Somebody puts something into it while the question is open: it is asked again, with that.
     fake.put("home", "run.ics", at_half_past_eleven("run", "20261223"));
     bench.send(CalendarCommand::Refresh);
-    bench.settle().await;
+    while asks(&mut bench, home, None).await.contents.events < 2 {
+        bench.settle().await;
+    }
     let goes = asks(&mut bench, home, Some(goes)).await;
     assert_eq!(goes.contents.events, 2);
     assert_eq!(fake.count("DELETE"), 0, "nothing was done yet");

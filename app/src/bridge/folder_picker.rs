@@ -255,9 +255,11 @@ impl qobject::FolderPicker {
             }
             Some(Does::Chosen(folder, name)) => {
                 hub::rule_editor(move |editor| editor.folder_chosen(folder, &name));
+                self.finished();
             }
             Some(Does::OpenLabel(label)) => {
                 hub::go_to_label(label);
+                self.finished();
             }
             Some(Does::Copy(file, folder)) => {
                 hub::mail_files(move |files| files.bring(file, folder));

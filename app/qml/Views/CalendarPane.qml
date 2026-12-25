@@ -168,6 +168,8 @@ FocusScope {
                 onChosen: (byKeyboard) => pane.dayChosen(byKeyboard)
                 onActiveFocusChanged: monthView.showFocused()
                 onFocusTopChanged: monthView.showFocused()
+                // It may follow a moment after the top.
+                onFocusBottomChanged: monthView.showFocused()
             }
 
             T.ScrollBar.vertical: ScrollBar {}

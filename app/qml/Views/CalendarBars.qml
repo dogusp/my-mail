@@ -17,7 +17,7 @@ Column {
     // The bars that stand there and were said: each is made anew when one of them comes or goes, and is heard once.
     property var heard: ({})
     readonly property var standing: calendar.bars
-    onStandingChanged: heard = Object.fromEntries(standing.filter(one => heard[one.id] === one.text).map(one => [one.id, one.text]))
+    onStandingChanged: heard = Object.assign({}, ...standing.filter(one => heard[one.id] === one.text).map(one => ({ [one.id]: one.text })))
     function say(bar: var) {
         if (heard[bar.id] === bar.text)
             return

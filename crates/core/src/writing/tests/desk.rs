@@ -1770,7 +1770,11 @@ impl<W: World> Desk<W> {
             let Some(now) = now else {
                 // Of what nobody could know there is none, and the user had to say what became of it.
                 let was_unsure = self.letters.iter().any(|letter| {
-                    letters_of(&mail.html, "mine").contains(&letter.words[0])
+                    let words = letters_of(&mail.html, "mine");
+                    letter
+                        .words
+                        .first()
+                        .is_some_and(|word| words.contains(word))
                         && letter
                             .draft
                             .is_some_and(|draft| self.unsure.contains(&draft))

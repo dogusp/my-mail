@@ -1087,7 +1087,7 @@ async fn a_forward_takes_the_files_of_a_signed_message_along() {
     bench.address(compose, SAM);
     bench.sends(compose).await;
     bench.outbox_is_empty().await;
-    let mails = bench.graph.mails();
+    let mails = bench.graph.sent();
     assert_eq!(mails.len(), 1);
     let files: Vec<_> = mails[0].files.iter().map(|file| &file.bytes[..]).collect();
     assert_eq!(files, [FILE]);

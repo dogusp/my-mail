@@ -981,7 +981,7 @@ pub(crate) fn folders_became_labels(
     folders.waiting(db, account)?;
     folders.noted(db, account)?;
     folders.in_the_rules(db, account)?;
-    for id in kept {
+    for &id in &kept {
         for folder in ours.keys() {
             db.run(
                 "UPDATE messages SET folder_id = ?3 WHERE id = ?1 AND folder_id = ?2",
@@ -995,6 +995,15 @@ pub(crate) fn folders_became_labels(
         db.run(
             "UPDATE message_shadows SET unsure = 1, looks = 0, retry_at = NULL WHERE message_id = ?1",
             [id],
+        )?;
+    }
+    // Every mail is under All mail once, and can have been read there before it was read in the folder: what the server names there is this one
+    // even so.
+    for id in kept {
+        db.run(
+            "UPDATE messages SET named_after = ?1 WHERE folder_id = ?2 AND id < ?1 AND named_after < ?1 \
+             AND internet_id = (SELECT internet_id FROM messages WHERE id = ?1)",
+            [id, archive],
         )?;
     }
     folders.written_beside(db, account)

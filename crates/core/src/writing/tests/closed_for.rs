@@ -73,8 +73,9 @@ async fn close(bench: &mut Bench, compose: ComposeId) {
 async fn a_draft_that_goes_to_another_account_is_closed_for_that_one() {
     let mut bench = Bench::new().await;
     bench.locks.has(OTHER_ME, &[another()]);
-    let (compose, draft) = with_file(&mut bench).await;
+    // Known before it is chosen.
     let account = bench.second_account().await;
+    let (compose, draft) = with_file(&mut bench).await;
     bench.send(WritingCommand::SetAccount { compose, account });
     all_for(&bench, draft, another()).await;
     assert_eq!(row(&bench, draft).await.account, account);
@@ -367,11 +368,13 @@ async fn what_waits_for_a_key_to_be_kept_says_which_and_goes_on() {
 async fn an_encrypted_draft_that_is_written_down_anew_keeps_its_file() {
     let mut bench = Bench::new().await;
     let (compose, draft) = with_file(&mut bench).await;
-    bench.store.delete_draft(draft).await.unwrap();
+    // As when its account is removed for good: the copies of its files are on the disk until the next start.
+    bench.execute("PRAGMA foreign_keys = ON; DELETE FROM drafts;");
     bench.write(compose, "the vault opens at midnight, sharp");
     let is_new = |state: &DraftState| state.draft.is_some_and(|id| id != draft);
     let draft = bench.state(compose, is_new).await.draft.unwrap();
     keeps(&bench, draft, "sharp").await;
+    has_file(&bench, draft).await;
     all_for(&bench, draft, key()).await;
     let files = row(&bench, draft).await.files;
     assert_eq!(files.len(), 1);

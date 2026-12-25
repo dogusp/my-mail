@@ -22,6 +22,7 @@ Nothing is "done" until it ran. Report real results, with output when something 
 | Layer | What | Command |
 | --- | --- | --- |
 | Unit | each crate's logic, no network, no Qt | `cargo test --workspace` |
+| Keys, with the program that ships | what is signed and encrypted, by `my-mail-seal` itself | `packaging/openssl/helper.sh system build`, then `MY_MAIL_SEAL=$PWD/target/debug/my-mail-seal cargo test -p my-mail-core --features my-mail-core/real-helper --lib -- keys protection` |
 | Integration | provider clients against recorded responses (`wiremock`), crates together | `cargo test --workspace` |
 | Property | invariants with random input (`proptest`) | part of `cargo test`; more cases with `PROPTEST_CASES=10000` |
 | Fuzz | parsers of untrusted input (`cargo fuzz`) | `cargo +nightly fuzz run <target> -- -max_total_time=120` |

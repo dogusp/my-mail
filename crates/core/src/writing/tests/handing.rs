@@ -43,12 +43,25 @@ impl Hand {
         hand
     }
 
+    /// No draft of it is at the server before it is sent, so all that is uploaded and looked for is the copy.
+    pub(super) async fn unsaved_at(keeps: Keeps, change: impl FnOnce(&mut WritingConfig)) -> Self {
+        let calm = |config: &mut WritingConfig| {
+            (config.save_after, config.save_at_least) = (LONG, LONG);
+            change(config);
+        };
+        Self::at(keeps, calm).await
+    }
+
     /// With other times.
     async fn with(change: impl FnOnce(&mut WritingConfig)) -> Self {
         Self::at(Keeps::Nothing, change).await
     }
 
     pub(super) async fn sends(&mut self, words: &str) -> DraftId {
+        if self.bench.config.save_after == LONG {
+            let compose = self.bench.typed().await;
+            return self.bench.sends_typed(compose, words).await;
+        }
         let compose = self.bench.written(words).await;
         self.bench.sends(compose).await
     }

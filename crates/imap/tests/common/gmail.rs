@@ -28,7 +28,8 @@ pub fn words(labels: &str) -> BTreeSet<String> {
 
 /// The list as Gmail writes it: its own in quotation marks, too.
 fn written(words: &BTreeSet<String>) -> String {
-    let quoted = |word: &String| format!("\"{}\"", word.replace('\\', "\\\\"));
+    let escaped = |word: &String| word.replace('\\', "\\\\").replace('"', "\\\"");
+    let quoted = |word: &String| format!("\"{}\"", escaped(word));
     words.iter().map(quoted).collect::<Vec<_>>().join(" ")
 }
 

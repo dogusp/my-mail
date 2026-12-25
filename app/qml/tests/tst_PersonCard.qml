@@ -168,6 +168,7 @@ TestCase {
             account: ({
                 title: "Work", line: "alex@example.com", rows: [{ action: "name", title: "Name", line: "Work", button: "" }], problem: "", details: "", works: [],
                 notice: { title: "", text: "", button: "" },
+                question: { title: "", text: "", act: "" }, labels: [], labelsEmpty: "",
                 contactsOffered: true, contactsShown: true, setContactsShown: (on) => page.calls = page.calls.concat([on])
             })
         }
@@ -418,8 +419,8 @@ TestCase {
     function withGroup(): var {
         const host = createTemporaryObject(writingComponent, testCase)
         host.people.fill()
-        host.to.append({ name: "Platform team · 11", address: "", invalid: false, spokenName: "Platform team, group of 11, chip 1 of 2", isGroup: true })
-        host.to.append({ name: "Sam Lee", address: "sam.lee@example.org", invalid: false, spokenName: "Sam Lee", isGroup: false })
+        host.to.append({ name: "Platform team · 11", address: "", invalid: false, readable: "", spokenName: "Platform team, group of 11, chip 1 of 2", isGroup: true })
+        host.to.append({ name: "Sam Lee", address: "sam.lee@example.org", invalid: false, readable: "", spokenName: "Sam Lee", isGroup: false })
         waitForRendering(host)
         return host
     }

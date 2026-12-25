@@ -279,9 +279,14 @@ jobs:
       - *cache
       - *own-cache
 
+      # The tests of the keys work with the program that ships, not with a made-up one (`real-helper`).
+      - name: my-mail-seal, for the tests of the keys
+        run: packaging/openssl/helper.sh system build --locked
+
       - name: cargo test
         run: >-
-          cargo test --locked --no-fail-fast
+          MY_MAIL_SEAL="$PWD/target/debug/my-mail-seal" cargo test --locked --no-fail-fast
+          --features my-mail-core/real-helper
           -p my-mail-core -p my-mail-store -p my-mail-sync -p my-mail-provider
 
   # Encrypted mail is computed with an OpenSSL of our own (packaging/openssl), not with the system's, which the

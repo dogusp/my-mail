@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use wiremock::ResponseTemplate;
 use x11rb::protocol::xproto::{KEY_PRESS_EVENT as PRESS, KEY_RELEASE_EVENT as RELEASE};
 
-use desk::{App, Desk, choose_microsoft, first_sign_in, keysym, shown};
+use desk::{App, Desk, first_sign_in, keysym, shown};
 
 const LINK: &str =
     "mailto:sam@example.com?subject=Plan%20for%20Friday&body=Hello&attach=/etc/passwd";
@@ -153,20 +153,20 @@ fn automatic_replies_are_turned_on_and_off() {
     tab_to(&mut app, "replySave");
     app.press(&[keysym::RETURN]);
     app.expect("can_save=false saving=true");
-    app.expect("reminders shown main_window=true replies=true");
+    app.expect("reminders shown main_window=true keyring=false replies=true");
     assert_eq!(told(&desk), ["alwaysEnabled"]);
     app.quit();
 
     // The reminder is over the list at the next start, until they are off.
     let mut app = desk.app();
-    app.expect("reminders shown main_window=true replies=true");
+    app.expect("reminders shown main_window=true keyring=false replies=true");
     open_settings(&mut app, 7, "Automatic replies");
     app.expect("automatic replies shown state=\"form\" mode=1");
     mailbox_has(&desk, "disabled");
     tab_to(&mut app, "replyMode");
     // "Off" needs no button: nobody should get one more.
     app.press(&[keysym::UP]);
-    app.expect("reminders shown main_window=true replies=false");
+    app.expect("reminders shown main_window=true keyring=false replies=false");
     assert_eq!(told(&desk), ["alwaysEnabled", "disabled"]);
     end(app);
 }
@@ -398,12 +398,15 @@ fn a_mail_link_without_an_account_waits_for_one() {
         return;
     };
     let mut app = desk.app_with(&[LINK]);
-    app.expect("reminders shown main_window=true replies=false link_waits=true");
-    choose_microsoft(&mut app);
+    app.expect_each(&[
+        "reminders shown main_window=true keyring=false replies=false link_waits=true",
+        "focus moved item=fieldInput ",
+    ]);
+    desk::choose_microsoft_from_the_field(&mut app);
     app.expect_all(&[&shown("waiting"), "link_ready=false"]);
     app.expect_each(&[
         "accounts shown count=1",
-        "reminders shown main_window=true replies=false link_waits=false",
+        "reminders shown main_window=true keyring=false replies=false link_waits=false",
         "writing windows shown windows=1",
     ]);
     end(app);

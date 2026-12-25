@@ -33,6 +33,11 @@ const INCOMING: &str = "imap.gmail.com";
 /// The start of a picture by which the reader knows it.
 const PICTURE_START: u64 = 512;
 
+/// The part before what is encrypted with `OpenPGP`: `Version: 1`. By it the reader knows that the message is encrypted.
+const VERSION: &str = "application/pgp-encrypted";
+/// More than such a part ever has.
+const VERSION_START: u64 = 4096;
+
 /// The most header of an attached mail, of which only the subject is wanted.
 const MAIL_HEADER: u64 = 64 * 1024;
 
@@ -122,10 +127,26 @@ impl GmailMailbox {
             let start = self.beginning(&id, file, PICTURE_START).await?;
             contents.insert(path.to_owned(), start);
         }
+        self.read_versions(&id, &leaves, &mut contents).await?;
         self.read_calendars(&id, &bare, &leaves, &mut contents)
             .await?;
         let bytes = skeleton::write(root, &contents);
         blocking(move || read(bytes).map(|mime| Some(body_and_meeting(&mime)))).await?
+    }
+
+    /// Fetches what says that a message is encrypted, where it did not come with the message.
+    async fn read_versions(
+        &self,
+        id: &MessageId,
+        leaves: &[Leaf<'_>],
+        contents: &mut Contents,
+    ) -> Result<(), ProviderError> {
+        let versions = leaves.iter().filter(|leaf| leaf.part.media_type == VERSION);
+        for (path, file) in versions.filter_map(apart).take(MOST_ASKED) {
+            let start = self.beginning(id, file, VERSION_START).await?;
+            contents.insert(path.to_owned(), start);
+        }
+        Ok(())
     }
 
     /// Fetches the calendar texts that say what they are for and did not come with the message.
@@ -220,6 +241,7 @@ impl GmailMailbox {
                 let start = self.beginning(&id, mail, MAIL_HEADER).await?;
                 contents.insert(path.to_owned(), start);
             }
+            self.read_versions(&id, &leaves, &mut contents).await?;
             let mime = read(skeleton::write(root, &contents))?;
             (Shown::of(&mime).files, leaves)
         } else {

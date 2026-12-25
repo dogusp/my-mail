@@ -208,6 +208,7 @@ fn an_encrypted_message_opens_and_leaves_nothing_readable_behind() {
     let mut app = desk.app();
     app.expect("screen shown screen=\"accounts\"");
     app.focus("messageList");
+    app.press(&[keysym::HOME]);
     app.expect_all(&["message shown", "body=\"text\"", "marks=\"lock"]);
     app.drain();
     for word in INSIDE.iter().chain([&SUBJECT, &PASSPHRASE]) {
@@ -293,7 +294,7 @@ fn write(app: &mut App, subject: &str, text: &str) {
     app.press(&[keysym::CONTROL, keysym::SHIFT, u32::from(b'y')]);
     app.type_text("paul");
     app.press(&[keysym::SHIFT, u32::from(b'2')]);
-    app.type_text("example.com");
+    app.type_text("example.org");
     app.press(&[keysym::RETURN]);
     app.drain();
     tab_to(app, "subjectInput");
@@ -326,7 +327,11 @@ fn a_mail_that_is_written_encrypted_is_readable_nowhere_else() {
     app.quit();
     // All of the databases is written out by now.
     assert_eq!(found_in(&desk.folder, &[TEXT]), nothing);
-    assert_eq!(desk.graph.mailbox().written("f-drafts"), []);
+    // At the server it is encrypted too, with its subject.
+    let kept = desk.graph.mailbox().wholes("f-drafts");
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].contains("multipart/encrypted"));
+    assert!(!kept[0].contains(TEXT) && !kept[0].contains(TITLE));
 
     // It opens again, whole, and goes.
     let mut app = start_again(&desk);
@@ -351,7 +356,7 @@ fn a_mail_that_is_written_encrypted_is_readable_nowhere_else() {
 
     let whole = desk.graph.mailbox().wholes("f-sent").remove(0);
     assert!(!whole.contains(TEXT) && !whole.contains(TITLE));
-    assert!(whole.contains("multipart/encrypted") && whole.contains("paul@example.com"));
+    assert!(whole.contains("multipart/encrypted") && whole.contains("paul@example.org"));
     // Paul's key opens it, and ours.
     let message = message_in(&whole);
     assert_eq!(message.readers(), 2);

@@ -18,12 +18,12 @@ Dialog {
     readonly property bool wanted: shared.state.length > 0
 
     function choose(row: int) {
-        const kind = completion.kindOf(row)
+        const kind = matches.kindOf(row)
         if (kind === "searching" || kind === "nobody")
             return
         // The company's directory answers in this list.
         if (kind === "ask-directory")
-            completion.goTo(row)
+            matches.goTo(row)
         shared.accept(row)
         input.forceActiveFocus(Qt.OtherFocusReason)
     }
@@ -58,7 +58,8 @@ Dialog {
         if (!visible || !wanted)
             return
         initialHold?.rest()
-        (asks ? input : answers.first ?? closeButton).forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.OtherFocusReason)
+        const next = asks ? input : answers.first ?? closeButton
+        next.forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.OtherFocusReason)
         if (!asks)
             contentItem.Accessible.announce([shared.title, shared.words].join(" "))
     }
@@ -74,7 +75,7 @@ Dialog {
     initialHold: asks ? null : answers.firstHold
 
     readonly property alias input: whose.input
-    readonly property alias completion: completion
+    readonly property alias completion: matches
 
     function focusIsIn(item: Item): bool {
         for (let one = item; one; one = one.parent) {
@@ -159,23 +160,23 @@ Dialog {
                     text: dialog.shared.address
                     input.onTextEdited: {
                         dialog.shared.setAddress(input.text)
-                        completion.restart()
+                        matches.restart()
                     }
 
                     Keys.onPressed: (event) => {
                         const plain = (event.modifiers & ~Qt.KeypadModifier) === 0
                         const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
                         event.accepted = true
-                        if (plain && completion.takes && enter)
-                            dialog.choose(completion.marked)
-                        else if (plain && enter && completion.waits)
+                        if (plain && matches.takes && enter)
+                            dialog.choose(matches.marked)
+                        else if (plain && enter && matches.waits)
                             // The answer is on its way: what was typed stays until it is here.
                             return
-                        else if (plain && completion.visible && event.key === Qt.Key_Down)
-                            completion.mark(completion.takes ? completion.marked + 1 : completion.marked)
-                        else if (plain && completion.visible && event.key === Qt.Key_Up)
-                            completion.mark(completion.marked - 1)
-                        else if (plain && completion.visible && event.key === Qt.Key_Escape)
+                        else if (plain && matches.visible && event.key === Qt.Key_Down)
+                            matches.mark(matches.takes ? matches.marked + 1 : matches.marked)
+                        else if (plain && matches.visible && event.key === Qt.Key_Up)
+                            matches.mark(matches.marked - 1)
+                        else if (plain && matches.visible && event.key === Qt.Key_Escape)
                             dialog.shared.clear()
                         else if (plain && enter)
                             dialog.shared.open()
@@ -184,7 +185,7 @@ Dialog {
                     }
 
                     Completion {
-                        id: completion
+                        id: matches
 
                         input: whose.input
                         people: dialog.shared

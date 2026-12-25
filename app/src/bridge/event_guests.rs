@@ -127,7 +127,7 @@ pub mod qobject {
     impl cxx_qt::Initialize for EventGuests {}
 }
 
-const ROLES: [&str; 4] = ["name", "address", "invalid", "spokenName"];
+const ROLES: [&str; 5] = ["name", "address", "invalid", "spokenName", "readable"];
 
 /// The Rust side of `EventGuests`.
 #[derive(Default)]
@@ -237,6 +237,8 @@ impl qobject::EventGuests {
             1 => text(&person.map_or_else(String::new, |person| clean(person.address().as_str()))),
             2 => QVariant::from(&person.is_none()),
             3 => text(&spoken_entry(entry)),
+            // Mails about meetings can't be encrypted.
+            4 => text(""),
             _ => QVariant::default(),
         }
     }

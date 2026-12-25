@@ -312,6 +312,12 @@ async fn it_follows_the_switch<W: World>() {
     };
     hand.bench.until("it is there readable", is_readable).await;
     protect(&hand.bench, compose, MailProtection::Encrypted);
+    // Until the text is encrypted, what is here stays as it was.
+    let is_encrypted = async || {
+        let row = hand.bench.store.draft(draft).await.unwrap().unwrap();
+        row.protection == my_mail_store::Protection::Encrypted
+    };
+    hand.bench.until("it is encrypted here", is_encrypted).await;
     keeps(&hand.bench, draft, WORDS).await;
     hand.closed(&[WORDS]).await;
     let is_alone = async || hand.rows().await.len() == 1;
@@ -410,7 +416,6 @@ async fn one_that_is_too_large_for_microsoft_stays_here() {
     hand.bench.locks.with(&[SAM]);
     let (compose, _) = secret(&mut hand.bench).await;
     hand.as_there().await;
-    let before = hand.bench.graph.count("POST /messages");
     hand.bench
         .attach(compose, "film.bin", &vec![7; LARGEST_WHOLE + 1]);
     let is_here = |state: &DraftState| {
@@ -418,7 +423,10 @@ async fn one_that_is_too_large_for_microsoft_stays_here() {
     };
     hand.bench.state(compose, is_here).await;
     tokio::time::sleep(MOMENT).await;
-    assert_eq!(hand.bench.graph.count("POST /messages"), before);
+    // Only what there is beside the file goes there.
+    let mail = hand.closed(&[WORDS]).await;
+    let (_, it) = inside(&mail).unwrap();
+    assert!(it.files.is_empty() && it.html.contains(WORDS));
     let file = hand.rows().await[0].files[0].id;
     hand.bench
         .send(WritingCommand::RemoveFile { compose, file });

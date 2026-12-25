@@ -1109,7 +1109,7 @@ impl<V: Vault> Protects for Protecting<V> {
         words: Option<(Secret, bool)>,
     ) -> Coming<'_, Result<(), NotProtected>> {
         Box::pin(async move {
-            if let Some((words, until_the_end)) = words {
+            let ask = if let Some((words, until_the_end)) = words {
                 match self.keys.unlock(key, &words, until_the_end).await {
                     Ok(()) => {}
                     Err(error) if error.is_wrong_passphrase() => {
@@ -1117,13 +1117,16 @@ impl<V: Vault> Protects for Protecting<V> {
                     }
                     Err(error) => return Err(error.into()),
                 }
-                locked(&self.held).insert(key, words);
-                return Ok(());
-            }
+                // Taken over from the keys below: one that is for one use would stay there, and open the next message unasked.
+                locked(&self.held).remove(&key);
+                Ask::Nobody
+            } else {
+                Ask::User
+            };
             let own = self.keys.store.own_keys().await?;
             let own = own.iter().find(|one| one.id == key);
             let own = own.ok_or(NotProtected::NoKeyOfOurs)?;
-            let words = self.words(own, Ask::User).await;
+            let words = self.words(own, ask).await;
             words
                 .map(drop)
                 .map_err(|why| NotProtected::Locked(key, why))

@@ -96,9 +96,11 @@ fn an_answer_that_would_go_readable_needs_a_yes_of_its_own() {
         "list shown state=\"rows\" rows=4",
         "focus moved item=messageList ",
     ]);
+    app.press(&[keysym::HOME]);
     desk.wait_until("the invitation shows", |desk| eyes.sees(desk, "Accept"));
     app.press(&[keysym::RETURN]);
-    app.focus("readingScroller");
+    // A screen reader runs.
+    app.focus("readingAloud");
     tab_to(&mut app, "acceptButton");
     app.press(&[keysym::SPACE]);
     app.focus("confirmCancel");

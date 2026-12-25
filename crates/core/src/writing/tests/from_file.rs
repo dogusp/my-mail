@@ -130,7 +130,16 @@ async fn an_encrypted_one_is_answered_encrypted() {
     let state = blocked(&mut bench, compose).await;
     assert!(state.protection.bar == ProtectionBar::AnswerGoesReadable);
     assert_eq!(state.subject, "Re: Encrypted message");
-    assert!(bench.graph.mails().is_empty());
+    // What lies at the server is closed.
+    let is_closed = |mail: &Mail| {
+        let raw = mail.raw.as_deref().unwrap_or_default();
+        let is_there = |words: &str| {
+            raw.windows(words.len())
+                .any(|part| part == words.as_bytes())
+        };
+        is_there("multipart/encrypted") && !is_there(WORDS) && !mail.html.contains(WORDS)
+    };
+    assert!(bench.graph.mails().iter().all(is_closed));
 }
 
 #[tokio::test]

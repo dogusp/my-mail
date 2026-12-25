@@ -166,7 +166,7 @@ const OTHERS: [(&str, &str); 18] = [
 
 /// Every other column that can hold a text, but `account_id`: no server's id is in it. The steps and changes, which hold JSON, name folders
 /// and messages by our own numbers.
-const NO_IDS: [&str; 312] = [
+const NO_IDS: [&str; 314] = [
     // Calendars: their ids are of the calendar's own server, and none of them names a mail, a folder or a conversation.
     "calendar_windows.cursor",
     "calendar_windows.rules",
@@ -322,6 +322,8 @@ const NO_IDS: [&str; 312] = [
     "draft_files.media_type",
     "draft_files.name",
     "draft_files.origin_account",
+    // Which of our keys opens it.
+    "draft_files.sealed_for",
     "draft_files.sha256",
     "draft_files.stored",
     "drafts.body",
@@ -330,6 +332,7 @@ const NO_IDS: [&str; 312] = [
     "drafts.purpose",
     // The text, encrypted.
     "drafts.sealed",
+    "drafts.sealed_for",
     "drafts.seen",
     "drafts.server_key",
     "drafts.written",

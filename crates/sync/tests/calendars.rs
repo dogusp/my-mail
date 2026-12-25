@@ -870,7 +870,11 @@ async fn guests_the_server_does_not_tell_get_a_mail() {
             assert_eq!(after.me[0], format!("mailto:{}", bench.world.me));
         }
         // What only the user sees is no news.
-        bench.changes("Design review", titled("Review")).await;
+        let own = EventWish {
+            reminder: Some(Some(5)),
+            ..EventWish::default()
+        };
+        bench.changes("Design review", own).await;
         bench.ends(ItemEnd::Over).await;
         assert_eq!(bench.letters().await, mails, "it was to tell nobody");
     }
@@ -2756,6 +2760,7 @@ async fn a_file_goes_along_with_the_event() {
     bench
         .creates(hour(3, 16, 13), with(&file), Duration::ZERO)
         .await;
+    bench.ends(ItemEnd::Over).await;
     bench.is_all_sent().await;
     let files = || {
         let mut mailbox = bench.world.graph().mailbox();

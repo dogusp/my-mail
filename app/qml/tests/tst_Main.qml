@@ -448,6 +448,9 @@ TestCase {
         Compose.append({ draftId: "4" })
         const protection = window.writingWindows.objectAt(0).parts.protection
         compare(protection.draftId, "4")
+        // Each of these brings the main window to the front.
+        for (let asked = 0; asked < 4; ++asked)
+            ignoreWarning("This plugin does not support raise()")
         PeopleKeys.calls = []
         protection.act("compare")
         compare(PeopleKeys.calls, ["compare paul.novak@example.com a1b2"])
@@ -1349,7 +1352,7 @@ TestCase {
     // Every section has its objects (DESIGN §3.9).
     function test_every_section_of_the_settings_opens() {
         // Once for each time that the window is asked to come to the front.
-        for (let time = 0; Qt.platform.pluginName === "offscreen" && time <= Settings.sections.length; ++time)
+        for (let time = 0; Qt.platform.pluginName === "offscreen" && time < Settings.sections.length + 2; ++time)
             ignoreWarning("This plugin does not support raise()")
         Session.screen = "accounts"
         tryVerify(() => window.mainScreen)
@@ -1358,7 +1361,7 @@ TestCase {
             tryVerify(() => window.settingsDialog.opened)
             compare(window.settingsDialog.section, section)
             const control = { "Accounts": "accountList", "Appearance": "themeCards", "Mail": "conversations",
-                              "Rules": "newRule", "Writing": "undoTimes", "Automatic replies": "replyMode",
+                              "Rules": "newRule", "Calendar": "weekStart", "Writing": "undoTimes", "Automatic replies": "replyMode",
                               "Notifications": "showNotifications", "Encryption": "askPassphrase",
                               "Import and export": "chooseFiles", "Keyboard": "keyField",
                               "About": "copyDetails" }[section]

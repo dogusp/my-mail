@@ -106,8 +106,16 @@ ListModel {
         questionAsked()
     }
     function signInAgain(row: int) { record("signInAgain " + row) }
-    function takes(row: int): bool { return get(row).kind === "calendar" && !get(row).readOnly }
-    function idOf(row: int): string { return get(row).calendarId }
-    function dropText(row: int): string { return "Move to " + get(row).name }
-    function dropMarks(row: int): string { return "8+" + get(row).name.length }
+    function takes(row: int): bool {
+        return get(row).kind === "calendar" && !get(row).readOnly
+    }
+    function idOf(row: int): string {
+        return get(row).calendarId
+    }
+    function dropText(row: int): string {
+        return "Move to " + get(row).name
+    }
+    function dropMarks(row: int): string {
+        return "8+" + get(row).name.length
+    }
 }

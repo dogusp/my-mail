@@ -276,9 +276,10 @@ proptest::proptest! {
         let (first, last) = (own[0], own[own.len() - 1]);
         proptest::prop_assert_eq!((first.date().2, last.plus(1).date().2), (1, 1));
         proptest::prop_assert_eq!(last, first.plus(whole(own.len()) - 1));
-        // No week is only of other months, and none is missing.
+        // There are five weeks at least, as in the month view; beyond them none is only of other months.
         proptest::prop_assert!(!face.cells[..7].iter().all(|cell| cell.outside));
-        proptest::prop_assert!(!face.cells[days.len() - 7..].iter().all(|cell| cell.outside));
+        proptest::prop_assert!(days.len() >= 35);
+        proptest::prop_assert!(days.len() == 35 || !face.cells[days.len() - 7..].iter().all(|cell| cell.outside));
     }
 }
 

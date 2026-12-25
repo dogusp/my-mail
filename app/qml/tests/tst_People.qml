@@ -81,7 +81,7 @@ TestCase {
         show.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Return)
         tryCompare(h.dialog, "subPage", "people")
-        waitForRendering(h)
+        waitForPolish(h)
         return h
     }
 
@@ -90,7 +90,7 @@ TestCase {
         h.dialog.page.focusRow(1, Qt.TabFocusReason)
         keyClick(Qt.Key_Return)
         tryCompare(h.dialog, "subPage", "person")
-        waitForRendering(h)
+        waitForPolish(h)
         return h
     }
 
@@ -240,7 +240,7 @@ TestCase {
         compare(h.dialog.page.title, "Nadia Torres")
         // Who isn't here any more leaves the list.
         h.dialog.showPerson("nobody@example.org")
-        waitForRendering(h)
+        waitForPolish(h)
         compare(h.dialog.subPage, "people")
     }
 
@@ -376,7 +376,7 @@ TestCase {
         window.width = 500
         window.height = 600
         tryVerify(() => h.dialog.narrow)
-        waitForRendering(h)
+        waitForPolish(h)
         compare(h.dialog.backText, "Encryption")
         verify(!h.dialog.page.backButton.visible)
         const row = part(h.dialog.page, "people").itemAtIndex(0)

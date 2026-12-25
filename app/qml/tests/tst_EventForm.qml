@@ -344,11 +344,12 @@ TestCase {
         const host = make(1040, host => { host.form.ownPart = true; host.form.calendarNote = "Priya Raman organises it" })
         verify(part(host, "formTitle").readOnly)
         verify(part(host, "formPlace").readOnly)
-        for (const name of ["formCalendar", "formDay", "formFrom", "formUntil", "formAllDay", "formRepeat", "formZone", "formOnline", "formAttach"])
+        for (const name of ["formCalendar", "formDay", "formFrom", "formUntil", "formAllDay", "formRepeat", "formZone", "formOnline"])
             verify(!part(host, name).enabled, name)
         for (const name of ["formShowsAs", "formReminder", "formCategory", "formPrivate", "formSend"])
             verify(part(host, name).enabled, name)
         verify(!part(host, "formFormat").visible)
+        verify(!part(host, "formAttach").visible)
         compare(part(host, "formCalendarNote").text, "Priya Raman organises it")
         host.form.held = true
         for (const name of ["formShowsAs", "formReminder", "formCategory", "formPrivate", "formSend", "formDiscard"])

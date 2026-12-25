@@ -74,6 +74,8 @@ fn hers(all: &[ListedCalendar]) -> Option<&ListedCalendar> {
 impl Bench {
     /// One account at Microsoft, in this directory, that granted this.
     pub(super) async fn at_microsoft(fake: &FakeGraph, tenant: &str, granted: &str) -> Self {
+        // It has calendars, also without an event.
+        fake.mailbox().calendar();
         let bench = Self::with(Vec::new(), |_| {}, fake.config()).await;
         bench.joins(1, tenant, granted, Where::Microsoft).await;
         bench
@@ -503,6 +505,13 @@ async fn trouble_is_not_said_to_be_a_no() {
     fake.mailbox().fail("/users/", 100, failing);
     let answer = bench.shares(opens(account, LENA, "")).await;
     assert_eq!(answer, cannot(SharedCannot::NoAnswer));
+    // The user's own is read meanwhile, and nothing of hers is there.
+    let own = async {
+        while bench.stored_calendars().await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, own).await.unwrap();
     assert_eq!(bench.stored_calendars().await, 1);
 
     for (number, place, why) in [

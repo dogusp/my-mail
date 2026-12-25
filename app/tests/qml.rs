@@ -22,7 +22,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 include!("../qml_module.rs");
 
@@ -289,26 +290,124 @@ fn run_qml_tests(input: &Path) -> (Output, String) {
     (output, log)
 }
 
+/// The files with tests, the largest first: those take longest.
+fn qml_test_files() -> Vec<PathBuf> {
+    let folder = app_dir().join("qml").join("tests");
+    let mut files: Vec<(u64, PathBuf)> = fs::read_dir(&folder)
+        .expect("the QML tests are there")
+        .map(|entry| entry.expect("the folder can be read"))
+        .filter(|entry| {
+            let path = entry.path();
+            let is_test = entry.file_name().to_string_lossy().starts_with("tst_");
+            is_test && path.extension().is_some_and(|extension| extension == "qml")
+        })
+        .map(|entry| (entry.metadata().expect("its size").len(), entry.path()))
+        .collect();
+    assert!(!files.is_empty(), "no tests in {}", folder.display());
+    files.sort();
+    files.into_iter().rev().map(|(_, path)| path).collect()
+}
+
+/// What is wrong with the run of one file, if anything.
+fn failure(output: &Output, log: &str) -> Option<String> {
+    let Some(totals) = log.lines().rev().find(|line| line.starts_with("Totals:")) else {
+        return Some("qmltestrunner printed no totals".to_owned());
+    };
+    if !output.status.success() || !totals.contains(" 0 failed") {
+        return Some(format!("{totals}, exit status {}", output.status));
+    }
+    let found = warnings(log);
+    (!found.is_empty()).then(|| format!("QML warnings are failures:\n{}", found.join("\n")))
+}
+
+/// Each file in a process of its own, several at the same time: one after the other they take twenty minutes.
 #[test]
 fn qml_tests_pass_without_warnings() {
-    let (output, log) = run_qml_tests(&app_dir().join("qml").join("tests"));
-    println!("{log}");
+    let files = qml_test_files();
+    test_import_tree();
+    let cores = std::thread::available_parallelism().map_or(2, usize::from);
+    let next = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..(cores / 2).clamp(1, 8) {
+            scope.spawn(|| {
+                while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let (output, log) = run_qml_tests(file);
+                    println!("{log}");
+                    if let Some(why) = failure(&output, &log) {
+                        let failure = format!("{}: {why}", file.display());
+                        failures.lock().unwrap().push(failure);
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
 
-    let totals = log
-        .lines()
-        .rev()
-        .find(|line| line.starts_with("Totals:"))
-        .unwrap_or_else(|| panic!("qmltestrunner printed no totals:\n{log}"));
-    assert!(
-        output.status.success(),
-        "QML tests failed ({totals}), exit status {}",
-        output.status
-    );
-    assert!(totals.contains(" 0 failed"), "QML tests failed: {totals}");
-    let found = warnings(&log);
+/// Whether `line` goes on with the statement of `before` though it was meant to begin one of its own: without semicolons a line that begins
+/// with a parenthesis calls what stands before it, and after `?.` even that isn't said.
+fn calls_the_line_before(before: &str, line: &str) -> bool {
+    let before = before.split(" //").next().unwrap_or_default().trim();
+    if !line.trim_start().starts_with(['(', '[', '`']) || before.is_empty() {
+        return false;
+    }
+    let is_head = ["if ", "for ", "while ", "} else if "]
+        .iter()
+        .any(|word| before.starts_with(word));
+    let ends_open = before.ends_with(|end: char| "{;,([:?=&|+-*/<>!}".contains(end))
+        || before.ends_with("return")
+        || before.ends_with("else");
+    !(ends_open || is_head && before.ends_with(')'))
+}
+
+#[test]
+fn no_line_is_called_by_the_next_one() {
+    assert!(calls_the_line_before(
+        "  hold?.rest() // first",
+        "  (a ? b : c).go()"
+    ));
+    assert!(!calls_the_line_before("if (a)", "    (a ? b : c).go()"));
+    assert!(!calls_the_line_before("go(a ||", "   (b && c))"));
+    let mut found = Vec::new();
+    let mut folders = vec![app_dir().join("qml")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).expect("the folder is there") {
+            let path = entry.expect("the folder can be read").path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if path.extension() != Some(OsStr::new("qml")) {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("QML is text");
+            let mut before = "";
+            // Where a condition goes over several lines, its last line ends the head.
+            let mut head = false;
+            for (at, line) in text.lines().enumerate() {
+                let bare = line.trim();
+                if bare.is_empty() || bare.starts_with("//") {
+                    continue;
+                }
+                if calls_the_line_before(before, line) && !head {
+                    found.push(format!("{}:{}: {bare}", path.display(), at + 1));
+                }
+                let begins = ["if (", "while (", "for ("]
+                    .iter()
+                    .any(|word| bare.contains(word));
+                head = (begins || head) && !bare.ends_with('{');
+                if head && !begins && !bare.ends_with(')') && !bare.ends_with(['|', '&']) {
+                    head = false;
+                }
+                before = line;
+            }
+        }
+    }
     assert!(
         found.is_empty(),
-        "QML warnings are failures:\n{}",
+        "give what comes first a name:\n{}",
         found.join("\n")
     );
 }
@@ -697,6 +796,7 @@ fn the_stand_ins_match_the_real_objects() {
         (
             "AccountPage",
             &[
+                "appPassword",
                 "calls",
                 "record",
                 "row",
@@ -1208,7 +1308,12 @@ const WRITING: [(&str, &[&str], &str, &str); 8] = [
         "Views/ComposeWindows.qml",
         "delegate: ComposeWindow {",
     ),
-    ("Draft", &["calls", "record", "closable"], "", ""),
+    (
+        "Draft",
+        &["calls", "record", "closable", "askAboutHidden"],
+        "",
+        "",
+    ),
     (
         "Recipients",
         &["calls", "record", "put", "fill"],
@@ -1270,7 +1375,12 @@ const DAILY: [(&str, &[&str], &str, &str); 8] = [
         "",
     ),
     ("MeetingReminder", &["calls", "next"], "", ""),
-    ("Reminders", &["calls", "record", "fill"], "", ""),
+    (
+        "Reminders",
+        &["calls", "record", "fill", "fillMore"],
+        "",
+        "",
+    ),
     ("Notifications", &["calls", "record"], "", ""),
     (
         "Search",
@@ -1411,6 +1521,7 @@ const CALENDAR: [(&str, &[&str], &str, &str); 14] = [
             "which",
             "moved",
             "cancel",
+            "readable",
             "again",
             "losses",
             "cancelAgain",
@@ -1720,7 +1831,7 @@ const FILES: [(&str, &[&str], &str, &str); 3] = [
     ("MailFilesList", &["source", "kept", "fill"], "", ""),
     (
         "MailSaving",
-        &["calls", "record", "rows", "show", "noRoom"],
+        &["calls", "record", "rows", "show", "noRoom", "hasMail"],
         "",
         "",
     ),
@@ -1764,7 +1875,9 @@ const COUNTED: [&str; 5] = [
 const KEYS: [(&str, &[&str], &str, &str); 3] = [
     (
         "KeyPage",
-        &["calls", "record", "groups", "line", "show"],
+        &[
+            "calls", "record", "groups", "line", "show", "found", "outside",
+        ],
         "",
         "",
     ),
@@ -2718,12 +2831,12 @@ const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
     ("2.7", 113),
     ("2.8", 5),
     ("2.9", 16),
-    ("2.12", 130),
+    ("2.12", 131),
     ("2.13", 83),
     ("2.14", 14),
-    ("2.15", 55),
+    ("2.15", 56),
     ("2.15a", 8),
-    ("2.16", 90),
+    ("2.16", 94),
 ];
 
 #[test]

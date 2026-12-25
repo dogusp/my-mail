@@ -340,8 +340,8 @@ fn events_are_found_and_left_again() {
     app.press(&[keysym::DOWN]);
     app.focus("choice1");
     app.press(&[keysym::RETURN]);
-    app.expect("events found shown found=1 filters=1");
     app.focus("filter-calendar");
+    app.expect("events found shown found=1 filters=1");
     app.press(&[keysym::ESCAPE]);
     app.focus("calendarHours");
 
@@ -518,7 +518,7 @@ fn the_small_month_and_the_reminders() {
     std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
     let mut app = desk.app_at_noon();
     app.expect_each(&[
-        "missed reminders shown count=1",
+        "a list of reminders shown count=1",
         "focus moved item=messageList ",
     ]);
     // Backwards: the folders, the header, the list of reminders.
@@ -529,7 +529,7 @@ fn the_small_month_and_the_reminders() {
     app.focus("remindersGotIt");
     app.press(&[keysym::RETURN]);
     app.expect_each(&[
-        "missed reminders shown count=0",
+        "a list of reminders shown count=0",
         "focus moved item=messageList ",
     ]);
     app.quit();

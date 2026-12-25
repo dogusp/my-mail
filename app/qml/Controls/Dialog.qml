@@ -101,7 +101,7 @@ T.Dialog {
         focusTaken = true
         initialHold?.rest()
         if (initialFocusItem)
-            initialFocusItem.forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason)
+            keeper.give(initialFocusItem, keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }
     // Whether it has the keys of the window; not while it fades away.
     readonly property bool engaged: keeper.engaged

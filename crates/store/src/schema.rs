@@ -1522,8 +1522,9 @@ pub(crate) mod tests {
     #[test]
     fn every_version_is_brought_up_to_date_with_its_data() {
         // What does not hang off an account: the counters, what the keyring still has to lose, the steps of Undo, which can span
-        // accounts, the user's signatures and last searches, and the files, which the store sweeps when the rows that use them are gone.
-        const SHARED: [&str; 11] = [
+        // accounts, the user's signatures and last searches, and the files, which the store sweeps when the rows that use them are gone, and the switch
+        // that keeps the words of opened messages.
+        const SHARED: [&str; 12] = [
             "entries_to_remove",
             "event_files",
             "recent_event_searches",
@@ -1535,6 +1536,7 @@ pub(crate) mod tests {
             "action_steps",
             "contents",
             "loose_contents",
+            "opened_text_rule",
         ];
         let rows = |connection: &Connection| -> Vec<(String, i64)> {
             let count = |table: String| {
@@ -1620,7 +1622,7 @@ pub(crate) mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(tables.len(), 121);
+        assert_eq!(tables.len(), 126);
         for (table, strict) in tables {
             assert_eq!(strict, 1, "{table} is not STRICT");
         }

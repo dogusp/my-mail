@@ -53,6 +53,8 @@ fn is_kept(shown: &ShownForm) -> bool {
 
 impl Bench {
     async fn at_files(fake: &FakeGraph) -> Self {
+        // It has calendars, also without an event.
+        fake.mailbox().calendar();
         Self::with(vec![Where::Microsoft], |_| {}, fake.config()).await
     }
 

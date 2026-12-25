@@ -412,6 +412,13 @@ impl Bench {
 /// The subjects of the messages in a file. Each has to be whole.
 fn subjects(path: &Path) -> Vec<String> {
     let mut texts = Vec::new();
+    // A calendar or an address book counts as one: what is in it is looked at elsewhere.
+    if path
+        .extension()
+        .is_some_and(|own| own == "ics" || own == "vcf")
+    {
+        return vec![path.file_name().unwrap().to_str().unwrap().to_owned()];
+    }
     if path.extension().is_some_and(|own| own == "mbox") {
         let file = std::io::BufReader::new(fs::File::open(path).unwrap());
         let mut reader = MboxReader::new(file).unwrap();

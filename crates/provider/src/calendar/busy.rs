@@ -12,8 +12,8 @@ use super::{Calendars, Span};
 
 /// How much is asked for at once: Microsoft takes less than 62 days, Google about three months.
 const PIECE: i64 = 60 * 86_400_000;
-/// The longest time that is asked for, and the most people.
-const MAX_SPAN: i64 = 800 * 86_400_000;
+/// The longest time that is asked for (a calendar of blocks is read a good year back and ahead), and the most people.
+const MAX_SPAN: i64 = 1_100 * 86_400_000;
 const MAX_PEOPLE: usize = 200;
 
 /// Some time somebody is not free.
@@ -57,7 +57,7 @@ pub(super) fn pieces(span: Span) -> Result<Vec<Span>, Refusal> {
         return Err(Refusal::Invalid("a time that ends before it begins"));
     }
     if last.saturating_sub(first) > MAX_SPAN {
-        return Err(Refusal::Invalid("busy times of more than two years"));
+        return Err(Refusal::Invalid("busy times of more than three years"));
     }
     let mut pieces = Vec::new();
     let mut from = first;
@@ -195,7 +195,7 @@ mod tests {
         for bad in [
             span(6, 6),
             span(6, 5),
-            span(0, 801 * DAY),
+            span(0, 1_101 * DAY),
             span(i64::MIN, i64::MAX),
         ] {
             assert!(pieces(bad).is_err());

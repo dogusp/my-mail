@@ -302,11 +302,17 @@ async fn one(
         told: item.told,
         told_before: item.told_before,
     };
-    // What goes with a plan is that of the plan, which is made anew.
+    let is_about_telling = matches!(
+        told.stands,
+        Stands::Asks(Asks::WouldTell | Asks::WhoTells { .. })
+    );
     let kept = match (&item.call, open) {
         (ItemCall::Event(call), Some(open)) if !has_plan(&call.work) => {
             kept(store, open, occurrence.is_none()).await?
         }
+        // The plan was agreed to, and who tells people changes nothing of it: made anew, it would ask for the same losses again.
+        _ if is_about_telling => store.item_plan(item.id).await?,
+        // Otherwise it is made anew.
         _ => None,
     };
     Ok(Waiting {

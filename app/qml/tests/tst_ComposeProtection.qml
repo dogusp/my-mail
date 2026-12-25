@@ -178,7 +178,7 @@ TestCase {
         const bar = part(view, "protectionBar")
         part(bar, "noticeAction").forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Return)
-        compare(model.calls, ["act unlock-keyring"])
+        tryCompare(model, "calls", ["act unlock-keyring"])
         model.bar = model.say({ icon: "lock", text: "Only Paul and you can read the text and files." })
         verify(bar.visible)
         tryCompare(testCase, "focused", "sendButton")

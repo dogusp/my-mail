@@ -469,6 +469,8 @@ mod tests {
         // The file stays encrypted, and its name doesn't tell what is inside.
         let mut choice = acting.choice().clone();
         choice.known.hides_subject = true;
+        // What is known of a selection that stays is not heard again.
+        acting.choose(super::super::acting::Choice::default());
         acting.choose(choice);
         assert_eq!(
             does(CommandId::SaveAs, None, &acting),
@@ -713,7 +715,7 @@ mod tests {
             takes_out(&MailAction::MoveToLabel(travel.clone()), &acting),
             "out of the bin"
         );
-        choose(&mut acting, home.id, 23, 2);
+        choose(&mut acting, home.id, 23, 3);
         assert!(
             !takes_out(&MailAction::MoveToLabel(travel), &acting),
             "it stays there"

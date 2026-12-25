@@ -505,6 +505,28 @@ pub(super) fn cases() -> Vec<Vec<Step>> {
     };
     vec![
         vec![Type, Quit, Open(4), Quit, Open(73)],
+        // Another device writes in a draft the moment it was put there, before it was seen: the user hears that there are two.
+        vec![
+            Type,
+            Saved,
+            Around(Moment::Write, true, Text),
+            TroubleAfter(Moment::Write, Moment::Bin, Wrong::Busy),
+            Send,
+            Run(55),
+            Online,
+            Around(Moment::Write, false, Alike),
+            Attach,
+            Send,
+            Run(47),
+            SetAccount,
+            Send,
+            Type,
+            Attach,
+            Close,
+            Run(44),
+            Open(4),
+            Step::Turn,
+        ],
         // A request is lost and its draft then deleted elsewhere; it is agreed to that the mail may arrive twice, and all of that comes
         // again: so does the question. Without a file nothing is done alike, which lets the look right before a sending pass.
         vec![

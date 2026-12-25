@@ -1,5 +1,7 @@
 //! A rule as the editor has it: what is wrong with it, where it can run, and the sentence it reads as.
 
+use std::collections::HashMap;
+
 use my_mail_model::{Importance, Rule, RuleAction, RuleFolder, RuleLine, RuleMailKind, RulePerson};
 use my_mail_model::{RulePrivacy, RuleTest, RuleToMe, ServerId, rule_text};
 use my_mail_provider::{RuleObstacle, RulesAt, rule_obstacles};
@@ -66,8 +68,16 @@ impl std::fmt::Debug for RuleChecked {
     }
 }
 
-/// Looks at `rule`, for an account whose server runs rules when `server` names it.
-pub(super) fn check(rule: &Rule<RuleFolder>, server: Option<RulesAt>) -> RuleChecked {
+/// What the folders of an account are called at its server.
+pub(super) type FolderIds = HashMap<my_mail_model::FolderId, ServerId>;
+
+/// Looks at `rule`, for an account whose server runs rules when `server` names it. `folders` are those of the account: which one it is
+/// can decide whether the server can run the rule, as at Google, where one is all mail and not a label.
+pub(super) fn check(
+    rule: &Rule<RuleFolder>,
+    server: Option<RulesAt>,
+    folders: &FolderIds,
+) -> RuleChecked {
     let mut mistakes = Vec::new();
     let mut look = |tests: &[RuleTest], line: fn(usize) -> RuleLine| {
         for (at, test) in tests.iter().enumerate() {
@@ -113,7 +123,10 @@ pub(super) fn check(rule: &Rule<RuleFolder>, server: Option<RulesAt>) -> RuleChe
 
     let obstacles = server.map_or_else(Vec::new, |server| {
         let named = rule.clone().cleaned().with_folders(|one| {
-            // Which folder it is counts here only as far as it is the same one or another.
+            if let Some(id) = one.id.and_then(|id| folders.get(&id)) {
+                return Ok(id.clone());
+            }
+            // Of one that isn't known it counts only that it is the same one or another.
             let own = one.id.map_or(0, my_mail_model::FolderId::raw);
             let id = one.server.unwrap_or_else(|| format!("folder-{own}"));
             id.parse::<ServerId>()
@@ -348,6 +361,20 @@ mod tests {
         RuleTest::SubjectHas(vec![word.to_owned()])
     }
 
+    /// At Google all mail is no label: a rule that takes mail out of the inbox and gives it a label is a filter there.
+    #[test]
+    fn at_google_all_mail_is_no_second_label() {
+        let all_mail = folder(4);
+        let label = RuleAction::Categorise(vec!["Travel".to_owned()]);
+        let both = rule(vec![has("x")], vec![RuleAction::MoveTo(all_mail), label]);
+        let id = my_mail_model::FolderId::from_raw(4).unwrap();
+        for (name, runs) in [("all-mail", RuleHome::Google), ("Label_4", RuleHome::Here)] {
+            let folders = FolderIds::from([(id, name.parse().unwrap())]);
+            let checked = check(&both, Some(RulesAt::Google), &folders);
+            assert_eq!(checked.runs, Some(runs), "{checked:?}");
+        }
+    }
+
     #[test]
     fn what_is_missing_is_named_with_its_line() {
         let nobody = RuleFolder {
@@ -366,7 +393,7 @@ mod tests {
             least: None,
             most: None,
         }];
-        let checked = check(&bad, Some(RulesAt::Microsoft));
+        let checked = check(&bad, Some(RulesAt::Microsoft), &FolderIds::new());
         assert_eq!(checked.runs, None);
         assert_eq!(
             checked.mistakes,
@@ -378,7 +405,7 @@ mod tests {
                 RuleMistake::Empty(RuleLine::Action(2)),
             ]
         );
-        let idle = check(&rule(vec![has("x")], vec![]), None);
+        let idle = check(&rule(vec![has("x")], vec![]), None, &FolderIds::new());
         assert_eq!(idle.mistakes, [RuleMistake::NoAction]);
     }
 
@@ -405,7 +432,7 @@ mod tests {
             stops: false,
         };
         for server in [None, Some(RulesAt::Microsoft), Some(RulesAt::Google)] {
-            let checked = check(&rule, server);
+            let checked = check(&rule, server, &FolderIds::new());
             assert_eq!(
                 checked.mistakes,
                 [
@@ -423,7 +450,7 @@ mod tests {
     fn it_runs_at_the_server_or_here_and_says_why() {
         let one = rule(vec![has("x")], vec![RuleAction::MoveTo(folder(3))]);
         let runs = |rule, server| {
-            let checked = check(rule, server);
+            let checked = check(rule, server, &FolderIds::new());
             (checked.runs, checked.obstacles.len(), checked.not_here)
         };
         assert_eq!(
@@ -449,7 +476,7 @@ mod tests {
             vec![RuleTest::HeadersHave(vec!["x".to_owned()])],
             vec![RuleAction::CopyTo(folder(3)), RuleAction::Flag],
         );
-        let checked = check(&both, Some(RulesAt::Microsoft));
+        let checked = check(&both, Some(RulesAt::Microsoft), &FolderIds::new());
         assert_eq!(checked.runs, None);
         assert_eq!(checked.mistakes, [RuleMistake::RunsNowhere]);
         assert_eq!(checked.not_here, [RuleLine::Test(0), RuleLine::Action(0)]);
@@ -514,6 +541,6 @@ mod tests {
         );
         let all = rule(vec![], vec![RuleAction::MarkRead]);
         assert_eq!(sentence(&all), "Every message · mark as read");
-        assert!(!format!("{:?}", check(&one, None)).contains("Travel"));
+        assert!(!format!("{:?}", check(&one, None, &FolderIds::new())).contains("Travel"));
     }
 }

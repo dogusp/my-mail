@@ -28,7 +28,7 @@ use crate::draft_copies::{self, DraftCopy, HAS_ALL, NewDraftCopy};
 use crate::draft_files::{Copied, CopyError, DraftFiles};
 use crate::keys::OwnKeyId;
 use crate::parcels::{self, Ending, ParcelRow, Protection};
-use crate::sealed_drafts::{leave_behind, not_held_back, suits};
+use crate::sealed_drafts::{leave_behind, not_held_back, suits, write_over, writes_over};
 use crate::{Store, StoreError, Touched, draft_rows, meeting_orders, messages};
 
 /// A draft to be kept.
@@ -419,15 +419,25 @@ pub(crate) fn lasting<T>(
     path: &Path,
     write: impl FnOnce(Db<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    durably(connection, path, |connection| {
-        let failed = |error| StoreError::from_sqlite(path, error);
+    let failed = |error| StoreError::from_sqlite(path, error);
+    // A mail that is written can be encrypted at any time, and then none of its earlier versions is to be found here.
+    let is_over = writes_over(connection).map_err(failed)?;
+    if !is_over {
+        write_over(connection, true).map_err(failed)?;
+    }
+    let written = durably(connection, path, |connection| {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
         let written = write(Db::new(&transaction, path))?;
         transaction.commit().map_err(failed)?;
         Ok(written)
-    })
+    });
+    if !is_over {
+        // Should this fail, more is written over than has to be.
+        let _ = write_over(connection, false);
+    }
+    written
 }
 
 fn number(value: i64) -> u32 {

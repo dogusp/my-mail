@@ -157,6 +157,13 @@ impl AddressBook {
         self.contacts.contains_key(id)
     }
 
+    /// The id of the first one who is called this.
+    pub(crate) fn named(&self, name: &str) -> Option<String> {
+        let is_it = |contact: &Contact| contact.properties.get("displayName") == Some(&json!(name));
+        let mut found = self.contacts.iter().filter(|(_, one)| is_it(one));
+        found.next().map(|(id, _)| id.clone())
+    }
+
     /// A property as it is at the server, one Graph never shows too.
     pub(crate) fn property(&self, id: &str, name: &str) -> Value {
         let contact = &self.contacts[id];

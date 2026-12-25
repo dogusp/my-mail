@@ -2147,14 +2147,15 @@ pub(super) async fn takes_of(homes: &dyn Homes, account: AccountId) -> [TakesThi
     [events, contacts]
 }
 
-fn things_of(target: &my_mail_store::ImportTarget) -> ImportThings {
+pub(super) fn things_of(target: &my_mail_store::ImportTarget) -> ImportThings {
     let sums = target.sums;
     ImportThings {
         name: target.name.as_str().to_owned(),
         is_there: target.state == TargetState::There,
         chosen: target.chosen,
         result: ImportResult {
-            there: sums.there,
+            // All that came in, as for mail: the store counts what was taken out again by itself.
+            there: sums.there + sums.removed,
             already: sums.already,
             failed: sums.failed,
             unsure: sums.unsure,

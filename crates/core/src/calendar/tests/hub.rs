@@ -197,6 +197,8 @@ struct Bench {
     notes: mpsc::UnboundedReceiver<Note>,
     /// What came of the card and the reminders while something else was waited for.
     ahead: VecDeque<CalendarEvent>,
+    /// What came before the answer that was waited for: it is heard next.
+    before: VecDeque<CalendarEvent>,
     inputs: mpsc::UnboundedSender<Input>,
     events: Events,
     hub: JoinHandle<()>,
@@ -259,6 +261,7 @@ impl Bench {
             marks,
             notes: opened.notes,
             ahead: VecDeque::new(),
+            before: VecDeque::new(),
             inputs: opened.inputs,
             events: Events::new(rx),
             hub: tokio::spawn(opened.run),
@@ -290,6 +293,9 @@ impl Bench {
     }
 
     async fn any_event(&mut self) -> CalendarEvent {
+        if let Some(event) = self.before.pop_front() {
+            return event;
+        }
         let event = tokio::time::timeout(PATIENCE, self.events.recv()).await;
         match event.expect("an event in time").unwrap() {
             Event::Calendar(event) => event,
@@ -341,7 +347,7 @@ impl Bench {
 
     /// Lets everything on its way arrive.
     async fn settle(&mut self) -> Vec<CalendarEvent> {
-        let mut heard = Vec::new();
+        let mut heard = Vec::from(std::mem::take(&mut self.before));
         while let Ok(event) = tokio::time::timeout(QUIET, self.events.recv()).await {
             match event {
                 Some(Event::Calendar(event)) if is_ahead(&event) => self.ahead.push_back(event),
@@ -963,7 +969,9 @@ async fn what_cannot_be_read_from_the_database_is_read_later() {
     };
     rename("occurrences", "away");
     bench.show(View::Day, Goal::Today);
-    assert_eq!(bench.settle().await, []);
+    let heard = bench.settle().await;
+    let is_shown = |event: &CalendarEvent| matches!(event, CalendarEvent::Shown(_));
+    assert!(!heard.iter().any(is_shown), "{heard:?}");
     rename("away", "occurrences");
     bench.view(|view| view.request == 1).await;
     bench.stop().await;

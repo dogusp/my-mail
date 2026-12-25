@@ -127,6 +127,21 @@ async fn once_it_is_encrypted_nothing_readable_of_it_is_on_the_disk() {
     assert!(matches!(read, Err(StoreError::DraftIsSealed)), "{read:?}");
 }
 
+/// It was saved many times before, longer and shorter: none of those versions is left either.
+#[tokio::test]
+async fn none_of_its_earlier_versions_is_on_the_disk_either() {
+    let (_root, store, id) = draft(None).await;
+    for times in [1, 3, 2, 40, 1, 2] {
+        let text = "<p>the-secret-words</p>".repeat(times);
+        let written = store.write_draft(id, "{}".to_owned(), Some(text));
+        assert!(written.await.unwrap().is_some());
+    }
+    assert_ne!(with_bytes(&store, "the-secret-words"), Vec::<String>::new());
+    let new = sealed(b"closed", Vec::new());
+    store.write_protected(id, new).await.unwrap().unwrap();
+    assert_eq!(with_bytes(&store, "the-secret-words"), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn the_table_takes_nothing_readable_into_an_encrypted_draft() {
     let (_root, store, id) = draft(None).await;

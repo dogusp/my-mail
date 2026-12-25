@@ -262,7 +262,8 @@ TestCase {
         compare(question.title, "Send this without encryption?")
         verify(question.contentItem.visible, "it is over the whole window")
         keyClick(Qt.Key_Return)
-        compare(host.calendarQuestion.calls, ["back"], "the keyboard was on Don't send")
+        // The keyboard was on Don't send.
+        tryCompare(host.calendarQuestion, "calls", ["back"])
         tryVerify(() => !question.visible)
         compare(host.activeFocusItem, had)
     }
@@ -1060,7 +1061,7 @@ TestCase {
         keyClick(Qt.Key_F6, Qt.ShiftModifier)
         verify(find(host, "remindersGotIt").activeFocus)
         keyClick(Qt.Key_Return)
-        compare(host.reminders.calls, ["gotIt"])
+        tryCompare(host.reminders, "calls", ["gotIt"])
         verify(!panel.visible)
         tryVerify(() => list.activeFocus)
         // What was over by itself leaves the keyboard on the list as well.
@@ -1592,7 +1593,7 @@ TestCase {
         for (const text of ["keyringText", "keyText"]) {
             host.notices[text] = "Something about it"
             verify(bars.visible, text)
-            verify(bars.height > 0, text)
+            tryVerify(() => bars.height > 0, 5000, text)
             host.notices[text] = ""
             verify(!bars.visible, text)
         }

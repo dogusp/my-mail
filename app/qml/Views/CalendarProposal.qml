@@ -10,7 +10,7 @@ Rectangle {
 
     signal chosen(string id)
 
-    objectName: "calendarProposal"
+    objectName: "otherTimeCard"
     visible: (proposal.title ?? "").length > 0
     implicitHeight: visible ? column.height + 2 * Theme.space14 : 0
     radius: Theme.radiusFloating

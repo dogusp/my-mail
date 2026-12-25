@@ -1377,7 +1377,7 @@ mod tests {
         let text = writing.to_stored().unwrap();
         let older = text.replace(",\"online_by\":\"nobody\"", "");
         assert_ne!(text, older);
-        let files = ",\"files\":{\"added\":[],\"removed\":[],\"unfinished\":[]}";
+        let files = ",\"files\":{\"added\":[],\"removed\":[],\"known\":[],\"unfinished\":[]}";
         assert!(older.contains(files), "{older}");
         let older = older.replace(files, "");
         assert_eq!(Writing::from_stored(&older).unwrap(), writing);

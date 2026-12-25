@@ -885,6 +885,7 @@ TestCase {
             invitation.setProperty(0, name, value)
         verify(find(host, "invitationCalendarDone").visible)
         tryVerify(() => find(host, "showInCalendar").activeFocus)
+        rest(find(host, "showInCalendar"))
         keyClick(Qt.Key_Space)
         compare(host.reading.calls, ["takeIntoCalendar 0", "showInCalendar 0"])
         host.width = 420

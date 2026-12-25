@@ -95,7 +95,7 @@ pub(crate) fn guarded(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new("setpriv");
     command
         .args(["--pdeathsig", "KILL", "--", "sh", "-c"])
-        .args(["ulimit -c 0; exec \"$0\" \"$@\""])
+        .args(["ulimit -S -c 0; exec \"$0\" \"$@\""])
         .arg(program);
     command
 }
@@ -1563,6 +1563,11 @@ impl Drop for App {
 /// The first card, with the keyboard in its address: Microsoft is chosen below it, without an address.
 pub(crate) fn choose_microsoft(app: &mut App) {
     app.focus("fieldInput");
+    choose_microsoft_from_the_field(app);
+}
+
+/// The same, when the keyboard is in the field for the address already.
+pub(crate) fn choose_microsoft_from_the_field(app: &mut App) {
     app.press(&[keysym::TAB]);
     app.focus("continueWithAddress");
     app.press(&[keysym::TAB]);

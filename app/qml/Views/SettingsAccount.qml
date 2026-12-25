@@ -22,9 +22,9 @@ SettingsPage {
         }
         if (action === "own-client" && page.account.question.text.length > 0) {
             if ((button as Button)?.visualFocus ?? false)
-                leaving.openFromKeyboard()
+                leavingQuestion.openFromKeyboard()
             else
-                leaving.openFromPointer()
+                leavingQuestion.openFromPointer()
             return
         }
         page.cardRequested(action, title)
@@ -194,7 +194,7 @@ SettingsPage {
 
     // The account's own servers for the calendar and contacts would leave it (DESIGN §3.35).
     ConfirmDialog {
-        id: leaving
+        id: leavingQuestion
 
         objectName: "leavingQuestion"
         title: page.account.question.title

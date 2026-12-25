@@ -20,6 +20,8 @@ ListView {
     acceptedButtons: Qt.NoButton
     interactive: contentHeight > height
     highlightMoveDuration: 0
+    // No rows made ahead: a list that gets shorter than the row being made next has Qt look for a row that is gone.
+    cacheBuffer: 0
     currentIndex: 0
     T.ScrollBar.vertical: ScrollBar {}
 

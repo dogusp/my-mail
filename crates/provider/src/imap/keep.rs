@@ -636,7 +636,10 @@ pub(super) async fn newest_in(
         validity,
     };
     let newest = connection.newest_uids(at, NEWEST).await?;
-    Ok(newest.iter().min().map(|first| Mark::new(validity, first)))
+    Ok(newest
+        .iter()
+        .min()
+        .map(|first| Mark::looked_from(validity, first)))
 }
 
 /// The same in the folder it lies in, at a server with folders.

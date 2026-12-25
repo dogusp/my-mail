@@ -101,6 +101,11 @@ fn parts(row: &DraftRow) -> impl Iterator<Item = Option<OwnKeyId>> + '_ {
     text.into_iter().chain(files)
 }
 
+/// Whether anything of the draft is closed for a key.
+pub(super) fn has_closed(row: &DraftRow) -> bool {
+    parts(row).next().is_some()
+}
+
 /// Closes everything of the draft `id` for the key its account uses now. `None` when that is so already, or the draft is another by now.
 async fn close_anew(
     store: &Store,
@@ -186,7 +191,7 @@ impl<M: Mailbox> Hub<M> {
             || self
                 .parcels
                 .values()
-                .any(|one| one.can_be_had(now) && parts(&one.row).next().is_some());
+                .any(|one| one.can_be_had(now) && has_closed(&one.row));
         if !is_wanted || self.stop_at.is_some() {
             return;
         }
