@@ -38,8 +38,8 @@ pub use after_cut::FoundBy;
 pub(crate) use by_mail::hash_of;
 pub use by_mail::{EventOfUid, EventsOfUid, MAX_REMEMBERED, MOST_REMEMBERED, MeetingByMail};
 pub use changes::{
-    AskedItem, ItemCall, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, LetGone, MOST_TRIES,
-    NewItemChange, WaitingItem,
+    AskedItem, Exchanged, ItemCall, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, LetGone,
+    MOST_TRIES, NewItemChange, WaitingItem,
 };
 pub use counting::{Counted, ToCount};
 pub(crate) use files::FILES;

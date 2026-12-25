@@ -76,7 +76,7 @@ impl Bench {
         self.rename_event(first(view), title).await;
     }
 
-    async fn rename_event(&self, event: EventId, title: &str) {
+    pub(super) async fn rename_event(&self, event: EventId, title: &str) {
         let open = self.store.open_event(event, None).await;
         let open = open.unwrap().unwrap();
         let seen = EventSeen {

@@ -98,8 +98,9 @@ async fn only_mail_that_can_have_left_is_named_before() {
     assert_eq!((one.told, one.told_before), (nobody, nobody));
     // Its place is taken by another one in one step, which is something new to the server.
     let other = telling(&mut world);
-    let exchanged = world.store.exchange_item_change(waiting, other).await;
-    assert!(matches!(exchanged.unwrap(), Some(ItemsAdded::Step(_))));
+    let exchanged = world.store.exchange_item_change(waiting, other, Vec::new());
+    let exchanged = exchanged.await.unwrap();
+    assert!(matches!(exchanged, Exchanged::Added(ItemsAdded::Step(_))));
     let second = only(&world).await.id;
     assert_ne!(second, waiting);
     assert_eq!(
@@ -110,8 +111,10 @@ async fn only_mail_that_can_have_left_is_named_before() {
     // One that is on its way, or over, keeps its place.
     let third = telling(&mut world);
     for id in [second, waiting] {
-        let exchanged = world.store.exchange_item_change(id, third.clone()).await;
-        assert_eq!(exchanged.unwrap(), None);
+        let exchanged = world
+            .store
+            .exchange_item_change(id, third.clone(), Vec::new());
+        assert_eq!(exchanged.await.unwrap(), Exchanged::TooLate);
     }
     assert_eq!(only(&world).await.id, second);
     assert_eq!(ask(&world, second).await.last_at, None);

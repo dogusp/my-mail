@@ -4931,6 +4931,11 @@ change, until the change is gone, so that `MayHaveHeard` asks about the one it m
 that they go too. `CalendarCommand::LetGo::with` carries those the user was told of; when more would go by the time it gets there, the store does nothing in that same step
 (`Store::let_item_change_go_with`) and `CalendarEvent::MoreGoes` brings the question again, with the change as it is.
 
+**A cut that is for the whole series by now** is exchanged for a change of the whole series (`Store::exchange_item_change`), in one step: both or neither. When the
+other one can't be stored (`ItemsAdded` has no `Step`: the event is to be moved, or gone), a savepoint brings the first one back with everything made on top of it. Later changes
+of the part it would have split off can't come along: `Question::GoesWith` says how many they are, the hub remembers which (`Shown::with`), and `Agreed::goes_with` holds
+for those alone. The store looks at them once more in the same step (`Exchanged::MoreGoes`).
+
 **Whether an event is as it was wished** is asked twice. `EventSaved::is_as_wished` says that every line of a file that was sent is there: what undoes or repeats
 a change goes by it. The user is told of what they can see: `Afterwards::of` asks `looks_as_wished` (`provider/src/calendar/dav/visible.rs`) when the first says no. It
 makes the wish once more from the kept file and compares both series as they are read: title, time, repetition and the days left out, place, the words, people with what they are to it,
@@ -4941,7 +4946,8 @@ or a parameter more at an `ATTENDEE`, is no news to anybody. At Microsoft and Go
 moment, and whether the others were told. They are read apart: `CalendarCommand::SeenCut` ends the first and `Seen` the second, and the entry goes when neither is left
 (`Afterwards::without_cut`, `without_telling`). `After::cut` names the series and finds each meeting `since` speaks of where it is now (`Store::meeting_on`: by the
 moment it was planned for, else as the only one planned for that day, else by what takes place then), as its name in the old series means nothing in the new one.
-`CutMeeting::is_certain` is false for the last, for one that would stand for two that are named, and for every day of a new series that began on another day: such a
+`CutMeeting::is_certain` is false for the last, for one that would stand for two that are named, and, unless it has the very key, wherever the cut didn't
+move the series to another hour of the same day: where the time stayed the key did too, and where the day is another one the days don't belong together. Such a
 meeting is shown, and "Cancel them there…" isn't offered. `CalendarView` has the bars, `CalendarQuestion` the dialog and the toast.
 
 **`QuickEvent`** (`QObject`): the small panel for a new event.

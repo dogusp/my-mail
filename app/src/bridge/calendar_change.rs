@@ -644,6 +644,7 @@ impl ChangeLogic {
                     }
                     Question::WholeSeries => asked.agreed.which = Some(Which::All),
                     Question::SecondMail { told, .. } => asked.agreed.knows = told,
+                    Question::GoesWith { .. } => asked.agreed.goes_with = true,
                 }
                 self.again(*asked);
             }
@@ -1575,6 +1576,17 @@ impl ChangeLogic {
                 losses,
             } => self.moves(asked, *is_made_anew, *mails, losses, calendar),
             Question::SecondMail { guests, .. } => second_mail(*guests),
+            // Nothing brings them back, so the way back has the keyboard.
+            Question::GoesWith { others } => Face {
+                kind: "dialog",
+                size: "small",
+                title: "Change the whole series?".to_owned(),
+                words: vec![words::cannot_come_along(*others)],
+                act: "Go on",
+                tone: "negative",
+                focused: "back",
+                ..Face::default()
+            },
         }
     }
 
@@ -1752,6 +1764,7 @@ const fn is_series(question: Option<&Question>, agreed: Agreed) -> bool {
                 | Question::LaterLose(_)
                 | Question::SeriesLoses(_)
                 | Question::WholeSeries
+                | Question::GoesWith { .. }
         )
     );
     asks || agreed.which.is_some()
@@ -1766,6 +1779,7 @@ fn was_answered(question: &Question, agreed: Agreed) -> bool {
         Question::WhoTells { .. } => agreed.tells.is_some(),
         Question::LaterLose(_) | Question::SeriesLoses(_) | Question::Move { .. } => agreed.losses,
         Question::SecondMail { .. } => agreed.knows != ToldGuests::default(),
+        Question::GoesWith { .. } => agreed.goes_with,
     }
 }
 

@@ -135,6 +135,8 @@ pub struct Agreed {
     pub tells: Option<(TellingChoice, bool)>,
     /// The mail guests may have got before and get a second time.
     pub knows: ToldGuests,
+    /// The later changes the user was shown last may go. It holds for those, and for no other.
+    pub goes_with: bool,
 }
 
 /// What the user has to say first.
@@ -185,6 +187,12 @@ pub enum Question {
         told: ToldGuests,
         /// So many people.
         guests: usize,
+    },
+    /// It is for the whole series by now, and later changes were made to the part that is not split off any more: they can't come along
+    /// ([`Agreed::goes_with`]).
+    GoesWith {
+        /// So many changes.
+        others: usize,
     },
 }
 
@@ -249,6 +257,8 @@ pub(super) struct Asking {
     pub(super) terms: Option<Terms>,
     /// The event as it is while they are asked.
     pub(super) seen: Option<EventSight>,
+    /// The later changes that go when they agree.
+    pub(super) with: Vec<ItemChangeId>,
     /// Somebody changed the event since the user saw it: "nothing was done yet".
     pub(super) was_changed: bool,
 }
@@ -281,12 +291,12 @@ struct Heard {
 }
 
 /// Which change it stands for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Instead {
     /// The same call, with what was agreed to now.
     Agreed(ItemChangeId),
-    /// Another call.
-    Another(ItemChangeId),
+    /// Another call. The later changes that need the first one go, as the user agreed.
+    Another(ItemChangeId, Vec<ItemChangeId>),
 }
 
 /// A calendar as far as it is needed here.
@@ -311,6 +321,8 @@ pub(super) struct Desk<M> {
     pub(super) agreed: Agreed,
     /// The event as it was when the user was asked something about it.
     pub(super) seen: Option<EventSight>,
+    /// The later changes the user was shown last ([`Agreed::goes_with`]).
+    pub(super) with: Vec<ItemChangeId>,
     /// Nobody can say when the series takes place after its first day.
     pub(super) is_first_only: bool,
     /// The reminder of new events with a time, where their calendar has none for all of its own.
@@ -374,7 +386,20 @@ fn asks(question: Question, terms: Option<Terms>) -> Stop {
         question,
         terms,
         seen: None,
+        with: Vec::new(),
         was_changed,
+    })
+    .into()
+}
+
+/// These later changes go as well, which is asked about.
+fn goes_with(with: Vec<ItemChangeId>) -> Stop {
+    Prepared::Asks(Asking {
+        question: Question::GoesWith { others: with.len() },
+        terms: None,
+        seen: None,
+        with,
+        was_changed: false,
     })
     .into()
 }
@@ -591,6 +616,11 @@ impl<M: Mailbox> Desk<M> {
                         was_changed,
                         // What was agreed to before stays agreed to while something else is asked.
                         terms: asking.terms.or_else(|| self.agreed_terms()),
+                        with: if asking.with.is_empty() {
+                            self.agreed_with().to_vec()
+                        } else {
+                            asking.with
+                        },
                         ..asking
                     }),
                     other => other,
@@ -619,6 +649,7 @@ impl<M: Mailbox> Desk<M> {
     /// already, is as it was.
     fn forget_what_was_agreed(&mut self) {
         (self.terms, self.seen) = (None, None);
+        self.with.clear();
         self.agreed = Agreed {
             tells: self.agreed.tells,
             knows: self.agreed.knows,
@@ -634,6 +665,15 @@ impl<M: Mailbox> Desk<M> {
     /// What the user agreed to, when it was this they were shown.
     fn agreed_terms(&self) -> Option<Terms> {
         self.terms.clone().filter(|_| self.agreed.losses)
+    }
+
+    /// The later changes the user agreed to lose.
+    fn agreed_with(&self) -> &[ItemChangeId] {
+        if self.agreed.goes_with {
+            &self.with
+        } else {
+            &[]
+        }
     }
 
     fn agreed_plan(&self) -> Option<Kept> {
@@ -1232,7 +1272,12 @@ impl<M: Mailbox> Desk<M> {
                     at: self.now,
                     ..call.clone()
                 };
-                let instead = Instead::Another(stopped.item.id);
+                // What was made to the later part alone since then has nothing to be made to any more.
+                let with = stopped.item.needed_by.clone();
+                if !with.iter().all(|one| self.agreed_with().contains(one)) {
+                    return Err(goes_with(with));
+                }
+                let instead = Instead::Another(stopped.item.id, with);
                 Ok(stopped.ready(ItemCall::Event(call), kept.clone(), instead))
             }
             CutStart::ChangedElsewhere(news) => Err(Stop::Changed(from.id, news)),

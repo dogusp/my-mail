@@ -182,6 +182,17 @@ pub(crate) fn goes_with(change: &WaitingChange) -> (String, String, &'static str
     (head, said, act)
 }
 
+/// A change of this one and all later ones is one of the whole series by now: what was changed of the later ones alone goes.
+pub(crate) fn cannot_come_along(others: usize) -> String {
+    if others == 1 {
+        "1 later change can't come along, as it was made to this one and all later ones.".to_owned()
+    } else {
+        format!(
+            "{others} later changes can't come along, as they were made to this one and all later ones."
+        )
+    }
+}
+
 /// The change is in the event, and its files are perhaps not what the user wanted: one stayed, or nobody could be told of them, or a new
 /// event stayed without them, as somebody works with it already. `None` when there is nothing of that to say.
 pub(crate) fn files_left(after: &After) -> Option<String> {

@@ -24,7 +24,7 @@ use my_mail_model::{
 };
 use my_mail_provider::calendar::{CalendarError, Calendars, Opened, Span};
 use my_mail_store::{
-    EventSight, ItemEnd, ItemsAdded, LetGone, MonthSpan, NewItemChange, SeriesInPart,
+    EventSight, Exchanged, ItemEnd, ItemsAdded, LetGone, MonthSpan, NewItemChange, SeriesInPart,
     ShownCalendar, Store, StoreError, ToldGuests, ViewSpan,
 };
 use my_mail_sync::{Activity, CalendarNotice, CalendarStatus, ProblemKind};
@@ -164,6 +164,17 @@ struct Told {
     status: Option<CalendarsStatus>,
 }
 
+/// What the user saw when they were asked something.
+#[derive(Default)]
+struct Shown {
+    /// What they agree to.
+    terms: Option<Terms>,
+    /// The event as it was then.
+    seen: Option<EventSight>,
+    /// The later changes that go with it.
+    with: Vec<ItemChangeId>,
+}
+
 #[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 struct Hub<M, D, C> {
     store: Store,
@@ -206,7 +217,7 @@ struct Hub<M, D, C> {
     acts: VecDeque<Acting>,
     prepared: mpsc::UnboundedSender<Result<Prepared, StoreError>>,
     /// What the user was asked last, and what goes with it when they agree.
-    asked_about: Option<(Act, Option<Terms>, Option<EventSight>)>,
+    asked_about: Option<(Act, Shown)>,
     /// The events that are looked at, with what was told of them last.
     looks: BTreeMap<u64, (Key, Option<Looked>)>,
     /// What the accounts can do; `None` while somebody is asking.
@@ -718,7 +729,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             rows.any(|row| row.key == *key && row.is_first_only)
         });
         let asked = self.asked_about.take().filter(|(about, ..)| *about == act);
-        let (terms, seen) = asked.map_or((None, None), |(_, terms, seen)| (terms, seen));
+        let Shown { terms, seen, with } = asked.map(|(_, shown)| shown).unwrap_or_default();
         let desk = Desk {
             store: self.store.clone(),
             clients: self.engines.clients(),
@@ -727,6 +738,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             terms,
             // What was written in a form is about the event as the form showed it.
             seen: seen.or_else(|| self.sight_of(form)),
+            with,
             agreed,
             is_first_only,
             reminder: self.settings.borrow().calendar.reminder,
@@ -748,7 +760,8 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         let done = match prepared {
             Ok(Prepared::Ready(ready)) => self.keep(request, ready, form).await,
             Ok(Prepared::Asks(asking)) => {
-                self.asked_about = Some((act, asking.terms, asking.seen));
+                let (terms, seen, with) = (asking.terms, asking.seen, asking.with);
+                self.asked_about = Some((act, Shown { terms, seen, with }));
                 Ok(CalendarEvent::Asks {
                     request,
                     question: Box::new(asking.question),
@@ -882,10 +895,12 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                     None => return Ok(too_late),
                 }
             }
-            Some(Instead::Another(id)) => {
-                match self.store.exchange_item_change(id, ready.change).await? {
-                    Some(stored) => stored,
-                    None => return Ok(too_late),
+            Some(Instead::Another(id, with)) => {
+                let exchanged = self.store.exchange_item_change(id, ready.change, with);
+                match exchanged.await? {
+                    Exchanged::Added(stored) => stored,
+                    // Whoever goes on with it again is asked about what came in between.
+                    Exchanged::TooLate | Exchanged::MoreGoes => return Ok(too_late),
                 }
             }
         };

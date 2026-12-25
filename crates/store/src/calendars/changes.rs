@@ -248,6 +248,17 @@ pub enum LetGone {
     MoreGoes,
 }
 
+/// What came of [`Store::exchange_item_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exchanged {
+    /// The other one was to be stored. Only with [`ItemsAdded::Step`] it was; after anything else all is as it was before.
+    Added(ItemsAdded),
+    /// The first one is on its way, or over: nothing was done.
+    TooLate,
+    /// Others need it that the user was not told of: nothing was done.
+    MoreGoes,
+}
+
 /// A change whose turn it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemToAsk {
@@ -751,7 +762,7 @@ impl Store {
     }
 
     /// Takes a change that failed or asked something away with those that need what it would have made, and stores another in its
-    /// place, both or neither. `None` when it is on its way, or over.
+    /// place, both or neither. The user was told of `others` ([`WaitingItem::needed_by`]): when more would go by now, nothing is done.
     ///
     /// # Errors
     ///
@@ -760,23 +771,37 @@ impl Store {
         &self,
         id: ItemChangeId,
         change: NewItemChange,
-    ) -> Result<Option<ItemsAdded>, StoreError> {
+        others: Vec<ItemChangeId>,
+    ) -> Result<Exchanged, StoreError> {
         self.step_with(Safe::AtOnce, vec![change], move |db, changes| {
             let Some(change) = ChangeRow::of(db, id.raw())? else {
-                return Ok(None);
+                return Ok(Exchanged::TooLate);
             };
             // Nobody asked them about that, and the other one is made of what is known now.
             let is_hidden = saw::is_hidden(db, &change)?;
-            if !let_go(db, id.raw())? {
-                return Ok(None);
+            // Whether the other one can be stored is only known without the first one, which comes back when it can't.
+            db.run("SAVEPOINT exchanged", [])?;
+            match let_go_with(db, id.raw(), Some(&others))? {
+                LetGone::Gone => {}
+                LetGone::OnItsWay => {
+                    db.run("RELEASE exchanged", [])?;
+                    return Ok(Exchanged::TooLate);
+                }
+                LetGone::MoreGoes => {
+                    db.run("RELEASE exchanged", [])?;
+                    return Ok(Exchanged::MoreGoes);
+                }
             }
             let added = add(db, changes, None)?;
-            if let ItemsAdded::Step(step) = added
-                && is_hidden
-            {
-                saw::hide(db, step)?;
+            match added {
+                ItemsAdded::Step(step) if is_hidden => saw::hide(db, step)?,
+                ItemsAdded::Step(_) => {}
+                ItemsAdded::StillMoving | ItemsAdded::Changed | ItemsAdded::Gone => {
+                    db.run("ROLLBACK TO exchanged", [])?;
+                }
             }
-            Ok(Some(added))
+            db.run("RELEASE exchanged", [])?;
+            Ok(Exchanged::Added(added))
         })
         .await
     }

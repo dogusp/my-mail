@@ -66,10 +66,12 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
      `cargo build`, `check`, `clippy`, `test` or `run`, no QML run, no test desk. `cargo fmt` is fine. As no compiler tells them,
      they read the types and signatures they use at their source, and their own diff from start to end.
   2. **Agents review** every part by reading, without building either. The writer mends what is found.
-  3. **The main session merges** all parts itself, **in the repository's own files** and not in a copy, so that the owner sees them there
-     (2026-12-25). Agents don't join each other's work.
-  4. When every part is in, **the main session builds once and runs the whole suite once**: fmt, clippy, all tests, the QML and
-     desk tests, and the app itself. That is before the push, and always before a release. What falls goes back to
+  3. **Everybody works in the repository itself** (the owner's permanent rule, 2026-12-25): agents write straight into the files of this
+     checkout, each in an area of its own. No copies of the code, no patches to join, no second build folder. Two parts that need the same
+     file come one after the other. Agents never commit, stash, reset or check out; the main session looks through the whole and commits.
+  4. When every part is in, **the main session builds once and runs the whole suite once**, in the repository and its own `target/`: fmt,
+     clippy, all tests, the QML and desk tests, and the app itself. **It starts only on the owner's word** (2026-12-25); a commit and push
+     may come before it and then say that nothing was built. Always before a release. What falls goes back to
      whoever wrote it, with the log; after the mend only what fell and what the mend touched runs again.
   Nothing is left out for speed: no test skipped, weakened or made smaller. A part says plainly that it is **not built** until
   that build was green; nobody writes "works" before. Live tests against the test accounts come at the end, before the release.
@@ -80,13 +82,14 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
 - **Work as a team of agents.** Plan the milestone, then hand independent parts to the agents in
   `.claude/agents/`: `rust-core`, `provider-api` for the core, `qml-ui` for the
   interface after `ux-designer` has decided how it works, `test-engineer` for the tests a part lacks,
-  `code-reviewer` and `security-reviewer` on every part before it is merged, `release-engineer`
-  for CI and packages. What the reviewers find is mended before the merge.
+  `code-reviewer` and `security-reviewer` on every part before it is committed, `release-engineer`
+  for CI and packages. What the reviewers find is mended before the commit.
 - **Skills** in `.claude/skills/`: `cxx-qt-bridge`, `qml-controls`, `testing`, `release`,
   `graph-mail`, `untrusted-content`. Read the relevant one before working in its area.
 - **`main` only** (the owner's rule, 2026-12-15): the whole project is developed on `main`. No
   feature branches, no worktrees, no agent isolation; `.claude/settings.json` denies them and a
   hook refuses an agent started in a worktree. Agents work in the main checkout, one area each.
+- **Nothing is left lying** (the owner, 2026-12-25): scratch files go into `target/tmp` and are deleted when the part is done.
 - **Agents always report.** A `SubagentStop` hook (`.claude/hooks/subagent-report.py`) sends an
   agent that stops without a final report back to write one; nobody waits on a silent agent.
 - **Commit and push to `main` without asking**: the owner's standing approval for this repository

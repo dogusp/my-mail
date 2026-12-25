@@ -647,8 +647,12 @@ async fn one_in_place_of_another_asks_about_what_that_one_hid() {
                 call: first.call,
                 kept: store.item_kept(first.id).await.unwrap(),
             };
-            let exchanged = store.exchange_item_change(first.id, change).await.unwrap();
-            assert!(matches!(exchanged, Some(crate::ItemsAdded::Step(_))));
+            let exchanged = store.exchange_item_change(first.id, change, Vec::new());
+            let exchanged = exchanged.await.unwrap();
+            assert!(matches!(
+                exchanged,
+                crate::Exchanged::Added(crate::ItemsAdded::Step(_))
+            ));
             scene.ask_all().await;
             scene
                 .asks_about_theirs(&format!("{kind:?} {about:?}"))

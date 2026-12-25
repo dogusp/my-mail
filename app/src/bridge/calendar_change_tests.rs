@@ -2360,6 +2360,55 @@ fn a_change_that_others_need_is_not_let_go_unasked() {
     assert_eq!(run.effects(), let_go(0));
 }
 
+/// "This one and all later ones" is the whole series by now, and somebody changed the later part since: that goes only with a yes.
+#[test]
+fn what_cannot_come_along_into_the_whole_series_is_asked_about() {
+    let mut run = Run::new();
+    let change = run.change(Deed::Change, Stands::Asks(Asks::WholeSeries));
+    let go_on = Act::GoOn { id: change.id };
+    run.logic.resolve(&change, Resolve::GoOn, Some(WINDOW));
+    let (request, act, _) = run.asked();
+    assert_eq!(act, go_on);
+    run.asks(request, Question::WholeSeries);
+    run.logic.choose("all");
+    let (request, _, now) = run.asked();
+    assert_eq!(now, agreed(Which::All));
+    run.asks(request, Question::GoesWith { others: 1 });
+    let face = run.face();
+    assert_eq!(
+        (face.kind, face.size, face.owner.as_str(), face.notice),
+        ("dialog", "small", "event-2", "")
+    );
+    assert_eq!(face.title, "Change the whole series?");
+    assert_eq!(
+        face.words,
+        ["1 later change can't come along, as it was made to this one and all later ones."]
+    );
+    // A second press of the same key throws nothing away.
+    assert_eq!(
+        (face.act, face.tone, face.focused, face.back),
+        ("Go on", "negative", "back", "Go back")
+    );
+    run.logic.act_on("");
+    let all = Agreed {
+        goes_with: true,
+        ..agreed(Which::All)
+    };
+    let (request, act, now) = run.asked();
+    assert_eq!((act, now), (go_on, all));
+
+    // One more came meanwhile: it is asked again, and the way back does nothing.
+    run.asks(request, Question::GoesWith { others: 2 });
+    let face = run.face();
+    assert!(
+        face.words[0].starts_with("2 later changes can't"),
+        "{face:?}"
+    );
+    assert_eq!(face.focused, "back");
+    run.logic.back();
+    assert_eq!((run.effects(), run.face()), (Vec::new(), Face::default()));
+}
+
 /// While "Got it" is open another change is made that needs this one. It was named nowhere, so it doesn't go either.
 #[test]
 fn what_came_while_the_guests_were_spoken_of_is_asked_about() {

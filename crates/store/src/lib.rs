@@ -106,7 +106,7 @@ pub use calendars::{
     AskedItem, CALENDAR_GONE, CHANGED_ELSEWHERE, CalendarContents, CalendarDeletion, CalendarLook,
     CalendarMonth, CalendarPage, CalendarView, CalendarWindow, Counted, EventDraftRow, EventName,
     EventOfUid, EventSearch, EventSight, EventSigns, EventsAhead, EventsFound, EventsOfUid,
-    FATE_UNKNOWN, FoundBy, FoundEvent, FoundEvents, GONE, ItemCall, ItemEnd, ItemNotice,
+    Exchanged, FATE_UNKNOWN, FoundBy, FoundEvent, FoundEvents, GONE, ItemCall, ItemEnd, ItemNotice,
     ItemOutcome, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, LOSES_SOMETHING, LetGone, MAX_LOOKS,
     MAX_REMEMBERED, MOST_PARTS, MOST_REMEMBERED, MOST_TRIES, MeetingByMail, MissingMeetings,
     MonthDay, MonthSpan, NewItemChange, NextEvent, OpenEvent, ReminderMark, SeriesInPart,

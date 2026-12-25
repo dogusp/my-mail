@@ -425,12 +425,13 @@ async fn after_cut(
     let new = after
         .event
         .filter(|_| matches!(call.work, EventWork::Cut { .. }));
-    // Where the new series begins on another day than the old one had there, a meeting of the same day is not the same meeting.
+    // A meeting is known by its day alone where the new series is at another hour of the same day. Where it begins on another day than the
+    // old one had there, or its time is as it was, one of the same day that has another key is not the same meeting.
     let begins = match &call.work {
         EventWork::Cut { wish, .. } => wish.time.as_ref().map(EventTime::first_day),
         _ => None,
     };
-    let keeps_its_days = begins.is_none_or(|day| cut.on == Some(day));
+    let keeps_its_days = begins.is_some_and(|day| cut.on == Some(day));
     let changed = since.changed.iter().map(|one| one.key);
     let later = since.called_off.iter().chain(&since.perhaps_called_off);
     let later = later.copied().chain(changed).map(|key| (new, key));

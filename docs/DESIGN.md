@@ -2684,8 +2684,8 @@ before Tuesday 15 December. This is in your calendar now:", with these lines, ea
   new series. A change that somebody made in the same moment may be missing."
 - **"Cancel it there…"** ("Cancel them there…") stands under its line and leads to the question about cancelling, which names the meeting: "Cancel
   “Design review” on Tue 22 December?" It is only there when every one of the meetings was found in the new series
-  for certain: by the time it was planned for, or as the only one planned for that day. Another meeting that was moved to the day is never cancelled in
-  its place; a press on the day still shows it.
+  for certain: by the time it was planned for, or, where the series goes on at another time of the same day, as the only
+  one planned for that day. Another meeting that was moved to the day is never cancelled in its place; a press on the day still shows it.
 - **A press on a day** opens its meeting; when nobody finds it any more, the calendar shows that day.
 - The dialog waits while another question is open. "Got it", `Esc` and every other way out of it count as read; the bar goes then.
 
@@ -2784,6 +2784,12 @@ have others behind it that were made on top of it: they can't be sent without it
 first when there are such changes, and only then: "Discard “Site visit”?" "1 later change to it goes too, as it needs this one." ("2 later changes to it
 go too, as they need this one."), for a calendar "in it" in place of "to it". The button is "Discard both" ("Discard them all"), in red; with "Take over
 what somebody else saved?" it is "Take that over". **Go back** has the focus, as nothing brings them back.
+
+**Later changes that can't come along** (2026-12-25, written by the same rules, from the same dialog). "This one and all later ones" stopped, as it would
+be a change of the whole series by now, and the later part was changed again since. After "Go on" and "The whole series": "Change the whole series?"
+"1 later change can't come along, as it was made to this one and all later ones." ("2 later changes can't come along, as they were made to this one and
+all later ones."). **Go on**, in red; **Go back** has the focus and leaves everything as it is. It is asked only when there are such changes, and again
+when one more came. A deletion of "this one and all later ones" has none.
 
 ### 3.30 The calendar's states (drawn and approved on 2026-12-23, board Cal4States)
 

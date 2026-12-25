@@ -388,6 +388,22 @@ fn what_goes_with_a_change_is_counted() {
 }
 
 #[test]
+fn what_cannot_come_along_is_counted() {
+    for (others, words) in [
+        (
+            1,
+            "1 later change can't come along, as it was made to this one and all later ones.",
+        ),
+        (
+            2,
+            "2 later changes can't come along, as they were made to this one and all later ones.",
+        ),
+    ] {
+        assert_eq!(cannot_come_along(others), words);
+    }
+}
+
+#[test]
 fn what_was_decided_too_late_or_not_stored_is_said() {
     let title = Some("Site visit");
     for (said, words) in [

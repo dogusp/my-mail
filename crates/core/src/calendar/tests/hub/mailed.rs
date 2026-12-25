@@ -216,6 +216,7 @@ const CANCELS: Agreed = Agreed {
         invited: false,
         called_off: false,
     },
+    goes_with: false,
 };
 
 // ----- By itself -----
@@ -548,6 +549,21 @@ async fn details_left(bench: &Bench) -> Vec<After> {
     left.unwrap()
 }
 
+/// What was wished: from this day of December on, two hours later.
+fn two_hours_later(date: u8) -> EventWish {
+    let at = |hour, minute| {
+        let shown = my_mail_model::LocalTime::new(day(2026, 12, date), hour, minute, 0);
+        (shown.unwrap(), my_mail_model::Clock::Utc)
+    };
+    EventWish {
+        time: Some(EventTime::Timed {
+            start: at(10, 30),
+            end: at(11, 0),
+        }),
+        ..EventWish::default()
+    }
+}
+
 /// The daily series goes on two hours later from Tuesday on, and this happened to the old one meanwhile.
 async fn cut_since(since: SinceCut, wish: EventWish) -> (FakeDav, Bench) {
     let (fake, mut bench, key) = with(daily(), "daily").await;
@@ -624,7 +640,7 @@ async fn what_is_named_after_a_cut_is_found_in_the_series_it_is_in() {
         came_back: vec![half_past_eight(31)],
         ..SinceCut::default()
     };
-    let (_fake, mut bench) = cut_since(since.clone(), EventWish::default()).await;
+    let (_fake, mut bench) = cut_since(since.clone(), two_hours_later(22)).await;
     // The new series is counted out a moment later.
     let is_found = |all: &[After]| {
         let cut = all.first().and_then(|one| one.cut.as_ref());
@@ -743,7 +759,7 @@ async fn a_neighbour_that_was_moved_there_is_not_the_meeting_that_was_named() {
         called_off: vec![half_past_eight(24)],
         ..SinceCut::default()
     };
-    let (_fake, mut bench) = cut_since(since, EventWish::default()).await;
+    let (_fake, mut bench) = cut_since(since, two_hours_later(22)).await;
     let named = half_past_eight(24);
     let left = bench.after(|all| certain(all) == [(named, true)]).await;
     let its_key = left[0].cut.as_ref().unwrap().meetings[0].key.clone();
@@ -786,7 +802,7 @@ async fn one_meeting_is_not_taken_for_two_that_are_named() {
         perhaps_called_off: vec![half_past_eight(25)],
         ..SinceCut::default()
     };
-    let (_fake, mut bench) = cut_since(since, EventWish::default()).await;
+    let (_fake, mut bench) = cut_since(since, two_hours_later(22)).await;
     let wanted = [
         (twice[0], false),
         (twice[1], false),
@@ -803,20 +819,31 @@ async fn in_a_series_that_moved_to_other_days_no_meeting_is_found_by_its_day_for
         called_off: vec![half_past_eight(24)],
         ..SinceCut::default()
     };
-    let at = |hour| {
-        let shown = my_mail_model::LocalTime::new(day(2026, 12, 23), hour, 0, 0);
-        (shown.unwrap(), my_mail_model::Clock::Utc)
+    let (_fake, mut bench) = cut_since(since, two_hours_later(23)).await;
+    let wanted = [(half_past_eight(24), false)];
+    bench.after(|all| certain(all) == wanted).await;
+    bench.stop().await;
+}
+
+/// The time was left as it was, so the meeting that is named has the key it had. It is cancelled already, and what else is planned for
+/// that day is the other one of two.
+#[tokio::test]
+async fn where_the_time_was_not_changed_another_meeting_of_the_day_is_not_the_one_that_was_named() {
+    let its_own: OccurrenceKey = "20261225T103000Z".parse().unwrap();
+    let since = SinceCut {
+        called_off: vec![half_past_eight(24), its_own],
+        ..SinceCut::default()
     };
     let wish = EventWish {
-        time: Some(EventTime::Timed {
-            start: at(10),
-            end: at(11),
-        }),
+        title: Some("daily".to_owned()),
         ..EventWish::default()
     };
     let (_fake, mut bench) = cut_since(since, wish).await;
-    let wanted = [(half_past_eight(24), false)];
-    bench.after(|all| certain(all) == wanted).await;
+    let wanted = [(half_past_eight(24), false), (its_own, true)];
+    let left = bench.after(|all| certain(all) == wanted).await;
+    // The day is still shown.
+    let meetings = &left[0].cut.as_ref().unwrap().meetings;
+    assert_eq!(meetings[0].day, day(2026, 12, 24));
     bench.stop().await;
 }
 

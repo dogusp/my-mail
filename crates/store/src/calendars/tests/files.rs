@@ -7,7 +7,7 @@ use my_mail_model::{
 
 use super::world::{Kind, World, moment, time};
 use crate::StoreError;
-use crate::calendars::changes::{ItemCall, ItemsAdded, NewItemChange};
+use crate::calendars::changes::{Exchanged, ItemCall, ItemsAdded, NewItemChange};
 use crate::calendars::keeps::EventDraftRow;
 use crate::draft_files::Copied;
 
@@ -205,8 +205,9 @@ async fn a_change_in_the_place_of_another_has_its_own_copies() {
     // Another change in its place takes over what it names.
     stop(&world, id).await;
     let other = new_event(&mut world, &[&two]);
-    let exchanged = world.store.exchange_item_change(id, other).await.unwrap();
-    assert!(matches!(exchanged, Some(ItemsAdded::Step(_))));
+    let exchanged = world.store.exchange_item_change(id, other, Vec::new());
+    let exchanged = exchanged.await.unwrap();
+    assert!(matches!(exchanged, Exchanged::Added(ItemsAdded::Step(_))));
     world.store.tidy_event_files().await.unwrap();
     assert!(is_there(&world, &two));
 }

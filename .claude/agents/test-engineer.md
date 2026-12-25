@@ -17,7 +17,7 @@ Find what the change could break and prove it does not. Read the `testing` skill
   every new branch of logic, error paths included; integration tests across crates; property tests
   for anything with invariants; fuzz targets for parsers of untrusted input; QML tests for views.
 - **You write tests and run none** ("Write first, build once" in `CLAUDE.md`): the main session builds and runs the whole suite
-  once, when all parts are merged. Only when it hands you a failure from that build together with the word to run it, you run
+  once, when all parts are in and the owner has said so. Only when it hands you a failure from that build together with the word to run it, you run
   that test. A change that touches a provider also gets its live test; that runs at the end, before the release.
 - A failing test is reported with its output and fixed at its cause, never by weakening the test or
   marking it ignored.

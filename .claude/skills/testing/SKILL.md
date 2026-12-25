@@ -30,7 +30,7 @@ Nothing is "done" until it ran. Report real results, with output when something 
 | App | the built app, run and used | `cargo run -p my-mail` on Linux, Wayland and X11 |
 
 **When they run** ("Write first, build once" in `CLAUDE.md`, the owner's permanent rule, 2026-12-25): agents write tests and
-run none. The main session merges all parts, then runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+run none. When all parts are in and the owner has said so, the main session runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
 and every row above except the live tests once, before the push. Independent suites run side by side as long as the computer
 carries it. What falls is mended by whoever wrote it, and only that and what the mend touched runs again. Live tests come at
 the end, before the release.

@@ -3657,3 +3657,110 @@ async fn what_is_written_outlives_its_event_and_its_calendar() {
     assert_eq!((kept[0].id, kept[0].event), (Some(draft), None));
     assert!(kept[0].is_change, "it is never sent as a new one unasked");
 }
+
+/// "This one and all later ones" of a series, stopped as it would be a change of the whole series by now. The later part has another
+/// title since then. What stands in its place, and what waits.
+async fn cut_with_a_later_change() -> (World, String, EventId, Vec<WaitingItem>) {
+    let (mut world, name) = one_event(Kind::Apart, "daily", 10, Some((1, 5))).await;
+    let event = shown(&world, "daily").await.event;
+    let cut = EventWork::Cut {
+        seen: EventSeen {
+            id: id(&name),
+            occurrence: Some(key(10 + 48)),
+        },
+        wish: Box::new(EventWish {
+            title: Some("later".to_owned()),
+            ..EventWish::default()
+        }),
+        key: world.key(),
+    };
+    act(&mut world, 0, event, cut).await;
+    world.count().await;
+    let stopped = only(&world).await.id;
+    let made = shown(&world, "later").await.event;
+    let open = world.store.open_event(made, None).await.unwrap();
+    let asks = world
+        .store
+        .item_change_question(stopped, "whole_series".to_owned());
+    asks.await.unwrap();
+    let made_id = open.unwrap().event.id;
+    act(&mut world, 0, made, change(made_id.as_str(), "newer")).await;
+    let waiting = world.store.waiting_items().await.unwrap();
+    assert_eq!(waiting.len(), 2);
+    assert_eq!(waiting[0].needed_by, [waiting[1].id]);
+    (world, name, event, waiting)
+}
+
+/// The same for the whole series, as it is known now.
+async fn of_the_whole(world: &mut World, stopped: &WaitingItem, name: &str) -> NewItemChange {
+    NewItemChange {
+        account: stopped.account,
+        call: world.event_call(0, change(name, "whole")),
+        kept: world.store.item_kept(stopped.id).await.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn what_was_made_to_the_part_of_a_cut_goes_only_with_a_yes() {
+    let (mut world, name, _, before) = cut_with_a_later_change().await;
+    let whole = of_the_whole(&mut world, &before[0], &name).await;
+    let screen = world.screen().await;
+    let exchange = |others| {
+        world
+            .store
+            .exchange_item_change(before[0].id, whole.clone(), others)
+    };
+    // Whoever was told of nothing, or of something else, was not asked.
+    for others in [Vec::new(), vec![before[0].id]] {
+        assert_eq!(exchange(others).await.unwrap(), Exchanged::MoreGoes);
+        assert_eq!(world.store.waiting_items().await.unwrap(), before);
+        assert_eq!(world.screen().await, screen);
+    }
+    let exchanged = exchange(before[0].needed_by.clone()).await.unwrap();
+    assert!(matches!(exchanged, Exchanged::Added(ItemsAdded::Step(_))));
+    let left = only(&world).await;
+    assert_eq!(left.call, whole.call);
+    world.count().await;
+    let screen = world.screen().await;
+    let titles: Vec<_> = screen.iter().map(|(_, title, _)| title.as_str()).collect();
+    assert_eq!(titles, ["whole"; 5]);
+    // It is over: once more takes nothing away.
+    let again = world
+        .store
+        .exchange_item_change(before[0].id, whole, Vec::new());
+    assert_eq!(again.await.unwrap(), Exchanged::TooLate);
+    assert_eq!(only(&world).await.id, left.id);
+}
+
+/// Both or neither: where the other one can't be stored, the first one stands as it stood, with what was made on top of it.
+#[tokio::test]
+async fn a_change_whose_place_cannot_be_taken_stays() {
+    let (mut world, name, event, before) = cut_with_a_later_change().await;
+    let others = before[0].needed_by.clone();
+    let screen = world.screen().await;
+    let nowhere = of_the_whole(&mut world, &before[0], "nowhere").await;
+    let exchanged = world
+        .store
+        .exchange_item_change(before[0].id, nowhere, others.clone());
+    assert_eq!(exchanged.await.unwrap(), Exchanged::Added(ItemsAdded::Gone));
+    assert_eq!(world.store.waiting_items().await.unwrap(), before);
+    assert_eq!(world.screen().await, screen);
+
+    // The series is to go to another calendar, which waits behind the cut.
+    let call = to_other(&mut world, &name);
+    let added = world.add(call, Some(event), None).await;
+    assert!(matches!(added, ItemsAdded::Step(_)));
+    let before = world.store.waiting_items().await.unwrap();
+    assert_eq!((before.len(), &before[0].needed_by), (3, &others));
+    let screen = world.screen().await;
+    let whole = of_the_whole(&mut world, &before[0], &name).await;
+    let exchanged = world
+        .store
+        .exchange_item_change(before[0].id, whole, others);
+    assert_eq!(
+        exchanged.await.unwrap(),
+        Exchanged::Added(ItemsAdded::StillMoving)
+    );
+    assert_eq!(world.store.waiting_items().await.unwrap(), before);
+    assert_eq!(world.screen().await, screen);
+}

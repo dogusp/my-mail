@@ -1,9 +1,9 @@
 use my_mail_compose::UndoWindow;
 use my_mail_model::{
-    AttendeeKind, CalendarId, EmailAddress, EventDraft, EventTime, EventWish, Invitee, MoveCall,
-    Telling, TellingChoice, Timestamp,
+    AttendeeKind, CalendarId, EmailAddress, EventDraft, EventId, EventTime, EventWish, Invitee,
+    MoveCall, NewItemKey, Telling, TellingChoice, Timestamp,
 };
-use my_mail_store::ItemCall;
+use my_mail_store::{ItemCall, ItemsAdded, NewItemChange};
 
 use super::*;
 use crate::calendar::{
@@ -716,6 +716,125 @@ async fn a_cut_with_nothing_before_it_any_more_is_for_the_whole_series_once_the_
     bench.does(&go_on, only(Which::All)).await;
     text_has(&fake, "daily.ics", "SUMMARY:walk").await;
     assert_eq!(fake.names("work").len(), 1, "no second series");
+    bench.stop().await;
+}
+
+/// The daily series begins with the meeting it was cut at by now, and the cut asks whether it may be for the whole series.
+async fn whole_by_now(others: Vec<Where>) -> (FakeDav, Bench, WaitingChange) {
+    let fake = dav().await;
+    fake.remove("work", "stand-up.ics");
+    fake.put("work", "daily.ics", daily());
+    let mut places = vec![at_dav(&fake).await];
+    places.extend(others);
+    let mut bench = Bench::new(places).await;
+    let begins_today = daily()
+        .replace("20261221T083000Z", "20261222T083000Z")
+        .replace("20261221T090000Z", "20261222T090000Z");
+    let stopped = cut_meanwhile(&fake, &mut bench, |key| titled(key, "walk"), begins_today).await;
+    assert_eq!(stopped.stands, Stands::Asks(Asks::WholeSeries));
+    (fake, bench, stopped)
+}
+
+/// The later part, which a cut that waits makes.
+fn made_by(bench: &Bench, cut: &WaitingChange) -> EventId {
+    let made = "SELECT makes_id FROM item_changes WHERE id = ?1";
+    let made = bench
+        .database()
+        .query_row(made, [cut.id.raw()], |row| row.get(0));
+    EventId::from_raw(made.unwrap()).unwrap()
+}
+
+/// What was changed of the later part alone can't come along, and nobody loses it unasked.
+#[tokio::test]
+async fn a_cut_that_becomes_the_whole_series_says_which_later_changes_go() {
+    let (fake, mut bench, stopped) = whole_by_now(Vec::new()).await;
+    let made = made_by(&bench, &stopped);
+    bench.rename_event(made, "run").await;
+    let go_on = Act::GoOn { id: stopped.id };
+    let asks = |others| Answer::Asks(Question::GoesWith { others }, false);
+    assert_eq!(bench.acts(&go_on, only(Which::All)).await, asks(1));
+    // One more came while they were asked.
+    bench.rename_event(made, "swim").await;
+    let agreed = Agreed {
+        goes_with: true,
+        ..only(Which::All)
+    };
+    assert_eq!(bench.acts(&go_on, agreed).await, asks(2));
+    let waiting = bench.store.waiting_items().await.unwrap();
+    assert_eq!(waiting.len(), 3, "nothing was done");
+    assert_eq!(waiting[0].id, stopped.id);
+
+    bench.does(&go_on, agreed).await;
+    text_has(&fake, "daily.ics", "SUMMARY:walk").await;
+    assert_eq!(fake.names("work").len(), 1, "no second series");
+    let over = async {
+        while !bench.store.waiting_items().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, over).await.unwrap();
+    bench.stop().await;
+}
+
+/// "They hold for what was shown last": a yes to what was not shown is none.
+#[tokio::test]
+async fn nobody_agrees_to_later_changes_they_were_not_shown() {
+    let (_fake, mut bench, stopped) = whole_by_now(Vec::new()).await;
+    let made = made_by(&bench, &stopped);
+    bench.rename_event(made, "run").await;
+    let agreed = Agreed {
+        goes_with: true,
+        ..only(Which::All)
+    };
+    let asked = bench.acts(&Act::GoOn { id: stopped.id }, agreed).await;
+    assert_eq!(asked, Answer::Asks(Question::GoesWith { others: 1 }, false));
+    assert_eq!(bench.store.waiting_items().await.unwrap().len(), 2);
+    bench.stop().await;
+}
+
+/// The series is to go to another calendar after the cut. Nothing takes the place of the cut then, and the cut isn't lost by that.
+#[tokio::test]
+async fn a_cut_whose_series_is_to_be_moved_stays_as_it_is() {
+    let second = FakeDav::start(Manner::default()).await;
+    let (_fake, mut bench, stopped) = whole_by_now(vec![at_dav(&second).await]).await;
+    let target = bench.account(1);
+    let read = async {
+        loop {
+            let all = bench.store.calendars().await.unwrap();
+            if let Some(one) = all.into_iter().find(|one| one.account == target) {
+                return one.record.calendar.id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let to = tokio::time::timeout(PATIENCE, read).await.unwrap();
+    let cut = bench.store.waiting_items().await.unwrap().remove(0);
+    let ItemCall::Event(call) = &cut.call else {
+        panic!("{cut:?}")
+    };
+    let change = NewItemChange {
+        account: cut.account,
+        call: ItemCall::Move(MoveCall {
+            from: call.calendar.clone(),
+            event: call.work.seen().unwrap().id.clone(),
+            account: Some(target),
+            to,
+            key: NewItemKey::random(Timestamp::now()),
+            telling: Telling::Nobody,
+            called_off: None,
+            at: Timestamp::now(),
+        }),
+        kept: bench.store.item_kept(cut.id).await.unwrap(),
+    };
+    let added = bench.store.add_item_changes(vec![change], None).await;
+    assert!(matches!(added.unwrap(), ItemsAdded::Step(_)));
+    let before = bench.store.waiting_items().await.unwrap();
+    assert_eq!(before.len(), 2);
+    let go_on = Act::GoOn { id: stopped.id };
+    let answer = bench.acts(&go_on, only(Which::All)).await;
+    assert_eq!(answer, Answer::Cannot(Cannot::StillMoving));
+    assert_eq!(bench.store.waiting_items().await.unwrap(), before);
+    assert_eq!(second.names("work").len(), 0);
     bench.stop().await;
 }
 
