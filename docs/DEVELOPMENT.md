@@ -12,7 +12,7 @@
 | C++ compiler | GCC or Clang | the distribution's packages |
 | Flatpak tooling | `flatpak-builder` | for packaging |
 
-Development happens on Linux. Windows and macOS are planned (2026-12-23); their set-up is written here with the ports.
+Development happens on Linux. For Windows and macOS my-mail is built and tried on GitHub's machines ("Windows and macOS", below).
 
 Qt 6.12 is the version the project is built and tested with; older versions are not tested.
 Rust 1.95 is the minimum because `oo7` 0.7, the Secret Service client of `crates/auth`, needs it
@@ -137,6 +137,7 @@ push. `cargo test --workspace` runs everything, headless (no display is needed):
 | `crates/pictures` unit tests, `tests/fetch.rs` | the pictures of a message that its reader allowed: the formats and their sizes read from the bytes, everything else refused; the fetcher against a fake web server with TLS: what it says about the reader, redirects checked each time, private addresses, sizes, time-outs, and a fetch given up |
 | `app` unit tests in `src/bridge/mail_page.rs`, `mail_body.rs` | the message view's rules without an engine: one address for each load, answered once; parts and pictures only for the page that may have them; when a page counts as shown, crashes, trying again, which links are reported |
 | `app/tests/mail_view.rs` | the message view in the real Qt WebEngine, in its sandbox, without a display on Linux: the hostile messages of `crates/sanitize` and `mail_view_hostile.txt`, sanitised and as they are, against a server that must see no connection and a file nobody may open; allowed pictures; links, keys, the wheel, find, copy, PDF; the page's process killed. Needs unprivileged user namespaces: in a container, one whose seccomp and AppArmor rules allow them |
+| `app/tests/small_screen.rs` | the first window on a screen of 1280 × 800 pixels at 100, 150 and 200 %: no larger than the screen, even where that is less than its smallest size. On X11; skipped on Wayland, which tells nobody how large another program's window is |
 | `app/tests/many_views.rs` | twelve message views that end and begin while others are drawn, on KWin's virtual display with the computer's graphics card: the interface must not freeze (ARCHITECTURE §7.2). `MY_MAIL_MANY_VIEWS_GPU=1` shows the freeze with NVIDIA's driver. Skipped without `kwin_wayland` |
 | `app/tests/read_aloud.rs` | what a screen reader gets of HTML messages (AT-SPI): their words in order, every view of a conversation, the links by name with the keyboard, nothing that was taken out. `MY_MAIL_DESK=wayland` for Wayland. Skipped without `at-spi2-core` or a display |
 | `crates/search` | the search box's language (any text reads, and reads the same when written again), dates, folding of letters in many scripts, highlighting; `tests/searching.rs`: the index on a real SQLite with the store's safety settings, every filter, and that what is found is what is marked; `tests/kql.rs`: the server's query, and that nothing typed becomes syntax |
@@ -501,7 +502,7 @@ Sans fonts. Both licence texts are installed under `/app/share/licenses/io.githu
 ## Packages
 
 Beside the Flatpak there are three packages for direct download (`target/plans/ports.md`, §3). They are built and
-tried by scripts, here and in `release.yml`, and nothing of them is published before the owner says so.
+tried by scripts, here and in `release.yml` (which takes those for Windows and macOS from `ports.yml`), and nothing of them is published before the owner says so.
 
 | Package | Its Qt | For | Folder |
 | --- | --- | --- | --- |
@@ -638,13 +639,36 @@ When the owner says to release `X.Y.Z`:
    `<releases>` list), regenerate
    `cargo-sources.json`.
 2. Commit "Release X.Y.Z: <headline>", tag `vX.Y.Z` on it, push both.
-3. `.github/workflows/release.yml` runs the whole CI on the tag, checks that the tag, `Cargo.toml` and
-   `CHANGELOG.md` agree (`packaging/release-notes.sh X.Y.Z` prints that version's notes), and
-   creates a **draft** GitHub release with those notes, the packages (`.flatpak`, `.deb`, `.AppImage` with its
-   `.zsync`, `.rpm`), built from the tag and tried on clean systems, `my-mail-X.Y.Z-sources.tar` and
-   `SHA256SUMS`. The owner publishes the draft.
+3. `.github/workflows/release.yml` checks first that the tag, `Cargo.toml`, `CHANGELOG.md` and the AppStream metadata
+   agree (`packaging/release-notes.sh X.Y.Z` prints that version's notes). Then it runs the whole CI on the tag, builds every package
+   from it, and installs, starts and removes each on clean systems. Only when all of that passed does it create a **draft** GitHub
+   release with those notes and these files. The owner publishes the draft.
+
+   | File | |
+   | --- | --- |
+   | `my-mail-X.Y.Z-x86_64.flatpak` | Linux, in Flatpak's sandbox |
+   | `my-mail_X.Y.Z-1_amd64.deb` | Debian and Ubuntu |
+   | `my-mail-X.Y.Z-1.fc45.x86_64.rpm` | Fedora |
+   | `my-mail-X.Y.Z-x86_64.AppImage`, `.zsync` | other Linux distributions |
+   | `my-mail-X.Y.Z-x86_64-setup.exe` | Windows |
+   | `my-mail-X.Y.Z-universal.dmg` | macOS, both kinds of Mac |
+   | `my-mail-X.Y.Z-sources.tar` | the source of Qt, OpenSSL and the other libraries the packages carry |
+   | `SHA256SUMS` | the checksums of all of them |
+
+   The licence texts of what a package carries are inside it. `packaging/assemble-release.sh` puts the files together, and stops when one is
+   missing, not known, or no longer what was built and tried.
 4. my-mail is not submitted to Flathub: its rules accept no manifest written with AI help (2026-12-23). The Flatpak
    on the release page fetches its runtime from there all the same.
+
+**A trial** does all of it but the last step, for any commit, and makes no release and no tag. What a release would offer is kept
+for 3 days as the artifact `release` of the run, with the notes from `Unreleased` in `release-notes`:
+
+```bash
+gh workflow run release.yml --ref main
+```
+
+Only the job that makes the draft may write to the repository, and it exists only for a pushed tag. It builds nothing and has no code of the
+repository: it checks the list of checksums and hands the files over.
 
 ## Rules for changes
 

@@ -18,6 +18,10 @@ Window {
     // The size it opens with; less where the screen has no room for it.
     required property size firstSize
     readonly property size fittingSize: systemChrome.fitting(window, firstSize)
+    // How small it may be made. Where the screen has not even that much room, at a high scaling, it may be as small as the
+    // screen: else it would open larger, with its lower end out of reach.
+    required property size leastSize
+    readonly property size fittingLeast: leastOn(Screen.width, Screen.height)
     // What the system does for it.
     readonly property alias chrome: systemChrome
     // Where Windows finds the maximise button, in pixels of the window.
@@ -28,6 +32,11 @@ Window {
     // `Screen.devicePixelRatio` tells only of another screen. The tests set it.
     property real scaling: window.devicePixelRatio
 
+    // Asked again for every size of the screen: the window can move to another one, or its screen be scaled anew.
+    function leastOn(screenWidth: real, screenHeight: real): size {
+        return screenWidth > 0 && screenHeight > 0 ? systemChrome.fitting(window, leastSize) : leastSize
+    }
+
     // Windows has the button's place in the screen's pixels, so it changes with either.
     function placeMaximise() {
         systemChrome.placeMaximise(maximiseRect, scaling)
@@ -35,6 +44,8 @@ Window {
 
     width: fittingSize.width
     height: fittingSize.height
+    minimumWidth: fittingLeast.width
+    minimumHeight: fittingLeast.height
     flags: !Session.ownTitleBar ? Qt.Window
          : Session.system === "macos" ? Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint
          : Session.system === "windows" ? Qt.Window | Qt.FramelessWindowHint | Qt.WindowSystemMenuHint

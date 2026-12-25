@@ -43,5 +43,6 @@ refuses a `my-mail-seal` without this version and any other program with OpenSSL
 
 **Windows and macOS** use the same archive. For macOS it is `build.sh` twice, once for each processor
 (`OPENSSL_TARGET=darwin64-arm64` and `darwin64-x86_64`); for Windows `build-windows.sh`, with Microsoft's compiler. There
-the target is `VC-WIN64A-ONECORE`: it is `VC-WIN64A` without the window system, which a helper is not allowed to use. In both
+the target is `VC-WIN64A-ONECORE`: it is `VC-WIN64A` without the window system, which a helper is not allowed to use. It is also told
+that Windows is version 10 (`_WIN32_WINNT`), or it takes its random numbers from CryptoAPI, out of a helper's reach. In both
 packages the licence is `licences/OpenSSL.txt`.

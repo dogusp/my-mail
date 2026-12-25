@@ -12,16 +12,18 @@ use std::fmt;
 use my_mail_model::Mailbox;
 use my_mail_sanitize::{BODY_ELEMENT, CID_SCHEME, Limits, Policy, sanitize};
 
-use crate::body::{Body, SavedBody};
+use crate::body::{Body, SavedBody, whole_draft};
 use crate::document::{self, Block, Document, Inline, Paragraph, Source};
 use crate::fragment::{Converted, Fragment, collect_pictures};
-use crate::markup::{NodeId, ROOT, Tree};
+use crate::markup::{Element, NodeId, ROOT, Tree};
+use crate::media::Screen;
 use crate::original::{AnswerKind, Original, OriginalBody};
 use crate::picture::{EmbeddedPicture, PictureSource, take_embedded};
 use crate::recipient::RecipientEntry;
 use crate::scope::{ORIGINAL_CLASS, Sheet, scope};
 use crate::sheet::{Rules, needed};
-use crate::style::{Declarations, Style};
+use crate::sight::{SameColour, Sight};
+use crate::style::{Declarations, Style, split_outside_strings};
 use crate::write_html::{self, Target};
 use crate::write_text;
 
@@ -47,13 +49,14 @@ impl Quote {
     /// Sanitising a long message takes a while: call it on a blocking thread.
     #[must_use]
     pub fn new(original: &Original<'_>, kind: AnswerKind) -> Self {
+        let mut are_over = false;
         let (body, css, is_cut, embedded) = match original.body {
             OriginalBody::Text(text) => {
                 let start = cut(text, &Limits::default());
                 let html = Fragment::from_text(start).html().to_owned();
                 (html, String::new(), start.len() < text.len(), Vec::new())
             }
-            OriginalBody::Html(html) => sanitised(html),
+            OriginalBody::Html(html) => sanitised(html, &mut are_over),
         };
         let html = if kind == AnswerKind::Forward {
             let header = write_html::write(&forwarded_header(original), Target::Mail);
@@ -68,8 +71,9 @@ impl Quote {
         let mut quote = Self::from_parts(html, &css, document::MAX_PREFORMATTED_LINES);
         // A rule that shows something can match nothing, and only without it is it known that a
         // picture is never seen. Such a picture would tell its sender who reads the answer, and the
-        // draft would be another one when it is opened again.
-        if css.contains("display") {
+        // draft would be another one when it is opened again. When the rules are too much work, everything they may hide is out
+        // already, and reading them again and again would be, too.
+        if css.contains("display") && !are_over {
             for _ in 0..MOST_ROUNDS {
                 let page = Body::new(&Fragment::default(), None, Some(&quote)).html;
                 match SavedBody::read(&page).quote {
@@ -94,7 +98,10 @@ impl Quote {
     fn from_parts(html: String, css: &str, most_lines: usize) -> Self {
         let tree = Tree::parse(&html);
         let css = needed(css, &tree);
-        let rules = Rules::parse(&css);
+        let screen = &Screen::COMPUTER;
+        let policy = whole_draft();
+        let sight = Sight::of(&css, &html, &tree, &policy, screen, SameColour::LeftOut);
+        let rules = Rules::parse(&css, &tree, screen).with_sight(sight);
         let pictures = &PictureSource::from_url;
         let read = document::read_up_to(most_lines, &tree, ROOT, Source::Mail, &rules, pictures);
         let mut pictures = Vec::new();
@@ -137,7 +144,7 @@ impl Quote {
     #[must_use]
     pub fn to_fragment(&self) -> Converted {
         let page = format!("<style>{}</style>{}", self.css, self.html);
-        Fragment::from_mail(&page)
+        Fragment::from_quote(&page)
     }
 
     /// The HTML, without its style sheet.
@@ -165,8 +172,8 @@ impl Quote {
         &self.pictures
     }
 
-    /// Whether the end of the original is missing, because it is larger than a message we read
-    /// ([`Limits`]).
+    /// Whether something of the original is missing: its end, because it is larger than a message we read ([`Limits`]), or what its
+    /// style sheet may hide, because it was made so that finding out takes too long.
     /// Somebody who forwards it should know.
     #[must_use]
     pub const fn is_cut(&self) -> bool {
@@ -189,13 +196,16 @@ impl fmt::Debug for Quote {
 }
 
 /// The body of an HTML original as a `div`, its style sheet, whether its end is missing, and the
-/// pictures that were in it.
-fn sanitised(html: &str) -> (String, String, bool, Vec<EmbeddedPicture>) {
+/// pictures that were in it. `are_over` says that its rules are too much work ([`Rules::are_over`]).
+fn sanitised(html: &str, are_over: &mut bool) -> (String, String, bool, Vec<EmbeddedPicture>) {
     let safe = sanitize(html, &Policy::for_writing());
     let mut tree = Tree::parse(safe.body());
     restore_content_ids(&mut tree);
+    let rules = Rules::parse(safe.css(), &tree, &Screen::ANY);
+    hide(&mut tree, &rules);
+    *are_over = rules.are_over();
+    // Afterwards, so that no picture goes along of what was taken out.
     let embedded = take_embedded(&mut tree);
-    hide(&mut tree, &Rules::parse(safe.css()));
     for element in tree.elements_mut() {
         if element.name != BODY_ELEMENT {
             continue;
@@ -212,33 +222,77 @@ fn sanitised(html: &str) -> (String, String, bool, Vec<EmbeddedPicture>) {
     let mut body = String::new();
     tree.write_children(ROOT, &mut body);
     let css = scope(safe.css(), Sheet::Original);
-    let is_cut = safe.report().limits.text_is_missing();
+    let is_cut = safe.report().limits.text_is_missing() || *are_over;
     (body, css, is_cut, embedded)
 }
 
-/// Writes on every element that a rule hides that it is hidden: programs that do not read style
-/// sheets would show it.
+/// Writes on every element that is hidden on any screen that it is: programs that do not read style sheets would show it.
+///
+/// What only some screens hide stays as its sender wrote it. The answer may be read on one of the others, and there it would be
+/// missing: messages often have one block for telephones and one for computers.
+///
+/// When it took too much work to find out what is hidden, everything that may be is emptied. The element stays, with what a selector
+/// asks for, so that the others have the neighbours and the number they had.
 fn hide(tree: &mut Tree, rules: &Rules) {
-    if rules.is_empty() {
-        return;
-    }
     let parents = tree.parents();
     let hidden = (0..parents.len())
-        .filter(|id| rules.of(*id, tree, &parents).is_hidden())
+        .map(|id| rules.hides(id, tree))
         .collect::<Vec<_>>();
-    for id in hidden {
+    let are_over = rules.are_over();
+    let mut is_in_hidden = vec![false; parents.len()];
+    for (id, [is_gone, is_unseen]) in hidden.into_iter().enumerate() {
+        // What is inside comes after it.
+        is_in_hidden[id] = is_in_hidden[parents[id]];
         let Some(element) = tree.element_mut(id) else {
             continue;
         };
-        let style = element.attrs.iter_mut().find(|(name, _)| name == "style");
-        match style {
-            Some((_, style)) if Declarations::parse(style).get("display").is_some() => {}
-            Some((_, style)) => style.push_str(";display:none"),
-            None => {
-                let style = ("style".to_owned(), "display:none".to_owned());
-                element.attrs.push(style);
-            }
+        if is_in_hidden[id] {
+            // It is out; its pictures are not to be found either.
+            element.attrs.clear();
+            continue;
         }
+        if is_gone && are_over {
+            is_in_hidden[id] = true;
+            element
+                .attrs
+                .retain(|(name, _)| matches!(name.as_str(), "class" | "id"));
+            let is_empty = element.children.is_empty();
+            element.children.clear();
+            set_style(element, "display", "none");
+            if !is_empty {
+                // `:empty` is about it no more than before.
+                tree.append_text(id, " ");
+            }
+        } else if is_gone {
+            set_style(element, "display", "none");
+        } else if is_unseen {
+            set_style(element, "visibility", "hidden");
+        }
+    }
+}
+
+/// Makes `name: value` what the `style` of `element` says about `name`.
+fn set_style(element: &mut Element, name: &str, value: &str) {
+    let index = element.attrs.iter().position(|(name, _)| name == "style");
+    let before = index.map_or("", |index| &element.attrs[index].1);
+    if Declarations::parse(before).get(name) == Some(value) {
+        return;
+    }
+    let is_other = |declaration: &&str| {
+        let own = declaration.split(':').next().unwrap_or_default().trim();
+        !own.is_empty() && !own.eq_ignore_ascii_case(name)
+    };
+    let mut style = split_outside_strings(before, ';')
+        .filter(is_other)
+        .collect::<Vec<_>>()
+        .join(";");
+    if !style.is_empty() {
+        style.push(';');
+    }
+    style = format!("{style}{name}:{value}");
+    match index {
+        Some(index) => element.attrs[index].1 = style,
+        None => element.attrs.push(("style".to_owned(), style)),
     }
 }
 

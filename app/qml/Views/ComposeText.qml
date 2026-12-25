@@ -16,9 +16,11 @@ FocusScope {
     property real paddingHorizontal: Theme.space24
     property real paddingVertical: Theme.space18
 
-    // The part the formatting bar works on: the one used last.
     // Where the panel for a new link opens.
     property Item linkButton: null
+    // What the text is, for screen readers.
+    property string bodyName: "Message"
+    // The part the formatting bar works on: the one used last.
     property RichTextArea current: bodyPart
     readonly property alias bodyArea: bodyPart
     readonly property alias signatureArea: signaturePart
@@ -112,6 +114,7 @@ FocusScope {
         onLinkOpened: (target) => root.draft.openLink(target)
         onPicturePasted: root.draft.takeClipboard(false)
         onFilesPasted: root.draft.takeClipboard(false)
+        onPastedInPart: root.draft.pastedInPart(partName)
         onPictureMenuRequested: pictureMenu.openAt(part)
     }
 
@@ -151,7 +154,7 @@ FocusScope {
                 id: bodyPart
 
                 objectName: "bodyArea"
-                name: "Message"
+                name: root.bodyName
                 partName: "body"
                 spelling: true
                 focus: true
@@ -258,6 +261,23 @@ FocusScope {
                 tone: Label.Muted
                 text: root.draft.quoteIntro
                 wrapMode: Text.Wrap
+            }
+
+            // A part of the quote is missing. Folded, it is said when it goes out like that.
+            Item {
+                visible: root.draft.hasQuote && root.draft.quoteMissing.length > 0
+                width: 1
+                height: quoteNotice.y + quoteNotice.height + Theme.space8
+
+                NoticeBar {
+                    id: quoteNotice
+
+                    objectName: "quoteMissing"
+                    x: root.paddingHorizontal
+                    y: root.quoteOpen ? 0 : Theme.space8
+                    width: column.width - 2 * root.paddingHorizontal
+                    message: root.draft.quoteMissing
+                }
             }
 
             Item {

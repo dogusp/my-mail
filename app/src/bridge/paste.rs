@@ -37,6 +37,8 @@ pub(crate) enum Paste {
     Picture,
     /// Attach the files: the draft takes them.
     Files,
+    /// Insert these words, which may be none: the rest of what was copied is too long to be taken.
+    Part(String),
     /// There is nothing to paste.
     Nothing,
 }
@@ -68,11 +70,18 @@ pub(crate) fn paste(
     if clipboard.picture && text.is_empty() {
         return Paste::Picture;
     }
+    let mut is_part = [&clipboard.own, &clipboard.html]
+        .iter()
+        .any(|html| html.len() > MAX_PASTED_HTML);
     if small(&clipboard.html) {
         let pasted = Fragment::from_paste(&clipboard.html);
         if !pasted.fragment.is_empty() && !pasted.is_cut {
             return Paste::Html(for_editor(&pasted.fragment));
         }
+        is_part |= pasted.is_cut;
+    }
+    if is_part {
+        return Paste::Part(text.text().to_owned());
     }
     words(&text)
 }
@@ -170,6 +179,33 @@ mod tests {
     }
 
     #[test]
+    fn words_that_stand_for_more_say_so() {
+        let long = format!("<p>one</p>{}", " ".repeat(MAX_PASTED_HTML));
+        let part = |text: &str| Paste::Part(text.to_owned());
+        // Also when there are none.
+        assert_eq!(pasted(&clip(&long, "")), part(""));
+        // Short enough to be read, with more in it than can be.
+        let deep = "<p>x</p>".repeat(110_000);
+        assert_eq!(pasted(&clip(&deep, "one")), part("one"));
+        // Nothing is missing of words that were all there is, or all that was wanted.
+        assert_eq!(pasted(&clip("", "one")), Paste::Text("one".to_owned()));
+        assert_eq!(
+            pasted(&clip("<p></p>", "one")),
+            Paste::Text("one".to_owned())
+        );
+        assert_eq!(
+            paste(&clip(&long, "one"), true, |_| false),
+            Paste::Text("one".to_owned())
+        );
+        // The picture is whole, whatever comes with it.
+        let picture = Clipboard {
+            picture: true,
+            ..clip(&long, "")
+        };
+        assert_eq!(pasted(&picture), Paste::Picture);
+    }
+
+    #[test]
     fn structure_stays_and_everything_else_goes() {
         let html = "<p onclick=\"x()\" style=\"font-family:Papyrus;font-size:30px;\">one <b>two</b> \
                     <a href=\"javascript:alert(1)\">bad</a> <a href=\"https://example.com/\">good</a></p>\
@@ -220,14 +256,14 @@ mod tests {
     #[test]
     fn huge_html_gives_its_words() {
         let html = format!("<p>{}</p>", "x".repeat(MAX_PASTED_HTML));
-        assert_eq!(pasted(&clip(&html, "x")), Paste::Text("x".to_owned()));
+        assert_eq!(pasted(&clip(&html, "x")), Paste::Part("x".to_owned()));
         // Our own text the same.
         let own = Clipboard {
             own: html,
             text: "y".to_owned(),
             ..Clipboard::default()
         };
-        assert_eq!(pasted(&own), Paste::Text("y".to_owned()));
+        assert_eq!(pasted(&own), Paste::Part("y".to_owned()));
     }
 
     #[test]

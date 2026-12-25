@@ -5,6 +5,8 @@
 //! values that were read in safe Rust. [`ContentWork`] has what came by mail, and nothing in it can hold a private
 //! key. A helper does one piece of work in its life. Other people's keys and certificates count as what came by mail.
 
+use std::panic::Location;
+
 use my_mail_cms_envelope::{Cipher as SmimeCipher, ContentHeader, Digest, KeyHeader};
 use my_mail_confine::Secret;
 use serde::{Deserialize, Serialize};
@@ -337,8 +339,64 @@ pub enum Answer {
     },
     /// The key opens, and is the right one.
     Fits,
+    /// Where a library failed, before the [`Why::Library`] or [`Why::Random`] that says so. For the log alone.
+    Stuck(Where),
     /// It cannot be done. Never the answer to anything that opens a message.
     Cannot(Why),
+}
+
+/// The helper's own files, by the names the log has for them.
+pub(crate) const FILES: [&str; 9] = [
+    "crates/seal-helper/src/main.rs",
+    "crates/seal-helper/src/lib.rs",
+    "crates/seal-helper/src/pgp/mod.rs",
+    "crates/seal-helper/src/pgp/check.rs",
+    "crates/seal-helper/src/pgp/keys.rs",
+    "crates/seal-helper/src/pgp/open.rs",
+    "crates/seal-helper/src/pgp/own.rs",
+    "crates/seal-helper/src/pgp/seal.rs",
+    "crates/seal-helper/src/smime.rs",
+];
+
+/// A line of the helper's own files. Two small numbers, so that a helper that was taken over cannot write into the log what it
+/// likes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Where {
+    file: u8,
+    line: u32,
+}
+
+impl Where {
+    /// A place in the helper, `None` for one in a library.
+    #[must_use]
+    pub fn of(place: &Location<'_>) -> Option<Self> {
+        // A compiler for Windows parts folders by the other sign.
+        let said = place.file().replace('\\', "/");
+        let file = FILES.iter().position(|file| said.ends_with(file))?;
+        Some(Self {
+            file: file.try_into().ok()?,
+            line: place.line(),
+        })
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(file: u8, line: u32) -> Self {
+        Self { file, line }
+    }
+
+    /// The file, if there is one of that number.
+    #[must_use]
+    pub fn file(self) -> Option<&'static str> {
+        FILES.get(usize::from(self.file)).copied()
+    }
+
+    /// The line. Nobody has looked yet whether the file has it.
+    #[must_use]
+    pub fn line(self) -> u32 {
+        self.line
+    }
 }
 
 /// A key of OpenPGP of our own.
@@ -429,6 +487,9 @@ pub enum Why {
     /// The library could not do it.
     #[error("the library could not do it")]
     Library,
+    /// The system gives no random numbers, and without them nothing is made or signed.
+    #[error("the system gives no random numbers")]
+    Random,
 }
 
 /// Why a key or certificate cannot be used for something new.

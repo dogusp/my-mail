@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use my_mail_compose::PictureSource;
 use my_mail_core::writing::{
-    AnswerKind, Closed, ComposeId, Content, DraftId, DraftKind, DraftState, Field, FileRow, Notice,
-    OutboxTask, Question, RecipientEntry, RecipientList, SaveState, SendBlocker, ShownSignature,
-    SignatureId, Signatures, Start, Suggestion, WritingCommand, WritingEvent, picture_name,
-    split_recipients,
+    AnswerKind, Closed, ComposeId, Content, DraftId, DraftKind, DraftState, Field, FileRow,
+    Missing, Notice, OutboxTask, Question, RecipientEntry, RecipientList, SaveState, SendBlocker,
+    ShownSignature, SignatureId, Signatures, Start, Suggestion, WritingCommand, WritingEvent,
+    picture_name, split_recipients,
 };
 use my_mail_core::{
     AccountId, AppEvent, Chosen, Command, Event, FileChoice, MailLink, MessageId, ParentWindow,
@@ -30,6 +30,7 @@ use my_mail_core::{
 
 use super::draft_notes_view::{Changed, Notes};
 use super::mail_data::{MailData, provider};
+use super::part_missing;
 use super::paste;
 use super::reading_text::{clean, reason};
 use super::when::Calendar;
@@ -187,6 +188,11 @@ struct Mail {
     quote_shown: bool,
     quote_from: String,
     quote_at: Option<my_mail_core::Timestamp>,
+    /// Of which texts a part is missing.
+    missing: Missing,
+    /// Of what was pasted into the text or the quote only the words came. The original is where it was copied: it is told as long
+    /// as the mail is open.
+    pasted_in_part: [bool; 2],
     files: Vec<FileRow>,
     save: SaveState,
     audience: Option<usize>,
@@ -247,6 +253,8 @@ impl Mail {
             quote_shown: false,
             quote_from: content.quote_from,
             quote_at: content.quote_at,
+            missing: content.missing,
+            pasted_in_part: [false; 2],
             files: state.files.clone(),
             save: state.save.clone(),
             audience: state.audience,
@@ -420,6 +428,9 @@ pub(crate) struct Face {
     pub(crate) has_quote: bool,
     pub(crate) quote_shown: bool,
     pub(crate) quote_intro: String,
+    /// What stands above the text when a part of it is missing, and above the quote or beside the folded one.
+    pub(crate) text_missing: &'static str,
+    pub(crate) quote_missing: &'static str,
     /// The mail goes in a moment: its fields take nothing more.
     pub(crate) held: bool,
     pub(crate) save_state: &'static str,
@@ -1528,8 +1539,22 @@ impl Desk {
         self.change(id, |mail| {
             mail.texts[part as usize].edited = true;
             mail.owed = true;
+            if part == Part::Quote {
+                // What the editor has of it goes out from now on.
+                mail.missing.sent_quote |= mail.missing.quote;
+            }
             Some(WritingCommand::Edited { compose: mail.id })
         });
+    }
+
+    /// Of what was pasted into this text only the words came.
+    pub(crate) fn pasted_in_part(&mut self, id: ComposeId, part: Part) {
+        if let Some(mail) = self.mail_mut(id) {
+            match part {
+                Part::Quote => mail.pasted_in_part[1] = true,
+                Part::Body | Part::Signature => mail.pasted_in_part[0] = true,
+            }
+        }
     }
 
     /// The three texts as the editors have them.
@@ -1973,6 +1998,13 @@ impl Desk {
             has_quote: mail.has_quote,
             quote_shown: mail.quote_shown,
             quote_intro: words::quote_intro(&mail.quote_from, mail.quote_at, calendar),
+            text_missing: part_missing::words(mail.missing.text || mail.pasted_in_part[0]),
+            // Folded, it matters only when what goes out is not whole: an unchanged quote goes as it was read.
+            quote_missing: part_missing::words(
+                mail.missing.sent_quote
+                    || mail.pasted_in_part[1]
+                    || (mail.quote_shown && mail.missing.quote),
+            ),
             close_question: mail.lost.clone().unwrap_or_default(),
             ..Face::default()
         };

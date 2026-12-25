@@ -23,6 +23,11 @@ pub(crate) fn prepare() {
     let _ = HashAlgorithm::SHA512.is_supported();
 }
 
+/// Whether there are random numbers.
+pub(crate) fn has_random_numbers() -> bool {
+    sequoia_openpgp::crypto::random(&mut [0]).is_ok()
+}
+
 /// What is accepted from others. Sequoia's own rules, with the date after which each weak thing no longer counts, but for
 /// one: a message with an old cipher can still be opened, as my-mail says that it is old.
 fn policy() -> StandardPolicy<'static> {

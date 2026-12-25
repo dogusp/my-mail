@@ -35,6 +35,7 @@ test-helpers = []
 [dev-dependencies]
 my-mail-seal = { path = ".", features = ["test-helpers"] }
 proptest.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }
 
 # A helper that a message has taken over: it says what it may not say.

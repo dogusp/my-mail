@@ -20,6 +20,8 @@ QtObject {
     property bool hasQuote: false
     property bool quoteShown: false
     property string quoteIntro
+    property string textMissing
+    property string quoteMissing
     property string bodyHtml
     property string signatureHtml: "Mara Lindqvist<br>Platform · Example Works"
     property string quoteHtml
@@ -77,6 +79,10 @@ QtObject {
 
     function edited(part: string) {
         record("edited " + part)
+    }
+
+    function pastedInPart(part: string) {
+        record("pastedInPart " + part)
     }
 
     function setContent(body: string, signature: string, quote: string) {

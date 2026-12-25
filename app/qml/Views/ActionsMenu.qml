@@ -15,6 +15,12 @@ Menu {
     // Each line has its icon.
     property bool pictures: false
 
+    // Words over the lines; none for most menus.
+    property string heading
+
+    // Draws a line that is no command (`special`: the colours of a calendar).
+    property Component special: null
+
     // Shows `entries` at `at` in `item`; without a point, under the item (a button's menu),
     // `alignRight` with its far edge there. Nothing opens without entries.
     function show(entries: var, item: Item, at: var, fromKeyboard: bool, alignRight: bool) {
@@ -25,12 +31,15 @@ Menu {
         }
         if (entries.length === 0)
             return
+        if (heading.length > 0)
+            addItem(words.createObject(actionsMenu.contentItem) as Item)
         let group = entries[0].group
         for (const entry of entries) {
             if (entry.group !== group)
                 addItem(line.createObject(actionsMenu.contentItem) as Item)
             group = entry.group
-            addItem(row.createObject(actionsMenu.contentItem, { entry: entry }) as Item)
+            const kind = entry.special && special ? special : row
+            addItem(kind.createObject(actionsMenu.contentItem, kind === row ? { entry: entry } : {}) as Item)
         }
         parent = item
         // It grows to its longest line after this.
@@ -66,11 +75,26 @@ Menu {
             destructive: entry.destructive
             // Shown, but nothing to do now: the first one cannot move up.
             enabled: entry.available ?? true
+            // Why not, for a line that is off but can be reached.
+            reason: entry.reason ?? ""
+            below: entry.below ?? ""
+            note: entry.note ?? ""
+            markable: entry.marked !== undefined
+            marked: entry.marked ?? false
             onTriggered: {
                 const command = entry.command
                 actionsMenu.keeper.giveBack()
                 actionsMenu.chosen(command)
             }
+        }
+    }
+
+    Component {
+        id: words
+
+        MenuLabel {
+            objectName: "menuHeading"
+            text: actionsMenu.heading
         }
     }
 

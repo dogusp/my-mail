@@ -13,6 +13,7 @@ use sequoia_openpgp::types::{DataFormat, HashAlgorithm, SymmetricAlgorithm};
 use sequoia_openpgp::{Cert, Packet, PacketPile};
 
 use super::{keys, policy};
+use crate::library;
 use crate::smime::{reader, time};
 
 /// Signs the content byte for byte, and gives the signature alone, as text.
@@ -20,17 +21,17 @@ pub(crate) fn sign(own: &Locked, now: i64, content: &[u8]) -> Result<Vec<u8>, Wh
     let now = time(now).ok_or(Why::Unusable)?;
     let mut out = Vec::new();
     let text = Armorer::new(Message::new(&mut out)).kind(Kind::Signature);
-    let text = text.build().map_err(|_| Why::Library)?;
+    let text = text.build().map_err(|_| library())?;
     let signer = Signer::new(text, keys::signer(own, now)?)
         .and_then(|signer| signer.hash_algo(HashAlgorithm::SHA512))
-        .map_err(|_| Why::Library)?;
+        .map_err(|_| library())?;
     let mut signer = signer
         .creation_time(now)
         .detached()
         .build()
-        .map_err(|_| Why::Library)?;
-    signer.write_all(content).map_err(|_| Why::Library)?;
-    signer.finalize().map_err(|_| Why::Library)?;
+        .map_err(|_| library())?;
+    signer.write_all(content).map_err(|_| library())?;
+    signer.finalize().map_err(|_| library())?;
     Ok(out)
 }
 
@@ -63,12 +64,12 @@ pub(crate) fn seal(
     }
     let mut out = Vec::new();
     let text = Armorer::new(Message::new(&mut out)).kind(Kind::Message);
-    let text = text.build().map_err(|_| Why::Library)?;
+    let text = text.build().map_err(|_| library())?;
     let sealed = Encryptor::for_recipients(text, parts).symmetric_algo(SymmetricAlgorithm::AES256);
-    let mut sealed = sealed.build().map_err(|_| Why::Library)?;
+    let mut sealed = sealed.build().map_err(|_| library())?;
     let signature = signature.map(read_signature).transpose()?;
-    inside(&mut sealed, signature, content).map_err(|_| Why::Library)?;
-    sealed.finalize().map_err(|_| Why::Library)?;
+    inside(&mut sealed, signature, content).map_err(|_| library())?;
+    sealed.finalize().map_err(|_| library())?;
     Ok(out)
 }
 
@@ -92,11 +93,11 @@ fn inside(
 
 /// Our own signature, and nothing beside it.
 fn read_signature(packets: &[u8]) -> Result<Signature, Why> {
-    let read = PacketPile::from_bytes(packets).map_err(|_| Why::Library)?;
+    let read = PacketPile::from_bytes(packets).map_err(|_| library())?;
     let mut all = read.into_children();
     match (all.next(), all.next()) {
         (Some(Packet::Signature(one)), None) => Ok(one),
-        _ => Err(Why::Library),
+        _ => Err(library()),
     }
 }
 

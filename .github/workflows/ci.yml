@@ -72,12 +72,15 @@ jobs:
         run: packaging/flatpak/update-cargo-sources.sh --check
 
       # A crate that is in no group of ports.yml is never tested on Windows and macOS, and nobody would know.
-      - name: Every crate is tested on Windows and macOS too
+      - name: Every crate is tested on Windows and macOS too, and the desk only on Linux
         run: python3 .github/ports/ports.py groups .github/workflows/ports.yml
 
       # A text that is missing would otherwise show only when a package is built, on three systems.
       - name: The packages have the licence texts Qt's lists name
         run: packaging/tests/licences.sh
+
+      - name: A release takes every package and nothing else
+        run: packaging/tests/assemble-release.sh
 
       - name: The check for OpenSSL's repairs works
         run: packaging/openssl/test-check.sh

@@ -1,0 +1,101 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import MyMail
+
+// The buttons of an event (DESIGN §3.28), as the core offers them: `kind` is `primary`, `secondary` or `link`. They wrap where they
+// don't fit beside each other. `chosen` says which one was pressed.
+Flow {
+    id: row
+
+    // `[{ id, text, icon, kind, keys }]`
+    required property var actions
+    property int size: Button.Small
+
+    signal chosen(string id, Item button, bool byKeyboard)
+
+    // The one that is likeliest.
+    readonly property Item first: {
+        for (const part of children) {
+            const button = (part as Loader)?.item as Item
+            if (button)
+                return button
+        }
+        return null
+    }
+
+    // Copying says so on its button for a moment.
+    property string copied
+
+    Timer {
+        id: copiedTime
+
+        interval: Theme.copiedFeedback
+        onTriggered: row.copied = ""
+    }
+
+    function press(id: string, button: Item, byKeyboard: bool) {
+        if (id === "copy-link") {
+            copied = id
+            copiedTime.restart()
+            Accessible.announce("Copied")
+        }
+        chosen(id, button, byKeyboard)
+    }
+
+    spacing: Theme.space8
+
+    Repeater {
+        model: row.actions
+
+        Loader {
+            id: place
+
+            required property var modelData
+            readonly property string words: row.copied === modelData.id ? "Copied" : modelData.text
+
+            sourceComponent: modelData.kind === "link" ? link : button
+
+            Component {
+                id: button
+
+                Button {
+                    objectName: "action-" + place.modelData.id
+                    // As wide with either word, so nothing moves.
+                    implicitWidth: Math.ceil(Math.max(implicitContentWidth, whole.advanceWidth + 1)) + leftPadding + rightPadding
+                    size: row.size
+                    variant: place.modelData.kind === "primary" ? Button.Primary : Button.Secondary
+                    iconName: place.modelData.icon ?? ""
+                    text: place.words
+                    shortcut: place.modelData.keys ?? ""
+                    onClicked: row.press(place.modelData.id, this, visualFocus)
+                    Accessible.description: place.modelData.note ?? ""
+
+                    TextMetrics {
+                        id: whole
+
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.textBase
+                        font.weight: Theme.weightMedium
+                        text: place.modelData.id === "copy-link" ? place.modelData.text : ""
+                    }
+                }
+            }
+            Component {
+                id: link
+
+                TextButton {
+                    objectName: "action-" + place.modelData.id
+                    // It stands in one line with three buttons in the quick look.
+                    leftPadding: Theme.space6
+                    rightPadding: 0
+                    height: row.size === Button.Small ? Theme.control : row.size === Button.Compact ? Theme.buttonCompactHeight : implicitHeight
+                    small: true
+                    text: place.words
+                    onClicked: row.press(place.modelData.id, this, visualFocus)
+                    Accessible.description: place.modelData.note ?? ""
+                }
+            }
+        }
+    }
+}

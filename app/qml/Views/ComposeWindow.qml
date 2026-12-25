@@ -37,8 +37,7 @@ OwnWindow {
     }
 
     firstSize: Qt.size(Theme.composeWidth, Theme.composeHeight)
-    minimumWidth: Theme.composeMinWidth
-    minimumHeight: Theme.composeMinHeight
+    leastSize: Qt.size(Theme.composeMinWidth, Theme.composeMinHeight)
     title: draft.subject.length > 0 ? draft.subject : "New message"
 
     onClosing: (close) => {

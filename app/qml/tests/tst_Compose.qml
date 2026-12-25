@@ -598,6 +598,50 @@ TestCase {
         compare(area.length, 0)
     }
 
+    function test_a_copy_that_is_not_whole_says_so_above_the_text() {
+        const view = make(["a@example.com"])
+        const bar = part(view, "textMissing")
+        verify(!bar.visible)
+        view.draft.textMissing = "This text is too long to show in full here, so a part of it is missing."
+        tryVerify(() => bar.visible && view.text.y >= bar.y + bar.height)
+        compare(bar.Accessible.name, view.draft.textMissing)
+        verify(!view.text.bodyArea.readOnly)
+        // A question stands under it.
+        view.draft.askText = "There's no subject."
+        view.draft.askKind = "subject"
+        const ask = part(view, "askBar")
+        tryVerify(() => ask.y >= bar.y + bar.height && view.text.y >= ask.y + ask.height)
+    }
+
+    function test_a_quote_that_is_not_whole_says_so_above_it() {
+        const view = make(["a@example.com"])
+        const bar = part(view, "quoteMissing")
+        verify(!bar.visible)
+        view.draft.hasQuote = true
+        verify(!bar.visible, "nothing is missing")
+        view.draft.quoteMissing = "This text is too long to show in full here, so a part of it is missing."
+        // Folded too: nobody would know otherwise that it goes out shortened.
+        const fold = part(view, "quoteFold")
+        verify(!view.text.quoteArea.visible)
+        tryVerify(() => bar.visible && bar.height > 0
+                        && bar.mapToItem(view, 0, 0).y >= fold.mapToItem(view, 0, fold.height).y)
+        view.draft.quoteShown = true
+        const quote = view.text.quoteArea
+        tryVerify(() => bar.visible && bar.height > 0
+                        && bar.mapToItem(view, 0, bar.height).y <= quote.mapToItem(view, 0, 0).y)
+        compare(bar.Accessible.name, view.draft.quoteMissing)
+        verify(!quote.readOnly)
+        verify(!part(view, "textMissing").visible, "the text is whole")
+    }
+
+    function test_words_that_stand_for_more_are_told() {
+        const view = make(["a@example.com"])
+        Editor.held = "part"
+        view.text.bodyArea.pasteFrom(false, false)
+        verify(view.draft.calls.includes("pastedInPart body"))
+        Editor.held = ""
+    }
+
     function test_the_quote_is_folded() {
         const view = make(["a@example.com"])
         view.draft.hasQuote = true

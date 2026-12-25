@@ -383,7 +383,7 @@ new pill height gets its own token here, rather than computing it in QML.
 | `listPaneWidth` / `listPaneMin` / `listPaneMax` | 384 / 320 / 560 | message list |
 | `readingPaneMin` | 420 | the reading pane takes the rest |
 | `folderPaneAutoHide` | 1044 | below this window width (`folderPaneWidth` + `listPaneWidth` + `readingPaneMin`) the folder pane hides itself |
-| `windowWidth` / `windowHeight` | 1280 / 800 | main window at first start; as every window, no larger than the screen has room for beside the taskbar |
+| `windowWidth` / `windowHeight` | 1280 / 800 | main window at first start; as every window, no larger than the screen has room for beside the taskbar, even where that is less than its smallest size (a small screen, a high scaling) |
 | `windowMinWidth` / `windowMinHeight` | 800 / 560 | what `Theme` has until one pane at a time (§3.44) is built. The approved smallest width is **500**: the two change together, here and in `Theme` |
 | `composeWidth` / `composeHeight` | 1000 / 760 | writing window, when opened |
 | `composeMinWidth` / `composeMinHeight` | 640 / 480 | |
@@ -729,25 +729,39 @@ its tokens to `Theme` and moves their rows into a table of that kind, in the sam
 
 **The calendar** (§3.27–3.31)
 
-| New token | Value | |
+| Token | Value | |
 | --- | --- | --- |
 | `eventTint` | 0.24 dark / 0.22 light | the fill of an event: `mix(pane, colour, eventTint)`, the colour being its calendar's (§2.13) |
-| `eventTintOver` / `eventTintStripe` | 0.45 / 0.35 | as a part of `eventTint`: an event that is over; the second stripe of "maybe" (stripes 5 px wide, at 135°) |
+| `eventTintOver` / `eventTintStripe` | 0.45 / 0.35 | as a part of `eventTint`: an event that is over; the second stripe of "maybe" |
+| `eventStripe` / `eventDash` | 5 / 3 | the width of a stripe, at 135°; the dashes of an event without an answer |
 | `eventMarkMix` | 0.30 | the shape before a title: `mix(colour, text, eventMarkMix)` |
-| `eventMark` / `eventRadius` / `eventGap` | 9 / 4 / 8 | the shape; the corners; the room that stays free at the right of each day |
+| `eventMark` / `eventMarkGap` | 9 / 5 | the shape; from it to the title, and from mark to mark in a narrow month |
+| `eventRadius` / `eventGap` | 4 / 8 | the corners; the room that stays free at the right of each day |
 | `eventBar` | 3 | the bar of the calendar's own colour at the left of an event |
-| `hourHeight` | 48, 72 or 96 | with `Ctrl` `+` and `Ctrl` `-` |
-| `eventMinHeight` / `eventMinWidth` | 24 / 60 | half an hour at 48; side by side |
-| `hoursWidth` / `dayMinWidth` | 52 / 100 | the column of hours (each of the two); the least width of a day, times `textScale` |
+| `eventMinWidth` / `eventTall` | 60 / 40 | the least width side by side; from this height on the time has a line of its own |
+| `hoursWidth` / `dayMinWidth` | 52 / 100 | the column of hours (each of the two); the least width of a day; both grow with the text |
 | `dayHeaderHeight` / `allDayRow` | 44 / 24 | |
-| `monthRow` / `monthWeekWidth` | 20 / 32 | a line in the month; the column of week numbers |
+| `monthRow` / `monthWeekWidth` / `monthMarkLine` | 20 / 32 / 4 | a line in the month; the column of week numbers; an all-day event in a narrow month |
+| `viewBarHeight` / `viewMenuWidth` | 48 / 264 | the view bar; its menus, a day's list, a calendar's menu and "Go to a date" |
+| `eventEdge` / `eventTitleWidth` / `dragScroll` | 6 / 180 / 600 | the edge of an event that takes its end; the least width of a title typed in place; how fast the hours go on under a drag, px a second |
 | `smallMonthRow` / `smallMonthColumn` / `calendarRow` | 26 / 28 / 28 | the left pane's month; a calendar in the list |
-| `quickLookWidth` / `quickEventWidth` | 360 / 340 | |
+| `quickLookWidth` / `quickEventWidth` | 360 / 340 | the panels beside an event and a new one |
+| `eventAsideWidth` | 320 | the people beside an event in its own window |
 | `eventFormWidth` / `eventFormHeight` | 1040 / 760 | the form for an event; an event's own window is `messageWindowWidth` × `messageWindowHeight` |
+| `eventFormMinWidth` / `eventFormMinHeight` | 500 / 480 | and the smallest |
+| `seriesMenuWidth` / `seriesMenuDragWidth` | 320 / 340 | "Which ones do you want to change?"; after a drag |
+| `questionSmall` / `questionLarge` / `questionDayWidth` | 378 / 480 / 122 | the calendar's questions; a day in the lines of what is lost |
+| `avatarQuestion` / `messageFieldHeight` / `quickTitleHeight` | 24 / 64 / 40 | in the calendar's questions; the title of a quick event |
+| `eventDateWidth` / `eventTimeWidth` / `eventMenuRows` | 176 / 76 / 9 | the form's day and times; so many half hours show in their menus |
+| `repeatMenuWidth` / `repeatPanelWidth` | 300 / 364 | the choices under Repeat; "Something else…" |
 | `freeTimesWidth` / `freeTimesHour` | 340 / 40 | the panel "When everybody can" |
-| `remindersWidth` | 372 | the list after a start |
+| `freeBusyMix` / `freeSecondMix` | 0.45 / 0.12 | `muted` over `pane` there: busy; the second stripe of "maybe" and the ground of "away" |
+| `remindersWidth` / `snoozeReminderWidth` | 372 / 208 | the list after a start; the menu under Snooze |
+| `eventTextLeast` | 180 | the least height of the form's text; below it the form scrolls as a whole |
 
-**Contrast in the calendar**, measured again on 2026-12-23 over all 25 colours, dark / light. The mixes above stay: with the thirteen lighter colours of
+An hour is 48, 72 or 96 high, times `textScale` (`Ctrl` `+` and `Ctrl` `-`); which one is the core's.
+
+**Contrast in the calendar**, measured again on 2026-12-24 over all 25 colours, dark / light. The mixes above stay: with the thirteen lighter colours of
 §2.13 nothing falls short.
 
 | | On | Lowest | Needs |
@@ -758,10 +772,10 @@ its tokens to `Theme` and moves their rows into a table of that kind, in the sam
 | `muted` signs, the `negative` sign | the fill | 4.6 / 4.1, 3.6 / 7.0 | 3 |
 | the shape | the fill · an event that is over | 4.4 / 4.6 · 5.2 / 5.3 | 3 |
 | the bar at the left | the fill (under the pointer 2.6 / 2.7, where the shape says the same) | 3.1 / 3.0 | 3 |
-| the outline of a free or unanswered event | `pane`, `window` | 3.3 / 3.3 | 3 |
+| the outline of a free or unanswered event | `pane` · `window` | 4.3 / 4.0 · 3.3 / 3.3 | 3 |
 | the `accent` ring of the chosen event | `pane` · the fill | 7.1 / 6.1 · 4.0 / 4.1 | 3 |
 
-The ghost of a dragged event is exempt. `theme_contrast` gets all of these with the calendar.
+The ghost of a dragged event is exempt. `tst_Calendar.qml` measures all of these, over every colour.
 
 **Accounts, contacts, encryption, rules** (§3.32–3.43)
 
@@ -2176,6 +2190,7 @@ and the title (12/500 `text`), then time and place (12 `textSoft`), each cut at 
   | maybe, or marked tentative | stripes at 135° | "Maybe." |
   | not answered yet | no fill, 1 px dashed outline in the calendar's colour, no bar | "Not answered." |
   | free | no fill, 1 px outline, the bar | "Free." |
+  | working elsewhere (it takes none of the user's time) | as free | "Working elsewhere." |
   | away | filled, sign `away` at the upper right | "Away." |
   | private | filled, lock | "Private." |
   | repeats | a circular arrow at the upper right | "Repeats" at the end |
@@ -3679,7 +3694,10 @@ Everything is as in §3.1 to §3.44 but for this. Nothing here ran on Windows ye
 - **Contrast themes.** While one is on, every colour of ours goes. Only the system's eight are used, in their pairs, read live, and never written into
   the code: Window with WindowText, Highlight with HighlightText, ButtonFace with ButtonText, Hotlight for links on Window, GrayText only for what is
   disabled. Secondary text is not grey. Menus, dialogs and toasts have a 2 px frame and no shadow; the focus is a 2 px frame with a 2 px gap; on a
-  selected row all text is HighlightText; avatars are outlines; a state is always said by a sign or a word too.
+  selected row all text is HighlightText; avatars are outlines; a state is always said by a sign or a word too. **In the calendar** the shape tells whose
+  an event is and the frame how its time is meant: 2 px where it is filled otherwise, 1 px where it is an outline, dashed as ever, and the stripes of
+  "maybe" in a strip of 6 px at the left, where no words stand. The chosen event and the days on screen in the small month are Highlight; the free time
+  that is chosen has a 2 px frame in it.
 - Windows' own store for sign-ins has no approved words yet; until then it is "your system's keyring", as on the first card. The same holds for the Mac.
 - **Removing my-mail** (words approved by the owner without a drawing, 2026-12-24), in Windows' own message boxes. While it runs: "my-mail is running.
   Close it, then go on." Then one question, "No" chosen beforehand: "Remove your mail from this computer too?" / "This deletes the copy of your mail,
@@ -3726,8 +3744,9 @@ Everything is as in §3.1 to §3.44 but for this. Nothing here ran on a Mac yet.
 - **Closing the last window** leaves my-mail running, and the Dock brings it back. ⌘Q ends it: a message in its undo time is sent right away, what
   can't go stays in the Outbox (§3.8).
 
-**To try on the real systems**: whether Qt can centre the Mac's buttons in 44 px (otherwise they are about 6 px higher); what macOS asks and whether
-it shows notifications for a program without a paid signature; whether the number on the Windows taskbar works for a program installed by a plain
+**Seen on macOS 26** (2026-12-25): the Mac's buttons stand 6 px higher than ours. Qt does not centre them in 44 px.
+
+**To try on the real systems**: what macOS asks and whether it shows notifications for a program without a paid signature; whether the number on the Windows taskbar works for a program installed by a plain
 `.exe`; keys with `Ctrl+Alt` on Windows keyboards whose AltGr types signs.
 
 ### 3.47 A new version (approved on 2026-12-23, board AboutUpdates)
@@ -3849,8 +3868,8 @@ opens the message's menu, `Delete` deletes it. `Esc` closes the search from both
 searches `Up`/`Down` move, `Enter` searches, `Delete` removes one; the focus stays in the box.
 
 **In menus and the palette**: `Up`/`Down`, `Enter`, `Esc`. In menus only: `Home`/`End` go to the ends,
-`Tab`/`Shift+Tab` go on and back like the arrows, first letters jump. A choice counts once: while the menu fades, a second press
-on it does nothing.
+`Tab`/`Shift+Tab` go on and back like the arrows, first letters jump. After a key a pointer that lies still leaves the line to the
+keys; it takes it when it moves. A choice counts once: while the menu fades, a second press on it does nothing.
 
 **In Settings** (§3.9):
 - `Esc` closes it; inside an open menu, the first `Esc` closes the menu.

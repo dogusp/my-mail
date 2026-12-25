@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 
 use super::check::{Inquiry, SIGNATURES, Signers, beside};
 use super::{keys, policy};
+use crate::library;
 use crate::smime::time;
 
 /// The most that comes out of one message.
@@ -170,8 +171,8 @@ fn unless_it_trips<T>(ask: impl FnOnce() -> Option<T>) -> Option<T> {
 /// would show that it is none.
 fn instead(pair: &KeyPair, header: &KeyHeader) -> Result<Secret, Why> {
     let own = pair.secret().map(MarshalInto::to_vec);
-    let own = Zeroizing::new(own.map_err(|_| Why::Library)?);
-    let hash = HashAlgorithm::SHA256.context().map_err(|_| Why::Library)?;
+    let own = Zeroizing::new(own.map_err(|_| library())?);
+    let hash = HashAlgorithm::SHA256.context().map_err(|_| library())?;
     let mut hash = hash.for_digest();
     hash.update(b"my-mail: no key fits this entry");
     // Its length keeps the two parts from running into each other.
@@ -193,7 +194,7 @@ fn instead(pair: &KeyPair, header: &KeyHeader) -> Result<Secret, Why> {
     hash.update(key);
     let cipher = header.cipher().unwrap_or(Cipher::Aes256);
     let mut ticket = Secret::zeros(PGP_TICKET);
-    hash.digest(&mut ticket[1..]).map_err(|_| Why::Library)?;
+    hash.digest(&mut ticket[1..]).map_err(|_| library())?;
     ticket[0] = cipher.number();
     ticket[1 + cipher.key_length()..].fill(0);
     Ok(ticket)

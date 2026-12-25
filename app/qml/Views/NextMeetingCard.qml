@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
 import MyMail
@@ -7,14 +9,41 @@ import MyMail
 // nothing is left today. The core (`nextMeeting`, ARCHITECTURE §9.10) decides what it says and when it
 // says something else: nothing here counts minutes.
 //
+// At a reminder's time it is the reminder (§3.28): an `accent` outline, and "Join", "Snooze" and Done in a row of their own. It is
+// said once, politely.
+//
 // The card is a button that opens the agenda at the meeting; "Today" and "Join" are links of their own.
 FocusScope {
     id: card
 
     required property var nextMeeting
+    // What can be done with a reminder: `snoozes`, `snooze(id)`, `done()`. Without it the card is the meeting's at that time too.
+    property var reminder: null
 
     readonly property bool shown: nextMeeting.state !== "hidden"
-    readonly property bool whole: nextMeeting.state === "meeting"
+    readonly property bool reminds: reminder !== null && nextMeeting.state === "reminder"
+    readonly property bool whole: ["meeting", "reminder"].includes(nextMeeting.state)
+
+    onRemindsChanged: {
+        if (reminds)
+            Qt.callLater(card.sayReminder)
+        else
+            keepKeyboard()
+    }
+    // The buttons go with the reminder; the keyboard that was on one of them, or in the menu, stays on the card.
+    function keepKeyboard() {
+        if (reminderButtons.activeFocus || snoozeMenu.visible || [joinNow, snooze, done].some(part => part.activeFocus))
+            button.forceActiveFocus(Qt.TabFocusReason)
+    }
+    Component.onCompleted: if (reminds) Qt.callLater(card.sayReminder)
+    // Its words may follow a moment after it.
+    function sayReminder() {
+        if (reminds)
+            Accessible.announce(nextMeeting.spokenName, Accessible.Polite)
+    }
+
+    // What has the keyboard of the window.
+    readonly property Item focused: Window.activeFocusItem
 
     visible: shown
     implicitWidth: Theme.folderPaneWidth
@@ -34,7 +63,7 @@ FocusScope {
             radius: Theme.radiusCard
             color: Theme.pane
             border.width: Theme.borderWidth
-            border.color: Theme.border
+            border.color: card.reminds ? Theme.accent : Theme.border
 
             Rectangle {
                 objectName: "cardOverlay"
@@ -76,7 +105,8 @@ FocusScope {
                 width: Math.max(0, today.x - Theme.space8)
                 horizontalAlignment: Text.AlignLeft
                 textStyle: Label.Sm
-                tone: Label.Muted
+                weight: card.reminds ? Theme.weightMedium : Theme.weightRegular
+                tone: card.reminds ? Label.Normal : Label.Muted
                 text: card.nextMeeting.headline
                 elide: Text.ElideRight
                 Accessible.ignored: true
@@ -128,7 +158,7 @@ FocusScope {
                 id: join
 
                 objectName: "nextMeetingJoin"
-                visible: card.nextMeeting.joinable
+                visible: card.nextMeeting.joinable && !card.reminds
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 small: true
@@ -182,8 +212,73 @@ FocusScope {
             wrapMode: Text.Wrap
             Accessible.ignored: true
         }
+
+        Flow {
+            id: reminderButtons
+
+            objectName: "reminderButtons"
+            visible: card.reminds
+            width: parent.width
+            topPadding: Theme.space6
+            spacing: Theme.space6
+
+            Button {
+                id: joinNow
+
+                objectName: "reminderJoin"
+                visible: card.nextMeeting.joinable
+                variant: Button.Primary
+                size: Button.Compact
+                text: "Join"
+                Accessible.description: card.nextMeeting.title
+                onClicked: card.nextMeeting.join()
+            }
+            Button {
+                id: snooze
+
+                objectName: "reminderSnooze"
+                size: Button.Compact
+                text: "Snooze"
+                Accessible.description: card.nextMeeting.title
+                onClicked: visualFocus ? snoozeMenu.openFromKeyboard() : snoozeMenu.open()
+
+                Menu {
+                    id: snoozeMenu
+
+                    objectName: "snoozeMenu"
+                    onClosed: if (!card.reminds && (!card.focused || snooze.activeFocus)) button.forceActiveFocus(Qt.TabFocusReason)
+                    name: "Snooze"
+                    y: -height - Theme.space4
+                    width: Theme.scaled(Theme.snoozeReminderWidth)
+
+                    Repeater {
+                        model: card.reminder?.snoozes ?? []
+
+                        MenuItem {
+                            required property int index
+                            required property var modelData
+
+                            objectName: "snooze" + index
+                            text: modelData.text
+                            note: modelData.note
+                            onTriggered: card.reminder.snooze(modelData.id)
+                        }
+                    }
+                }
+            }
+            IconButton {
+                id: done
+
+                objectName: "reminderDone"
+                implicitWidth: Theme.buttonCompactHeight
+                implicitHeight: Theme.buttonCompactHeight
+                iconName: "check"
+                text: "Done"
+                onClicked: card.reminder.done()
+            }
+        }
     }
 
     Accessible.role: Accessible.Pane
-    Accessible.name: "Next meeting"
+    Accessible.name: reminds ? "Reminder" : "Next meeting"
 }

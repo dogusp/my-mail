@@ -1,6 +1,7 @@
 use my_mail_core::{AccountKind, Problem, ProblemReason, ReminderOf, RepliesMistake, Timestamp};
 
 use super::super::mail_data::tests::account;
+use super::super::part_missing::SENTENCE;
 use super::super::when::tests::{NOW, calendar};
 use super::*;
 
@@ -43,6 +44,7 @@ fn page(account: AccountId, mode: RepliesMode) -> RepliesPage {
         mistake: None,
         one_text: false,
         outside_refused: false,
+        missing: [false; 2],
     }
 }
 
@@ -695,4 +697,55 @@ fn discarding_loads_the_text_whatever_was_told_of_it() {
     assert_eq!(bench.told(back.clone()), [Effect::ContentReplaced]);
     back.revision = 3;
     assert_eq!(bench.told(back), [], "once");
+}
+
+/// The page with a text of which a part is missing.
+fn part_missing(missing: [bool; 2]) -> (Bench, Vec<Effect>) {
+    let mut bench = Bench::new();
+    let effects = bench.told(RepliesPage {
+        missing,
+        ..page(bench.work, RepliesMode::On)
+    });
+    (bench, effects)
+}
+
+#[test]
+fn a_text_that_is_not_whole_says_so_and_the_core_hears_that_it_was_seen() {
+    let (mut bench, effects) = part_missing([false, true]);
+    let shown = |account, everyone_else| {
+        send(RepliesCommand::MissingShown {
+            account,
+            everyone_else,
+        })
+    };
+    let everyone_else = shown(bench.work, true);
+    // Nothing is said of a text that is not on the page.
+    assert_eq!(effects, [Effect::ContentReplaced]);
+    assert_eq!(bench.face().text_missing, "");
+    assert_eq!(
+        bench.view.select_text(1),
+        [Effect::ContentReplaced, everyone_else.clone()]
+    );
+    assert_eq!(bench.face().text_missing, SENTENCE);
+    // The core forgets it when the server's text is another: each page is answered.
+    let next = RepliesPage {
+        missing: [false, true],
+        ..page(bench.work, RepliesMode::On)
+    };
+    assert_eq!(bench.told(next), [everyone_else]);
+    assert_eq!(bench.told(page(bench.work, RepliesMode::On)), []);
+    assert_eq!(bench.face().text_missing, "");
+    // The first text is there when the page opens.
+    let (bench, effects) = part_missing([true, false]);
+    assert_eq!(effects, [Effect::ContentReplaced, shown(bench.work, false)]);
+    assert_eq!(bench.face().text_missing, SENTENCE);
+}
+
+#[test]
+fn what_was_pasted_as_words_says_so_as_long_as_it_is_on_the_page() {
+    let (mut bench, _) = part_missing([false; 2]);
+    assert_eq!(bench.view.pasted_in_part(), []);
+    assert_eq!(bench.face().text_missing, SENTENCE);
+    bench.view.select_text(1);
+    assert_eq!(bench.face().text_missing, "");
 }

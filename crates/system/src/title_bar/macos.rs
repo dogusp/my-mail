@@ -1,10 +1,10 @@
-//! The Mac's title bar. **Not tried yet**: it compiles, and never ran.
+//! The Mac's title bar.
 
 // Qt hands a window over as the bare pointer of its view.
 #![allow(unsafe_code)]
 
 use objc2::rc::Retained;
-use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
+use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
 use objc2_foundation::{NSUserDefaults, ns_string};
 
 /// The window of `view`, an `NSView*` that lives.
@@ -28,6 +28,18 @@ pub fn buttons_end(view: isize) -> f64 {
             let place = button.convertRect_toView(button.bounds(), None);
             place.origin.x + place.size.width
         })
+}
+
+/// Whether the system writes the window's title into the title area. Hidden, it still names the window in the Window menu, in
+/// Mission Control and for screen readers.
+pub fn show_title(view: isize, shown: bool) {
+    if let Some(window) = window_of(view) {
+        window.setTitleVisibility(if shown {
+            NSWindowTitleVisibility::Visible
+        } else {
+            NSWindowTitleVisibility::Hidden
+        });
+    }
 }
 
 /// Does what the user has set for a double click on a title bar (System Settings, Desktop & Dock).

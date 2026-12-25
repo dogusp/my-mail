@@ -4,6 +4,7 @@
 //! out whole, as browsers do.
 
 mod frame;
+mod grammar;
 mod plain;
 mod selector;
 mod sheet;
@@ -21,6 +22,7 @@ use crate::urls::is_remote;
 pub(crate) use frame::Drawn;
 pub(crate) use plain::{Place, Plain, Resize, Scale, is_a_links_own, is_the_texts_own};
 pub(crate) use sheet::{Known, StyleSheets, scoped};
+pub use sight::Shown;
 pub(crate) use sight::Sight;
 pub(crate) use value::{Display, Size, Style};
 pub(crate) use write::write_string;

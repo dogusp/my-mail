@@ -150,6 +150,11 @@ impl At {
     pub(crate) const fn is_microsoft(&self) -> bool {
         matches!(self, Self::Microsoft)
     }
+
+    /// Whether my-mail knows a way to send from there. One that is only out of reach has one.
+    pub(crate) const fn can_send(&self) -> bool {
+        !matches!(self, Self::Gmail(..))
+    }
 }
 
 /// What the hub is told.

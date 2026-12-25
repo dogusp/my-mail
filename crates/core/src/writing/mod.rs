@@ -58,9 +58,9 @@ pub use my_mail_compose::{
 pub use my_mail_model::DraftId;
 pub use view::{
     AccountSignatures, Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress,
-    FileRow, MailTask, Notice, OutboxMessage, OutboxState, OutboxTask, PictureFrom, Question,
-    SaveState, SendBlocker, ShownSignature, SignatureChange, SignatureRow, Signatures, Start,
-    Suggestion, WritingCommand, WritingEvent,
+    FileRow, MailTask, Missing, Notice, OutboxMessage, OutboxState, OutboxTask, PictureFrom,
+    Question, SaveState, SendBlocker, ShownSignature, SignatureChange, SignatureRow, Signatures,
+    Start, Suggestion, WritingCommand, WritingEvent,
 };
 
 use crate::Settings;
@@ -101,6 +101,15 @@ pub struct WritingConfig {
     /// How long a look at the server's copy is taken to hold: the message leaves within this time after it, or
     /// it is looked at again.
     pub look_holds: Duration,
+    /// When it is looked for a message that left through a mail server and got no answer, besides at once: counted from the moment from which
+    /// nobody knew whether it was sent. After the last of them the user is asked.
+    pub look_pauses: [Duration; 3],
+    /// How often that goes on, without a word, while the user has not answered.
+    pub look_quietly: Duration,
+    /// The longest such a look takes. One before the message goes once more holds it up that long at most.
+    pub look_patience: Duration,
+    /// How long a message waits for the note where the folder for sent mail ends, from the beginning of the attempt.
+    pub end_patience: Duration,
     /// How long each second of the time to undo a sending takes: a second, but in tests.
     pub undo_second: Duration,
     /// How long the user needs at least to see what has to be known before Send: a press within it was made without knowing.
@@ -149,6 +158,14 @@ impl Default for WritingConfig {
             send_patience: my_mail_graph::SEND_PATIENCE,
             late_patience: Duration::from_mins(10),
             look_holds: my_mail_graph::CHECK_HOLDS,
+            look_pauses: [
+                Duration::from_secs(10),
+                Duration::from_mins(1),
+                Duration::from_mins(5),
+            ],
+            look_quietly: Duration::from_mins(15),
+            look_patience: Duration::from_secs(45),
+            end_patience: Duration::from_secs(5),
             undo_second: Duration::from_secs(1),
             time_to_see: Duration::from_secs(1),
             // The core's whole shutdown has five.

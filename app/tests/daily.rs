@@ -233,7 +233,7 @@ fn a_day_with_meetings_and_mail() {
     };
     fill(&desk);
     let desktop = Desktop::new(&desk);
-    let mut app = desk.app();
+    let mut app = desk.app_at_noon();
     first_sign_in(&desk, &mut app);
     // In any order with the sign-in, which may have read past them.
     for line in [

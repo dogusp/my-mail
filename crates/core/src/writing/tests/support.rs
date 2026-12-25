@@ -19,6 +19,7 @@ use my_mail_model::{
     MessageId, NewAccount, Preview, RemoteFolder, RemoteMessage, Subject, Timestamp,
 };
 use my_mail_provider::Client;
+use my_mail_provider::gmail::AnyTokens;
 use my_mail_provider::imap::AnyCredentials;
 use my_mail_provider::post::Post;
 use my_mail_store::{FolderChange, FolderPage, MessageChange, MessagePage, Store};
@@ -997,6 +998,8 @@ pub(super) struct Tokens {
     owner: u8,
     /// Where the account is, if not at Microsoft.
     server: Option<Arc<MailServerAt>>,
+    /// Or whether it is behind the Gmail API.
+    pub(super) is_at_gmail: bool,
 }
 
 /// A mail server, and what `crates/sync` would tell its client of the folders there.
@@ -1161,6 +1164,17 @@ impl AccessTokens for Tokens {
     }
 }
 
+/// For an account that nothing may be asked of.
+struct NotAsked;
+
+impl my_mail_gmail::AccessTokens for NotAsked {
+    async fn access_token(&self) -> Result<AccessToken, my_mail_gmail::TokenUnavailable> {
+        panic!("nothing of it goes to a server");
+    }
+
+    async fn reject(&self, _: &AccessToken) {}
+}
+
 impl Mailbox for Tokens {
     fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.problem, &other.problem)
@@ -1171,6 +1185,9 @@ impl Mailbox for Tokens {
     }
 
     fn at(&self) -> At {
+        if self.is_at_gmail {
+            return At::Gmail(Box::default(), AnyTokens::new(NotAsked));
+        }
         self.server.as_ref().map_or(At::Microsoft, |server| {
             At::Server(Box::new(server.reached.clone()), server.credentials.clone())
         })
@@ -1320,6 +1337,8 @@ pub(super) struct Bench {
     composes: u64,
     /// Everything that was told and not asked for by a test.
     pub(super) heard: Vec<WritingEvent>,
+    /// The sync did not tell the clients yet where the folders of a mail server are.
+    pub(super) is_unsynced: bool,
     pub(super) dir: tempfile::TempDir,
 }
 
@@ -1335,6 +1354,10 @@ fn quick() -> WritingConfig {
         send_patience: Duration::from_millis(100),
         late_patience: Duration::from_millis(400),
         look_holds: my_mail_graph::CHECK_HOLDS,
+        look_pauses: [20, 60, 150].map(Duration::from_millis),
+        look_quietly: Duration::from_millis(400),
+        look_patience: Duration::from_secs(5),
+        end_patience: Duration::from_secs(5),
         undo_second: Duration::from_secs(1),
         // As it is: a busy machine draws out what the tests hear, and nobody is quicker.
         time_to_see: Duration::from_secs(1),
@@ -1394,7 +1417,8 @@ impl Bench {
         let config = quick();
         let follow = (&mailboxes, &network, &settings);
         let (tell_mail, mail) = mpsc::unbounded_channel();
-        let (inputs, events, hub) = start(&config, &store, &server, follow, tell_mail.clone());
+        let (inputs, events, hub) =
+            start(&config, &store, &server, follow, tell_mail.clone(), true);
         Self {
             graph,
             server,
@@ -1410,6 +1434,7 @@ impl Bench {
             config,
             composes: 0,
             heard: Vec::new(),
+            is_unsynced: false,
             dir,
         }
     }
@@ -1423,6 +1448,7 @@ impl Bench {
             &self.server,
             follow,
             self.tell_mail.clone(),
+            !self.is_unsynced,
         );
         (self.inputs, self.events, self.hub) = (inputs, events, hub);
     }
@@ -1921,10 +1947,11 @@ fn start(
         &watch::Sender<Settings>,
     ),
     mail: mpsc::UnboundedSender<crate::mail::Input>,
+    is_synced: bool,
 ) -> Running {
     let (tx, rx) = mpsc::unbounded_channel();
     let clients = Clients::new(graph_at(server), store.clone());
-    for (account, tokens) in mailboxes.borrow().iter() {
+    for (account, tokens) in mailboxes.borrow().iter().filter(|_| is_synced) {
         learn_folders(&clients, *account, tokens);
     }
     let opened = super::super::open(Parts {

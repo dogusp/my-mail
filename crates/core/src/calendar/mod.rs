@@ -6,6 +6,7 @@
 //! - **the wall clock and the days of a view** ([`days`]);
 //! - **where everything stands** ([`layout`]): bars, columns, lines and what has no room, in minutes and places, never pixels;
 //! - **dragging** ([`drag`]), with the pointer and with the keys;
+//! - **where the keys go** ([`keys`]) from one stop to the next;
 //! - **days and times in what is typed** ([`typed`]);
 //! - **what can be done with an event** ([`allowed`]) and **who hears of it** ([`telling`]);
 //! - **the values** the interface sends and receives ([`view`]) and **how calendars look** ([`look`]).
@@ -15,6 +16,7 @@
 mod allowed;
 mod days;
 mod drag;
+mod keys;
 mod layout;
 mod look;
 mod telling;
@@ -26,6 +28,9 @@ pub use days::{Direction, Stretch, View, Wall, WallTime, WorkWeek, week_number};
 pub use drag::{
     Nudge, Pull, Step, nudged, on_own_clock, overlapping, pulled, series_nudged, series_pulled,
     series_time,
+};
+pub use keys::{
+    Cursor, Hours, On, Press, Went, found, landed, pressed, pressed_in_month, stretched,
 };
 pub use layout::{
     Bar, Block, DayCounts, Grid, GridDay, HALF_HOUR, MARKS, MOST_BARS, MOST_COLUMNS, MonthCell,

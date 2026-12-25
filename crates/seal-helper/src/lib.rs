@@ -17,11 +17,13 @@
 mod pgp;
 mod smime;
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
+use std::panic::Location;
 
 use my_mail_confine::helper::{Input, Output, Serve};
 use my_mail_openssl_cms::Memory;
-use my_mail_seal::protocol::{Answer, ContentWork, KeyWork, Why, Work};
+use my_mail_seal::protocol::{Answer, ContentWork, KeyWork, Where, Why, Work};
 
 /// The parts that read what a stranger wrote, for the fuzz target.
 #[cfg(feature = "fuzzing")]
@@ -82,7 +84,7 @@ pub struct Worker {
     was_used: bool,
 }
 
-/// Loads what the libraries read from the disk, and sets up memory for keys. **Before the process locks itself in**: it
+/// Loads what the libraries read from the disk and need from the system, and sets up memory for keys. **Before the process locks itself in**: it
 /// could not any more afterwards.
 #[must_use]
 pub fn prepare() -> Worker {
@@ -91,10 +93,43 @@ pub fn prepare() -> Worker {
     // Sequoia happens to load the same module, but may stop doing so.
     let _ = my_mail_openssl_cms::prepare_old_key_files();
     pgp::prepare();
+    // Windows loads its random numbers with the first of them. A failure is told by the work that needs one.
+    let _ = has_random_numbers();
     Worker {
         memory,
         was_used: false,
     }
+}
+
+/// Whether the system gives random numbers, to OpenSSL and to Sequoia, which asks it anew for each of its own.
+fn has_random_numbers() -> bool {
+    openssl::rand::rand_bytes(&mut [0]).is_ok() && pgp::has_random_numbers()
+}
+
+thread_local! {
+    /// Where a library failed last. There is one thread.
+    static FAILED: Cell<Option<Where>> = const { Cell::new(None) };
+}
+
+/// A library could not do what it always can. Keeps in mind where that was, for the log.
+#[track_caller]
+fn library() -> Why {
+    FAILED.set(Where::of(Location::caller()));
+    Why::Library
+}
+
+/// The answer to work that could not be done.
+fn cannot(why: Why) -> Vec<Answer> {
+    if why != Why::Library {
+        return vec![Answer::Cannot(why)];
+    }
+    let place = FAILED.take().map(Answer::Stuck);
+    let why = if has_random_numbers() {
+        why
+    } else {
+        Why::Random
+    };
+    place.into_iter().chain([Answer::Cannot(why)]).collect()
 }
 
 impl Serve for Worker {
@@ -118,7 +153,7 @@ impl Serve for Worker {
             Work::Keys(work) => with_key(work, &content, is_locked),
             Work::Content(work) => with_content(work, &content),
         };
-        let (answers, made) = done.unwrap_or_else(|why| (vec![Answer::Cannot(why)], Vec::new()));
+        let (answers, made) = done.unwrap_or_else(|why| (cannot(why), Vec::new()));
         output.write_all(&made)?;
         answers.iter().try_for_each(|answer| output.answer(answer))
     }
@@ -232,5 +267,25 @@ fn with_content(work: ContentWork, content: &[u8]) -> Result<Done, Why> {
             let looked = pgp::look_at(&keys, now).into_iter();
             Ok((looked.map(Answer::Key).collect(), Vec::new()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_a_library_failed_is_said_once_and_only_then() {
+        let [Answer::Cannot(Why::Key)] = cannot(Why::Key)[..] else {
+            panic!("more than one word");
+        };
+        let why = library();
+        let [Answer::Stuck(place), Answer::Cannot(Why::Library)] = cannot(why)[..] else {
+            panic!("no place");
+        };
+        assert_eq!(place.file(), Some("crates/seal-helper/src/lib.rs"));
+        let [Answer::Cannot(Why::Library)] = cannot(Why::Library)[..] else {
+            panic!("an old place");
+        };
     }
 }

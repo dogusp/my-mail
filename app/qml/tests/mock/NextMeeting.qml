@@ -33,6 +33,9 @@ QtObject {
     readonly property var examples: ({
         soon: { headline: "Next · in 12 min", title: "Weekly stand-up", detail: "10:00–10:15 · Online", joinable: true },
         now: { headline: "Now · ends in 9 min", title: "Weekly stand-up", detail: "10:00–10:15 · Online", joinable: true },
+        reminder: { state: "reminder", headline: "Starts in 15 min", title: "Weekly stand-up", detail: "10:00–10:15 · Online",
+                    joinable: true },
+        "reminder-room": { state: "reminder", headline: "Starts in 15 min", title: "One to one with Nadia", detail: "15:00–15:30 · Room 1" },
         room: { headline: "Next · 15:00", title: "One to one with Nadia", detail: "15:00–15:30 · Room 1" },
         overlap: { headline: "Next · 11:30", title: "Offer for the workshop", detail: "11:30–12:30 · Room 2",
                    overlap: "Supplier call overlaps" },

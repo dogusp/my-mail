@@ -66,6 +66,7 @@ pub mod qobject {
         #[qproperty(i32, audience, READ, NOTIFY)]
         #[qproperty(QString, unheard_text, READ, NOTIFY)]
         #[qproperty(bool, can_copy_other, READ, NOTIFY)]
+        #[qproperty(QString, text_missing, READ, NOTIFY)]
         #[qproperty(QString, save_text, READ, NOTIFY)]
         #[qproperty(bool, can_save, READ, NOTIFY)]
         #[qproperty(bool, can_discard, READ, NOTIFY)]
@@ -114,6 +115,10 @@ pub mod qobject {
         /// The text as it is in the editor.
         #[qinvokable]
         fn set_html(self: Pin<&mut Replies>, text: &QString);
+
+        /// Of what was pasted into the text only the words came.
+        #[qinvokable]
+        fn pasted_in_part(self: Pin<&mut Replies>);
 
         /// Who outside the organisation gets one.
         #[qinvokable]
@@ -193,6 +198,7 @@ pub struct RepliesRust {
     audience: i32,
     unheard_text: QString,
     can_copy_other: bool,
+    text_missing: QString,
     save_text: QString,
     can_save: bool,
     can_discard: bool,
@@ -233,6 +239,7 @@ impl Default for RepliesRust {
             audience: face.audience.to_qt(),
             unheard_text: face.unheard_text.to_qt(),
             can_copy_other: face.can_copy_other.to_qt(),
+            text_missing: face.text_missing.to_qt(),
             save_text: face.save_text.to_qt(),
             can_save: face.can_save.to_qt(),
             can_discard: face.can_discard.to_qt(),
@@ -368,6 +375,7 @@ impl qobject::Replies {
             audience => audience_changed,
             unheard_text => unheard_text_changed,
             can_copy_other => can_copy_other_changed,
+            text_missing => text_missing_changed,
             save_text => save_text_changed,
             can_save => can_save_changed,
             can_discard => can_discard_changed,
@@ -399,6 +407,10 @@ impl qobject::Replies {
 
     fn select_text(self: Pin<&mut Self>, index: i32) {
         self.change(|view| view.select_text(index));
+    }
+
+    fn pasted_in_part(self: Pin<&mut Self>) {
+        self.change(RepliesView::pasted_in_part);
     }
 
     fn set_html(self: Pin<&mut Self>, text: &QString) {

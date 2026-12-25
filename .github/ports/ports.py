@@ -35,6 +35,8 @@ KNOWN = {}
 
 SYSTEMS = ["windows-2025", "macos-26", "macos-15-intel"]
 PARTS = ["crates", "app", "helper", "installer", "packages"]
+# Only when it is asked for by name.
+QUESTIONS = ["random"]
 
 
 class Part:
@@ -211,12 +213,12 @@ def skip(name, why):
 def plan(systems, parts):
     """`all`, or some names with spaces between them."""
     chosen = {}
-    for what, asked, there in (("systems", systems, SYSTEMS), ("parts", parts, PARTS)):
+    for what, asked, there, more in (("systems", systems, SYSTEMS, []), ("parts", parts, PARTS, QUESTIONS)):
         chosen[what] = there if asked.split() in ([], ["all"]) else asked.split()
-        if unknown := set(chosen[what]) - set(there):
-            sys.exit(f"error: no such {what}: {' '.join(sorted(unknown))}; there are: all {' '.join(there)}")
+        if unknown := set(chosen[what]) - set(there + more):
+            sys.exit(f"error: no such {what}: {' '.join(sorted(unknown))}; there are: all {' '.join(there + more)}")
     systems, parts = chosen["systems"], chosen["parts"]
-    machines = {part: systems if part in parts else [] for part in PARTS}
+    machines = {part: systems if part in parts else [] for part in PARTS + QUESTIONS}
     # They ran on Apple silicon already; its few machines are for the others, unless it is asked for by name.
     if "crates" in parts and len(systems) > 1:
         machines["crates"] = [system for system in systems if system != "macos-26"]
@@ -227,15 +229,17 @@ def plan(systems, parts):
         machines["packages"] = [system for system in systems if system.startswith("windows")] + mac
     else:
         machines["installed"] = []
-    # A quick look at what makes the installer for Windows.
-    machines["installer"] = [system for system in machines["installer"] if system.startswith("windows")]
+    # A quick look at what makes the installer for Windows, and at its helper's random numbers.
+    for part in ("installer", "random"):
+        machines[part] = [system for system in machines[part] if system.startswith("windows")]
     for part, names in machines.items():
         print(f"{part}={json.dumps(names)}")
     return 0
 
 
 def groups(workflow):
-    """Every crate is built and tested by one of the workflow's calls of `ports.py crates`."""
+    """Every crate is built and tested by one of the workflow's calls of `ports.py crates`, and a test that needs the Linux desk is
+    for Linux only: elsewhere it can't be built, and none of the app's tests runs then."""
     metadata = subprocess.run(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"],
         cwd=ROOT, check=True, stdout=subprocess.PIPE,
@@ -246,6 +250,11 @@ def groups(workflow):
     named = set(re.findall(r"\bmy-mail[a-z-]*", "\n".join(calls)))
     faults = [f"{name} is in no group of {workflow}" for name in sorted(there - named)]
     faults += [f"{name} is in {workflow} and is no crate" for name in sorted(named - there)]
+    linux = re.compile(r'^#!?\[cfg\(target_os = "linux"\)\]$', re.MULTILINE)
+    for test in sorted((ROOT / "app" / "tests").glob("*.rs")):
+        text = test.read_text(encoding="utf-8")
+        if re.search(r"^mod desk;$", text, re.MULTILINE) and not linux.search(text):
+            faults.append(f"app/tests/{test.name} uses the desk and is not for Linux only")
     if faults:
         sys.exit("\n".join(faults))
     print(f"{len(there)} crates, each in a group")

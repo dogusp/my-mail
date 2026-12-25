@@ -51,7 +51,19 @@ T.Menu {
         // Until an item is chosen it has the keys; then they come up to it from the item.
         focus: true
 
+        HoverHandler {
+            onPointChanged: {
+                const at = point.scenePosition
+                if (!hovered)
+                    return
+                if (control.rested !== null && (control.rested.x !== at.x || control.rested.y !== at.y))
+                    control.keysLead = false
+                control.rested = at
+            }
+        }
+
         Keys.onPressed: (event) => {
+            control.keysLead = true
             // A key that comes while the menu still fades in counts from the first item too.
             control.startAtFirst()
             event.accepted = control.goWithKey(event.key, event.modifiers)
@@ -93,6 +105,11 @@ T.Menu {
         focusFirstItem = true
         open()
     }
+
+    // With the keys the pointer rests wherever it was, perhaps where the menu opens or its lines scroll by. It
+    // takes the line from the keys only when it moves; Qt alone would give it the one that comes to lie under it.
+    property bool keysLead: false
+    property var rested: null
 
     // Set by openFromKeyboard() until the menu is open (the popup sets its own focus first).
     property bool focusFirstItem: false
@@ -152,7 +169,8 @@ T.Menu {
     onAboutToShow: {
         const window = parent ? parent.Window.window : null
         returnFocusTo = window ? window.activeFocusItem : null
-        openedFromKeyboard = focusFirstItem
+        openedFromKeyboard = keysLead = focusFirstItem
+        rested = null
     }
     onClosed: focusFirstItem = false
 

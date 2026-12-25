@@ -1643,6 +1643,35 @@ impl Store {
         .await
     }
 
+    /// Makes a draft of a mail that may be out, under `key`: the user wants what was written, and will send it as another message or not at
+    /// all. What was sealed stays noted without it, as of one that was thrown away. `false` when it is not in the outbox.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn part_from_outbox(&self, id: DraftId, key: String) -> Result<bool, StoreError> {
+        let files = self.draft_files();
+        self.call(move |connection, path| {
+            let gone = lasting(connection, path, |db| {
+                let is_there = "SELECT 1 FROM outbox WHERE draft_id = ?1";
+                if !db.exists(is_there, [id.raw()])? {
+                    return Ok(None);
+                }
+                let gone = parcels::end(db, id, Ending::Discarded)?;
+                db.run(
+                    "UPDATE parcels SET draft_id = NULL WHERE draft_id = ?1",
+                    [id.raw()],
+                )?;
+                db.run("DELETE FROM outbox WHERE draft_id = ?1", [id.raw()])?;
+                part_from_server(db, id, &key)?;
+                Ok(Some(gone))
+            })?;
+            files.remove(gone.as_deref().unwrap_or_default());
+            Ok(gone.is_some())
+        })
+        .await
+    }
+
     // ----- Signatures -----
 
     /// The user's signatures in their order, and the ones each account starts with.

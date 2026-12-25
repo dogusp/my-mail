@@ -558,6 +558,13 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 });
                 self.keep(account).await;
             }
+            RepliesCommand::MissingShown {
+                account,
+                everyone_else,
+            } => self.asked(account, |course, _| {
+                course.missing_was_told(everyone_else);
+                Step::default()
+            }),
             RepliesCommand::Discard { account } => {
                 self.asked(account, |course, _| {
                     course.discard();

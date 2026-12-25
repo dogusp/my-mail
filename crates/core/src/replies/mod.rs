@@ -111,6 +111,7 @@ impl RepliesPage {
             mistake: None,
             one_text: false,
             outside_refused: false,
+            missing: [false; 2],
         }
     }
 }

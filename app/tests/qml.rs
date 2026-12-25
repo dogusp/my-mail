@@ -1054,7 +1054,7 @@ const WRITING: [(&str, &[&str], &str, &str); 8] = [
     (
         "Suggestions",
         &["calls", "record", "into", "people", "marks"],
-        "Controls/RecipientField.qml",
+        "Controls/Completion.qml",
         "id: person\n",
     ),
     (
@@ -1287,6 +1287,23 @@ fn check_contract(number: &str, parts: &[(&str, &[&str], &str, &str)]) {
             .map(str::to_owned)
             .collect();
         taken.remove("index");
+        // Roles still to come are read with a default (`model.shape ?? ""`). Once the contract has one, the view
+        // requires it, like every other.
+        if taken.remove("model") {
+            let coming: BTreeSet<&str> = source
+                .split(" model.")
+                .skip(1)
+                .filter_map(|rest| rest.split_once(" ?? "))
+                .map(|(name, _)| name)
+                .collect();
+            assert!(!coming.is_empty(), "{view} requires `model` for nothing");
+            for role in coming {
+                assert!(
+                    !roles.contains(role),
+                    "{name}: §{number} has `{role}`, so {view} requires it"
+                );
+            }
+        }
         assert_eq!(
             roles, taken,
             "{name}: §{number}'s roles (left), {view} (right)"
@@ -1333,6 +1350,16 @@ const ACCENT_FILLED: &[(&str, &str)] = &[
     (
         "qml/Views/AgendaRow.qml",
         "the line of the present time, and its time as a word",
+    ),
+    (
+        "qml/Views/CalendarHours.qml",
+        "today's line and number, and the line of the present time with its time as a word",
+    ),
+    ("qml/Views/CalendarMonth.qml", "today's line and number"),
+    ("qml/Views/CalendarMore.qml", "words"),
+    (
+        "qml/Views/CalendarSmallMonth.qml",
+        "today's number and its line",
     ),
     ("qml/Views/FolderRow.qml", "the unread count, a word"),
     ("qml/Views/MessageRow.qml", "the unread dot"),
@@ -2036,6 +2063,11 @@ fn matches(designed: &Designed, actual: &Dumped, dump: &BTreeMap<String, Dumped>
 /// Theme's values that DESIGN.md describes in words rather than in a token table, each with
 /// where. A new value in Theme must either appear in a table or be added here with its reason.
 const THEME_EXTRAS: &[(&str, &str)] = &[
+    ("freeBusy", "§2.16: `muted` over `pane` by `freeBusyMix`"),
+    (
+        "freeSecond",
+        "§2.16: `muted` over `pane` by `freeSecondMix`",
+    ),
     (
         "none",
         "§2.1: no fill; the one name for transparent, so no colour is written inline",
@@ -2120,7 +2152,7 @@ const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
     ("2.13", 83),
     ("2.14", 14),
     ("2.15", 54),
-    ("2.16", 18),
+    ("2.16", 74),
 ];
 
 #[test]

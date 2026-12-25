@@ -8,16 +8,18 @@
 //!
 //! An account sends one mail after the other: servers count connections, and lock an account whose password is refused too often.
 
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use my_mail_compose::{AttemptId, FailureReason, OutboxItem, Outcome, State, Wait};
 use my_mail_model::{DraftId, Timestamp};
-use my_mail_provider::post::{MarkError, MessageFacts};
-use my_mail_store::{CopyState, ParcelEnd, ParcelRow, ParcelState};
+use my_mail_provider::post::{MarkError, MessageFacts, Post};
+use my_mail_store::{CopyState, OutboxRow, ParcelEnd, ParcelRow, ParcelState, Store};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use super::looking::Behind;
 use super::{Job, Parcel, Pause, STORE_AGAIN, What, later};
 use crate::mail::Mailbox;
 use crate::reading::Problem;
@@ -60,12 +62,6 @@ impl<M> Parcel<M> {
         self.row.parcels.iter().any(|one| !one.is_certainly_here())
     }
 
-    /// Whether it was refused for good, and an attempt before that may have come through.
-    pub(super) fn is_refused_in_doubt(&self) -> bool {
-        let state = self.item.map(|item| item.state());
-        matches!(state, Some(State::Failed(_))) && self.may_be_out()
-    }
-
     /// Whether the server ended the last conversation before it had the mail.
     pub(super) fn waits_since_reached(&self) -> bool {
         let state = self.item.map(|item| item.state());
@@ -106,6 +102,63 @@ impl Load {
             sender: parcel.sender.clone(),
             recipients: parcel.recipients.clone(),
         }
+    }
+}
+
+/// Who is asked where Sent ends, and until when the mark waits for that.
+struct EndOfSent {
+    behind: Option<Behind>,
+    until: Instant,
+}
+
+/// Hands one sealed mail over, with the mark right before its end leaves. `stopped` ends that only before the mark.
+async fn attempt_once(
+    store: &Store,
+    outlet: &Post,
+    one: &ParcelRow,
+    order: OutboxRow,
+    end: EndOfSent,
+    stopped: oneshot::Receiver<()>,
+    #[cfg(test)] dies: &crate::writing::tests::Death,
+) -> Handed {
+    let EndOfSent { behind, until } = end;
+    let is_marked = AtomicBool::new(false);
+    let (found, noted) = oneshot::channel();
+    let mark = async || {
+        #[cfg(test)]
+        dies.at(false);
+        let end = tokio::time::timeout_at(until, noted).await;
+        let end = end.ok().and_then(Result::ok).flatten();
+        let end = end.or_else(|| one.sent_end.clone());
+        match store.mark_parcel(one.id, order, end, None).await {
+            Ok(true) => is_marked.store(true, Ordering::Relaxed),
+            Ok(false) => return Err(MarkError::from(NotUnderWay)),
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(test)]
+        dies.at(true);
+        Ok(())
+    };
+    let stop = async {
+        let _ = stopped.await;
+        if is_marked.load(Ordering::Relaxed) {
+            // Its answer is wanted for as long as my-mail runs.
+            std::future::pending::<()>().await;
+        }
+    };
+    // It has to be known before the end of the mail leaves, and is asked for meanwhile.
+    let find_end = async {
+        if let Some(behind) = behind {
+            let _ = found.send(behind.sent_end().await);
+        } else {
+            drop(found);
+        }
+        std::future::pending::<Infallible>().await
+    };
+    let load = Load::of(one);
+    tokio::select! {
+        handed = hand_over(store, outlet, &load, mark, stop) => handed,
+        never = find_end => match never {},
     }
 }
 
@@ -154,15 +207,24 @@ impl<M: Mailbox> Hub<M> {
             tracing::warn!("it is not known how the mails of an account leave");
             return parcel.put_off(now, None, &pauses);
         };
-        let (load, sealed) = match parcel.row.parcels.as_slice() {
-            [one] if one.state == ParcelState::Waiting && one.marked_at.is_none() => {
-                (Load::of(one), one.id)
-            }
+        let one = match parcel.row.parcels.as_slice() {
+            [one] if one.state == ParcelState::Waiting && one.marked_at.is_none() => one.clone(),
             _ => {
                 tracing::error!("a sealed mail is not one that can go");
                 return self.failed(id, FailureReason::NotAsAgreed).await;
             }
         };
+        if one.may_be_out {
+            // Only the user sends it once more, and by now it may be known that there is no need to.
+            let holds = self.config.look_holds;
+            let looked = parcel.looked_at.take();
+            if looked.is_none_or(|at| now.saturating_duration_since(at) > holds) {
+                if self.stop_at.is_none() {
+                    self.seek(id);
+                }
+                return;
+            }
+        }
         let Some(before) = parcel.item else {
             return;
         };
@@ -172,6 +234,8 @@ impl<M: Mailbox> Hub<M> {
         };
         parcel.item = Some(item);
         let is_written = self.write_item(id).await.is_ok();
+        // What the first attempt may have left in Sent is there already when it is sent again.
+        let behind = self.behind(account).filter(|_| !one.may_be_out);
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
@@ -180,32 +244,27 @@ impl<M: Mailbox> Hub<M> {
             (parcel.item, parcel.unwritten) = (Some(before), None);
             return parcel.put_off(now, Some(STORE_AGAIN), &pauses);
         };
+        let sealed = one.id;
+        let end = EndOfSent {
+            behind,
+            until: Instant::now() + self.config.end_patience,
+        };
         let (stop, stopped) = oneshot::channel::<()>();
         let store = self.store.clone();
         #[cfg(test)]
         let dies = std::sync::Arc::clone(&self.config.handing_dies);
         let work = self.tasks.spawn(async move {
-            let is_marked = AtomicBool::new(false);
-            let mark = async || {
+            let handed = attempt_once(
+                &store,
+                &outlet,
+                &one,
+                order,
+                end,
+                stopped,
                 #[cfg(test)]
-                dies.at(false);
-                match store.mark_parcel(sealed, order, None, None).await {
-                    Ok(true) => is_marked.store(true, Ordering::Relaxed),
-                    Ok(false) => return Err(MarkError::from(NotUnderWay)),
-                    Err(error) => return Err(error.into()),
-                }
-                #[cfg(test)]
-                dies.at(true);
-                Ok(())
-            };
-            let stop = async {
-                let _ = stopped.await;
-                if is_marked.load(Ordering::Relaxed) {
-                    // Its answer is wanted for as long as my-mail runs.
-                    std::future::pending::<()>().await;
-                }
-            };
-            let handed = hand_over(&store, &outlet, &load, mark, stop).await;
+                &dies,
+            );
+            let handed = handed.await;
             Report::Ended(id, End::Handed { attempt, handed })
         });
         parcel.job = Some(Job {
@@ -289,7 +348,9 @@ impl<M: Mailbox> Hub<M> {
             tracing::error!(%error, "the end of a sending fits no attempt");
         }
         let state = item.state();
-        parcel.looked = false;
+        // Of one that was refused the user hears at once.
+        parcel.looked = matches!(state, State::Failed(_));
+        (parcel.search, parcel.looked_at) = (None, None);
         parcel.pause = Pause::Nothing;
         let end = match state {
             // Where its copy is, is a question of its own.

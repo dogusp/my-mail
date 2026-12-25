@@ -572,6 +572,34 @@ async fn what_became_of_it_is_written_with_the_outbox() {
     assert_eq!(bench.state().await, None);
 }
 
+/// The user opens as a draft what may be out: it can be sealed anew, and the first stays noted by its name alone.
+#[tokio::test]
+async fn a_mail_that_may_be_out_becomes_a_draft_only_on_purpose() {
+    let bench = Bench::new().await;
+    assert!(bench.seal(&["one"]).await);
+    let id = bench.parcels().await[0].id;
+    bench.queue("sending:1").await;
+    let agreed = bench.agreed().await;
+    let marked = bench
+        .store
+        .mark_parcel(id, order("sending:1", &agreed), None, None);
+    assert!(marked.await.unwrap());
+    assert!(bench.is_refused().await);
+    let part = |key: &str| bench.store.part_from_outbox(bench.draft, key.to_owned());
+    assert!(part("another").await.unwrap());
+    let row = bench.store.draft(bench.draft).await.unwrap().unwrap();
+    assert!(row.outbox.is_none() && row.key == "another");
+    assert_eq!((row.parcels.len(), bench.files()), (0, 0));
+    let noted = "SELECT internet_id FROM parcels WHERE done_at NOT NULL AND draft_id IS NULL";
+    assert_eq!(bench.sql(noted).await.len(), 1);
+    // It is in the outbox no more.
+    assert!(!part("a third").await.unwrap());
+    let row = bench.store.draft(bench.draft).await.unwrap().unwrap();
+    assert_eq!(row.key, "another");
+    bench.queue("queued").await;
+    assert!(bench.seal(&["two"]).await);
+}
+
 /// A mark is still under way when my-mail stops waiting for it: settling comes after it all the same.
 #[tokio::test]
 async fn settling_comes_after_a_mark_nobody_waits_for() {

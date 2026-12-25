@@ -14,9 +14,17 @@ FocusScope {
     id: pane
 
     required property var agenda
+    // Under the calendar's view bar, which has the title.
+    property bool barred: false
 
     readonly property bool windowActive: Window.active
 
+    // What the list is, for screen readers, and what stands under its last row.
+    property string name: "Agenda, " + agenda.dateText
+    property string footText
+
+    // Up on the first row.
+    signal topLeft()
     // The keyboard wants to go to the details.
     signal detailsRequested()
 
@@ -62,8 +70,9 @@ FocusScope {
         anchors.right: parent.right
         anchors.leftMargin: Theme.space18
         anchors.rightMargin: Theme.space12
-        y: Theme.space12
-        height: Math.max(Theme.control, title.implicitHeight)
+        visible: !pane.barred
+        y: visible ? Theme.space12 : 0
+        height: visible ? Math.max(Theme.control, title.implicitHeight) : 0
 
         Label {
             id: title
@@ -100,7 +109,7 @@ FocusScope {
         anchors.topMargin: Theme.space8
         anchors.bottom: parent.bottom
         visible: pane.agenda.state !== "rows"
-        glyph: pane.agenda.state === "offline" ? "empty-offline" : "empty-agenda"
+        glyph: pane.agenda.state === "offline" ? "empty-offline" : pane.agenda.state === "empty" ? "empty-search" : "empty-agenda"
         title: pane.agenda.pageTitle
         note: pane.agenda.pageNote
         action: pane.agenda.pageAction
@@ -219,6 +228,25 @@ FocusScope {
                 onJoinRequested: pane.agenda.join(index)
             }
 
+            footer: Item {
+                width: ListView.view.width
+                implicitHeight: foot.visible ? foot.implicitHeight + Theme.space14 : 0
+
+                Label {
+                    id: foot
+
+                    objectName: "agendaFoot"
+                    visible: text.length > 0
+                    x: Theme.space18
+                    y: Theme.space14
+                    width: parent.width - 2 * x
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    tone: Label.Muted
+                    text: pane.footText
+                }
+            }
+
             T.ScrollBar.vertical: ScrollBar {
                 objectName: "agendaScrollBar"
             }
@@ -228,7 +256,9 @@ FocusScope {
             if (event.modifiers !== Qt.NoModifier && event.modifiers !== Qt.KeypadModifier)
                 return
             const at = pane.agenda.currentRow
-            if (event.key === Qt.Key_Up)
+            if (event.key === Qt.Key_Up && at >= 0 && pane.agenda.nextRow(at, -1) < 0)
+                pane.topLeft()
+            else if (event.key === Qt.Key_Up)
                 pane.go(at < 0 ? focusRow : pane.agenda.nextRow(at, -1))
             else if (event.key === Qt.Key_Down)
                 pane.go(at < 0 ? focusRow : pane.agenda.nextRow(at, 1))
@@ -250,7 +280,7 @@ FocusScope {
         }
 
         Accessible.role: Accessible.List
-        Accessible.name: "Agenda, " + pane.agenda.dateText
+        Accessible.name: pane.name
     }
 
     function go(row: int) {

@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, io, thread};
 
@@ -16,6 +17,9 @@ use my_mail_sanitize::{Colour, PageColours, Policy, sanitize};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree as _;
 use proptest::test_runner::TestRunner;
+
+/// How often the browser was asked: the tests run beside each other, and each has a folder of its own.
+static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 const BROWSERS: &[&str] = &[
     "google-chrome",
@@ -87,8 +91,11 @@ fn evaluate(browser: &PathBuf, cases: &[(&str, &str, &str)]) -> Vec<String> {
          document.body.textContent='';const pre=document.createElement('pre');\
          pre.textContent='RESULT'+out.join('\\u2028')+'END';document.body.append(pre)})</script>",
     );
-    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("sanitize-rendering-{}", std::process::id()));
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "sanitize-rendering-{}-{}",
+        std::process::id(),
+        ASKED.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::create_dir_all(&folder).unwrap();
     let file = folder.join("page.html");
     let output = folder.join("dom.html");

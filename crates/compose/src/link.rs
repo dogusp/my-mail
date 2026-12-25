@@ -23,7 +23,13 @@ pub fn link_target(typed: &str) -> Option<String> {
     }
     if let Ok(address) = typed.parse::<EmailAddress>() {
         let mut url = Url::parse("mailto:").ok()?;
-        url.set_path(address.as_str());
+        // In `"?"@example.com` they belong to the address; in a link they would end it.
+        let path = address
+            .as_str()
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        url.set_path(&path);
         return Some(url.into());
     }
     // `example.com:8080` reads as an address of the scheme `example.com`.
@@ -56,6 +62,8 @@ mod tests {
             ("example.com/a?b=1&c", "https://example.com/a?b=1&c"),
             ("example.com:8080/x", "https://example.com:8080/x"),
             ("someone@example.com", "mailto:someone@example.com"),
+            ("\"?\"@example.com", "mailto:\"%3F\"@example.com"),
+            ("a#b%41@example.com", "mailto:a%23b%2541@example.com"),
             (
                 "mailto:a@example.com?subject=x",
                 "mailto:a@example.com?subject=x",

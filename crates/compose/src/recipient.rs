@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use my_mail_model::{DisplayName, EmailAddress, Mailbox, ParseAddressError};
+use my_mail_model::{DisplayName, EmailAddress, Mailbox, ParseAddressError, is_default_ignorable};
 
 use crate::address_list;
 
@@ -118,6 +118,16 @@ impl fmt::Debug for AddressKey {
     }
 }
 
+/// Whether [`DisplayName`] holds all of `name`.
+fn fits(name: &str) -> bool {
+    let letters = |text: &str| {
+        let is_letter =
+            |c: &char| !(c.is_whitespace() || c.is_control() || is_default_ignorable(*c));
+        text.chars().filter(is_letter).count()
+    };
+    letters(DisplayName::new(name).as_str()) == letters(name)
+}
+
 /// The domain in the form DNS uses, or `None` when no such domain can exist.
 fn ascii_domain(address: &EmailAddress) -> Option<String> {
     idna::domain_to_ascii(address.domain())
@@ -173,7 +183,15 @@ impl InvalidRecipient {
 impl RecipientEntry {
     /// The entry for `address` with `name`; `whole` is what stands in the field when it is no
     /// address.
+    ///
+    /// A name longer than [`DisplayName`] holds is none: cut, it would no longer say what was typed. Then `whole` stays, to be
+    /// corrected.
     pub(crate) fn new(name: &str, address: &str, whole: &str) -> Self {
+        let (name, address) = if fits(name) {
+            (name, address)
+        } else {
+            ("", whole)
+        };
         let problem = match address.parse::<EmailAddress>() {
             Ok(address) if ascii_domain(&address).is_some() => {
                 return Self::Valid(Recipient::new(name, address));

@@ -492,9 +492,17 @@ impl OutboxItem {
 
     /// What was found on the server about a message that may have been sent.
     ///
+    /// That it was sent is also taken for one that waits to go once more, or was refused then: an earlier attempt that got no
+    /// answer came through.
+    ///
     /// # Errors
     /// When that was not the question.
     pub fn verified(&mut self, evidence: Evidence) -> Result<(), NotNow> {
+        let is_again = self.unanswered && matches!(self.state, State::Queued(_) | State::Failed(_));
+        if is_again && evidence == Evidence::Sent {
+            self.state = State::Sent;
+            return Ok(());
+        }
         if !matches!(self.state, State::Unknown(_)) {
             return Err(self.not_now());
         }
@@ -531,11 +539,12 @@ impl OutboxItem {
     /// When there is no such question.
     pub fn dismiss(&mut self) -> Result<(), NotNow> {
         match self.state {
-            State::Failed(reason) if reason == FailureReason::SentElsewhere || self.unanswered => {
+            State::Failed(FailureReason::SentElsewhere) => {
                 self.state = State::Sent;
                 Ok(())
             }
-            _ => self.verified(Evidence::Sent),
+            State::Failed(_) | State::Unknown(_) => self.verified(Evidence::Sent),
+            _ => Err(self.not_now()),
         }
     }
 }
@@ -647,6 +656,33 @@ mod tests {
         assert!(again.is_ready(NOW));
         item.verified(Evidence::NotSent).unwrap();
         assert_eq!(item.begin(NOW).unwrap().raw(), 2);
+    }
+
+    /// The first is found while it waits to go once more, or after that was refused. Only "it was sent" is news then.
+    #[test]
+    fn what_is_found_after_a_doubt_ends_it_whatever_came_since() {
+        let (mut item, attempt) = sending();
+        item.finish(attempt, Outcome::NoAnswer).unwrap();
+        item.send_again().unwrap();
+        for evidence in [Evidence::NotSent, Evidence::Inconclusive] {
+            assert!(item.verified(evidence).is_err());
+        }
+        let mut waiting = item;
+        waiting.verified(Evidence::Sent).unwrap();
+        assert_eq!(waiting.state(), State::Sent);
+
+        let again = item.begin(NOW).unwrap();
+        assert!(item.verified(Evidence::Sent).is_err(), "it is on its way");
+        item.finish(again, Outcome::Refused(FailureReason::Refused))
+            .unwrap();
+        item.verified(Evidence::Sent).unwrap();
+        assert_eq!(item.state(), State::Sent);
+
+        let (mut item, attempt) = sending();
+        item.finish(attempt, Outcome::Refused(FailureReason::Refused))
+            .unwrap();
+        assert!(item.verified(Evidence::Sent).is_err(), "nobody has it");
+        assert!(queued().verified(Evidence::Sent).is_err());
     }
 
     #[test]

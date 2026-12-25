@@ -18,6 +18,10 @@ const TEXT: &[u8] = b"Content-Type: text/plain\r\n\r\nSee you at nine.\r\n";
 
 #[tokio::main]
 async fn main() {
+    // It says where in the helper something failed.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
     let (program, seals) = match folder {
         Some(folder) => {

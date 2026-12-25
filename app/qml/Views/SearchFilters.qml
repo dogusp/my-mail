@@ -16,7 +16,7 @@ FocusScope {
     required property var dates
 
     // The filters that open choices before they are set.
-    readonly property list<string> choosing: ["from", "date", "folder"]
+    readonly property list<string> choosing: ["from", "date", "folder", "calendar"]
     // The chip the keyboard is on, or was last.
     property int stop: 0
 
@@ -115,7 +115,8 @@ FocusScope {
             objectName: "filterNothing"
             visible: filters.search.choiceTexts.length === 0
             height: visible ? implicitHeight : 0
-            text: choiceMenu.filter === "from" ? "Nobody in these results" : "No folder in these results"
+            text: choiceMenu.filter === "from" ? "Nobody in these results"
+                : choiceMenu.filter === "calendar" ? "No calendar in these results" : "No folder in these results"
         }
 
         Instantiator {

@@ -895,12 +895,20 @@ impl qobject::Editor {
         // SAFETY: as above.
         let has_picture =
             |name: &str| unsafe { qobject::has_picture(document, &QString::from(name)) };
-        let (html, text) = match paste::paste(&clipboard, plain, has_picture) {
+        let pasted = paste::paste(&clipboard, plain, has_picture);
+        let said = QString::from(if matches!(pasted, Paste::Part(_)) {
+            "part"
+        } else {
+            "text"
+        });
+        let (html, text) = match pasted {
+            // What is selected stays when there is nothing to put in its place.
+            Paste::Part(text) if text.is_empty() => return said,
             Paste::Html(html) => (
                 QString::from(&*long_words::part_html(&html)),
                 QString::default(),
             ),
-            Paste::Text(text) => (
+            Paste::Text(text) | Paste::Part(text) => (
                 QString::default(),
                 QString::from(&*long_words::part_text(&text)),
             ),
@@ -910,7 +918,7 @@ impl qobject::Editor {
         };
         // SAFETY: as above.
         unsafe { qobject::insert_text(document, start, end, &html, &text) };
-        QString::from("text")
+        said
     }
 
     unsafe fn copy(&self, document: *mut qobject::QQuickTextDocument, start: i32, end: i32) {

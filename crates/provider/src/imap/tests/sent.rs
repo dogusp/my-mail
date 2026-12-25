@@ -2,7 +2,7 @@
 
 use my_mail_model::{InternetId, Timestamp};
 
-use super::common::{BARE, EVERYTHING, Trick, mail};
+use super::common::{BARE, EVERYTHING, Parts, Trick, mail};
 use super::*;
 use crate::error::ErrorKind;
 
@@ -200,4 +200,155 @@ async fn a_look_that_fails_says_so() {
         look(&mailbox, &folder, None).await.unwrap(),
         SentLook::Copy(_)
     ));
+}
+
+// ----- A message that names ours -----
+
+async fn is_told_of(mailbox: &ImapMailbox, folder: &ServerId) -> Result<bool, ProviderError> {
+    let sent = SentMessage {
+        internet_id: &InternetId::new(&format!("<{NAME}>")).unwrap(),
+        written_at: Timestamp::from_unix_millis(WRITTEN),
+        size: 1,
+        copy_size: 1,
+        since: None,
+    };
+    mailbox.is_told_of(folder, &sent).await
+}
+
+/// A message from somebody else, with these header lines and this word in its text.
+fn stranger(lines: &str, text: &str) -> Vec<u8> {
+    format!("From: Bo <bo@example.com>\r\nMessage-ID: <other@example.com>\r\n{lines}\r\n{text}\r\n")
+        .into_bytes()
+}
+
+/// What a server says of a report with one attached part of this type, which is encoded like this.
+fn report(kind: (&str, &str), encoding: &str, content: &[u8]) -> Parts {
+    let (media, subtype) = kind;
+    let size = content.len();
+    // A server need not look into it: then it is described as a file is.
+    let part = |number: &str| {
+        format!("(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" {number} 1 NIL NIL NIL NIL)")
+    };
+    let lines = if media == "TEXT" { " 5" } else { "" };
+    Parts {
+        structure: format!(
+            "({}(\"{media}\" \"{subtype}\" NIL NIL NIL \"{encoding}\" {size}{lines} NIL NIL NIL NIL) \"REPORT\" NIL NIL NIL NIL)",
+            part("9")
+        ),
+        sections: [("2".to_owned(), content.to_vec())].into(),
+    }
+}
+
+fn put_report(fake: &Fake, parts: Parts) {
+    put(
+        fake,
+        &[stranger(
+            "Subject: Undelivered Mail Returned to Sender\r\n",
+            "",
+        )],
+    );
+    fake.folder("Archive", |folder| folder.mails[0].parts = Some(parts));
+}
+
+/// Nobody can answer what they do not have, nor give it back.
+#[tokio::test(start_paused = true)]
+async fn an_answer_or_a_report_shows_that_it_was_sent() {
+    for capabilities in [EVERYTHING, BARE] {
+        let fake = Fake::new(capabilities);
+        let (mailbox, holder, _) = ready(&fake).await;
+        let folder = holder.token("Archive");
+        put(&fake, &[]);
+        assert!(!is_told_of(&mailbox, &folder).await.unwrap());
+        for lines in [
+            format!("In-Reply-To: <{NAME}>\r\n"),
+            format!("References: <first@example.org> <{NAME}>\r\n <third@example.com>\r\n"),
+        ] {
+            put(&fake, &[mail(1), stranger(&lines, ""), mail(3)]);
+            assert!(is_told_of(&mailbox, &folder).await.unwrap(), "{lines}");
+        }
+        let header = format!("Subject: Lunch\r\nMessage-ID: <{NAME}>\r\n\r\n");
+        let in_two_lines = [
+            "TWVzc2FnZS1JRDogPDliMWYyYzdkZTA0YTRkNTE4YTZlM2Y3MGMyYjVkOGUx",
+            "QGV4YW1wbGUub3JnPg0KDQo=",
+        ]
+        .join("\r\n");
+        for (kind, encoding, content) in [
+            (("MESSAGE", "RFC822"), "7BIT", ours()),
+            (("MESSAGE", "GLOBAL"), "8BIT", ours()),
+            (
+                ("TEXT", "RFC822-HEADERS"),
+                "7BIT",
+                header.clone().into_bytes(),
+            ),
+            (
+                ("MESSAGE", "GLOBAL-HEADERS"),
+                "BASE64",
+                in_two_lines.into_bytes(),
+            ),
+        ] {
+            put_report(&fake, report(kind, encoding, &content));
+            assert!(is_told_of(&mailbox, &folder).await.unwrap(), "{kind:?}");
+        }
+    }
+}
+
+/// Everything else that has the name, or something like it, in it.
+#[tokio::test(start_paused = true)]
+async fn what_only_looks_like_a_sign_is_none() {
+    let fake = Fake::new(EVERYTHING);
+    let (mailbox, holder, _) = ready(&fake).await;
+    let folder = holder.token("Archive");
+    put(
+        &fake,
+        &[
+            stranger("Subject: Hello\r\n", "Hello"),
+            stranger(&format!("In-Reply-To: <x{NAME}>\r\n"), ""),
+            stranger("", &format!("Message-ID: <{NAME}>")),
+        ],
+    );
+    assert!(!is_told_of(&mailbox, &folder).await.unwrap());
+    let other = letter(DATE, &format!("x{NAME}"), "");
+    for (kind, content) in [
+        // Another message came back.
+        (("MESSAGE", "RFC822"), other),
+        // Ours is only spoken of in its text.
+        (
+            ("MESSAGE", "RFC822"),
+            letter(DATE, "other@example.com", &format!("Message-ID: <{NAME}>")),
+        ),
+        (("TEXT", "PLAIN"), ours()),
+    ] {
+        put_report(&fake, report(kind, "7BIT", &content));
+        assert!(!is_told_of(&mailbox, &folder).await.unwrap(), "{kind:?}");
+    }
+}
+
+/// The search finds what lies deeper than the newest; where the server does not search in texts, those are still looked at.
+#[tokio::test(start_paused = true)]
+async fn a_sign_is_found_by_the_search_or_without_it() {
+    let fake = Fake::new(EVERYTHING);
+    let (mailbox, holder, _) = ready(&fake).await;
+    let folder = holder.token("Archive");
+    let answer = stranger(&format!("In-Reply-To: <{NAME}>\r\n"), "");
+    let mut mails: Vec<_> = (2..=130).map(mail).collect();
+    mails.insert(0, answer.clone());
+    put(&fake, &mails);
+    fake.folder("Archive", |folder| {
+        folder.mails[0].received = "24-Dec-2026 09:00:00 +0000".to_owned();
+    });
+    assert!(is_told_of(&mailbox, &folder).await.unwrap());
+    // One from before it was written is no answer to it, and is not looked for.
+    fake.folder("Archive", |folder| {
+        folder.mails[0].received = "20-Dec-2026 09:00:00 +0000".to_owned();
+    });
+    assert!(!is_told_of(&mailbox, &folder).await.unwrap());
+
+    put(&fake, &[answer]);
+    fake.trick(" TEXT ", Trick::Say("{tag} NO not here\r\n".to_owned()));
+    assert!(is_told_of(&mailbox, &folder).await.unwrap());
+    for _ in 0..3 {
+        fake.trick("HEADER.FIELDS", Trick::Cut);
+    }
+    let error = is_told_of(&mailbox, &folder).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Offline);
 }

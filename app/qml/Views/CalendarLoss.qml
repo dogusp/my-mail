@@ -1,0 +1,173 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import MyMail
+
+// Something that goes by a change (DESIGN §3.29, "This one and all later ones"): an icon, what it is, and a row for each day or
+// person. Three of them show, "Show all 14" the rest. A screen reader hears the line as one.
+Item {
+    id: line
+
+    // `{ icon, warning, title, words, code, days: [{ day, words, muted }], people: [{ initials, name, answer, words }], more, spoken,
+    // opens }`
+    required property var loss
+    property bool open: false
+
+    // A press on a day, where that leads to its meeting (`opens`).
+    signal opened(int day)
+
+    readonly property var days: loss.days ?? []
+    readonly property var people: loss.people ?? []
+
+    function part(all: var): var {
+        return open || (loss.more ?? "").length === 0 ? all : all.slice(0, 3)
+    }
+
+    implicitHeight: column.height + 2 * Theme.space10
+
+    Rectangle {
+        width: parent.width
+        height: Theme.borderWidth
+        color: Theme.border
+    }
+    Icon {
+        id: picture
+
+        y: Theme.space10 + Math.round((Theme.textBaseLine - height) / 2)
+        glyph: line.loss.icon
+        color: line.loss.warning ? Theme.warning : Theme.muted
+    }
+
+    Column {
+        id: column
+
+        x: picture.width + Theme.space10
+        y: Theme.space10
+        width: parent.width - x
+        spacing: Theme.space2
+
+        AnyScriptLabel {
+            objectName: "lossTitle"
+            width: parent.width
+            horizontalAlignment: Text.AlignLeft
+            textStyle: Label.Base
+            weight: Theme.weightMedium
+            text: line.loss.title
+            wrapMode: Text.Wrap
+            Accessible.role: Accessible.StaticText
+            Accessible.name: line.loss.spoken ?? [text, line.loss.words ?? ""].concat(line.days.map(one => one.day + ": " + one.words),
+                             line.people.map(one => one.name + ", " + one.answer)).filter(one => one.length > 0).join(". ")
+        }
+        AnyScriptLabel {
+            visible: text.length > 0
+            width: parent.width
+            horizontalAlignment: Text.AlignLeft
+            textStyle: Label.Md
+            tone: Label.Soft
+            text: line.loss.words ?? ""
+            wrapMode: Text.Wrap
+            Accessible.ignored: true
+        }
+        Label {
+            visible: text.length > 0
+            width: parent.width
+            textStyle: Label.Mono
+            tone: Label.Muted
+            text: line.loss.code ?? ""
+            wrapMode: Text.Wrap
+        }
+
+        Repeater {
+            model: line.part(line.days)
+
+            Item {
+                id: day
+
+                required property int index
+                required property var modelData
+
+                objectName: "lossDay" + index
+                width: column.width
+                implicitHeight: Math.max(name.height, what.height)
+
+                Label {
+                    id: name
+
+                    visible: !link.visible
+                    width: Theme.scaled(Theme.questionDayWidth)
+                    textStyle: Label.Md
+                    tone: day.modelData.muted ? Label.Muted : Label.Normal
+                    text: day.modelData.day
+                    wrapMode: Text.Wrap
+                    Accessible.ignored: true
+                }
+                LinkButton {
+                    id: link
+
+                    visible: line.loss.opens ?? false
+                    small: true
+                    text: day.modelData.day
+                    onClicked: line.opened(day.index)
+                }
+                AnyScriptLabel {
+                    id: what
+
+                    x: name.width + Theme.space8
+                    width: parent.width - x
+                    horizontalAlignment: Text.AlignLeft
+                    textStyle: Label.Md
+                    tone: Label.Muted
+                    text: day.modelData.words
+                    wrapMode: Text.Wrap
+                    Accessible.ignored: true
+                }
+            }
+        }
+
+        Repeater {
+            model: line.part(line.people)
+
+            Item {
+                id: person
+
+                required property int index
+                required property var modelData
+
+                objectName: "lossPerson" + index
+                width: column.width
+                implicitHeight: Math.max(face.height, words.height) + Theme.space4
+
+                Avatar {
+                    id: face
+
+                    size: Theme.avatarQuestion
+                    textSize: Theme.textXs
+                    textColor: Theme.muted
+                    initials: person.modelData.initials
+                }
+                AnyScriptLabel {
+                    id: words
+
+                    x: face.width + Theme.space8
+                    width: parent.width - x
+                    anchors.verticalCenter: face.verticalCenter
+                    horizontalAlignment: Text.AlignLeft
+                    textStyle: Label.Md
+                    tone: Label.Soft
+                    text: [person.modelData.name, person.modelData.answer, person.modelData.words ?? ""]
+                          .filter(part => part.length > 0).join(" · ")
+                    wrapMode: Text.Wrap
+                    Accessible.ignored: true
+                }
+            }
+        }
+
+        LinkButton {
+            objectName: "lossMore"
+            visible: text.length > 0 && !line.open
+            small: true
+            text: line.loss.more ?? ""
+            onClicked: line.open = true
+        }
+    }
+}

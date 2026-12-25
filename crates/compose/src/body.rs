@@ -9,12 +9,14 @@ use std::fmt::{self, Write as _};
 
 use my_mail_sanitize::{BODY_ELEMENT, Limits, Policy, sanitize};
 
-use crate::document::{self, Source};
+use crate::document;
 use crate::fragment::{Converted, Fragment};
-use crate::markup::{Node, NodeId, ROOT, Tree, write_attribute};
+use crate::markup::{Node, NodeId, ROOT, Tree};
+use crate::media::Screen;
 use crate::picture::{EmbeddedPicture, PictureSource, take_embedded};
 use crate::quote::{Quote, html_of, restore_content_ids};
 use crate::sheet::{Rules, style_elements};
+use crate::sight::{SameColour, Sight};
 
 /// The classes that mark the parts in a saved draft. (Those that start with `my-mail-` are the
 /// viewer's, and the sanitiser removes them.)
@@ -175,7 +177,12 @@ impl SavedBody {
     /// Call it on a blocking thread, as everything that sanitises.
     #[must_use]
     pub fn read(html: &str) -> Self {
-        Self::read_within(html, &whole_draft(), document::MAX_PREFORMATTED_LINES)
+        Self::read_within(
+            html,
+            &whole_draft(),
+            document::MAX_PREFORMATTED_LINES,
+            false,
+        )
     }
 
     /// The same for a draft this computer kept, whose HTML is what [`Body::new`] gave or what
@@ -183,25 +190,36 @@ impl SavedBody {
     /// of `read` are for what comes from the server, which anybody may have made.
     #[must_use]
     pub fn read_own(html: &str) -> Self {
-        Self::read_within(html, &own_draft(), usize::MAX)
+        Self::read_within(html, &own_draft(), usize::MAX, true)
     }
 
-    fn read_within(html: &str, policy: &Policy, most_lines: usize) -> Self {
+    fn read_within(html: &str, policy: &Policy, most_lines: usize, is_own: bool) -> Self {
         let safe = sanitize(html, policy);
         let mut tree = Tree::parse(safe.body());
+        let screen = &Screen::COMPUTER;
+        let same_colour = SameColour::Mended;
+        // What was kept here was looked at before, and the quote looks at itself.
+        let sight = if is_own {
+            Sight::default()
+        } else {
+            Sight::of(safe.css(), safe.body(), &tree, policy, screen, same_colour)
+        };
         restore_content_ids(&mut tree);
         let embedded = take_embedded(&mut tree);
-        let rules = Rules::parse(safe.css());
-        // What the body itself says holds for all of it.
-        let mut around = "<".to_owned() + BODY_ELEMENT;
-        if let Some(body) = tree.find(BODY_ELEMENT).and_then(|id| tree.element(id)) {
-            for (name, value) in &body.attrs {
-                write_attribute(name, value, &mut around);
+        let rules = |nodes: &[NodeId]| {
+            Rules::parse_for(safe.css(), &tree, nodes, screen).with_sight(sight.clone())
+        };
+        // Read where it stands, for a rule can count what is around it. The rules are those for this part alone: a quote's match nothing
+        // in what the user wrote, so however many they are, they take nothing from it.
+        let read = |nodes: &[NodeId]| {
+            let pictures = &PictureSource::from_url;
+            let read = document::read_nodes(most_lines, &tree, nodes, &rules(nodes), pictures);
+            Converted {
+                fragment: Fragment::new(&read.document),
+                pictures_left_out: read.pictures_left_out,
+                is_cut: read.is_cut,
+                ..Converted::default()
             }
-        }
-        let fragment = |html: &str| {
-            let html = format!("{around}>{html}</{BODY_ELEMENT}>");
-            fragment(&html, &rules, most_lines)
         };
         let mut parts = parts(&tree);
         let mut last_with = |class: &str| {
@@ -212,36 +230,29 @@ impl SavedBody {
         let signature = last_with(SIGNATURE_CLASS);
         let written = parts
             .iter()
-            .map(|id| match tree.element(*id) {
+            .flat_map(|id| match tree.element(*id) {
                 // Without the font around it, which is the message's.
-                Some(element) if element.has_class(TEXT_CLASS) => html_of(&tree, &element.children),
-                _ => html_of(&tree, &[*id]),
+                Some(element) if element.has_class(TEXT_CLASS) => element.children.as_slice(),
+                _ => std::slice::from_ref(id),
             })
-            .collect::<String>();
-        let content = |id: NodeId| html_of(&tree, without_gap(&tree, id));
-        let mut written = fragment(&written);
+            .copied()
+            .collect::<Vec<_>>();
+        let mut written = read(&written);
         // Without its markup the parts cannot be told apart.
         let limits = safe.report().limits;
         written.is_cut |= limits.text_is_missing() || limits.markup;
+        let signature = signature.map(|id| read(without_gap(&tree, id)));
+        written.is_cut |= signature.as_ref().is_some_and(|signature| signature.is_cut);
+        let quote = quote.filter(|id| document::is_shown(&tree, *id, &rules(&[*id])));
         Self {
             written,
-            signature: signature.map(|id| fragment(&content(id)).fragment),
-            quote: quote.map(|id| Quote::from_draft(content(id), safe.css(), most_lines)),
+            signature: signature.map(|signature| signature.fragment),
+            quote: quote.map(|id| {
+                let html = html_of(&tree, without_gap(&tree, id));
+                Quote::from_draft(html, safe.css(), most_lines)
+            }),
             embedded,
         }
-    }
-}
-
-/// Sanitised HTML with `cid:` addresses as a fragment.
-fn fragment(html: &str, rules: &Rules, most_lines: usize) -> Converted {
-    let tree = Tree::parse(html);
-    let pictures = &PictureSource::from_url;
-    let read = document::read_up_to(most_lines, &tree, ROOT, Source::Mail, rules, pictures);
-    Converted {
-        fragment: Fragment::new(&read.document),
-        pictures_left_out: read.pictures_left_out,
-        is_cut: read.is_cut,
-        ..Converted::default()
     }
 }
 

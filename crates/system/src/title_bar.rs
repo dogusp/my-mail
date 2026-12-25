@@ -17,7 +17,7 @@ pub use windows::{Told, dress, set_button, show_menu, undress};
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{buttons_end, double_clicked};
+pub use macos::{buttons_end, double_clicked, show_title};
 
 /// The maximise button in its window: pixels of the screen, from the window's upper left corner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

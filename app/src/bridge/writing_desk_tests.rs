@@ -4,6 +4,7 @@ use my_mail_core::writing::{
 use my_mail_core::{AccountKind, AccountSummary, Picture, SafeFileName};
 
 use super::super::mail_data::tests::account;
+use super::super::part_missing::SENTENCE;
 use super::super::when::tests::calendar;
 use super::*;
 
@@ -51,6 +52,8 @@ struct Bench {
     desk: Desk,
     work: AccountSummary,
     home: AccountSummary,
+    /// Of which texts of the next mail a part is missing.
+    missing: Missing,
 }
 
 impl Bench {
@@ -59,7 +62,12 @@ impl Bench {
         let home = account(AccountKind::Personal, "alex@example.org");
         let mut desk = Desk::default();
         desk.apply(&Event::Accounts(vec![work.clone(), home.clone()]));
-        let mut bench = Self { desk, work, home };
+        let mut bench = Self {
+            desk,
+            work,
+            home,
+            missing: Missing::default(),
+        };
         bench.hear(WritingEvent::Signatures(Signatures {
             all: [(1, "Work"), (2, "Short")]
                 .map(|(id, name)| SignatureRow {
@@ -141,7 +149,8 @@ impl Bench {
             quote: "<p>Before</p>".to_owned(),
             quote_from: "Tom Becker".to_owned(),
             quote_at: Some(Timestamp::from_unix_millis(NOW)),
-            is_copy: false,
+            is_copy: self.missing.text,
+            missing: self.missing,
         })));
         self.hear(WritingEvent::State(Box::new(state)));
     }
@@ -1854,4 +1863,64 @@ fn a_copy_kept_on_the_server_alone_is_said() {
         assert_eq!((told.text.as_str(), told.kind), (text, "info"));
         assert!(told.offer.is_none() && !told.error);
     }
+}
+
+/// What stands above the text and above the quote of a mail.
+fn missing_of(bench: &Bench, id: ComposeId) -> [&'static str; 2] {
+    let face = bench.desk.face(id, &calendar(NOW)).expect("a mail");
+    [face.text_missing, face.quote_missing]
+}
+
+#[test]
+fn a_copy_and_a_quote_say_that_a_part_is_missing() {
+    // Folded, shown, and folded again after it was changed.
+    for (missing, folded, shown, changed) in [
+        ([false; 3], ["", ""], ["", ""], ["", ""]),
+        (
+            [true, false, false],
+            [SENTENCE, ""],
+            [SENTENCE, ""],
+            [SENTENCE, ""],
+        ),
+        // The editor alone has it shortened; it goes out whole until it is changed.
+        (
+            [false, true, false],
+            ["", ""],
+            ["", SENTENCE],
+            ["", SENTENCE],
+        ),
+        (
+            [false, true, true],
+            ["", SENTENCE],
+            ["", SENTENCE],
+            ["", SENTENCE],
+        ),
+    ] {
+        let mut bench = Bench::new();
+        let [text, quote, sent_quote] = missing;
+        bench.missing = Missing {
+            text,
+            quote,
+            sent_quote,
+        };
+        let id = bench.new_mail();
+        assert_eq!(missing_of(&bench, id), folded);
+        bench.desk.show_quote(id, true);
+        assert_eq!(missing_of(&bench, id), shown);
+        bench.desk.edited(id, Part::Body);
+        bench.desk.show_quote(id, false);
+        assert_eq!(missing_of(&bench, id), folded, "the text is not the quote");
+        bench.desk.edited(id, Part::Quote);
+        assert_eq!(missing_of(&bench, id), changed);
+    }
+}
+
+#[test]
+fn what_was_pasted_as_words_is_said_where_it_is() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    bench.desk.pasted_in_part(id, Part::Quote);
+    assert_eq!(missing_of(&bench, id), ["", SENTENCE]);
+    bench.desk.pasted_in_part(id, Part::Signature);
+    assert_eq!(missing_of(&bench, id), [SENTENCE; 2]);
 }

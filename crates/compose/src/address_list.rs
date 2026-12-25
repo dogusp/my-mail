@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use my_mail_model::{EmailAddress, is_default_ignorable};
 use percent_encoding::percent_decode_str;
 
-use crate::recipient::{Recipient, RecipientEntry};
+use crate::recipient::RecipientEntry;
 
 /// The longest text that is read, in bytes: more than any server's limit of recipients takes. The
 /// rest is left out, and [`AddressList::is_cut`] says so.
@@ -513,7 +513,7 @@ fn add_comments(comments: &[String], whole: &str, start: usize, entries: &mut Ve
         }
     }
     if let Some(last) = entries.last_mut() {
-        *last = RecipientEntry::Valid(Recipient::new(&name, address));
+        *last = RecipientEntry::new(&name, address.as_str(), whole);
     }
 }
 
@@ -596,11 +596,11 @@ fn address_of(text: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use my_mail_model::ParseAddressError;
+    use my_mail_model::{MAX_DISPLAY_NAME_CHARS, ParseAddressError};
     use proptest::prelude::*;
 
     use super::*;
-    use crate::RecipientProblem;
+    use crate::{Recipient, RecipientProblem};
 
     /// Every entry as text, an invalid one with `!` in front.
     fn read(text: &str) -> Vec<String> {
@@ -888,6 +888,32 @@ mod tests {
         for text in ["", " ", "\"Weber", "\"a\\\"", "Mara <m", "a (b"] {
             assert!(!is_complete(text), "{text}");
         }
+    }
+
+    #[test]
+    fn a_name_that_is_too_long_is_not_cut() {
+        let name = "n".repeat(MAX_DISPLAY_NAME_CHARS);
+        assert_eq!(
+            read(&format!("{name} <a@example.com>")),
+            [format!("{name} <a@example.com>")]
+        );
+        for text in [
+            format!("{name}b <a@example.com>"),
+            format!("\"{name}b\" <a@example.com>"),
+            format!("{name}b a@example.com"),
+            format!("a@example.com ({name}b)"),
+            format!("{name} <a@example.com> (b)"),
+        ] {
+            // It stays as it was typed, and is not sent to before it is corrected.
+            assert_eq!(read(&text), [format!("!{text}")]);
+        }
+        // The other people in the field are not touched.
+        let text = format!("b@example.com, {name}b <a@example.com>, c@example.com");
+        let read = read(&text);
+        assert_eq!(
+            (read.len(), &*read[0], &*read[2]),
+            (3, "b@example.com", "c@example.com")
+        );
     }
 
     proptest! {

@@ -37,10 +37,10 @@ const FILE: usize = 5 * 1024 * 1024;
 /// A passphrase nobody has to know, for the keyring: 256 random bits, as 43 letters, digits, `-` and `_`.
 ///
 /// # Errors
-/// [`Why::Library`] if the system has no random numbers.
+/// [`Why::Random`] if the system has no random numbers.
 pub fn new_passphrase() -> Result<Secret, Error> {
     let mut bits = Secret::zeros(32);
-    getrandom::fill(&mut bits).map_err(|_| Why::Library)?;
+    getrandom::fill(&mut bits).map_err(|_| Why::Random)?;
     let mut words = Secret::zeros(43);
     let written = URL_SAFE_NO_PAD.encode_slice(&bits[..], &mut words);
     if written == Ok(43) {

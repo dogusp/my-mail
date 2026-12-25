@@ -26,6 +26,7 @@ use super::record::{
     written,
 };
 use super::server_draft::{Now, Trouble, compare, is_in_bin, new_key};
+use super::view::Missing;
 use crate::mail::Mailbox;
 
 /// A file of a draft that is not in the store yet.
@@ -136,6 +137,7 @@ pub(super) struct Extra {
     pub(super) sender_only: Vec<String>,
     pub(super) quote_from: String,
     pub(super) quote_at: Option<Timestamp>,
+    pub(super) missing: Missing,
 }
 
 impl Extra {
@@ -145,6 +147,7 @@ impl Extra {
             sender_only: fields.sender_only.clone(),
             quote_from: fields.quote_from.clone(),
             quote_at: fields.quote_at.map(Timestamp::from_unix_millis),
+            missing: fields.missing,
         }
     }
 }
@@ -504,6 +507,8 @@ fn build_answer(
             sender_only,
             quote_from: author.map(|who| who.label().to_owned()).unwrap_or_default(),
             quote_at: Some(sent_at),
+            // Found out when it is shown.
+            missing: Missing::default(),
         },
         draft,
         fresh,

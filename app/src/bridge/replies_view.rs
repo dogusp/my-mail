@@ -8,6 +8,7 @@ use my_mail_core::{
 };
 
 use super::mail_data::MailData;
+use super::part_missing;
 use super::reading_text::reason;
 use super::reading_view::{Notice, Offer};
 use super::replies_text as words;
@@ -41,6 +42,8 @@ pub(crate) struct Face {
     pub(crate) audience: i32,
     pub(crate) unheard_text: &'static str,
     pub(crate) can_copy_other: bool,
+    /// What stands above the text when a part of it is missing.
+    pub(crate) text_missing: &'static str,
     pub(crate) save_text: &'static str,
     pub(crate) can_save: bool,
     pub(crate) can_discard: bool,
@@ -80,6 +83,7 @@ impl End {
 }
 
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // each is asked on its own
 pub(crate) struct RepliesView {
     mail: MailData,
     on: Vec<AccountId>,
@@ -99,6 +103,8 @@ pub(crate) struct RepliesView {
     asked: bool,
     /// They are being turned off; what the form said before.
     turning_off: Option<RepliesMode>,
+    /// Of what was pasted into the text only the words came, as long as it is on the page.
+    pasted_in_part: bool,
 }
 
 const MODES: [RepliesMode; 3] = [RepliesMode::Off, RepliesMode::On, RepliesMode::Between];
@@ -176,6 +182,7 @@ impl RepliesView {
         self.everyone_else = false;
         self.asked = false;
         self.turning_off = None;
+        self.pasted_in_part = false;
     }
 
     /// Has the core read the page, when it is seen.
@@ -183,6 +190,30 @@ impl RepliesView {
         let account = self.account.filter(|_| self.seen > 0);
         let open = account.map(|account| send(RepliesCommand::Open { account }));
         open.into_iter().collect()
+    }
+
+    /// Whether a part of a text is missing: of the one for everyone else, or of the other.
+    fn is_missing(&self, everyone_else: bool) -> bool {
+        let page = self.page.as_ref();
+        page.is_some_and(|page| page.missing[usize::from(everyone_else)])
+    }
+
+    /// Tells the core that the page says that a part of its text is missing.
+    fn missing_shown(&self) -> Option<Effect> {
+        let account = self.account?;
+        let is_shown = self.form.is_some() && self.is_missing(self.everyone_else);
+        is_shown.then(|| {
+            send(RepliesCommand::MissingShown {
+                account,
+                everyone_else: self.everyone_else,
+            })
+        })
+    }
+
+    /// Of what was pasted into the text only the words came.
+    pub(crate) fn pasted_in_part(&mut self) -> Vec<Effect> {
+        self.pasted_in_part = true;
+        Vec::new()
     }
 
     fn told(&mut self, page: &RepliesPage, calendar: &Calendar) -> Vec<Effect> {
@@ -205,10 +236,12 @@ impl RepliesView {
                 // Another audience or time is no reason to load the text again: the caret would be lost.
                 let is_same = shown.is_some_and(|shown| shown == self.html());
                 if std::mem::take(&mut self.discarded) || !is_same {
+                    self.pasted_in_part = false;
                     effects.push(Effect::ContentReplaced);
                 }
             }
         }
+        effects.extend(self.missing_shown());
         if !self.asked || page.saving {
             return effects;
         }
@@ -358,7 +391,10 @@ impl RepliesView {
         if std::mem::replace(&mut self.everyone_else, everyone_else) == everyone_else {
             return Vec::new();
         }
-        vec![Effect::ContentReplaced]
+        self.pasted_in_part = false;
+        let mut effects = vec![Effect::ContentReplaced];
+        effects.extend(self.missing_shown());
+        effects
     }
 
     /// The text that is edited.
@@ -410,6 +446,7 @@ impl RepliesView {
         if !self.everyone_else {
             return Vec::new();
         }
+        self.pasted_in_part = false;
         let mut effects = self.edit(|form| form.everyone_else.clone_from(&form.organisation));
         if !effects.is_empty() {
             effects.push(Effect::ContentReplaced);
@@ -551,6 +588,8 @@ impl RepliesView {
         }
         face.text = i32::from(self.everyone_else);
         face.audience = index(&AUDIENCES, &form.outside);
+        let is_missing = self.is_missing(self.everyone_else);
+        face.text_missing = part_missing::words(is_missing || self.pasted_in_part);
         if let RepliesState::AsOf { read_at } = page.state {
             face.state = "fixed";
             face.notice = words::as_of(calendar, read_at);

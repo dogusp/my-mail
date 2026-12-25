@@ -7,7 +7,8 @@ use html5ever::Attribute;
 
 use crate::aloud::{Aloud, Gap, ReadAloud};
 use crate::css::{
-    Context, Display, Known, Place, Resize, Scale, Sight, Size, Style, StyleSheets, write_string,
+    Context, Display, Known, Place, Resize, Scale, Shown, Sight, Size, Style, StyleSheets,
+    write_string,
 };
 use crate::dom::{DOCUMENT, Node, NodeData, NodeId, attribute};
 use crate::found::Found;
@@ -35,6 +36,19 @@ pub(crate) struct Written {
     pub(crate) plain: bool,
     /// What a screen reader says of it.
     aloud: ReadAloud,
+    /// See [`shown`].
+    shown: Vec<Shown>,
+}
+
+/// What the message is looked through for, besides being written.
+#[derive(Clone, Copy)]
+enum Besides {
+    /// So many bytes of its text for a screen reader.
+    Aloud(usize),
+    /// The same, and whether nothing in it is unseen.
+    Certain(usize),
+    /// What is seen of each element.
+    Shown,
 }
 
 /// Writes the message in `nodes`. `source_len` is the length of the HTML it was parsed from. In the
@@ -73,19 +87,56 @@ pub(crate) fn write(
 pub(crate) fn aloud(nodes: &[Node], source_len: usize, policy: &Policy, most: usize) -> ReadAloud {
     let reached = &mut LimitsReached::default();
     // As it was made: a plain message leaves out nothing that is read.
-    write_as(nodes, source_len, policy, false, false, Some(most), reached).aloud
+    write_as(
+        nodes,
+        source_len,
+        policy,
+        false,
+        false,
+        Some(Besides::Aloud(most)),
+        reached,
+    )
+    .aloud
+}
+
+/// The text that is seen; `None` when that cannot be told, or there is more than `most` bytes of it.
+pub(crate) fn certain(
+    nodes: &[Node],
+    source_len: usize,
+    policy: &Policy,
+    most: usize,
+) -> Option<String> {
+    let reached = &mut LimitsReached::default();
+    let besides = Some(Besides::Certain(most));
+    let written = write_as(nodes, source_len, policy, false, false, besides, reached);
+    let is_certain = !written.shown.contains(&Shown::TooMuchWork);
+    (is_certain && written.aloud.is_whole).then_some(written.aloud.text)
+}
+
+/// What is seen of the text in each element of the message, in their order, the body first.
+pub(crate) fn shown(nodes: &[Node], source_len: usize, policy: &Policy) -> Vec<Shown> {
+    let reached = &mut LimitsReached::default();
+    write_as(
+        nodes,
+        source_len,
+        policy,
+        false,
+        false,
+        Some(Besides::Shown),
+        reached,
+    )
+    .shown
 }
 
 /// Writes the message as a `plain` one, or as its sender made it. The result says when it is not plain;
-/// then there is not all of it. When it is to be read `aloud`, so many bytes of its text for a screen
-/// reader are collected.
+/// then there is not all of it. What it is looked through for `besides` is collected.
 fn write_as(
     nodes: &[Node],
     source_len: usize,
     policy: &Policy,
     last_rounds: bool,
     plain: bool,
-    aloud: Option<usize>,
+    besides: Option<Besides>,
     reached: &mut LimitsReached,
 ) -> Written {
     let write_with = |known: Known, reached: &mut LimitsReached| {
@@ -103,7 +154,11 @@ fn write_as(
             links: Vec::new(),
             open_links: Vec::new(),
             seen: Seen::default(),
-            aloud: aloud.map(Aloud::new),
+            aloud: match besides {
+                Some(Besides::Aloud(most) | Besides::Certain(most)) => Some(Aloud::new(most)),
+                _ => None,
+            },
+            shown: Vec::new(),
             steps: Vec::new(),
             depth: 0,
             elements: 0,
@@ -126,13 +181,13 @@ fn write_as(
             links: writer.links,
             plain: plain && !writer.beyond_plain,
             aloud: writer.aloud.map(Aloud::finish).unwrap_or_default(),
+            shown: writer.shown,
         };
         (written, known)
     };
-    let first = if aloud.is_some() {
-        Known::for_reading()
-    } else {
-        Known::default()
+    let first = match besides {
+        Some(besides) => Known::for_reading(!matches!(besides, Besides::Aloud(_))),
+        None => Known::default(),
     };
     let (written, known) = write_with(first, reached);
     match known {
@@ -227,6 +282,8 @@ struct Writer<'a> {
     open_links: Vec<usize>,
     seen: Seen,
     aloud: Option<Aloud>,
+    /// What is seen in each element so far.
+    shown: Vec<Shown>,
     steps: Vec<Step>,
     /// How many elements are open inside the body.
     depth: usize,
@@ -274,11 +331,16 @@ impl<'a> Writer<'a> {
                 Some(inner) => (inner, self.nodes[inner].first_child),
                 None => (body, self.nodes[body].first_child),
             };
+            if let Some(rules) = &mut self.sheets.known.sight {
+                rules.look_over(self.nodes, container, self.attribute_bytes_left);
+            }
             self.body_attributes(self.nodes[html].attrs(), container);
+            self.shown.push(self.seen.sight.shown());
             self.out.push('>');
             self.steps.extend(first.map(Step::Siblings));
             self.run();
         } else {
+            self.shown.push(Shown::Seen);
             self.out.push('>');
         }
         self.out.push_str("</");
@@ -381,6 +443,11 @@ impl<'a> Writer<'a> {
 
         let outside = self.seen;
         let look = self.look(name, attrs, id);
+        self.shown.push(if name == "img" {
+            self.picture_shown(&look.size)
+        } else {
+            self.seen.sight.shown()
+        });
         let mut name = name;
         let mut tag = String::from("<");
         let mut target = None;
@@ -674,13 +741,20 @@ impl<'a> Writer<'a> {
             && !self.shows_nothing(&look.size)
         {
             self.link_text(&format!(" {alt} "));
-            if self.is_read()
-                && let Some(aloud) = &mut self.aloud
+            if matches!(
+                self.picture_shown(&look.size),
+                Shown::Seen | Shown::TooMuchWork
+            ) && let Some(aloud) = &mut self.aloud
             {
                 aloud.words(&clean_attribute(alt));
             }
         }
         true
+    }
+
+    /// Whether a picture is seen, and with it the words that stand for it.
+    fn picture_shown(&self, size: &Size) -> Shown {
+        self.seen.sight.shown_as_picture(self.shows_nothing(size))
     }
 
     /// Whether a picture is at most one pixel large or hidden.

@@ -49,6 +49,8 @@ T.TextArea {
     // The clipboard holds these for the draft to take.
     signal picturePasted()
     signal filesPasted()
+    // Only the words of what was pasted came: the rest is too long to be taken.
+    signal pastedInPart()
     signal leftUp()
     signal leftDown()
 
@@ -92,6 +94,8 @@ T.TextArea {
             picturePasted()
         else if (what === "files")
             filesPasted()
+        else if (what === "part")
+            pastedInPart()
         refresh()
     }
 

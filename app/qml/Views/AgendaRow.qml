@@ -4,7 +4,7 @@ import QtQuick
 import MyMail
 
 // One row of the agenda (DESIGN §3.15). `kind` says which:
-// - `day`: the heading of a day ("Today");
+// - `day`: the heading of a day ("Today"); `part`: that of a part of the results ("Coming up");
 // - `all-day`: something that lasts all day, a filled line beside "All day"; `more` ("2 more") shows
 //   the rest of them;
 // - `event`: a meeting: its times, title, place, what it overlaps with, and "Join" when it is time;
@@ -26,6 +26,15 @@ Item {
     required property bool current
     required property bool groupEnd
     required property string spokenName
+    required property var model
+
+    // How its calendar looks (§3.27): empty until calendars have a look, and then no sign is drawn.
+    readonly property string shape: model.shape ?? ""
+    readonly property string colour: model.colour ?? ""
+    readonly property bool signed: shape.length > 0
+    // What a search found in the title and the place, as `MatchText` takes it.
+    readonly property string marks: model.marks ?? ""
+    readonly property string placeMarks: model.placeMarks ?? ""
 
     // The width of the times, the same in every row.
     property real timeWidth: Theme.agendaTimeWidth
@@ -50,7 +59,7 @@ Item {
 
         anchors.left: parent.left
         anchors.right: parent.right
-        sourceComponent: row.kind === "day" ? dayPart
+        sourceComponent: row.kind === "day" || row.kind === "part" ? dayPart
                        : row.allDay ? allDayPart
                        : row.kind === "event" ? eventPart
                        : row.kind === "now" ? nowPart
@@ -72,9 +81,9 @@ Item {
                 anchors.bottom: parent.bottom
                 height: Theme.groupHeaderHeight
                 horizontalAlignment: Text.AlignLeft
-                textStyle: Label.Sm
-                weight: Theme.weightMedium
-                tone: Label.Muted
+                textStyle: row.kind === "part" ? Label.Base : Label.Sm
+                weight: row.kind === "part" ? Theme.weightSemiBold : Theme.weightMedium
+                tone: row.kind === "part" ? Label.Normal : Label.Muted
                 text: row.title
                 elide: Text.ElideRight
                 Accessible.ignored: true
@@ -113,8 +122,10 @@ Item {
                 y: row.start.length > 0 ? Theme.space4 : 0
                 height: Theme.controlSm
                 radius: Theme.radiusControl
-                color: row.lit ? Theme.accentFill : Theme.selectionInactive
-                border.width: row.current ? Theme.borderWidth : 0
+                color: row.lit ? Theme.accentFill
+                     : row.signed ? Theme.mix(Theme.pane, Theme.calendarColour(row.colour), Theme.eventTint)
+                                  : Theme.selectionInactive
+                border.width: row.current || Theme.contrast ? Theme.borderWidth : 0
                 border.color: Theme.accent
 
                 Rectangle {
@@ -123,11 +134,31 @@ Item {
                     color: hover.hovered && !row.current ? Theme.hover : Theme.none
                 }
 
-                AnyScriptLabel {
-                    objectName: "agendaTitle"
+                Rectangle {
+                    objectName: "agendaBarEdge"
+                    visible: row.signed && !row.lit
+                    width: Theme.eventBar
+                    height: parent.height
+                    topLeftRadius: parent.radius
+                    bottomLeftRadius: parent.radius
+                    color: Theme.calendarColour(row.colour)
+                }
+                Sign {
+                    id: barSign
+
                     anchors.left: parent.left
-                    anchors.right: parent.right
                     anchors.leftMargin: Theme.space10
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                AnyScriptLabel {
+                    id: barTitle
+
+                    objectName: "agendaTitle"
+                    visible: row.marks.length === 0
+                    anchors.left: row.signed ? barSign.right : parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: row.signed ? Theme.eventMarkGap : Theme.space10
                     anchors.rightMargin: Theme.space10
                     anchors.verticalCenter: parent.verticalCenter
                     horizontalAlignment: Text.AlignLeft
@@ -137,6 +168,17 @@ Item {
                     elide: Text.ElideRight
                     maximumLineCount: 1
                     Accessible.ignored: true
+                }
+
+                MatchText {
+                    objectName: "agendaFound"
+                    anchors.fill: barTitle
+                    visible: !barTitle.visible
+                    text: visible ? row.title : ""
+                    marks: row.marks
+                    color: row.ink
+                    pixelSize: Theme.textMd
+                    underlined: row.lit
                 }
 
                 FocusRing {
@@ -217,17 +259,40 @@ Item {
                     anchors.rightMargin: Theme.agendaRowGap
                     anchors.verticalCenter: parent.verticalCenter
 
-                    AnyScriptLabel {
-                        objectName: "agendaTitle"
+                    Item {
                         width: parent.width
-                        horizontalAlignment: Text.AlignLeft
-                        textStyle: Label.Base
-                        weight: row.past ? Theme.weightRegular : Theme.weightMedium
-                        color: row.lit ? Theme.accentOn : row.past && !row.current ? Theme.muted : Theme.text
-                        text: row.title
-                        elide: Text.ElideRight
-                        maximumLineCount: 1
-                        Accessible.ignored: true
+                        implicitHeight: eventTitle.implicitHeight
+
+                        Sign {
+                            id: titleSign
+
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        AnyScriptLabel {
+                            id: eventTitle
+
+                            objectName: "agendaTitle"
+                            visible: row.marks.length === 0
+                            x: row.signed ? titleSign.width + Theme.space8 : 0
+                            width: parent.width - x
+                            horizontalAlignment: Text.AlignLeft
+                            textStyle: Label.Base
+                            weight: row.past ? Theme.weightRegular : Theme.weightMedium
+                            color: row.lit ? Theme.accentOn : row.past && !row.current ? Theme.muted : Theme.text
+                            text: row.title
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                            Accessible.ignored: true
+                        }
+                        MatchText {
+                            objectName: "agendaFound"
+                            anchors.fill: eventTitle
+                            visible: !eventTitle.visible
+                            text: visible ? row.title : ""
+                            marks: row.marks
+                            color: eventTitle.color
+                            underlined: row.lit
+                        }
                     }
                     Mark {
                         objectName: "agendaPlace"
@@ -236,6 +301,7 @@ Item {
                         glyphColor: row.secondary
                         color: row.secondary
                         text: row.place
+                        marks: row.placeMarks
                     }
                     Mark {
                         objectName: "agendaOverlap"
@@ -364,6 +430,15 @@ Item {
         }
     }
 
+    // The sign of its calendar; on the accent it is white, as everything there.
+    component Sign: CalendarMark {
+        objectName: "agendaSign"
+        visible: row.signed
+        shape: row.shape
+        colour: row.colour
+        color: row.lit ? Theme.accentOn : Theme.mix(Theme.calendarColour(row.colour), Theme.text, Theme.eventMarkMix)
+    }
+
     // A small mark and the words after it: a place, an overlap.
     component Mark: Item {
         id: mark
@@ -372,6 +447,7 @@ Item {
         property color glyphColor
         property color color
         property string text
+        property string marks
 
         visible: text.length > 0
         implicitHeight: Theme.textSmLine
@@ -385,7 +461,10 @@ Item {
             color: mark.glyphColor
         }
         Text {
+            id: markWords
+
             objectName: "markWords"
+            visible: mark.marks.length === 0
             anchors.left: picture.right
             anchors.leftMargin: Theme.agendaMarkGap
             anchors.right: parent.right
@@ -399,9 +478,18 @@ Item {
             elide: Text.ElideRight
             maximumLineCount: 1
         }
+        MatchText {
+            anchors.fill: markWords
+            visible: !markWords.visible
+            text: visible ? mark.text : ""
+            marks: mark.marks
+            pixelSize: Theme.textSm
+            color: mark.color
+            underlined: row.lit
+        }
     }
 
-    Accessible.role: kind === "day" ? Accessible.Heading
+    Accessible.role: kind === "day" || kind === "part" ? Accessible.Heading
                    : kind === "now" ? Accessible.Separator
                    : choosable ? Accessible.ListItem : Accessible.StaticText
     Accessible.name: spokenName

@@ -337,51 +337,11 @@ FocusScope {
             Accessible.name: "Folders"
         }
 
-        NextMeetingCard {
-            objectName: "nextMeetingCard"
+        PaneFoot {
             Layout.fillWidth: true
-            Layout.leftMargin: Theme.space2
-            Layout.rightMargin: Theme.space2
-            Layout.topMargin: Theme.space8 - Theme.space2
-            Layout.bottomMargin: Theme.space8 - Theme.space2
+            commands: pane.commands
             nextMeeting: pane.nextMeeting
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: Theme.borderWidth
-            color: Theme.border
-        }
-
-        RowLayout {
-            Layout.fillWidth: true
-            Layout.topMargin: Theme.space8 - Theme.space2
-            Layout.leftMargin: Theme.space2
-            Layout.rightMargin: Theme.space2
-            spacing: Theme.space4
-
-            SegmentButton {
-                objectName: "showMail"
-                iconName: "mail"
-                text: "Mail"
-                shortcut: pane.commands.keysOf("show-mail")
-                current: !pane.calendar
-                onClicked: pane.commands.run("show-mail")
-            }
-
-            SegmentButton {
-                objectName: "showCalendar"
-                iconName: "calendar"
-                text: "Calendar"
-                shortcut: pane.commands.keysOf("show-calendar")
-                current: pane.calendar
-                enabled: pane.can("show-calendar")
-                onClicked: pane.commands.run("show-calendar")
-            }
-
-            Item {
-                Layout.fillWidth: true
-            }
+            calendar: pane.calendar
         }
     }
 

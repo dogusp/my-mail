@@ -59,10 +59,11 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    /// For the text for a screen reader.
-    pub(crate) fn for_reading() -> Self {
+    /// For what is seen of the message. `minds_screens` says whether rules that some screens follow count as such that may
+    /// apply; otherwise they count for nothing.
+    pub(crate) fn for_reading(minds_screens: bool) -> Self {
         Self {
-            sight: Some(Rules::default()),
+            sight: Some(Rules::new(minds_screens)),
             ..Self::default()
         }
     }
@@ -398,15 +399,15 @@ impl<'i> QualifiedRuleParser<'i> for Sheet<'_, '_> {
                 *known = known.overridden_by(size);
             }
         }
-        if self.applies
-            && let Some(rules) = &mut self.known.sight
+        if let Some(rules) = &mut self.known.sight
+            && (self.applies || rules.minds_screens)
         {
             let said = Said::of(&style);
-            for path in selectors
-                .iter()
-                .filter_map(|selector| selector.path.clone())
-            {
-                rules.add(path, &said);
+            for selector in &selectors {
+                match &selector.path {
+                    Some(path) if self.applies => rules.add(path.clone(), &said),
+                    _ => rules.add_doubtful(selector.last.clone(), &said),
+                }
             }
         }
         let declarations = if self.plain {

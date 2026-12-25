@@ -107,6 +107,11 @@ fn what_stops_a_message_names_it() {
             "A file isn't in the message. Try it again, or send without it.".to_owned()
         )
     );
+    let no_way = "my-mail can't send from this account yet. Choose another one under From.";
+    assert_eq!(
+        stop(&SendBlocker::NoWay, nothing, &[]),
+        Stop::Said(no_way.to_owned())
+    );
     let not_kept = SendBlocker::NotKept(Problem {
         reason: ProblemReason::Storage,
         details: String::new(),
@@ -424,8 +429,11 @@ fn what_another_device_did_is_said_and_nothing_goes_twice() {
 #[test]
 fn refused_when_it_was_sent_again_it_can_be_taken_as_sent() {
     for (reason, actions) in [
-        (FailureReason::RecipientRefused, &["again", "sent"][..]),
-        (FailureReason::NotAsAgreed, &["sent"]),
+        (
+            FailureReason::RecipientRefused,
+            &["look", "again", "sent"][..],
+        ),
+        (FailureReason::NotAsAgreed, &["look", "edit", "sent"]),
     ] {
         let state = OutboxState::NotSentAgain { reason };
         let card = explained(&state, "Work", &calendar(NOW));
@@ -436,6 +444,19 @@ fn refused_when_it_was_sent_again_it_can_be_taken_as_sent() {
         assert_eq!(offered, actions);
         let row = outbox_state(&state, "Work", &calendar(NOW));
         assert_eq!(row, ("unsure", "Couldn't send it again".to_owned()));
+        for keeps_copy in [false, true] {
+            let server = AtServer {
+                place: "example.net".to_owned(),
+                needs: String::new(),
+                keeps_copy,
+            };
+            let there = explained_at(Some(&server), &state, "Work", &calendar(NOW));
+            assert!(!there.has_primary, "it could arrive twice there too");
+            assert_eq!(there.actions, card.actions);
+            assert!(there.text.starts_with("The first one may have been sent."));
+            let says_so = there.text.contains("where example.net keeps a copy");
+            assert_eq!(says_so, keeps_copy);
+        }
     }
 }
 

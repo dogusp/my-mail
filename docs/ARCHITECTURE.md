@@ -789,8 +789,8 @@ nothing goes out from such an account). The way says when a file is where it has
   counts as "may have been sent".
 
 *Sending through a mail server.* The hub has the message made (a **parcel**) as soon as the mail is in the outbox and its window is gone, with or without a connection, and
-then hands it to the outgoing server. This way is for accounts at mail servers; Gmail's comes on top of it. Not built yet: looking for a mail of which nobody knows, my-mail's own copy in Sent, and drafts kept at a
-mail server (its window says until then that they are only here).
+then hands it to the outgoing server. This way is for accounts at mail servers; Gmail's comes on top of it. Not built yet: my-mail's own copy in Sent, and drafts kept at a
+mail server (its window says until then that they are only here). From an account whose way is not built (Gmail's API) Send says so (`SendBlocker::NoWay`), and nothing gets into the outbox.
 
 - A parcel says what it was made of, and is the mail's only while that is what is agreed to. After any other agreement it is made anew; Undo and "Take back" delete it with its bytes.
 - The time to undo does not end before the parcel is there. What the disk refuses is tried again; what only the user can mend (a file that is cut short, a recipient that is none) is said at once.
@@ -802,6 +802,13 @@ mail server (its window says until then that they are only here).
   database too (`withheld/`): stored is an attempt without a mark, which would go again.
 - Before the mark every end means that nobody has the mail, and it goes again by itself. After it only the server's own no does. **Without an answer it never goes again by itself**: the user is asked. "Send again" sends
   the same bytes with the same `Message-ID`, so that a program that has both can tell; such a mail may be out for good from then on, and can no longer be changed or sent without a file.
+- **Looking for it** (`parcels/looking.rs`): in Sent, for its `Message-ID` and size, and in the Inbox, for the mail itself, an answer to it or a report that it could not be delivered. One of them is enough, and then the mail is
+  sent. **Nothing found proves nothing**: a server may keep no copy, or a late one. It is looked for at once, and 10 s, 1 min and 5 min after the mark (`look_pauses`); meanwhile the outbox says `Checking`, and only then the user
+  is asked. Without a connection nothing is looked for and the outbox says `Unsure` at once. While the question is open it is looked for every 15 minutes, at every new connection and when the user presses the button, and what is found closes it. Right before "Send again" there is one look more, which
+  sends nothing when the first is found; when nobody answers it, the mail goes, as the user decided.
+- Where Sent ends is asked for beside the transfer and noted with the mark (`parcels.sent_end`), as a server's search can be behind: what came since is looked at one by one. A mailbox that does not say so in 5 s
+  (`end_patience`) holds nothing back.
+- Quitting waits for no look; the next start looks again. How long nobody knew is counted from the mark, so a mail of yesterday is looked for once before the user is asked.
 - Refused for good after that, it is `NotSentAgain`: the first one may have arrived, so nobody says that it did not, and "It was sent" takes it out. When the sealed bytes turn out damaged, "Try again" makes them
   anew from what was written, but only while nothing of the mail may be out: another one beside it would be a second mail.
 - An account sends one mail after the other. A refused password for sending is not tried again until the account's sign-in changes: servers lock an account after a few.
@@ -819,7 +826,7 @@ mail server (its window says until then that they are only here).
 - An answer names what it answers itself (`record::Thread`): from the original's header, or, when only its text is kept, by its own `Message-ID`.
 
 `tests/sealed.rs` holds both against a store and an outgoing server that does something wrong at each step; `tests/sealing.rs` holds what the hub does with the first,
-and `tests/handing.rs` what it does with the second. `tests/upgraded.rs`
+and `tests/handing.rs` what it does with the second. `tests/looking.rs` has the looks. `tests/upgraded.rs`
 opens the outbox of an earlier version and proves that what waited there goes once.
 
 `tests/steps.rs` ends the hub, and fails a request, at each request of a sending in turn, whether the
@@ -1615,8 +1622,14 @@ What whoever keeps the draft has to do:
 | A line is a `div`, an indented one a `p`; margins only on `p`, lists and `blockquote`; `align` and `bgcolor` as attributes; no classes on text | Outlook for Windows lays mail out with Word, which ignores margins on `div`; Gmail and Outlook write lines as `div` themselves. |
 | The font again on every table cell | In Outlook a table does not take the font of what is around it and falls back to Times New Roman. |
 | A picture without a chosen size gets its own width, at most 640 px | Outlook ignores `max-width` and would show a photo as large as it is. |
-| HTML of other programs is read with its style sheet: selectors of names, classes and ids, one inside the other, outside `@media` | Outlook writes margins and colours as classes (`p.MsoNormal`); without them an opened draft gets blank lines between its lines and shows what was hidden. The sheet is the sanitiser's, so its rules are allow-listed. |
+| HTML of other programs is read with its style sheet, as on the screen of a computer (`Screen::COMPUTER`: a window 1100 to 1920 pixels wide): every selector the sanitiser lets through, and `@media` | Outlook writes margins and colours as classes (`p.MsoNormal`); without them an opened draft gets blank lines between its lines and shows what was hidden. The sheet is the sanitiser's, so its rules are allow-listed. |
+| What is hidden (`display`, `visibility`, the attribute `hidden`) is not read. Where it can't be told, because it depends on the screen or takes more than 5 million steps (`sheet.rs`), it is left out and `is_cut` says so (2026-12-24) | A stranger's hidden text would go out under the user's name. Newsletters keep their text: their questions about width ask for telephones and tablets, up to 1024 pixels, and have a plain answer. |
+| What is there and not seen (no size, cut off, in the colour of what is behind it) is not read either: `sight.rs` asks `my_mail_sanitize::shown`, the check behind `read_aloud`, for each element. In a quote such text and the words of its pictures are left out of the plain text and of what the editor gets, the HTML stays as it was sent; in a draft, text in the colour behind it stays and gets a colour that is seen. A paste is not looked at. It counts as unseen only when that is certain: selectors that are not understood and rules for some screens can only show text (2026-12-24) | It would go out as readable words under the user's name. A draft may be the user's own, written on a dark ground. Of a paste the ground does not come along, nor colours and sizes. Where it takes too long to tell, the text is left out and `is_cut` says so. |
+| Text is left out only when it is certain that nobody sees it; in every doubt it stays, in the plain text, the quote in the editor, drafts, new mails and copied events. The ground behind a text is certain only while the boxes around it hold the text: a column's colour, a shadow inside a box, a picture, `background-clip`, a text that may stand outside its box (floats, low boxes and lines, `text-indent`, `nowrap`; it may lie on any ground of the message then) or something that may lie over what follows it (`Rules::look_over`) make it unknown, unless every ground it can stand on has the same colour. `<font size>`, `<h1>` and `<big>` have sizes of their own; the words of a picture stay when the picture is seen. White is also known as `hsl()`, `rgb()` with percentages and from 98 % opacity. A declaration counts only when all of its value is what the property may have (`css/grammar.rs`): what every browser refuses says nothing and the one before it goes on, what is not certain makes the property unknown. A word that may be longer than its box stands on an unknown ground, and what is `visibility: hidden` paints none (2026-12-25) | Words the reader saw and the answer loses are the worse fault. Compared with what Chrome draws for random messages. Known limits, all on the side of keeping: `:first-child`, `[class]`, `calc()`, gradients and `text-shadow` can hide text that is read all the same. |
+| An event copied to a calendar without formatting takes `Sanitized::text_that_is_seen` (2026-12-24) | Guests would read it. The index of the search and the previews in lists and notifications keep `plain_text`: they stay on this computer, and many senders write a hidden first line for just that place. So does the import of a `.pst`, which loses nothing of the user's own mail. |
 | 11 pt is not written on text | It is the message's own size, which Outlook repeats on every paragraph. |
+| Of what a part is missing (`Content::missing`: the text of a copied draft, the quote) stays noted in the draft, also when it is changed, saved and opened again (2026-12-24) | What is missing does not come back. A quote nobody changed goes out as it was read, not as the editor has it; only a message over the sanitiser's own limits (8 MB, 100,000 elements) is shorter there too, and the plain text beside the HTML has the editor's limit of lines. Of a paste only the bridge knows (`Paste::Part`), as long as the mail is open: the original is still where it was copied. `Missing::quote` is about the editor, `Missing::sent_quote` about what goes out: only the second is said beside a quote that is folded. |
+| What a view says of it has one place, `app/src/bridge/part_missing.rs` | The same sentence for a quote, a copied draft, an automatic reply and a paste (DESIGN §6). |
 | Arial, 11 pt, on each part; no colour | Without a font Outlook shows Times New Roman. Black on white is left out so that dark mode works for the reader. Black on a highlight stays. |
 | A link has no colour or underline of its own | Qt writes its theme's link colour into every link, and the reader's program has its own. A colour the user gave to a link is lost with it: the two cannot be told apart. |
 | Fonts other than monospaced are dropped | The editor offers none. |
@@ -1633,7 +1646,7 @@ message's `<head>` with `.mail-original` in front of every selector, since Gmail
 the `:where()` of the viewer's page. Rules that match nothing in the quote and `url()` are left out, and
 the rest is written in `<style>` elements of at most 8192 bytes: Gmail drops a longer one, and one with a
 picture in it. What a rule hides is marked `display:none` on the element too, for programs that read no
-sheet. Pictures inside the HTML (`data:`), which Gmail and Outlook do not show, become parts of the message.
+sheet; what only some screens hide is not, for the answer may be read on a telephone, where the other of two blocks is shown. Pictures inside the HTML (`data:`), which Gmail and Outlook do not show, become parts of the message.
 Pictures on the web stay in it as addresses, for the recipient's
 program to block or show; tracking pixels do not. my-mail itself loads none of them: the interface shows a
 quote through the sanitiser with remote content blocked, like any message.
@@ -2677,6 +2690,7 @@ opening a draft are commands (§9.3).
 | `attachFiles()`, `choosePicture()` | invokables | Through the portal's file chooser. |
 | `attachUrls(urls, inText)` | invokable | Files that were dropped; with `inText`, pictures for the text. |
 | `takeClipboard(primary)` | invokable | Files or a picture on the clipboard: attached, or put in the text. |
+| `textMissing`, `quoteMissing`, `pastedInPart(part)` | `QString` properties, invokable | What stands above the text or the quote when a part of it is missing, beside a folded quote when it goes out like that; only the words of what was pasted came. |
 | `pictureReady(name, bytes, place)` | signal | A picture for the text, checked by `my-mail-pictures`, under the name the text calls it by (`image://compose/part/<content id>`, §9.12); `place` puts it at the cursor. Sent for the pictures of `bodyHtml` too. |
 | `attachPicture(name)` | invokable | A picture taken out of the text goes as a file. |
 | `openLink(target)` | invokable | As in §9.5. |
@@ -3278,6 +3292,7 @@ account does, its mail is under Focused.
 | `Query` | `On` again. |
 | `Open { account }`, `Close` | The page shows this account. It is read now. Answered with `Page`, again whenever something of it changes. |
 | `Edit { account, before, form }` | The user changed the form from `before`, as it was on the page, to `form`. Only what differs is the user's change; where a reading came in between, the rest is what was read, and `Page` has both with a new `revision` (2026-12-23). It is kept, also over a restart, until it is saved or discarded. |
+| `MissingShown { account, everyone_else }` | The user sees that a part of this text is missing (`Page::missing`). |
 | `Discard { account }` | Back to what Microsoft has. |
 | `Save { account }` | "Turn on", "Save changes", and "Off". What cannot be sent is said in `Page::mistake` and nothing is sent. |
 | `TryAgain { account }` | Reads again, or saves again when that failed. |
@@ -3296,6 +3311,10 @@ account does, its mail is under Focused.
 
 `RepliesForm`: `mode` (`Off`, `On`, `Between`), `from` and `until` (`LocalMinute { year, month, day, hour, minute }`), `zone` (IANA), `outside`
 (`Anyone`, `Contacts`, `Nobody`), `organisation` and `everyone_else` (the editor's HTML: safe to load, and taken as the editor gives it).
+**A text of which a part is missing** (2026-12-24). `RepliesPage::missing` says which of the two texts the editor cannot have in
+full (§9.7: its limits, or something hidden that cannot be told). Such a text is never sent back as it was shown, not even when
+nobody knows what the server has; the other fields are sent without it. What the user makes of it is sent only after
+`MissingShown`, and is kept as a draft until then: otherwise the server's longer text would be lost without a word.
 A form that comes back as `Page` after an `Edit` repeats what was edited: load a text into the editor only when `form` is of
 another account, or after `Discard` (`revision` is another number then).
 
@@ -3490,7 +3509,7 @@ Three states have a sentence of their own, all among those that need the user. T
 
 | `OutboxState` and `Notice` | What happened | What helps |
 | --- | --- | --- |
-| `NotSentAgain` | It was refused when it was sent again, and an attempt before that had no answer. | `SendAgain`, but not when its sealed bytes are damaged; `WasSent` ("It was sent, remove it") |
+| `NotSentAgain` | It was refused when it was sent again, and an attempt before that had no answer. | `Look`; `SendAgain`; `WasSent` ("It was sent, remove it"). When its sealed bytes are damaged, `TakeBack` ("Open as a draft") in place of `SendAgain`: what is written becomes another message. |
 | `AlreadySent` | It was sent there, perhaps with another text. Also when an attempt of ours had no answer and what went out is not what is written here. | `WasSent` ("It was sent, remove it"); `TakeBack` opens what is written here as a new draft. `SendAgain` does nothing: the recipients would have it twice. |
 | `DeletedElsewhere` | It was deleted there, so it was not sent. | `SendAgain` ("Send anyway"), `TakeBack`, `DeleteUnsent`. |
 
@@ -3706,6 +3725,7 @@ in front, only the keys that work there.
 | `leaving()` | signal | Another account comes now: the editor hands over what was typed (`setHtml`) before that. |
 | `audience`, `setAudience(index)`, `unheardText` | `int` property, invokable, `QString` property | Anyone, only contacts, nobody; the sentence in place of the text when nobody gets it. |
 | `canCopyOther`, `copyOther()` | `bool` property, invokable | The organisation's text for everyone else. |
+| `textMissing`, `pastedInPart()` | `QString` property, invokable | As in `Draft`. |
 | `saveText`, `canSave`, `save()`, `saving` | `QString` and `bool` properties, invokable | "Turn on" or "Save changes"; empty when there is nothing to save. "Off" is saved at once by `setMode(0)`, as the reminder's "Turn off" is. |
 | `canDiscard`, `discard()` | `bool` property, invokable | |
 | `footText`, `footKind` | `QString` properties | The line at the foot, with a check (`on`), an `info` mark (`note`) or none. |
@@ -3876,6 +3896,11 @@ and `my-mail-pst` for Outlook's files. They are found by standing beside my-mail
 environment could name a stranger's program. In the `.rpm` that folder is `/usr/bin`; started by hand they do nothing. `my-mail-seal` alone has our own OpenSSL in it
 (`packaging/openssl`), built with the package from a source with a checksum. Their lock (Landlock and seccomp) needs no privilege and no permission, and holds
 **inside Flatpak's sandbox** as it does outside.
+
+**Random numbers before the lock** (2026-12-25). Sequoia seeds a generator of its own from the system for each random number, so a locked helper has to
+reach the system's. OpenSSL built for Windows without `_WIN32_WINNT` asks the old CryptoAPI (`CryptAcquireContextW`), which loads a
+library for each seed. Ours is built for Windows 10 and asks BCrypt, and `my-mail-seal` draws one number of each kind before it is locked
+in. A failure of a library is logged with its place in the helper, and a lack of random numbers has a reason of its own (`Why::Random`).
 
 ## 11. Quality
 

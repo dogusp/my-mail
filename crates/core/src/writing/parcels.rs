@@ -5,7 +5,7 @@
 //! ([`Hub::advance_all`]):
 //!
 //! 1. one that was thrown away is deleted on the server once "Undo" is over;
-//! 2. one that may have been sent is looked for, once; then the user is asked;
+//! 2. one that may have been sent is looked for; then the user is asked ([`looking`]: at a mail server for some minutes);
 //! 3. its text is saved when the server has an older one, which also finds out whether that still is the draft
 //!    it was;
 //! 4. then its files are uploaded or taken out, one at a time, and beside a text that is written meanwhile;
@@ -18,6 +18,7 @@
 //! for a message that was sent or deleted on another device while it waited.
 
 mod handing;
+mod looking;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
@@ -36,6 +37,8 @@ use tokio::task::{AbortHandle, Id};
 use tokio::time::Instant;
 
 use self::handing::Handing;
+use self::looking::Search;
+pub(super) use self::looking::Sought;
 use super::copies::damaged;
 use super::courier::{Courier, Errand, Way};
 use super::fetching::Sources;
@@ -140,8 +143,12 @@ pub(super) struct Parcel<M> {
     /// When it is sealed again after the disk refused that, and how often it did.
     seal_again: Option<(Instant, Timestamp)>,
     seal_tries: usize,
-    /// Somebody looked whether it was sent.
+    /// It was looked whether it was sent, and the user is asked.
     looked: bool,
+    /// How far the looking is, for one that left through an outgoing server.
+    search: Option<Search>,
+    /// When it was looked for right before it is to go once more. That holds for one attempt.
+    looked_at: Option<Instant>,
     /// What the user wants left behind: a copy that may be out, or one that was deleted (whoever opens
     /// it in Deleted Items and presses Send wants it sent).
     leave: Leave,
@@ -207,6 +214,8 @@ impl<M> Parcel<M> {
             seal_again: None,
             seal_tries: 0,
             looked: false,
+            search: None,
+            looked_at: None,
             leave: Leave::default(),
             cleared: None,
             partings: 0,
@@ -242,6 +251,8 @@ impl<M> Parcel<M> {
                 let nowhere = files.filter(|file| !file.dropped && is_nowhere(file));
                 parcel.faults = nowhere.map(|file| (file.id, FileFault::CutOff)).collect();
             }
+            // The user was told of it already.
+            parcel.looked = matches!(item.state(), State::Failed(_));
             parcel.item = Some(item);
             parcel.quiet = true;
         }
@@ -367,6 +378,7 @@ impl<M> Parcel<M> {
         self.end_seal();
         (self.item, self.agreed) = (None, None);
         (self.hold, self.told, self.unwritten) = (None, None, None);
+        self.search = None;
         // The store has them no more, nor their files.
         self.row.parcels.clear();
         self.ends.clear();
@@ -677,7 +689,8 @@ impl<M> Parcel<M> {
             Pause::Nothing | Pause::SignIn => None,
         };
         let seal = self.seal_again.map(|(at, _)| at);
-        [tick, pause, seal, self.discard_at, self.unwritten]
+        let look = self.looks_at();
+        [tick, pause, seal, look, self.discard_at, self.unwritten]
             .into_iter()
             .flatten()
             .filter(|at| *at > now)
@@ -727,16 +740,22 @@ impl<M> Parcel<M> {
         let item = self.item.as_ref().filter(|_| !self.row.dropped)?;
         Some(match item.state() {
             State::Sent | State::TakenBack => return None,
+            // Without a connection nobody looks, and the user need not wait for it.
+            State::Unknown(_) | State::Failed(_)
+                if self.is_in_doubt() && !self.looked && !offline =>
+            {
+                OutboxState::Checking
+            }
             State::Unknown(_) => match &self.job {
-                Some(job) if job.what == What::Look => OutboxState::Checking,
+                Some(job) if job.what == What::Look && self.way == Way::ServerDraft => {
+                    OutboxState::Checking
+                }
                 _ => OutboxState::Unsure,
             },
             State::Sending(_) => OutboxState::Sending,
             State::Failed(FailureReason::SentElsewhere) => OutboxState::AlreadySent,
             State::Failed(FailureReason::DeletedElsewhere) => OutboxState::DeletedElsewhere,
-            State::Failed(reason) if self.is_refused_in_doubt() => {
-                OutboxState::NotSentAgain { reason }
-            }
+            State::Failed(reason) if self.is_in_doubt() => OutboxState::NotSentAgain { reason },
             State::Failed(reason) => OutboxState::Failed {
                 reason,
                 files: self.files_of(reason),
@@ -870,7 +889,10 @@ impl<M: Mailbox> Hub<M> {
             return;
         }
         match state {
-            Some(State::Unknown(_)) => return self.begin_look(id, is_paused).await,
+            Some(State::Unknown(_) | State::Failed(_)) if parcel.is_in_doubt() => {
+                return self.begin_search(id, now, offline);
+            }
+            Some(State::Unknown(_)) => return self.begin_look(id, is_paused),
             Some(State::Failed(_) | State::Sending(_) | State::TakenBack | State::Sent) => {
                 parcel.stop_file();
                 return;
@@ -926,18 +948,12 @@ impl<M: Mailbox> Hub<M> {
     }
 
     /// What is next for a mail of which nobody knows whether it was sent.
-    async fn begin_look(&mut self, id: DraftId, is_paused: bool) {
+    fn begin_look(&mut self, id: DraftId, is_paused: bool) {
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
         parcel.stop_file();
-        if parcel.looked {
-            return;
-        }
-        if parcel.way == Way::Parcel {
-            // Nothing is looked at that could tell it.
-            self.unsure(id).await;
-        } else if !is_paused {
+        if !parcel.looked && !is_paused {
             self.begin(id, What::Look);
         }
     }
@@ -1334,6 +1350,10 @@ impl<M: Mailbox> Hub<M> {
                 }
                 let _ = self.write_item(id).await;
             }
+            Some(What::Look) if parcel.way == Way::Parcel => {
+                parcel.job = None;
+                self.sought(id, Sought::NoAnswer, now).await;
+            }
             // It does not wait for a server, so not for its pauses either.
             Some(What::Seal) => {
                 parcel.job = None;
@@ -1404,6 +1424,7 @@ impl<M: Mailbox> Hub<M> {
                 }
             }
             End::Looked(result) => self.look_ended(id, result, now).await,
+            End::Sought(sought) => self.sought(id, sought, now).await,
             End::Sealed(result) => self.seal_ended(id, result, now).await,
             End::Discarded(Ok(discarded)) => self.discarded(id, discarded, now).await,
             End::Discarded(Err(Trouble::NotMadeYet)) => {
@@ -2173,7 +2194,9 @@ impl<M: Mailbox> Hub<M> {
 
     /// The connection is back.
     pub(super) fn connected(&mut self) {
+        let now = Instant::now();
         for parcel in self.parcels.values_mut() {
+            parcel.look_soon(now);
             if parcel.waits_for_connection() || parcel.waits_since_reached() {
                 parcel.lift();
                 parcel.trouble = None;
@@ -2381,13 +2404,21 @@ impl<M: Mailbox> Hub<M> {
             return self.emit(not_opened(Problem::no_account()));
         }
         let state = item.state();
+        // What was sealed can go no more, and what was written is all there is. It becomes another message, which the user was told.
+        let is_lost = state == State::Failed(FailureReason::NotAsAgreed) && parcel.is_in_doubt();
         if item.take_back().is_err() {
             return self.emit(WritingEvent::Notice(Notice::TooLate { draft: id }));
         }
         if let Err(problem) = self.settled(id).await {
             return self.emit(not_opened(problem));
         }
-        if let Err(error) = self.store.leave_outbox(id).await {
+        let left = if is_lost {
+            let parted = self.store.part_from_outbox(id, new_key()).await;
+            parted.map(|_| ())
+        } else {
+            self.store.leave_outbox(id).await
+        };
+        if let Err(error) = left {
             tracing::error!(%error, "a message could not be taken out of the outbox");
             return self.emit(not_opened(Problem::from_store(&error)));
         }
@@ -2401,14 +2432,21 @@ impl<M: Mailbox> Hub<M> {
                 tracing::error!(%error, "a draft could not be parted from the one it was");
             }
             self.reload(id).await;
+        } else if is_lost {
+            self.reload(id).await;
         }
         if let Some(parcel) = self.parcels.get_mut(&id) {
+            parcel.end_look();
             parcel.is_out();
         }
         self.open_draft(compose, id);
     }
 
     pub(super) fn look_again(&mut self, id: DraftId) {
+        if self.parcels.get(&id).is_some_and(Parcel::is_in_doubt) {
+            let result = self.search_again(id);
+            return self.answer(id, OutboxTask::Look, result);
+        }
         let unsure = self.parcels.get_mut(&id).filter(|parcel| {
             matches!(
                 parcel.item.map(|item| item.state()),
@@ -2496,6 +2534,7 @@ impl<M: Mailbox> Hub<M> {
         parcel.leave = leave;
         parcel.partings = 0;
         parcel.quiet = false;
+        (parcel.search, parcel.looked_at) = (None, None);
         parcel.go_on();
         Ok(())
     }
@@ -2512,7 +2551,7 @@ impl<M: Mailbox> Hub<M> {
             // A draft of its own that was made of it meanwhile goes too; the sent one stays.
             return self.throw_away(id, Instant::now()).await;
         }
-        let is_asked = matches!(item.state(), State::Unknown(_)) || parcel.is_refused_in_doubt();
+        let is_asked = parcel.is_in_doubt() || matches!(item.state(), State::Unknown(_));
         if parcel.row.dropped || !is_asked || item.dismiss().is_err() || !parcel.end_look() {
             return Err(Problem::not_found());
         }

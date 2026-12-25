@@ -179,6 +179,35 @@ TestCase {
         compare(h.ran, 2)
     }
 
+    // The pointer lies where the menu opens: the keys go on from their line until it really moves.
+    function test_a_resting_pointer_leaves_the_line_to_the_keys() {
+        const h = make()
+        const first = item(h, "first")
+        const place = Qt.point(h.menu.x + 60, 0)
+        h.menu.openFromKeyboard()
+        tryVerify(() => h.menu.opened)
+        const remove = item(h, "remove")
+        place.y = remove.mapToItem(testCase, 0, remove.height / 2).y
+        mouseMove(testCase, place.x, place.y)
+        wait(50)
+        verify(first.activeFocus && first.highlighted)
+        keyClick(Qt.Key_Down)
+        mouseMove(testCase, place.x, place.y)
+        wait(50)
+        verify(item(h, "keys").activeFocus)
+        verify(!remove.highlighted)
+        // It moves within the line, and has it.
+        mouseMove(testCase, place.x + 4, place.y)
+        mouseMove(testCase, place.x + 8, place.y)
+        tryVerify(() => remove.highlighted)
+        // The keys take over again, and it rests.
+        keyClick(Qt.Key_Up)
+        verify(item(h, "keys").activeFocus)
+        mouseMove(testCase, place.x + 8, place.y)
+        wait(50)
+        verify(!remove.highlighted)
+    }
+
     function test_a_disabled_item_does_nothing() {
         const h = make()
         h.menu.open()

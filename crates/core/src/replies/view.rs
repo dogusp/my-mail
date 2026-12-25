@@ -177,6 +177,10 @@ pub struct RepliesPage {
     pub one_text: bool,
     /// The organisation let the replies to people outside it not go out.
     pub outside_refused: bool,
+    /// Of which texts a part is missing in the form, because the editor cannot have all of it: the one for the organisation,
+    /// and the one for everyone else. Such a text is not sent as long as the user did not change it, and what they make of it
+    /// only after [`RepliesCommand::MissingShown`].
+    pub missing: [bool; 2],
 }
 
 /// An account whose automatic replies go out now.
@@ -225,6 +229,13 @@ pub enum RepliesCommand {
         /// The form.
         form: RepliesForm,
     },
+    /// The user sees that a part of a text is missing ([`RepliesPage::missing`]).
+    MissingShown {
+        /// The account.
+        account: AccountId,
+        /// It is the text for everyone else.
+        everyone_else: bool,
+    },
     /// Back to what Microsoft has.
     Discard {
         /// The account.
@@ -272,6 +283,7 @@ impl fmt::Debug for RepliesCommand {
             Self::Open { .. } => "Open",
             Self::Close => "Close",
             Self::Edit { .. } => "Edit",
+            Self::MissingShown { .. } => "MissingShown",
             Self::Discard { .. } => "Discard",
             Self::Save { .. } => "Save",
             Self::TryAgain { .. } => "TryAgain",

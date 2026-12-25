@@ -1,0 +1,1624 @@
+import QtQuick
+import QtTest
+import MyMail
+import "mock" as Core
+
+// The calendar's five views, their bar and the list of a day (DESIGN §3.27, §3.30, §3.44, §4.4).
+TestCase {
+    id: testCase
+
+    name: "Calendar"
+    width: 1100
+    height: 760
+    visible: true
+    when: windowShown
+
+    Component {
+        id: hostComponent
+
+        Item {
+            id: host
+
+            property alias calendar: calendar
+            property alias day: day
+            property alias agenda: agenda
+            property alias screen: screen
+            property alias details: details
+            property alias date: date
+            property alias zones: zones
+            property alias target: target
+            property alias question: question
+            property alias quick: quick
+            property alias search: search
+            property alias calendars: calendars
+            property alias month: month
+            property alias commands: commands
+            property alias pane: pane
+            property var asked: []
+            // The left pane stands beside the view.
+            property bool whole: false
+
+            Core.CalendarView { id: calendar }
+            Core.CalendarDay { id: day }
+            Core.Agenda { id: agenda }
+            Core.EventDetails { id: details }
+            Core.CalendarDate { id: date }
+            Core.RepliesZones { id: zones }
+            Core.CalendarTarget { id: target }
+            Core.CalendarQuestion { id: question }
+            Core.QuickEvent { id: quick }
+            Core.CalendarSearch { id: search }
+            Core.SearchDates { id: searchDates }
+            Core.SmallMonth { id: month }
+            Core.Calendars { id: calendars }
+            Core.Commands { id: commands }
+            Core.NextMeeting { id: nextMeeting }
+            CalendarPane {
+                id: pane
+
+                visible: host.whole
+                width: Theme.folderPaneWidth
+                height: parent.height
+                month: month
+                calendars: calendars
+                commands: commands
+                nextMeeting: nextMeeting
+                onNewEventRequested: host.asked = host.asked.concat(["new"])
+                onSignInRequested: host.asked = host.asked.concat(["sign in"])
+                onDayChosen: host.asked = host.asked.concat(["day"])
+            }
+            CalendarScreen {
+                id: screen
+
+                x: host.whole ? pane.width : 0
+                width: parent.width - x
+                height: parent.height
+                details: details
+                date: date
+                zones: zones
+                target: target
+                question: question
+                quick: quick
+                search: search
+                searchDates: searchDates
+                drag: drag
+                calendar: calendar
+                calendarDay: day
+                agenda: agenda
+                onNewEventRequested: host.asked = host.asked.concat(["new"])
+                onNewMeetingRequested: host.asked = host.asked.concat(["new meeting"])
+                onSearchBoxRequested: host.asked = host.asked.concat(["box"])
+                onSettingsRequested: host.asked = host.asked.concat(["settings"])
+            }
+            CalendarDrag {
+                id: drag
+
+                anchors.fill: parent
+                calendar: calendar
+                pane: pane
+            }
+        }
+    }
+
+    function init() {
+        Session.reset()
+        failOnWarning(/TypeError|ReferenceError|Binding loop/)
+    }
+    function cleanupTestCase() {
+        Session.reset()
+    }
+
+    function make(fill: string, size: var): var {
+        const host = createTemporaryObject(hostComponent, testCase, size ?? { width: 990, height: 740 })
+        if (fill === "narrowMonth")
+            host.calendar.fillMonth(true)
+        else if (fill === "fillMonth")
+            host.calendar.fillMonth(false)
+        else
+            host.calendar[fill]()
+        waitForRendering(host)
+        host.calendar.calls = []
+        return host
+    }
+    function part(owner: var, name: string): var {
+        // What a Repeater made in a popup is found through its content.
+        const found = findChild(owner, name) ?? (owner.contentItem ? findChild(owner.contentItem, name) : null)
+        verify(found, name)
+        return found
+    }
+    function rowOf(host: var, title: string, day: int): int {
+        for (let row = 0; row < host.calendar.count; ++row) {
+            const at = host.calendar.get(row)
+            if (at.title === title && at.day === day)
+                return row
+        }
+        fail(title)
+        return -1
+    }
+    function eventOf(host: var, title: string, day: int): var {
+        return part(host, "calendarEvent" + rowOf(host, title, day))
+    }
+    function boxOf(host: var, item: Item): rect {
+        return item.mapToItem(host, 0, 0, item.width, item.height)
+    }
+    function grid(host: var): var {
+        const view = part(host, host.calendar.view === "month" ? "calendarMonth" : "calendarHours")
+        view.forceActiveFocus(Qt.TabFocusReason)
+        tryCompare(view, "activeFocus", true)
+        return view
+    }
+
+    // --- Where things stand ---
+
+    function test_an_hour_is_as_high_as_the_core_says() {
+        const host = make("fillWorkWeek")
+        const checklist = eventOf(host, "Release checklist", 0)
+        const workshop = eventOf(host, "Workshop preparation", 2)
+        compare(checklist.height, 48 - Theme.space2)
+        compare(workshop.height, 72 - Theme.space2)
+        compare(boxOf(host, workshop).y - boxOf(host, checklist).y, 3 * 48)
+        host.calendar.hourHeight = 72
+        compare(checklist.height, 72 - Theme.space2)
+    }
+
+    function test_overlaps_stand_beside_each_other() {
+        const host = make("fillWorkWeek")
+        const first = boxOf(host, eventOf(host, "Design review", 1))
+        const second = boxOf(host, eventOf(host, "Supplier call", 1))
+        const alone = boxOf(host, eventOf(host, "Hiring: next steps", 1))
+        compare(second.x - (first.x + first.width), Theme.space2)
+        compare(first.x, alone.x)
+        fuzzyCompare(second.x + second.width, alone.x + alone.width, 0.01)
+        verify(first.width >= Theme.eventMinWidth && second.width >= Theme.eventMinWidth)
+    }
+
+    function test_more_stands_beside_the_events_it_counts() {
+        const host = make("fillCrowd")
+        const more = part(host, "calendarMore" + (rowOf(host, "Demo day", 0) + 1))
+        const first = eventOf(host, "Design review of the new pages", 0)
+        const second = eventOf(host, "Demo day", 0)
+        const box = boxOf(host, more)
+        verify(boxOf(host, second).x + second.width <= box.x)
+        verify(first.width >= Theme.eventMinWidth, first.width)
+        verify(second.width >= Theme.eventMinWidth, second.width)
+        compare(part(more, "moreWords").text, "+2")
+        compare(box.x + box.width, boxOf(host, part(host, "calendarDay1")).x)
+        host.calendar.calls = []
+        mouseClick(more)
+        compare(host.calendar.calls, ["open " + (rowOf(host, "Demo day", 0) + 1)])
+    }
+
+    function test_the_room_at_the_right_of_a_day_stays_free() {
+        const host = make("fillWorkWeek")
+        const alone = boxOf(host, eventOf(host, "Hiring: next steps", 1))
+        const next = boxOf(host, part(host, "calendarDay2"))
+        verify(next.x - (alone.x + alone.width) >= Theme.eventGap - Theme.borderWidth)
+        mouseClick(host, next.x - 3, alone.y + 5)
+        compare(host.calendar.calls[0], "pressTime 1 697")
+        compare(host.calendar.calls[host.calendar.calls.length - 1], "releaseTime")
+    }
+
+    function test_a_short_event_takes_half_an_hour_and_shows_its_true_length() {
+        const host = make("fillCrowd")
+        const short = eventOf(host, "Quick check with Mara", 3)
+        compare(short.height, 24 - Theme.space2)
+        compare(part(short, "eventBar").height, 8)
+        verify(!part(short, "eventTitle").truncated)
+        compare(part(short, "eventTitle").lineCount, 1)
+        const long = eventOf(host, "Workshop preparation: agenda and rooms", 3)
+        compare(part(long, "eventBar").height, long.height)
+        compare(part(long, "eventTitle").lineCount, 2)
+        const time = part(long, "eventTime")
+        verify(time.visible && time.y >= part(long, "eventTitle").y + part(long, "eventTitle").height)
+        compare(time.text, "13:15–14:45 · Room 1")
+    }
+
+    function test_words_never_leave_their_event() {
+        for (const scale of [1, 1.5]) {
+            Session.textScale = scale
+            for (const fill of ["fillWorkWeek", "fillCrowd", "fillDay", "fillMonth"]) {
+                const host = make(fill)
+                for (let row = 0; row < host.calendar.count; ++row) {
+                    const event = findChild(host, "calendarEvent" + row)
+                    if (!event)
+                        continue
+                    for (const name of ["eventTitle", "eventTime", "eventLineTime"]) {
+                        const words = part(event, name)
+                        if (!words.visible)
+                            continue
+                        verify(words.x + words.contentWidth <= event.width + 0.5, [fill, scale, words.text, words.x, words.contentWidth, event.width].join())
+                        verify(words.y + words.height <= event.height + 1.5, [fill, scale, words.text, words.y, words.height, event.height, words.lineCount].join())
+                    }
+                }
+                host.destroy()
+            }
+        }
+    }
+
+    function test_all_day_events_go_across_their_days() {
+        const host = make("fillWorkWeek")
+        const week = boxOf(host, eventOf(host, "Release week 2.4", 0))
+        const away = boxOf(host, eventOf(host, "Sam Lee is away", 2))
+        fuzzyCompare(week.x + week.width, part(host, "calendarHead").width - Theme.eventGap + Theme.borderWidth, 1)
+        compare(away.y - week.y, Theme.allDayRow)
+        compare(week.height, Theme.allDayRow - Theme.space2)
+        fuzzyCompare(away.x, boxOf(host, part(host, "calendarDay2")).x + Theme.borderWidth, 0.01)
+    }
+
+    function test_now_takes_the_place_of_an_hour_it_covers() {
+        const host = make("fillWorkWeek")
+        compare(part(host, "calendarNowText").text, "09:48")
+        verify(!part(host, "hourName10").visible)
+        verify(part(host, "hourName9").visible)
+        compare(part(host, "calendarNow").width, part(host, "calendarDay1").width)
+        host.calendar.nowMinute = 570
+        verify(part(host, "hourName10").visible)
+        host.calendar.nowDay = -1
+        verify(!part(host, "calendarNow").visible)
+        verify(!part(host, "calendarNowText").visible)
+    }
+
+    function test_the_day_opens_with_now_a_third_down() {
+        const host = make("fillWorkWeek")
+        const body = part(host, "calendarBody")
+        tryVerify(() => Math.abs(588 * 48 / 60 - body.contentY - body.height * Theme.nowLinePlace) < 1)
+        host.calendar.revealRequested(480, false)
+        tryCompare(body, "contentY", 480 * 48 / 60)
+    }
+
+    function test_taller_hours_keep_the_place() {
+        const host = make("fillWorkWeek")
+        const body = part(host, "calendarBody")
+        host.calendar.revealRequested(480, false)
+        tryCompare(body, "contentY", 384)
+        host.calendar.hourHeight = 96
+        tryCompare(body, "contentY", 768)
+    }
+
+    function test_a_second_time_zone_has_its_own_hours() {
+        const host = make("fillDay")
+        const there = part(host, "secondHourName8")
+        const here = part(host, "hourName8")
+        compare(there.text, "02:00")
+        compare(here.text, "08:00")
+        compare(there.y, here.y)
+        verify(there.x + there.width < here.x + here.width)
+        compare(part(host, "zoneThere").text, "New York")
+        compare(part(host, "zoneHere").text, "Berlin")
+    }
+
+    function test_the_missing_hour_says_so() {
+        const host = make("fillClocksForward")
+        const hour = part(host, "clockChange4")
+        verify(hour.visible)
+        compare(hour.height, 48)
+        compare(hour.y, 96)
+        verify(!part(host, "clockChange3").visible)
+        verify(part(host, "calendarDay4").Accessible.name.endsWith("Clocks go forward at 02:00."))
+    }
+
+    // --- How the time is meant ---
+
+    function test_the_form_says_how_the_time_is_meant_data(): var {
+        return [
+            { tag: "busy", title: "Design review", day: 1, filled: true, bar: true, drawn: "" },
+            { tag: "maybe", title: "Maybe there", day: 1, filled: true, bar: true, drawn: "eventStripes" },
+            { tag: "not answered", title: "Q1 planning", day: 1, filled: false, bar: false, drawn: "eventDashes" },
+            { tag: "free", title: "Lena on call", day: 1, filled: false, bar: true, outline: true, drawn: "" },
+            { tag: "elsewhere", title: "From home", day: 1, filled: false, bar: true, outline: true, drawn: "" },
+            { tag: "away", title: "Doctor", day: 1, filled: true, bar: true, drawn: "", sign: "away" },
+            { tag: "private", title: "Focus time", day: 2, filled: true, bar: true, drawn: "", sign: "lock" },
+            { tag: "repeats", title: "Team lunch", day: 2, filled: true, bar: true, drawn: "", sign: "retry" },
+            { tag: "cancelled", title: "Supplier call", day: 2, filled: false, bar: true, outline: true, drawn: "" },
+            { tag: "not saved", title: "Site visit", day: 2, filled: true, bar: true, drawn: "", sign: "error" },
+            { tag: "waits", title: "Reading group", day: 2, filled: true, bar: true, drawn: "", sign: "offline" },
+            { tag: "draft", title: "An idea", day: 2, filled: false, bar: false, drawn: "eventDashes", sign: "pencil" }
+        ]
+    }
+    function test_the_form_says_how_the_time_is_meant(data: var) {
+        const host = make("fillCrowd")
+        const event = eventOf(host, data.title, data.day)
+        const ground = part(event, "eventGround")
+        compare(Qt.colorEqual(ground.color, Theme.pane), !data.filled)
+        compare(ground.border.width, data.outline ? Theme.borderWidth : 0)
+        compare(part(event, "eventBar").visible, data.bar)
+        for (const name of ["eventStripes", "eventDashes"])
+            compare(findChild(event, name) !== null, data.drawn === name, name)
+        for (const sign of ["away", "lock", "retry", "error", "offline", "pencil"])
+            compare(findChild(event, "sign-" + sign) !== null, data.sign === sign, sign)
+        compare(part(event, "eventTitle").font.strikeout, data.tag === "cancelled")
+        if (data.sign === "error")
+            compare(part(event, "sign-error").color, Theme.negative)
+    }
+
+    function test_an_event_that_is_over_is_paler() {
+        const host = make("fillCrowd")
+        const over = eventOf(host, "Design review", 2)
+        const ahead = eventOf(host, "Design review", 1)
+        compare(part(over, "eventTitle").color, Theme.muted)
+        compare(part(ahead, "eventTitle").color, Theme.text)
+        verify(!Qt.colorEqual(part(over, "eventGround").color, part(ahead, "eventGround").color))
+    }
+
+    function test_an_event_cut_off_has_a_straight_edge() {
+        const host = make("fillCrowd")
+        const both = part(eventOf(host, "Release week 2.4", 0), "eventGround")
+        compare(both.topLeftRadius, 0)
+        compare(both.bottomRightRadius, 0)
+        const night = part(eventOf(host, "Night shift", 4), "eventGround")
+        compare(night.topLeftRadius, 0)
+        compare(night.bottomLeftRadius, Theme.eventRadius)
+        const release = part(eventOf(host, "Release", 4), "eventGround")
+        compare(release.topLeftRadius, Theme.eventRadius)
+        compare(release.bottomLeftRadius, 0)
+    }
+
+    // --- Contrast, over every colour a calendar can have (DESIGN §2.16) ---
+
+    function luminance(colour: color): real {
+        const part = value => value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4)
+        return 0.2126 * part(colour.r) + 0.7152 * part(colour.g) + 0.0722 * part(colour.b)
+    }
+    function contrast(first: color, second: color): real {
+        const one = luminance(first)
+        const other = luminance(second)
+        return (Math.max(one, other) + 0.05) / (Math.min(one, other) + 0.05)
+    }
+    function test_every_colour_can_be_read_data(): var {
+        return [{ tag: "dark", dark: true }, { tag: "light", dark: false }]
+    }
+    function test_every_colour_can_be_read(data: var) {
+        Session.dark = data.dark
+        const names = Object.keys(Theme.categoryShades)
+        compare(names.length, 25)
+        const lowest = {}
+        const measure = (what, needs, first, second, name) => {
+            const found = contrast(first, second)
+            if (!(lowest[what]?.found <= found))
+                lowest[what] = { found: found, name: name, needs: needs }
+        }
+        for (const name of names) {
+            const shade = Theme.calendarColour(name)
+            const fill = Theme.mix(Theme.pane, shade, Theme.eventTint)
+            const over = Theme.mix(Theme.pane, shade, Theme.eventTint * Theme.eventTintOver)
+            const hovered = Theme.mix(fill, Theme.hover, Theme.hover.a)
+            const mark = createTemporaryObject(markComponent, testCase, { colour: name })
+            measure("text, fill", 4.5, Theme.text, fill, name)
+            measure("text, hovered", 4.5, Theme.text, hovered, name)
+            measure("textSoft, fill", 4.5, Theme.textSoft, fill, name)
+            measure("textSoft, hovered", 4.5, Theme.textSoft, hovered, name)
+            measure("muted, over", 4.5, Theme.muted, over, name)
+            measure("muted signs, fill", 3, Theme.muted, fill, name)
+            measure("negative sign, fill", 3, Theme.negative, fill, name)
+            measure("shape, fill", 3, mark.color, fill, name)
+            measure("shape, over", 3, mark.color, over, name)
+            measure("bar, fill", 3, shade, fill, name)
+            measure("outline, pane", 3, shade, Theme.pane, name)
+            measure("outline, window", 3, shade, Theme.window, name)
+            measure("ring, pane", 3, Theme.accent, Theme.pane, name)
+            measure("ring, fill", 3, Theme.accent, fill, name)
+        }
+        for (const what in lowest)
+            verify(lowest[what].found >= lowest[what].needs, what + " " + lowest[what].found + " " + lowest[what].name)
+    }
+    Component {
+        id: markComponent
+
+        CalendarMark {
+            shape: "square"
+        }
+    }
+
+    // --- The month ---
+
+    function test_the_month_fills_the_height() {
+        const host = make("fillMonth")
+        const weeks = part(host, "monthWeeks")
+        const last = part(host, "monthDay34")
+        compare(last.y + last.height, weeks.height)
+        compare(last.x + last.width, weeks.width)
+        verify(part(part(host, "monthDay15"), "todayLine").visible)
+        compare(part(part(host, "monthDay0"), "monthNumber").text, "30 Nov")
+        compare(part(host, "monthWeekNumber2").text, "51")
+        verify(Qt.colorEqual(part(host, "monthDay5").color, Theme.window))
+        verify(Qt.colorEqual(part(host, "monthDay0").color, Theme.window))
+        verify(Qt.colorEqual(part(host, "monthDay1").color, Theme.pane))
+    }
+
+    function test_a_day_of_the_month_is_pressed_or_opened() {
+        const host = make("fillMonth")
+        const day = part(host, "monthDay8")
+        mouseClick(day, 60, 60)
+        compare(host.calendar.calls, ["pressDay 8"])
+        mouseClick(part(day, "monthNumber"))
+        compare(host.calendar.calls, ["pressDay 8", "openDay 8"])
+    }
+
+    function test_a_narrow_month_has_marks_for_titles() {
+        const host = make("narrowMonth", { width: 500, height: 700 })
+        host.screen.narrow = true
+        waitForRendering(host)
+        const cell = part(host, "monthDay15")
+        const right = boxOf(host, cell).x + cell.width
+        let signs = 0
+        for (let row = 0; row < host.calendar.count; ++row) {
+            const at = host.calendar.get(row)
+            verify(!findChild(host, "calendarEvent" + row))
+            const drawn = findChild(host, "calendarSign" + row) ?? findChild(host, "calendarMore" + row)
+            if (drawn && at.week === 2) {
+                ++signs
+                const box = boxOf(host, drawn)
+                verify(box.x + box.width <= right, row + " leaves its day")
+            }
+        }
+        compare(signs, 5)
+        compare(part(host, "calendarStrip0").height, Theme.monthMarkLine)
+        // A press on a number is a press on its day.
+        mouseClick(part(part(host, "monthDay8"), "monthNumber"))
+        compare(host.calendar.calls[host.calendar.calls.length - 1], "pressDay 8")
+    }
+
+    // --- What has room ---
+
+    function test_the_core_hears_what_has_room() {
+        const host = make("fillWorkWeek")
+        compare(host.screen.room.split(",")[0], String(Math.floor((990 - Theme.hoursWidth) / Theme.dayMinWidth)))
+        host.width = 500
+        tryVerify(() => host.calendar.calls.length > 0)
+        const [name, days, columns, lines, narrow] = host.calendar.calls[host.calendar.calls.length - 1].split(" ")
+        compare(name, "setRoom")
+        compare(Number(days), Math.floor((500 - Theme.hoursWidth) / Theme.dayMinWidth))
+        compare(Number(columns), 1)
+        verify(Number(lines) >= 1)
+        compare(narrow, "false")
+        host.calendar.calls = []
+        host.width = 501
+        waitForRendering(host)
+        compare(host.calendar.calls, [])
+        host.screen.narrow = true
+        compare(host.calendar.calls.length, 1)
+        verify(host.calendar.calls[0].endsWith(" true"))
+    }
+
+    function test_it_says_when_it_is_shown() {
+        const host = make("fillWorkWeek")
+        host.visible = false
+        compare(host.calendar.calls, ["setShown false"])
+        host.visible = true
+        compare(host.calendar.calls, ["setShown false", "setShown true"])
+    }
+
+    // --- The keys ---
+
+    function test_the_keys_go_to_the_core_data(): var {
+        return [
+            { tag: "Up", key: Qt.Key_Up, call: "move up" },
+            { tag: "Down", key: Qt.Key_Down, call: "move down" },
+            { tag: "Left", key: Qt.Key_Left, call: "move left" },
+            { tag: "Right", key: Qt.Key_Right, call: "move right" },
+            { tag: "Home", key: Qt.Key_Home, call: "move home" },
+            { tag: "End", key: Qt.Key_End, call: "move end" },
+            { tag: "Page Up", key: Qt.Key_PageUp, call: "move page-up" },
+            { tag: "Page Down", key: Qt.Key_PageDown, call: "move page-down" },
+            { tag: "Shift+Up", key: Qt.Key_Up, held: Qt.ShiftModifier, call: "stretch -1" },
+            { tag: "Shift+Down", key: Qt.Key_Down, held: Qt.ShiftModifier, call: "stretch 1" },
+            { tag: "Enter", key: Qt.Key_Return, call: "openChosen" },
+            { tag: "Enter of the numbers", key: Qt.Key_Enter, held: Qt.KeypadModifier, call: "openChosen" },
+            { tag: "Ctrl+.", key: Qt.Key_Period, held: Qt.ControlModifier, call: "move next-event" },
+            { tag: "Ctrl+Shift+.", key: Qt.Key_Period, held: Qt.ControlModifier | Qt.ShiftModifier, call: "move previous-event" },
+            { tag: "Ctrl+Left", key: Qt.Key_Left, held: Qt.ControlModifier, call: "go -1" },
+            { tag: "Ctrl+Right", key: Qt.Key_Right, held: Qt.ControlModifier, call: "go 1" },
+            { tag: "Alt+Up", key: Qt.Key_Up, held: Qt.AltModifier, call: "goBy week -1" },
+            { tag: "Alt+Down", key: Qt.Key_Down, held: Qt.AltModifier, call: "goBy week 1" },
+            { tag: "Alt+Page Up", key: Qt.Key_PageUp, held: Qt.AltModifier, call: "goBy month -1" },
+            { tag: "Alt+Page Down", key: Qt.Key_PageDown, held: Qt.AltModifier, call: "goBy month 1" },
+            { tag: "Ctrl+T", key: Qt.Key_T, held: Qt.ControlModifier, call: "goToday" },
+            { tag: "Alt+Shift+Home", key: Qt.Key_Home, held: Qt.AltModifier | Qt.ShiftModifier, call: "goToday" },
+            { tag: "Ctrl+Alt+1", key: Qt.Key_1, held: Qt.ControlModifier | Qt.AltModifier, call: "showView day" },
+            { tag: "Ctrl+Alt+5", key: Qt.Key_5, held: Qt.ControlModifier | Qt.AltModifier, call: "showView agenda" },
+            { tag: "Ctrl++", key: Qt.Key_Plus, held: Qt.ControlModifier, call: "tallerHours 1" },
+            { tag: "Ctrl+=", key: Qt.Key_Equal, held: Qt.ControlModifier, call: "tallerHours 1" },
+            { tag: "Ctrl+-", key: Qt.Key_Minus, held: Qt.ControlModifier, call: "tallerHours -1" }
+        ]
+    }
+    function test_the_keys_go_to_the_core(data: var) {
+        for (const fill of ["fillWorkWeek", "fillMonth"]) {
+            const host = make(fill)
+            grid(host)
+            host.calendar.calls = []
+            keyClick(data.key, data.held ?? Qt.NoModifier)
+            compare(host.calendar.calls, [data.call], fill)
+            host.destroy()
+        }
+    }
+
+    function test_a_letter_begins_an_event() {
+        const host = make("fillWorkWeek")
+        grid(host)
+        keyClick("s")
+        keyClick("7")
+        compare(host.calendar.calls, ["typeTitle s", "typeTitle 7"])
+        host.calendar.calls = []
+        // These are other keys' work: the shortcuts, the next control, a menu.
+        keyClick("?")
+        keyClick(Qt.Key_Space)
+        keyClick("s", Qt.ControlModifier)
+        compare(host.calendar.calls, [])
+    }
+
+    function test_an_event_opens_in_its_own_window() {
+        const host = make("fillWorkWeek")
+        grid(host)
+        keyClick(Qt.Key_O, Qt.ControlModifier)
+        compare(host.calendar.calls, [])
+        const row = rowOf(host, "Budget check", 2)
+        host.calendar.choose(row)
+        keyClick(Qt.Key_O, Qt.ControlModifier)
+        compare(host.calendar.calls, ["openWindow " + row])
+        host.calendar.calls = []
+        mouseClick(eventOf(host, "Budget check", 2))
+        compare(host.calendar.calls, ["open " + row])
+    }
+
+    function test_what_the_keys_come_to_is_seen() {
+        const host = make("fillWorkWeek")
+        const body = part(host, "calendarBody")
+        host.calendar.revealRequested(0, false)
+        tryCompare(body, "contentY", 0)
+        grid(host)
+        const row = rowOf(host, "Pick up the car", 4)
+        host.calendar.choose(row)
+        const event = part(host, "calendarEvent" + row)
+        const seen = () => {
+            const at = event.mapToItem(body, 0, 0)
+            return at.y >= 0 && at.y + event.height <= body.height
+        }
+        tryVerify(seen)
+        verify(part(event, "eventRing").visible)
+        host.calendar.chooseFree(2, 0, 30)
+        tryCompare(body, "contentY", 0)
+        verify(!part(event, "eventRing").visible)
+        verify(part(host, "calendarCursor").visible)
+    }
+
+    function test_free_time_is_pulled_over() {
+        const host = make("fillWorkWeek")
+        const room = part(host, "calendarFreeRoom")
+        const x = room.width * 0.9
+        mousePress(room, x, 12 * 48 + 2)
+        mouseMove(room, x, 13 * 48 + 2)
+        mouseRelease(room, x, 13 * 48 + 2)
+        const calls = host.calendar.calls
+        compare(calls[0], "pressTime 4 722")
+        verify(calls.includes("pullTime 4 782"))
+        compare(calls[calls.length - 1], "releaseTime")
+    }
+
+    // --- The bar ---
+
+    function test_the_bar_moves_and_changes_the_view() {
+        const host = make("fillWorkWeek")
+        mouseClick(part(host, "calendarToday"))
+        mouseClick(part(host, "calendarEarlier"))
+        mouseClick(part(host, "calendarLater"))
+        compare(host.calendar.calls, ["goToday", "go -1", "go 1"])
+        compare(part(host, "calendarTitle").text, "14–18 December 2026")
+        verify(!part(host, "calendarTitle").truncated)
+        verify(part(host, "calendarWeek").visible)
+        const views = part(host, "calendarViews")
+        verify(views.visible)
+        verify(!part(host, "calendarViewButton").visible)
+        host.calendar.calls = []
+        views.chosen(3)
+        compare(host.calendar.calls, ["showView month"])
+    }
+
+    function test_a_narrow_bar_folds_the_views_into_a_menu() {
+        const host = make("fillWorkWeek", { width: 500, height: 700 })
+        host.screen.narrow = true
+        waitForRendering(host)
+        verify(!part(host, "calendarViews").visible)
+        const button = part(host, "calendarViewButton")
+        verify(button.visible)
+        compare(button.Accessible.name, "View: Work week")
+        const title = part(host, "calendarTitle")
+        verify(boxOf(host, title).x + title.width <= boxOf(host, button).x)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        host.calendar.calls = []
+        keyClick(Qt.Key_Space)
+        const menu = part(host, "calendarViewMenu")
+        tryCompare(menu, "opened", true)
+        verify(menu.itemAt(1).marked)
+        verify(!menu.itemAt(0).marked)
+        menu.itemAt(3).triggered()
+        compare(host.calendar.calls, ["showView month"])
+        menu.close()
+        tryCompare(menu, "visible", false)
+    }
+
+    function test_the_more_menu() {
+        const host = make("fillWorkWeek")
+        part(host, "calendarMoreButton").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        const menu = part(host, "calendarMoreMenu")
+        tryCompare(menu, "opened", true)
+        const entry = name => {
+            for (let at = 0; at < menu.count; ++at)
+                if (menu.itemAt(at).objectName === name)
+                    return menu.itemAt(at)
+            fail(name)
+            return null
+        }
+        verify(entry("more-taller").enabled)
+        verify(!entry("more-lower").enabled)
+        verify(entry("more-weeks").marked)
+        host.calendar.calls = []
+        for (const name of ["more-taller", "more-weeks", "more-settings"])
+            entry(name).triggered()
+        compare(host.calendar.calls, ["tallerHours 1", "setWeekNumbers false"])
+        compare(host.asked, ["settings"])
+        menu.close()
+        tryCompare(menu, "visible", false)
+    }
+
+    // --- The list of a day ---
+
+    function test_the_list_of_a_day_gives_the_keyboard_back() {
+        const host = make("fillMonth")
+        const month = grid(host)
+        host.day.fill(8)
+        host.calendar.dayListRequested(host.calendar.count - 1)
+        const list = part(host, "calendarDayList")
+        tryCompare(list, "opened", true)
+        const rows = part(list.contentItem, "dayListRows")
+        tryCompare(rows, "activeFocus", true)
+        compare(rows.Accessible.name, "Tuesday 15 December")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_End)
+        compare(host.day.currentRow, 7)
+        keyClick(Qt.Key_Home)
+        compare(host.day.currentRow, 0)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        verify(host.day.calls.includes("open 1"))
+        tryCompare(list, "visible", false)
+        verify(host.day.calls.includes("close"))
+        tryCompare(month, "activeFocus", true)
+        host.calendar.dayListRequested(-1)
+        tryCompare(list, "opened", true)
+        keyClick(Qt.Key_Escape)
+        tryCompare(list, "visible", false)
+        tryCompare(month, "activeFocus", true)
+    }
+
+    // --- The screen reader ---
+
+    function test_a_screen_reader_hears_the_core_s_sentences() {
+        const host = make("fillCrowd")
+        const hours = grid(host)
+        compare(hours.Accessible.role, Accessible.Table)
+        compare(hours.Accessible.name, "14–18 December 2026")
+        const event = eventOf(host, "Maybe there", 1)
+        compare(event.Accessible.role, Accessible.ListItem)
+        compare(event.Accessible.name, "Maybe. Maybe there. Tuesday 15 December, 09:00 to 10:00. Room 4. Work, Calendar.")
+        verify(!event.Accessible.focused)
+        host.calendar.choose(rowOf(host, "Maybe there", 1))
+        verify(event.Accessible.focused)
+        verify(event.Accessible.selected)
+        compare(part(host, "calendarDay1").Accessible.role, Accessible.ColumnHeader)
+        verify(part(host, "calendarDay1").Accessible.name.startsWith("Tuesday 15 December, today"))
+        const more = part(host, "calendarMore" + (rowOf(host, "Demo day", 0) + 1))
+        compare(more.Accessible.role, Accessible.Button)
+        compare(more.Accessible.name, "2 more at 09:30. Monday 14 December.")
+        host.calendar.chooseFree(2, 780, 810)
+        const cursor = part(host, "calendarCursor")
+        compare(cursor.Accessible.name, "Wednesday 16 December, 13:00. Free. Enter for a new event.")
+        verify(cursor.Accessible.focused)
+        verify(!event.Accessible.focused)
+        compare(part(host, "calendarNowText").Accessible.name, "Now, 09:48")
+        compare(part(host, "calendarViews").Accessible.name, "View")
+        compare(part(host, "calendarEarlier").Accessible.name, "Earlier")
+    }
+
+    function test_a_screen_reader_hears_the_days_of_a_month() {
+        const host = make("fillMonth")
+        grid(host)
+        const day = part(host, "monthDay15")
+        compare(day.Accessible.role, Accessible.Cell)
+        verify(day.Accessible.name.startsWith("Tuesday 15 December, today"))
+        verify(!day.Accessible.focused)
+        host.calendar.chooseFree(15, 0, 0)
+        verify(day.Accessible.focused)
+        verify(day.Accessible.selected)
+        compare(part(host, "monthWeekNumber2").Accessible.name, "Week 51")
+    }
+
+    // --- Tab, and what there is when there is nothing ---
+
+    function test_the_grid_is_one_stop() {
+        const host = make("fillWorkWeek")
+        grid(host)
+        keyClick(Qt.Key_Tab)
+        verify(!part(host, "calendarHours").activeFocus)
+        keyClick(Qt.Key_Backtab)
+        verify(part(host, "calendarHours").activeFocus)
+        keyClick(Qt.Key_Backtab)
+        verify(part(host, "calendarMoreButton").activeFocus)
+    }
+
+    function test_the_keyboard_goes_on_with_the_view() {
+        const host = make("fillWorkWeek")
+        grid(host)
+        host.calendar.fillMonth(false)
+        tryCompare(part(host, "calendarMonth"), "activeFocus", true)
+        host.agenda.fill()
+        host.calendar.view = "agenda"
+        tryCompare(part(host, "calendarAgenda"), "activeFocus", true)
+        verify(!part(host, "calendarMonth").visible)
+        host.calendar.fillWorkWeek()
+        tryCompare(part(host, "calendarHours"), "activeFocus", true)
+        host.calendar.page("offline")
+        tryCompare(part(host, "calendarPage").button, "activeFocus", true)
+    }
+
+    // Said over the view, which gets lower by it.
+    function test_an_account_to_sign_in_again() {
+        const host = make("fillWorkWeek")
+        const hours = part(host, "calendarHours")
+        const before = hours.height
+        host.calendar.signInBar()
+        const bar = part(host, "calendarBar-sign-in-work")
+        compare(bar.height, Theme.controlXl)
+        tryCompare(hours, "height", before - bar.height)
+        compare(bar.Accessible.name, "Sign in again to keep the calendars of Work up to date. This is as of 08:30.")
+        const button = part(bar, "action-sign-in")
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        // The view has more room then, and may say so.
+        compare(host.calendar.calls.filter(call => call.startsWith("barActed")), ["barActed sign-in-work sign-in"])
+        // It goes, and the keyboard goes on to the grid.
+        tryCompare(hours, "height", before)
+        tryCompare(hours, "activeFocus", true)
+    }
+
+    function test_the_series_that_are_not_shown_in_full() {
+        const host = make("fillWorkWeek")
+        host.calendar.seriesBars()
+        const which = part(part(host, "calendarBar-often"), "action-which")
+        which.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        const menu = part(host, "calendarEventMenu")
+        tryCompare(menu, "opened", true)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        compare(host.calendar.calls.slice(-1), ["runMenu series-1"])
+        tryCompare(which, "activeFocus", true)
+        tryCompare(menu, "visible", false)
+        // One that is dismissed leaves the other.
+        mouseClick(part(part(host, "calendarBar-split"), "action-dismiss"))
+        compare(host.calendar.calls.slice(-1), ["barActed split dismiss"])
+        compare(host.calendar.bars.length, 1)
+    }
+
+    function test_a_bar_without_room_has_its_buttons_under_the_words() {
+        const host = make("fillWorkWeek", { width: 340, height: 640 })
+        host.calendar.signInBar()
+        const bar = part(host, "calendarBar-sign-in-work")
+        const words = part(bar, "calendarBarWords")
+        const button = part(bar, "action-sign-in")
+        verify(words.lineCount > 1)
+        verify(button.mapToItem(bar, 0, 0).y >= words.y + words.height)
+        verify(button.mapToItem(bar, 0, button.height).y <= bar.height)
+    }
+
+    function test_the_pages_say_what_to_do_data(): var {
+        return [
+            { tag: "offline", title: "Your calendar isn't on this computer yet", action: "Try again" },
+            { tag: "none", title: "None of your accounts has a calendar", action: "Add a calendar account" }
+        ]
+    }
+    function test_the_pages_say_what_to_do(data: var) {
+        const host = make("fillWorkWeek")
+        host.calendar.page(data.tag)
+        const page = part(host, "calendarPage")
+        verify(page.visible)
+        verify(!part(host, "calendarHours").visible)
+        compare(page.title, data.title)
+        compare(page.button.text, data.action)
+        waitForRendering(host)
+        host.calendar.calls = []
+        mouseClick(page.button)
+        compare(host.calendar.calls, ["pageActed"])
+    }
+
+    function test_the_first_load_and_an_empty_week() {
+        const waiting = make("fillLoading")
+        for (let day = 0; day < 5; ++day)
+            part(waiting, "calendarWaiting" + day)
+        waiting.destroy()
+        const empty = make("fillNothing")
+        verify(!findChild(empty, "calendarWaiting0"))
+        verify(part(part(empty, "calendarBars"), "calendarEmpty").visible)
+        verify(part(part(empty, "calendarBars"), "calendarEmpty").text.startsWith("Nothing this week."))
+    }
+
+    // --- The left pane ---
+
+    function whole(fill: string): var {
+        const host = make(fill, { width: 1240, height: 740, whole: true })
+        host.calendars.fill()
+        waitForRendering(host)
+        return host
+    }
+
+    function test_the_small_month_is_one_stop() {
+        const host = whole("fillWorkWeek")
+        const days = part(host.pane, "smallMonthDays")
+        days.forceActiveFocus(Qt.TabFocusReason)
+        for (const key of [Qt.Key_Right, Qt.Key_Down, Qt.Key_Home, Qt.Key_End, Qt.Key_PageDown, Qt.Key_PageUp, Qt.Key_Return])
+            keyClick(key)
+        compare(host.month.calls, ["moveCursor 1", "moveCursor 7", "moveCursor -2", "moveCursor 6", "goMonth 1", "goMonth -1", "choose 27"])
+        compare(host.asked, ["day"])
+        host.month.calls = []
+        mouseClick(part(host.pane, "smallMonthDay10"))
+        mouseClick(part(host.pane, "smallMonthNext"))
+        mouseClick(part(host.pane, "smallMonthPrevious"))
+        compare(host.month.calls, ["choose 10", "goMonth 1", "goMonth -1"])
+        compare(days.Accessible.name, "December 2026")
+        compare(part(host.pane, "smallMonthDay15").Accessible.name, "Tuesday 15 December, today")
+    }
+
+    function test_the_small_month_shows_what_is_on_screen() {
+        const host = whole("fillWorkWeek")
+        for (let day = 13; day < 20; ++day)
+            compare(part(part(host.pane, "smallMonthDay" + day), "smallMonthBand").visible, day >= 14 && day <= 18, day)
+        for (let day = 14; day < 17; ++day)
+            compare(part(part(host.pane, "smallMonthDay" + day), "smallMonthToday").visible, day === 15, day)
+        for (const dark of [true, false]) {
+            Session.dark = dark
+            const today = part(part(host.pane, "smallMonthDay15"), "smallMonthNumber")
+            verify(contrast(today.color, Theme.selection) >= 4.5)
+        }
+    }
+
+    function test_the_calendars_are_one_stop() {
+        const host = whole("fillWorkWeek")
+        host.pane.focusCalendars(Qt.TabFocusReason)
+        for (const key of [Qt.Key_Space, Qt.Key_Right, Qt.Key_Down, Qt.Key_Space, Qt.Key_Delete, Qt.Key_End, Qt.Key_Space, Qt.Key_Home, Qt.Key_Left])
+            keyClick(key)
+        compare(host.calendars.calls, ["setExpanded 0 false", "setExpanded 0 true", "setShown 1 false", "deleteRow 1", "setShown 7 false", "setExpanded 0 false"])
+        // The grid heard none of it.
+        compare(host.calendar.calls, [])
+        host.calendars.calls = []
+        mouseClick(part(part(host.pane, "calendarRow3"), "calendarRowBody"))
+        compare(host.calendars.calls, ["setShown 3 true"])
+        const row = part(host.pane, "calendarRow3")
+        compare(row.Accessible.role, Accessible.TreeItem)
+        verify(row.Accessible.checked)
+        verify(part(part(host.pane, "calendarRow4"), "calendarLock").known)
+        compare(part(host.pane, "calendarRow4").Accessible.name, "Holidays in Germany, can only be read")
+    }
+
+    function test_a_calendar_s_name_is_typed_in_place() {
+        const host = whole("fillWorkWeek")
+        host.pane.focusCalendars(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_F2)
+        const input = part(part(host.pane, "calendarRow2"), "renameInput")
+        tryCompare(input, "activeFocus", true)
+        compare(input.text, "Team events")
+        input.text = "Calendar"
+        keyClick(Qt.Key_Return)
+        tryCompare(part(part(host.pane, "calendarRow2"), "renameProblemText"), "text", "There is already a calendar called Calendar here.")
+        verify(input.activeFocus)
+        input.text = "Everybody"
+        keyClick(Qt.Key_Return)
+        tryCompare(part(part(host.pane, "calendarRow2"), "calendarName"), "text", "Everybody")
+        tryCompare(part(host.pane, "calendarList"), "activeFocus", true)
+        keyClick(Qt.Key_F2)
+        keyClick(Qt.Key_Escape)
+        tryCompare(part(host.pane, "calendarList"), "activeFocus", true)
+        compare(host.calendars.calls[host.calendars.calls.length - 1], "cancelName")
+    }
+
+    function test_a_calendar_s_menu_has_its_colours() {
+        const host = whole("fillWorkWeek")
+        host.pane.focusCalendars(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_F10, Qt.ShiftModifier)
+        const menu = part(host.pane, "calendarRowMenu")
+        tryCompare(menu, "opened", true)
+        const off = part(menu, "menu-delete")
+        compare(off.Accessible.name, "Delete calendar…, Invitations arrive here, so it can't be deleted.")
+        mouseClick(off)
+        verify(menu.visible)
+        compare(host.calendars.calls, ["openMenu 1"])
+        mouseClick(part(menu, "swatch-green"))
+        verify(host.calendars.calls.includes("setColour green"))
+        keyClick(Qt.Key_Escape)
+        tryCompare(menu, "visible", false)
+        tryCompare(part(host.pane, "calendarList"), "activeFocus", true)
+        mouseClick(part(part(host.pane, "calendarRow2"), "calendarRowBody"), 60, 10, Qt.RightButton)
+        tryCompare(menu, "opened", true)
+        mouseClick(part(menu, "menu-only"))
+        tryCompare(menu, "visible", false)
+        compare(host.calendars.calls[host.calendars.calls.length - 1], "runMenu only")
+    }
+
+    function test_an_account_that_waits_for_its_sign_in() {
+        const host = whole("fillWorkWeek")
+        const row = part(host.pane, "calendarRow5")
+        verify(!part(row, "calendarSignIn").visible)
+        host.calendars.setProperty(5, "needsSignIn", true)
+        waitForRendering(host)
+        verify(part(row, "calendarRowWarning").known)
+        mouseClick(part(row, "calendarSignIn"))
+        compare(host.calendars.calls, ["signInAgain 5"])
+        compare(host.asked, ["sign in"])
+    }
+
+    // --- The quick look ---
+
+    function look(host: var, name: string, title: string, day: int): var {
+        host.details.show(name)
+        grid(host)
+        host.calendar.choose(rowOf(host, title, day))
+        host.calendar.open(host.calendar.currentRow)
+        const panel = part(host, "calendarLook")
+        tryCompare(panel, "opened", true)
+        return panel
+    }
+
+    function test_the_look_shows_what_the_core_offers_data(): var {
+        return [
+            { tag: "standUp", title: "Platform stand-up", day: 1 }, { tag: "invitation", title: "Q1 planning", day: 3 },
+            { tag: "own", title: "Focus time", day: 4 }, { tag: "busy", title: "Design review", day: 1 },
+            { tag: "cancelled", title: "Supplier call", day: 1 }, { tag: "review", title: "Design review", day: 1 },
+            { tag: "proposed", title: "Q1 planning", day: 3 }, { tag: "untold", title: "Q1 planning", day: 3 }
+        ]
+    }
+    function test_the_look_shows_what_the_core_offers(data: var) {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const panel = look(host, data.tag, data.title, data.day)
+        compare(panel.name, host.details.spokenName)
+        compare(part(panel, "lookTitle").text, host.details.title)
+        compare(part(panel, "lookTitle").font.strikeout, host.details.struck)
+        host.details.facts.forEach((fact, at) => compare(part(panel, "fact" + at).visible, true))
+        verify(!findChild(panel, "fact" + host.details.facts.length))
+        for (const action of host.details.actions)
+            verify(part(panel, "action-" + action.id).visible, action.id)
+        verify(panel.x >= 0 && panel.x + panel.width <= 1240)
+        // It is beside its event, never over it.
+        const event = boxOf(host, eventOf(host, data.title, data.day))
+        verify(panel.x >= event.x + event.width || panel.x + panel.width <= event.x)
+        if (host.details.actions.length > 0) {
+            part(panel, "action-" + host.details.actions[0].id).clicked()
+            verify(host.details.calls.includes("act " + host.details.actions[0].id))
+        }
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+        verify(host.details.calls.includes("close"))
+        tryCompare(part(host, "calendarHours"), "activeFocus", true)
+    }
+
+    function test_the_look_fits_a_narrow_window() {
+        const host = make("fillWorkWeek", { width: 500, height: 560 })
+        const panel = look(host, "invitation", "Q1 planning", 3)
+        verify(panel.x >= 0 && panel.x + panel.width <= testCase.width)
+        verify(panel.y >= 0 && panel.y + panel.height <= testCase.height)
+        host.details.finished()
+        tryCompare(panel, "visible", false)
+    }
+
+    // --- The panels ---
+
+    function test_a_date_is_typed() {
+        const host = make("fillWorkWeek")
+        grid(host)
+        keyClick(Qt.Key_G, Qt.ControlModifier)
+        const panel = part(host, "calendarDatePanel")
+        tryCompare(panel, "opened", true)
+        tryVerify(() => part(panel, "dateField").activeFocus)
+        for (const key of "4 xyz")
+            keyClick(key)
+        compare(part(panel, "dateUnderstood").text, "No date matches “4 xyz”")
+        verify(!part(panel, "dateGo").enabled)
+        keyClick(Qt.Key_Return)
+        verify(!host.date.calls.includes("go"))
+        keyClick(Qt.Key_A, Qt.ControlModifier)
+        for (const key of "4 jan")
+            keyClick(key)
+        compare(part(panel, "dateUnderstood").text, "Monday 4 January 2027")
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        verify(host.date.calls.includes("go"))
+        tryCompare(part(host, "calendarHours"), "activeFocus", true)
+    }
+
+    function test_the_more_menu_opens_the_panels_data(): var {
+        return [{ tag: "more-date", panel: "calendarDatePanel" }, { tag: "more-zone", panel: "calendarZonePanel" }]
+    }
+    function test_the_more_menu_opens_the_panels(data: var) {
+        const host = make("fillWorkWeek")
+        mouseClick(part(host, "calendarMoreButton"))
+        const menu = part(host, "calendarMoreMenu")
+        tryCompare(menu, "opened", true)
+        mouseClick(part(menu, data.tag))
+        const panel = part(host, data.panel)
+        tryCompare(panel, "opened", true)
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+    }
+
+    function test_an_event_goes_to_another_calendar() {
+        const host = make("fillWorkWeek")
+        grid(host)
+        host.calendar.choose(rowOf(host, "Focus time", 4))
+        keyClick(Qt.Key_V, Qt.ControlModifier | Qt.ShiftModifier)
+        const panel = part(host, "calendarPicker")
+        tryCompare(panel, "opened", true)
+        tryVerify(() => part(panel, "targetField").activeFocus)
+        keyClick(Qt.Key_X)
+        compare(part(panel, "targetNone").text, "No calendar matches “x”.")
+        keyClick(Qt.Key_Backspace)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        compare(host.target.calls, ["open", "choose Calendar"])
+        tryCompare(part(host, "calendarHours"), "activeFocus", true)
+    }
+
+    // --- Dragging, and its keys ---
+
+    function last(host: var): string {
+        return host.calendar.calls[host.calendar.calls.length - 1]
+    }
+
+    function test_an_event_is_dragged() {
+        const host = make("fillWorkWeek")
+        const row = rowOf(host, "Workshop preparation", 2)
+        const event = eventOf(host, "Workshop preparation", 2)
+        const old = boxOf(host, event)
+        const day = part(host, "calendarDay3")
+        mousePress(host, old.x + 20, old.y + 12)
+        // Less than a drag is a press.
+        mouseMove(host, old.x + 21, old.y + 13)
+        verify(!host.calendar.dragging)
+        mouseMove(host, old.x + 20, old.y + 30)
+        verify(host.calendar.dragging)
+        mouseMove(host, boxOf(host, day).x + 30, old.y + 12 - 96)
+        verify(host.calendar.dragging)
+        compare(host.calendar.get(row).held, "lifted")
+        compare(event.opacity < 1 || event.parent.opacity < 1, true)
+        const label = part(host, "calendarDragLabel")
+        verify(label.visible)
+        compare(part(label, "dragDay").text, "Thu 17 December,")
+        compare(part(label, "dragTime").text, "12:00–13:30")
+        // It is as strong as other words.
+        compare(part(label, "dragTime").color, Theme.text)
+        mouseRelease(host, boxOf(host, day).x + 30, old.y + 12 - 96)
+        compare(last(host), "drop")
+        verify(!label.visible)
+        compare(host.calendar.get(row).day, 3)
+        compare(host.calendar.get(row).from, 720)
+    }
+
+    function test_escape_puts_a_drag_back() {
+        const host = make("fillWorkWeek")
+        grid(host)
+        const row = rowOf(host, "Focus time", 4)
+        const old = boxOf(host, eventOf(host, "Focus time", 4))
+        mousePress(host, old.x + 20, old.y + 12)
+        mouseMove(host, old.x + 20, old.y + 40)
+        mouseMove(host, old.x + 20, old.y + 60)
+        verify(host.calendar.dragging)
+        keyClick(Qt.Key_Escape)
+        verify(!host.calendar.dragging)
+        verify(!part(host, "calendarDragLabel").visible)
+        mouseMove(host, old.x + 20, old.y + 100)
+        mouseRelease(host, old.x + 20, old.y + 100)
+        verify(!host.calendar.calls.includes("drop"))
+        compare(host.calendar.get(row).from, 540)
+    }
+
+    function test_the_lower_edge_changes_the_end() {
+        const host = make("fillWorkWeek")
+        const row = rowOf(host, "Workshop preparation", 2)
+        const old = boxOf(host, eventOf(host, "Workshop preparation", 2))
+        mousePress(host, old.x + 40, old.y + old.height - 2)
+        mouseMove(host, old.x + 40, old.y + old.height + 12)
+        keyPress(Qt.Key_Shift)
+        mouseMove(host, old.x + 40, old.y + old.height + 22, -1, Qt.LeftButton, Qt.ShiftModifier)
+        keyRelease(Qt.Key_Shift)
+        mouseRelease(host, old.x + 40, old.y + old.height + 22)
+        verify(host.calendar.calls.some(call => call.startsWith("grab " + row) && call.endsWith("true")))
+        verify(host.calendar.calls.some(call => call.startsWith("dragTo") && call.endsWith("true")))
+        compare(host.calendar.get(row).from, 840)
+        verify(host.calendar.get(row).until > 930)
+    }
+
+    function test_what_cannot_move_stays() {
+        const host = make("fillWorkWeek")
+        const row = rowOf(host, "Focus time", 4)
+        host.calendar.setProperty(row, "movable", "")
+        const old = boxOf(host, eventOf(host, "Focus time", 4))
+        mousePress(host, old.x + 20, old.y + 12)
+        mouseMove(host, old.x + 20, old.y + 40)
+        mouseMove(host, old.x + 20, old.y + 60)
+        verify(!host.calendar.dragging)
+        mouseRelease(host, old.x + 20, old.y + 60)
+        verify(!host.calendar.calls.includes("drop"))
+    }
+
+    function test_a_calendar_takes_an_event_data(): var {
+        return [{ tag: "takes it", row: 2, call: "dropOnCalendar Team events", words: "Move to Team events" },
+                { tag: "can only be read", row: 4, call: "putBack", words: "" }, { tag: "an account", row: 0, call: "putBack", words: "" }]
+    }
+    function test_a_calendar_takes_an_event(data: var) {
+        const host = whole("fillWorkWeek")
+        const old = boxOf(host, eventOf(host, "Focus time", 4))
+        const to = boxOf(host, part(part(host.pane, "calendarRow" + data.row), "calendarRowBody"))
+        mousePress(host, old.x + 20, old.y + 12)
+        mouseMove(host, old.x + 20, old.y + 40)
+        mouseMove(host, to.x + 60, to.y + 10)
+        compare(part(host, "dragOnto").visible, data.words.length > 0)
+        compare(host.pane.dropRow, data.words.length > 0 ? data.row : -1)
+        if (data.words.length > 0)
+            compare(part(host, "dragOnto").text, data.words)
+        mouseRelease(host, to.x + 60, to.y + 10)
+        compare(last(host), data.call)
+        compare(host.pane.dropRow, -1)
+    }
+
+    function test_what_is_held_is_never_left_behind() {
+        for (const fill of ["fillWorkWeek", "fillMonth"]) {
+            const host = make(fill)
+            const view = host.screen.view
+            view.forceActiveFocus(Qt.TabFocusReason)
+            const hold = () => {
+                host.calendar.choose(0)
+                keyClick(Qt.Key_Right, Qt.ControlModifier | Qt.ShiftModifier)
+                verify(host.calendar.dragging)
+                host.calendar.calls = []
+            }
+            // Tab waits like every other key, and the keys that end it still do.
+            hold()
+            keyClick(Qt.Key_Tab)
+            keyClick(Qt.Key_Backtab, Qt.ShiftModifier)
+            verify(view.activeFocus && host.calendar.dragging)
+            keyClick(Qt.Key_Escape)
+            verify(!host.calendar.dragging)
+            compare(host.calendar.calls, ["putBack"])
+            hold()
+            keyClick(Qt.Key_Tab)
+            keyClick(Qt.Key_Return)
+            compare(host.calendar.calls, ["drop"])
+            // The keyboard goes elsewhere in another way: it goes back.
+            hold()
+            part(host, "calendarToday").forceActiveFocus(Qt.OtherFocusReason)
+            verify(!host.calendar.dragging)
+            compare(host.calendar.calls, ["putBack"])
+            // With nothing held, Tab goes on.
+            view.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Tab)
+            verify(!view.activeFocus)
+        }
+    }
+
+    function test_the_keys_for_something_new() {
+        const host = make("fillWorkWeek")
+        grid(host).forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_N, Qt.ControlModifier)
+        keyClick(Qt.Key_Q, Qt.ControlModifier | Qt.ShiftModifier)
+        compare(host.asked, ["new", "new meeting"])
+    }
+
+    function test_the_keys_move_an_event() {
+        const host = make("fillWorkWeek")
+        grid(host)
+        const row = rowOf(host, "Focus time", 4)
+        host.calendar.choose(row)
+        host.calendar.calls = []
+        for (const key of [Qt.Key_Down, Qt.Key_Up, Qt.Key_Left, Qt.Key_Right, Qt.Key_Left])
+            keyClick(key, Qt.ControlModifier | Qt.ShiftModifier)
+        keyClick(Qt.Key_Down, Qt.ShiftModifier)
+        // The rest waits while something is held.
+        for (const key of [Qt.Key_Delete, Qt.Key_F2, Qt.Key_A, Qt.Key_Down])
+            keyClick(key)
+        compare(host.calendar.calls, ["nudge later", "nudge earlier", "nudge day-before", "nudge day-after", "nudge day-before", "stretch 1"])
+        keyClick(Qt.Key_Return)
+        compare(last(host), "drop")
+        compare(host.calendar.get(row).day, 3)
+        keyClick(Qt.Key_Down, Qt.ControlModifier | Qt.ShiftModifier)
+        keyClick(Qt.Key_Escape)
+        compare(last(host), "putBack")
+        compare(host.calendar.get(row).from, 540)
+    }
+
+    function test_a_month_keeps_the_time_of_a_drag() {
+        const host = make("fillMonth")
+        let row = 0
+        while (host.calendar.get(row).title !== "Climbing")
+            ++row
+        const old = boxOf(host, part(host, "calendarEvent" + row))
+        const time = host.calendar.get(row).timeText
+        mousePress(host, old.x + 20, old.y + 8)
+        mouseMove(host, old.x + 20, old.y + 26)
+        mouseMove(host, old.x + 20 + host.width / 7, old.y + 8)
+        compare(part(host, "dragTime").text, "")
+        verify(!part(host, "dragDay").text.endsWith(","))
+        mouseRelease(host, old.x + 20 + host.width / 7, old.y + 8)
+        compare(last(host), "drop")
+        compare(host.calendar.get(row).timeText, time)
+    }
+
+    function test_the_keyboard_stays_when_an_event_goes() {
+        for (const fill of ["fillWorkWeek", "fillMonth"]) {
+            const host = make(fill)
+            const view = grid(host)
+            host.calendar.remove(host.calendar.count - 1)
+            host.calendar.remove(3)
+            wait(0)
+            verify(view.activeFocus, fill)
+        }
+    }
+
+    // --- F2, Delete, the menus ---
+
+    function test_a_title_is_typed_in_place() {
+        const host = make("fillWorkWeek")
+        const view = grid(host)
+        const row = rowOf(host, "Hiring: next steps", 1)
+        host.calendar.choose(row)
+        keyClick(Qt.Key_F2)
+        const input = part(host, "renameInput")
+        tryCompare(input, "activeFocus", true)
+        compare(input.selectedText, "Hiring: next steps")
+        keyClick(Qt.Key_Delete)
+        keyClick(Qt.Key_Return)
+        compare(part(host, "renameProblemText").text, "Give the event a title.")
+        verify(input.activeFocus)
+        for (const key of "Hiring")
+            keyClick(key)
+        keyClick(Qt.Key_Return)
+        compare(host.calendar.get(row).title, "Hiring")
+        tryCompare(view, "activeFocus", true)
+        keyClick(Qt.Key_F2)
+        tryVerify(() => findChild(host, "renameInput")?.activeFocus)
+        keyClick(Qt.Key_X)
+        keyClick(Qt.Key_Escape)
+        compare(last(host), "cancelTitle")
+        compare(host.calendar.get(row).title, "Hiring")
+        tryCompare(view, "activeFocus", true)
+        verify(!host.calendar.calls.some(call => call.startsWith("deleteChosen") || call.startsWith("typeTitle")))
+    }
+
+    function test_delete_and_the_menu_belong_to_the_chosen_event() {
+        const host = make("fillWorkWeek")
+        const view = grid(host)
+        const row = rowOf(host, "Focus time", 4)
+        host.calendar.choose(row)
+        keyClick(Qt.Key_Delete)
+        compare(last(host), "deleteChosen")
+        const menu = part(host, "calendarEventMenu")
+        for (const [key, modifier] of [[Qt.Key_F10, Qt.ShiftModifier], [Qt.Key_Menu, Qt.NoModifier]]) {
+            keyClick(key, modifier)
+            tryCompare(menu, "opened", true)
+            compare(last(host), "openMenu " + row)
+            keyClick(Qt.Key_Escape)
+            tryCompare(menu, "visible", false)
+            tryCompare(view, "activeFocus", true)
+        }
+        mouseClick(eventOf(host, "Q1 planning", 3), 20, 10, Qt.RightButton)
+        tryCompare(menu, "opened", true)
+        compare(last(host), "openMenu " + rowOf(host, "Q1 planning", 3))
+        mouseClick(part(menu, "menu-rename"))
+        tryCompare(menu, "visible", false)
+        compare(last(host), "runMenu rename")
+        host.calendar.chooseFree(2, 780, 810)
+        keyClick(Qt.Key_F10, Qt.ShiftModifier)
+        tryCompare(menu, "opened", true)
+        compare(last(host), "openMenu -1")
+        verify(findChild(menu, "menu-new"))
+        keyClick(Qt.Key_Escape)
+        tryCompare(menu, "visible", false)
+        // Without an event there is nothing to delete.
+        host.calendar.calls = []
+        keyClick(Qt.Key_Delete)
+        keyClick(Qt.Key_F2)
+        compare(host.calendar.calls, [])
+    }
+
+    // --- The agenda beside its event ---
+
+    // As the calendar's fifth view has it: every event with its calendar's sign.
+    function sign(agenda: var) {
+        for (let row = 0; row < agenda.count; ++row) {
+            if (!["event", "all-day"].includes(agenda.get(row).kind))
+                continue
+            const own = agenda.get(row).title.startsWith("One to one")
+            agenda.setProperty(row, "shape", own ? "hexagon" : "square")
+            agenda.setProperty(row, "colour", own ? "orange" : "blue")
+        }
+    }
+    function agenda(narrow: bool): var {
+        const host = make("fillWorkWeek", { width: narrow ? 500 : 990, height: 740 })
+        host.screen.narrow = narrow
+        host.agenda.fill()
+        sign(host.agenda)
+        host.calendar.view = "agenda"
+        host.details.show("standUp", true)
+        host.agenda.selectRow(4)
+        waitForRendering(host)
+        return host
+    }
+
+    function test_the_agenda_has_the_signs_of_its_calendars() {
+        const host = agenda(false)
+        const list = part(host, "agendaEvent").parent
+        const bars = [], marks = []
+        const walk = (item) => {
+            if (item.objectName === "agendaBarEdge" && item.visible)
+                bars.push(item)
+            if (item.objectName === "agendaSign" && item.visible)
+                marks.push(item)
+            for (const child of item.children)
+                walk(child)
+        }
+        walk(list)
+        verify(bars.length > 0)
+        verify(marks.length > bars.length)
+    }
+
+    function test_the_event_stands_beside_the_agenda() {
+        const host = agenda(false)
+        const event = part(host, "agendaEvent")
+        verify(event.visible)
+        verify(!part(event, "eventBack").visible)
+        compare(part(event, "eventPageTitle").text, host.details.title)
+        verify(event.x >= Theme.listPaneWidth)
+        host.screen.focusBody(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => event.activeFocus)
+    }
+
+    function test_the_event_takes_the_narrow_agenda_s_place() {
+        const host = agenda(true)
+        const event = part(host, "agendaEvent")
+        verify(!event.visible)
+        host.screen.focusBody(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => event.visible && event.activeFocus)
+        mouseClick(part(event, "eventBack"))
+        tryCompare(event, "visible", false)
+        host.screen.focusBody(Qt.TabFocusReason)
+        verify(host.screen.body.visible)
+    }
+
+    // --- A contrast theme of Windows ---
+
+    // Without their colours events are told apart by their shape, and what they mean by their frame.
+    function test_a_contrast_theme_has_only_the_system_s_colours() {
+        Session.contrastTheme = true
+        const host = make("fillWorkWeek")
+        const own = [Session.contrastWindow, Session.contrastWindowText, Session.contrastHighlight, Session.contrastHighlightText]
+        const isOwn = (colour) => colour.a === 0 || own.some(one => Qt.colorEqual(one, colour))
+        const form = (event) => {
+            const ground = part(event, "eventGround")
+            return [ground.border.width, findChild(event, "eventStripes") !== null, findChild(event, "eventDashes") !== null,
+                    part(event, "eventTitle").font.strikeout, part(event, "eventMark").glyph].join()
+        }
+        const forms = {}
+        for (let row = 0; row < host.calendar.count; ++row) {
+            const item = host.calendar.get(row)
+            if (item.piece !== "block")
+                continue
+            const event = eventOf(host, item.title, item.day)
+            const ground = part(event, "eventGround")
+            verify(isOwn(ground.color) && isOwn(ground.border.color), item.title)
+            verify(isOwn(part(event, "eventTitle").color) && isOwn(part(event, "eventMark").color), item.title)
+            const kind = item.meaning === "elsewhere" ? "free" : item.meaning === "away" ? "busy" : item.meaning
+            const key = kind + " " + item.shape
+            verify(forms[key] === undefined || forms[key] === form(event), key)
+            forms[key] = form(event)
+        }
+        verify(Object.keys(forms).length > 3)
+        compare(new Set(Object.values(forms)).size, Object.keys(forms).length)
+        // The chosen one is Highlight, and all on it HighlightText.
+        const row = rowOf(host, "Focus time", 4)
+        host.calendar.choose(row)
+        const event = eventOf(host, "Focus time", 4)
+        verify(Qt.colorEqual(part(event, "eventGround").color, Session.contrastHighlight))
+        for (const name of ["eventTitle", "eventMark", "eventBar"])
+            verify(Qt.colorEqual(part(event, name).color, Session.contrastHighlightText), name)
+    }
+
+    // --- What a new event and a question open at ---
+
+    function test_a_new_event_has_a_panel() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const view = grid(host)
+        const row = rowOf(host, "Focus time", 4)
+        host.calendar.quickRequested(row)
+        const panel = part(host, "calendarQuick")
+        tryCompare(panel, "opened", true)
+        const place = boxOf(host, eventOf(host, "Focus time", 4))
+        verify(panel.x + panel.width <= place.x)
+        const title = part(panel, "quickTitle")
+        verify(title.activeFocus)
+        for (const key of "Lunch with Sam fri 12:30-13:15")
+            keyClick(key)
+        compare(part(panel, "quickWhen").text, "Friday 18 December, 12:30–13:15")
+        verify(part(panel, "quickRead").visible)
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        // Saved, not thrown away.
+        compare(host.quick.calls, ["save Lunch with Sam fri 12:30-13:15"])
+        tryCompare(view, "activeFocus", true)
+    }
+
+    function test_a_new_event_can_be_left_or_goes_on() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        grid(host)
+        const panel = part(host, "calendarQuick")
+        host.calendar.quickRequested(rowOf(host, "Focus time", 4))
+        tryCompare(panel, "opened", true)
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+        compare(host.quick.calls, ["close"])
+        host.quick.calls = []
+        host.calendar.quickRequested(rowOf(host, "Focus time", 4))
+        tryCompare(panel, "opened", true)
+        keyClick(Qt.Key_Q, Qt.ControlModifier | Qt.ShiftModifier)
+        tryCompare(panel, "visible", false)
+        compare(host.quick.calls, ["moreOptions"])
+        host.quick.calls = []
+        host.quick.canSave = false
+        host.calendar.quickRequested(rowOf(host, "Focus time", 4))
+        tryCompare(panel, "opened", true)
+        verify(!part(panel, "quickSave").enabled)
+        keyClick(Qt.Key_Tab)
+        compare(part(panel, "quickCalendar").activeFocus, true)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => part(panel, "menu-1").visible)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(part(panel, "quickCalendar"), "text", "Personal · Calendar")
+        compare(part(panel, "quickCalendar").Accessible.name, "Calendar: Personal · Calendar")
+    }
+
+    function test_which_ones_is_asked_at_the_event() {
+        const host = make("fillWorkWeek")
+        const view = grid(host)
+        host.question.row = rowOf(host, "Design review", 1)
+        host.question.show("moved")
+        const menu = part(host, "calendarWhich")
+        tryCompare(menu, "opened", true)
+        compare(menu.parent, eventOf(host, "Design review", 1).parent)
+        compare(menu.width, Theme.seriesMenuDragWidth)
+        compare(part(menu, "menu-one").Accessible.name, "Only this one, Wednesday 16 December")
+        verify(part(menu, "menu-one").activeFocus)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(menu, "visible", false)
+        compare(host.question.calls, ["choose later"])
+        tryCompare(view, "activeFocus", true)
+        host.question.calls = []
+        host.question.show("which")
+        tryCompare(menu, "opened", true)
+        compare(menu.width, Theme.seriesMenuWidth)
+        keyClick(Qt.Key_Escape)
+        tryCompare(menu, "visible", false)
+        compare(host.question.calls, ["back"])
+    }
+
+    // §3.30, Search: the results stand in the agenda's list, over any view.
+    function results(host: var): var {
+        host.search.find()
+        const list = part(host, "calendarSearch")
+        tryCompare(list, "visible", true)
+        waitForRendering(host)
+        host.search.calls = []
+        return list
+    }
+
+    function test_the_results_of_a_search() {
+        const host = make("fillWorkWeek")
+        const list = results(host)
+        verify(!grid(host).visible)
+        compare(part(list, "calendarResultsTitle").text, "Results for “planning”")
+        compare(part(list, "calendarResultsCount").text, "4")
+        compare(list.width, part(host, "agendaLine").x)
+        const rows = part(list, "calendarResults")
+        const coming = part(rows, "agendaRow0")
+        compare(coming.kind, "part")
+        compare(coming.Accessible.role, Accessible.Heading)
+        compare(coming.Accessible.name, "Coming up")
+        const found = part(part(rows, "agendaRow2"), "agendaFound")
+        verify(found.visible)
+        compare(found.marks, "0+8")
+        verify(!part(part(rows, "agendaRow2"), "agendaTitle").visible)
+        compare(part(rows, "agendaFoot").text, "Searched one year back and ahead, in every calendar that is on.")
+        host.search.close()
+        tryCompare(list, "visible", false)
+        verify(grid(host).visible)
+    }
+
+    function test_the_keys_in_the_results() {
+        const host = make("fillWorkWeek")
+        const list = results(host)
+        host.screen.focusBody(Qt.TabFocusReason)
+        const control = part(list, "agendaControl")
+        tryCompare(control, "activeFocus", true)
+        keyClick(Qt.Key_Down)
+        compare(host.search.currentRow, 2)
+        // Headings of a part and of a day are passed over.
+        keyClick(Qt.Key_Down)
+        compare(host.search.currentRow, 4)
+        keyClick(Qt.Key_End)
+        compare(host.search.currentRow, 8)
+        keyClick(Qt.Key_Home)
+        compare(host.asked, [])
+        keyClick(Qt.Key_Up)
+        compare(host.asked, ["box"])
+        compare(host.search.currentRow, 2)
+        keyClick(Qt.Key_Escape)
+        verify(host.search.calls.includes("close"))
+        tryCompare(grid(host), "activeFocus", true)
+    }
+
+    function test_the_filters_of_the_results() {
+        const host = make("fillWorkWeek")
+        const list = results(host)
+        const chip = part(list, "filter-calendar")
+        const menu = part(list, "filterMenu")
+        chip.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(menu, "opened", true)
+        compare(host.search.calls, ["openFilter calendar"])
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(menu, "visible", false)
+        compare(host.search.calls, ["openFilter calendar", "chooseFilter calendar 1"])
+        compare(chip.text, "Team events")
+        verify(chip.active)
+        keyClick(Qt.Key_Right)
+        verify(part(list, "filter-date").activeFocus)
+        mouseClick(chip)
+        compare(host.search.filtersSet, [])
+        host.search.choices.calendar[0] = []
+        mouseClick(chip)
+        tryCompare(menu, "opened", true)
+        compare(part(menu.contentItem, "filterNothing").text, "No calendar in these results")
+        menu.close()
+        tryCompare(menu, "visible", false)
+    }
+
+    function test_nothing_found() {
+        const host = make("fillWorkWeek")
+        host.search.findNothing()
+        const list = part(host, "calendarSearch")
+        tryCompare(list, "visible", true)
+        verify(!part(list, "calendarResultsCount").visible || part(list, "calendarResultsCount").text === "")
+        host.screen.focusBody(Qt.TabFocusReason)
+        keyClick(Qt.Key_Escape)
+        tryCompare(grid(host), "visible", true)
+    }
+
+    function test_the_results_in_a_narrow_window() {
+        const host = make("fillWorkWeek", { width: 500, height: 740 })
+        const list = results(host)
+        compare(list.width, 500)
+        host.screen.focusBody(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        host.details.show("standUp", true)
+        keyClick(Qt.Key_Return)
+        tryCompare(list, "visible", false)
+        verify(host.screen.agendaOpen)
+        // Another search begins with its list.
+        host.search.close()
+        host.search.find()
+        tryCompare(list, "visible", true)
+    }
+}

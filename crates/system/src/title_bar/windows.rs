@@ -5,7 +5,8 @@
 // It packs small numbers into wide ones, and takes them out as here.
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -45,6 +46,14 @@ struct Dressed {
     told: Told,
 }
 
+thread_local! {
+    /// The windows of this thread that have our procedure, by their handle, and what it was given.
+    ///
+    /// Windows can say the same (`GetWindowSubclass`), but the common controls that a program without a manifest for their version 6 gets
+    /// have that call without its name, and a program that asks for the name does not start.
+    static DRESSED: RefCell<HashMap<isize, *mut Dressed>> = RefCell::default();
+}
+
 fn handle(window: isize) -> HWND {
     HWND(window as *mut _)
 }
@@ -76,6 +85,7 @@ fn add(window: HWND, told: Told) -> io::Result<()> {
         drop(unsafe { Box::from_raw(dressed) });
         return Err(io::Error::last_os_error());
     }
+    DRESSED.with_borrow_mut(|all| all.insert(window.0 as isize, dressed));
     Ok(())
 }
 
@@ -189,7 +199,7 @@ pub fn show_menu(window: isize) {
 
 /// Takes the procedure away, and what it was given.
 fn remove(window: HWND) {
-    if let Some(dressed) = of(window) {
+    if let Some(dressed) = DRESSED.with_borrow_mut(|all| all.remove(&(window.0 as isize))) {
         // SAFETY: it is ours, on the window's thread; after this nobody has what it was given.
         unsafe {
             let _ = RemoveWindowSubclass(window, Some(procedure), OURS);
@@ -200,17 +210,7 @@ fn remove(window: HWND) {
 
 /// What our procedure of the window was given.
 fn of(window: HWND) -> Option<*mut Dressed> {
-    let mut given = 0;
-    // SAFETY: Windows answers nothing for a window that isn't one, or has no such procedure.
-    let found = unsafe {
-        windows::Win32::UI::Shell::GetWindowSubclass(
-            window,
-            Some(procedure),
-            OURS,
-            Some(&raw mut given),
-        )
-    };
-    found.as_bool().then_some(given as *mut Dressed)
+    DRESSED.with_borrow(|all| all.get(&(window.0 as isize)).copied())
 }
 
 /// The two halves of a point in a message, which may be left of or above the first screen.

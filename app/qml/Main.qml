@@ -29,8 +29,7 @@ OwnWindow {
     }
 
     firstSize: Qt.size(Theme.windowWidth, Theme.windowHeight)
-    minimumWidth: Theme.windowMinWidth
-    minimumHeight: Theme.windowMinHeight
+    leastSize: Qt.size(Theme.windowMinWidth, Theme.windowMinHeight)
     // Not when a link to an address started my-mail: only the writing window is wanted then.
     visible: window.notices.mainWindow
     title: Session.appName

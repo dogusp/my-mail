@@ -20,6 +20,8 @@ pub(super) struct Selector {
     pub(super) simple: bool,
     /// The same as names, classes and ids; `None` when there is more to it.
     pub(super) path: Option<sight::Path>,
+    /// The names, classes and ids of the element it is about: it matches no other elements, though perhaps not all of these.
+    pub(super) last: sight::Compound,
 }
 
 /// Reads a list of selectors and returns those that are kept. (A browser would drop the whole rule
@@ -48,6 +50,19 @@ struct Compound {
 impl Compound {
     fn is_empty(&self) -> bool {
         !self.root && !self.body && self.element.is_none() && self.rest.is_empty()
+    }
+
+    /// The names, classes and ids in it.
+    fn asks_for(&self) -> sight::Compound {
+        let element = if self.body || self.root {
+            Some(BODY_ELEMENT.to_owned())
+        } else {
+            self.element.clone().filter(|name| name != "*")
+        };
+        sight::Compound {
+            element,
+            ..self.names.clone()
+        }
     }
 
     fn write(&self, out: &mut String) {
@@ -97,12 +112,14 @@ fn selector(input: &mut Parser<'_>) -> Option<Selector> {
     }
     compounds.push((combinator, current));
     let path = path(&compounds);
+    let last = compounds.last().map(|(_, last)| last.asks_for())?;
     let simple = compounds.len() == 1;
     write(compounds).map(|css| Selector {
         simple: simple && !css.contains([':', '[']),
         css,
         interactive,
         path,
+        last,
     })
 }
 
@@ -117,15 +134,7 @@ fn path(compounds: &[(char, Compound)]) -> Option<sight::Path> {
                 '>' => true,
                 _ => return None,
             };
-            let element = if one.body || one.root {
-                Some(BODY_ELEMENT.to_owned())
-            } else {
-                one.element.clone().filter(|name| name != "*")
-            };
-            (!one.more).then(|| {
-                let names = one.names.clone();
-                (directly, sight::Compound { element, ..names })
-            })
+            (!one.more).then(|| (directly, one.asks_for()))
         })
         .collect()
 }

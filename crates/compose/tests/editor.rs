@@ -274,17 +274,62 @@ fn a_draft_from_outlook_looks_the_same_without_its_style_sheet() {
 
 #[test]
 fn what_the_style_sheet_costs_has_a_limit() {
-    let mut rules = String::new();
-    for n in 0..15_000 {
-        write!(rules, ".a .b{n} .c{{color:red}}.a.c.d{n}{{color:red}}").unwrap();
+    // How much is done is counted where it is done (`sheet`); here, what becomes of the text.
+    let (mut rules, mut names) = (String::new(), String::new());
+    for n in 0..1_500 {
+        write!(rules, ".b{n} .c{{color:red}}").unwrap();
+        write!(names, "b{n} ").unwrap();
     }
-    let html = format!(
-        "<style>{rules}.c{{display:none}}</style>{}<p class='c'>hidden</p>",
-        "<p class='a c x'>x</p>".repeat(30_000)
-    );
-    let start = std::time::Instant::now();
-    assert!(Fragment::from_mail(&html).fragment.is_empty());
-    assert!(start.elapsed().as_secs() < 60);
+    let page = |count: usize| {
+        format!(
+            "<style>.a .c.h{{display:none}}{rules}</style><i class='{names}'>names</i>\
+             <div class=a>{}<p class='c h'>hidden</p><p class=v>end</p></div>",
+            "<p class='c'>x</p>".repeat(count)
+        )
+    };
+    // Below the limit nothing is lost.
+    let whole = Fragment::from_mail(&page(100));
+    assert!(!whole.is_cut);
+    assert_eq!(whole.fragment.text().matches('x').count(), 100);
+    assert!(whole.fragment.text().ends_with("end") && !whole.fragment.text().contains("hidden"));
+    // Above it, it is said that something may be missing, and still nothing hidden is shown.
+    let long = page(20_000);
+    let mail = Fragment::from_mail(&long);
+    let draft = SavedBody::read(&long).written;
+    for read in [&mail, &draft] {
+        assert!(read.is_cut);
+        assert!(read.fragment.text().ends_with("end"));
+        assert!(!read.fragment.text().contains("hidden"));
+    }
+    // Pasted, it is cut as well, and then only the plain text of the clipboard is taken.
+    assert!(Fragment::from_paste(&long).is_cut);
+}
+
+/// They may be of two people.
+#[test]
+fn two_quotes_side_by_side_stay_two() {
+    let quotes = "<blockquote>one</blockquote><blockquote>two</blockquote>";
+    for html in [
+        quotes.to_owned(),
+        // What a test with random input found: read once they were two, read again one.
+        format!("<ul>{quotes}</ul>"),
+        format!("<ul><li>{quotes}</li></ul>"),
+        format!("<blockquote>{quotes}</blockquote>"),
+        format!("<table><tr><td>{quotes}</td></tr></table>"),
+    ] {
+        let around = html.matches("<blockquote>").count();
+        for fragment in [Fragment::from_mail(&html), Fragment::from_paste(&html)] {
+            let fragment = fragment.fragment;
+            assert_eq!(
+                fragment.html().matches("<blockquote").count(),
+                around,
+                "{html}"
+            );
+            assert_survives_sanitising(&fragment);
+            let body = Body::new(&fragment, None, None).html;
+            assert_eq!(SavedBody::read(&body).written.fragment, fragment);
+        }
+    }
 }
 
 #[test]

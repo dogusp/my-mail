@@ -8,7 +8,7 @@ use my_mail_model::{
     LinkLoss, LostChange, MoveLosses, OccurrenceKey, Online, Privacy, Reminder, Reminders,
     RepeatOn, Repeats, ShortMonths, ShowAs,
 };
-use my_mail_sanitize::{Limits, plain_text};
+use my_mail_sanitize::{Policy, sanitize};
 use serde::{Deserialize, Serialize};
 
 use super::error::Refusal;
@@ -56,7 +56,12 @@ impl Words<'_> {
                 if !is_only_text(html) {
                     self.lose(EventField::Description);
                 }
-                Description::Plain(plain_text(html, &Limits::default()))
+                // Guests get it as words: what is hidden in it must not become readable.
+                let words = sanitize(html, &Policy::default()).text_that_is_seen(usize::MAX);
+                if words.is_none() {
+                    self.lose(EventField::Description);
+                }
+                Description::Plain(words.unwrap_or_default())
             }
             said => said.clone(),
         }

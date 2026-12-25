@@ -15,7 +15,7 @@ use my_mail_seal::facts::{
 use my_mail_seal::pgp::{Cipher, Fingerprint, PublicKeys, Subkey};
 use my_mail_seal::protocol::{
     Answer, ContentWork, KeyWork, LeftOut, PGP_TICKET, PgpChange, PgpOwn, SMIME_TICKET, SmimeOwn,
-    Why, Work,
+    Where, Why, Work,
 };
 
 #[path = "../../../cms-envelope/tests/common/mod.rs"]
@@ -271,7 +271,14 @@ fn lie(number: u8) -> (Vec<Answer>, Vec<u8>) {
         b'd' => vec![opened(vec![signed(PgpState::Fits, None)])],
         b'e' => vec![opened(vec![good(); 33])],
         b'f' => vec![opened(vec![]), opened(vec![])],
-        b'g' => vec![Answer::Cannot(Why::Library)],
+        b'g' => (1..=500)
+            .map(|line| Answer::Stuck(Where::new(1, line)))
+            .chain([Answer::Cannot(Why::Library)])
+            .collect(),
+        b'G' => vec![
+            Answer::Stuck(Where::new(200, 9)),
+            Answer::Cannot(Why::Library),
+        ],
         b'K' => vec![Answer::Cannot(Why::Key)],
         b'h' | b'y' => vec![Answer::Made],
         b'i' => vec![Answer::Pgp(vec![good()])],

@@ -713,6 +713,21 @@ pub enum DraftKind {
     Forward,
 }
 
+/// Of which texts of a mail a part is missing, because they were too long to be read whole. It stays so when they are changed and
+/// saved: what is missing does not come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Missing {
+    /// What was written: the mail is a copy of a longer one.
+    pub text: bool,
+    /// The quote as the editor has it. As long as the user does not change it, the one that goes out has all that was read of the
+    /// original.
+    pub quote: bool,
+    /// The quote that goes out, or the plain text beside it: the original was longer than can be read, or the user changed what the
+    /// editor had of it.
+    pub sent_quote: bool,
+}
+
 /// The texts of a mail, for the editors: safe HTML, with pictures named by
 /// [`picture_name`](super::picture_name).
 #[derive(Clone, PartialEq, Eq)]
@@ -734,6 +749,8 @@ pub struct Content {
     pub quote_at: Option<Timestamp>,
     /// It is a copy of a draft that is too long to be written over.
     pub is_copy: bool,
+    /// Of which of them a part is missing.
+    pub missing: Missing,
 }
 
 /// A mail being written, without its texts.
@@ -910,6 +927,8 @@ pub enum SendBlocker {
     },
     /// The text is too long.
     TooLong,
+    /// my-mail has no way yet to send from this account.
+    NoWay,
     /// It cannot be written down on this computer, and nothing is sent that is not.
     NotKept(Problem),
     /// Another device sent this draft, which became known only after Send was pressed: nobody gets it twice unasked. What is written here is

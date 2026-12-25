@@ -860,6 +860,217 @@ fn debug_output_holds_nothing_personal() {
     }
 }
 
+/// An original whose rules are too much work, made so that a hidden part might be shown.
+fn slow_original() -> String {
+    let (mut rules, mut names) = (String::new(), String::new());
+    for n in 0..1_500 {
+        write!(rules, ".b{n} .c{{color:red}}").unwrap();
+        write!(names, "b{n} ").unwrap();
+    }
+    format!(
+        "<style>{rules}.a .h,.a .h p{{display:none}}.b1{{display:block}}</style><i class='{names}'>names</i><div class=a>{}\
+         <div class=h>hidden<p><img src='https://example.com/seen.png'><img src='cid:seen'>\
+         <img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAAC'></p></div><div class=v>end</div></div>",
+        "<p class=c>x</p>".repeat(20_000)
+    )
+}
+
+#[test]
+fn an_original_with_too_much_work_loses_what_may_be_hidden_and_says_so() {
+    let html = slow_original();
+    let mut quote = Quote::new(&original(OriginalBody::Html(&html)), AnswerKind::Reply);
+    assert!(quote.is_cut());
+    // Paragraphs are among what may be hidden, for a rule ends with their name; this is not one.
+    assert!(quote.html().contains("end") && quote.text().contains("end"));
+    assert!(!quote.html().contains("hidden") && !quote.text().contains("hidden"));
+    // Nobody would have seen these pictures, so they must not tell anybody who reads the answer.
+    assert_eq!(quote.pictures(), []);
+    assert_eq!(quote.take_embedded(), []);
+}
+
+/// Rules and an element that take more work than there may be, for elements that come after it.
+fn too_much() -> (String, String) {
+    let rule = format!("{}{{color:red}}", ".zz".repeat(2_000));
+    (rule, format!("<u class='{}'></u>", "zz ".repeat(14_000)))
+}
+
+/// What a reader finds of an original: the text of a reply, that of a pasted or opened message and that of the quote in the
+/// editor, and whether each says that something is missing.
+fn readings(html: &str) -> [(String, bool); 4] {
+    let quote = Quote::new(&original(OriginalBody::Html(html)), AnswerKind::Reply);
+    let editable = quote.to_fragment();
+    let mail = Fragment::from_mail(html);
+    let draft = SavedBody::read(html).written;
+    [
+        (quote.text().to_owned(), quote.is_cut()),
+        (
+            editable.fragment.text().to_owned(),
+            // What the quote has lost, the editor never had.
+            quote.is_cut() || editable.is_cut,
+        ),
+        (mail.fragment.text().to_owned(), mail.is_cut),
+        (draft.fragment.text().to_owned(), draft.is_cut),
+    ]
+}
+
+#[test]
+fn hidden_text_is_never_read_however_it_is_hidden() {
+    let (rule, element) = too_much();
+    for (css, body) in [
+        (
+            ".x{display:none}.x + .s{display:none}",
+            "<div class=x>x</div><div class=s>SECRET</div><i>seen</i>",
+        ),
+        (
+            "p.x{display:none}.s:last-child{display:none}",
+            "<i>seen</i><div><div class=s>SECRET</div></div>",
+        ),
+        (
+            ".x{display:none}div:nth-child(3){display:none}",
+            "<i>seen</i><section><b class=x>x</b><i>i</i><div>SECRET</div></section>",
+        ),
+        (
+            "@media all{.s{display:none}}",
+            "<div class=s>SECRET</div><i>seen</i>",
+        ),
+        (
+            "section>.s{display:none}",
+            "<section><div class=s>SECRET</div></section><i>seen</i>",
+        ),
+        ("", "<ul><li hidden>SECRET</li></ul><i>seen</i>"),
+        (
+            "",
+            "<table><tr hidden><td>SECRET</td></tr></table><i>seen</i>",
+        ),
+    ] {
+        let calm = format!("<style>{css}</style>{body}");
+        let slow = format!("<style>{css}{rule}</style>{element}{body}");
+        for (html, is_cut) in [(calm, false), (slow, true)] {
+            for (text, says_so) in readings(&html) {
+                assert!(text.contains("seen"), "{css} {body}");
+                assert!(!text.contains("SECRET"), "{css} {body}");
+                assert!(!is_cut || says_so || css.is_empty(), "{css} {body}");
+            }
+            let quote = Quote::new(&original(OriginalBody::Html(&html)), AnswerKind::Reply);
+            // For programs that do not read style sheets.
+            let before = quote.html().split("SECRET").next().unwrap();
+            assert!(
+                before.len() == quote.html().len() || before.contains("display:none"),
+                "{}",
+                quote.html()
+            );
+        }
+    }
+}
+
+#[test]
+fn what_is_taken_out_leaves_its_place() {
+    let (rule, element) = too_much();
+    let html = format!(
+        "<style>.x{{display:none}}{rule}</style>{element}<p class=x id=i title=t style='color:red'>\
+         <img src='https://example.com/a.png'>gone</p><p class=x></p><p>seen</p>"
+    );
+    let quote = Quote::new(&original(OriginalBody::Html(&html)), AnswerKind::Reply);
+    assert!(quote.is_cut());
+    assert!(
+        quote.html().contains(
+            "<p class=\"x\" id=\"i\" style=\"display:none\"> </p>\
+             <p class=\"x\" style=\"display:none\"></p><p>seen</p>"
+        ),
+        "{}",
+        quote.html().replace("zz ", "")
+    );
+    assert_eq!(quote.pictures(), []);
+}
+
+/// The answer may be read on a telephone, where the other of two blocks is shown.
+#[test]
+fn what_only_some_screens_hide_stays_in_the_html_of_an_answer() {
+    let html = "<style>.phone{display:none}@media (max-width:600px){.phone{display:block!important}\
+                .computer{display:none!important}}</style>\
+                <div class=phone>small</div><div class=computer>large</div>";
+    let quote = Quote::new(&original(OriginalBody::Html(html)), AnswerKind::Reply);
+    assert!(quote.text().contains("large") && !quote.text().contains("small"));
+    assert!(
+        quote
+            .html()
+            .contains("<div class=\"phone\" style=\"display:none\">small</div>")
+    );
+    assert!(quote.html().contains("<div class=\"computer\">large</div>"));
+    assert!(quote.css().contains(".phone{display:block !important}"));
+    assert!(!quote.is_cut());
+    // Written for telephones first: nothing is said of the one that only a computer hides.
+    let html = "<style>.computer{display:none}@media (min-width:600px){.computer{display:block!important}\
+                .phone{display:none!important}}</style>\
+                <div class=phone>small</div><div class=computer>large</div>";
+    let quote = Quote::new(&original(OriginalBody::Html(html)), AnswerKind::Reply);
+    assert!(quote.text().contains("large") && !quote.text().contains("small"));
+    assert!(quote.html().contains("<div class=\"phone\">small</div>"));
+    assert!(!quote.is_cut());
+}
+
+/// The ways the common builders of newsletters write for telephones and computers.
+#[test]
+fn ordinary_newsletters_lose_nothing() {
+    for (css, body, expected) in [
+        (
+            "@media only screen and (min-width:480px){.mj-column-per-50{width:50%!important}}\
+             @media only screen and (max-width:479px){table.mj-full-width-mobile{width:100%!important}\
+             td.mj-full-width-mobile{width:auto!important}}noinput.x{display:block!important}",
+            "<div class=mj-column-per-50><table class=mj-full-width-mobile><tr><td>seen</td></tr></table></div>",
+            "seen",
+        ),
+        (
+            "u + .body .full{width:100%!important}#MessageViewBody a{color:inherit}\
+             @media only screen and (max-width:600px){.mobile-hide{display:none!important}.stack{display:block!important}}\
+             .desktop-hide{display:none}@media (max-width:600px){.desktop-hide{display:table!important}}",
+            "<table class=mobile-hide><tr><td class=stack>seen</td><td class=stack>too</td></tr></table>\
+             <div class=desktop-hide>hidden</div>",
+            "seen too",
+        ),
+        (
+            ".show-for-small{display:none!important;font-size:0;max-height:0}\
+             @media only screen and (max-width:596px){.show-for-small{display:block!important;font-size:inherit!important}\
+             .hide-for-small{display:none!important}}@media (max-width:768px){td{padding:0}}",
+            "<p class='hide-for-small'>seen</p><p class='show-for-small'>hidden</p>",
+            "seen",
+        ),
+        (
+            "@media (max-device-width:1024px){.tablet{display:none}}@media (min-width:601px) and (max-width:1024px)\
+             {.tablet{display:none}}@media (-webkit-min-device-pixel-ratio:1.5){img{width:50%}}\
+             div[style*='margin: 16px 0;']{margin:0!important}td:first-child{padding-left:0}",
+            "<p class=tablet>seen</p>",
+            "seen",
+        ),
+    ] {
+        let html = format!("<style>{css}</style>{body}");
+        for (text, is_cut) in readings(&html) {
+            let words = text
+                .rsplit("wrote:")
+                .next()
+                .unwrap()
+                .replace(['>', '|'], " ");
+            let words = words.split_whitespace().collect::<Vec<_>>();
+            assert_eq!(words.join(" "), expected, "{html}");
+            assert!(!is_cut, "{html}");
+        }
+    }
+}
+
+#[test]
+fn a_quote_s_rules_take_nothing_from_what_the_user_wrote() {
+    let html = slow_original();
+    let quote = Quote::new(&original(OriginalBody::Html(&html)), AnswerKind::Reply);
+    let written = Fragment::from_mail(&"<p>mine</p>".repeat(20_000)).fragment;
+    let signature = Fragment::from_text("Me");
+    let body = Body::new(&written, Some(&signature), Some(&quote));
+    for saved in [SavedBody::read_own(&body.html), SavedBody::read(&body.html)] {
+        assert!(!saved.written.is_cut);
+        assert_eq!(saved.written.fragment, written);
+        assert_eq!(saved.signature.as_ref(), Some(&signature));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         failure_persistence: None,
@@ -881,4 +1092,195 @@ proptest! {
         prop_assert_eq!(saved.signature, signature);
         prop_assert_eq!(saved.quote, Some(quote));
     }
+}
+
+proptest! {
+    // Each takes the most work there may be, several times.
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Found by a reviewer: beyond the limit something was seen that was hidden, for its neighbour was gone.
+    #[test]
+    fn too_much_work_never_shows_more(
+        rules in "((p|b|div|\\.a|\\.b)?(\\.a|\\.b|:first-child|:last-child|:nth-child\\(2n\\)|:not\\(\\.a\\)|:empty)( |>|\\+|~))?\
+                  (p|b|div|\\.a|\\.b)(\\{display:none\\}|\\{display:block\\}|\\{display:none!important\\}|\\{visibility:hidden\\})",
+        more in "(p|\\.b|div)(>|\\+|~| )(b|\\.a)\\{display:(none|block)\\}",
+        before in 0..6_usize,
+        parts in prop::collection::vec("<(p|b|div)( class=(a|b))?( hidden)?>", 1..12),
+        ends in prop::collection::vec(any::<bool>(), 12),
+    ) {
+        let (rule, element) = too_much();
+        let mut body = String::new();
+        let mut open = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            if index == before {
+                body.push('@');
+            }
+            let name = part[1..].split([' ', '>']).next().unwrap().to_owned();
+            write!(body, "{part}m{index}m").unwrap();
+            if ends[index] {
+                write!(body, "</{name}>").unwrap();
+            } else {
+                open.push(name);
+            }
+        }
+        for name in open.iter().rev() {
+            write!(body, "</{name}>").unwrap();
+        }
+        let calm = format!("<style>{rules}{more}</style>{}", body.replace('@', "<u></u>"));
+        let slow = format!("<style>{rules}{more}{rule}</style>{}", body.replace('@', &element));
+        for ((calm_text, _), (slow_text, is_cut)) in readings(&calm).into_iter().zip(readings(&slow)) {
+            for index in 0..parts.len() {
+                let mark = format!("m{index}m");
+                let (was, is) = (calm_text.contains(&mark), slow_text.contains(&mark));
+                prop_assert!(was || !is, "{} is shown: {}", mark, calm);
+                prop_assert!(is || !was || is_cut, "{} is gone: {}", mark, calm);
+            }
+        }
+    }
+}
+
+/// The quote's text part, the quote in the editor, a mail made anew and a draft read back.
+fn words_of(html: &str) -> [String; 4] {
+    readings(html).map(|(text, _)| {
+        let words = text
+            .rsplit("wrote:")
+            .next()
+            .unwrap()
+            .replace(['>', '|'], " ");
+        words.split_whitespace().collect::<Vec<_>>().join(" ")
+    })
+}
+
+#[test]
+fn text_nobody_sees_does_not_go_out_as_plain_text() {
+    for style in [
+        "font-size:0",
+        "font-size:1px",
+        "color:#fff;background:#fff",
+        "color:#fff",
+        "max-height:0;overflow:hidden",
+    ] {
+        for html in [
+            format!("<p>Hello</p><div style='{style}'>hidden-word</div>"),
+            format!(
+                "<style>.x{{{style}}}</style><p>Hello</p><div class=x><b>hidden-word</b></div>"
+            ),
+        ] {
+            let quote = Quote::new(&original(OriginalBody::Html(&html)), AnswerKind::Reply);
+            let body = Body::new(&Fragment::from_text("Thanks"), None, Some(&quote));
+            assert!(!body.text.contains("hidden-word"), "{html}");
+            assert!(body.text.contains("Hello") && !quote.is_cut(), "{html}");
+            assert!(!quote.to_fragment().fragment.text().contains("hidden-word"));
+            // Saved and opened again.
+            let again = SavedBody::read(&body.html).quote.expect("a quote");
+            assert!(!again.text().contains("hidden-word"), "{html}");
+        }
+    }
+}
+
+#[test]
+fn text_somebody_sees_is_never_lost() {
+    for html in [
+        // Dark grounds, however they are said.
+        "<div style='background:#111;color:#fff'>seen</div>",
+        "<body bgcolor=#000000 text=#ffffff>seen",
+        "<table bgcolor=black><tr><td><font color=white>seen</font></td></tr></table>",
+        "<style>.d{background-color:#222}.d p{color:#fefefe}</style><div class=d><p>seen</p></div>",
+        "<div style='background-image:url(cid:a@b);color:#fff'>seen</div>",
+        // Dark mode's colours count only there, and those for it do not hide the others.
+        "<style>p{color:#111}@media (prefers-color-scheme:dark){p{color:#fff}}</style><p>seen</p>",
+        "<style>p{color:#fff}@media (min-width:600px){p{color:#111}}</style><p>seen</p>",
+        // A colour on a parent.
+        "<div style='color:#fff'><p style='color:#000'>seen</p></div>",
+        "<div style='background:#000'><p style='color:#fff'>seen</p></div>",
+        "<div style='background:#000;color:#fff'><p style='background:transparent'>seen</p></div>",
+        // Light grey on white.
+        "<p style='color:#ccc'>seen</p>",
+        "<p style='color:#eee'>seen</p>",
+        // Sizes that a child or another rule sets right.
+        "<div style='font-size:0'><span style='font-size:14px'>seen</span></div>",
+        "<style>p{max-height:0;overflow:hidden}p.o{max-height:none}</style><p class=o>seen</p>",
+        "<style>p{color:#fff}p:first-child{color:#000}</style><p>seen</p>",
+        "<div style='font-size:0'><font size=7>seen</font></div>",
+        "<div style='font-size:2px'><h1>seen</h1></div>",
+        // Grounds that are not those of the boxes around it.
+        "<table><col bgcolor=black><tr><td style='color:#fff'>seen</td></tr></table>",
+        "<table><tr><td style='box-shadow:inset 0 0 0 100px #000;color:#fff'>seen</td></tr></table>",
+        "<table><tr><td background='cid:a@b' style='color:#fff'>seen</td></tr></table>",
+    ] {
+        assert_eq!(words_of(html), ["seen"; 4], "{html}");
+    }
+}
+
+/// The words of a picture are read when the picture is seen, whatever size and colour a text beside it would have.
+#[test]
+fn a_picture_that_is_seen_keeps_its_words() {
+    let read = |html: &str| {
+        let quote = Quote::new(&original(OriginalBody::Html(html)), AnswerKind::Reply);
+        quote.text().contains("a-lamp")
+    };
+    for style in ["font-size:0", "color:#fff", "font-size:0;line-height:0"] {
+        let html = format!(
+            "<table><tr><td style='{style}'><img src=cid:a@b width=90 height=60 alt=a-lamp></td></tr></table>"
+        );
+        assert!(read(&html), "{html}");
+    }
+    assert!(!read(
+        "<div style='max-height:0;overflow:hidden'><img src=cid:a@b alt=a-lamp></div>"
+    ));
+}
+
+/// What a text says itself, and which is enough to see it whatever is around it.
+fn seen_whatever_is_around() -> impl Strategy<Value = String> {
+    let own = prop::sample::select(vec![
+        "<p style='font-size:16px;color:#000;background:#fff'>seen</p>",
+        "<p style='font-size:1rem;color:#fff;background:#123'>seen</p>",
+        "<div style='font:bold 20px/24px Arial;color:#222;background-color:#eee'>seen</div>",
+        "<table bgcolor=black><tr><td style='font-size:14px'><font color=white>seen</font></td></tr></table>",
+        "<table><col bgcolor=black><tr><td style='color:#fff;font-size:14px'>seen</td></tr></table>",
+        "<p style='color:#fff;background:#fff linear-gradient(#000,#000)'><font size=5>seen</font></p>",
+        "<p style='color:#fff;box-shadow:inset 0 0 0 200px #000'><font size='+2'>seen</font></p>",
+    ]);
+    let around = prop::sample::select(vec![
+        "<div style='font-size:0'>|</div>",
+        "<div style='font-size:1px;line-height:0'>|</div>",
+        "<div style='color:#fff'>|</div>",
+        "<div style='color:#000;background:#000'>|</div>",
+        "<div style='background:#fff;color:hsl(0 0% 100%)'>|</div>",
+        "<table bgcolor=white><tr><td style='font-size:0;color:#fff'>|</td></tr></table>",
+        "<div style='max-height:0;overflow:hidden'>x</div>|",
+        "<div style='display:none'>x</div>|",
+        "<style>.x{color:#fff;font-size:0}</style><div class=x>|</div>",
+        "<ul style='font-size:0'><li>|</li></ul>",
+        "<center>|</center>",
+        "<div style='max-height:900px;overflow:hidden'>|</div>",
+    ]);
+    (own, prop::collection::vec(around, 0..5)).prop_map(|(own, around)| {
+        around
+            .into_iter()
+            .fold(own.to_owned(), |html, around| around.replace('|', &html))
+    })
+}
+
+proptest! {
+    #[test]
+    fn text_that_says_itself_that_it_is_seen_always_stays(html in seen_whatever_is_around()) {
+        for (text, _) in readings(&html) {
+            prop_assert!(text.contains("seen"), "{html}");
+        }
+    }
+}
+
+/// Written on a dark ground in another program, the user's own words are white. They stay, and can be seen here.
+#[test]
+fn the_users_own_white_words_stay_in_a_draft_and_get_a_colour_that_is_seen() {
+    let html = "<p style='color:#fff'>my words</p>";
+    let written = SavedBody::read(html).written.fragment;
+    assert_eq!(written.text().trim(), "my words");
+    let body = Body::new(&written, None, None);
+    assert!(!body.html.contains("#ffffff") && body.text.contains("my words"));
 }

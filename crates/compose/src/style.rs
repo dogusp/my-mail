@@ -155,7 +155,8 @@ struct Declared<'a> {
 }
 
 impl<'a> Declarations<'a> {
-    /// Reads a `style` attribute or the block of a rule.
+    /// Reads a `style` attribute or the block of a rule. A `revert` of what hides an element takes back what is weaker in
+    /// the same block and is left out itself: what is said elsewhere counts then.
     pub(crate) fn parse(style: &'a str) -> Self {
         // Nothing that is read here depends on case.
         let lower = |text: &'a str| {
@@ -178,7 +179,30 @@ impl<'a> Declarations<'a> {
                 }
             })
             .collect();
-        Self(declarations).sorted()
+        let mut block = Self(declarations).sorted();
+        for name in ["display", "visibility"] {
+            let own = |declared: &Declared<'_>| declared.name == name;
+            let reverts = |declared: &Declared<'_>| {
+                own(declared) && matches!(&*declared.value, "revert" | "revert-layer")
+            };
+            if let Some(last) = block.0.iter().rposition(reverts) {
+                let mut at = 0..;
+                block
+                    .0
+                    .retain(|declared| at.next().is_some_and(|at| at > last) || !own(declared));
+            }
+        }
+        block
+    }
+
+    /// These with one that is stronger than all of them.
+    pub(crate) fn under(mut self, name: &'static str, value: &'static str) -> Self {
+        self.0.push(Declared {
+            name: name.into(),
+            value: value.into(),
+            is_important: true,
+        });
+        self
     }
 
     /// These over weaker ones from a style sheet (name, value, whether it is important), which
@@ -235,6 +259,12 @@ impl<'a> Declarations<'a> {
     /// Whether what it belongs to is not shown.
     pub(crate) fn is_hidden(&self) -> bool {
         self.get("display") == Some("none")
+    }
+
+    /// Whether text and pictures in it are not seen, though they have their room; `None` when it is as around it.
+    pub(crate) fn is_unseen(&self) -> Option<bool> {
+        let value = self.get("visibility")?;
+        (!matches!(value, "inherit" | "unset")).then_some(matches!(value, "hidden" | "collapse"))
     }
 
     /// Whether line breaks and spaces in the source are shown.
@@ -597,6 +627,22 @@ mod tests {
             (over.get("color"), over.get("width")),
             (Some("red"), Some("1px"))
         );
+    }
+
+    #[test]
+    fn a_revert_takes_back_what_is_weaker_in_its_block() {
+        for (css, is_hidden) in [
+            ("display:none;display:revert", false),
+            ("display:none;color:red;display:revert-layer", false),
+            ("display:revert!important;display:none", false),
+            ("display:none;display:revert;display:none", true),
+            ("display:none!important;display:revert", true),
+            ("display:none;visibility:revert", true),
+        ] {
+            assert_eq!(Declarations::parse(css).is_hidden(), is_hidden, "{css}");
+        }
+        let css = "visibility:hidden;visibility:revert";
+        assert_eq!(Declarations::parse(css).is_unseen(), None);
     }
 
     #[test]

@@ -337,6 +337,19 @@ fn the_rest() -> Vec<Row> {
 }
 
 #[test]
+fn what_nobody_sees_in_a_description_does_not_become_readable() {
+    let mut look = plain();
+    let text = "<p>Bring oars</p><p style='color:#fff'>hidden</p><p style='font-size:0'>hidden</p>\
+                <p style='color:#ccc'>and a hat</p>";
+    look.event.description = Some(Description::Html(text.to_owned()));
+    let (there, _) = copied(&look, false).unwrap();
+    let Some(Description::Plain(words)) = &there.draft.says.description else {
+        panic!("it has no formatting there");
+    };
+    assert_eq!(words, "Bring oars\nand a hat");
+}
+
+#[test]
 fn every_field_comes_along_or_is_named() {
     let (usual, losses) = copied(&plain(), true).unwrap();
     assert!(losses.is_empty());

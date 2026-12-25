@@ -86,6 +86,7 @@ pub(crate) mod open_messages;
 mod open_messages_view;
 pub(crate) mod outbox;
 mod outbox_view;
+mod part_missing;
 mod paste;
 pub(crate) mod picture_senders;
 mod picture_senders_view;

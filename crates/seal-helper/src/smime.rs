@@ -16,7 +16,7 @@ use my_mail_seal::protocol::{
     Answer, Certificates, LeftOut, Locked, SMIME_TICKET, SmimeOwn, SmimeReader, Unfit, Why,
 };
 
-use crate::Done;
+use crate::{Done, library};
 
 const _: () = assert!(SMIME_TICKET == Ticket::LENGTH);
 
@@ -284,6 +284,7 @@ fn unfit(why: cms::Unfit) -> Unfit {
     }
 }
 
+#[track_caller]
 fn why(error: &Error) -> Why {
     match *error {
         Error::Key => Why::Key,
@@ -294,6 +295,6 @@ fn why(error: &Error) -> Why {
         Error::Damaged => Why::Damaged,
         Error::NotMail => Why::NotMail,
         Error::TooLarge => Why::TooLarge,
-        _ => Why::Library,
+        _ => library(),
     }
 }

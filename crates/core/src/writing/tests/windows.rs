@@ -119,6 +119,7 @@ async fn an_answer_is_made_from_its_message() {
         (DraftKind::ReplyAll, "Priya Raman")
     );
     assert!(content.quote.contains("Shall we?"));
+    assert_eq!(content.missing, Missing::default());
     let state = bench.state(compose, |_| true).await;
     let labels = |list: &RecipientList| -> Vec<String> {
         list.entries()
@@ -160,6 +161,127 @@ async fn an_answer_is_made_from_its_message() {
         (sent[0].to.clone(), sent[0].cc.len()),
         (vec!["priya@example.com".into()], 0)
     );
+    bench.stop().await;
+}
+
+/// More lines than an editor can hold, with a word before and after them.
+fn too_many_lines() -> String {
+    format!("<pre>First{}Last</pre>", "\n".repeat(200_050))
+}
+
+#[tokio::test]
+async fn a_quote_too_long_for_the_editor_goes_out_whole_until_it_is_changed() {
+    let mut bench = Bench::new().await;
+    let message = bench.received("r", &too_many_lines(), &[], |_| {}).await;
+    let start = Start::Answer {
+        message,
+        kind: AnswerKind::Reply,
+    };
+    let (compose, content) = bench.open(start).await;
+    // The HTML goes out whole, but not the plain text beside it.
+    let missing = Missing {
+        quote: true,
+        sent_quote: true,
+        ..Missing::default()
+    };
+    assert_eq!(content.missing, missing);
+    assert!(content.quote.contains("First") && !content.quote.contains("Last"));
+    bench.write(compose, "Gladly");
+    bench.saved(compose).await;
+    let html = bench.graph.drafts().remove(0).html;
+    assert!(html.contains("First") && html.contains("Last"));
+    // Changed, it is what the editor had, and that a part is missing is known for good.
+    bench.send(WritingCommand::Edited { compose });
+    bench.send(WritingCommand::Content {
+        compose,
+        body: "<p>Gladly</p>".to_owned(),
+        signature: None,
+        quote: Some("<p>First, shorter</p>".to_owned()),
+    });
+    bench
+        .until("the shorter quote is saved", async || {
+            let html = bench.graph.drafts().remove(0).html;
+            html.contains("First, shorter") && !html.contains("Last")
+        })
+        .await;
+    bench.send(WritingCommand::Close {
+        compose,
+        lose: false,
+    });
+    let Closed::Kept {
+        draft: Some(draft), ..
+    } = bench.closed(compose).await
+    else {
+        panic!("it was written");
+    };
+    let (compose, content) = bench.open(Start::Draft(draft)).await;
+    assert!(content.quote.contains("First, shorter"));
+    assert_eq!(content.missing, missing);
+    // Without the quote nothing of it is missing.
+    bench.send(WritingCommand::Edited { compose });
+    bench.send(WritingCommand::Content {
+        compose,
+        body: "<p>Gladly</p>".to_owned(),
+        signature: None,
+        quote: Some(String::new()),
+    });
+    bench.send(WritingCommand::Close {
+        compose,
+        lose: false,
+    });
+    bench.closed(compose).await;
+    let (_, content) = bench.open(Start::Draft(draft)).await;
+    assert_eq!(
+        (content.quote.as_str(), content.missing),
+        ("", Missing::default())
+    );
+    bench.stop().await;
+}
+
+/// An original over the sanitiser's limits: nobody has the rest, the quote goes out without it.
+#[tokio::test]
+async fn an_original_that_cannot_be_read_whole_is_known_to_go_out_shortened() {
+    let mut bench = Bench::new().await;
+    let html = format!("<p>First</p>{}<p>Last</p>", "<p>o</p>".repeat(100_001));
+    let message = bench.received("r", &html, &[], |_| {}).await;
+    let start = Start::Answer {
+        message,
+        kind: AnswerKind::Reply,
+    };
+    let (_, content) = bench.open(start).await;
+    assert!(content.missing.quote && content.missing.sent_quote);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_copy_of_a_draft_that_is_too_long_says_so_for_good() {
+    let mut bench = Bench::new().await;
+    bench.graph.put("d", &too_many_lines(), true, &[]);
+    let message = bench.known("d", true, |message| message.draft = true).await;
+    let (compose, content) = bench.open(Start::Message(message)).await;
+    let missing = Missing {
+        text: true,
+        ..Missing::default()
+    };
+    assert_eq!((content.is_copy, content.missing), (true, missing));
+    bench.write(compose, "First, shorter");
+    bench.saved(compose).await;
+    bench.send(WritingCommand::Close {
+        compose,
+        lose: false,
+    });
+    let Closed::Kept {
+        draft: Some(draft), ..
+    } = bench.closed(compose).await
+    else {
+        panic!("it was written");
+    };
+    // The one on the server is as it was, beside the copy.
+    let drafts = bench.graph.drafts();
+    assert_eq!(drafts.len(), 2);
+    assert!(drafts.iter().any(|mail| mail.html == too_many_lines()));
+    let (_, content) = bench.open(Start::Draft(draft)).await;
+    assert_eq!((content.is_copy, content.missing), (false, missing));
     bench.stop().await;
 }
 

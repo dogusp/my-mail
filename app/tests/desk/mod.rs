@@ -901,11 +901,38 @@ impl Desk {
         self.app_with(&[])
     }
 
+    /// Starts it where the clock says between 12 and 13. Meetings a few minutes from now are all today there: near midnight one of them
+    /// would stand in two days.
+    pub(crate) fn app_at_noon(&self) -> App {
+        let millis = my_mail_core::Timestamp::now().unix_millis();
+        let ahead = 12 - millis.div_euclid(3_600_000).rem_euclid(24);
+        // The names of these zones say how far Greenwich is ahead of them.
+        let zone = format!("Etc/GMT{:+}", -ahead);
+        let child = self
+            .command()
+            .env("TZ", zone)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the application starts");
+        self.follow(child)
+    }
+
     /// Starts it with these arguments, as the desktop does to open a link.
     pub(crate) fn app_with(&self, arguments: &[&str]) -> App {
         let child = self
             .command()
             .args(arguments)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the application starts");
+        self.follow(child)
+    }
+
+    /// Starts it on a screen on which everything is drawn `scale` times as large.
+    pub(crate) fn app_scaled(&self, scale: &str) -> App {
+        let child = self
+            .command()
+            .env("QT_SCALE_FACTOR", scale)
             .stderr(Stdio::piped())
             .spawn()
             .expect("the application starts");
@@ -1173,6 +1200,13 @@ impl XKeys {
         }
         self.connection.get_input_focus().unwrap().reply().unwrap();
         std::thread::sleep(Duration::from_millis(150));
+    }
+
+    /// How large the window is, in the screen's pixels.
+    pub(crate) fn size(&self) -> (u16, u16) {
+        let size = self.connection.get_geometry(self.window).unwrap();
+        let size = size.reply().unwrap();
+        (size.width, size.height)
     }
 
     /// The pixels of the window's row `y`, as they show now.

@@ -39,6 +39,9 @@ pub(super) struct Draft {
     /// sent.
     #[serde(default = "all")]
     pub(super) touched: Parts,
+    /// The texts the user changed that began as one of which a part is missing.
+    #[serde(default)]
+    pub(super) missing: [bool; 2],
 }
 
 /// An earlier version did not write down what was changed.
@@ -60,7 +63,10 @@ impl Wish {
     fn is_same(&self, other: &Self, one_text: bool) -> bool {
         match (self, other) {
             (Self::Save(one), Self::Save(other)) => {
-                !form::differs(&one.form, &other.form, one_text)
+                // One that held a text back is not the one that sends it.
+                let texts = other.touched.texts.into_iter().zip(one.touched.texts);
+                texts.into_iter().all(|(wanted, sent)| sent || !wanted)
+                    && !form::differs(&one.form, &other.form, one_text)
             }
             (Self::TurnOff, Self::TurnOff) | (Self::Undo(_), Self::Undo(_)) => true,
             _ => false,
@@ -179,6 +185,10 @@ pub(super) struct Course {
     known: Option<(Known, Timestamp)>,
     /// The form of `known`; made once, for texts can be long.
     shown: Option<RepliesForm>,
+    /// The texts of `shown` of which a part is missing: the server has more than the editor can.
+    missing: [bool; 2],
+    /// The user was told that.
+    told_missing: [bool; 2],
     open: Vec<Open>,
     seen: Seen,
     // ----- What the user wants -----
@@ -203,6 +213,8 @@ impl Course {
             one_text,
             known: kept.known,
             shown: None,
+            missing: [false; 2],
+            told_missing: [false; 2],
             open: Vec::new(),
             seen: Seen::NotYet,
             last: None,
@@ -253,6 +265,7 @@ impl Course {
     pub(super) fn edit(&mut self, before: &RepliesForm, form: RepliesForm) {
         let one_text = self.one_text;
         let changed = form::difference(&form, before, one_text);
+        let missing = self.missing_after(before, &form, changed);
         let form = if let Some(now) = self.form() {
             let has_crossed = form::differs(before, now, one_text);
             let mut now = now.clone();
@@ -273,7 +286,11 @@ impl Course {
             touched = touched.and(differs.or(self.uncertain()));
         }
         let as_shown = touched == Parts::NONE;
-        self.draft = (!as_shown).then_some(Draft { form, touched });
+        self.draft = (!as_shown).then_some(Draft {
+            form,
+            touched,
+            missing,
+        });
         let is_over = match &self.last {
             Some(Last { stage, wish, .. }) => match stage {
                 Stage::Mistaken(_) => true,
@@ -295,6 +312,44 @@ impl Course {
         self.revision += 1;
     }
 
+    /// The texts of which a part is missing once `changed` of `before` is as in `form`.
+    fn missing_after(&self, before: &RepliesForm, form: &RepliesForm, changed: Parts) -> [bool; 2] {
+        let mut missing = self.missing();
+        // One text can be put in the place of the other.
+        if missing[0] && changed.texts[1] && form.everyone_else == before.organisation {
+            missing[1] = true;
+        }
+        missing
+    }
+
+    /// The texts on the page of which a part is missing.
+    fn missing(&self) -> [bool; 2] {
+        [0, 1].map(|which| match &self.draft {
+            Some(draft) if draft.touched.texts[which] => draft.missing[which],
+            _ => self.missing[which],
+        })
+    }
+
+    /// The user sees that a part of this text is missing: from now on what they make of it may take its place.
+    pub(super) fn missing_was_told(&mut self, everyone_else: bool) {
+        let which = usize::from(everyone_else);
+        self.told_missing[which] = self.missing()[which];
+    }
+
+    /// The texts that are not sent, though they could be: the server has more of them than was seen here, and the user did not
+    /// change them, or was not told.
+    fn held_back(&self, draft: &Draft) -> [bool; 2] {
+        let as_shown = match &self.shown {
+            Some(shown) if self.missing != [false; 2] => form::same_texts(&draft.form, shown),
+            _ => [false; 2],
+        };
+        let missing = self.missing();
+        [0, 1].map(|which| {
+            (self.missing[which] && as_shown[which])
+                || (missing[which] && !self.told_missing[which])
+        })
+    }
+
     pub(super) fn save(&mut self, here: &Here) -> Step {
         let Some(form) = self.form().cloned() else {
             return Step::default();
@@ -303,12 +358,23 @@ impl Course {
         let mut draft = Draft {
             form,
             touched: touched.unwrap_or(Parts::NONE),
+            missing: self.missing(),
+        };
+        let held_back = Parts {
+            texts: self.held_back(&draft),
+            ..Parts::NONE
         };
         if !self.is_certain() {
             // What is shown may not be what the server has: what may have been changed there goes along, and the text
             // is kept until the server has it.
-            draft.touched = draft.touched.or(self.uncertain());
-            self.draft = Some(draft.clone());
+            draft.touched = draft.touched.or(self.uncertain().without(held_back));
+            self.draft = (draft.touched != Parts::NONE).then(|| draft.clone());
+        }
+        let waits = draft.touched.and(held_back) != Parts::NONE;
+        draft.touched = draft.touched.without(held_back);
+        if draft.touched == Parts::NONE && waits {
+            // There is nothing else to save. What was written stays.
+            return Step::default();
         }
         if draft.touched == Parts::NONE {
             // Nothing was changed: this is what the button says.
@@ -383,7 +449,7 @@ impl Course {
         };
         let known = self.known.as_ref().map(|(known, _)| known);
         let (wanted, parts) = match &last.wish {
-            Wish::Save(Draft { form, touched }) => {
+            Wish::Save(Draft { form, touched, .. }) => {
                 self.outside_refused = false;
                 let saved = known.zip(self.shown.as_ref());
                 match form::read(form, *touched, saved, here.now, self.one_text) {
@@ -803,7 +869,9 @@ impl Course {
         let Some((known, _)) = &self.known else {
             return;
         };
-        let mut form = known.form(here.now, &here.zone, self.one_text);
+        let (mut form, missing) = known.shown(here.now, &here.zone, self.one_text);
+        self.missing = missing;
+        self.told_missing = [0, 1].map(|which| missing[which] && self.told_missing[which]);
         // A text that says the same stays as the editor has it, or it would load it again under the user's hands.
         if let Some(shown) = &self.shown {
             let same = Parts {
@@ -900,6 +968,7 @@ impl Course {
             },
             one_text: self.one_text,
             outside_refused: self.outside_refused,
+            missing: self.missing(),
         }
     }
 }
@@ -914,3 +983,7 @@ pub(super) fn unexpected(details: &str) -> Problem {
 #[cfg(test)]
 #[path = "course_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "missing_tests.rs"]
+mod missing_tests;

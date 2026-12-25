@@ -17,6 +17,8 @@ FocusScope {
     required property var search
     // Its shortcut, as the user reads it ("Ctrl E"); hidden while the field has the focus.
     property string keys
+    // What it searches: mail, the calendar or the contacts.
+    property string placeholder: "Search mail and people"
     // Where Tab goes from the × while the results are shown (§4.3), in place of what follows the box.
     property Item resultsStart: null
 
@@ -106,7 +108,7 @@ FocusScope {
         objectName: "searchBoxField"
         anchors.fill: parent
         focus: true
-        placeholderText: "Search mail and people"
+        placeholderText: box.placeholder
         keys: activeFocus ? "" : box.keys
         rightPadding: clear.visible ? clear.width + 2 * Theme.space6
                     : keys.length > 0 ? Theme.space48 + Theme.space8 : Theme.space10

@@ -32,6 +32,7 @@ QtObject {
     property int audience: 0
     property string unheardText
     property bool canCopyOther: true
+    property string textMissing
     property string saveText
     property bool canSave: false
     property bool canDiscard: false
@@ -52,6 +53,10 @@ QtObject {
 
     function record(call: string) {
         calls = calls.concat([call])
+    }
+
+    function pastedInPart() {
+        record("pastedInPart")
     }
 
     function show(what: string) {

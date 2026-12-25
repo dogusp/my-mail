@@ -1,6 +1,6 @@
 #!/bin/bash
-# Collects the source of what the .deb and the AppImage carry into one archive, which a release publishes beside
-# them: whoever ships Qt has to offer its source too (LGPL-3.0, section 4; GPL-3.0, section 6d).
+# Collects the source of what the .deb, the AppImage and the packages for Windows and macOS carry into one archive, which a release
+# publishes beside them (Qt is the same version in all of them): whoever ships Qt has to offer its source too (LGPL-3.0, section 4; GPL-3.0, section 6d).
 #
 #   packaging/collect-sources.sh <folder>
 #

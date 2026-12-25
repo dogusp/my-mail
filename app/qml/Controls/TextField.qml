@@ -13,6 +13,8 @@ FocusScope {
     id: field
 
     property string label
+    // For a screen reader, where what stands over it is no label of its own.
+    property string name: label
     property string placeholder
     property string problem
     property bool mono: false
@@ -140,7 +142,7 @@ FocusScope {
             }
 
             Accessible.role: Accessible.EditableText
-            Accessible.name: field.label
+            Accessible.name: field.name
             Accessible.description: field.problem
             Accessible.passwordEdit: field.secret
         }

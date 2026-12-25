@@ -25,6 +25,8 @@ fn handle(window: u64) -> isize {
 }
 
 pub(crate) fn dress(window: u64, own: bool, _told: Told) -> Dressed {
+    // Our header stands where it would be written.
+    title_bar::show_title(handle(window), !own);
     let end = if own {
         title_bar::buttons_end(handle(window))
     } else {

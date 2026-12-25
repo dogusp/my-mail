@@ -57,7 +57,8 @@ ListModel {
 
     function item(changes: var): var {
         const row = Object.assign({ kind: "event", title: "", start: "", end: "", place: "", online: false,
-                                    overlap: "", past: false, joinable: false, current: false, groupEnd: false },
+                                    overlap: "", past: false, joinable: false, current: false, groupEnd: false,
+                                    shape: "", colour: "", marks: "", placeMarks: "" },
                                   changes)
         row.spokenName = row.spokenName
             ?? [row.title, row.start && row.end ? row.start + " to " + row.end : row.start, row.place, row.overlap]

@@ -216,7 +216,9 @@ impl<'i> DeclarationParser<'i> for Declarations<'_> {
                     out, urls, size, ..
                 } = value;
                 self.style.size = size;
-                self.clipped |= matches!(&*name, "overflow" | "overflow-y");
+                // One that the browser refuses cuts nothing off.
+                self.clipped |= matches!(&*name, "overflow" | "overflow-y")
+                    && super::grammar::clips(super::frame::plain(&out));
                 self.keep(&name, out, urls);
                 return Ok(());
             }
@@ -251,7 +253,7 @@ fn is_see_through(input: &mut Parser<'_>) -> Option<bool> {
 
 /// Stands for a picture while a value is read: whether it is counted depends on whether the whole
 /// value is kept. No token is written with a control character.
-const PICTURE: char = '\0';
+pub(super) const PICTURE: char = '\0';
 
 impl AtRuleParser<'_> for Declarations<'_> {
     type Prelude = ();
@@ -889,6 +891,19 @@ mod tests {
             ("height:40px", "height:40px"),
             ("height:100%;height:auto", "height:100%;height:auto"),
             ("overflow:visible", ""),
+            ("height:0;overflow:auto", "height:0;overflow:auto"),
+            (
+                "height:0;overflow:clip !important",
+                "height:0;overflow:clip !important",
+            ),
+            (
+                "height:0;overflow:bogus",
+                "height:0;overflow:bogus;overflow:hidden",
+            ),
+            (
+                "height:0;overflow:hidden bogus",
+                "height:0;overflow:hidden bogus;overflow:hidden",
+            ),
         ] {
             assert_eq!(style(css), kept, "{css}");
         }

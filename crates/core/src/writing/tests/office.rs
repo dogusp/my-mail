@@ -795,6 +795,7 @@ impl<const IS_MIXED: bool> Office<IS_MIXED> {
         // The account the bench began with is at Microsoft, and nothing was asked of it yet.
         bench.stop().await;
         let account = office.add_account(&bench.store, 1).await;
+        office.store_folders(&bench.store, account, 1).await;
         let mailboxes = vec![(account, office.tokens(1))];
         bench.mailboxes.send_replace(mailboxes);
         bench.start();
@@ -1004,9 +1005,8 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
         second
     }
 
-    async fn folders(&self, bench: &Bench) {
-        self.store_folders(&bench.store, bench.account(), 1).await;
-    }
+    /// They are there from the beginning: Sent is looked into.
+    async fn folders(&self, _: &Bench) {}
 
     async fn known(
         &self,

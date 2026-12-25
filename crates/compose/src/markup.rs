@@ -87,6 +87,11 @@ impl Tree {
         }
     }
 
+    /// Every node, in document order.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter()
+    }
+
     pub(crate) fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id]
     }
@@ -123,6 +128,15 @@ impl Tree {
         match &mut self.nodes[id] {
             Node::Element(element) => Some(element),
             Node::Text(_) => None,
+        }
+    }
+
+    /// Adds text at the end of the element `id`. It comes after every other node.
+    pub(crate) fn append_text(&mut self, id: NodeId, text: &str) {
+        let text_id = self.nodes.len();
+        if let Node::Element(element) = &mut self.nodes[id] {
+            element.children.push(text_id);
+            self.nodes.push(Node::Text(text.to_owned()));
         }
     }
 

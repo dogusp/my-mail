@@ -19,17 +19,24 @@ TestCase {
         Rectangle {
             property alias next: next
             property alias card: card
+            property alias reminder: reminder
 
             width: 240
             height: 200
             color: Theme.window
 
             Core.NextMeeting { id: next }
+            Core.MeetingReminder {
+                id: reminder
+
+                next: next
+            }
             NextMeetingCard {
                 id: card
 
                 width: parent.width
                 nextMeeting: next
+                reminder: reminder
             }
         }
     }
@@ -118,5 +125,60 @@ TestCase {
         const headline = part(host, "nextMeetingHeadline")
         verify(headline.x + headline.width <= part(host, "nextMeetingToday").x)
         verify(part(host, "nextMeetingOverlap").truncated)
+    }
+
+    // §3.28: at its time the card is the reminder.
+    function test_the_reminder() {
+        const host = make("reminder")
+        const buttons = part(host, "reminderButtons")
+        verify(buttons.visible)
+        verify(!part(host, "nextMeetingJoin").visible)
+        compare(host.card.Accessible.name, "Reminder")
+        compare(part(host, "nextMeetingHeadline").text, "Starts in 15 min")
+        verify(buttons.mapToItem(host.card, 0, buttons.height).y <= host.card.height)
+        host.next.calls = []
+        part(host, "nextMeetingButton").forceActiveFocus(Qt.TabFocusReason)
+        const snooze = part(host, "reminderSnooze")
+        snooze.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        const menu = part(host, "snoozeMenu")
+        tryCompare(menu, "opened", true)
+        compare(menu.width, Theme.snoozeReminderWidth)
+        compare([0, 1, 2].map(at => part(menu.contentItem, "snooze" + at).text), ["5 minutes", "10 minutes", "When it starts"])
+        compare(part(menu.contentItem, "snooze2").note, "10:00")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(menu, "visible", false)
+        compare(host.reminder.calls, ["snooze 10"])
+        tryCompare(buttons, "visible", false)
+        verify(part(host, "nextMeetingJoin").visible)
+        // The keyboard is not left on a button that has gone.
+        tryCompare(part(host, "nextMeetingButton"), "activeFocus", true)
+    }
+
+    function test_the_reminder_of_a_meeting_in_a_room() {
+        const host = make("reminder-room")
+        verify(!part(host, "reminderJoin").visible)
+        const done = part(host, "reminderDone")
+        compare(done.Accessible.name, "Done")
+        mouseClick(done)
+        compare(host.reminder.calls, ["done"])
+    }
+
+    // As long as nothing can be done with a reminder, there are no buttons that do nothing.
+    function test_without_reminders_the_card_is_the_meeting_s() {
+        const host = make("reminder")
+        host.card.reminder = null
+        verify(!part(host, "reminderButtons").visible)
+        verify(part(host, "nextMeetingJoin").visible)
+        compare(part(host, "nextMeetingTitle").text, "Weekly stand-up")
+        compare(host.card.Accessible.name, "Next meeting")
+    }
+
+    function test_joining_from_the_reminder() {
+        const host = make("reminder")
+        host.next.calls = []
+        mouseClick(part(host, "reminderJoin"))
+        compare(host.next.calls, ["join"])
     }
 }

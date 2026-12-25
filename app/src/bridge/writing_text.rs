@@ -145,6 +145,9 @@ pub(crate) fn stop(
         SendBlocker::TooLong => Stop::Said(
             "The text is too long for a message. Shorten it, or attach it as a file.".to_owned(),
         ),
+        SendBlocker::NoWay => Stop::Said(
+            "my-mail can't send from this account yet. Choose another one under From.".to_owned(),
+        ),
         SendBlocker::NotKept(problem) => Stop::Said(format!(
             "my-mail couldn't put this message in the Outbox. {}",
             reason(problem.reason)
@@ -752,6 +755,12 @@ pub(crate) fn explained_at(
                 }
             }
         }
+        OutboxState::NotSentAgain { .. } if *keeps_copy => {
+            card.text = format!(
+                "The first one may have been sent. my-mail did not find it in Sent, where {place} keeps a copy, so it \
+                 was probably not sent. Sending again could still deliver it twice."
+            );
+        }
         OutboxState::Checking => {
             "Finding out if this was sent…".clone_into(&mut card.title);
             card.text = format!(
@@ -824,28 +833,9 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
             "It was deleted there while it waited here. Nobody has received it.",
             &[("again", "Send anyway"), ("edit", "Edit and send")],
         ),
-        OutboxState::Failed {
-            reason: FailureReason::FileDamaged,
-            files: names,
-        } => say(
+        OutboxState::Failed { reason, files } => say(
             "Couldn't send this message",
-            &format!(
-                "{}, so the message wasn't sent. Attach the {} again.",
-                damaged(names),
-                if names.len() > 1 { "files" } else { "file" }
-            ),
-            &[("edit", "Edit and send"), ("again", "Try again")],
-        ),
-        OutboxState::Failed {
-            reason,
-            files: names,
-        } => say(
-            "Couldn't send this message",
-            &format!(
-                "{} Nobody has received it yet.{}",
-                failed(*reason, names, account),
-                advice(*reason, names)
-            ),
+            &not_sent(*reason, files, account),
             &[("edit", "Edit and send"), ("again", "Try again")],
         ),
         OutboxState::SignIn => say(
@@ -897,19 +887,40 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
     }
 }
 
+/// Why nobody has it, and what helps.
+fn not_sent(reason: FailureReason, names: &[SafeFileName], account: &str) -> String {
+    if reason == FailureReason::FileDamaged {
+        return format!(
+            "{}, so the message wasn't sent. Attach the {} again.",
+            damaged(names),
+            if names.len() > 1 { "files" } else { "file" }
+        );
+    }
+    format!(
+        "{} Nobody has received it yet.{}",
+        failed(reason, names, account),
+        advice(reason, names)
+    )
+}
+
 /// It was refused when it was sent again, and the first one may have arrived.
 fn refused_again(reason: FailureReason) -> Explained {
-    let mut actions = vec![("sent", "It was sent, remove it")];
-    if reason != FailureReason::NotAsAgreed {
-        // Else what was sealed is damaged, and another one beside it could arrive twice.
-        actions.insert(0, ("again", "Send again"));
-    }
+    let again = if reason == FailureReason::NotAsAgreed {
+        // What was sealed is damaged. Only what was written can go, as another message.
+        ("edit", "Open as a draft")
+    } else {
+        ("again", "Send again")
+    };
     Explained {
         title: "Couldn't send it again".to_owned(),
         text: "The first one may have been sent. my-mail did not find it in Sent, but this server may not keep a copy."
             .to_owned(),
         progress: -1.0,
-        actions,
+        actions: vec![
+            ("look", "Look in Sent again"),
+            again,
+            ("sent", "It was sent, remove it"),
+        ],
         // Sending again could deliver it twice: no way stands out.
         has_primary: false,
     }

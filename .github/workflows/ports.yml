@@ -18,7 +18,16 @@ on:
         description: "all, or some of: windows-2025 macos-26 macos-15-intel"
         default: all
       parts:
-        description: "all, or some of: crates app helper installer packages (built, then installed)"
+        description: "all, or some of: crates app helper installer packages (built, then installed); random by name only"
+        default: all
+  # release.yml takes the packages for Windows and macOS from here (parts: packages).
+  workflow_call:
+    inputs:
+      systems:
+        type: string
+        default: all
+      parts:
+        type: string
         default: all
   push:
     branches: [main]
@@ -30,8 +39,8 @@ permissions:
   contents: read
 
 concurrency:
-  # One for some parts alone leaves the others running.
-  group: ports-${{ github.ref }}-${{ inputs.systems || 'all' }}-${{ inputs.parts || 'all' }}
+  # One for some parts alone leaves the others running, and so does one that release.yml calls.
+  group: ports-${{ github.workflow }}-${{ github.ref }}-${{ inputs.systems || 'all' }}-${{ inputs.parts || 'all' }}
   cancel-in-progress: true
 
 defaults:
@@ -65,6 +74,7 @@ jobs:
       installer: ${{ steps.plan.outputs.installer }}
       packages: ${{ steps.plan.outputs.packages }}
       installed: ${{ steps.plan.outputs.installed }}
+      random: ${{ steps.plan.outputs.random }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -456,6 +466,88 @@ jobs:
         run: |
           "$PYTHON" .github/ports/ports.py run installer -- "$(cygpath -m /usr/bin/bash.exe)" \
             packaging/windows/installer.sh try target/installer
+
+      - *summary
+      - *logs
+
+  # Why the installed my-mail-seal could make no key: the program as it was, which has to fail for want of random numbers and for
+  # nothing else, then the mended one, then with each half of the mend alone.
+  random:
+    name: Random numbers of the locked helper (${{ matrix.system }})
+    needs: plan
+    if: needs.plan.outputs.random != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(needs.plan.outputs.random) }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 60
+    env:
+      LIBCLANG_PATH: C:/Program Files/LLVM/bin
+      OPENSSL_STATIC: "1"
+      OPENSSL_NO_VENDOR: "1"
+    steps:
+      - *checkout
+      - *prepare
+
+      - name: Build OpenSSL as it was, and as it is
+        timeout-minutes: 30
+        run: |
+          mkdir -p target/openssl
+          archive=$(packaging/openssl/fetch.sh "$PWD/target/openssl")
+          # Beside the script, as it reads its neighbours.
+          sed -e 's/ -D_WIN32_WINNT=0x0A00//' -e 's/^if ! grep -qaF BCryptGenRandom.*/if false; then/' \
+            packaging/openssl/build-windows.sh > packaging/openssl/build-as-it-was.sh
+          for kind in as-it-was windows; do
+            "$PYTHON" .github/ports/ports.py run "openssl-$kind" -- "$(cygpath -m /usr/bin/bash.exe)" \
+              "packaging/openssl/build-$kind.sh" "$archive" "$PWD/target/openssl/$kind"
+          done
+          for kind in as-it-was windows; do
+            grep -aoE 'BCryptGenRandom|CryptAcquireContextW' "target/openssl/$kind/lib/libcrypto.lib" | sort | uniq -c
+          done
+
+      - name: As it was, it fails for want of random numbers
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          export OPENSSL_DIR=$PWD/target/openssl/as-it-was CARGO_TARGET_DIR=$PWD/target/as-it-was
+          OPENSSL_DIR=$(cygpath -m "$OPENSSL_DIR") CARGO_TARGET_DIR=$(cygpath -m "$CARGO_TARGET_DIR")
+          sed -i '/let _ = has_random_numbers();/d' crates/seal-helper/src/lib.rs
+          # Not with ports.py: to it a test that fails is a fault.
+          mkdir -p target/ports
+          if cargo test --locked --no-fail-fast -p my-mail-seal-helper --features program --test everywhere \
+              -- --nocapture 2>&1 | tee target/ports/random-as-it-was.log; then
+            echo "error: it works, so the cause is another one" >&2
+            exit 1
+          fi
+          grep -F 'Cannot(Random)' target/ports/random-as-it-was.log
+          git checkout crates/seal-helper/src/lib.rs
+
+      - name: Mended, it works
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          git checkout crates/seal-helper/src/lib.rs
+          export OPENSSL_DIR=$PWD/target/openssl/windows CARGO_TARGET_DIR=$PWD/target/mended
+          OPENSSL_DIR=$(cygpath -m "$OPENSSL_DIR") CARGO_TARGET_DIR=$(cygpath -m "$CARGO_TARGET_DIR")
+          "$PYTHON" .github/ports/ports.py run random-mended -- cargo test --locked --no-fail-fast \
+            -p my-mail-seal-helper --features program --test everywhere -- --nocapture
+
+      # Which half is needed is good to know, and either answer is one.
+      - name: Each half alone
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          try() {
+            OPENSSL_DIR=$(cygpath -m "$PWD/target/openssl/$2") CARGO_TARGET_DIR=$(cygpath -m "$PWD/target/$3") \
+              cargo test --locked --no-fail-fast -p my-mail-seal-helper --features program --test everywhere \
+              -- --nocapture > "target/ports/$1.log" 2>&1 && echo "$1: works" || echo "$1: fails"
+            grep -F 'Cannot(' "target/ports/$1.log" || true
+          }
+          try only-drawn-before-the-lock as-it-was as-it-was
+          sed -i '/let _ = has_random_numbers();/d' crates/seal-helper/src/lib.rs
+          try only-the-other-openssl windows mended
 
       - *summary
       - *logs

@@ -183,14 +183,33 @@ TestCase {
 
     function test_a_window_opens_no_larger_than_its_screen() {
         Session.room = Qt.size(1024, 720)
-        const window = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(1280, 800) })
+        const window = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(1280, 800), leastSize: Qt.size(800, 560) })
         compare([window.width, window.height], [1024, 720])
-        const small = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(900, 680) })
+        const small = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(900, 680), leastSize: Qt.size(0, 0) })
         compare([small.width, small.height], [900, 680])
         // What the user makes of it stays, whatever the title bar.
         small.width = 700
         Session.ownTitleBar = false
         compare(small.width, 700)
+    }
+
+    // A laptop's 1366 × 768 at 200 %: less room than the window may be made small elsewhere.
+    function test_a_window_fits_a_screen_smaller_than_its_least_size() {
+        for (const system of ["linux", "windows", "macos"]) {
+            Session.system = system
+            Session.room = Qt.size(683, 384)
+            const window = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(1280, 800), leastSize: Qt.size(800, 560) })
+            compare([window.width, window.height], [683, 384], system)
+            compare([window.minimumWidth, window.minimumHeight], [683, 384], system)
+            Session.room = Qt.size(1024, 500)
+            const low = createTemporaryObject(ownComponent, testCase, { firstSize: Qt.size(1280, 800), leastSize: Qt.size(800, 560) })
+            compare([low.width, low.height], [1024, 500], system)
+            compare([low.minimumWidth, low.minimumHeight], [800, 500], system)
+            Session.room = Qt.size(1920, 1032)
+            // Moved to a larger screen, it may no longer be made that small.
+            compare(low.leastOn(1920, 1080), Qt.size(800, 560))
+            compare(low.leastOn(0, 0), Qt.size(800, 560), "no screen is known")
+        }
     }
 
     Component {

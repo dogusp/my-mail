@@ -563,6 +563,20 @@ QtObject {
     readonly property color categoryDarkCranberry: dark ? "#d1558f" : "#8b2756"
     readonly property color categoryDarkSteel: dark ? "#768495" : "#454f5d"
     readonly property color categoryDarkGrey: dark ? "#828282" : "#4d4d4d"
+    // The same by the core's names for them.
+    readonly property var categoryShades: ({
+        "red": categoryRed, "orange": categoryOrange, "brown": categoryBrown,
+        "yellow": categoryYellow, "green": categoryGreen, "teal": categoryTeal,
+        "olive": categoryOlive, "blue": categoryBlue, "purple": categoryPurple,
+        "cranberry": categoryCranberry, "steel": categorySteel, "grey": categoryGrey,
+        "black": categoryBlack, "dark-red": categoryDarkRed,
+        "dark-orange": categoryDarkOrange, "dark-brown": categoryDarkBrown,
+        "dark-yellow": categoryDarkYellow, "dark-green": categoryDarkGreen,
+        "dark-teal": categoryDarkTeal, "dark-olive": categoryDarkOlive,
+        "dark-blue": categoryDarkBlue, "dark-purple": categoryDarkPurple,
+        "dark-cranberry": categoryDarkCranberry, "dark-steel": categoryDarkSteel,
+        "dark-grey": categoryDarkGrey
+    })
 
     // Popups and dialogs.
     readonly property int pickerWidth: 340
@@ -616,6 +630,83 @@ QtObject {
     readonly property int iconChip: 11
     readonly property int radioSize: 16
     readonly property int radioDot: 6
+
+    // --- The calendar (§2.16, §3.27) -----------------------------------------------------------
+
+    // How much of a calendar's colour an event is filled with; and of that, what is over and the second stripe of "maybe".
+    readonly property real eventTint: dark ? 0.24 : 0.22
+    readonly property real eventTintOver: 0.45
+    readonly property real eventTintStripe: 0.35
+    readonly property int eventStripe: 5
+    readonly property real eventMarkMix: 0.30
+    readonly property int eventMark: 9
+    readonly property int eventMarkGap: 5
+    readonly property int eventRadius: 4
+    readonly property int eventGap: 8
+    readonly property int eventBar: 3
+    readonly property int eventDash: 3
+    readonly property int eventMinWidth: 60
+    // From this height on an event's time has a line of its own.
+    readonly property int eventTall: scaled(40)
+    readonly property int hoursWidth: scaled(52)
+    readonly property int dayMinWidth: scaled(100)
+    readonly property int dayHeaderHeight: scaled(44)
+    readonly property int allDayRow: scaled(24)
+    readonly property int monthRow: scaled(20)
+    readonly property int monthWeekWidth: scaled(32)
+    readonly property int monthMarkLine: 4
+    readonly property int viewBarHeight: scaled(48)
+    readonly property int viewMenuWidth: 264
+    readonly property int eventEdge: 6
+    readonly property int eventTitleWidth: 180
+    readonly property int dragScroll: 600
+    readonly property int smallMonthRow: scaled(26)
+    readonly property int smallMonthColumn: scaled(28)
+    readonly property int calendarRow: scaled(28)
+    readonly property int remindersWidth: 372
+    readonly property int snoozeReminderWidth: 208
+    readonly property int quickLookWidth: 360
+    readonly property int quickEventWidth: 340
+    readonly property int eventAsideWidth: 320
+    readonly property int eventFormWidth: 1040
+    readonly property int eventFormHeight: 760
+    readonly property int eventFormMinWidth: 500
+    readonly property int eventFormMinHeight: 480
+    readonly property int seriesMenuWidth: 320
+    readonly property int seriesMenuDragWidth: 340
+    readonly property int questionSmall: 378
+    readonly property int questionLarge: 480
+    readonly property int questionDayWidth: 122
+    readonly property int avatarQuestion: 24
+    readonly property int messageFieldHeight: scaled(64)
+    readonly property int quickTitleHeight: 40
+    readonly property int eventDateWidth: 176
+    readonly property int eventTimeWidth: 76
+    readonly property int eventMenuRows: 9
+    readonly property int repeatMenuWidth: 300
+    readonly property int repeatPanelWidth: 364
+    readonly property int eventTextLeast: 180
+    readonly property int freeTimesWidth: 340
+    // Whoever is busy, and the second colour of "maybe": of the greys, so that no calendar's colour is meant.
+    readonly property real freeBusyMix: 0.45
+    readonly property real freeSecondMix: 0.12
+    readonly property color freeBusy: contrast ? text : mix(pane, muted, freeBusyMix)
+    readonly property color freeSecond: mix(pane, muted, freeSecondMix)
+    readonly property int freeTimesHour: scaled(40)
+
+    // `top` over `base`, so much of it as `part` says.
+    // In a contrast theme there are no colours between the system's own.
+    function mix(base: color, top: color, part: real): color {
+        if (contrast)
+            return part < 0.5 ? base : top
+        return Qt.rgba(base.r + (top.r - base.r) * part, base.g + (top.g - base.g) * part,
+                       base.b + (top.b - base.b) * part, 1)
+    }
+
+    // The colour of a calendar, by the core's name for it.
+    function calendarColour(name: string): color {
+        return contrast ? text : categoryShades[name] ?? muted
+    }
 
     // --- Settings, windows and long conversations (§2.15) --------------------------------------
 

@@ -49,6 +49,8 @@ pub mod qobject {
         #[qproperty(bool, has_quote, READ, NOTIFY)]
         #[qproperty(bool, quote_shown, READ, NOTIFY)]
         #[qproperty(QString, quote_intro, READ, NOTIFY)]
+        #[qproperty(QString, text_missing, READ, NOTIFY)]
+        #[qproperty(QString, quote_missing, READ, NOTIFY)]
         #[qproperty(QString, body_html, READ = body_html, NOTIFY)]
         #[qproperty(QString, signature_html, READ = signature_html, NOTIFY)]
         #[qproperty(QString, quote_html, READ = quote_html, NOTIFY)]
@@ -120,6 +122,10 @@ pub mod qobject {
         /// The user changed `body`, `signature` or `quote`.
         #[qinvokable]
         fn edited(self: Pin<&mut Draft>, part: &QString);
+
+        /// Of what was pasted into `body`, `signature` or `quote` only the words came.
+        #[qinvokable]
+        fn pasted_in_part(self: Pin<&mut Draft>, part: &QString);
 
         /// The three texts, as the editors have them.
         #[qinvokable]
@@ -200,6 +206,8 @@ pub struct DraftRust {
     has_quote: bool,
     quote_shown: bool,
     quote_intro: QString,
+    text_missing: QString,
+    quote_missing: QString,
     held: bool,
     save_state: QString,
     save_text: QString,
@@ -287,6 +295,8 @@ impl qobject::Draft {
             has_quote => has_quote_changed,
             quote_shown => quote_shown_changed,
             quote_intro => quote_intro_changed,
+            text_missing => text_missing_changed,
+            quote_missing => quote_missing_changed,
             held => held_changed,
             save_state => save_state_changed,
             save_text => save_text_changed,
@@ -387,6 +397,12 @@ impl qobject::Draft {
     fn edited(self: Pin<&mut Self>, part: &QString) {
         if let Some(part) = Part::of(&part.to_string()) {
             self.change(|desk, id| desk.edited(id, part));
+        }
+    }
+
+    fn pasted_in_part(self: Pin<&mut Self>, part: &QString) {
+        if let Some(part) = Part::of(&part.to_string()) {
+            self.change(|desk, id| desk.pasted_in_part(id, part));
         }
     }
 

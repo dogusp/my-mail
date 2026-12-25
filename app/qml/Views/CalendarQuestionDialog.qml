@@ -1,0 +1,223 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Templates as T
+import MyMail
+
+// A question of the calendar as a dialog (DESIGN §3.29): its title and words, what would go (`lines`), two ways to choose from
+// (`cards`), a message, and its buttons. All of it is the core's; only what there is shows. The middle scrolls when it is long, the
+// buttons stay. `Ctrl+Enter` is the main button from anywhere in it.
+Dialog {
+    id: dialog
+
+    required property var question
+    property alias message: messageField.text
+
+    // It was answered: closing it is no way back any more.
+    signal done()
+
+    readonly property bool small: question.size === "small"
+
+    function act() {
+        if (!question.canAct)
+            return
+        done()
+        question.act(message)
+    }
+    function other() {
+        done()
+        question.other()
+    }
+
+    objectName: "calendarQuestion"
+    title: question.title
+    header: null
+    preferredWidth: Theme.scaled(small ? Theme.questionSmall : question.size === "large" ? Theme.questionLarge : Theme.confirmWidth)
+    leftPadding: small ? Theme.space20 : Theme.space22
+    rightPadding: leftPadding
+    topPadding: Theme.space20
+    bottomPadding: Theme.space20
+    initialFocusItem: ({ act: actButton, message: messageField, cards: cardList })[question.focused] ?? backButton
+
+    contentItem: FocusScope {
+        implicitHeight: middle.contentHeight + buttons.height + Theme.space18
+
+        Shortcut {
+            sequences: ["Ctrl+Return", "Ctrl+Enter"]
+            enabled: dialog.opened
+            onActivated: dialog.act()
+        }
+
+        Flickable {
+            id: middle
+
+            objectName: "questionMiddle"
+            width: parent.width
+            height: Math.max(0, parent.height - buttons.height - Theme.space18)
+            contentWidth: width
+            contentHeight: column.height
+            boundsBehavior: Flickable.StopAtBounds
+            interactive: contentHeight > height
+            clip: interactive
+
+            T.ScrollBar.vertical: ScrollBar {}
+
+            Column {
+                id: column
+
+                width: parent.width
+                spacing: Theme.space10
+
+                CalendarNotice {
+                    width: parent.width
+                    notice: ({ icon: "info", text: dialog.question.notice })
+                    onPane: true
+                }
+                AnyScriptLabel {
+                    objectName: "questionTitle"
+                    width: parent.width
+                    horizontalAlignment: Text.AlignLeft
+                    textStyle: dialog.small ? Label.Xl : Label.Heading
+                    text: dialog.question.title
+                    wrapMode: Text.Wrap
+                    Accessible.role: Accessible.Heading
+                }
+                Repeater {
+                    model: dialog.question.words
+
+                    AnyScriptLabel {
+                        required property var modelData
+
+                        width: column.width
+                        horizontalAlignment: Text.AlignLeft
+                        textStyle: modelData.small ? Label.Md : Label.Base
+                        tone: modelData.muted ? Label.Muted : Label.Soft
+                        text: modelData.text
+                        wrapMode: Text.Wrap
+                    }
+                }
+                Column {
+                    visible: dialog.question.lines.length > 0
+                    width: parent.width
+
+                    Repeater {
+                        model: dialog.question.lines
+
+                        CalendarLoss {
+                            required property int index
+                            required property var modelData
+
+                            objectName: "questionLine" + index
+                            width: column.width
+                            loss: modelData
+                            onOpened: (day) => dialog.question.openDay(index, day)
+                        }
+                    }
+                }
+                CalendarCards {
+                    id: cardList
+
+                    objectName: "questionCards"
+                    visible: dialog.question.cards.length > 0
+                    width: parent.width
+                    cards: dialog.question.cards
+                    card: dialog.question.card
+                    onChosen: (id) => dialog.question.setCard(id)
+                }
+                Label {
+                    visible: text.length > 0
+                    width: parent.width
+                    textStyle: Label.Md
+                    tone: Label.Muted
+                    text: dialog.question.remark
+                    wrapMode: Text.Wrap
+                }
+                CheckBox {
+                    objectName: "questionRemember"
+                    visible: text.length > 0
+                    x: -Math.round((targetSize - Theme.checkBoxSize) / 2)
+                    width: Math.min(implicitWidth, parent.width)
+                    showText: true
+                    text: dialog.question.remember
+                    value: dialog.question.remembered ? CheckMark.On : CheckMark.Off
+                    onToggleRequested: dialog.question.setRemembered(!dialog.question.remembered)
+                }
+                Column {
+                    visible: dialog.question.messageLabel.length > 0
+                    width: parent.width
+                    spacing: Theme.space4
+
+                    Label {
+                        textStyle: Label.Md
+                        tone: Label.Muted
+                        text: dialog.question.messageLabel
+                        Accessible.ignored: true
+                    }
+                    MessageField {
+                        id: messageField
+
+                        objectName: "questionMessage"
+                        width: parent.width
+                        name: dialog.question.messageLabel
+                    }
+                }
+            }
+        }
+
+        Flow {
+            id: buttons
+
+            // The act comes first and the way back last, at the right.
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            width: Math.min(parent.width, Math.ceil(actButton.width + backButton.width + spacing
+                                                    + (otherButton.visible ? otherButton.width + spacing : 0)))
+            spacing: Theme.space8
+
+            Button {
+                id: actButton
+
+                objectName: "questionAct"
+                visible: text.length > 0
+                width: visible ? implicitWidth : 0
+                size: Button.Small
+                variant: dialog.question.actTone === "primary" ? Button.Primary : Button.Secondary
+                destructive: dialog.question.actTone === "negative"
+                enabled: dialog.question.canAct
+                text: dialog.question.actText
+                onClicked: dialog.act()
+                Accessible.description: dialog.question.actNote
+
+                ToolTip {
+                    visible: !actButton.enabled && noteHover.hovered && text.length > 0
+                    text: dialog.question.actNote
+                }
+            }
+            Button {
+                id: otherButton
+
+                objectName: "questionOther"
+                visible: text.length > 0
+                size: Button.Small
+                text: dialog.question.otherText
+                onClicked: dialog.other()
+            }
+            Button {
+                id: backButton
+
+                objectName: "questionBack"
+                size: Button.Small
+                text: dialog.question.backText
+                onClicked: dialog.close()
+            }
+        }
+        // A button that is off sees no pointer itself.
+        HoverHandler {
+            id: noteHover
+
+            enabled: !actButton.enabled
+            target: null
+            parent: buttons
+        }
+    }
+}

@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Templates as T
 import MyMail
 
-// A folder's name being typed in its own row (DESIGN §3.12): the field stands over the name, 6 px
+// A name being typed in its own row, a folder's or a calendar's (DESIGN §3.12): the field stands over the name, 6 px
 // before it, with the focus ring; for a new folder its text is ready to be typed over. Enter, or
 // going elsewhere, keeps the name; Esc does not. A name the mailbox cannot have (`problem`, from
 // the core) turns the field `negative`, is said under it, and the field stays open.
@@ -14,6 +14,10 @@ FocusScope {
     // Where the folder's name starts in the row.
     property real nameStart: Theme.folderIndent
     property bool settled: false
+    // What it stands on is not one plain ground: the problem has its own then.
+    property bool grounded: false
+    property string fieldName: "Folder name"
+    property real fieldHeight: Theme.folderRowHeight
 
     signal accepted(string name)
     signal cancelled()
@@ -67,7 +71,7 @@ FocusScope {
         objectName: "renameInput"
         x: rename.nameStart - Theme.space6
         width: rename.width - x
-        implicitHeight: Theme.folderRowHeight
+        implicitHeight: rename.fieldHeight
         focus: true
         leftPadding: Theme.space6
         rightPadding: Theme.space6
@@ -109,7 +113,7 @@ FocusScope {
         }
 
         Accessible.role: Accessible.EditableText
-        Accessible.name: "Folder name"
+        Accessible.name: rename.fieldName
         Accessible.description: rename.problem
     }
 
@@ -122,6 +126,16 @@ FocusScope {
         y: nameInput.height + Theme.space6
         width: nameInput.width
         height: words.implicitHeight
+
+        Rectangle {
+            visible: rename.grounded
+            anchors.fill: parent
+            anchors.margins: -Theme.space4
+            radius: Theme.radiusSmall
+            color: Theme.raised
+            border.width: Theme.borderWidth
+            border.color: Theme.borderStrong
+        }
 
         Icon {
             glyph: "error"

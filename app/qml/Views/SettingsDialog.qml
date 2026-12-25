@@ -30,6 +30,9 @@ Dialog {
     property var notifications: null
     property var shortcuts: null
     property var about: null
+    // `CalendarSettings`, and `CalendarZones` for the second time zone.
+    property var calendar: null
+    property var calendarZones: null
     property var licences: null
 
     // Into the page of an account, and the card of what its rows change.
@@ -321,6 +324,8 @@ Dialog {
                             return dialog.subPage === "senders" && dialog.senders ? sendersPage : mailPage
                         if (dialog.section === "Automatic replies" && dialog.replies)
                             return repliesPage
+                        if (dialog.section === "Calendar" && dialog.calendar)
+                            return calendarPage
                         if (dialog.section === "Notifications" && dialog.notifications)
                             return notificationsPage
                         if (dialog.section === "Keyboard" && dialog.shortcuts)
@@ -361,6 +366,14 @@ Dialog {
             preferences: dialog.preferences
             onSendersRequested: (fromKeyboard) => dialog.openSubPage("senders", fromKeyboard)
             onMailLinkHelpRequested: dialog.mailLinkHelpRequested()
+        }
+    }
+    Component {
+        id: calendarPage
+
+        SettingsCalendar {
+            settings: dialog.calendar
+            zones: dialog.calendarZones
         }
     }
     Component {

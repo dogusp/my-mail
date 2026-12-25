@@ -50,6 +50,7 @@ use tokio::time::Instant;
 use super::carrier::Handed;
 use super::copies::{HashWriter, is_damaged};
 use super::fetching::Sources;
+use super::parcels::Sought;
 use super::record::{AnswerWord, Fields, graph_id, read_outbox, seen, words_sent, words_there};
 use super::seal::NotSealed;
 use super::view::FileFault;
@@ -315,6 +316,8 @@ pub(super) enum End<M> {
         handed: Handed,
     },
     Looked(Result<Found, Trouble>),
+    /// The same of one that was sealed here.
+    Sought(Sought),
     /// It is whole, in a file of its own, and stored so.
     Sealed(Result<(), NotSealed>),
     /// With what became of it on the server that the user has to hear, and what of the mail lists changed.

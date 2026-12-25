@@ -25,7 +25,7 @@ FocusScope {
                                                                                   : Theme.composeLabelWidth
     // All of it without scrolling, for whoever gives it its height.
     readonly property real naturalHeight: actionBar.height + fields.contentHeight + formatBar.height
-                                          + noteSpace + notice.space + textPart.contentHeight + tray.height
+                                          + noteSpace + missing.space + notice.space + textPart.contentHeight + tray.height
 
     // What is said over the text, with its distance.
     readonly property real noteSpace: (notes.item as Item)?.visible ? notes.height + Theme.space12 : 0
@@ -338,6 +338,23 @@ FocusScope {
         }
     }
 
+    // --- A part of the text is missing -----------------------------------------------------------
+    NoticeBar {
+        id: missing
+
+        readonly property real space: visible ? height + Theme.space12 : 0
+
+        objectName: "textMissing"
+        visible: message.length > 0
+        anchors.top: formatBar.bottom
+        anchors.topMargin: view.noteSpace + Theme.space12
+        anchors.left: parent.left
+        anchors.leftMargin: Theme.space16
+        anchors.right: parent.right
+        anchors.rightMargin: Theme.space16
+        message: view.draft.textMissing
+    }
+
     // --- A question before sending ---------------------------------------------------------------
     NoticeBar {
         id: notice
@@ -349,7 +366,7 @@ FocusScope {
         objectName: "askBar"
         visible: view.draft.askKind.length > 0
         anchors.top: formatBar.bottom
-        anchors.topMargin: view.noteSpace + Theme.space12
+        anchors.topMargin: view.noteSpace + missing.space + Theme.space12
         anchors.left: parent.left
         anchors.leftMargin: Theme.space16
         anchors.right: parent.right
@@ -379,7 +396,7 @@ FocusScope {
         objectName: "composeText"
         linkButton: formatBar.linkButton
         anchors.top: formatBar.bottom
-        anchors.topMargin: view.noteSpace + notice.space
+        anchors.topMargin: view.noteSpace + missing.space + notice.space
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: tray.top

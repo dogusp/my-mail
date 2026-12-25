@@ -4,11 +4,20 @@
 //! message was handed over. Whoever can write it has read the message, so any message with it and our own date shows **that it
 //! was sent**, also a forged one. It does not show **which one is our copy**: for that there must be exactly one, and its size has to fit.
 //! Only such a one is named, so that nobody binds, changes or removes a stranger's.
+//!
+//! The same chance makes a second sign of it: a message that names ours, because it answers it or has it attached, comes from somebody
+//! who had it ([`ImapMailbox::is_told_of`]). So a report that it could not be delivered shows that it was sent.
 
-use my_mail_imap::{MessageRecord, Uid, UidValidity};
-use my_mail_model::{InternetId, ServerId, Timestamp};
+use std::collections::HashSet;
 
-use super::act::named;
+use my_mail_imap::{
+    Condition, Connection, FolderRef, ImapError, MessageRecord, PartPath, Query, Term, Uid, UidSet,
+    UidValidity,
+};
+use my_mail_mime::{Mime, TransferEncoding};
+use my_mail_model::{Day, InternetId, ServerId, Timestamp};
+
+use super::act::{named, read};
 use super::ids::{Mark, message_id};
 use super::keep::newest_in;
 use super::{ImapMailbox, map, validity_of};
@@ -16,6 +25,14 @@ use crate::error::ProviderError;
 
 /// How many bytes a server may add to a message it keeps: lines about its way.
 const MOST_ADDED: u64 = 64 * 1024;
+
+/// How many of the newest messages of a folder are looked into for one that names ours, and how many that the server's search finds
+/// beside them, which can be behind or not look into what is attached.
+const MOST_NEW: u32 = 100;
+const MOST_FOUND: u32 = 20;
+
+/// The header of an attached message is within so many bytes.
+const HEADER: usize = 64 * 1024;
 
 /// Where a folder stood before a message was handed over. To be stored with the attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +125,117 @@ impl ImapMailbox {
             None => SentLook::Unsure,
         })
     }
+
+    /// Whether a message in this folder, which is the Inbox, shows that one was sent: it answers it, or has it attached, as the report
+    /// of a server has that could not deliver it. "No" proves nothing.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ProviderError`]; then it is as unknown as before.
+    pub async fn is_told_of(
+        &self,
+        folder: &ServerId,
+        sent: &SentMessage<'_>,
+    ) -> Result<bool, ProviderError> {
+        let place = self.place(folder)?;
+        let mut connection = self.connection_for(&place.name).await?;
+        let validity = validity_of(&mut connection, &place.name).await?;
+        let at = FolderRef {
+            name: &place.name,
+            validity,
+        };
+        let candidates = candidates(&mut connection, at, sent).await?;
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let (records, _) = read(&mut connection, at, &candidates).await?;
+        if records.iter().any(|record| answers(record, sent)) {
+            return Ok(true);
+        }
+        // By their encodings, as each is asked for together with the others like it.
+        let attached: Vec<_> = records.iter().flat_map(attached).collect();
+        let encodings: HashSet<_> = attached.iter().map(|(.., encoding)| *encoding).collect();
+        for encoding in encodings {
+            let alike = attached.iter().filter(|(.., one)| *one == encoding);
+            let parts: Vec<_> = alike.map(|(uid, path, _)| (*uid, path.clone())).collect();
+            for some in parts.chunks(MOST_PARTS) {
+                let beginnings = connection.beginnings(at, some, HEADER).await?;
+                if beginnings
+                    .iter()
+                    .any(|(_, bytes)| is_named(bytes, encoding, sent.internet_id))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// How many beginnings are asked for at once.
+const MOST_PARTS: usize = 50;
+
+/// The messages that may name `sent`: the newest, whenever they came, and what the server finds of those since it was written.
+async fn candidates(
+    connection: &mut Connection,
+    folder: FolderRef<'_>,
+    sent: &SentMessage<'_>,
+) -> Result<UidSet, ImapError> {
+    let newest = connection.newest_uids(folder, MOST_NEW).await?;
+    // The day is that of the server's clock and place.
+    let since = Day::from_epoch_days(sent.written_at.unix_millis().div_euclid(DAY) - 1);
+    let since = since.map(|day| Condition::Is(Term::Since(day)));
+    let name = Condition::Is(Term::Anywhere(sent.internet_id.as_str().to_owned()));
+    let naming = Query {
+        conditions: since.into_iter().chain([name]).collect(),
+        newest: Some(MOST_FOUND),
+    };
+    match connection.search(folder, &naming).await {
+        Ok(found) => Ok(newest.union(&found)),
+        // A server may be unwilling to look through whole messages, and some names no search can carry.
+        Err(ImapError::Refused(_) | ImapError::InvalidInput(_)) => Ok(newest),
+        Err(error) => Err(error),
+    }
+}
+
+/// The milliseconds of a day.
+const DAY: i64 = 24 * 3600 * 1000;
+
+/// Whether it says that it answers ours, or stands in a conversation after it.
+fn answers(record: &MessageRecord, sent: &SentMessage<'_>) -> bool {
+    let nowhere = ServerId::provisional(0);
+    UidValidity::new(1).is_some_and(|validity| {
+        let placed = map::placed(&nowhere, validity, record, None);
+        placed.references.iter().any(|id| id == sent.internet_id)
+    })
+}
+
+/// The messages attached to this one, or their headers alone, each with how it is encoded.
+fn attached(record: &MessageRecord) -> Vec<(Uid, PartPath, TransferEncoding)> {
+    let parts = record.structure.as_ref().map_or(&[][..], |all| all.parts());
+    let is_message = |media: &str, subtype: &str| {
+        matches!(
+            (media, subtype),
+            ("message", "rfc822" | "global" | "global-headers") | ("text", "rfc822-headers")
+        )
+    };
+    parts
+        .iter()
+        .filter(|part| is_message(&part.media, &part.subtype))
+        .filter_map(|part| {
+            let encoding = TransferEncoding::of_label(&part.encoding);
+            Some((record.uid, part.path.clone()?, encoding))
+        })
+        .collect()
+}
+
+/// Whether the message that begins with these bytes has this name.
+fn is_named(bytes: &[u8], encoding: TransferEncoding, name: &InternetId) -> bool {
+    let Ok(mime) = Mime::read(encoding.decode(bytes)) else {
+        return false;
+    };
+    let named = mime.message().message_id();
+    named.and_then(|id| InternetId::new(id.as_str())).as_ref() == Some(name)
 }
 
 /// Whether the message has the name and the date of ours, to the second, which is all a header has.

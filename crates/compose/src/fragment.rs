@@ -8,9 +8,11 @@ use my_mail_sanitize::{Policy, RemoteContent, sanitize};
 use crate::body::whole_draft;
 use crate::document::{self, Block, Document, Inline, Source};
 use crate::markup::{ROOT, Tree};
+use crate::media::Screen;
 use crate::picture::{EmbeddedPicture, PictureSource, take_embedded};
 use crate::quote::restore_content_ids;
 use crate::sheet::Rules;
+use crate::sight::{SameColour, Sight};
 use crate::write_html::{self, Target};
 use crate::write_text;
 
@@ -56,7 +58,8 @@ pub struct Converted {
     pub fragment: Fragment,
     /// How many pictures had to be left out, because nothing says what they are.
     pub pictures_left_out: usize,
-    /// Whether the end is missing, because there was more than the sanitiser reads.
+    /// Whether something is missing: the end, because there was more than the sanitiser reads, or what a style sheet may hide,
+    /// because it was made so that finding out takes too long.
     pub is_cut: bool,
     /// Pictures that stood in the HTML itself. The fragment shows them by their Content-IDs, so
     /// they have to become attachments of the draft.
@@ -126,10 +129,15 @@ impl Fragment {
     }
 
     /// HTML another program wrote (a draft from the server, a signature file). It is sanitised
-    /// first. What its style sheet says about names, classes and ids is applied.
+    /// first, and its style sheet is applied as on the screen of a computer.
     #[must_use]
     pub fn from_mail(html: &str) -> Converted {
-        Self::from_foreign(html, &whole_draft(), Source::Mail)
+        Self::from_foreign(html, &whole_draft(), Source::Mail, SameColour::Mended)
+    }
+
+    /// The same for a quote: somebody else wrote it, so what its reader does not see is left out.
+    pub(crate) fn from_quote(html: &str) -> Converted {
+        Self::from_foreign(html, &whole_draft(), Source::Mail, SameColour::LeftOut)
     }
 
     /// Pasted HTML, sanitised and reduced to its structure (DESIGN §3.2): paragraphs, lists,
@@ -141,18 +149,31 @@ impl Fragment {
             remote_content: RemoteContent::Block,
             ..Policy::for_writing()
         };
-        Self::from_foreign(html, &policy, Source::Paste)
+        // The ground it stood on does not come with it, so nothing is said of its colours. They do not come either, nor sizes:
+        // all of it is seen once it is there.
+        Self::from_foreign(html, &policy, Source::Paste, SameColour::Mended)
     }
 
-    fn from_foreign(html: &str, policy: &Policy, source: Source) -> Converted {
+    fn from_foreign(
+        html: &str,
+        policy: &Policy,
+        source: Source,
+        same_colour: SameColour,
+    ) -> Converted {
         let safe = sanitize(html, policy);
         let mut tree = Tree::parse(safe.body());
+        let screen = &Screen::COMPUTER;
+        let sight = if source == Source::Mail {
+            Sight::of(safe.css(), safe.body(), &tree, policy, screen, same_colour)
+        } else {
+            Sight::default()
+        };
         let mut embedded = Vec::new();
         if source == Source::Mail {
             restore_content_ids(&mut tree);
             embedded = take_embedded(&mut tree);
         }
-        let rules = Rules::parse(safe.css());
+        let rules = Rules::parse(safe.css(), &tree, screen).with_sight(sight);
         let read = document::read(&tree, ROOT, source, &rules, &|src| {
             PictureSource::from_url(src).filter(|_| source == Source::Mail)
         });

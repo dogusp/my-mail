@@ -82,7 +82,7 @@ TestCase {
             width: 400
             index: 1; kind: "event"; title: "Stand-up"; start: "09:00"; end: "09:15"; place: "Room 4"; online: true
             overlap: "Overlaps with Design"; past: false; joinable: true; current: true; groupEnd: false
-            spokenName: "Stand-up"; focusShown: true
+            spokenName: "Stand-up"; focusShown: true; model: ({ shape: "circle", colour: "green" })
         }
     }
 
@@ -93,7 +93,7 @@ TestCase {
             width: 400
             index: 1; kind: "all-day"; title: "Offsite"; start: "All day"; end: ""; place: ""; online: false
             overlap: ""; past: false; joinable: false; current: true; groupEnd: false; spokenName: "Offsite"
-            focusShown: true
+            focusShown: true; model: ({})
         }
     }
 

@@ -212,6 +212,20 @@ SettingsPage {
         bottomPadding: Theme.space6
     }
 
+    Item {
+        visible: page.speaking && !box.unheard && page.replies.textMissing.length > 0
+        width: parent.width
+        implicitHeight: missing.height + Theme.space8
+
+        NoticeBar {
+            id: missing
+
+            objectName: "replyMissing"
+            width: parent.width
+            message: page.replies.textMissing
+        }
+    }
+
     Rectangle {
         id: box
 
@@ -470,6 +484,7 @@ SettingsPage {
                     font.pixelSize: Theme.textBase
                     minimumLineHeight: Theme.paragraphLine
                     readOnly: page.fixed || page.replies.saving
+                    onPastedInPart: page.replies.pastedInPart()
                     Component.onCompleted: page.load()
                     onEdited: {
                         dirty = true

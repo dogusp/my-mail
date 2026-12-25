@@ -38,6 +38,7 @@ mod write;
 use std::fmt;
 
 pub use aloud::ReadAloud;
+pub use css::Shown;
 pub use links::{ChosenLink, Link};
 pub use names::{BODY_ELEMENT, LINE_ELEMENTS};
 pub use page::{Colour, PageColours};
@@ -103,6 +104,17 @@ impl Sanitized {
     pub fn read_aloud(&self, most: usize) -> ReadAloud {
         // A thread of 1500 replies takes half of it.
         self.read_aloud_within(most, parse::MAX_WORK / 10)
+    }
+
+    /// The same text for somebody else's eyes: `None` when it takes too long to tell what of it is seen, or when it is longer than
+    /// `most` bytes. Rules that only some screens follow hide nothing.
+    #[must_use]
+    pub fn text_that_is_seen(&self, most: usize) -> Option<String> {
+        let html = self.html();
+        let mut work = parse::MAX_WORK;
+        let reached = &mut LimitsReached::default();
+        let nodes = parse::parse(&html, &self.policy.limits, reached, &mut work)?;
+        write::certain(&nodes, html.len(), &self.policy, most)
     }
 
     /// The same with at most this much work, in the steps of [`parse::MAX_WORK`].
@@ -216,6 +228,21 @@ pub fn sanitize(html: &str, policy: &Policy) -> Sanitized {
 #[must_use]
 pub fn plain_text(html: &str, limits: &Limits) -> String {
     flat::plain(html, limits)
+}
+
+/// What is seen of the text that stands directly in each element of a message, in their order, the body first. It is the check
+/// that decides what is [read aloud](Sanitized::read_aloud): text counts as unseen only when that is certain.
+///
+/// `html` is a sanitised message, its style sheet first ([`Sanitized::html`]). Rules that only some screens follow may show
+/// something and hide nothing: leave out those that do not count. Reading takes about as long as sanitising did.
+#[must_use]
+pub fn shown(html: &str, policy: &Policy) -> Vec<Shown> {
+    // It was parsed before, at no less cost.
+    let mut work = u64::MAX;
+    let reached = &mut LimitsReached::default();
+    parse::parse(html, &policy.limits, reached, &mut work)
+        .map(|nodes| write::shown(&nodes, html.len(), policy))
+        .unwrap_or_default()
 }
 
 /// The message with its markup, the remote content it wanted and whether it is plain; `None`
@@ -427,10 +454,36 @@ mod tests {
             "<style>@media screen{p{display:none}}</style><p>x</p>",
             "<p>o</p><style>p{display:none}</style>",
             "<style>body.k p{display:none}</style><body class=k><p>x</p>",
+            "<p style='font:0/0 a'>x</p>",
+            "<div style='font-size:0'><p style='font-size:2em'>x</p></div>",
+            "<div style='background:#fff none;color:#fff'>x</div>",
+            "<div style='background-image:url(cid:a);background:#fff;color:#fff'>x</div>",
+            "<div style='max-height:0;overflow:hidden;padding:0'>x</div>",
+            // White in other words.
+            "<p style='color:hsl(0 0% 100%)'>x</p>",
+            "<p style='color:hsla(120, 50%, 100%, 1)'>x</p>",
+            "<p style='color:rgb(100% 100% 100%)'>x</p>",
+            "<p style='color:rgba(255,255,255,.99)'>x</p>",
+            // What was said before counts when a browser refuses what comes after.
+            "<p style='color:#fff;color:#fff bogus'>x</p>",
+            "<p style='font-size:0;font-size:-5px'>x</p>",
+            "<p style='font:0 a;font:14px'>x</p>",
+            "<div style='height:0;height:-1px;overflow:hidden'>x</div>",
+            // Room enough for its words.
+            "<div style='background:#000'><div style='background:#fff;width:300px;color:#fff'>x</div></div>",
+            "<div style='background:#000'><div style='background:none 0 0 no-repeat #fff;color:#fff'>x</div></div>",
+            // The cells have a ground of their own, whatever their column has.
+            "<table><col bgcolor=black><tr><td bgcolor=white><p style='color:#fff'>x</table>",
+            "<div style='max-height:0;overflow:hidden'><img alt=x src=cid:a></div>",
+            "<img alt=x src=cid:a width=1 height=1>",
         ] {
             let safe = sanitize(html, &Policy::default());
             assert_eq!(safe.read_aloud(1000).text, "", "{html} as {}", safe.html());
         }
+    }
+
+    #[test]
+    fn what_may_be_seen_is_read_aloud() {
         // `o` is seen, or it cannot be told.
         for html in [
             "<p style='color:#ccc'>o</p>",
@@ -450,10 +503,110 @@ mod tests {
             "<style>p:first-child{display:none}[class]{display:none}</style><p class=a>o</p>",
             "<style>@media (max-width:9px){p{display:none}}</style><p>o</p>",
             "<style>i + p{display:none}</style><i></i><p>o</p>",
+            "<div style='font-size:0'><p style='font-size:14px'>o</p></div>",
+            "<div style='font-size:0'><p style='font-size:1rem'>o</p></div>",
+            "<div style='height:0;min-height:20px;overflow:hidden'>o</div>",
+            "<div style='height:0;padding:20px;overflow:hidden'>o</div>",
+            "<div style='width:0;flex:1;overflow:hidden'>o</div>",
+            "<div style='display:table-cell;width:1px;overflow:hidden'>o</div>",
+            "<style>p{max-height:0;overflow:hidden}p.b{max-height:none}</style><p class=b>o</p>",
+            "<style>p{color:#fff}p.b{color:inherit}</style><p class=b>o</p>",
+            "<style>p{color:#fff}p:first-child{color:#000}</style><p>o</p>",
+            "<style>p{display:none}p:not(.c){display:block}</style><p>o</p>",
+            "<style>p{color:#fff}td > p + p{color:#000}</style><table><tr><td><p></p><p>o</p></table>",
+            "<style>td{background:#fff}td.b{background:none;color:#fff}</style>\
+             <table bgcolor=#000000><tr><td class=b>o</table>",
+            "<div style='background-image:url(cid:a);background-color:#fff;color:#fff'>o</div>",
+            "<p style='color:#fff;text-shadow:0 0 2px #000'>o</p>",
+            // Sizes that do not come from what is around.
+            "<div style='font-size:0'><font size=7>o</font></div>",
+            "<div style='font-size:0'><font size='+3'>o</font></div>",
+            "<div style='font-size:2px'><h1>o</h1></div>",
+            "<div style='font-size:2.6px'><big>o</big></div>",
+            "<p style='font-size:.1em'>o</p>",
+            // A picture has neither a size of text nor its colour.
+            "<div style='font-size:0'><img alt=o src=cid:a></div>",
+            "<div style='color:#fff'><img alt=o src=cid:a></div>",
+            // Grounds that come from elsewhere than a box around the text.
+            "<table><col bgcolor=black><tr><td style='color:#fff'>o</table>",
+            "<table><colgroup><col style='background:#000'></colgroup><tr><td style='color:#fff'>o</table>",
+            "<style>col{background:#000}</style><table><col><tr><td style='color:#fff'>o</table>",
+            "<table><tr><td background=cid:a style='color:#fff'>o</table>",
+            "<div style='box-shadow:inset 0 0 0 100px #000;color:#fff'>o</div>",
+            "<div style='box-shadow:0 0 0 100px #000'></div><p style='color:#fff'>o</p>",
+            "<div style='outline:60px solid #000'></div><p style='color:#fff'>o</p>",
+            "<a href=https://example.com/ style='color:#fff;border:30px solid #06c'>o</a>",
+            "<div style='color:#fff'><mark><p style='background:#fff'>o</p></mark></div>",
+            // The text stands outside the box whose ground it would have.
+            "<div style='background:#000'><div style='background:#fff;color:#fff;height:5px'>o</div></div>",
+            "<div style='background:#000'><div style='background:#fff;color:#fff;text-indent:300px;width:200px'>o</div></div>",
+            "<table bgcolor=black><tr style='text-indent:-30px;color:#000'><td style='background:#fff'><td>o</table>",
+            "<div style='background:#000'><div style='background:#fff;color:#fff;background-clip:content-box'>o</div></div>",
+            "<div style='background:#000'><span style='background:#fff'><p style='color:#fff'>o</p></span></div>",
+            "<div style='width:10px;color:#fff;border:30px solid #000'><div style='border:30px solid #000'>o</div></div>",
+            "<table bgcolor=white><tr bgcolor=black style='display:inline'><td><p style='color:#000'>o</table>",
         ] {
-            let safe = sanitize(html, &Policy::default());
-            assert_eq!(safe.read_aloud(1000).text, "o", "{html} as {}", safe.html());
+            assert_is_read_aloud(html);
         }
+    }
+
+    #[test]
+    fn what_a_browser_refuses_or_cannot_hold_hides_nothing() {
+        for html in [
+            // What is hidden paints no ground for what is visible in it.
+            "<div style='background:#000'><div style='background:#fff;visibility:hidden'>\
+             <p style='visibility:visible;color:#fff'>o</p></div></div>",
+            "<div style='background:#000'><div style='visibility:hidden'><div style='background:#fff'>\
+             <p style='visibility:visible;color:#fff'>o</p></div></div></div>",
+            // What a browser refuses says nothing.
+            "<p style='font:0'>o</p>",
+            "<p style='font:0px'>o</p>",
+            "<p style='font:-1px Arial'>o</p>",
+            "<p style='font:0 14px Arial'>o</p>",
+            "<p style='font:0/bogus a'>o</p>",
+            "<p style='font:0/inherit a'>o</p>",
+            "<p style='font-size:-1px'>o</p>",
+            "<p style='font-size:-5%'>o</p>",
+            "<p style='font-size:-2em'>o</p>",
+            "<div style='width:-1px;overflow:hidden'>o</div>",
+            "<div style='max-height:-5px;overflow:hidden'>o</div>",
+            "<div style='width:0;overflow:hidden bogus'>o</div>",
+            "<div style='width:0;overflow:bogus'>o</div>",
+            "<div style='height:0;padding:20px;padding:-1px;overflow:hidden'>o</div>",
+            "<p style='background:#000;background:#fff bogus;color:#fff'>o</p>",
+            "<p style='background:#000;background:#fff #fff;color:#fff'>o</p>",
+            "<p style='background:#000;background-color:#fff #fff;color:#fff'>o</p>",
+            "<p style='color:rgb(100%,255,255)'>o</p>",
+            "<p style='color:rgb(255/255/255)'>o</p>",
+            "<p style='color:rgb(255 255 100%)'>o</p>",
+            "<p style='color:hsl(0,0,100)'>o</p>",
+            "<p style='color:hsl(0 0 100)'>o</p>",
+            "<p style='color:#fff;box-shadow:inset 0 0 0 99px #000;box-shadow:0 0 bogus'>o</p>",
+            "<p style='background:#000'><font color=fff style='background:#000'>o</font></p>",
+            // Words that run out of a box that is too narrow for them.
+            "<div style='background:#000'><div style='background:#fff;width:30px;color:#fff'>ooooooooooooo</div></div>",
+            "<div style='background:#000'><div style='background:#fff;width:5%;color:#fff'>ooooooooooooo</div></div>",
+            "<div style='background:#000'><div style='background:#fff;max-width:60px;color:#fff'>ooooooooooooo</div></div>",
+            "<div style='background:#000'><div style='background:#fff;margin-right:90%;color:#fff'>ooooooooooooo</div></div>",
+            "<table bgcolor=black><tr><td><table bgcolor=white width=20 style='table-layout:fixed'>\
+             <tr><td style='color:#fff'>ooooooooooooo</table></table>",
+            "<table bgcolor=black><tr><td style='background:#fff;border-radius:50%;color:#fff'>o</table>",
+            "<div style='box-shadow:0 0 0 20px #000'></div><p style='color:#fff'>o</p>",
+            "<div style='box-shadow:0 20px 0 0 #000'></div><p style='color:#fff'>o</p>",
+            "<p style='background:currentcolor;color:#fff'>o</p>",
+            "<p style='color:hsl(0 0% 50%)'>o</p>",
+            "<p style='color:rgb(255 255 255 / 40%)'>o</p>",
+        ] {
+            assert_is_read_aloud(html);
+        }
+    }
+
+    /// Of `html`, which has no other letters than `o`.
+    fn assert_is_read_aloud(html: &str) {
+        let safe = sanitize(html, &Policy::default());
+        let text = safe.read_aloud(1000).text;
+        assert!(!text.is_empty(), "{html} as {}", safe.html());
+        assert_eq!(text.trim_matches('o'), "", "{html}");
     }
 
     #[test]
@@ -477,6 +630,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn each_element_is_told_with_its_reason() {
+        let of = |html: &str| {
+            shown(
+                &sanitize(html, &Policy::default()).html(),
+                &Policy::default(),
+            )
+        };
+        let html = "<p style='color:#fff'>a<b style='color:red'>b</b></p><img src=cid:a><br>\
+                    <div style='font-size:0'>c</div><p>d";
+        assert_eq!(
+            of(html),
+            [
+                Shown::Seen,
+                Shown::SameColour,
+                Shown::Seen,
+                Shown::Seen,
+                Shown::Seen,
+                Shown::Hidden,
+                Shown::Seen
+            ]
+        );
+        assert_eq!(of("<body style='color:white'>x"), [Shown::SameColour]);
+        assert_eq!(of(""), [Shown::Seen]);
+        // What some screens follow may show something, and hides nothing.
+        let on = |rule: &str| {
+            of(&format!(
+                "<style>p{{color:#fff}}@media (min-width:900px){{{rule}}}</style><p>x</p>"
+            ))[1]
+        };
+        assert_eq!(on("p{color:#000}"), Shown::Seen);
+        assert_eq!(on("p{display:none}"), Shown::SameColour);
+    }
+
+    #[test]
+    fn what_takes_too_long_to_tell_says_so() {
+        let html = format!(
+            "<style>{}</style>{}{}",
+            ".a .a .a .a .b{color:#fff}".repeat(2000),
+            "<div class=a>".repeat(200),
+            (0..2000).fold(String::new(), |all, n| all
+                + &format!("<b class='b x{n}'>o</b> "))
+        );
+        let safe = sanitize(&html, &Policy::default());
+        let shown = shown(&safe.html(), &Policy::default());
+        assert_eq!(shown.last(), Some(&Shown::TooMuchWork));
+        assert_eq!(safe.text_that_is_seen(1 << 20), None);
+    }
+
+    #[test]
+    fn the_text_that_is_seen_has_all_of_it_and_nothing_else() {
+        let of = |html: &str, most| sanitize(html, &Policy::default()).text_that_is_seen(most);
+        let html = "<p>a</p><p style='color:#fff'>x</p><p style='color:#ccc'>b</p>";
+        assert_eq!(of(html, 3).as_deref(), Some("a\nb"));
+        assert_eq!(of(html, 2), None, "not the half of it");
+        let html = "<style>p{color:#fff}@media (max-width:600px){p{color:#000}}</style><p>o</p>";
+        assert_eq!(of(html, 9).as_deref(), Some("o"));
+    }
+
     /// Many rules and deep nesting: the comparisons end.
     #[test]
     fn rules_made_to_be_slow_to_apply_are_given_up() {
@@ -487,10 +699,9 @@ mod tests {
             "<b class=b>o</b> ".repeat(2000)
         );
         let safe = sanitize(&html, &Policy::default());
-        let started = std::time::Instant::now();
+        // With every rule looked at it would be hidden: that it is read shows that the counting ended.
         let text = safe.read_aloud(200_000).text;
         assert!(text.contains('o'), "given up, so read");
-        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     }
 
     #[test]

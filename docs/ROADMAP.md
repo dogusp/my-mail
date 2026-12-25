@@ -2,7 +2,7 @@
 
 Each milestone ends with something that runs. A milestone is done when it works on Linux (Wayland
 and X11), its tests are complete and pass in CI, its live tests passed against the test accounts,
-and this file says so. Linux is the only platform (2026-12-15).
+and this file says so. Windows and macOS follow from the same code (phase 4, 2026-12-23).
 
 ## Phase 1: Microsoft 365 and Outlook.com
 
@@ -76,7 +76,7 @@ Part of the first release too (the owner, 2026-12-23), built beside phase 2 as p
 Part of the first release (the owner, 2026-12-23). my-mail is finished on Linux first; new code is portable from now on.
 
 - **Linux packages:** AppImage, `.deb` and `.rpm` beside the Flatpak.
-- **Windows:** credential store, notifications, file dialogs, folders, the mail viewer's sandbox, `.exe`/`.msi`.
+- **Windows:** credential store, notifications, file dialogs, folders, the mail viewer's sandbox, `.exe`.
 - **macOS:** the same parts, `.dmg` for Apple silicon and Intel.
 - Built by CI for all three; each is called supported only after my-mail ran on it. No app stores, no paid signing:
   the guide shows how to allow the app once.

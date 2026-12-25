@@ -73,8 +73,7 @@ OwnWindow {
     }
 
     firstSize: Qt.size(Theme.messageWindowWidth, Theme.messageWindowHeight)
-    minimumWidth: Theme.messageWindowMinWidth
-    minimumHeight: Theme.messageWindowMinHeight
+    leastSize: Qt.size(Theme.messageWindowMinWidth, Theme.messageWindowMinHeight)
     title: reading.subject
 
     onClosing: (close) => {

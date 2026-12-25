@@ -22,6 +22,7 @@ use sequoia_openpgp::{Cert, Error};
 use super::check::{About, is_policy, is_short, name, seconds};
 use super::own::fits;
 use super::policy;
+use crate::library;
 use crate::smime::time;
 
 /// The most that trying a passphrase may take with Argon2, more than any program asks for: half a gigabyte (as a power of
@@ -374,7 +375,7 @@ pub(crate) fn look_at_own(own: &Locked, now: i64) -> Result<(PgpKey, Vec<Subkey>
     key.encrypts &= !parts
         .for_transport_encryption()
         .any(|one| is_missing(one.key()));
-    let public = public.to_vec().map_err(|_| Why::Library)?;
+    let public = public.to_vec().map_err(|_| library())?;
     Ok((key, missing, public))
 }
 

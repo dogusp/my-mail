@@ -19,7 +19,7 @@ use my_mail_store::{Agreed, DraftFile, DraftRow, OutboxRow, ParcelRow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use super::view::DraftKind;
+use super::view::{DraftKind, Missing};
 
 /// Everything of a draft but its text and its files.
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -41,6 +41,8 @@ pub(super) struct Fields {
     pub(super) is_too_long: bool,
     /// It is no mail of the user's, but a copy of one that was made past the store and is to be thrown away.
     pub(super) is_past: bool,
+    /// Of which texts a part is missing.
+    pub(super) missing: Missing,
 }
 
 /// What the signature in the text is.

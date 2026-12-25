@@ -10,58 +10,65 @@ use my_mail_sync::Connectivity;
 
 use super::super::*;
 use super::office::{Office, read};
-use super::post_office::{Moment as Step, Trouble};
+use super::post_office::imap::EVERYTHING;
+use super::post_office::{Keeps, Moment as Step, Trouble, field};
 use super::support::{Bench, Refusal};
 use super::wire::{Fate, Spot};
 use super::world::World as _;
 
-const WORDS: &str = "The words that must not be lost";
+pub(super) const WORDS: &str = "The words that must not be lost";
 /// What the user would come back to only another day.
-const LONG: Duration = Duration::from_hours(1);
+pub(super) const LONG: Duration = Duration::from_hours(1);
 /// More than any attempt takes that would begin although it must not.
-const MOMENT: Duration = Duration::from_millis(400);
+pub(super) const MOMENT: Duration = Duration::from_millis(400);
 
-struct Hand {
-    office: Office<false>,
-    bench: Bench,
+pub(super) struct Hand {
+    pub(super) office: Office<false>,
+    pub(super) bench: Bench,
 }
 
 impl Hand {
+    /// At a server that puts no copies into Sent, where nothing tells whether a mail left.
     async fn new() -> Self {
-        let (office, bench) = Office::open().await;
-        Self { office, bench }
+        Self::at(Keeps::Nothing, |_| ()).await
     }
 
-    /// With other times.
-    async fn with(change: impl FnOnce(&mut WritingConfig)) -> Self {
-        let mut hand = Self::new().await;
+    /// At a server that does so or not, with other times.
+    pub(super) async fn at(keeps: Keeps, change: impl FnOnce(&mut WritingConfig)) -> Self {
+        let (office, bench) = Office::with(EVERYTHING, keeps).await;
+        let mut hand = Self { office, bench };
         hand.bench.stop().await;
         change(&mut hand.bench.config);
         hand.bench.start();
         hand
     }
 
-    async fn sends(&mut self, words: &str) -> DraftId {
+    /// With other times.
+    async fn with(change: impl FnOnce(&mut WritingConfig)) -> Self {
+        Self::at(Keeps::Nothing, change).await
+    }
+
+    pub(super) async fn sends(&mut self, words: &str) -> DraftId {
         let compose = self.bench.written(words).await;
         self.bench.sends(compose).await
     }
 
-    async fn row(&self, draft: DraftId) -> DraftRow {
+    pub(super) async fn row(&self, draft: DraftId) -> DraftRow {
         self.stored(draft).await.unwrap()
     }
 
-    async fn stored(&self, draft: DraftId) -> Option<DraftRow> {
+    pub(super) async fn stored(&self, draft: DraftId) -> Option<DraftRow> {
         self.bench.store.draft(draft).await.unwrap()
     }
 
     /// The texts of what the server took, in order.
-    fn taken(&self) -> Vec<String> {
+    pub(super) fn taken(&self) -> Vec<String> {
         let taken = self.office.post(1).taken();
         taken.iter().map(|one| read(&one.message).html).collect()
     }
 
     /// It was sent once, and nothing is left of it here.
-    async fn is_over(&mut self, draft: DraftId, words: &str) {
+    pub(super) async fn is_over(&mut self, draft: DraftId, words: &str) {
         self.bench.outbox_is_empty().await;
         self.bench
             .until("it is gone from here", async || {
@@ -74,7 +81,7 @@ impl Hand {
     }
 
     /// Its account signs in anew, as after a new password.
-    fn renewed(&self) {
+    pub(super) fn renewed(&self) {
         let account = self.bench.account();
         let mailboxes = vec![(account, self.office.mailbox(1))];
         self.bench.mailboxes.send_replace(mailboxes);
@@ -85,7 +92,7 @@ impl Hand {
         all.iter().filter(|line| line.starts_with(word)).count()
     }
 
-    async fn answered(&mut self, task: OutboxTask) -> Result<(), Problem> {
+    pub(super) async fn answered(&mut self, task: OutboxTask) -> Result<(), Problem> {
         self.bench
             .find(|event| match event {
                 WritingEvent::Answered { to, result, .. } if *to == task => Some(result.clone()),
@@ -94,19 +101,19 @@ impl Hand {
             .await
     }
 
-    async fn unsure(&mut self) {
+    pub(super) async fn unsure(&mut self) {
         self.bench
             .outbox(|state| *state == OutboxState::Unsure)
             .await;
     }
 
-    async fn refused_in_doubt(&mut self, reason: FailureReason) {
+    pub(super) async fn refused_in_doubt(&mut self, reason: FailureReason) {
         let state = OutboxState::NotSentAgain { reason };
         self.bench.outbox(|is| *is == state).await;
     }
 
     /// The first attempt has no answer, and the next one is refused for good.
-    async fn sends_in_vain(&mut self) -> DraftId {
+    pub(super) async fn sends_in_vain(&mut self) -> DraftId {
         self.office.goes_wrong(Spot::End, Fate::Lost);
         let draft = self.sends(WORDS).await;
         self.unsure().await;
@@ -673,6 +680,42 @@ async fn a_damaged_mail_that_may_be_out_is_not_made_anew() {
     hand.bench.send(WritingCommand::WasSent { draft });
     assert_eq!(hand.answered(OutboxTask::WasSent).await, Ok(()));
     hand.bench.outbox_is_empty().await;
+    hand.bench.stop().await;
+}
+
+/// Its text is all there is: whoever opens it has a draft again, with its files, and what is sent of that is another message.
+#[tokio::test]
+async fn a_damaged_mail_that_may_be_out_can_be_opened_as_a_draft() {
+    let mut hand = Hand::new().await;
+    hand.office.goes_wrong(Spot::End, Fate::Lost);
+    let compose = hand.bench.written(WORDS).await;
+    hand.bench.attach(compose, "notes.txt", b"some notes");
+    let draft = hand.bench.sends(compose).await;
+    hand.unsure().await;
+    hand.bench.cut_parcels();
+    hand.bench.send(WritingCommand::SendAgain { draft });
+    hand.refused_in_doubt(FailureReason::NotAsAgreed).await;
+
+    let compose = hand.bench.next_compose();
+    hand.bench.send(WritingCommand::TakeBack { draft, compose });
+    let content = hand.bench.content(compose).await;
+    assert!(content.body.contains(WORDS));
+    hand.bench.outbox_is_empty().await;
+    // It stays a draft, also after a restart, and nothing looks for the first any more.
+    hand.bench.stop().await;
+    let row = hand.row(draft).await;
+    assert!(row.outbox.is_none() && row.parcels.is_empty());
+    hand.bench.start();
+    let (compose, _) = hand.bench.open(Start::Draft(draft)).await;
+    let draft = hand.bench.sends(compose).await;
+    hand.bench
+        .notice(|notice| *notice == Notice::Sent { draft })
+        .await;
+    let taken = hand.office.post(1).taken();
+    assert_eq!(taken.len(), 2);
+    let ids = [0, 1].map(|one: usize| field(&taken[one].message, "Message-ID"));
+    assert_ne!(ids[0], ids[1], "it is another message");
+    assert_eq!(read(&taken[1].message).files.len(), 1);
     hand.bench.stop().await;
 }
 

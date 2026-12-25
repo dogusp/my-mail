@@ -2,14 +2,15 @@
 # Prints the CHANGELOG.md section of one version: the notes of its GitHub release.
 #
 #   packaging/release-notes.sh 0.1.0
+#   packaging/release-notes.sh Unreleased     what is not released yet, for a trial
 #
 # Fails when the version has no section, or when the section is empty, so a release can never go
 # out without notes. The release workflow (.github/workflows/release.yml) runs it.
 
 set -euo pipefail
 
-if [[ $# -ne 1 || ! $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-    echo "usage: $0 X.Y.Z" >&2
+if [[ $# -ne 1 || ! $1 =~ ^([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?|Unreleased)$ ]]; then
+    echo "usage: $0 X.Y.Z|Unreleased" >&2
     exit 64
 fi
 version="$1"

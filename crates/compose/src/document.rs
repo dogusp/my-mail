@@ -6,13 +6,14 @@
 use std::cell;
 use std::rc::Rc;
 
-use my_mail_sanitize::BODY_ELEMENT;
+use my_mail_sanitize::{BODY_ELEMENT, Shown};
 
 use crate::link::link_target;
 use crate::markup::{Element, Node, NodeId, ROOT, Tree};
 use crate::picture::PictureSource;
 use crate::sheet::Rules;
-use crate::style::{Declarations, Script, Side, Style, colour, font_size};
+use crate::sight::SameColour;
+use crate::style::{Declarations, Rgb, Script, Side, Style, colour, font_size};
 
 /// How far a quote level or an indentation step moves text, in pixels: what `QTextDocument` uses.
 pub(crate) const STEP: f32 = 40.0;
@@ -151,7 +152,7 @@ pub(crate) struct Table {
 pub(crate) struct Cell {
     pub(crate) columns: u32,
     pub(crate) rows: u32,
-    pub(crate) background: Option<crate::style::Rgb>,
+    pub(crate) background: Option<Rgb>,
     pub(crate) blocks: Vec<Block>,
 }
 
@@ -177,7 +178,7 @@ pub(crate) struct Read {
     pub(crate) document: Document,
     /// How many pictures nothing was known about.
     pub(crate) pictures_left_out: usize,
-    /// Whether lines are missing, because there were too many.
+    /// Whether something is missing: lines, because there were too many, or what may be hidden and could not be told.
     pub(crate) is_cut: bool,
 }
 
@@ -203,33 +204,58 @@ pub(crate) fn read_up_to(
     rules: &Rules,
     pictures: &dyn Fn(&str) -> Option<PictureSource>,
 ) -> Read {
-    let mut reader = Reader {
-        most_lines,
-        tree,
-        rules,
-        parents: if rules.is_empty() {
-            Vec::new()
-        } else {
-            tree.parents()
-        },
-        source,
-        pictures,
-        left_out: 0,
-        lines: cell::Cell::new(0),
-    };
+    let mut reader = Reader::new(most_lines, tree, source, rules, pictures);
     let mut out = reader.builder();
     let flow = Flow {
         keeps_spaces: source == Source::Editor,
         ..Flow::default()
     };
     reader.children(root, &flow, &mut out);
-    Read {
-        document: Document {
-            blocks: out.finish(),
-        },
-        pictures_left_out: reader.left_out,
-        is_cut: reader.lines.get() > most_lines,
+    reader.finish(out)
+}
+
+/// Reads some `nodes` of a message, in the look of its body alone, whatever else they stand in. The rules count for them as they
+/// stand in `tree`: beside what is not read, and in what may be hidden.
+pub(crate) fn read_nodes(
+    most_lines: usize,
+    tree: &Tree,
+    nodes: &[NodeId],
+    rules: &Rules,
+    pictures: &dyn Fn(&str) -> Option<PictureSource>,
+) -> Read {
+    let mut reader = Reader::new(most_lines, tree, Source::Mail, rules, pictures);
+    let mut out = reader.builder();
+    let mut flow = Flow::default();
+    let body = tree.find(BODY_ELEMENT);
+    if let Some((id, element)) = body.and_then(|id| Some((id, tree.element(id)?))) {
+        let css = reader.css(id);
+        reader.style_of(element, &css, &mut flow);
+        flow.setting = reader.setting(element, &css, &flow);
     }
+    let parents = tree.parents();
+    // Those that are side by side stand in the same.
+    let mut around = None;
+    for node in nodes {
+        let parent = parents[*node];
+        if around.as_ref().is_none_or(|(id, _)| *id != parent) {
+            around = Some((parent, reader.inside(parent, &parents, &flow)));
+        }
+        let Some((_, Some(flow))) = &around else {
+            continue;
+        };
+        match tree.node(*node) {
+            Node::Text(text) => reader.text(text, parent, flow, &mut out),
+            Node::Element(element) => reader.element(*node, element, flow, &mut out),
+        }
+    }
+    reader.finish(out)
+}
+
+/// Whether nothing around the node `id`, nor it itself, is hidden.
+pub(crate) fn is_shown(tree: &Tree, id: NodeId, rules: &Rules) -> bool {
+    let parents = tree.parents();
+    let around = std::iter::successors(Some(id), |id| (*id != ROOT).then(|| parents[*id]));
+    around.into_iter().all(|id| !rules.of(id, tree).is_hidden())
 }
 
 /// Plain text: every line a paragraph.
@@ -271,6 +297,8 @@ struct Flow {
     style: Style,
     setting: Setting,
     keeps_spaces: bool,
+    /// Text and pictures are there and not seen (`visibility`).
+    is_unseen: bool,
     /// How many quote levels of the editor's margins are already accounted for.
     level: usize,
 }
@@ -278,24 +306,74 @@ struct Flow {
 struct Reader<'a> {
     tree: &'a Tree,
     rules: &'a Rules,
-    parents: Vec<NodeId>,
     source: Source,
     pictures: &'a dyn Fn(&str) -> Option<PictureSource>,
     left_out: usize,
     most_lines: usize,
     /// How many lines of preformatted text were read.
     lines: cell::Cell<usize>,
+    /// Text was left out of which it is not known whether it is seen.
+    is_cut: cell::Cell<bool>,
 }
 
 impl<'a> Reader<'a> {
-    /// What the style sheet and its `style` attribute say about an element.
+    fn new(
+        most_lines: usize,
+        tree: &'a Tree,
+        source: Source,
+        rules: &'a Rules,
+        pictures: &'a dyn Fn(&str) -> Option<PictureSource>,
+    ) -> Self {
+        Self {
+            most_lines,
+            tree,
+            rules,
+            source,
+            pictures,
+            left_out: 0,
+            lines: cell::Cell::new(0),
+            is_cut: cell::Cell::new(false),
+        }
+    }
+
+    fn finish(self, out: Builder) -> Read {
+        Read {
+            document: Document {
+                blocks: out.finish(),
+            },
+            pictures_left_out: self.left_out,
+            is_cut: self.is_cut.get()
+                || self.lines.get() > self.most_lines
+                || self.rules.left_something_out(),
+        }
+    }
+
+    /// What the style sheet and its attributes `style` and `hidden` say about an element.
     fn css(&self, id: NodeId) -> Declarations<'a> {
-        self.rules.of(id, self.tree, &self.parents)
+        self.rules.of(id, self.tree)
+    }
+
+    /// Whether an element is left out with all that is in it. The editor hides nothing.
+    fn is_hidden(&self, css: &Declarations<'_>) -> bool {
+        self.source != Source::Editor && css.is_hidden()
+    }
+
+    /// `flow` in the element `id`, as far as what it stands in hides something; `None` when all of it is.
+    fn inside(&self, id: NodeId, parents: &[NodeId], flow: &Flow) -> Option<Flow> {
+        let mut flow = if id == ROOT {
+            flow.clone()
+        } else {
+            self.inside(parents[id], parents, flow)?
+        };
+        let css = self.css(id);
+        flow.is_unseen = css.is_unseen().unwrap_or(flow.is_unseen);
+        (!css.is_hidden()).then_some(flow)
     }
 
     fn builder(&self) -> Builder {
         Builder {
             last_break_counts: self.source == Source::Editor,
+            joins_quotes: self.source == Source::Editor,
             ..Builder::default()
         }
     }
@@ -304,14 +382,38 @@ impl<'a> Reader<'a> {
         let tree = self.tree;
         for child in tree.children(id) {
             match tree.node(*child) {
-                Node::Text(text) => self.text(text, flow, out),
+                Node::Text(text) => self.text(text, id, flow, out),
                 Node::Element(element) => self.element(*child, element, flow, out),
             }
         }
     }
 
-    fn text(&self, text: &str, flow: &Flow, out: &mut Builder) {
+    /// Whether text in the element `id` is read; `None` when it is not.
+    fn seen_in(&self, id: NodeId) -> Option<Shown> {
+        let sight = self.rules.sight();
+        let shown = sight.shown(id);
+        match shown {
+            Shown::Seen => Some(shown),
+            Shown::SameColour => (sight.same_colour == SameColour::Mended).then_some(shown),
+            Shown::Hidden => None,
+            Shown::TooMuchWork => {
+                self.is_cut.set(true);
+                None
+            }
+        }
+    }
+
+    /// Reads a text that stands in the element `id`.
+    fn text(&self, text: &str, id: NodeId, flow: &Flow, out: &mut Builder) {
+        let Some(shown) = self.seen_in(id).filter(|_| !flow.is_unseen) else {
+            return;
+        };
         let mut style = flow.style.clone();
+        if shown == Shown::SameColour {
+            // Black where it is not on a dark ground.
+            let is_dark = style.colour.is_some_and(|colour| !colour.is_light());
+            style.colour = is_dark.then_some(Rgb(255, 255, 255));
+        }
         if flow.setting.kind != Kind::Text {
             style.size = None;
         }
@@ -351,7 +453,7 @@ impl<'a> Reader<'a> {
 
     fn element(&mut self, id: NodeId, element: &Element, outer: &Flow, out: &mut Builder) {
         let css = self.css(id);
-        if self.source != Source::Editor && (css.is_hidden() || element.attr("hidden").is_some()) {
+        if self.is_hidden(&css) {
             return;
         }
         let mut flow = outer.clone();
@@ -359,7 +461,8 @@ impl<'a> Reader<'a> {
         match element.name.as_str() {
             "br" => out.line_break(flow.setting),
             "hr" => out.block(self.level(&css, &flow), Block::Rule),
-            "img" => self.picture(element, &css, &flow, out),
+            "img" if flow.is_unseen => {}
+            "img" => self.picture(id, element, &css, &flow, out),
             "table" => self.table(id, &css, &flow, out),
             "ul" | "ol" | "menu" | "dir" => self.list(id, element, &flow, out),
             "blockquote" => {
@@ -398,7 +501,7 @@ impl<'a> Reader<'a> {
             "code" | "kbd" | "samp" | "tt" => style.mono = true,
             "sub" => style.script = Some(Script::Sub),
             "sup" => style.script = Some(Script::Super),
-            "mark" => style.background = Some(crate::style::Rgb(255, 255, 0)),
+            "mark" => style.background = Some(Rgb(255, 255, 0)),
             "a" => {
                 if let Some(target) = element.attr("href").and_then(link_target) {
                     style.link = Some(target.into());
@@ -423,6 +526,11 @@ impl<'a> Reader<'a> {
             && self.source != Source::Editor
         {
             flow.keeps_spaces = keeps;
+        }
+        if let Some(is_unseen) = css.is_unseen()
+            && self.source != Source::Editor
+        {
+            flow.is_unseen = is_unseen;
         }
         match element.attr("dir") {
             Some(dir) if dir.eq_ignore_ascii_case("rtl") => flow.setting.rtl = true,
@@ -495,12 +603,12 @@ impl<'a> Reader<'a> {
         if let Some((first, rest)) = children.split_first()
             && let Node::Text(text) = tree.node(*first)
         {
-            self.text(text.strip_prefix('\n').unwrap_or(text), &flow, out);
+            self.text(text.strip_prefix('\n').unwrap_or(text), id, &flow, out);
             children = rest;
         }
         for child in children {
             match tree.node(*child) {
-                Node::Text(text) => self.text(text, &flow, out),
+                Node::Text(text) => self.text(text, id, &flow, out),
                 Node::Element(element) => self.element(*child, element, &flow, out),
             }
         }
@@ -508,6 +616,7 @@ impl<'a> Reader<'a> {
 
     fn picture(
         &mut self,
+        id: NodeId,
         element: &Element,
         css: &Declarations<'_>,
         flow: &Flow,
@@ -527,7 +636,9 @@ impl<'a> Reader<'a> {
             let from_css = css.get(name).and_then(pixels);
             from_css.or_else(|| element.attr(name).and_then(pixels))
         };
-        let alt = element.attr("alt").unwrap_or_default();
+        // Its words are read when it is seen; the size and the colour of a text beside it say nothing about that.
+        let alt = element.attr("alt").filter(|_| self.seen_in(id).is_some());
+        let alt = alt.unwrap_or_default();
         // QTextDocument does not read `&quot;` in an attribute, so a description has none.
         let alt = alt
             .chars()
@@ -557,7 +668,7 @@ impl<'a> Reader<'a> {
             match tree.node(*child) {
                 Node::Element(item) if item.name == "li" => {
                     let css = self.css(*child);
-                    if self.source != Source::Editor && css.is_hidden() {
+                    if self.is_hidden(&css) {
                         continue;
                     }
                     let own = self.level(&css, flow);
@@ -574,7 +685,7 @@ impl<'a> Reader<'a> {
                             Some("unchecked") => "\u{2610} ",
                             _ => "",
                         };
-                        self.text(mark, &inner, &mut content);
+                        self.text(mark, *child, &inner, &mut content);
                     }
                     self.children(*child, &inner, &mut content);
                     items.push(content.finish());
@@ -583,7 +694,7 @@ impl<'a> Reader<'a> {
                 node => {
                     let mut content = self.builder();
                     match node {
-                        Node::Text(text) => self.text(text, flow, &mut content),
+                        Node::Text(text) => self.text(text, id, flow, &mut content),
                         Node::Element(element) => {
                             self.element(*child, element, flow, &mut content);
                         }
@@ -652,7 +763,7 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let css = self.css(*child);
-            if self.source != Source::Editor && css.is_hidden() {
+            if self.is_hidden(&css) {
                 continue;
             }
             let mut inner = flow.clone();
@@ -680,9 +791,7 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let css = self.css(*child);
-            if !matches!(element.name.as_str(), "td" | "th")
-                || (self.source != Source::Editor && css.is_hidden())
-            {
+            if !matches!(element.name.as_str(), "td" | "th") || self.is_hidden(&css) {
                 continue;
             }
             let mut inner = flow.clone();
@@ -785,6 +894,9 @@ struct Builder {
     /// Whether a break after the last text of a paragraph makes another line, as in the editor. In
     /// HTML it does not.
     last_break_counts: bool,
+    /// Two quotes with nothing between them are one: the editor has margins only, which do not say where one ends. In a message
+    /// they are two, perhaps of two people, and stay so.
+    joins_quotes: bool,
 }
 
 impl Builder {
@@ -871,7 +983,15 @@ impl Builder {
 
     fn block(&mut self, level: usize, block: Block) {
         self.close();
-        push_at(&mut self.blocks, level, block);
+        self.add(level, block);
+    }
+
+    fn add(&mut self, level: usize, block: Block) {
+        if level == 0 && !self.joins_quotes {
+            self.blocks.push(block);
+        } else {
+            push_at(&mut self.blocks, level, block);
+        }
     }
 
     fn finish(mut self) -> Vec<Block> {
@@ -880,11 +1000,10 @@ impl Builder {
     }
 }
 
-/// Adds `block` inside `level` quotes, in those at the end when there are any.
+/// Adds `block` inside `level` quotes, in those at the end when there are any, as the editor sees them ([`Builder::joins_quotes`]).
 fn push_at(blocks: &mut Vec<Block>, level: usize, block: Block) {
     if level == 0 {
         match (blocks.last_mut(), block) {
-            // Two quotes with nothing between them are one, as the editor sees them.
             (Some(Block::Quote(before)), Block::Quote(more)) => {
                 for block in more {
                     push_at(before, 0, block);

@@ -221,8 +221,14 @@ impl Known {
         }
     }
 
-    /// The form that shows this. `home` is this computer's zone.
-    pub(super) fn form(&self, now: Timestamp, home: &TimeZone, one_text: bool) -> RepliesForm {
+    /// The form that shows this, and of which of its texts a part is missing, because the editor cannot have all of it. `home`
+    /// is this computer's zone.
+    pub(super) fn shown(
+        &self,
+        now: Timestamp,
+        home: &TimeZone,
+        one_text: bool,
+    ) -> (RepliesForm, [bool; 2]) {
         let own = self.zone.as_deref().and_then(zones::known);
         let (zone, clock) = own.unwrap_or_else(|| {
             let name = home.iana_name().unwrap_or("UTC");
@@ -249,7 +255,9 @@ impl Known {
         } else {
             &self.inside_reply
         };
-        RepliesForm {
+        let (organisation, is_first_cut) = for_editor(organisation);
+        let (everyone_else, is_second_cut) = for_editor(&self.outside_reply);
+        let form = RepliesForm {
             mode: match self.on(now) {
                 RepliesOn::Off => RepliesMode::Off,
                 RepliesOn::On { .. } | RepliesOn::Scheduled { until: None, .. } => RepliesMode::On,
@@ -259,23 +267,32 @@ impl Known {
             until: zones::on_clock(until, &clock).unwrap_or(first),
             zone,
             outside: self.outside,
-            organisation: for_editor(organisation),
-            everyone_else: for_editor(&self.outside_reply),
-        }
+            organisation,
+            everyone_else,
+        };
+        // Where there is one text, nobody sees the other.
+        (form, [is_first_cut, is_second_cut && !one_text])
+    }
+
+    #[cfg(test)]
+    fn form(&self, now: Timestamp, home: &TimeZone, one_text: bool) -> RepliesForm {
+        self.shown(now, home, one_text).0
     }
 }
 
-/// The server's HTML, made safe, as the editor takes it. Its pictures are left out: the editor of replies
-/// has none.
-fn for_editor(html: &str) -> String {
+/// The server's HTML, made safe, as the editor takes it, and whether a part of it is missing. Its pictures are left out: the
+/// editor of replies has none.
+fn for_editor(html: &str) -> (String, bool) {
     if html.trim().is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
-    let fragment = Fragment::from_mail(html).fragment;
-    if fragment.is_empty() {
-        return String::new();
-    }
-    fragment.for_editor(|_| String::new())
+    let read = Fragment::from_mail(html);
+    let text = if read.fragment.is_empty() {
+        String::new()
+    } else {
+        read.fragment.for_editor(|_| String::new())
+    };
+    (text, read.is_cut)
 }
 
 /// The editor's HTML as a message's; `None` when it is far too long.
@@ -285,6 +302,14 @@ fn from_editor(html: &str) -> Option<String> {
     }
     let converted = Fragment::from_editor(html, |_| None).ok()?;
     Some(converted.fragment.html().to_owned())
+}
+
+/// Which texts of `form` are those of `other`.
+pub(super) fn same_texts(form: &RepliesForm, other: &RepliesForm) -> [bool; 2] {
+    [
+        same_text(&form.organisation, &other.organisation),
+        same_text(&form.everyone_else, &other.everyone_else),
+    ]
 }
 
 /// Whether two texts of the editor say the same: it writes what it was given in its own way. Of one that is far too
@@ -351,9 +376,12 @@ pub(super) fn take(form: &mut RepliesForm, other: &RepliesForm, parts: Parts) {
 }
 
 /// A text of the server as the editor would give it back: two that differ only in how they are written
-/// are the same.
+/// are the same. `None` when a part of it cannot be read: two that begin alike may end differently.
 fn settled(html: &str) -> Option<Fragment> {
-    let converted = Fragment::from_editor(&for_editor(html), |_| None).ok()?;
+    let (text, false) = for_editor(html) else {
+        return None;
+    };
+    let converted = Fragment::from_editor(&text, |_| None).ok()?;
     Some(converted.fragment)
 }
 

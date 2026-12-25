@@ -57,6 +57,14 @@ impl Problem {
         }
     }
 
+    /// There is no connection.
+    pub(crate) fn offline() -> Self {
+        Self {
+            reason: ProblemReason::Offline,
+            details: String::new(),
+        }
+    }
+
     /// What was asked for is not there.
     pub(crate) fn not_found() -> Self {
         Self {

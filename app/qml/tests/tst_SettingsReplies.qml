@@ -370,6 +370,31 @@ TestCase {
         verify(!editor.activeFocus)
     }
 
+    function test_a_text_that_is_not_whole_says_so() {
+        const h = make("on")
+        const bar = find(h, "replyMissing")
+        const box = find(h, "replyBox")
+        const above = () => box.mapToItem(h.dialog.page, 0, 0).y
+        waitForRendering(h.dialog.page)
+        const alone = above()
+        verify(!bar.visible)
+        h.replies.textMissing = "This text is too long to show in full here, so a part of it is missing."
+        tryVerify(() => bar.visible && above() > alone)
+        verify(bar.mapToItem(h.dialog.page, 0, bar.height).y <= above(), "over the text, not on it")
+        compare(bar.Accessible.name, h.replies.textMissing)
+        verify(!find(h, "replyEditor").readOnly, "it can be changed")
+        h.replies.textMissing = ""
+        tryVerify(() => above() === alone, 5000, "it goes back: " + above() + ", " + alone)
+    }
+
+    function test_pasted_words_that_stand_for_more_are_told() {
+        const h = make("on")
+        Editor.held = "part"
+        find(h, "replyEditor").pasteFrom(false, false)
+        verify(h.replies.calls.includes("pastedInPart"))
+        Editor.held = ""
+    }
+
     function test_a_failed_save() {
         const h = make("refused")
         const notice = find(h, "repliesNotice")

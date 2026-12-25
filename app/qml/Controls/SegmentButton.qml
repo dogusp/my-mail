@@ -13,7 +13,14 @@ T.Button {
     // Whether this is the place shown now.
     property bool current: false
 
+    // One of several that can be on, each with an outline.
+    property bool outlined: false
+
+    // In a contrast theme the pale fill and the accent's line are those of the ones that are off.
+    readonly property bool lit: Theme.contrast && outlined && current && enabled
+
     readonly property color inkColor: !enabled ? Theme.faint
+                                    : lit ? Theme.accentOn
                                     : current || hovered || down ? Theme.text : Theme.textSoft
 
     implicitWidth: implicitContentWidth + leftPadding + rightPadding
@@ -49,9 +56,10 @@ T.Button {
 
     background: Rectangle {
         radius: Theme.radiusControl
-        color: control.current ? (control.enabled ? Theme.selection : Theme.selectionInactive) : Theme.none
-        border.width: control.current && control.enabled ? Theme.borderWidth : 0
-        border.color: Theme.accent
+        color: control.lit ? Theme.accentFill
+             : control.current ? (control.enabled ? Theme.selection : Theme.selectionInactive) : Theme.none
+        border.width: (control.current || control.outlined) && control.enabled ? Theme.borderWidth : 0
+        border.color: control.current ? Theme.accent : Theme.border
 
         Rectangle {
             objectName: "stateOverlay"

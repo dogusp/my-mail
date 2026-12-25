@@ -172,11 +172,12 @@ fn window(stage: &Stage) -> Option<Element> {
     inside(&stage.hands.app, "AXWindows").into_iter().next()
 }
 
+/// It hides the folders, or shows them on a screen as small as that of the machine for tests.
+const FOLDER_BUTTON: &str = "the folder list";
+
 fn folder_button(stage: &Stage) -> Option<Place> {
     let seen = stage.hands.everything();
-    let it = seen
-        .iter()
-        .find(|(name, _)| name.starts_with("Hide the folder list"));
+    let it = seen.iter().find(|(name, _)| name.contains(FOLDER_BUTTON));
     it.and_then(|(_, element)| place(element))
 }
 
@@ -302,15 +303,17 @@ fn names_and_roles(stage: &Stage, row: &str, found: &mut Findings) {
     std::fs::write(stage.folder.join("voiceover.txt"), table).unwrap();
     found.note(format!("{} things are said to VoiceOver", known.len()));
     found.check(nameless.is_empty(), format!("without a name: {nameless:?}"));
-    for (wanted, role) in [
-        ("Hide the folder list", "AXButton"),
-        ("Search", "AXTextField"),
-    ] {
+    for (wanted, role) in [(FOLDER_BUTTON, "AXButton"), ("Search", "AXTextField")] {
         let is_there = known
             .iter()
             .any(|(name, kind)| kind == role && name.contains(wanted));
         found.check(is_there, format!("{wanted:?} is said to be an {role}"));
     }
+    // The menu bar says it, and our header stands there.
+    let title = known
+        .iter()
+        .any(|(name, role)| name == "my-mail" && role == "AXStaticText");
+    found.check(!title, "the system writes no title into the header");
     // Qt has several roles for a row, and only the picture of all tells which it gives.
     let rows: Vec<_> = known
         .iter()

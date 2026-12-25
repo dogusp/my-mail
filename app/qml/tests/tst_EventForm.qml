@@ -1,0 +1,498 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtTest
+import QtQuick.Templates as T
+import MyMail
+import "mock" as Core
+
+// The form of an event, its repeat panel and "When everybody can" (DESIGN §3.29, §3.44), over the stand-ins of the core.
+TestCase {
+    id: testCase
+
+    name: "EventForm"
+    width: 1040
+    height: 720
+    visible: true
+    when: windowShown
+
+    Component {
+        id: hostComponent
+
+        FocusScope {
+            property alias form: form
+            property alias repeat: repeat
+            property alias times: times
+            property alias startDay: startDay
+            property alias endDay: endDay
+            property alias zones: zones
+            property alias people: people
+            property alias files: files
+            property alias words: words
+            property alias view: view
+
+            focus: true
+
+            Core.EventForm { id: form }
+            Core.EventRepeat { id: repeat }
+            Core.FreeTimes { id: times }
+            Core.RepliesDay { id: startDay }
+            Core.RepliesDay { id: endDay }
+            Core.RepliesZones { id: zones }
+            Core.Recipients { id: people }
+            Core.Recipients { id: optional }
+            Core.Suggestions { id: suggestions }
+            Core.DraftFiles { id: files }
+            Core.Draft { id: words; hasSignature: false }
+            EventForm {
+                id: view
+
+                anchors.fill: parent
+                focus: true
+                form: form
+                repeat: repeat
+                freeTimes: times
+                startDay: startDay
+                endDay: endDay
+                zones: zones
+                people: people
+                optionalPeople: optional
+                suggestions: suggestions
+                files: files
+                words: words
+            }
+        }
+    }
+
+    function init() {
+        Session.reset()
+        failOnWarning(/TypeError|ReferenceError|Binding loop/)
+    }
+    function cleanupTestCase() {
+        Session.reset()
+    }
+    function make(width: int, fill: var): var {
+        const host = createTemporaryObject(hostComponent, testCase, { width: width, height: 700 })
+        host.form.meeting()
+        host.times.everybody()
+        host.people.fill(["Jonas Weber <jonas@example.com>", "Mara Lindqvist <mara@example.com>", "Sam Lee <sam@example.org>"])
+        if (fill)
+            fill(host)
+        waitForRendering(host)
+        host.view.focusStart()
+        host.form.calls = []
+        return host
+    }
+    function part(owner: var, name: string): var {
+        const found = findChild(owner, name) ?? (owner.contentItem ? findChild(owner.contentItem, name) : null)
+        verify(found, name)
+        return found
+    }
+    // The open menu that has this line.
+    function pick(owner: Item, line: string) {
+        tryVerify(() => owner.menu.opened)
+        mouseClick(part(owner.menu, "menu-" + line))
+        tryCompare(owner.menu, "visible", false)
+    }
+
+    // --- The rows ---
+
+    function test_it_starts_in_the_title_or_the_people() {
+        const host = make(1040)
+        verify(part(host, "formTitle").activeFocus)
+        host.form.startsAt = "people"
+        host.view.focusStart()
+        verify(!part(host, "formTitle").activeFocus)
+        for (const key of "ana@example.com,")
+            keyClick(key)
+        compare(host.people.count, 4)
+    }
+
+    function test_the_act_is_send_only_with_people() {
+        const host = make(1040)
+        compare(part(host, "formSend").text, "Send")
+        compare(part(host, "formKept").text, "Kept on this computer until you send it")
+        host.form.sends = false
+        compare(part(host, "formSend").text, "Save")
+        verify(!part(host, "formKept").visible)
+    }
+
+    function test_the_keys_act_from_anywhere_data(): var {
+        return [{ tag: "send", key: Qt.Key_Return, held: Qt.ControlModifier, call: "send" }, { tag: "send too", key: Qt.Key_S, held: Qt.AltModifier, call: "send" },
+                { tag: "attach", key: Qt.Key_A, held: Qt.ControlModifier | Qt.ShiftModifier, call: "attachFiles" },
+                { tag: "discard", key: Qt.Key_D, held: Qt.ControlModifier | Qt.ShiftModifier, call: "discard" }]
+    }
+    function test_the_keys_act_from_anywhere(data: var) {
+        const host = make(1040)
+        for (const at of [part(host, "formTitle"), part(host, "formReminder"), part(host, "freeGrid")]) {
+            at.forceActiveFocus()
+            host.form.calls = []
+            keyClick(data.key, data.held)
+            compare(host.form.calls, [data.call])
+        }
+    }
+
+    function test_what_is_still_being_typed_is_sent() {
+        const host = make(1040)
+        host.form.startsAt = "people"
+        host.view.focusStart()
+        for (const key of "ana@example.com")
+            keyClick(key)
+        compare(host.people.count, 3)
+        mouseClick(part(host, "formSend"))
+        compare(host.people.count, 4)
+        verify(host.words.calls.some(call => call.startsWith("setContent")))
+        compare(host.form.calls, ["send"])
+    }
+
+    function test_a_problem_gets_the_keyboard() {
+        const host = make(1040)
+        const end = part(host, "formUntil")
+        end.input.forceActiveFocus()
+        end.input.selectAll()
+        for (const key of "10:00")
+            keyClick(key)
+        verify(end.input.invalid)
+        compare(end.input.Accessible.description, "The end is before the start.")
+        compare(part(host, "formWarning0").visible, true)
+        part(host, "formTitle").forceActiveFocus()
+        keyClick(Qt.Key_Return, Qt.ControlModifier)
+        verify(end.input.activeFocus)
+        host.form.problem("calendar", "Give the event a calendar.")
+        keyClick(Qt.Key_Return, Qt.ControlModifier)
+        verify(part(host, "formCalendar").activeFocus)
+        verify(part(host, "formCalendar").invalid)
+    }
+
+    function test_the_times_are_typed_or_chosen() {
+        const host = make(1040)
+        const start = part(host, "formFrom")
+        start.input.forceActiveFocus()
+        start.input.selectAll()
+        for (const key of "9")
+            keyClick(key)
+        compare(host.form.calls, ["setFrom 9"])
+        host.form.setFrom("09:00")
+        part(host, "formTitle").forceActiveFocus()
+        compare(start.input.text, "09:00")
+        const end = part(host, "formUntil")
+        end.input.forceActiveFocus()
+        keyClick(Qt.Key_Down)
+        const menu = part(end, "eventTimes")
+        tryCompare(menu, "opened", true)
+        // It opens at the time there is, with what each would mean.
+        tryVerify(() => part(menu, "menu-12:00").activeFocus)
+        compare(part(menu, "menu-12:30").Accessible.name, "12:30, 1 h 30 min")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(menu, "visible", false)
+        compare(host.form.untilText, "12:30")
+        compare(end.input.Accessible.name, "End")
+    }
+
+    function test_the_half_hours_of_a_whole_day_scroll() {
+        const host = make(1040)
+        const start = part(host, "formFrom")
+        start.input.forceActiveFocus()
+        keyClick(Qt.Key_Down)
+        const menu = part(start, "eventTimes")
+        tryCompare(menu, "opened", true)
+        verify(menu.height <= Theme.eventMenuRows * (Theme.menuRowHeight + Theme.menuGap) + 2 * Theme.menuPadding)
+        const now = part(menu, "menu-11:00")
+        tryVerify(() => now.activeFocus)
+        const at = now.mapToItem(menu.contentItem, 0, 0).y
+        verify(at >= 0 && at + now.height <= menu.contentItem.height)
+    }
+
+    function test_the_days_and_the_zone_have_their_panels() {
+        const host = make(1040)
+        const day = part(host, "formDay")
+        day.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        const panel = part(host, "formDayPanel")
+        tryCompare(panel, "opened", true)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "visible", false)
+        verify(host.startDay.calls.length > 0)
+        compare(host.endDay.calls, [])
+        tryCompare(day, "activeFocus", true)
+        mouseClick(part(host, "formAllDay"))
+        compare(host.form.allDay, true)
+        verify(!part(host, "formFrom").visible)
+        verify(!part(host, "formZone").visible)
+        waitForRendering(host)
+        mouseClick(part(host, "formUntilDay"))
+        tryCompare(panel, "opened", true)
+        verify(host.endDay.calls.length > 0)
+        keyClick(Qt.Key_Escape)
+        tryCompare(panel, "visible", false)
+        host.form.setAllDay(false)
+        waitForRendering(host)
+        mouseClick(part(host, "formZone"))
+        tryCompare(part(host, "formZonePanel"), "opened", true)
+    }
+
+    function test_the_choices_are_the_core_s() {
+        const host = make(1040)
+        const button = (name) => { const at = part(host, name); mouseClick(at); return at }
+        pick(button("formShowsAs"), "0")
+        pick(button("formReminder"), "1")
+        pick(button("formCategory"), "2")
+        pick(button("formRepeat"), "3")
+        mouseClick(part(host, "formOnline"))
+        mouseClick(part(host, "formPrivate"))
+        mouseClick(part(host, "formAttach"))
+        mouseClick(part(host, "formDiscard"))
+        compare(host.form.calls, ["chooseShowsAs 0", "chooseReminder 1", "chooseCategory 2", "chooseRepeat week", "setOnline false", "setPrivate true",
+                                  "attachFiles", "discard"])
+        verify(part(host, "formPrivate").Accessible.checked)
+        verify(part(host, "privateOn").visible)
+        compare(part(host, "formReminder").Accessible.name, "Reminder: 15 minutes before")
+    }
+
+    function test_places_used_before_are_suggested() {
+        const host = make(1040, host => host.form.setPlace(""))
+        const place = part(host, "formPlace")
+        place.forceActiveFocus()
+        for (const key of "room")
+            keyClick(key)
+        const list = part(place, "placeList")
+        tryCompare(list, "opened", true)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(list, "visible", false)
+        compare(place.text, "Room 4")
+        verify(part(host, "formPlaceFree").visible)
+        verify(place.activeFocus)
+        // What nobody knows stays as it is typed.
+        for (const key of "x")
+            keyClick(key)
+        compare(host.form.place, "Room 4x")
+        verify(!list.visible)
+        verify(!part(host, "formPlaceFree").visible)
+    }
+
+    function test_the_optional_people_come_when_asked_for() {
+        const host = make(1040)
+        verify(!part(host, "formOptional").visible)
+        mouseClick(part(host, "formShowOptional"))
+        verify(part(host, "formOptional").visible)
+        verify(part(host, "formOptional").input.activeFocus)
+        verify(!part(host, "formShowOptional").visible)
+    }
+
+    function test_somebody_else_s_meeting_keeps_one_s_own_part() {
+        const host = make(1040, host => { host.form.ownPart = true; host.form.calendarNote = "Priya Raman organises it" })
+        verify(part(host, "formTitle").readOnly)
+        verify(part(host, "formPlace").readOnly)
+        for (const name of ["formCalendar", "formDay", "formFrom", "formUntil", "formAllDay", "formRepeat", "formZone", "formOnline", "formAttach"])
+            verify(!part(host, name).enabled, name)
+        for (const name of ["formShowsAs", "formReminder", "formCategory", "formPrivate", "formSend"])
+            verify(part(host, name).enabled, name)
+        verify(!part(host, "formFormat").visible)
+        compare(part(host, "formCalendarNote").text, "Priya Raman organises it")
+        host.form.held = true
+        for (const name of ["formShowsAs", "formReminder", "formCategory", "formPrivate", "formSend", "formDiscard"])
+            verify(!part(host, name).enabled, name)
+    }
+
+    function test_what_was_changed_elsewhere_is_offered() {
+        const host = make(1040, host => host.form.warn())
+        mouseClick(part(host, "action-keep-mine"))
+        compare(host.form.calls, ["act keep-mine"])
+        compare(part(host, "formWarning1").visible, true)
+        verify(!findChild(host, "formWarning3"))
+    }
+
+    // --- Repeat ---
+
+    function test_something_else_is_said_in_a_sentence() {
+        const host = make(1040)
+        mouseClick(part(host, "formRepeat"))
+        pick(part(host, "formRepeat"), "6")
+        const panel = part(host, "repeatPanel")
+        tryCompare(panel, "opened", true)
+        compare(panel.width, Theme.repeatPanelWidth)
+        compare(part(panel, "repeatSummary").text, "Every second Wednesday, 8 times, until 31 March 2027")
+        const wednesday = part(panel, "repeatDay2")
+        compare(wednesday.Accessible.name, "Wednesday")
+        verify(wednesday.current)
+        mouseClick(wednesday)
+        compare(part(panel, "repeatSummary").text, "Choose a day.")
+        verify(!part(panel, "repeatDone").enabled)
+        mouseClick(part(panel, "repeatDay0"))
+        verify(part(panel, "repeatDone").enabled)
+        mouseClick(part(panel, "repeatUnit"))
+        pick(part(panel, "repeatUnit"), "2")
+        verify(!wednesday.visible)
+        mouseClick(part(panel, "repeatUntil"))
+        pick(part(panel, "repeatUntil"), "2")
+        const count = part(panel, "repeatTimes")
+        verify(count.visible)
+        count.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Up)
+        compare(host.repeat.times, 11)
+        mouseClick(part(panel, "repeatUntil"))
+        pick(part(panel, "repeatUntil"), "1")
+        const days = part(panel, "repeatDayPanel")
+        tryCompare(days, "opened", true)
+        keyClick(Qt.Key_Escape)
+        tryCompare(days, "visible", false)
+        verify(panel.visible)
+        mouseClick(part(panel, "repeatDone"))
+        tryCompare(panel, "visible", false)
+        compare(host.repeat.calls, ["toggleDay 2", "toggleDay 0", "confirm"])
+    }
+
+    // --- When everybody can ---
+
+    function test_the_columns_say_what_they_mean() {
+        const host = make(1040)
+        const panel = part(host, "formFreeTimes")
+        compare(panel.width, Theme.freeTimesWidth)
+        const mara = part(panel, "freeColumn2")
+        verify(findChild(mara, "freeBlock-busy") && findChild(mara, "freeBlock-maybe") && findChild(mara, "freeStripes"))
+        verify(findChild(part(panel, "freeColumn3"), "freeBlock-away"))
+        const sam = part(panel, "freeColumn4")
+        verify(part(sam, "freeUnknown").visible)
+        compare(sam.Accessible.name, "Sam Lee: not known.")
+        verify(!part(mara, "freeUnknown").visible)
+        const frame = part(panel, "freeFrame")
+        compare(frame.y, 11 * Theme.freeTimesHour)
+        compare(frame.height, Theme.freeTimesHour)
+        compare(frame.width, part(panel, "freeGrid").width)
+    }
+
+    function test_the_chosen_time_is_on_screen() {
+        const host = make(1040)
+        const scroll = part(host, "freeScroll")
+        const frame = part(host, "freeFrame")
+        tryVerify(() => frame.y >= scroll.contentY && frame.y + frame.height <= scroll.contentY + scroll.height)
+        const grid = part(host, "freeGrid")
+        grid.forceActiveFocus(Qt.TabFocusReason)
+        for (let i = 0; i < 40; ++i)
+            keyClick(Qt.Key_Down)
+        compare(host.times.from, 660 + 600)
+        tryVerify(() => frame.y >= scroll.contentY && frame.y + frame.height <= scroll.contentY + scroll.height)
+    }
+
+    function test_the_keys_and_the_pointer_choose_a_time() {
+        const host = make(1040)
+        const list = part(host, "freeSuggestions")
+        list.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Up)
+        compare(host.times.calls, ["chooseSuggestion 1", "chooseSuggestion 0"])
+        verify(part(list, "suggestion0").Accessible.checked)
+        mouseClick(part(list, "suggestion2"))
+        compare(host.times.from, 990)
+        host.times.calls = []
+        const grid = part(host, "freeGrid")
+        grid.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Up)
+        compare(host.times.timeText, "16:15–17:15")
+        keyClick(Qt.Key_Down, Qt.ShiftModifier)
+        compare(host.times.timeText, "16:15–17:30")
+        compare(grid.Accessible.description, "16:15 to 17:30: three free, one not known.")
+        keyClick(Qt.Key_Right)
+        compare(host.times.calls, ["goDay 1"])
+        const hour = Theme.freeTimesHour
+        mousePress(grid, 30, 14 * hour + 2)
+        mouseMove(grid, 30, 15 * hour - 1)
+        mouseMove(grid, 30, 15 * hour + hour / 2 - 1)
+        mouseRelease(grid, 30, 15 * hour + hour / 2 - 1)
+        compare(host.times.timeText, "14:00–15:30")
+        compare(host.times.calls[host.times.calls.length - 1], "release 14:00–15:30")
+        mouseClick(part(host, "freeAfter"))
+        mouseClick(part(host, "freeBefore"))
+        compare(host.times.calls.slice(-2), ["goDay 1", "goDay -1"])
+    }
+
+    function test_without_people_it_is_one_s_own_day() {
+        const host = make(1040, host => { host.times.suggestions = []; host.times.own(); host.times.note = "Personal can't show when others are free. This is your own day." })
+        verify(!part(host, "freeSuggestions").visible)
+        verify(part(host, "freeNote").visible)
+        compare(part(host, "freeColumn0").width, part(host, "freeGrid").width)
+        verify(!findChild(host, "freeColumn1"))
+    }
+
+    // --- Narrow ---
+
+    function test_a_narrow_form_opens_the_times_as_a_page() {
+        const host = make(500)
+        verify(!part(host, "formFreeTimes").visible)
+        compare(part(host, "formFreeText").text, "All free · Sam Lee isn't known")
+        verify(part(host, "formFreeText").width > 0)
+        verify(!part(host, "formKept").visible)
+        compare(part(host, "formSend").Accessible.description, "Kept on this computer until you send it")
+        const find = part(host, "formFind")
+        find.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        const page = part(host, "formFindPage")
+        tryCompare(page, "visible", true)
+        verify(part(page, "freeSuggestions").activeFocus)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Escape)
+        verify(!page.visible)
+        verify(find.activeFocus)
+        compare(host.times.from, 660)
+        mouseClick(find)
+        mouseClick(part(page, "suggestion2"))
+        mouseClick(part(page, "formUseTime"))
+        verify(!page.visible)
+        compare(host.times.calls[host.times.calls.length - 1], "use 16:30–17:30")
+        host.view.find()
+        mouseClick(part(page, "formFindBack"))
+        verify(!page.visible)
+        compare(host.times.calls[host.times.calls.length - 1], "putBack")
+    }
+
+    function test_nothing_leaves_a_narrow_form_data(): var {
+        return [{ tag: "500", width: 500, scale: 1 }, { tag: "500 at 150 %", width: 500, scale: 1.5 }, { tag: "1040 at 150 %", width: 1040, scale: 1.5 }]
+    }
+    function test_nothing_leaves_a_narrow_form(data: var) {
+        Session.textScale = data.scale
+        const host = make(data.width, host => { host.form.warn(); host.files.fill() })
+        for (const name of ["formSend", "formAttach", "formPrivate", "formDiscard", "formCalendar", "formTitle", "formShowOptional", "formDay", "formFrom", "formUntil",
+                            "formLength", "formAllDay", "formRepeat", "formZone", "formWarning0", "formPlace", "formPlaceFree", "formOnline", "formShowsAs",
+                            "formReminder", "formCategory"]) {
+            const item = part(host, name)
+            const at = item.mapToItem(host.view, 0, 0)
+            verify(at.x >= 0 && at.x + item.width <= data.width + 0.5, name + " " + at.x + " " + item.width)
+        }
+        // The buttons of the bar stand beside each other, and so do the choices of a row.
+        const beside = (one, other) => {
+            const first = part(host, one), second = part(host, other)
+            const a = first.mapToItem(host.view, 0, 0), b = second.mapToItem(host.view, 0, 0)
+            verify(a.y + first.height <= b.y + 0.5 || a.x + first.width <= b.x + 0.5, one + " over " + other)
+        }
+        beside("formPrivate", "formDiscard")
+        beside("formReminder", "formCategory")
+        beside("formPlace", "formPlaceFree")
+        beside("formPlaceFree", "formOnline")
+        const body = part(host, "formBody")
+        verify(body.contentHeight > body.height)
+        // What the keyboard comes to is scrolled to.
+        part(host, "formCategory").forceActiveFocus(Qt.TabFocusReason)
+        const category = part(host, "formCategory")
+        tryVerify(() => {
+            const y = category.mapToItem(body, 0, 0).y
+            return y >= 0 && y + category.height <= body.height + 0.5
+        })
+    }
+
+    function test_the_files_stand_under_the_text() {
+        const host = make(1040, host => host.files.fill())
+        const tray = part(host, "formFiles")
+        verify(tray.visible)
+        const card = part(tray, "file0")
+        card.focusRemove(Qt.TabFocusReason)
+        host.files.clear()
+        tryCompare(tray, "visible", false)
+        host.files.fill()
+        part(tray, "file2").retryRequested()
+        compare(host.files.calls, ["tryAgain 2"])
+    }
+}

@@ -1,16 +1,21 @@
-# Drafts the GitHub release of a version tag (the `release` skill).
+# Drafts the GitHub release of a version tag (the `release` skill), or tries everything but that.
 #
 # Only the owner tags a release, after testing the build on real accounts (CLAUDE.md, "Never
-# release on your own"). Pushing the tag `vX.Y.Z` runs the whole CI, checks that the tag, Cargo.toml
-# and CHANGELOG.md agree, and creates a *draft* release with the changelog section as notes, the Flatpak
-# bundle, the .deb, the AppImage and the .rpm, the source of the libraries they carry, and the SHA-256
-# checksums of all. Nothing is published until the owner publishes the draft.
+# release on your own"). Pushing the tag `vX.Y.Z` checks that the tag, Cargo.toml, CHANGELOG.md and the AppStream metadata
+# agree, runs the whole CI, builds every package, tries each installed, and creates a *draft* release: the changelog section as
+# notes, the Flatpak, the .deb, the AppImage, the .rpm, the .exe, the .dmg, the source of the libraries they carry, and the
+# SHA-256 checksums of all. Nothing is published until the owner publishes the draft.
+#
+# Started by hand it is a trial: the same for any commit, without a draft. What a release would offer is an artifact for 3 days.
+#
+#   gh workflow run release.yml --ref main
 
 name: Release
 
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,17 +25,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  notes:
+    name: Version and notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against Cargo.toml, CHANGELOG.md and the AppStream metadata
+        if: github.event_name == 'push'
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if [[ "$version" != "$cargo_version" ]]; then
+            echo "::error::The tag says $version, Cargo.toml says $cargo_version."
+            exit 1
+          fi
+          if ! grep -F "version=\"$version\"" packaging/flatpak/io.github.dogusp.my-mail.metainfo.xml | grep -F "<release " | grep -qvF development; then
+            echo "::error::The AppStream metadata has no release $version."
+            exit 1
+          fi
+          packaging/release-notes.sh "$version" > "$RUNNER_TEMP/notes.md"
+
+      - name: What is not released yet
+        if: github.event_name != 'push'
+        run: packaging/release-notes.sh Unreleased > "$RUNNER_TEMP/notes.md"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes.md
+          retention-days: 3
+          if-no-files-found: error
+
   ci:
     name: CI
+    needs: notes
     uses: ./.github/workflows/ci.yml
 
-  # The packages for direct download (docs/DEVELOPMENT.md, "Packages"), built from the tag and from
+  # The packages for Linux (docs/DEVELOPMENT.md, "Packages"), built from the tag and from
   # scratch, then installed and started on clean systems. No cache.
   packages:
     name: Packages (${{ matrix.name }})
     needs: ci
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     strategy:
       matrix:
         include:
@@ -60,7 +101,23 @@ jobs:
       - name: Install, start, read a message and remove, on every system
         run: packaging/test-packages.sh "$RUNNER_TEMP/packages"
 
-      # Whoever ships Qt has to offer its source as well.
+      # The bundle the CI run above built from this tag, where it has already checked the programs inside for test
+      # hooks (packaging/check-release-binary.sh). Here are the small programs to try it with, made for the .deb.
+      - name: Get the Flatpak
+        if: matrix.artifact == 'packages-own-qt'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: my-mail-x86_64.flatpak
+          path: ${{ runner.temp }}/flatpak
+
+      - name: Install the Flatpak and try it
+        if: matrix.artifact == 'packages-own-qt'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends flatpak dbus
+          dbus-run-session -- packaging/tests/flatpak.sh "$RUNNER_TEMP/flatpak/my-mail.flatpak" "$RUNNER_TEMP/packages"
+
+      # Whoever ships Qt has to offer its source as well. One archive for all packages: the versions are the same.
       - name: Collect the source of what the packages carry
         if: matrix.artifact == 'packages-own-qt'
         run: packaging/collect-sources.sh "$RUNNER_TEMP/packages"
@@ -68,66 +125,86 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
-          path: |
-            ${{ runner.temp }}/packages/packages
-            !${{ runner.temp }}/packages/packages/SHA256SUMS
+          path: ${{ runner.temp }}/packages/packages
           compression-level: 0
           retention-days: 3
           if-no-files-found: error
 
-  draft:
-    name: Draft the GitHub release
-    needs: [ci, packages]
+  # The installer for Windows and the disk image for macOS, built and then tried on machines that have neither Qt nor what
+  # built them, by the same jobs as every trial of them.
+  windows-and-macos:
+    name: Windows and macOS
+    needs: ci
+    uses: ./.github/workflows/ports.yml
+    with:
+      systems: all
+      parts: packages
+
+  assemble:
+    name: Every file and its checksum
+    needs: [packages, windows-and-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check the tag against Cargo.toml and CHANGELOG.md
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          cargo_version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
-          if [[ "$version" != "$cargo_version" ]]; then
-            echo "::error::The tag says $version, Cargo.toml says $cargo_version."
-            exit 1
-          fi
-          packaging/release-notes.sh "$version" > "$RUNNER_TEMP/notes.md"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-
-      # The bundle the CI run above built from this tag. CI's Flatpak job has already checked the
-      # binary inside it for test hooks (packaging/check-release-binary.sh); this job runs only if
-      # that passed.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: my-mail-x86_64.flatpak
+          path: parts/flatpak
+
+      # packages-own-qt, packages-fedora
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: parts
+
+      # package-Windows, package-macOS
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: parts
+
+      - name: See that everything is there and write the checksums
+        env:
+          TRIAL: ${{ github.event_name != 'push' && '--trial' || '' }}
+        run: packaging/assemble-release.sh ${TRIAL:+"$TRIAL"} parts dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  # The one job that may write, and only for a tag that was pushed. It builds nothing and runs nothing of the repository.
+  draft:
+    name: Draft the GitHub release
+    needs: [notes, assemble]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
           path: dist
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: packages-*
-          merge-multiple: true
-          path: dist
-
-      - name: Name the bundle, see that everything is there and write the checksums
-        working-directory: dist
-        run: |
-          mv my-mail.flatpak "my-mail-${VERSION}-x86_64.flatpak"
-          for file in "my-mail_${VERSION}-1_amd64.deb" "my-mail-${VERSION}-x86_64.AppImage" \
-            "my-mail-${VERSION}-x86_64.AppImage.zsync" "my-mail-${VERSION}-1.fc45.x86_64.rpm" \
-            "my-mail-${VERSION}-sources.tar"; do
-            [[ -s "$file" ]] || { echo "::error::$file was not built."; exit 1; }
-          done
-          sha256sum -- my-mail* > SHA256SUMS
-          cat SHA256SUMS
+          name: release-notes
 
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          (cd dist && sha256sum --check --strict SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-            --title "my-mail $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
+            --title "my-mail ${GITHUB_REF_NAME#v}" --notes-file notes.md \
             dist/my-mail* dist/SHA256SUMS

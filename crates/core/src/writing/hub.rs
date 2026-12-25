@@ -60,7 +60,7 @@ use super::server_draft::{
 use super::signatures::Shelf;
 use super::view::{
     Closed, ComposeId, Content, DraftKind, DraftState, FileFault, FileProgress, FileRow, MailTask,
-    Notice, OutboxMessage, OutboxTask, PictureFrom, Question, SaveState, SendBlocker,
+    Missing, Notice, OutboxMessage, OutboxTask, PictureFrom, Question, SaveState, SendBlocker,
     ShownSignature, SignatureChange, Start, WritingCommand, WritingEvent,
 };
 use super::{Input, Parts, WritingConfig};
@@ -240,6 +240,17 @@ impl Window {
             quote_at: self.extra.quote_at.map(Timestamp::unix_millis),
             is_too_long: self.is_long,
             is_past: false,
+            missing: self.missing(),
+        }
+    }
+
+    /// Of which texts a part is missing. Without a quote nothing of it is.
+    fn missing(&self) -> Missing {
+        let has_quote = self.draft.quote.is_some();
+        Missing {
+            text: self.extra.missing.text,
+            quote: self.extra.missing.quote && has_quote,
+            sent_quote: self.extra.missing.sent_quote && has_quote,
         }
     }
 
@@ -842,6 +853,7 @@ impl<M: Mailbox> Hub<M> {
             }
         }
         for parcel in self.parcels.values_mut() {
+            parcel.end_search();
             parcel.hurry(now);
         }
         // Nothing here knows of them after the next start, unless they can be written down now.
@@ -1645,7 +1657,8 @@ impl<M: Mailbox> Hub<M> {
             window.add_pictures(pictures);
         }
         window.created = window.draft.clone();
-        self.emit(WritingEvent::Opened(Box::new(content_of(compose, &window))));
+        let content = content_of(compose, &mut window);
+        self.emit(WritingEvent::Opened(Box::new(content)));
         let account = window.draft.from.account;
         for file in &window.draft.attachments {
             let Some(content_id) = &file.content_id else {
@@ -1871,7 +1884,11 @@ impl<M: Mailbox> Hub<M> {
         let quote = match quote {
             ReadQuote::AsBefore => window.draft.quote.clone(),
             ReadQuote::TakenOut => None,
-            ReadQuote::Changed(quote) => Some(quote),
+            ReadQuote::Changed(quote) => {
+                // From now on it is what the editor had that goes out.
+                window.extra.missing.sent_quote |= window.extra.missing.quote;
+                Some(quote)
+            }
         };
         if window.draft.quote != quote {
             window.draft.quote = quote;
@@ -3027,6 +3044,11 @@ impl<M: Mailbox> Hub<M> {
         if window.length != Length::Usual {
             return Some(SendBlocker::TooLong);
         }
+        // It would stay in the outbox for ever, which says that it goes by itself.
+        let from = self.own(window.draft.from.account);
+        if from.is_some_and(|own| !own.mailbox.at().can_send()) {
+            return Some(SendBlocker::NoWay);
+        }
         let blocker = check(&window.draft, &self.words)
             .blockers
             .into_iter()
@@ -3513,7 +3535,11 @@ impl<M: Mailbox> Hub<M> {
                 uploading,
             };
         }
-        if self.is_offline() || parcel.waits_for_connection() {
+        if self.way(parcel.row.account) == Way::Parcel {
+            // Nothing is saved there yet, and nobody is told that it will be.
+            let cannot = ProviderError::Unsupported("saving drafts at this account's server");
+            SaveState::Warning(Problem::from_provider(&cannot))
+        } else if self.is_offline() || parcel.waits_for_connection() {
             SaveState::Local { at }
         } else {
             SaveState::Saving
@@ -3536,7 +3562,17 @@ impl<M: Mailbox> Hub<M> {
     }
 }
 
-fn content_of(compose: ComposeId, window: &Window) -> Content {
+/// The texts for the editors. What they cannot have of them is noted in the window.
+fn content_of(compose: ComposeId, window: &mut Window) -> Content {
+    let quote = window.draft.quote.as_ref().map(|quote| {
+        let read = quote.to_fragment();
+        let html = read.fragment.for_editor(picture_name);
+        (html, read.is_cut, quote.is_cut())
+    });
+    let (quote, is_quote_cut, is_sent_cut) = quote.unwrap_or_default();
+    window.extra.missing.text |= window.is_copy;
+    window.extra.missing.quote |= is_quote_cut || is_sent_cut;
+    window.extra.missing.sent_quote |= is_sent_cut;
     let draft = &window.draft;
     Content {
         compose,
@@ -3547,14 +3583,11 @@ fn content_of(compose: ComposeId, window: &Window) -> Content {
             .content()
             .map(|content| content.for_editor(picture_name))
             .unwrap_or_default(),
-        quote: draft
-            .quote
-            .as_ref()
-            .map(|quote| quote.to_fragment().fragment.for_editor(picture_name))
-            .unwrap_or_default(),
+        quote,
         quote_from: window.extra.quote_from.clone(),
         quote_at: window.extra.quote_at,
         is_copy: window.is_copy,
+        missing: window.missing(),
     }
 }
 

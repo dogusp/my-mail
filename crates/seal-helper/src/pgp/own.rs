@@ -23,6 +23,7 @@ use sequoia_openpgp::{Cert, Packet, Profile};
 
 use super::keys::{is_affordable, is_elsewhere, is_here, pair, stored, subkey, unlocked};
 use super::policy;
+use crate::library;
 use crate::smime::time;
 
 /// A part of a key with its secret.
@@ -60,7 +61,7 @@ pub(crate) fn make(
     let builder = CertBuilder::new()
         .set_profile(Profile::RFC4880)
         .and_then(|builder| builder.set_features(Features::empty().set_seipdv1()))
-        .map_err(|_| Why::Library)?;
+        .map_err(|_| library())?;
     let (cert, _) = builder
         .set_cipher_suite(CipherSuite::Cv25519)
         .set_creation_time(now)
@@ -69,7 +70,7 @@ pub(crate) fn make(
         .add_signing_subkey()
         .add_transport_encryption_subkey()
         .generate()
-        .map_err(|_| Why::Library)?;
+        .map_err(|_| library())?;
     let parts = cert.keys().secret().map(|one| one.key().clone()).collect();
     finish(cert, parts, Vec::new(), passphrase, Form::Ours)
 }
@@ -171,13 +172,13 @@ fn renew(cert: Cert, own: &Locked, until: SystemTime, now: SystemTime) -> Result
         if let Ok(direct) = valid.direct_key_signature() {
             let first = cert.primary_key().key();
             let signed = lasting(direct, made, until, now)?.sign_direct_key(&mut primary, first);
-            signatures.push(signed.map_err(|_| Why::Library)?);
+            signatures.push(signed.map_err(|_| library())?);
         }
         for user in valid.userids().revoked(false) {
             let word = lasting(user.binding_signature(), made, until, now)?;
             let first = cert.primary_key().key();
             let signed = word.sign_userid_binding(&mut primary, first, user.userid());
-            signatures.push(signed.map_err(|_| Why::Library)?);
+            signatures.push(signed.map_err(|_| library())?);
         }
         let parts = || valid.keys().subkeys().map(Now::from);
         // Of one that is kept elsewhere the end stays: whoever has it says so there, and one that signs would have to do it.
@@ -218,15 +219,15 @@ fn renew(cert: Cert, own: &Locked, until: SystemTime, now: SystemTime) -> Result
             let subkey = one.key().role_as_subordinate();
             if speaks {
                 let key = one.key().clone().parts_into_secret();
-                let mut part = pair(key.map_err(|_| Why::Library)?, own)?;
+                let mut part = pair(key.map_err(|_| library())?, own)?;
                 let own_word = SignatureBuilder::new(SignatureType::PrimaryKeyBinding)
                     .set_signature_creation_time(now)
                     .and_then(|word| word.sign_primary_key_binding(&mut part, first, subkey))
                     .and_then(|signed| word.set_embedded_signature(signed));
-                word = own_word.map_err(|_| Why::Library)?;
+                word = own_word.map_err(|_| library())?;
             }
             let signed = word.sign_subkey_binding(&mut primary, first, subkey);
-            signatures.push(signed.map_err(|_| Why::Library)?);
+            signatures.push(signed.map_err(|_| library())?);
         }
     }
     with(cert, signatures)
@@ -258,7 +259,7 @@ fn lasting(
     SignatureBuilder::from(before.clone())
         .set_signature_creation_time(now)
         .and_then(|word| word.set_key_validity_period(life))
-        .map_err(|_| Why::Library)
+        .map_err(|_| library())
 }
 
 /// Takes the key back in its own name. It still opens old mail.
@@ -279,12 +280,12 @@ fn withdraw(cert: Cert, own: &Locked, why: Withdraw, now: SystemTime) -> Result<
         .set_signature_creation_time(now)
         .and_then(|builder| builder.set_reason_for_revocation(code, words.as_bytes()))
         .and_then(|builder| builder.build(&mut primary, &cert, None));
-    let word = word.map_err(|_| Why::Library)?;
+    let word = word.map_err(|_| library())?;
     with(cert, vec![word])
 }
 
 fn with(cert: Cert, signatures: Vec<Signature>) -> Result<Cert, Why> {
-    let made = cert.insert_packets(signatures).map_err(|_| Why::Library)?;
+    let made = cert.insert_packets(signatures).map_err(|_| library())?;
     Ok(made.0)
 }
 
@@ -343,11 +344,11 @@ fn finish(
         });
     }
     let public = cert.strip_secret_key_material();
-    let (cert, _) = public.insert_packets(packets).map_err(|_| Why::Library)?;
+    let (cert, _) = public.insert_packets(packets).map_err(|_| library())?;
     // A part without its secret says so, or the file would be half a private and half a public key.
     let secret = cert.as_tsk().emit_secret_key_stubs(true).to_vec();
     Ok(PgpOwn {
-        secret: secret.map_err(|_| Why::Library)?.into(),
+        secret: secret.map_err(|_| library())?.into(),
         left_out,
     })
 }
@@ -363,13 +364,13 @@ fn locked<R: KeyRole>(
         Form::Ours => (S2K::argon2_defaults(), Some(AEADAlgorithm::OCB)),
         Form::ForOthers => (S2K::iterated_defaults(), None),
     };
-    let way = way.map_err(|_| Why::Library)?;
+    let way = way.map_err(|_| library())?;
     let (public, secret) = key.take_secret();
     let SecretKeyMaterial::Unencrypted(secret) = secret else {
-        return Err(Why::Library);
+        return Err(library());
     };
     let cipher = SymmetricAlgorithm::AES256;
     let secret = secret.encrypt_with(&public, way, cipher, seal, passphrase);
-    let secret = secret.map_err(|_| Why::Library)?;
+    let secret = secret.map_err(|_| library())?;
     Ok(public.add_secret(secret.into()).0)
 }

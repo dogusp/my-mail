@@ -29,10 +29,13 @@ studio=$("$(cygpath -u 'C:\Program Files (x86)')/Microsoft Visual Studio/Install
   -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | tr -d '\r')
 # ONECORE is VC-WIN64A without the window system: a helper may not call into it, and the plain target links user32 to ask
 # whether it is a service and to show a message box (README.md).
+# OpenSSL takes Windows for XP unless it is told otherwise (include/internal/e_os.h), and then asks CryptoAPI for its random
+# numbers, which loads a library and reads the registry for each seed. A helper that is locked in can do neither. Windows 10
+# is 0x0A00; from 0x0600 on it asks BCrypt.
 cat > "$work/build.cmd" <<COMMANDS
 call "$studio\\VC\\Auxiliary\\Build\\vcvars64.bat" || exit /b 1
 cd /d "$(cygpath -w "$source")" || exit /b 1
-perl Configure VC-WIN64A-ONECORE ${options[*]} --prefix=C:\\nonexistent --openssldir=C:\\nonexistent\\ssl || exit /b 1
+perl Configure VC-WIN64A-ONECORE ${options[*]} -D_WIN32_WINNT=0x0A00 --prefix=C:\\nonexistent --openssldir=C:\\nonexistent\\ssl || exit /b 1
 nmake /nologo build_libs || exit /b 1
 COMMANDS
 # Otherwise Git's bash takes `/d` for a folder.
@@ -50,4 +53,8 @@ grep -qaF "OpenSSL Legacy Provider" "$target/lib/libcrypto.lib" || {
   echo "error: the ciphers of old key files are not in it" >&2
   exit 1
 }
+if ! grep -qaF BCryptGenRandom "$target/lib/libcrypto.lib" || grep -qaF CryptAcquireContextW "$target/lib/libcrypto.lib"; then
+  echo "error: it would ask CryptoAPI for its random numbers, which a helper cannot" >&2
+  exit 1
+fi
 echo "OpenSSL ${version#openssl-} is in $target"

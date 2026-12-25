@@ -14,7 +14,7 @@ use crate::own::Looked;
 use crate::pgp::{self, Fingerprint, PublicKeys, SecretKey, Signatures, Subkey};
 use crate::protocol::{
     Answer, Certificates, ContentWork, KeyWork, Locked, PGP_TICKET, SMIME_TICKET, SmimeReader,
-    Unfit, Why, Work,
+    Unfit, Where, Why, Work,
 };
 
 /// The program's name, as every package has it.
@@ -24,27 +24,44 @@ const REQUEST: u32 = 64 * 1024 * 1024;
 /// The largest signature that is made.
 const MADE: usize = 1024 * 1024;
 
-macro_rules! source {
-    ($file:literal) => {
-        Source::new(
+/// Counted while my-mail is built, so that the texts are not in the program.
+const fn lines(text: &str) -> u32 {
+    let (bytes, mut at, mut lines) = (text.as_bytes(), 0, 0);
+    while at < bytes.len() {
+        if bytes[at] == b'\n' {
+            lines += 1;
+        }
+        at += 1;
+    }
+    lines
+}
+
+macro_rules! sources {
+    ($($file:literal),* $(,)?) => {
+        /// The helper's own files, so that the log can say where it panicked.
+        const SOURCES: &[Source] = &[$(Source::new(
             concat!("crates/seal-helper/src/", $file),
             include_str!(concat!("../../seal-helper/src/", $file)),
-        )
+        )),*];
+        /// How many lines each has, for where a library failed.
+        const LINES: &[(&str, u32)] = &[$((
+            concat!("crates/seal-helper/src/", $file),
+            lines(include_str!(concat!("../../seal-helper/src/", $file))),
+        )),*];
     };
 }
 
-/// The helper's own files, so that the log can say where it panicked.
-const SOURCES: &[Source] = &[
-    source!("main.rs"),
-    source!("lib.rs"),
-    source!("pgp/mod.rs"),
-    source!("pgp/check.rs"),
-    source!("pgp/keys.rs"),
-    source!("pgp/open.rs"),
-    source!("pgp/own.rs"),
-    source!("pgp/seal.rs"),
-    source!("smime.rs"),
-];
+sources!(
+    "main.rs",
+    "lib.rs",
+    "pgp/mod.rs",
+    "pgp/check.rs",
+    "pgp/keys.rs",
+    "pgp/open.rs",
+    "pgp/own.rs",
+    "pgp/seal.rs",
+    "smime.rs",
+);
 
 /// Why something was not done.
 #[derive(Debug, thiserror::Error)]
@@ -582,12 +599,14 @@ impl Seals {
             .await
             .map_err(Error::Unavailable)?;
         let mut done = Done::default();
+        let mut stuck = None;
         let result = async {
             let mut job = helper.job::<Answer, _, _>(&work, content)?;
             // The request is in the pipe or on its way: what it held of keys need not live until the answer.
             drop(work);
             while let Some(event) = job.next().await? {
                 match event {
+                    Event::Answer(Answer::Stuck(place)) => stuck = stuck.or(Some(place)),
                     Event::Answer(answer) => done.answers.push(answer),
                     // Nothing of it leaves this function before the end.
                     Event::Content(piece) => done.content.extend_from_slice(&piece),
@@ -597,6 +616,12 @@ impl Seals {
         };
         let result = result.await;
         helper.end().await;
+        // One line for one piece of work: a helper that was taken over can neither fill the log nor write much into it with the
+        // numbers of lines.
+        if let Some(place) = stuck {
+            let at = is_there(place);
+            tracing::warn!(?at, "a library failed in the helper for encryption");
+        }
         match result {
             Ok(()) => Ok(done),
             Err(HelperError::RequestTooBig | HelperError::ContentTooBig) => Err(Error::TooLarge),
@@ -613,6 +638,15 @@ impl Seals {
 pub(crate) struct Done {
     pub(crate) answers: Vec<Answer>,
     content: Vec<u8>,
+}
+
+/// The place, if the helper's files have it: only that goes into the log.
+fn is_there(place: Where) -> Option<(&'static str, u32)> {
+    let name = place.file()?;
+    let (_, lines) = LINES.iter().find(|(file, _)| *file == name)?;
+    (1..=*lines)
+        .contains(&place.line())
+        .then_some((name, place.line()))
 }
 
 /// More of everything for a large message. The library holds it several times.
@@ -700,5 +734,26 @@ impl Locked {
             key: key.packets().into(),
             passphrase,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::FILES;
+
+    #[test]
+    fn only_a_place_that_is_there_goes_into_the_log() {
+        let names: Vec<_> = LINES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, FILES);
+        for (file, (name, lines)) in (0..).zip(LINES) {
+            let at = |line| is_there(Where::new(file, line));
+            assert_eq!(at(1), Some((*name, 1)));
+            assert_eq!(at(*lines), Some((*name, *lines)));
+            assert_eq!(at(0), None);
+            assert_eq!(at(lines + 1), None);
+        }
+        assert_eq!(is_there(Where::new(9, 1)), None);
+        assert_eq!(is_there(Where::new(u8::MAX, u32::MAX)), None);
     }
 }
