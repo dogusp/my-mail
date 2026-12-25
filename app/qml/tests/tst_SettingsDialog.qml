@@ -110,6 +110,10 @@ TestCase {
         const page = findChild(root.dialog.contentItem, "writingPage")
         const around = findChild(root.dialog.contentItem, "settingsPage")
         tryVerify(() => page.mapToItem(around, 0, page.height).y >= around.height - Theme.settingsContentPaddingBottom - 1)
+        // What it shows stands under the title, on both sides.
+        const none = findChild(page, "noSignatures")
+        compare(none.mapToItem(around, 0, 0).x, Theme.settingsContentPaddingLeft)
+        compare(none.mapToItem(around, none.width, 0).x, around.width - Theme.settingsContentPaddingRight)
     }
 
     // The page has the dialog's whole height: nothing is cut off while there is room under it.

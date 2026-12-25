@@ -603,6 +603,9 @@ impl MessagesView {
 
     /// Whether the list has the Focused and Other tabs: an Inbox, once all of it is here.
     fn has_tabs(&self, scope: ListScope) -> bool {
+        if !self.data.sorts_focused(scope) {
+            return false;
+        }
         match scope {
             ListScope::AllInboxes => {
                 !self.data.accounts().is_empty()
@@ -1192,7 +1195,7 @@ impl MessagesView {
             if self.data.accounts().is_empty() && matches!(event, Event::Accounts(_)) {
                 self.close();
             }
-            self.show_tabs();
+            self.settle_tabs();
             self.settle(calendar);
             return;
         }
@@ -1249,16 +1252,18 @@ impl MessagesView {
         self.rows.replace(Vec::new(), 0);
     }
 
-    /// The first load is over: the tabs appear, and the rows on screen that are in Focused stay.
-    fn show_tabs(&mut self) {
+    /// The first load is over, or the user switched them on: the tabs appear, and the rows on screen that are in Focused stay. Nothing
+    /// sorts the mail any more: they go, and all of it is one list.
+    fn settle_tabs(&mut self) {
         let Some(open) = &self.open else {
             return;
         };
         let mut view = open.view;
-        if view.focus.is_some() || !self.has_tabs(view.scope) {
-            return;
-        }
-        view.focus = Some(Classification::Focused);
+        view.focus = match view.focus {
+            Some(_) if !self.data.sorts_focused(view.scope) => None,
+            None if self.has_tabs(view.scope) => Some(Classification::Focused),
+            _ => return,
+        };
         let fresh = open.fresh;
         self.start_with(view, false, fresh);
     }

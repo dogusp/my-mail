@@ -887,6 +887,7 @@ mod tests {
             collapsed_unread: 0,
             snoozed: Some(id(9)),
             recent: recent.iter().map(|raw| id(*raw)).collect(),
+            sorts_focused: true,
         }
     }
 

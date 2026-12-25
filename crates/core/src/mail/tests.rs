@@ -373,6 +373,7 @@ async fn the_folder_pane_is_told_in_its_order_with_its_counts() {
             collapsed_unread: 0,
             snoozed: None,
             recent: Vec::new(),
+            sorts_focused: true,
         })
     );
     bench.synced(account).await;
@@ -1241,6 +1242,9 @@ async fn an_account_stops_sorting_into_focused_and_other() {
         bench.until(focused).await,
         MailEvent::Focused(vec![(account, false)])
     );
+    // The list's tabs follow what is told with the folders.
+    let told = |event: &MailEvent| matches!(event, MailEvent::Folders(tree) if !tree.sorts_focused);
+    bench.until(told).await;
     assert_eq!(
         bench.store.sorts_focused().await.unwrap(),
         [(account, false)]

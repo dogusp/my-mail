@@ -542,6 +542,9 @@ Dialog {
 
                         objectName: "writingPage"
                         Layout.fillWidth: true
+                        // The page keeps that much free for its focus rings: what it shows stands under the title, as on the other pages.
+                        Layout.leftMargin: -Theme.space4
+                        Layout.rightMargin: -Theme.space4
                         Layout.fillHeight: true
                         visible: active
                         active: dialog.section === "Writing" && dialog.writing !== null

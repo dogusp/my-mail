@@ -446,9 +446,15 @@ impl Acting {
         now.selected_in = folder.map(|(_, folder)| folder.role);
         if self.in_window {
             // No list: whether its message is where there are Focused and Other counts.
-            now.tabs =
-                folder.is_some_and(|(_, folder)| folder.role == FolderRole::Inbox && folder.loaded);
+            now.tabs = folder.is_some_and(|(account, folder)| {
+                folder.role == FolderRole::Inbox
+                    && folder.loaded
+                    && self.data.account_sorts(account)
+            });
         }
+        now.not_sorted = self
+            .account(true)
+            .is_some_and(|account| !self.data.account_sorts(account));
         now.selected_in_trash = place.is_some_and(|id| self.in_trash(id));
         now.invitation = self.invitation;
         now.takes_proposals = self.takes_proposals;
@@ -903,6 +909,26 @@ pub(crate) mod tests {
         acting.choose(Choice::default());
         assert_eq!(acting.situation().selection.messages, 0);
         assert!(acting.situation().tabs);
+    }
+
+    #[test]
+    fn a_message_goes_to_other_only_where_its_account_sorts_its_mail() {
+        let (mut acting, work, _) = acting();
+        choose(&mut acting, work.id, 1, 1);
+        assert!(!acting.situation().not_sorted);
+        acting.in_window = true;
+        assert!(acting.situation().tabs);
+        let Event::Mail(MailEvent::Folders(mut unsorted)) =
+            tree(&work, vec![folder(1, "Inbox", FolderRole::Inbox, 0)])
+        else {
+            unreachable!("a tree");
+        };
+        unsorted.sorts_focused = false;
+        acting
+            .data
+            .apply(&Event::Mail(MailEvent::Folders(unsorted)));
+        let now = acting.situation();
+        assert!(now.not_sorted && !now.tabs);
     }
 
     #[test]

@@ -515,7 +515,10 @@ impl<M: Mailbox> Hub<M> {
             MailCommand::SetFocused { account, on } => {
                 match self.store.set_sorts_focused(account, on).await {
                     // Its list has other rows now.
-                    Ok(()) => self.stale.list = true,
+                    Ok(()) => {
+                        self.stale.list = true;
+                        self.stale.folders.insert(account);
+                    }
                     // It went a moment ago.
                     Err(StoreError::NotFound { .. }) => {}
                     Err(error) => tracing::warn!(%error, "Focused and Other could not be kept"),
@@ -867,6 +870,10 @@ impl<M: Mailbox> Hub<M> {
                     if running.can.map(|can| can.tags) != Some(can.tags) {
                         self.stale.categories.insert(account);
                     }
+                    // And whether there is a Focused and an Other with the folders.
+                    if running.can.map(|can| can.focused) != Some(can.focused) {
+                        self.stale.folders.insert(account);
+                    }
                     running.can = Some(can);
                 }
                 Err(error) => {
@@ -916,8 +923,12 @@ impl<M: Mailbox> Hub<M> {
         if stale.is_empty() {
             return true;
         }
-        let collapsed = match self.store.collapsed().await {
-            Ok(collapsed) => collapsed,
+        let pane = async {
+            let sorting = self.store.sorts_focused().await?;
+            Ok::<_, StoreError>((self.store.collapsed().await?, sorting))
+        };
+        let (collapsed, sorting) = match pane.await {
+            Ok(pane) => pane,
             Err(error) => {
                 if unreadable(&error) {
                     self.stale.folders = stale;
@@ -989,6 +1000,7 @@ impl<M: Mailbox> Hub<M> {
                 collapsed_unread: counts.collapsed_unread,
                 snoozed,
                 recent,
+                sorts_focused: sorting.contains(&(account, true)),
             };
             if running.told.as_ref() != Some(&tree) {
                 running.told = Some(tree.clone());

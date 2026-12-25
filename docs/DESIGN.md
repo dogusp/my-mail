@@ -1580,7 +1580,9 @@ its unread count once new mail lands there ("Other · 3").
 `Ctrl+Tab` and `Ctrl+Shift+Tab` switch from anywhere; the tabs are one `Tab` stop, where `Left` and `Right`
 switch. An empty Focused says so and links to what is new in Other (§3.1). The account setting "Sort
 mail into Focused and Other" (on by default when the mailbox classifies mail) hides the tabs when it is
-off, and there are none during the first load.
+off, and there are none during the first load. Only Microsoft
+classifies mail: other accounts have no tabs. All inboxes has them as soon as one account does; the mail of the others stands
+under Focused there and can't be moved to Other.
 
 Moving a message (M4): "Move to Other" / "Move to Focused" in the context menu, the More menu and the
 palette. The toast then offers "Always for this sender" (a server-side override, so Outlook follows

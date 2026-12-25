@@ -78,6 +78,20 @@ impl MailData {
             .is_some_and(|told| told.tags == Tags::Labels)
     }
 
+    /// Whether mail of a list is sorted into Focused and Other: at a server that does so, unless the user switched it off. In All
+    /// inboxes one such account is enough; the mail of the others stands under Focused.
+    pub(crate) fn sorts_focused(&self, scope: ListScope) -> bool {
+        match self.account_of(scope) {
+            Some(account) => self.account_sorts(account),
+            None => self.trees.values().any(|tree| tree.sorts_focused),
+        }
+    }
+
+    /// The same of one account.
+    pub(crate) fn account_sorts(&self, id: AccountId) -> bool {
+        self.trees.get(&id).is_some_and(|tree| tree.sorts_focused)
+    }
+
     /// An account's categories, or its labels.
     pub(crate) fn categories(&self, id: AccountId) -> &[Category] {
         self.categories
@@ -411,6 +425,7 @@ pub(crate) mod tests {
             collapsed: false,
             snoozed: None,
             recent: Vec::new(),
+            sorts_focused: true,
         }))
     }
 

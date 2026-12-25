@@ -182,6 +182,8 @@ pub struct AccountFolders {
     pub snoozed: Option<FolderId>,
     /// The folders messages were last moved to, the latest first.
     pub recent: Vec<FolderId>,
+    /// Whether its mail is sorted into Focused and Other: its server does that, and the user didn't switch it off.
+    pub sorts_focused: bool,
 }
 
 /// One folder of the folder pane.

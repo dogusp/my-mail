@@ -1017,6 +1017,40 @@ fn the_first_load_shows_rows_as_they_come_and_the_tabs_at_its_end() {
     assert_eq!(run.view.screen.0, 199, "the same rows are on screen");
 }
 
+/// The switch of Settings, and an account whose server sorts nothing.
+#[test]
+fn the_tabs_are_there_only_while_the_mail_is_sorted() {
+    let mut mail = many(6);
+    mail[1].other = true;
+    let mut run = Run::open(mail);
+    let sorts = |run: &mut Run, sorts: bool| {
+        let inbox = folder(INBOX, "Inbox", FolderRole::Inbox, 0);
+        let Event::Mail(MailEvent::Folders(mut told)) = tree(&run.world.account, vec![inbox])
+        else {
+            unreachable!("a tree");
+        };
+        told.sorts_focused = sorts;
+        run.event(&Event::Mail(MailEvent::Folders(told)));
+        run.answer_all();
+        run.check();
+    };
+    for scope in [ListScope::Folder(folder_id(INBOX)), ListScope::AllInboxes] {
+        sorts(&mut run, true);
+        run.with(|view, _| view.open(scope));
+        run.answer_all();
+        assert_eq!((run.view.face().focus, run.rows.len()), ("focused", 5));
+        // Switched off while it is open: all of it is one list.
+        sorts(&mut run, false);
+        assert_eq!((run.view.face().focus, run.rows.len()), ("", 6));
+        // Opened anew too.
+        run.with(|view, _| view.open(scope));
+        run.answer_all();
+        assert_eq!(run.view.face().focus, "");
+        sorts(&mut run, true);
+        assert_eq!((run.view.face().focus, run.rows.len()), ("focused", 5));
+    }
+}
+
 /// Three messages of one conversation among others: rows 1 (newest of it) and later.
 fn talking() -> Vec<Mail> {
     let mut inbox = many(20);

@@ -98,6 +98,9 @@ fn an_answer_that_would_go_readable_needs_a_yes_of_its_own() {
     ]);
     app.press(&[keysym::HOME]);
     desk.wait_until("the invitation shows", |desk| eyes.sees(desk, "Accept"));
+    // Nothing sorts the mail of such an account, so its list has no tabs.
+    assert!(eyes.sees(&desk, "Has files"), "the list's filters show");
+    assert!(!eyes.sees(&desk, "Focused"));
     app.press(&[keysym::RETURN]);
     // A screen reader runs.
     app.focus("readingAloud");

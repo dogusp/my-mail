@@ -325,6 +325,8 @@ pub struct Situation {
     pub list_unread: u32,
     /// Whether it has Focused and Other.
     pub tabs: bool,
+    /// Whether the account of the selected messages has none, wherever they are shown: All inboxes shows several accounts.
+    pub not_sorted: bool,
     /// Whether the message shown is an invitation that can be answered.
     pub invitation: bool,
     /// Whether another time can be proposed for it.
@@ -498,11 +500,11 @@ pub fn availability(id: CommandId, now: &Situation) -> Result<(), Unavailable> {
             Unavailable::Already("unread"),
         ),
         CommandId::MoveToOther => {
-            unless(!now.tabs, Unavailable::NoTabs)?;
+            unless(!now.tabs || now.not_sorted, Unavailable::NoTabs)?;
             unless(facts.focused == 0, Unavailable::Already("in Other"))
         }
         CommandId::MoveToFocused => {
-            unless(!now.tabs, Unavailable::NoTabs)?;
+            unless(!now.tabs || now.not_sorted, Unavailable::NoTabs)?;
             unless(facts.other == 0, Unavailable::Already("in Focused"))
         }
         CommandId::Junk => {
@@ -1572,6 +1574,16 @@ mod tests {
         assert_eq!(availability(CommandId::MarkUnread, &now), Ok(()));
         assert_eq!(why(CommandId::MoveToFocused, &now), "Already in Focused");
         assert_eq!(availability(CommandId::MoveToOther, &now), Ok(()));
+        now.not_sorted = true;
+        for id in [CommandId::MoveToOther, CommandId::MoveToFocused] {
+            assert_eq!(availability(id, &now), Err(Unavailable::NoTabs));
+        }
+        assert_eq!(
+            availability(CommandId::NextTab, &now),
+            Ok(()),
+            "the list has them"
+        );
+        now.not_sorted = false;
         assert_eq!(why(CommandId::MoveToInbox, &now), "Already in Inbox");
         assert_eq!(why(CommandId::NotJunk, &now), "Not in Junk Email");
         assert_eq!(why(CommandId::Unsnooze, &now), "Not snoozed");
