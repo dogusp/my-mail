@@ -66,9 +66,28 @@ fn open_with(
 ) -> Result<(Connection, DataDirectory), StoreError> {
     require_sqlite(engine.version, engine.name)?;
     let data = files::prepare(directory)?;
+    let connection = open_prepared(&data, migrations, engine)?;
+    Ok((connection, data))
+}
+
+/// Opens the database of the keys, which `data` has ready, as [`open`] does the mail's.
+pub(crate) fn open_beside(
+    data: &DataDirectory,
+    migrations: &[&str],
+) -> Result<Connection, StoreError> {
+    let ours = Engine::ours();
+    require_sqlite(ours.version, ours.name)?;
+    open_prepared(data, migrations, &ours)
+}
+
+fn open_prepared(
+    data: &DataDirectory,
+    migrations: &[&str],
+    engine: &Engine,
+) -> Result<Connection, StoreError> {
     let path = data.given_database();
     // Never the path: it names the user's home folder.
-    debug!("opening the mail database");
+    debug!(file = data.file_name(), "opening a database");
     let sqlite = |error| StoreError::from_sqlite(&path, error);
 
     // No URI parsing (a path is a path), no SQLite mutexes (the connection has one thread), and
@@ -79,7 +98,7 @@ fn open_with(
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut connection = connect(&data, flags, engine.files)?;
+    let mut connection = connect(data, flags, engine.files)?;
     if connection.is_readonly(MAIN_DB).map_err(sqlite)? {
         return Err(StoreError::ReadOnly {
             source: "SQLite could open the database only for reading".into(),
@@ -120,8 +139,8 @@ fn open_with(
     flush_as_needed(&connection, &mode).map_err(sqlite)?;
 
     let version = schema::migrate(&mut connection, &path, migrations)?;
-    debug!(version, "the mail database is open");
-    Ok((connection, data))
+    debug!(version, file = data.file_name(), "the database is open");
+    Ok(connection)
 }
 
 /// The oldest SQLite that will do, as SQLite numbers its versions: 3.53.0. The migration of the accounts needs what its

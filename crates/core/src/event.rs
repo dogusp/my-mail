@@ -10,6 +10,7 @@ use crate::accounts::{
 use crate::agenda::AgendaEvent;
 use crate::app::AppEvent;
 use crate::chooser::Chosen;
+use crate::keys::KeysEvent;
 use crate::mail::MailEvent;
 use crate::notify::NotifyEvent;
 use crate::reading::ReadingEvent;
@@ -112,6 +113,8 @@ pub enum Event {
     Notify(NotifyEvent),
     /// Something about the search.
     Search(SearchEvent),
+    /// What there is to say about keys.
+    Keys(KeysEvent),
 }
 
 impl Event {
@@ -146,6 +149,7 @@ impl Event {
             Self::Writing(event) => event.kind(),
             Self::Notify(event) => event.kind(),
             Self::Search(event) => event.kind(),
+            Self::Keys(event) => event.kind(),
         }
     }
 }

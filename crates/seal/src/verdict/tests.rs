@@ -84,6 +84,38 @@ fn a_certificate_in_order_says_who_signed() {
     );
 }
 
+/// That somebody compared a key doesn't say that it wasn't taken back.
+#[test]
+fn whether_it_was_looked_up_is_said_as_it_was() {
+    let looked_up = |chain, known, withdrawal| {
+        let answers = SmimeAnswers {
+            chain,
+            withdrawal,
+            known,
+            ..answers()
+        };
+        match smime(&signed(), &answers, &from()) {
+            Verdict::InOrder(good) => {
+                assert_ne!(good.looked_up(), LookedUp::NotYet);
+                good.looked_up()
+            }
+            Verdict::NotChecked(good) => {
+                assert_eq!(good.looked_up(), LookedUp::NotYet);
+                good.looked_up()
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    for known in [Known::First, Known::Compared] {
+        let of = |withdrawal| looked_up(Chain::Trusted, known, withdrawal);
+        assert_eq!(of(Withdrawal::No), LookedUp::NotWithdrawn);
+        assert_eq!(of(Withdrawal::NotChecked), LookedUp::NotYet);
+        assert_eq!(of(Withdrawal::Nowhere), LookedUp::Nowhere);
+    }
+    let untrusted = looked_up(Chain::Untrusted, Known::Compared, Withdrawal::NotChecked);
+    assert_eq!(untrusted, LookedUp::Nowhere);
+}
+
 #[test]
 fn every_question_about_a_certificate_counts() {
     let with = |change: fn(&mut SmimeAnswers)| {

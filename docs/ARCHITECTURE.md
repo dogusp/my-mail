@@ -516,6 +516,10 @@ actions, undo, pages, failures and restarts that must end with both sides equal.
   still, here when the user says yes and on the server right before, where the parents are followed up to
   the bin. When it left, the deletion is called off (`MovedElsewhere`) and what it was about is shown again.
   What was moved here between the question and the yes is not deleted either, and counts as failed for that reason.
+  A yes is about what the user was asked, not about whatever looks the same later: a message or a folder that was taken out
+  and deleted again is another deletion, which can be undone. So `messages.place_stamp` and `folders.place_stamp` count (by
+  triggers) whatever happens to where they are, here or on the server, and the yes counts only with the stamps of the question. The user's own move
+  that arrives meanwhile is no such change. The stamps of the folders up to the bin (`way`) are kept with the deletion, so that the same holds until it is sent.
   Where the server had the message before the user's own move counts as well, but only when that move was
   never sent; after a lost answer nobody can say whether somebody put it back. A folder is deleted
   for good only when the server says that it is empty and still in its bin, and only after everything the user
@@ -541,8 +545,8 @@ actions, undo, pages, failures and restarts that must end with both sides equal.
   (`FailureReason`) takes the change back. The step tells it once, when nothing of it is on its way.
 - *Try again* does each part again whose own reason can pass, whatever the step's most common one is, and
   tells the others again. A deletion for good is tried again only on what is still in the folder, and that
-  in the bin, the user saw when they said yes (`step_changes.seen_in`, `seen_bin`): a message that was moved
-  since, by anybody, was rescued.
+  in the bin, the user saw when they said yes (`step_changes.seen_in`, `seen_bin`, `seen_way`): a message that was moved
+  since, by anybody, was rescued, even if it is back (it came back as a new row, so its `place_stamp` is 0 until then).
 - *Undo* (20 steps of this run) is a step of its own that sets the values from before, on what still is as
   the step left it. Deleting for good is not in it: it asks first. Undoing a new folder takes the messages out
   that the step had moved into it. The folder itself goes (to Deleted Items) only when it is empty and the server had
@@ -1028,6 +1032,7 @@ server did it or not.
   later (`ids.rs`).
   Migration 12 added what a deletion for good rests on (`bin`, `was_bin`, `seen_in`, `seen_bin`) and
   `folders.made_here`; deletions waiting from before it are called off, because nobody had noted it.
+  Migration 29 (2026-12-25) added the place stamps and the ways; what could not be deleted before it is not tried again.
 - **A page of the folder a message was moved out of** (`overlay::stays`). When it still names the message there, the page can be older than the move, or the server said that it
   moved it and did not. The server is asked at once, and until it answers the message is shown where the user put it; when it was not moved, it goes back then and the user is told. A
   yes to deleting it for good, given before that page, no longer counts for it.
@@ -1117,6 +1122,19 @@ server did it or not.
   Signatures belong to the user, with their pictures inside; which one an account starts with belongs to the account.
   `withheld/` (0700, `withheld.rs`) has one empty file whose name lists the messages that must not be sent although the outbox still says so
   (`none`, or `12.attachment`: the draft and the reason; `12.without_files` and `12.f34`: none of its files, or not that one, is to go). It is made before the first message is sent and renamed when something changes.
+- **Keys** (`crates/store/src/keys/`, `KeyStore`): the user's own keys and what is known of others', in `keys/` (0700) beside the
+  mail's database. `keys.db` is a database of its own with a thread of its own, flushed before a change counts; `keys.copy.db` has the
+  same own keys, withdrawals and choices once more. The two are joined record by record at every start, so an older file, or one of
+  another computer, takes nothing away: only the user's own removal does, and what was removed is wiped from both. A damaged file is made
+  anew from what can be read and is kept (`keys.damaged-1.db`) until the user lets it go. Private keys are sealed under their
+  passphrase; that is in the credential store or asked for, never here.
+  A file that can't be read in full is never deleted, only put aside. Removing my-mail with everything takes this folder only if the user was
+  told of the keys, or if it is certain that there are none (`has_own_keys`).
+  A backup (`crates/core/src/keys/backup.rs`) is written beside its place, read again and opened, and only then renamed, so an older one
+  goes only for a good one. Where nothing may be made beside it, it is written directly into an empty file, never over an older backup.
+  What a killed my-mail left there (`.my-mail-key-….part`) goes at the next backup into that folder, unless it is locked.
+  Where files can't be locked (a folder of the document portal), it stays: it is under the passphrase, and another my-mail could be
+  writing it.
 - **The agenda** (`crates/store/src/agenda.rs`): one whole reading for each account with its span and time, replaced in one
   transaction, and how the series in it repeat (§9.9).
 - **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text

@@ -141,8 +141,8 @@ pub fn run(launch: &LaunchEnvironment) -> ExitCode {
         tracing::warn!(%error, "a crash could leave a core dump");
     }
     #[cfg(windows)]
-    if uninstall::is_asked(std::env::args_os()) {
-        return uninstall::remove_everything();
+    if let Some(asked) = uninstall::asked(std::env::args_os()) {
+        return uninstall::answer(asked);
     }
     let invocation = cli::parse(
         std::env::args_os().skip(1),

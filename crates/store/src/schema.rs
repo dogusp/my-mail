@@ -689,10 +689,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     crate::parcels::SCHEMA,
     // 28: rules for new mail (`rules.rs`).
     crate::rules::SCHEMA,
+    // 29: whether what the user said yes to is still as it was when they were asked (`actions/deletions.rs`).
+    crate::actions::deletions::SCHEMA,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 28;
+pub const SCHEMA_VERSION: u32 = 29;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -1067,7 +1069,7 @@ pub(crate) mod tests {
     }
 
     /// Something for every table, by the migration that brought it.
-    pub(crate) const ROWS: [&str; 28] = [
+    pub(crate) const ROWS: [&str; 29] = [
             "INSERT INTO accounts VALUES ('00000000-0000-4000-8000-000000000001', \
                 'work_or_school', '11111111-2222-4333-8444-555555555555', \
                 '11111111-2222-4333-8444-555555555556', 'me@example.com', 'Name', NULL, NULL, \
@@ -1197,6 +1199,11 @@ pub(crate) mod tests {
             INSERT INTO rule_mail (message_id) VALUES (9);
             INSERT INTO rule_marks SELECT id, zeroblob(16), 5 FROM accounts;
             INSERT INTO rule_steps SELECT id, 1 FROM action_steps LIMIT 1;",
+            "UPDATE messages SET place_stamp = 1;
+             UPDATE folders SET place_stamp = 1;
+             UPDATE message_deletions SET way = '5.1', was_way = '';
+             UPDATE folder_changes SET way = '';
+             UPDATE step_changes SET seen_way = '';",
     ];
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.

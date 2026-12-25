@@ -472,7 +472,8 @@ fn outside_of_pgp(why: pgp::Refused) -> Closed {
         pgp::Refused::TooLarge => Closed::TooLarge,
         pgp::Refused::NoIntegrity => Closed::NoIntegrity,
         pgp::Refused::Passphrase => Closed::SharedPassphrase,
-        pgp::Refused::Unsupported | pgp::Refused::OnlyGnuPg => Closed::Unsupported,
+        pgp::Refused::OnlyGnuPg => Closed::OnlyGnuPg,
+        pgp::Refused::Unsupported => Closed::Unsupported,
         _ => Closed::Damaged,
     }
 }

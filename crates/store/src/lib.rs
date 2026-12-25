@@ -5,9 +5,10 @@
 //! migrations of its schema, and the queries. Today that is the accounts (milestone M1), and the
 //! folders, the message list, where each sync stands and the folder pane's favourites and collapsed
 //! rows (M2), what the user changes until the server has it (M4), and the search index (M6).
-//! No secret is ever stored here: refresh tokens belong to the system keyring.
+//! No readable secret is ever stored here: refresh tokens belong to the system keyring, and so do the passphrases of our own
+//! keys, which are here only sealed. **The keys have a small database of their own** beside the mail's, [`KeyStore`].
 //!
-//! [`Store`] is the whole interface: open it, then call its async methods from any task.
+//! [`Store`] is the whole interface to the mail: open it, then call its async methods from any task.
 //!
 //! ```no_run
 //! # async fn example(new_account: my_mail_model::NewAccount) -> Result<(), my_mail_store::StoreError> {
@@ -40,6 +41,7 @@ mod error;
 mod files;
 mod folders;
 mod ids;
+mod keys;
 mod list;
 mod losses;
 mod mailbox;
@@ -91,6 +93,12 @@ pub use draft_rows::{DraftListing, DraftToList, ListedDraft};
 pub use error::{Cause, StoreError};
 pub use folders::{FolderChange, FolderPage, FoldersApplied};
 pub use ids::{MailFacts, Renumbered};
+pub use keys::{
+    AddedKey, AskPassphrase, BesideForm, FormId, Kept, KeyAddress, KeyChoices, KeyEntryId, KeyForm,
+    KeyKind, KeyName, KeyPart, KeyRef, KeySource, KeyStore, KeyWithdrawal, KeyWord, MAX_KEY,
+    NewOwnKey, NewPassphrase, NewPeerKey, NotAKeyAddress, OwnKey, OwnKeyId, OwnKeyWork, PeerKey,
+    PeerRecord, StoredForm, StrangersKey, UnfinishedKey, UnprovenKey, WhyWithdrawn,
+};
 pub use list::{
     AccountCounts, ConversationRow, ConversationWindow, FavouriteCounts, FolderCounts, ListRow,
     MAX_WINDOW, RowKey, Window, WindowStart,

@@ -16,6 +16,7 @@ use crate::app;
 use crate::chooser;
 use crate::command::Message;
 use crate::event::EventSink;
+use crate::keys;
 use crate::mail;
 use crate::notify;
 use crate::reading;
@@ -75,6 +76,8 @@ pub(crate) struct AccountsLink {
     pub(crate) daily: Option<Daily>,
     /// Where search commands go, when mail is read.
     pub(crate) search: Option<mpsc::UnboundedSender<search::Input>>,
+    /// Where commands about keys go, when mail is read.
+    pub(crate) keys: Option<mpsc::UnboundedSender<keys::Input>>,
 }
 
 /// The hubs of the agenda, of the notifications, of what is kept here, of automatic replies and of rules.
@@ -330,6 +333,11 @@ impl Handler for MailCore {
                     search::answer_without_mail(command, events);
                 });
             }
+            Command::Keys(command) => {
+                let hub = self.accounts.as_ref().and_then(|link| link.keys.as_ref());
+                let alone = |command: &_| keys::answer_without_mail(command, events);
+                route(hub, command, keys::Input::Command, alone);
+            }
             Command::Storage(command) => {
                 let hub = self.daily().map(|daily| &daily.storage);
                 route(hub, command, storage::Input::Command, |command| {
@@ -399,6 +407,7 @@ impl Handler for MailCore {
         let (mail, inputs) = (accounts.mail.clone(), accounts.inputs.clone());
         let (reading, daily) = (accounts.reading.clone(), accounts.daily.clone());
         let search = accounts.search.clone();
+        let keys = accounts.keys.clone();
         let writing = accounts.writing.clone();
         let accounts = async move {
             // What the user wrote is told first and has the time of the others too: it is kept at once, and
@@ -430,6 +439,13 @@ impl Handler for MailCore {
             }
             if let Some(written) = written {
                 let _ = written.await;
+            }
+            // After everybody who may need a key.
+            if let Some(keys) = keys {
+                let (reply, done) = oneshot::channel();
+                if keys.send(keys::Input::Shutdown(reply)).is_ok() {
+                    let _ = done.await;
+                }
             }
             // The sync engines first: the manager closes the database they write to. An error
             // anywhere here means that part is gone already; either way it has stopped.
@@ -640,6 +656,7 @@ mod tests {
                     writing: Some(writing),
                     daily: None,
                     search: None,
+                    keys: None,
                 }),
                 ..MailCore::default()
             };
@@ -783,6 +800,7 @@ mod tests {
             writing: None,
             daily: None,
             search: None,
+            keys: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         assert!(core.background().is_some());
@@ -829,6 +847,7 @@ mod tests {
             writing: None,
             daily: None,
             search: None,
+            keys: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -853,6 +872,7 @@ mod tests {
             writing: None,
             daily: None,
             search: None,
+            keys: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         let (event_tx, _events) = mpsc::unbounded_channel();
@@ -914,6 +934,7 @@ mod tests {
                 rules,
             }),
             search: None,
+            keys: None,
         };
         let mut core = MailCore::with_accounts(StatusCell::default(), link);
         let (event_tx, _events) = mpsc::unbounded_channel();

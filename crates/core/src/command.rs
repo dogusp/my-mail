@@ -9,6 +9,7 @@ use crate::accounts::{
 use crate::agenda::AgendaCommand;
 use crate::app::AppCommand;
 use crate::chooser::FileChoice;
+use crate::keys::KeysCommand;
 use crate::mail::MailCommand;
 use crate::notify::NotifyCommand;
 use crate::reading::ReadingCommand;
@@ -193,6 +194,9 @@ pub enum Command {
 
     /// Something about the search. Answered with [`Event::Search`](crate::Event::Search).
     Search(SearchCommand),
+
+    /// Something about keys for signed and encrypted mail; answered with [`Event::Keys`](crate::Event::Keys).
+    Keys(KeysCommand),
 }
 
 /// What travels on the command channel: the interface's commands, and the core's own request to

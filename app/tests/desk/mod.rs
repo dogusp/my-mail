@@ -877,6 +877,22 @@ impl Desk {
         }
     }
 
+    /// Waits until `count` is `wanted`, and says what it was when it never is.
+    pub(crate) fn wait_for_count(&self, what: &str, wanted: usize, count: impl Fn(&Self) -> usize) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let now = count(self);
+            if now == wanted {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waited in vain: {what}: {now} times, not {wanted}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// The network is there, or gone, and the portal says so.
     pub(crate) fn network(&self, there: bool) {
         let connectivity = if there { FULL_NETWORK } else { LOCAL_ONLY };

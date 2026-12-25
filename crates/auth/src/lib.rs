@@ -62,12 +62,12 @@ pub use error::{AuthError, AuthErrorKind, Endpoint, ServerError};
 pub use ids::{
     AccountIdentity, InvalidId, OUR_CLIENT_ID, SignInRegistration, Tenant, TenantDomain,
 };
-#[cfg(windows)]
-pub use keyring::remove_all_secrets;
 pub use keyring::{
     APP_ID, Ask, CredentialStore, CredentialStoreError, KeyEntry, LiveTestSlot, SystemError,
     UnknownSlot,
 };
+#[cfg(windows)]
+pub use keyring::{WhichSecrets, remove_all_secrets};
 pub use my_mail_web::RetryPolicy;
 pub use platform::{IMAP_PERMISSION, IdentityPlatform, SCOPES, is_granted};
 pub use secret::{AccessToken, RefreshToken};

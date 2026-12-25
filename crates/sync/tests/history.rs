@@ -12,8 +12,8 @@ use std::time::Duration;
 use common::fake::{Addresses, Look, Mentions, Trouble, error};
 use common::{Bench, messages_if_there};
 use my_mail_model::{
-    CategoryName, Classification, FlagChange, FolderId, FolderRole, MailAction, MessageId,
-    Timestamp,
+    CategoryName, Classification, FailureReason, FlagChange, Folder, FolderId, FolderRole,
+    MailAction, MessageId, StepId, Timestamp,
 };
 use my_mail_store::{Acted, Chosen, Deletion, StepFailure, StoreError, can_try_again};
 use proptest::prelude::*;
@@ -35,6 +35,13 @@ enum Event {
     RemoveFolder(u8),
     ExpireMessages(u8),
     ExpireFolders,
+    /// Another device puts what the user is asked about back where it was before it came to Deleted Items.
+    BackWhereItWas,
+    /// Another device takes the outer folder out of Deleted Items, or puts it back; or the user does.
+    Outer(bool),
+    OuterHere(bool),
+    /// All that has happened in the mailbox is seen here.
+    Seen,
     /// The user does something here to one or two messages.
     Act(u8, u8, u8),
     Undo,
@@ -132,6 +139,56 @@ fn event() -> impl Strategy<Value = Event> {
     ]
 }
 
+/// The user is asked, much happens to the very thing, and only then they say yes. What is taken out comes back, by the user's hand or
+/// another's, so that everything looks as when they were asked.
+fn late() -> impl Strategy<Value = Vec<Event>> {
+    let n = any::<u8>;
+    (n(), n(), any::<[bool; 6]>()).prop_map(
+        |(m, to, [folder, unsent, sent_since, again, here, settled])| {
+            let mut scene = if folder {
+                vec![
+                    Event::Nest,
+                    Event::Refresh,
+                    Event::Arrived,
+                    Event::DeleteInner,
+                ]
+            } else if unsent {
+                // Where the server has it is not where the user sees it when they are asked.
+                vec![Event::Act(7, m, m), Event::Act(7, m, m)]
+            } else {
+                vec![
+                    Event::Act(7, m, m),
+                    Event::Settle,
+                    Event::Refresh,
+                    Event::Act(7, m, m),
+                ]
+            };
+            if sent_since {
+                scene.extend([Event::Settle, Event::Refresh, Event::Arrived]);
+            }
+            scene.extend(match (folder, here) {
+                (true, true) => [Event::OuterHere(true), Event::OuterHere(false)],
+                (true, false) => [Event::Outer(true), Event::Outer(false)],
+                (false, true) => [Event::Act(15, m, m), Event::Run(3)],
+                (false, false) => [Event::BackWhereItWas, Event::RescueFolder(to)],
+            });
+            if again && !folder {
+                // The first is seen before the second deletion.
+                scene.insert(scene.len() - 1, Event::Seen);
+                scene.push(Event::Act(7, m, m));
+            } else if again {
+                scene.insert(scene.len() - 1, Event::Seen);
+                scene.push(Event::Seen);
+            }
+            if settled {
+                scene.push(Event::Settle);
+            }
+            scene.extend([Event::Confirm, Event::Settle, Event::Refresh]);
+            scene
+        },
+    )
+}
+
 /// One event, or now and then several that belong together: events drawn one by one hardly ever ask about
 /// a message, have it refused, rescue that very one, and try again.
 fn scene() -> impl Strategy<Value = Vec<Event>> {
@@ -203,6 +260,7 @@ fn scene() -> impl Strategy<Value = Vec<Event>> {
     prop_oneof![
         25 => event().prop_map(|event| vec![event]),
         2 => deletion,
+        3 => late(),
         1 => nested,
         1 => pair,
     ]
@@ -230,7 +288,12 @@ struct Confirmed {
     bin: Option<String>,
     /// Where the server had the message when the user was asked, when it did not know yet that they had moved it.
     or_in: BTreeSet<String>,
+    /// How much had been destroyed when it was moved by the user's hand after it had come back: the yes is over then.
+    until: Option<usize>,
 }
+
+/// Where a message or a folder is shown, and the folders on the way up from there with the parent of each.
+type Place = (FolderId, Vec<(FolderId, Option<FolderId>)>);
 
 /// The user of this computer: what they were asked, and said.
 #[derive(Debug, Default)]
@@ -238,8 +301,13 @@ struct User {
     question: Option<Deletion>,
     /// Where the server has had the messages it is about that the user had moved here, but not there yet.
     asked_about: HashMap<MessageId, BTreeSet<String>>,
+    /// Where what the question is about was shown then, and what of it was seen anywhere else since, even if it is back.
+    asked_at: BTreeMap<Result<MessageId, FolderId>, Place>,
+    moved_since: BTreeSet<Result<MessageId, FolderId>>,
     confirmed: Vec<Confirmed>,
     failures: Vec<StepFailure>,
+    /// Steps that did not delete everything they were to, of which the user has not heard yet.
+    owed: Vec<StepId>,
     /// The server's ids of the folders, by ours, gone ones too.
     folders: HashMap<FolderId, String>,
     /// Messages the user moved, and how many changes the server had been asked for by then.
@@ -250,7 +318,8 @@ impl User {
     /// Every message shown, and where.
     async fn look(&mut self, bench: &Bench) -> BTreeMap<String, (MessageId, FolderId)> {
         let mut shown = BTreeMap::new();
-        for (server, folder) in &bench.folders().await {
+        let folders = bench.folders().await;
+        for (server, folder) in &folders {
             self.folders.insert(folder.id, server.clone());
             match messages_if_there(&bench.store, folder.id).await {
                 Some(found) => shown.extend(
@@ -259,6 +328,20 @@ impl User {
                         .map(|one| (one.server_id.to_string(), (one.id, folder.id))),
                 ),
                 None => assert_deleted(bench, server),
+            }
+        }
+        let ids: BTreeMap<MessageId, FolderId> = shown.values().copied().collect();
+        for (what, (folder, way)) in &self.asked_at {
+            // What is not shown at this moment says nothing about where it is.
+            let now = match what {
+                Ok(message) => ids.get(message).copied(),
+                Err(folder) => Some(*folder),
+            };
+            let Some(now) = now else { continue };
+            let is_there = now == *folder
+                && way_up(&folders, now).is_none_or(|now| in_a_bin(&folders, way, &now));
+            if !is_there {
+                self.moved_since.insert(*what);
             }
         }
         shown
@@ -273,6 +356,12 @@ impl User {
         let asked = bench.fake.mailbox().writes.len();
         for (id, (_, folder)) in self.look(bench).await {
             if before.get(&id).is_some_and(|(_, was)| *was != folder) {
+                let destroyed = bench.fake.mailbox().destructions.len();
+                for one in &mut self.confirmed {
+                    if one.what.as_ref() == Ok(&id) {
+                        one.until.get_or_insert(destroyed);
+                    }
+                }
                 self.moved.insert(id, asked);
             }
         }
@@ -297,6 +386,15 @@ impl User {
     /// part of the question.
     async fn asked(&mut self, bench: &Bench, question: &Deletion) {
         self.asked_about.clear();
+        self.asked_at.clear();
+        self.moved_since.clear();
+        let folders = bench.folders().await;
+        let about = question.seen().map(|(id, folder, _)| (Ok(id), folder));
+        for (what, folder) in about.chain(question.folders().map(|(id, _)| (Err(id), id))) {
+            if let Some(way) = way_up(&folders, folder) {
+                self.asked_at.insert(what, (folder, way));
+            }
+        }
         for (id, ..) in question.seen() {
             let Some(message) = bench.store.message(id).await.unwrap() else {
                 continue;
@@ -409,6 +507,47 @@ impl User {
         }
     }
 
+    async fn back_where_it_was(&mut self, bench: &Bench) {
+        let mut about = Vec::new();
+        for (id, ..) in self.question.iter().flat_map(Deletion::seen) {
+            if let Some(message) = bench.store.message(id).await.unwrap() {
+                about.push(message.server_id.to_string());
+            }
+        }
+        let mut mailbox = bench.fake.mailbox();
+        for id in about {
+            let was = mailbox
+                .been
+                .get(&id)
+                .and_then(|been| {
+                    been.iter()
+                        .find(|folder| !in_bin(&mailbox, folder))
+                        .cloned()
+                })
+                .filter(|folder| mailbox.folders.contains_key(folder));
+            if let Some(was) = was.filter(|_| mailbox.messages.contains_key(&id)) {
+                mailbox.move_message(&id, &was);
+            }
+        }
+    }
+
+    async fn move_outer(&mut self, bench: &Bench, out: bool) {
+        let folders = bench.folders().await;
+        let bin = folders
+            .values()
+            .find(|folder| folder.role == FolderRole::DeletedItems)
+            .map(|folder| folder.id);
+        let outer = folders.iter().rev().find(|(id, _)| id.starts_with("outer"));
+        if let (Some((_, outer)), Some(bin)) = (outer, bin) {
+            let to = (!out).then_some(bin);
+            let answer = bench.store.move_folder(outer.id, to).await;
+            if let Some(acted) = answer.map(Result::ok).transpose() {
+                self.heard(bench, acted).await;
+            }
+            self.look(bench).await;
+        }
+    }
+
     async fn empty(&mut self, bench: &Bench, n: u8) {
         let before = self.look(bench).await;
         let all: Vec<_> = bench.folders().await.into_values().collect();
@@ -430,10 +569,14 @@ impl User {
         let Some(question) = self.question.take() else {
             return;
         };
-        self.look(bench).await;
+        let shown = self.look(bench).await;
         let name = |bin: Option<FolderId>| bin.map(|bin| self.folders[&bin].clone());
         let mut confirmed = Vec::new();
         for (id, seen_in, bin) in question.seen() {
+            // It was moved since, so this is no answer about it any more.
+            if self.moved_since.contains(&Ok(id)) {
+                continue;
+            }
             // One that is gone from here is not deleted.
             let Some(message) = bench.store.message(id).await.unwrap() else {
                 continue;
@@ -443,19 +586,47 @@ impl User {
                 what: Ok(message.server_id.to_string()),
                 seen_in,
                 bin: name(bin),
+                until: None,
             });
         }
         for (folder, bin) in question.folders() {
+            if self.moved_since.contains(&Err(folder)) {
+                continue;
+            }
             confirmed.push(Confirmed {
                 what: Err(folder),
                 seen_in: folder,
                 bin: name(bin),
                 or_in: BTreeSet::new(),
+                until: None,
             });
         }
         self.confirmed.extend(confirmed);
+        let about: BTreeSet<MessageId> = question.seen().map(|(id, ..)| id).collect();
+        self.asked_at.clear();
         let acted = bench.store.delete_forever(question).await;
+        let step = acted
+            .as_ref()
+            .map(|acted| acted.done.as_ref().map(|done| done.step));
+        let step = step.ok();
         self.heard(bench, acted).await;
+        // Each is on its way out now, or the user hears that it is not: at once, or when the others are through.
+        let mut stayed = false;
+        for (id, _) in shown.values().filter(|(id, _)| about.contains(id)) {
+            stayed |= bench.store.message(*id).await.unwrap().is_some();
+        }
+        self.failures
+            .extend(bench.store.take_failures().await.unwrap());
+        match step {
+            Some(Some(step)) if stayed => self.owed.push(step),
+            Some(None) if stayed => assert!(
+                self.failures
+                    .iter()
+                    .any(|one| one.reason == FailureReason::MovedElsewhere),
+                "nobody said that something stays"
+            ),
+            _ => {}
+        }
     }
 
     async fn try_again(&mut self, bench: &Bench) {
@@ -463,6 +634,7 @@ impl User {
         self.failures
             .extend(bench.store.take_failures().await.unwrap());
         for failure in std::mem::take(&mut self.failures) {
+            self.owed.retain(|step| *step != failure.step);
             if can_try_again(failure.reason) {
                 let acted = bench.store.try_again(failure.step).await;
                 self.heard(bench, acted).await;
@@ -474,9 +646,17 @@ impl User {
     /// Asserts that only what was confirmed is destroyed, and that the mailbox had just said that it was
     /// where the user had seen it: of the thing itself last, right before.
     async fn assert_wanted(&mut self, bench: &Bench) {
+        self.failures
+            .extend(bench.store.take_failures().await.unwrap());
+        for step in &self.owed {
+            assert!(
+                self.failures.iter().any(|one| one.step == *step),
+                "nobody said that something stays: {step:?}"
+            );
+        }
         self.look(bench).await;
         let mailbox = bench.fake.mailbox();
-        for destruction in &mailbox.destructions {
+        for (nth, destruction) in mailbox.destructions.iter().enumerate() {
             let said: Vec<&str> = destruction
                 .way
                 .iter()
@@ -485,7 +665,7 @@ impl User {
             let wanted = self
                 .confirmed
                 .iter()
-                .find(|one| self.is_so(one, &destruction.id, &said));
+                .find(|one| self.is_so(one, nth, &destruction.id, &said));
             let Some(wanted) = wanted else {
                 panic!("{destruction:?} was not confirmed so: {:?}", self.confirmed);
             };
@@ -510,7 +690,7 @@ impl User {
                 assert!(
                     self.confirmed
                         .iter()
-                        .any(|one| self.is_so(one, &destruction.id, &really)),
+                        .any(|one| self.is_so(one, nth, &destruction.id, &really)),
                     "{destruction:?} was somewhere else by then: {:?}",
                     self.confirmed
                 );
@@ -518,8 +698,11 @@ impl User {
         }
     }
 
-    /// Whether `one` is about deleting `id` where it lies, by `way`.
-    fn is_so(&self, one: &Confirmed, id: &str, way: &[&str]) -> bool {
+    /// Whether `one` is about deleting `id` where it lies, by `way`, as the `nth` that is destroyed.
+    fn is_so(&self, one: &Confirmed, nth: usize, id: &str, way: &[&str]) -> bool {
+        if one.until.is_some_and(|until| until <= nth) {
+            return false;
+        }
         // A folder made here has an id of ours until the server has it, and when it goes before
         // anybody looked that is all that is known of it.
         let is = |folder: &FolderId, server: &str| {
@@ -540,6 +723,36 @@ impl User {
             Err(folder) => is(folder, id) && one.bin.is_some() && in_bin,
         }
     }
+}
+
+/// The folders from `folder` up, each with its parent; `None` when one of them is not here.
+fn way_up(
+    folders: &BTreeMap<String, Folder>,
+    folder: FolderId,
+) -> Option<Vec<(FolderId, Option<FolderId>)>> {
+    let mut way = Vec::new();
+    let mut next = Some(folder);
+    while let Some(id) = next {
+        let one = folders.values().find(|one| one.id == id)?;
+        let above = one.parent.as_ref().and_then(|id| folders.get(id.as_str()));
+        next = above.map(|above| above.id);
+        way.push((id, next));
+    }
+    Some(way)
+}
+
+/// Whether what lay in a bin by the way `then` still does so by the way `now`; what was in none can be anywhere.
+fn in_a_bin(
+    folders: &BTreeMap<String, Folder>,
+    then: &[(FolderId, Option<FolderId>)],
+    now: &[(FolderId, Option<FolderId>)],
+) -> bool {
+    let bin = then.iter().position(|(id, _)| {
+        folders.values().any(|one| {
+            one.id == *id && matches!(one.role, FolderRole::DeletedItems | FolderRole::JunkEmail)
+        })
+    });
+    bin.is_none_or(|bin| now.get(..=bin) == Some(&then[..=bin]))
 }
 
 /// What happens on this computer, or to the requests. Answers `false` for an event of the mailbox.
@@ -566,6 +779,15 @@ async fn happen_here(bench: &mut Bench, user: &mut User, event: &Event) -> bool 
         Event::Arrived => user.arrived(bench).await,
         Event::SlowOuter => bench.fake.mailbox().slow(Look::Folder, "outer", 1, SLOW),
         Event::Confirm => user.confirm(bench).await,
+        Event::BackWhereItWas => user.back_where_it_was(bench).await,
+        Event::OuterHere(out) => user.move_outer(bench, out).await,
+        Event::Seen => {
+            bench.engine().refresh();
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                user.look(bench).await;
+            }
+        }
         Event::TryAgain => user.try_again(bench).await,
         Event::Wake => {
             let before = user.look(bench).await;
@@ -674,6 +896,24 @@ fn rescue_folder(mailbox: &mut common::fake::State, f: u8) {
     }
 }
 
+/// Takes the last outer folder out of Deleted Items, or puts it back.
+fn move_outer(mailbox: &mut common::fake::State, out: bool) {
+    let mut last_first = mailbox.folders.keys().rev();
+    let outer = last_first.find(|id| id.starts_with("outer")).cloned();
+    if let Some(id) = outer {
+        let parent = if out { "root" } else { "f-deleted" };
+        mailbox.change_folder(&id, |folder| parent.clone_into(&mut folder.parent));
+    }
+}
+
+fn move_folder(mailbox: &mut common::fake::State, id: Option<&String>, to: Option<&String>) {
+    if let (Some(id), Some(to)) = (id, to)
+        && !mailbox.is_under(to, id)
+    {
+        mailbox.change_folder(id, |folder| to.clone_into(&mut folder.parent));
+    }
+}
+
 async fn happen(bench: &mut Bench, user: &mut User, event: Event, serial: &mut u32) {
     if happen_here(bench, user, &event).await {
         return;
@@ -720,6 +960,7 @@ async fn happen(bench: &mut Bench, user: &mut User, event: Event, serial: &mut u
                 mailbox.delete(id);
             }
         }
+        Event::Outer(out) => move_outer(&mut mailbox, out),
         Event::Nest => nest(&mut mailbox, *serial),
         Event::Pair => pair(&mut mailbox, *serial),
         Event::AddFolder(f) => {
@@ -731,13 +972,7 @@ async fn happen(bench: &mut Bench, user: &mut User, event: Event, serial: &mut u
                 mailbox.change_folder(id, |folder| folder.name = format!("Name {serial}"));
             }
         }
-        Event::MoveFolder(f, to) => {
-            if let (Some(id), Some(to)) = (pick(&own, f), pick(&folders, to))
-                && !mailbox.is_under(to, id)
-            {
-                mailbox.change_folder(id, |folder| to.clone_into(&mut folder.parent));
-            }
-        }
+        Event::MoveFolder(f, to) => move_folder(&mut mailbox, pick(&own, f), pick(&folders, to)),
         Event::HideFolder(f, on) => {
             if let Some(id) = pick(&own, f) {
                 mailbox.change_folder(id, |folder| folder.hidden = on);
@@ -770,6 +1005,9 @@ async fn happen(bench: &mut Bench, user: &mut User, event: Event, serial: &mut u
         | Event::ActOnFolder(..)
         | Event::Empty(_)
         | Event::Confirm
+        | Event::BackWhereItWas
+        | Event::OuterHere(_)
+        | Event::Seen
         | Event::TryAgain
         | Event::Wake
         | Event::TimePasses

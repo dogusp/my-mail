@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1bddd867380181d0498d4e3ed167227d50ae3594873c4d6091969ef075f930e0 # shrinks to acts = [Keep(9, 0, Mail), Keep(0, 0, Mail), Keep(1, 0, Mail), Keep(2, 0, Mail), Keep(3, 0, Mail)]
+cc 73e44e0c85705c77f89170ebde512e2316aaa4ce26de0601981c08c648dfdcb1 # shrinks to acts = [Keep(11, 0, Mail), Keep(0, 0, Mail), Keep(3, 0, Mail), Choose(11, true), Keep(4, 0, Mail), Keep(1, 0, Mail)]
+cc e3265fbf5d7952522533abc6fd5c5e84f59b0571eaaa96d740e2036741c34a38 # shrinks to acts = [Keep(15, 1, Mail), Use(15), Keep(0, 1, Mail), Keep(1, 1, Mail), Keep(2, 1, Mail), Keep(3, 1, Mail)]
+cc d3caa41fa4c9690c7071ac9d974ffddec8b05de76b3b2792084c530b8f19ea59 # shrinks to acts = [Keep(5, 1, Mail), Say(5, 1, Other), Keep(8, 1, Mail), Keep(6, 1, Mail), Keep(9, 1, Mail), Keep(0, 1, Mail)]

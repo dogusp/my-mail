@@ -123,10 +123,16 @@ pub(super) fn delete<E: Entries>(entries: &E, name: &str) -> Result<(), Trouble<
     Ok(())
 }
 
-/// Removes every secret whose name begins with `start`, with their pieces.
-pub(super) fn delete_all<E: Entries>(entries: &E, start: &str) -> Result<(), Trouble<E::Error>> {
+/// Removes every secret whose name begins with `start`, with their pieces, but for those whose name begins with `stays`.
+pub(super) fn delete_all<E: Entries>(
+    entries: &E,
+    start: &str,
+    stays: Option<&str>,
+) -> Result<(), Trouble<E::Error>> {
     for name in entries.starting_with(start)? {
-        entries.delete(&name)?;
+        if !stays.is_some_and(|stays| name.starts_with(stays)) {
+            entries.delete(&name)?;
+        }
     }
     Ok(())
 }
@@ -260,16 +266,28 @@ mod tests {
     #[test]
     fn all_go_at_once_and_nobody_elses() {
         let manager = Manager::default();
-        for (name, len) in [("app/a", 7), ("app/b", 6000), ("another/a", 7)] {
+        for (name, len) in [
+            ("app/a", 7),
+            ("app/b", 6000),
+            ("app/key/1", 6000),
+            ("another/a", 7),
+        ] {
             save(&manager, name, "A", &vec![b'x'; len], [1; 8]).unwrap();
         }
-        delete_all(&manager, "app/").unwrap();
+        // The passphrase of a key that stays, with all its pieces.
+        delete_all(&manager, "app/", Some("app/key/")).unwrap();
+        assert!(manager.names().len() > 2);
+        let stays = |name: &String| name.starts_with("app/key/1") || name == "another/a";
+        assert!(manager.names().iter().all(stays));
+        assert_eq!(load(&manager, "app/key/1").unwrap().unwrap().len(), 6000);
+
+        delete_all(&manager, "app/", None).unwrap();
         assert_eq!(manager.names(), ["another/a"]);
-        delete_all(&manager, "app/").unwrap();
+        delete_all(&manager, "app/", None).unwrap();
 
         manager.left.set(Some(0));
         assert!(matches!(
-            delete_all(&manager, "another/"),
+            delete_all(&manager, "another/", None),
             Err(Trouble::System(_))
         ));
     }

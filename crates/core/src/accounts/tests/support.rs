@@ -4,7 +4,7 @@
 //! that follows the sign-in page's redirect the way the user's would.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -517,7 +517,7 @@ pub(super) async fn follow(authorize_url: &str, fields: &[(&str, &str)]) -> Opti
 
 /// One keyring operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Op {
+pub(crate) enum Op {
     Save,
     SaveQuietly,
     Load,
@@ -528,7 +528,7 @@ pub(super) enum Op {
 
 /// How the keyring in memory is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum Door {
+pub(crate) enum Door {
     #[default]
     Open,
     Locked,
@@ -537,7 +537,7 @@ pub(super) enum Door {
 
 /// A keyring in memory.
 #[derive(Default)]
-pub(super) struct FakeVault {
+pub(crate) struct FakeVault {
     tokens: Mutex<HashMap<IdentityKey, String>>,
     /// The passwords of the others.
     secrets: Mutex<HashMap<Identity, AccountSecret>>,
@@ -550,20 +550,22 @@ pub(super) struct FakeVault {
     /// What the user does with the next windows that ask to unlock it: opens it, or closes the window.
     answers: Mutex<VecDeque<bool>>,
     windows: AtomicUsize,
+    /// It says "saved" and keeps nothing.
+    forgets: AtomicBool,
 }
 
 /// A keyring error that names no real service.
-pub(super) fn unavailable() -> CredentialStoreError {
+pub(crate) fn unavailable() -> CredentialStoreError {
     CredentialStoreError::Unavailable(SystemError::new("no session bus in this test"))
 }
 
-pub(super) fn failed() -> CredentialStoreError {
+pub(crate) fn failed() -> CredentialStoreError {
     CredentialStoreError::Failed(SystemError::new("the keyring failed in this test"))
 }
 
 impl FakeVault {
     /// The next `op` fails with `error`.
-    pub(super) fn fail(&self, op: Op, error: CredentialStoreError) {
+    pub(crate) fn fail(&self, op: Op, error: CredentialStoreError) {
         self.failures
             .lock()
             .unwrap()
@@ -573,19 +575,19 @@ impl FakeVault {
     }
 
     /// The next `op` waits until the returned sender is used (or dropped).
-    pub(super) fn hold(&self, op: Op) -> oneshot::Sender<()> {
+    pub(crate) fn hold(&self, op: Op) -> oneshot::Sender<()> {
         let (open, gate) = oneshot::channel();
         self.gates.lock().unwrap().insert(op, gate);
         open
     }
 
     /// The keyring is locked, opened or gone, as if somebody else did it.
-    pub(super) fn set_door(&self, door: Door) {
+    pub(crate) fn set_door(&self, door: Door) {
         *self.door.lock().unwrap() = door;
     }
 
     /// The user opens the keyring in the next window (`true`), or closes that window.
-    pub(super) fn will_answer(&self, opens: bool) {
+    pub(crate) fn will_answer(&self, opens: bool) {
         self.answers.lock().unwrap().push_back(opens);
     }
 
@@ -597,54 +599,69 @@ impl FakeVault {
         }
     }
 
+    /// From now on it says that it saved a passphrase, and keeps none.
+    pub(crate) fn forgets(&self) {
+        self.forgets.store(true, Ordering::SeqCst);
+    }
+
+    /// How many passphrases of keys are in it.
+    pub(crate) fn passphrases(&self) -> usize {
+        self.passphrases.lock().unwrap().len()
+    }
+
+    /// Takes the passphrase of a key out, as the user could in the keyring's own application.
+    pub(crate) fn lose(&self, entry: &KeyEntry) {
+        self.passphrases.lock().unwrap().remove(entry);
+    }
+
     /// How often the system's window came up.
-    pub(super) fn windows(&self) -> usize {
+    pub(crate) fn windows(&self) -> usize {
         self.windows.load(Ordering::SeqCst)
     }
 
     /// Puts a token in, as an earlier run would have.
-    pub(super) fn put(&self, key: IdentityKey, token: &str) {
+    pub(crate) fn put(&self, key: IdentityKey, token: &str) {
         self.tokens.lock().unwrap().insert(key, token.to_owned());
     }
 
     /// Takes a token out, as the user could in the keyring's own application.
-    pub(super) fn take(&self, key: &IdentityKey) {
+    pub(crate) fn take(&self, key: &IdentityKey) {
         self.tokens.lock().unwrap().remove(key);
     }
 
     /// The token of `key`.
-    pub(super) fn token(&self, key: &IdentityKey) -> Option<String> {
+    pub(crate) fn token(&self, key: &IdentityKey) -> Option<String> {
         self.tokens.lock().unwrap().get(key).cloned()
     }
 
     /// What `identity` signs in with at its mail servers.
-    pub(super) fn secret(&self, identity: &Identity) -> Option<AccountSecret> {
+    pub(crate) fn secret(&self, identity: &Identity) -> Option<AccountSecret> {
         self.secrets.lock().unwrap().get(identity).cloned()
     }
 
     /// Everything that is kept for accounts at mail servers.
-    pub(super) fn everything(&self) -> HashMap<Identity, AccountSecret> {
+    pub(crate) fn everything(&self) -> HashMap<Identity, AccountSecret> {
         self.secrets.lock().unwrap().clone()
     }
 
     /// Has `everything` again, as if my-mail had been stopped then.
-    pub(super) fn has_again(&self, everything: HashMap<Identity, AccountSecret>) {
+    pub(crate) fn has_again(&self, everything: HashMap<Identity, AccountSecret>) {
         *self.secrets.lock().unwrap() = everything;
     }
 
     /// How many accounts have passwords here.
-    pub(super) fn secrets(&self) -> usize {
+    pub(crate) fn secrets(&self) -> usize {
         self.secrets.lock().unwrap().len()
     }
 
     /// Every key with a token.
-    pub(super) fn keys(&self) -> Vec<IdentityKey> {
+    pub(crate) fn keys(&self) -> Vec<IdentityKey> {
         let mut keys: Vec<IdentityKey> = self.tokens.lock().unwrap().keys().copied().collect();
         keys.sort_by_key(IdentityKey::keyring_key);
         keys
     }
 
-    pub(super) fn calls(&self) -> Vec<Op> {
+    pub(crate) fn calls(&self) -> Vec<Op> {
         self.calls.lock().unwrap().clone()
     }
 
@@ -755,8 +772,10 @@ impl Vault for FakeVault {
     ) -> Result<(), CredentialStoreError> {
         self.enter(Op::Save).await?;
         self.opened(ask).await?;
-        let mut all = self.passphrases.lock().unwrap();
-        all.insert(entry, passphrase.clone());
+        if !self.forgets.load(Ordering::SeqCst) {
+            let mut all = self.passphrases.lock().unwrap();
+            all.insert(entry, passphrase.clone());
+        }
         Ok(())
     }
 

@@ -33,6 +33,8 @@ const MAX_PARTS_BYTES: usize = 64 * 1024 * 1024;
 
 /// How many pictures of a message are fetched at a time; the client holds the limit for its mailbox.
 const PICTURES_AT_A_TIME: usize = 4;
+/// The same for a message that nobody looks at yet: the others are for the one that is opened meanwhile.
+const PICTURES_AHEAD_AT_A_TIME: usize = 1;
 
 /// What a reading says to the hub.
 pub(super) enum Told {
@@ -437,6 +439,11 @@ impl<M: Mailbox> Reader<M> {
         let id = job.message.message.id;
         let message = &job.message.message.server_id;
         let mut left_out = false;
+        let at_a_time = if self.hub.is_some() {
+            PICTURES_AT_A_TIME
+        } else {
+            PICTURES_AHEAD_AT_A_TIME
+        };
         let mut fetching = stream::iter(missing)
             .map(|(content_id, record)| async move {
                 let alone = self.locks.part(id, &record.server_id).lock_owned().await;
@@ -456,7 +463,7 @@ impl<M: Mailbox> Reader<M> {
                     fetched.then_some(alone),
                 ))
             })
-            .buffer_unordered(PICTURES_AT_A_TIME);
+            .buffer_unordered(at_a_time);
         while let Some(got) = fetching.next().await {
             let Some((content_id, record, bytes, picture, fetched)) = got else {
                 continue;

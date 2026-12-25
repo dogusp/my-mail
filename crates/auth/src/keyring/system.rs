@@ -85,8 +85,8 @@ impl Place<'_> {
 }
 
 /// The start of every name that is a key's.
-#[cfg(any(target_os = "macos", test))]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(windows, target_os = "macos", test))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn start_of_keys() -> String {
     format!("{}/key/", super::APP_ID)
 }

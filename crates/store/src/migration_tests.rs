@@ -306,7 +306,7 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 15] = [
+const CHANGED_SINCE: [&str; 16] = [
     "action_steps",
     "categories",
     "draft_files",
@@ -321,6 +321,7 @@ const CHANGED_SINCE: [&str; 15] = [
     "outbox",
     "sender_rules",
     "snoozes",
+    "step_changes",
     "step_changes_by_account",
 ];
 
@@ -744,4 +745,27 @@ fn migration_24_only_adds_an_empty_table() {
     assert_eq!(now, objects_before);
     let noted = texts(&connection, "SELECT count(*) || '' FROM entries_to_remove");
     assert_eq!(noted, ["0"]);
+}
+
+/// What the user was asked before is as far as it can be told: nobody noted what was moved since it could not be deleted.
+#[test]
+fn migration_29_tries_nothing_again_that_may_have_been_moved() {
+    let mut connection = filled(28);
+    connection
+        .execute(
+            "UPDATE step_changes SET seen_in = CASE message_id WHEN 9 THEN 5 END, seen_bin = 5",
+            [],
+        )
+        .unwrap();
+    schema::migrate(&mut connection, path(), &MIGRATIONS[..29]).unwrap();
+    assert_sound(&connection, "to 29");
+    let moved = texts(
+        &connection,
+        "SELECT id || '' FROM messages WHERE place_stamp > 0",
+    );
+    assert_eq!(moved, ["9"]);
+    let ways = "SELECT way FROM message_deletions WHERE way IS NOT NULL OR was_way IS NOT NULL \
+                UNION ALL SELECT way FROM folder_changes WHERE way IS NOT NULL \
+                UNION ALL SELECT seen_way FROM step_changes WHERE seen_way IS NOT NULL";
+    assert_eq!(texts(&connection, ways), [""; 0]);
 }

@@ -61,9 +61,8 @@ pub enum Unchecked {
     Unavailable,
 }
 
-/// Why there is nothing to show.
+/// Why there is nothing to show. Every case has its own words for the user, so a new one must not compile without them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Closed {
     /// It is encrypted for keys that are not on this computer.
     #[error("the message is encrypted for a key that is not here")]
@@ -93,6 +92,9 @@ pub enum Closed {
     /// It opens with a passphrase that both sides know.
     #[error("the message is encrypted with a passphrase, not for a key")]
     SharedPassphrase,
+    /// It was made in the way only GnuPG has, which never became a standard. It opens there.
+    #[error("the message was made in a way only GnuPG reads")]
+    OnlyGnuPg,
     /// It was made in a way my-mail does not read.
     #[error("the message was made in a way my-mail does not read")]
     Unsupported,
@@ -366,6 +368,6 @@ fn rank(verdict: &Verdict) -> usize {
         Verdict::ForOthers { .. } => 10,
         Verdict::TooWeak => 11,
         Verdict::UnknownKey(_) => 12,
-        _ => 13,
+        Verdict::NotSupported => 13,
     }
 }

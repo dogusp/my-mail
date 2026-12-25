@@ -199,6 +199,60 @@ pub(crate) fn bin(db: Db<'_>, id: i64) -> Result<Option<i64>, StoreError> {
     )
 }
 
+/// How a folder lies in its bin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Way {
+    /// The Deleted Items or Junk Email.
+    pub(crate) bin: i64,
+    /// The folder and those it lies in, up to the bin, each with how often it was moved: also when all of them are where they were
+    /// again, this says that they were somewhere else.
+    pub(crate) steps: String,
+}
+
+/// How folder `id` lies in its bin (as in [`bin`]); `None` when it lies in none.
+pub(crate) fn way(db: Db<'_>, id: i64) -> Result<Option<Way>, StoreError> {
+    let above = db.all(
+        &format!(
+            "{}SELECT up.id, up.role IN (?2, ?3), f.place_stamp FROM up JOIN folders AS f ON f.id = up.id ORDER BY depth",
+            up()
+        ),
+        params![
+            id,
+            role_to_column(FolderRole::DeletedItems),
+            role_to_column(FolderRole::JunkEmail)
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    )?;
+    let mut steps = Vec::new();
+    for (id, is_bin, stamp) in above {
+        if is_bin {
+            return Ok(Some(Way {
+                bin: id,
+                steps: steps.join(" "),
+            }));
+        }
+        steps.push(format!("{id}.{stamp}"));
+    }
+    Ok(None)
+}
+
+/// Whether folder `id` lies in `bin` still as `steps` says; it was not noted for those from before (`None`).
+pub(crate) fn lies_so(
+    db: Db<'_>,
+    id: i64,
+    bin: i64,
+    steps: Option<&str>,
+) -> Result<bool, StoreError> {
+    let now = way(db, id)?;
+    Ok(now.is_some_and(|now| now.bin == bin && steps.is_none_or(|steps| steps == now.steps)))
+}
+
 /// Whether folder `id`, or one it lies in, is where the user moved it and not yet on the server.
 pub(crate) fn is_moving(db: Db<'_>, id: i64) -> Result<bool, StoreError> {
     db.exists(
@@ -498,12 +552,12 @@ pub(crate) fn delete(
     }))
 }
 
-/// Folder `id`, which lies in `bin`, is to be deleted for good, once its messages are: it is not shown
+/// Folder `id`, which lies in its bin by `way`, is to be deleted for good, once its messages are: it is not shown
 /// any more.
 pub(crate) fn delete_folder_forever(
     db: Db<'_>,
     id: i64,
-    bin: Option<i64>,
+    way: Option<&Way>,
     step: i64,
     touched: &mut Touched,
 ) -> Result<(), StoreError> {
@@ -519,11 +573,16 @@ pub(crate) fn delete_folder_forever(
         return Ok(());
     }
     db.run(
-        "INSERT INTO folder_changes (folder_id, step_id, forever, bin, server_name, server_parent, \
-         server_hidden) SELECT id, ?2, 1, ?3, name, parent_server_id, is_hidden FROM folders \
-         WHERE id = ?1 ON CONFLICT (folder_id) DO UPDATE SET forever = 1, bin = excluded.bin, \
+        "INSERT INTO folder_changes (folder_id, step_id, forever, bin, way, server_name, server_parent, \
+         server_hidden) SELECT id, ?2, 1, ?3, ?4, name, parent_server_id, is_hidden FROM folders \
+         WHERE id = ?1 ON CONFLICT (folder_id) DO UPDATE SET forever = 1, bin = excluded.bin, way = excluded.way, \
          step_id = excluded.step_id, tries = 0, retry_at = NULL, turn = NULL, held_until = NULL",
-        params![id, step, bin.unwrap_or_default()],
+        params![
+            id,
+            step,
+            way.map_or(0, |way| way.bin),
+            way.map(|way| &way.steps)
+        ],
     )?;
     db.run("UPDATE folders SET is_hidden = 1 WHERE id = ?1", [id])?;
     Ok(())
@@ -870,7 +929,7 @@ pub(crate) fn folder_work(
     let row = db.first(
         &format!("SELECT f.id, f.server_id, f.name, f.parent_server_id, c.created, c.renamed, c.moved, \
          c.unsure, c.server_name, c.server_parent, \
-         (SELECT b.server_id FROM folders AS b WHERE b.id = c.bin), coalesce((SELECT p.role FROM folders AS p \
+         c.bin, c.way, coalesce((SELECT p.role FROM folders AS p \
            WHERE p.account_id = f.account_id AND p.server_id = f.parent_server_id), '') \
          FROM folder_changes AS c JOIN folders AS f ON f.id = c.folder_id \
          WHERE f.account_id = ?1 AND f.leaving = 0 AND {} AND f.id NOT IN ({waiting}) AND (c.retry_at IS NULL OR c.retry_at <= ?2) \
@@ -900,7 +959,13 @@ pub(crate) fn folder_work(
                     row.get::<_, bool>(7)?,
                 ),
                 (row.get::<_, String>(8)?, row.get::<_, Option<String>>(9)?),
-                (row.get::<_, Option<String>>(10)?, row.get::<_, String>(11)?),
+                (
+                    (
+                        row.get::<_, Option<i64>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                    ),
+                    row.get::<_, String>(12)?,
+                ),
             ))
         },
     )?;
@@ -933,9 +998,16 @@ pub(crate) fn folder_work(
             to_deleted_items: parent_role == role_to_column(FolderRole::DeletedItems),
         }
     } else {
+        // Taken out of its bin since the user said yes, it is not to be deleted, wherever it lies by now.
+        let bin = match bin {
+            (Some(bin), way) if lies_so(db, id, bin, way.as_deref())? => folder(db, bin)?,
+            _ => None,
+        };
         FolderTask::DeleteForever {
             server_id: parse(server_id, "server_id")?,
-            bin: bin.map(|id| parse(id, "server_id")).transpose()?,
+            bin: bin
+                .map(|bin| parse(bin.server_id, "server_id"))
+                .transpose()?,
         }
     };
     db.run(

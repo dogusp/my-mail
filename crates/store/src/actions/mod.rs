@@ -1173,10 +1173,11 @@ pub(crate) fn delete_forever(db: Db<'_>, deletion: &Deletion) -> Result<Acted, S
         None => None,
     };
     let mut doing = Doing::begin(db, kind)?;
-    for id in deletion.moved(db)? {
+    let moved = deletion.moved(db)?;
+    for &id in &moved {
         doing.refuse(id, &Value::Gone, FailureReason::MovedElsewhere)?;
     }
-    let (messages, any) = deletions::delete(db, deletion, doing.step, &mut doing.touched)?;
+    let (messages, any) = deletions::delete(db, deletion, &moved, doing.step, &mut doing.touched)?;
     doing.changed = messages;
     if !any {
         return doing.finish(false);
@@ -1516,7 +1517,8 @@ pub fn can_try_again(reason: FailureReason) -> bool {
 
 /// Does again what failed of step `step`, each part of it whose own reason can pass; the others are
 /// told again. What was to be deleted for good is so only where the user saw it when they said yes: a
-/// message that is somewhere else by now, here or on the server, or whose folder was taken out of Deleted Items, was rescued.
+/// message that was anywhere else since, here or on the server, or whose folder was taken out of Deleted Items, was rescued,
+/// even if it is back.
 pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acted, StoreError> {
     let Some(was) = steps::load(db, step.raw())? else {
         return Ok(Acted::default());
@@ -1544,9 +1546,12 @@ pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acte
         let changed = match &done.became {
             Value::Gone => {
                 match done.seen {
-                    Some((seen_in, bin))
-                        if deletions::is_in(db, id, seen_in)?
-                            && (bin.is_none() || organise::bin(db, seen_in)? == bin) =>
+                    Some((seen_in, bin, way))
+                        if deletions::is_as_it_came_back(db, id, seen_in)?
+                            && match bin {
+                                Some(bin) => organise::lies_so(db, seen_in, bin, way.as_deref())?,
+                                None => true,
+                            } =>
                     {
                         to_delete.push((id, seen_in));
                     }
@@ -1597,7 +1602,7 @@ pub(crate) fn try_again(db: Db<'_>, step: StepId, now: Timestamp) -> Result<Acte
     let deletes = !to_delete.is_empty();
     if deletes {
         let deletion = Deletion::of(db, to_delete, Vec::new())?;
-        let (count, _) = deletions::delete(db, &deletion, doing.step, &mut doing.touched)?;
+        let (count, _) = deletions::delete(db, &deletion, &[], doing.step, &mut doing.touched)?;
         doing.changed = doing.changed.saturating_add(count);
     }
     db.run(

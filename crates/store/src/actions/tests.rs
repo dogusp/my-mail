@@ -3481,3 +3481,237 @@ fn a_move_that_was_followed_by_another_is_not_told_as_failed() {
         assert_eq!(bench.failures(), Vec::new());
     }
 }
+
+/// Nothing is asked of the server that would delete "b" for good.
+fn assert_not_deleted(bench: &mut Bench) {
+    assert!(!bench.db(|db| db.exists("SELECT 1 FROM message_deletions", [])));
+    assert!(bench.find("b").is_some());
+    assert_eq!(bench.failures()[0].reason, FailureReason::MovedElsewhere);
+}
+
+/// The user is asked while their move is not sent. It is sent, the telephone puts the mail back where it was, and
+/// they delete it again: everything looks as when they were asked, but that is another deletion, which can be undone.
+#[test]
+fn a_late_yes_deletes_nothing_that_was_put_back_where_it_was() {
+    for is_sent_again in [false, true] {
+        let mut bench = Bench::new();
+        let (inbox, trash) = (bench.inbox, bench.trash);
+        let origin = bench.message("b").folder;
+        bench.act(&["b"], &MailAction::Delete);
+        let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+        while bench.send_all(&Sent::Done) > 0 {}
+        add_messages(&mut bench.connection, trash, vec![remote_message("b", 40)]);
+        add_messages(&mut bench.connection, origin, vec![remote_message("b", 40)]);
+        assert_eq!((bench.message("b").folder, origin), (inbox, inbox));
+        bench.act(&["b"], &MailAction::Delete);
+        while is_sent_again && bench.send_all(&Sent::Done) > 0 {}
+        bench.db(|db| delete_forever(db, &asked));
+        assert_not_deleted(&mut bench);
+        assert_eq!(bench.message("b").folder, trash);
+        bench.undo();
+        assert_eq!(bench.message("b").folder, inbox);
+    }
+}
+
+/// The user takes it back and deletes it again, all before anything was sent.
+#[test]
+fn a_late_yes_deletes_nothing_that_the_user_took_back() {
+    let mut bench = Bench::new();
+    let inbox = bench.inbox;
+    bench.act(&["b"], &MailAction::Delete);
+    let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    bench.act(&["b"], &MailAction::MoveTo(inbox));
+    bench.act(&["b"], &MailAction::Delete);
+    bench.db(|db| delete_forever(db, &asked));
+    assert_not_deleted(&mut bench);
+}
+
+/// "b" is shown in Deleted Items, and on the server still in "work", which lies there too: "work" is taken out while the
+/// user is asked, and "b" with it.
+#[test]
+fn a_late_yes_deletes_nothing_in_a_folder_that_was_rescued_with_it() {
+    for comes_back in [false, true] {
+        let mut bench = Bench::with_work_in_trash();
+        let trash = bench.trash;
+        assert_eq!(bench.message("b").folder, bench.work);
+        bench.act(&["b"], &MailAction::MoveTo(trash));
+        let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+        bench.work_moves_to("top");
+        if comes_back {
+            bench.work_moves_to("trash");
+        }
+        bench.db(|db| delete_forever(db, &asked));
+        assert_not_deleted(&mut bench);
+    }
+}
+
+/// The folder the user saw it in was taken out and is back, by either hand; so for the folder itself.
+#[test]
+fn a_late_yes_deletes_nothing_in_a_folder_that_was_out_of_the_bin() {
+    for (is_folder, by_the_user) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut bench = Bench::with_work_in_trash();
+        let (work, trash) = (bench.work, bench.trash);
+        let asked = if is_folder {
+            bench.ask_about_work()
+        } else {
+            bench.act(&["b"], &MailAction::Delete).ask.unwrap()
+        };
+        if by_the_user {
+            bench
+                .db(|db| change_folder(db, work, Rearranged::Into(None)))
+                .unwrap();
+            bench
+                .db(|db| change_folder(db, work, Rearranged::Into(Some(trash))))
+                .unwrap();
+        } else {
+            bench.work_moves_to("top");
+            bench.work_moves_to("trash");
+        }
+        let acted = bench.db(|db| delete_forever(db, &asked));
+        assert_eq!(acted.done, None);
+        assert_not_deleted(&mut bench);
+        assert!(!bench.db(|db| db.exists("SELECT 1 FROM folder_changes WHERE forever = 1", [])));
+    }
+}
+
+/// The same after the yes, before it is sent: it is not asked for in that folder any more.
+#[test]
+fn a_deletion_that_waits_is_over_when_its_folder_was_out_of_the_bin() {
+    let mut bench = Bench::with_work_in_trash();
+    let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    bench.db(|db| delete_forever(db, &asked));
+    assert_eq!(
+        bench.deletions()[0].folders,
+        [seen_in("work", Some("trash"))]
+    );
+    bench.work_moves_to("top");
+    bench.work_moves_to("trash");
+    assert_eq!(bench.deletions()[0].folders, []);
+    bench.deleted("b", &DeletionResult::MovedElsewhere(there("b", "work")));
+    assert_not_deleted(&mut bench);
+
+    // An empty folder itself: the server is asked for it without a bin, which deletes nothing.
+    let mut bench = Bench::with_work_in_trash();
+    bench
+        .connection
+        .execute("DELETE FROM messages WHERE server_id = 'b'", [])
+        .unwrap();
+    let asked = bench.ask_about_work();
+    bench.db(|db| delete_forever(db, &asked));
+    let bin_of = |bench: &mut Bench| match bench.work(NOW) {
+        Some(Work::Folder(work)) => match work.task {
+            FolderTask::DeleteForever { bin, .. } => bin,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(bin_of(&mut bench), Some("trash".parse().unwrap()));
+    bench.work_moves_to("top");
+    bench.work_moves_to("trash");
+    assert_eq!(bin_of(&mut bench), None);
+}
+
+/// "Try again" is about where it came back to, when nothing has moved it since.
+#[test]
+fn trying_again_deletes_nothing_that_was_rescued_and_is_back() {
+    for by_folder in [false, true] {
+        let mut bench = Bench::with_work_in_trash();
+        let (inbox, work) = (bench.inbox, bench.work);
+        let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+        bench.db(|db| delete_forever(db, &asked));
+        let refused = DeletionResult::Refused(FailureReason::NotAllowed, None, there("b", "work"));
+        bench.deleted("b", &refused);
+        let failure = bench.failures().remove(0);
+        if by_folder {
+            bench.work_moves_to("top");
+            bench.work_moves_to("trash");
+        } else {
+            add_messages(&mut bench.connection, inbox, vec![remote_message("b", 40)]);
+            add_messages(&mut bench.connection, work, vec![remote_message("b", 40)]);
+        }
+        assert_eq!(bench.message("b").folder, work);
+        bench.db(|db| try_again(db, failure.step, NOW));
+        assert_not_deleted(&mut bench);
+    }
+}
+
+/// The user's own move, made before the question, may be sent and arrive while they think: that is no change.
+#[test]
+fn a_late_yes_counts_when_only_the_users_own_move_arrived() {
+    for (is_sent, is_seen) in [(false, false), (true, false), (true, true)] {
+        let mut bench = Bench::new();
+        let trash = bench.trash;
+        bench.act(&["b"], &MailAction::Delete);
+        let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+        while is_sent && bench.send_all(&Sent::Done) > 0 {}
+        if is_seen {
+            add_messages(&mut bench.connection, trash, vec![remote_message("b", 40)]);
+        }
+        let acted = bench.db(|db| delete_forever(db, &asked));
+        assert_eq!(acted.done.unwrap().messages, 1);
+        assert!(
+            bench.deletions()[0]
+                .folders
+                .contains(&seen_in("trash", Some("trash")))
+        );
+        // Refused, it came back, and nothing has moved it: it can be tried again.
+        let refused = DeletionResult::Refused(FailureReason::NotAllowed, None, there("b", "trash"));
+        bench.deleted("b", &refused);
+        let failure = bench.failures().remove(0);
+        let again = bench.db(|db| try_again(db, failure.step, NOW));
+        assert_eq!(again.done.unwrap().messages, 1);
+        bench.deleted("b", &DeletionResult::Gone);
+        assert_eq!(bench.failures(), []);
+    }
+}
+
+/// A folder's own move arrives too, also into one that was only made here when the user was asked.
+#[test]
+fn a_late_yes_counts_when_the_folders_own_move_arrived() {
+    let mut bench = Bench::new();
+    let work = bench.work;
+    bench.act(&["b"], &MailAction::MoveTo(work));
+    bench.send_all(&Sent::Done);
+    bench.db(|db| delete_folder(db, work)).unwrap();
+    let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+    bench.work(NOW);
+    bench.folder_sent(work, FolderResult::Now(work_in("trash")));
+    bench.work_moves_to("trash");
+    let acted = bench.db(|db| delete_forever(db, &asked));
+    assert_eq!(acted.done.unwrap().messages, 1);
+    assert_eq!(
+        bench.deletions()[0].folders,
+        [seen_in("work", Some("trash"))]
+    );
+}
+
+/// "work" lies in a folder made here inside Deleted Items. While the user is asked, it goes to another one made here outside, and back:
+/// no server has heard of either, and still the yes is for what was there before.
+#[test]
+fn a_late_yes_does_not_count_after_a_way_between_two_new_folders() {
+    for is_moved in [false, true] {
+        let mut bench = Bench::with_work_in_trash();
+        let (account, work, trash) = (bench.account, bench.work, bench.trash);
+        let make = |bench: &mut Bench, parent, name| {
+            let made = bench.db(|db| create_folder(db, account, parent, name, None, NOW));
+            made.unwrap().0
+        };
+        let inside = make(&mut bench, Some(trash), "Inside");
+        let outside = make(&mut bench, None, "Outside");
+        let into = |bench: &mut Bench, parent| {
+            bench
+                .db(|db| change_folder(db, work, Rearranged::Into(Some(parent))))
+                .unwrap();
+        };
+        into(&mut bench, inside);
+        let asked = bench.act(&["b"], &MailAction::Delete).ask.unwrap();
+        if is_moved {
+            into(&mut bench, outside);
+            into(&mut bench, inside);
+        }
+        bench.db(|db| delete_forever(db, &asked));
+        let waits = bench.db(|db| db.exists("SELECT 1 FROM message_deletions", []));
+        assert_eq!(waits, !is_moved);
+        assert!(bench.find("b").is_some() || !is_moved);
+    }
+}

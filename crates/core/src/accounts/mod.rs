@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use my_mail_auth::{AuthConfig, AuthError, Authenticator};
 use my_mail_model::Timestamp;
-use my_mail_store::{Store, StoreError};
+use my_mail_store::{KeyStore, Store, StoreError};
 use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, watch};
 
@@ -62,6 +62,7 @@ use crate::agenda;
 use crate::driver::{Daily, Work};
 use crate::event::EventSink;
 use crate::facts::SystemFacts;
+use crate::keys;
 use crate::mail::clients::Clients;
 use crate::mail::{self, MailConfig};
 use crate::notify;
@@ -198,6 +199,8 @@ pub(crate) struct Opened {
     pub(crate) daily: Option<Daily>,
     /// The same for the search, which also keeps its index current.
     pub(crate) search: Option<mpsc::UnboundedSender<search::Input>>,
+    /// The same for keys.
+    pub(crate) keys: Option<mpsc::UnboundedSender<keys::Input>>,
 }
 
 /// Opens the database and makes the manager with the real keyring and browser, and the mail hub
@@ -238,6 +241,15 @@ pub(crate) async fn open(
     let facts = config.facts;
     let mut hubs = Vec::new();
     if let Some(mail) = config.mail {
+        let folder = store.path().parent().map(std::path::Path::to_path_buf);
+        // The keys have a file of their own. Mail goes on without them, and the page of the keys says why.
+        let keys = keys::open(keys::Parts {
+            store: KeyStore::open(folder.unwrap_or_default()).await,
+            vault: Arc::clone(&shared.vault),
+            writes: Arc::clone(&shared.writes),
+            holders: store.clone(),
+            events: events.clone(),
+        });
         let around = Around {
             clients: Clients::new(mail.graph.clone(), store.clone()),
             store,
@@ -249,6 +261,8 @@ pub(crate) async fn open(
             events,
         };
         hubs = around.hubs(mail, config.notifications, &mut opened);
+        opened.keys = Some(keys.inputs);
+        hubs.push(keys.run);
     }
     let manager = opened.run;
     // The network is followed while the manager runs, and no longer.
@@ -471,6 +485,7 @@ pub(crate) async fn assemble<R: Records, V: Vault, B: Browser>(
         writing: None,
         daily: None,
         search: None,
+        keys: None,
     })
 }
 

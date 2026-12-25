@@ -232,6 +232,32 @@ pub enum StoreError {
         list: SortBy,
     },
 
+    /// There is no such key, or no such form of it (any more).
+    #[error("there is no such key")]
+    KeyNotFound,
+
+    /// A private key that isn't under a passphrase, as far as its form shows. It was not written.
+    #[error("the private key is not under a passphrase")]
+    KeyNotSealed,
+
+    /// What was given can't be a key: too large, empty, not a public one where one belongs, or not the certificate it was
+    /// named by; or it isn't for this address. Nothing was changed.
+    #[error("this cannot be the key, or it is not for this address")]
+    KeyUnfit,
+
+    /// The key was changed since it was read. Nothing was changed now.
+    #[error("the key was changed meanwhile")]
+    KeyChanged,
+
+    /// This key is here and can't be read any more. The others are not touched by that, and a backup of it brings it back.
+    #[error("the key is damaged")]
+    KeyDamaged(crate::KeyName),
+
+    /// A file with keys was damaged once and is kept ([`KeyStore::damaged_files`](crate::KeyStore::damaged_files)); the key may
+    /// be in it. Nothing was removed.
+    #[error("the key may still be in a file that was kept")]
+    KeyInDamagedFile,
+
     /// The store's thread could not be started.
     #[error("the store's thread could not be started")]
     Thread(#[source] io::Error),
@@ -276,6 +302,12 @@ impl StoreError {
             | Self::FolderNotFound { .. }
             | Self::WindowTooLarge { .. }
             | Self::RowKeyMismatch { .. }
+            | Self::KeyNotFound
+            | Self::KeyNotSealed
+            | Self::KeyUnfit
+            | Self::KeyChanged
+            | Self::KeyDamaged(_)
+            | Self::KeyInDamagedFile
             | Self::Thread(_)
             | Self::Closed
             | Self::Interrupted => None,
@@ -310,6 +342,12 @@ impl StoreError {
             | Self::FolderNotFound { .. }
             | Self::WindowTooLarge { .. }
             | Self::RowKeyMismatch { .. }
+            | Self::KeyNotFound
+            | Self::KeyNotSealed
+            | Self::KeyUnfit
+            | Self::KeyChanged
+            | Self::KeyDamaged(_)
+            | Self::KeyInDamagedFile
             | Self::Thread(_)
             | Self::Closed
             | Self::Interrupted => None,
@@ -320,12 +358,23 @@ impl StoreError {
     /// is damaged, not a database, or another program's. my-mail never does that by itself; the
     /// interface offers it. A database from a newer my-mail is not one of these: the newer
     /// version still reads it.
+    ///
+    /// **Never for the database of the keys**: what is in it exists nowhere else. It mends itself at the next start as far as
+    /// that can be done, and keeps the damaged file.
     #[must_use]
     pub fn suggests_moving_aside(&self) -> bool {
         matches!(
             self,
             Self::Corrupt { .. } | Self::NotMyMail { .. } | Self::InvalidRow { .. }
-        )
+        ) && !self.is_about_keys()
+    }
+
+    /// Whether it is about the database of the keys, not the mail's.
+    #[must_use]
+    pub fn is_about_keys(&self) -> bool {
+        self.path()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == crate::keys::FILE)
     }
 
     /// Maps a file-system error about `path`.
@@ -661,6 +710,28 @@ mod tests {
             assert_eq!(error.path(), Some(path()), "{error:?}");
             assert!(!error.suggests_moving_aside(), "{error:?}");
         }
+    }
+
+    #[test]
+    fn the_keys_are_never_moved_aside() {
+        let keys = Path::new("/data/my-mail").join(crate::keys::FILE);
+        for error in [
+            StoreError::from_sqlite(&keys, sqlite(ffi::SQLITE_CORRUPT)),
+            StoreError::NotMyMail { path: keys.clone() },
+            StoreError::InvalidRow {
+                path: keys,
+                table: "own_keys",
+                column: "id",
+            },
+        ] {
+            assert!(
+                error.is_about_keys() && !error.suggests_moving_aside(),
+                "{error:?}"
+            );
+        }
+        let damaged = StoreError::KeyDamaged(crate::KeyName::new(&[7; 32]).unwrap());
+        assert!(!damaged.suggests_moving_aside() && !damaged.is_about_keys());
+        assert!(!format!("{damaged} {damaged:?}").contains('7'));
     }
 
     #[test]

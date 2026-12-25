@@ -214,15 +214,25 @@ impl fmt::Debug for CredentialStore {
     }
 }
 
-/// Removes every secret of my-mail from the Credential Manager, for the uninstaller of a user who wants nothing to stay
+/// What [`remove_all_secrets`] removes.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhichSecrets {
+    /// Every one.
+    All,
+    /// All but the passphrases of private keys: while a key stays, nobody could open it without.
+    AllButKeys,
+}
+
+/// Removes the secrets of my-mail from the Credential Manager, for the uninstaller of a user who wants nothing to stay
 /// (`packaging/windows/my-mail.iss`). On the other systems no uninstaller runs a program of ours.
 ///
 /// # Errors
 ///
 /// [`CredentialStoreError`] when Windows refuses; some may be gone then.
 #[cfg(windows)]
-pub fn remove_all_secrets() -> Result<(), CredentialStoreError> {
-    system::remove_all()
+pub fn remove_all_secrets(which: WhichSecrets) -> Result<(), CredentialStoreError> {
+    system::remove_all(which)
 }
 
 impl CredentialStore {

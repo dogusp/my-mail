@@ -1035,7 +1035,8 @@ async fn an_account_that_goes_takes_the_sending_with_it() {
         })
         .await;
     assert_eq!(state.files.len(), 1);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // For a moment Send is not taken, so that the user sees the other account first. It begins a little after that was told.
+    tokio::time::sleep(2 * bench.config.time_to_see).await;
     assert!(bench.graph.sent().is_empty());
     bench.sends(compose).await;
 }

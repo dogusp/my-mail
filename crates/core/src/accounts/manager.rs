@@ -997,6 +997,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             | Command::Search(_)
             | Command::Storage(_)
             | Command::Replies(_)
+            | Command::Keys(_)
             | Command::Rules(_)
             | Command::Notify(_) => {}
         }

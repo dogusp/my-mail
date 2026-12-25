@@ -199,6 +199,7 @@ impl Core {
                                 writing: opened.writing,
                                 daily: opened.daily,
                                 search: opened.search,
+                                keys: opened.keys,
                             },
                         )
                         .with_portal(portal)

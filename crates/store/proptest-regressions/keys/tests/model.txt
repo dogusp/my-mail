@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8db6e67241ac7ea22e2c350fab689a78ec81ae66a3e5c803b74b461ab4f0f22c # shrinks to turns = [Turn { what: Add(0, Saved), mood: Locked, stop: None, start: None }]

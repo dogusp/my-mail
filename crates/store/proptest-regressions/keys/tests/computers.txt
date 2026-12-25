@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8fa0efd06f60f99f17174f79a56ede3461ed7f7af32ac13d5677829159015de9 # shrinks to case = Case { computers: 3, is_common: false, turns: [Turn { computer: 0, what: BringIn(0, Saved, None), mood: Good, stop: None }], damages: [(0, Index(0), Zeros)] }

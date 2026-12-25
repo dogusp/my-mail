@@ -285,7 +285,6 @@ pub(crate) trait Vault: Send + Sync + 'static {
         ask: Ask,
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
     /// Stores the passphrase of a private key; with [`Ask::User`] a locked keyring asks the user.
-    #[cfg_attr(not(test), expect(dead_code, reason = "own keys use it next"))]
     fn save_passphrase(
         &self,
         entry: KeyEntry,
@@ -293,14 +292,12 @@ pub(crate) trait Vault: Send + Sync + 'static {
         ask: Ask,
     ) -> impl Future<Output = Result<(), CredentialStoreError>> + Send;
     /// The passphrase of a private key. `None` is said by an open keyring only.
-    #[cfg_attr(not(test), expect(dead_code, reason = "own keys use it next"))]
     fn load_passphrase(
         &self,
         entry: KeyEntry,
         ask: Ask,
     ) -> impl Future<Output = Result<Option<SecretString>, CredentialStoreError>> + Send;
     /// Removes the passphrase of a private key; a missing one is not an error.
-    #[cfg_attr(not(test), expect(dead_code, reason = "own keys use it next"))]
     fn delete_passphrase(
         &self,
         entry: KeyEntry,

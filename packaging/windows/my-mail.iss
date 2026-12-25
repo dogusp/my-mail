@@ -81,6 +81,7 @@ const
 
 var
   MailGoes: Boolean;
+  KeysAreNamed: Boolean;
   { What the my-mail that is installed over wrote. }
   Before: TStringList;
 
@@ -260,6 +261,9 @@ begin
 end;
 
 function InitializeUninstall: Boolean;
+var
+  Code: Integer;
+  Named: String;
 begin
   Result := True;
   while Result and IsRunning do
@@ -267,17 +271,28 @@ begin
   if not Result then
     Exit;
   MailGoes := IsAsked('/REMOVEMAIL');
+  { Private keys go only if the question named them: not when nobody is asked, and not when it could not be found out. }
+  KeysAreNamed := False;
   if not MailGoes then
+  begin
+    Named := '';
+    if Exec(ExpandConstant('{app}\{#Name}.exe'), '--has-keys', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      KeysAreNamed := Code = 1;
+    if KeysAreNamed then
+      Named := 'This also deletes your keys for encrypted mail. ' +
+        'Without a backup of them, that mail can''t be read again.' + #13#10 + #13#10;
     MailGoes := SuppressibleMsgBox('Remove your mail from this computer too?' + #13#10 + #13#10 +
       'This deletes the copy of your mail, your settings and the saved sign-ins, also drafts and mail that have not ' +
-      'reached the server yet. What is on the server stays there.' + #13#10 + #13#10 +
+      'reached the server yet. What is on the server stays there.' + #13#10 + #13#10 + Named +
       'With "No" it is all there again when you install my-mail again.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+  end;
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   Code: Integer;
+  Option: String;
 begin
   if Step <> usUninstall then
     Exit;
@@ -292,8 +307,11 @@ begin
   if not MailGoes then
     Exit;
   { my-mail knows which files are its own (app/src/uninstall.rs); the uninstaller deletes nothing out there itself. }
+  Option := '--remove-everything';
+  if KeysAreNamed then
+    Option := '--remove-everything-and-keys';
   repeat
-    if not Exec(ExpandConstant('{app}\{#Name}.exe'), '--remove-everything', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    if not Exec(ExpandConstant('{app}\{#Name}.exe'), Option, '', SW_HIDE, ewWaitUntilTerminated, Code) then
       Code := 3;
     { 4: it was started again meanwhile, and nothing was touched. }
   until (Code <> 4) or

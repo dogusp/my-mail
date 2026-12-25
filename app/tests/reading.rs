@@ -272,8 +272,8 @@ fn text_pictures_links_and_a_conversation() {
     // HTML with a picture of its own message: nothing to be asked about.
     let shown = read(&mut app, HTML, "html");
     assert!(shown.contains("pictures_blocked=false"), "{shown}");
-    desk.wait_until("the picture was fetched", |desk| {
-        desk.graph.mailbox().asked("/attachments/logo/") == 1
+    desk.wait_for_count("the picture was fetched", 1, |desk| {
+        desk.graph.mailbox().asked("/attachments/logo/")
     });
 
     // HTML with a picture from elsewhere: blocked, then let in this once, and again blocked the next time.

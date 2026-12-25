@@ -220,14 +220,14 @@ pub(crate) struct Done {
     pub(crate) became: Value,
     /// Why it failed, when it did.
     pub(crate) failed: Option<FailureReason>,
-    /// For a deletion for good: the folder the user saw it in, and the bin that lay in.
-    pub(crate) seen: Option<(i64, Option<i64>)>,
+    /// For a deletion for good: the folder the user saw it in, the bin that lay in, and how.
+    pub(crate) seen: Option<(i64, Option<i64>, Option<String>)>,
 }
 
 /// What step `id` did, message by message; only what `failed`, when asked.
 pub(crate) fn done(db: Db<'_>, id: i64, failed: bool) -> Result<Vec<Done>, StoreError> {
     let rows = db.all(
-        "SELECT message_id, account_id, server_id, was, became, failed, seen_in, seen_bin \
+        "SELECT message_id, account_id, server_id, was, became, failed, seen_in, seen_bin, seen_way \
          FROM step_changes \
          WHERE step_id = ?1 AND (?2 = 0 OR failed IS NOT NULL) ORDER BY message_id, field",
         params![id, failed],
@@ -239,12 +239,16 @@ pub(crate) fn done(db: Db<'_>, id: i64, failed: bool) -> Result<Vec<Done>, Store
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, Option<String>>(5)?,
-                (row.get::<_, Option<i64>>(6)?, row.get::<_, Option<i64>>(7)?),
+                (
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ),
             ))
         },
     )?;
     let mut done = Vec::with_capacity(rows.len());
-    for (id, account, server_id, was, became, failed, (seen_in, seen_bin)) in rows {
+    for (id, account, server_id, was, became, failed, (seen_in, seen_bin, seen_way)) in rows {
         // The row may have come anew since, with another id: the server's id tells.
         let message = if overlay::identity(db, id)?.is_some() {
             Some(id)
@@ -256,7 +260,7 @@ pub(crate) fn done(db: Db<'_>, id: i64, failed: bool) -> Result<Vec<Done>, Store
             was: Value::read(db, "step_changes", "was", &was)?,
             became: Value::read(db, "step_changes", "became", &became)?,
             failed: failed.as_deref().map(reason_from_column),
-            seen: seen_in.map(|folder| (folder, seen_bin)),
+            seen: seen_in.map(|folder| (folder, seen_bin, seen_way)),
         });
     }
     Ok(done)

@@ -32,9 +32,15 @@ pub(crate) fn database() -> Connection {
 
 /// Adds the work account number `number` (address `user<number>@example.com`).
 pub(crate) fn add_account(connection: &mut Connection, number: u8) -> Account {
+    let new = new_account(number);
+    accounts::add(connection, path(), new, Timestamp::now(), false).unwrap()
+}
+
+/// The account `number`, for [`Store::add_account`](crate::Store::add_account).
+pub(crate) fn new_account(number: u8) -> NewAccount {
     let mut bytes = [0x44; 16];
     bytes[15] = number;
-    let new = NewAccount::microsoft(
+    NewAccount::microsoft(
         IdentityKey {
             tenant_id: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
             object_id: ObjectId::from_bytes(bytes).unwrap(),
@@ -42,8 +48,7 @@ pub(crate) fn add_account(connection: &mut Connection, number: u8) -> Account {
         format!("user{number}@example.com").parse().unwrap(),
         DisplayName::new(&format!("User {number}")),
         AppRegistration::MyMail,
-    );
-    accounts::add(connection, path(), new, Timestamp::now(), false).unwrap()
+    )
 }
 
 /// A folder as the server would describe it.

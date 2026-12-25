@@ -14,10 +14,16 @@ base64.workspace = true
 futures-util.workspace = true
 # Sign-in, token refresh and the keyring.
 my-mail-auth.workspace = true
+# Certificates of one's own, read without the helper.
+my-mail-cms-envelope.workspace = true
+# Passphrases in memory that is locked and wiped.
+my-mail-confine.workspace = true
 # Mail being written: drafts, recipients, quotes, signatures, and what may be sent.
 my-mail-compose.workspace = true
 # From an address to its servers, and whether they let the user in.
 my-mail-discover.workspace = true
+# The layers of signed and encrypted mail.
+my-mail-layers.workspace = true
 # The mailbox at a mail server: its connections and what they sign in with.
 my-mail-imap.workspace = true
 # A mail as it leaves: written whole on this computer.
@@ -33,6 +39,8 @@ my-mail-meeting-mail.workspace = true
 my-mail-pictures.workspace = true
 # Message bodies made safe to show.
 my-mail-sanitize.workspace = true
+# The helper that opens, signs and encrypts. Only `keys/locksmith.rs` starts it.
+my-mail-seal.workspace = true
 # What is typed in the search box, and the same for the server's search.
 my-mail-search.workspace = true
 # The local database: the accounts, and a removal waiting for its undo window.
@@ -85,6 +93,10 @@ zbus = { workspace = true, features = ["tokio", "proxy", "service"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # The socket at which another start of my-mail reaches the running one.
 tokio = { workspace = true, features = ["net"] }
+
+[features]
+# Tests with the real helper: `MY_MAIL_SEAL` names the program `my-mail-seal` at build time. Without it they don't compile.
+real-helper = []
 
 [build-dependencies]
 # Reads what Cargo says of the packages in this build, for the list of licences.

@@ -162,11 +162,24 @@ pub enum HowKnown {
     Compared,
 }
 
+/// What is known of whether a key in order was taken back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookedUp {
+    /// It was looked up: it wasn't.
+    NotWithdrawn,
+    /// It wasn't looked up, and can be.
+    NotYet,
+    /// Nobody can look it up: the certificate names no place for it, nobody who is trusted has made it, or it is a key, of
+    /// which only what came with it is known.
+    Nowhere,
+}
+
 /// A signature that is in order. Only [`smime`] and [`pgp`] make one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InOrder {
     who: String,
     how_known: HowKnown,
+    looked_up: LookedUp,
 }
 
 impl InOrder {
@@ -181,11 +194,18 @@ impl InOrder {
     pub fn how_known(&self) -> HowKnown {
         self.how_known
     }
+
+    /// Whether it was looked up that it wasn't taken back. **Why it is believed says nothing about that.**
+    #[must_use]
+    pub fn looked_up(&self) -> LookedUp {
+        self.looked_up
+    }
 }
 
 /// What is shown for one signature.
+///
+/// Whoever says it to the user answers every case: one that is new must not compile until it has its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Verdict {
     /// Signed by the sender.
     InOrder(InOrder),
@@ -309,9 +329,19 @@ pub fn certificate(answers: &SmimeAnswers, purpose: Use, from: &Sender) -> Verdi
     } else {
         HowKnown::Certified
     };
-    let good = InOrder { who, how_known };
-    // Of somebody who is not trusted there is nothing to look up: his addresses are not asked.
-    if answers.withdrawal == Withdrawal::NotChecked && is_trusted {
+    let looked_up = match answers.withdrawal {
+        Withdrawal::No => LookedUp::NotWithdrawn,
+        Withdrawal::NotChecked if is_trusted => LookedUp::NotYet,
+        // Of somebody who is not trusted there is nothing to look up: his addresses are not asked.
+        Withdrawal::NotChecked | Withdrawal::Nowhere => LookedUp::Nowhere,
+        Withdrawal::Yes(withdrawn) => return Verdict::Withdrawn(withdrawn),
+    };
+    let good = InOrder {
+        who,
+        how_known,
+        looked_up,
+    };
+    if looked_up == LookedUp::NotYet {
         return Verdict::NotChecked(good);
     }
     Verdict::InOrder(good)
@@ -361,6 +391,7 @@ pub fn pgp(signature: &PgpSignature, answers: PgpAnswers, from: &Sender) -> Verd
         Known::Compared => Verdict::InOrder(InOrder {
             who,
             how_known: HowKnown::Compared,
+            looked_up: LookedUp::Nowhere,
         }),
         Known::Seen => Verdict::NotCompared { is_first: false },
         Known::First => Verdict::NotCompared { is_first: true },

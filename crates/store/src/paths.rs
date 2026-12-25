@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use my_mail_system::ours::{Kind, Ours};
 
-use crate::{StoreError, contents, draft_files, withheld};
+use crate::{StoreError, contents, draft_files, keys, withheld};
 
 /// The name of my-mail's directory inside the user's data directory.
 pub const DATA_DIRECTORY_NAME: &str = "my-mail";
@@ -28,6 +28,8 @@ my_mail_system::ours! {
         DraftFiles = "drafts", Kind::Folder(draft_files::is_name);
         /// The orders to send that count no more.
         Withheld = "withheld", Kind::Folder(withheld::is_name);
+        /// The user's keys and what is known of others', in a database of its own.
+        Keys = "keys", Kind::Precious(keys::is_name, keys::has_own_keys);
     }
 }
 

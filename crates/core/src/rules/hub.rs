@@ -63,7 +63,7 @@ enum Report {
     Sorted(AccountId, Result<Sorted, StoreError>),
     Ran(
         RuleId,
-        Result<Option<(my_mail_store::Acted, u32)>, StoreError>,
+        Result<Option<(Box<my_mail_store::Acted>, u32)>, StoreError>,
     ),
     /// Everything was said already.
     Told,
@@ -703,6 +703,7 @@ impl<M: Mailbox> Hub<M> {
                 }));
             };
             let ran = sort::run(&store, client.as_ref(), &rule, tell).await;
+            let ran = ran.map(|ran| ran.map(|(acted, unread)| (Box::new(acted), unread)));
             Report::Ran(id, ran)
         });
         self.run = Some(Run { id, account, work });

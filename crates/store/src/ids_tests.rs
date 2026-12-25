@@ -162,7 +162,7 @@ const OTHERS: [(&str, &str); 15] = [
 
 /// Every other column that can hold a text, but `account_id`: no server's id is in it. The steps and changes, which hold JSON, name folders
 /// and messages by our own numbers.
-const NO_IDS: [&str; 155] = [
+const NO_IDS: [&str; 159] = [
     "account_addresses.address_key",
     "account_capabilities.sending",
     "account_capabilities.sent_copy",
@@ -234,6 +234,7 @@ const NO_IDS: [&str; 155] = [
     "drafts.server_key",
     "drafts.written",
     "folder_changes.server_name",
+    "folder_changes.way",
     "folder_list_sync.cursor",
     "folder_list_sync.cursor_kind",
     // Names of entries in the keyring.
@@ -263,6 +264,8 @@ const NO_IDS: [&str; 155] = [
     "message_categories.name_key",
     "message_changes.value",
     "message_deletions.internet_id",
+    "message_deletions.was_way",
+    "message_deletions.way",
     "message_shadows.categories",
     "message_sync.cursor",
     "message_sync.cursor_kind",
@@ -323,6 +326,7 @@ const NO_IDS: [&str; 155] = [
     "step_changes.details",
     "step_changes.failed",
     "step_changes.was",
+    "step_changes.seen_way",
 ];
 
 #[test]

@@ -53,10 +53,12 @@ mod driver;
 mod error;
 mod event;
 mod facts;
+pub mod keys;
 mod licences;
 mod mail;
 mod notify;
 pub mod palette;
+pub mod protection;
 mod reading;
 mod removal;
 mod replies;
@@ -154,9 +156,9 @@ pub use storage::{StorageCommand, StorageEvent};
 /// The types the commands and events carry, and what configures sign-in and the sync, from the
 /// crates that define them, so the interface needs no other dependency.
 pub use jiff::tz::TimeZone;
-#[cfg(windows)]
-pub use my_mail_auth::remove_all_secrets;
 pub use my_mail_auth::{AuthConfig, IdentityPlatform, OUR_CLIENT_ID, RetryPolicy};
+#[cfg(windows)]
+pub use my_mail_auth::{WhichSecrets, remove_all_secrets};
 pub use my_mail_compose::{MailLink, Recipient};
 pub use my_mail_graph::{GraphConfig, GraphEndpoint};
 pub use my_mail_model::{

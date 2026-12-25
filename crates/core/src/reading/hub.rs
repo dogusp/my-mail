@@ -678,15 +678,8 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             self.emit(ReadingEvent::Gone { pane });
             return;
         }
-        // What is fetched ahead makes way, but for the message that is opened now.
-        let opened = |id: MessageId| reads.iter().any(|read| read.message.id == id);
-        if self
-            .fetching_ahead
-            .as_ref()
-            .is_some_and(|(id, _)| !opened(*id))
-        {
-            self.stop_ahead();
-        }
+        // What is on its way ahead goes on: the message after this one mostly is wanted still, and the list says what is
+        // right after this ([`Self::want_ahead`]).
         let entries: Vec<Entry> = reads
             .into_iter()
             .enumerate()

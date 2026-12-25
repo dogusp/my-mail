@@ -17,7 +17,7 @@ use secrecy::zeroize::Zeroizing;
 use self::raw::Manager;
 use super::pieces::{self, Trouble};
 use super::{Kept, Place, SystemStore};
-use crate::keyring::{Ask, CredentialStoreError, SystemError};
+use crate::keyring::{Ask, CredentialStoreError, SystemError, WhichSecrets};
 
 #[path = "windows_raw.rs"]
 mod raw;
@@ -54,11 +54,12 @@ async fn off_the_way<T: Send + 'static>(
         .unwrap_or_else(|error| Err(CredentialStoreError::Failed(SystemError::new(error))))
 }
 
-/// Removes everything my-mail ever kept here. It blocks: whoever calls it is about to end.
-pub(in crate::keyring) fn remove_all() -> Result<(), CredentialStoreError> {
+/// Removes everything my-mail ever kept here, or all but what belongs to private keys. It blocks: whoever calls it is about to end.
+pub(in crate::keyring) fn remove_all(which: WhichSecrets) -> Result<(), CredentialStoreError> {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let start = format!("{}/", crate::keyring::APP_ID);
-    pieces::delete_all(&Manager, &start).map_err(sorted)
+    let stays = (which == WhichSecrets::AllButKeys).then(super::start_of_keys);
+    pieces::delete_all(&Manager, &start, stays.as_deref()).map_err(sorted)
 }
 
 #[allow(

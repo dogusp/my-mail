@@ -1690,17 +1690,18 @@ async fn review_a_due_deletion_waits_and_still_happens() {
         bench.microsoft.fail(method, status, code, 100_000, false);
         bench.send(RulesCommand::Delete { id });
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let before = bench.microsoft.asked(method);
+        let (before, begin) = (bench.microsoft.asked(method), tokio::time::Instant::now());
         tokio::time::sleep(Duration::from_secs(2)).await;
         let quiet = bench.microsoft.asked(method) - before;
-        eprintln!("REVIEW {method} {status}: asked {quiet} in 2 s without mail");
-        let before = bench.microsoft.asked(method);
+        let quiet_for = begin.elapsed();
+        let (before, begin) = (bench.microsoft.asked(method), tokio::time::Instant::now());
         for n in 0..100 {
             bench.arrives(&format!("m{n}"), "x").await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let asked = bench.microsoft.asked(method) - before;
-        eprintln!("REVIEW {method} {status}: asked {asked} in 2 s");
+        // On a busy machine the mail takes longer to arrive, and that much longer it is asked.
+        let asked_for = begin.elapsed();
         bench.microsoft.state().fails.clear();
         let begin = tokio::time::Instant::now();
         let mut n = 0;
@@ -1713,12 +1714,9 @@ async fn review_a_due_deletion_waits_and_still_happens() {
             bench.arrives(&format!("n{n}"), "x").await;
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        eprintln!(
-            "REVIEW {method} {status}: deleted after {:?}",
-            begin.elapsed()
-        );
         assert!(
-            asked <= quiet + quiet / 3 + 2,
+            asked as u128 * quiet_for.as_millis()
+                <= (quiet + quiet / 3 + 2) as u128 * asked_for.as_millis(),
             "{method} {status}: asked {asked} times"
         );
     }

@@ -23,6 +23,6 @@ mod old_mail;
 mod permission;
 mod races;
 mod sign_in;
-mod support;
+pub(crate) mod support;
 mod syncing;
 mod tokens;

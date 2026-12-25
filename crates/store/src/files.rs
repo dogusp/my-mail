@@ -44,6 +44,8 @@ pub(crate) struct DataDirectory {
     real: PathBuf,
     /// As the store was given it: what errors and [`Store::path`](crate::Store::path) name.
     given: PathBuf,
+    /// The name of the database in it that this is about.
+    file: &'static str,
 }
 
 impl DataDirectory {
@@ -52,7 +54,14 @@ impl DataDirectory {
         Ok(Self {
             real: fs::canonicalize(given).map_err(|error| StoreError::from_io(given, error))?,
             given: given.to_path_buf(),
+            file: DATABASE_FILE_NAME,
         })
+    }
+
+    /// What has this name in it, to be opened. Only for the folder of the keys, where every name is one of the store's
+    /// ([`Beside::Keys`]).
+    pub(crate) fn join(&self, name: &str) -> PathBuf {
+        self.real.join(name)
     }
 
     /// A file or directory of the store's in it, to be opened.
@@ -60,14 +69,19 @@ impl DataDirectory {
         what.below(&self.real)
     }
 
+    /// The database's name without its folder.
+    pub(crate) fn file_name(&self) -> &'static str {
+        self.file
+    }
+
     /// The database, to be opened.
     pub(crate) fn database(&self) -> PathBuf {
-        self.real.join(DATABASE_FILE_NAME)
+        self.join(self.file)
     }
 
     /// The database, to be named.
     pub(crate) fn given_database(&self) -> PathBuf {
-        self.given.join(DATABASE_FILE_NAME)
+        self.given.join(self.file)
     }
 
     /// `error` with its path as the store was given it.
@@ -91,15 +105,28 @@ impl DataDirectory {
 /// Only before this process has the database open: on Unix, closing any descriptor of a file gives up the locks that the
 /// process has on it, `SQLite`'s too.
 pub(crate) fn prepare(directory: &Path) -> Result<DataDirectory, StoreError> {
+    prepare_for(directory, DATABASE_FILE_NAME)
+}
+
+/// [`prepare`] for the database with this name.
+pub(crate) fn prepare_for(
+    directory: &Path,
+    file: &'static str,
+) -> Result<DataDirectory, StoreError> {
     let created = create_directory(directory)?;
-    let data = DataDirectory::resolve(directory)?;
-    let own = created || directory.file_name() == Some(DATA_DIRECTORY_NAME.as_ref());
-    make_ready(&data.real, own).map_err(|error| data.name(error))?;
+    let data = DataDirectory {
+        file,
+        ..DataDirectory::resolve(directory)?
+    };
+    let is_ours = |name: &str| directory.file_name() == Some(name.as_ref());
+    let own = created || is_ours(DATA_DIRECTORY_NAME) || is_ours(Beside::Keys.name());
+    make_ready(&data, own).map_err(|error| data.name(error))?;
     Ok(data)
 }
 
-/// The work of [`prepare`] in the resolved `directory`, which is made private when it is the store's `own`.
-fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
+/// The work of [`prepare`] in the resolved directory, which is made private when it is the store's `own`.
+fn make_ready(data: &DataDirectory, own: bool) -> Result<(), StoreError> {
+    let directory = data.real.as_path();
     // Everything below is checked and changed through one open descriptor (`fstat`, `fchmod`),
     // never by path twice, so nothing can be swapped in between the check and the change.
     let opened =
@@ -114,7 +141,7 @@ fn make_ready(directory: &Path, own: bool) -> Result<(), StoreError> {
     }
     drop(opened);
 
-    let database = directory.join(DATABASE_FILE_NAME);
+    let database = data.database();
     // Create the file ourselves, so it is born 0600 and never readable by others, not even for
     // the moment before SQLite would have set its mode. Opening for writing also tells a
     // read-only file apart before SQLite would quietly open it read-only. `O_NOFOLLOW` refuses a

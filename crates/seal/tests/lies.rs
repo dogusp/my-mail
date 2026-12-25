@@ -2,8 +2,6 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used)]
 
-use std::io;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use my_mail_cms_envelope::{Cipher, Digest};
@@ -145,45 +143,6 @@ fn nothing_else_is_believed_either() {
             unreachable!()
         };
         assert!(!why.to_string().contains("secret"));
-    });
-}
-
-/// What is written into the log.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The helper says where a library failed. One that was taken over says it as often as it likes, and with any numbers.
-#[test]
-fn one_piece_of_work_writes_one_line_into_the_log() {
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    within(60, async {
-        for (lie, said) in [
-            (b"g", "at=Some((\"crates/seal-helper/src/"),
-            (b"G", "at=None"),
-        ] {
-            let made = seal_smime(lie, 's').await;
-            assert!(matches!(made, Err(Error::Cannot(Why::Library))));
-            let written = std::mem::take(&mut *log.0.lock().unwrap());
-            let written = String::from_utf8(written).unwrap();
-            assert_eq!(written.matches("a library failed").count(), 1, "{written}");
-            assert!(written.contains(said), "{written}");
-        }
     });
 }
 

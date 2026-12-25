@@ -41,7 +41,7 @@ use crate::sync::SyncState;
 use crate::{StoreError, accounts, database, folders, list, messages, pane, paths, schema};
 
 /// How many requests may wait for the store's thread before callers wait to send theirs.
-const QUEUE_LENGTH: usize = 64;
+pub(crate) const QUEUE_LENGTH: usize = 64;
 
 /// How many messages of a removed account one transaction deletes (see
 /// [`Store::remove_account`]): about 50 ms of work.
@@ -51,16 +51,17 @@ pub const PURGE_CHUNK: usize = 5000;
 const THREAD_NAME: &str = "my-mail-store";
 
 /// The open database, as the store's thread holds it.
-struct Database {
-    connection: Connection,
-    path: PathBuf,
+pub(crate) struct Database {
+    pub(crate) connection: Connection,
+    pub(crate) path: PathBuf,
 }
 
 /// A request for the store's thread. It gets the database, or `None` when the store is closing
 /// and the request must be answered with [`StoreError::Closed`].
 type Job = Box<dyn FnOnce(Option<&mut Database>) + Send>;
 
-enum Message {
+/// What the thread of a database is told.
+pub(crate) enum Message {
     Job(Job),
     Close(oneshot::Sender<Result<(), StoreError>>),
 }
@@ -1164,11 +1165,7 @@ impl Store {
     pub async fn close(self) -> Result<(), StoreError> {
         // First: the last connection to close is the one that tidies up the write-ahead log.
         self.reader.close().await;
-        let (reply, answer) = oneshot::channel();
-        if self.sender.send(Message::Close(reply)).await.is_err() {
-            return Ok(());
-        }
-        answer.await.map_err(|_| StoreError::Interrupted)?
+        end(&self.sender).await
     }
 
     /// Runs `work` on the store's thread and returns its answer.
@@ -1177,21 +1174,39 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&mut Connection, &Path) -> Result<T, StoreError> + Send + 'static,
     {
-        let (reply, answer) = oneshot::channel();
-        let job: Job = Box::new(move |database| {
-            let result = match database {
-                Some(database) => work(&mut database.connection, &database.path),
-                None => Err(StoreError::Closed),
-            };
-            // The caller may have stopped waiting; then nobody needs the answer.
-            let _ = reply.send(result);
-        });
-        self.sender
-            .send(Message::Job(job))
-            .await
-            .map_err(|_| StoreError::Closed)?;
-        answer.await.map_err(|_| StoreError::Interrupted)?
+        ask(&self.sender, work).await
     }
+}
+
+/// Runs `work` on the thread of a database and returns its answer.
+pub(crate) async fn ask<T, F>(sender: &mpsc::Sender<Message>, work: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection, &Path) -> Result<T, StoreError> + Send + 'static,
+{
+    let (reply, answer) = oneshot::channel();
+    let job: Job = Box::new(move |database| {
+        let result = match database {
+            Some(database) => work(&mut database.connection, &database.path),
+            None => Err(StoreError::Closed),
+        };
+        // The caller may have stopped waiting; then nobody needs the answer.
+        let _ = reply.send(result);
+    });
+    sender
+        .send(Message::Job(job))
+        .await
+        .map_err(|_| StoreError::Closed)?;
+    answer.await.map_err(|_| StoreError::Interrupted)?
+}
+
+/// Ends the thread of a database after the requests already sent. One that has ended is fine.
+pub(crate) async fn end(sender: &mpsc::Sender<Message>) -> Result<(), StoreError> {
+    let (reply, answer) = oneshot::channel();
+    if sender.send(Message::Close(reply)).await.is_err() {
+        return Ok(());
+    }
+    answer.await.map_err(|_| StoreError::Interrupted)?
 }
 
 /// The store's thread: opens the database, reports how that went, then serves requests.
@@ -1224,7 +1239,7 @@ fn run(
 }
 
 /// Handles requests until the store is closed or every handle is dropped.
-fn serve(
+pub(crate) fn serve(
     mut database: Database,
     mut receiver: mpsc::Receiver<Message>,
     wrote: &watch::Sender<u64>,

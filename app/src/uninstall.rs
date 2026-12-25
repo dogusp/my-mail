@@ -7,27 +7,87 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use my_mail_system::ours::{Kind, Ours};
+use my_mail_system::ours::{Kind, Ours, Precious};
 
 use crate::made::InData;
 
-/// Not in `--help`: nobody is meant to type it.
-const ASKED: &str = "--remove-everything";
+/// What the uninstaller starts my-mail for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// Whether the user has private keys here, so that the question names them.
+    HasKeys,
+    /// To remove everything but private keys: the user wasn't asked about them.
+    RemoveMail,
+    /// To remove everything. The user was told of the keys and said yes.
+    RemoveMailAndKeys,
+}
 
-/// Whether this is that start: the option alone, so that no link or other option can bring it along.
-pub(crate) fn is_asked(arguments: impl IntoIterator<Item = OsString>) -> bool {
+/// Not in `--help`: nobody is meant to type them.
+const OPTIONS: [(&str, Asked); 3] = [
+    ("--has-keys", Asked::HasKeys),
+    ("--remove-everything", Asked::RemoveMail),
+    ("--remove-everything-and-keys", Asked::RemoveMailAndKeys),
+];
+
+/// Whether this is one of those starts: the option alone, so that no link or other option can bring it along.
+pub(crate) fn asked(arguments: impl IntoIterator<Item = OsString>) -> Option<Asked> {
     let mut arguments = arguments.into_iter().skip(1);
-    arguments.next().is_some_and(|only| only == ASKED) && arguments.next().is_none()
+    let only = arguments.next()?;
+    if arguments.next().is_some() {
+        return None;
+    }
+    let mut options = OPTIONS.into_iter();
+    options
+        .find(|(name, _)| only == *name)
+        .map(|(_, asked)| asked)
+}
+
+/// Does it. The exit code is the answer.
+#[cfg(windows)]
+pub(crate) fn answer(asked: Asked) -> std::process::ExitCode {
+    match asked {
+        Asked::HasKeys => has_keys().into(),
+        Asked::RemoveMail => remove_everything(false),
+        Asked::RemoveMailAndKeys => remove_everything(true),
+    }
+}
+
+/// 0: no private key is here. 1: there is one. 2: it could not be found out.
+#[cfg(windows)]
+fn has_keys() -> u8 {
+    let folder = match my_mail_core::default_data_directory() {
+        Ok(folder) => folder,
+        Err(error) => {
+            tracing::error!(%error, "it could not be found out whether there are keys");
+            return code_of(Precious::Unknown);
+        }
+    };
+    // One that runs may be making a key right now.
+    let alone = my_mail_core::Alone::take(&folder);
+    let precious = match alone {
+        Ok(Some(_)) => precious(&folder),
+        _ => Precious::Unknown,
+    };
+    code_of(precious)
+}
+
+/// What `my-mail.iss` understands.
+const fn code_of(precious: Precious) -> u8 {
+    match precious {
+        Precious::None => 0,
+        Precious::There => 1,
+        Precious::Unknown => 2,
+    }
 }
 
 /// What the exit code says besides what is left: nothing was touched, because my-mail runs.
 #[cfg(windows)]
 const RUNS: u8 = 4;
 
-/// Removes the sign-ins and the mail. The exit code says what is left: 1 for sign-ins, 2 for mail or anything else in its
+/// Removes the sign-ins and the mail, and private keys `with_keys` or if there are none. The exit code says what is left: 1 for sign-ins, 2 for mail or anything else in its
 /// folder, 3 for both; or [`RUNS`].
 #[cfg(windows)]
-pub(crate) fn remove_everything() -> std::process::ExitCode {
+fn remove_everything(with_keys: bool) -> std::process::ExitCode {
     // On Windows everything is in this one.
     let folder = match my_mail_core::default_data_directory() {
         Ok(folder) => folder,
@@ -45,11 +105,17 @@ pub(crate) fn remove_everything() -> std::process::ExitCode {
         }
     };
     let mut left = 0;
-    if let Err(error) = my_mail_core::remove_all_secrets() {
+    let keys_stay = !with_keys && precious(&folder) != Precious::None;
+    let which = if keys_stay {
+        my_mail_core::WhichSecrets::AllButKeys
+    } else {
+        my_mail_core::WhichSecrets::All
+    };
+    if let Err(error) = my_mail_core::remove_all_secrets(which) {
         tracing::error!(%error, "the secrets could not be removed");
         left += 1;
     }
-    if let Err(error) = remove_mail(&folder) {
+    if let Err(error) = remove_mail(&folder, with_keys) {
         tracing::error!(kind = %error.kind(), "the mail could not be removed, or not all of it");
         left += 2;
     }
@@ -59,11 +125,11 @@ pub(crate) fn remove_everything() -> std::process::ExitCode {
 }
 
 /// Removes my-mail's files from its folder, by the names they are made with ([`my_mail_system::ours`]), then the folder.
-/// What has another name stays, and in a folder without a database of ours everything does: it is somebody else's.
+/// Private keys go only `with_keys`, or if it is certain that there are none. What has another name stays, and in a folder without a database of ours everything does: it is somebody else's.
 /// The very last is the lock: whoever starts my-mail meanwhile finds it held, or an empty folder.
 ///
 /// An error whenever something stays behind, whosever it is.
-fn remove_mail(folder: &Path) -> io::Result<()> {
+fn remove_mail(folder: &Path, with_keys: bool) -> io::Result<()> {
     match fs::symlink_metadata(folder) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         // A link's other end is nobody's to empty.
@@ -81,6 +147,9 @@ fn remove_mail(folder: &Path) -> io::Result<()> {
         let place = folder.join(one.name);
         match one.kind {
             Kind::Folder(ours) => remove_named(&place, ours)?,
+            Kind::Precious(ours, is_there) if with_keys || is_there(&place) == Precious::None => {
+                remove_named(&place, ours)?;
+            }
             Kind::Everything if is_folder(&place)? => fs::remove_dir_all(&place)?,
             _ => {}
         }
@@ -89,6 +158,15 @@ fn remove_mail(folder: &Path) -> io::Result<()> {
         remove_file(&folder.join(name))?;
     }
     fs::remove_dir(folder)
+}
+
+/// Whether something in the folder can't be brought back by anybody: private keys.
+fn precious(folder: &Path) -> Precious {
+    let all = made().filter_map(|one| match one.kind {
+        Kind::Precious(_, is_there) => Some(is_there(&folder.join(one.name))),
+        _ => None,
+    });
+    all.max().unwrap_or(Precious::None)
 }
 
 /// The files in the order they go in. The database is after all else that is the user's: if something goes wrong before, the
@@ -158,16 +236,39 @@ mod tests {
 
     #[test]
     fn only_the_option_alone_asks_for_it() {
-        let asked = |arguments: &[&str]| is_asked(arguments.iter().map(OsString::from));
-        assert!(asked(&["my-mail.exe", ASKED]));
-        for other in [
-            &["my-mail.exe"][..],
-            &[ASKED],
-            &["my-mail.exe", ASKED, "mailto:a@example.com"],
-            &["my-mail.exe", "mailto:a@example.com", ASKED],
-            &["my-mail.exe", "mailto:?subject=--remove-everything"],
+        let asked = |arguments: &[&str]| super::asked(arguments.iter().map(OsString::from));
+        for (option, what) in OPTIONS {
+            assert_eq!(asked(&["my-mail.exe", option]), Some(what));
+            for other in [
+                &["my-mail.exe"][..],
+                &[option],
+                &["my-mail.exe", option, "mailto:a@example.com"],
+                &["my-mail.exe", "mailto:a@example.com", option],
+                &["my-mail.exe", &format!("mailto:?subject={option}")],
+            ] {
+                assert_eq!(asked(other), None, "{other:?}");
+            }
+        }
+    }
+
+    /// The uninstaller and my-mail are built together, but nothing else sees that they understand each other.
+    #[test]
+    fn the_uninstaller_asks_with_the_same_words() {
+        let script = include_str!("../../packaging/windows/my-mail.iss");
+        for (option, _) in OPTIONS {
+            assert!(script.contains(&format!("'{option}'")), "{option}");
+        }
+        assert_eq!(
+            [Precious::None, Precious::There, Precious::Unknown].map(code_of),
+            [0, 1, 2]
+        );
+        assert!(script.contains("KeysAreNamed := Code = 1;"));
+        // Word for word as the owner approved it (DESIGN 3.45).
+        for words in [
+            "This also deletes your keys for encrypted mail. ",
+            "Without a backup of them, that mail can''t be read again.",
         ] {
-            assert!(!asked(other), "{other:?}");
+            assert!(script.contains(words), "{words}");
         }
     }
 
@@ -221,10 +322,13 @@ mod tests {
                 }
                 ("bodies", _) => &[&body, "incoming-7-9-0"],
                 ("drafts", _) => &["file-12-7-0"],
+                ("keys", _) => &["keys.lock", "keys.copy.lock"],
                 ("withheld", _) => &["none", "12.attachment,15.refused"],
                 ("spelling", _) => &["words.txt", ".tmpA1b2C3"],
                 (_, Kind::Everything) => &["opened/1-2/plan.pdf", "qmlcache/a.qmlc"],
-                (name, Kind::Folder(_)) => panic!("what does my-mail write in {name}?"),
+                (name, Kind::Folder(_) | Kind::Precious(..)) => {
+                    panic!("what does my-mail write in {name}?")
+                }
             };
             for name in inside {
                 write(folder, &format!("{}/{name}", one.name), b"x");
@@ -236,7 +340,7 @@ mod tests {
     fn nothing_of_ours_is_left() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("my-mail");
-        remove_mail(&folder).unwrap();
+        remove_mail(&folder, false).unwrap();
         filled(&folder);
         // Held as by my-mail itself: also on Windows its name goes, and the folder with it.
         let lock = fs::File::options()
@@ -244,7 +348,7 @@ mod tests {
             .open(folder.join(my_mail_core::HELD_WHILE_IT_RUNS))
             .unwrap();
         lock.try_lock().unwrap();
-        remove_mail(&folder).unwrap();
+        remove_mail(&folder, false).unwrap();
         assert!(!folder.exists());
     }
 
@@ -302,7 +406,7 @@ mod tests {
             assert!(there.iter().any(|name| name == one), "{one}: {there:?}");
         }
         assert_eq!(mark(&folder), my_mail_store::APPLICATION_ID.to_be_bytes());
-        remove_mail(&folder).unwrap();
+        remove_mail(&folder, false).unwrap();
         assert!(!folder.exists());
     }
 
@@ -331,7 +435,7 @@ mod tests {
         child.wait().unwrap();
         assert!(opened, "the child did not begin");
         assert_eq!(mark(&folder), [0; 4], "only the log has it");
-        remove_mail(&folder).unwrap();
+        remove_mail(&folder, false).unwrap();
         assert!(!folder.exists());
     }
 
@@ -427,7 +531,7 @@ mod tests {
         // A folder with a name of our file.
         fs::remove_file(folder.join("mail.db-journal")).unwrap();
         write(&folder, "mail.db-journal/notes.txt", b"the user's");
-        let error = remove_mail(&folder).unwrap_err();
+        let error = remove_mail(&folder, false).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::DirectoryNotEmpty);
         let mut left = all(&folder);
         left.retain(|name| name.contains(".txt"));
@@ -435,6 +539,136 @@ mod tests {
         wanted.sort_unstable();
         assert_eq!(left, wanted);
         assert!(!folder.join(DATABASE).exists());
+    }
+
+    /// A key in the form of a sealed one for `OpenPGP`, with nothing real in it.
+    fn own_key() -> my_mail_store::NewOwnKey {
+        use my_mail_store::{KeyForm, KeyName, KeyRef, NewOwnKey, NewPassphrase};
+
+        let packet = |tag: u8, body: &[&[u8]]| {
+            let body = body.concat();
+            let length = u32::try_from(body.len()).unwrap().to_be_bytes();
+            [&[0xc0 | tag, 0xff][..], &length, &body].concat()
+        };
+        let part = |algorithm| [&[4, 0, 0, 0, 1, algorithm][..], &[7; 32]].concat();
+        // Argon2 and OCB, as my-mail seals it.
+        let sealed = [
+            &[253, 9, 2, 4][..],
+            &[1; 19],
+            &[2; 15],
+            b"made up",
+            &[3; 16],
+        ]
+        .concat();
+        NewOwnKey {
+            key: KeyRef::openpgp(KeyName::new(&[7; 32]).unwrap()),
+            form: KeyForm {
+                sealed: [
+                    packet(5, &[&part(27), &sealed]),
+                    packet(7, &[&part(25), &sealed]),
+                ]
+                .concat(),
+                public: [packet(6, &[&part(27)]), packet(13, &[b"me@example.com"])].concat(),
+                above: Vec::new(),
+                parts: Vec::new(),
+            },
+            addresses: vec!["me@example.com".parse().unwrap()],
+            passphrase: NewPassphrase::Asked,
+            is_made_here: false,
+            at: my_mail_core::Timestamp::from_unix_millis(0),
+        }
+    }
+
+    /// The folder with one of the user's keys in it, and what `keys/` has in it then.
+    fn with_a_key(folder: &Path) -> Vec<String> {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let keys = my_mail_store::KeyStore::open(folder).await.unwrap();
+            keys.add_own_key(own_key()).await.unwrap();
+            keys.close().await.unwrap();
+        });
+        let mut there = all(folder);
+        there.retain(|name| name.starts_with("keys"));
+        assert!(there.iter().any(|name| name == "keys/keys.db"));
+        there
+    }
+
+    /// The user wasn't told of the keys (a silent removal): they stay as they are, and are told of as left behind. All else goes.
+    #[test]
+    fn keys_the_user_was_not_told_of_stay() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("my-mail");
+        filled(&folder);
+        let keys = with_a_key(&folder);
+        assert_eq!(precious(&folder), Precious::There);
+        let error = remove_mail(&folder, false).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DirectoryNotEmpty);
+        assert_eq!(all(&folder), keys);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let store = my_mail_store::KeyStore::open(&folder).await.unwrap();
+            assert_eq!(store.own_keys().await.unwrap().len(), 1);
+            store.close().await.unwrap();
+        });
+    }
+
+    /// The user was told of the keys and said yes.
+    #[test]
+    fn keys_the_user_was_told_of_go_with_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("my-mail");
+        filled(&folder);
+        with_a_key(&folder);
+        for kept in [
+            "keys.damaged-1.db",
+            "keys.damaged-2.copy.db",
+            "keys.mended-3.db",
+        ] {
+            write(&folder.join("keys"), kept, b"x");
+        }
+        remove_mail(&folder, true).unwrap();
+        assert!(!folder.exists());
+    }
+
+    /// Whether there are keys can't be found out, so the user isn't told of them, and they stay.
+    #[test]
+    fn what_may_have_keys_stays() {
+        for name in [
+            "keys.db",
+            "keys.copy.db",
+            "keys.damaged-1.db",
+            "keys.db-wal",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("my-mail");
+            filled(&folder);
+            assert_eq!(precious(&folder), Precious::None);
+            write(&folder.join("keys"), name, b"what nobody can read");
+            assert_eq!(precious(&folder), Precious::Unknown, "{name}");
+            remove_mail(&folder, false).unwrap_err();
+            let mut wanted = [
+                "keys".to_owned(),
+                format!("keys/{name}"),
+                "keys/keys.copy.lock".to_owned(),
+                "keys/keys.lock".to_owned(),
+            ];
+            wanted.sort();
+            assert_eq!(all(&folder), wanted);
+        }
+    }
+
+    /// Before anything was released my-mail kept the keys beside the mail. Such files are nobody's any more, and are never deleted.
+    #[test]
+    fn keys_beside_the_mail_stay_even_if_keys_go() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("my-mail");
+        filled(&folder);
+        let old = ["keys.copy.db", "keys.damaged-1.db", "keys.db", "keys.lock"];
+        for name in old {
+            write(&folder, name, b"a key");
+        }
+        remove_mail(&folder, true).unwrap_err();
+        assert_eq!(all(&folder), old);
     }
 
     /// One file anywhere is enough to say that something is left.
@@ -445,7 +679,7 @@ mod tests {
             let folder = root.path().join("my-mail");
             filled(&folder);
             write(&folder, name, b"x");
-            remove_mail(&folder).unwrap_err();
+            remove_mail(&folder, false).unwrap_err();
             assert!(folder.join(name).exists());
         }
     }
@@ -467,7 +701,7 @@ mod tests {
                 None => fs::remove_file(folder.join(DATABASE)).unwrap(),
             }
             let before = all(&folder);
-            remove_mail(&folder).unwrap_err();
+            remove_mail(&folder, false).unwrap_err();
             assert_eq!(all(&folder), before);
         }
     }
@@ -481,7 +715,7 @@ mod tests {
         filled(&elsewhere);
         let before = all(&elsewhere);
         symlink(&elsewhere, &folder).unwrap();
-        remove_mail(&folder).unwrap_err();
+        remove_mail(&folder, false).unwrap_err();
         fs::remove_file(&folder).unwrap();
         fs::create_dir(&folder).unwrap();
         write(&folder, DATABASE, &database(my_mail_store::APPLICATION_ID));
@@ -489,7 +723,7 @@ mod tests {
             symlink(elsewhere.join(name), folder.join(name)).unwrap();
         }
         symlink(elsewhere.join("lock"), folder.join("lock")).unwrap();
-        remove_mail(&folder).unwrap_err();
+        remove_mail(&folder, false).unwrap_err();
         assert_eq!(all(&elsewhere), before);
         assert_eq!(all(&folder), ["bodies", "cache", "drafts", "withheld"]);
     }

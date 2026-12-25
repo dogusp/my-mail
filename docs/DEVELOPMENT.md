@@ -562,6 +562,11 @@ goes by the names things are made with: whoever makes a file or folder in one of
 known. It ends with 1 when sign-ins are left, with 2 when anything is left in the folder, whosever it is, with 3 for both, and with 4 when my-mail runs:
 then nothing was touched, and the uninstaller says so.
 
+**Private keys** (`Kind::Precious`): nobody could bring one back. Before its question the uninstaller asks `my-mail.exe --has-keys`: 0 none, 1 there are,
+2 it could not be found out. Only with 1 the question names them, and only a "Yes" to that question starts `--remove-everything-and-keys`. In every other
+case, also with `/REMOVEMAIL`, `keys/` stays as it is, with the passphrases of its keys in the Credential Manager, and is told of as left behind (2),
+unless it is certain that none of the user's keys is in it.
+
 **One folder, two wrappers.** `packaging/bundle` builds my-mail on a RHEL 9 compatible system, which Qt's own build for
 Linux is made for, and lays out the program with the parts of Qt it needs: the QML modules
 `qmlimportscanner` finds, a list of plugins (`lay_out.py`), and every library those are linked to. `outside.txt`

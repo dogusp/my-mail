@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 168ad81ea36b8d8b355811499ba7f3a8ec6f585331210eacd2b05362bb964cb6 # shrinks to acts = [Withdraw(0, Unsafe), Withdraw(0, Retired)]
+cc 5c31b9e9c23fd722d8bb109e8e6d39c03bdb95dbd913499ccdb7967b47359eac # shrinks to acts = [Keep(0, 0), Keep(0, 0), Say(0, 0, Same), See(0, 0)]
+cc d309788f87b15f25936fbdf42ca809d117bd7197d96be6aad2d16464e963c029 # shrinks to acts = [Keep(2, 0), Keep(0, 0), Say(2, 0, Nothing), Remove(2)]

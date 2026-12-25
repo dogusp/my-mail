@@ -1387,6 +1387,80 @@ async fn what_is_opened_while_it_is_kept_is_fetched_once() {
     assert_eq!(bench.fake.asked(&format!("GET {picture}")), 1);
 }
 
+/// Down the list, the next message is wanted before and after: its picture, on the way when the one before it is
+/// opened, is not given up.
+#[tokio::test]
+async fn what_is_still_wanted_ahead_is_not_asked_for_again() {
+    let mut bench = Bench::new().await;
+    bench.fake.html("next", "text<img src='cid:logo@x'>");
+    bench.fake.html("first", "first");
+    bench.fake.files("next", &json!([inline("a1", "logo@x")]));
+    let picture = "/messages/next/attachments/a1/$value";
+    let slow = bytes_answer(PNG).set_delay(Duration::from_millis(400));
+    bench.fake.serve("GET", picture, slow);
+    let next = bench.message("next", |_| {}).await;
+    let first = bench.message("first", |_| {}).await;
+    let ahead = |messages| ReadingCommand::FetchAhead { messages };
+    bench.send(ahead(vec![first, next]));
+    bench.until_asked(&format!("GET {picture}")).await;
+    // As the list says it: what is opened, then what comes after it.
+    bench.open(first);
+    bench.send(ahead(vec![next]));
+    bench.body(first).await;
+    bench.open(next);
+    bench.send(ahead(vec![first]));
+    assert!(bench.html(next).await.parts.contains_key("logo@x"));
+    assert_eq!(bench.fake.asked("GET /messages/next"), 1);
+    assert_eq!(bench.fake.asked(&format!("GET {picture}")), 1);
+}
+
+/// Somewhere else in the list it makes way.
+#[tokio::test]
+async fn what_is_not_wanted_ahead_any_more_is_given_up() {
+    let mut bench = Bench::new().await;
+    let endless = ResponseTemplate::new(200).set_delay(PATIENCE * 10);
+    bench.fake.serve("GET", "/messages/left", endless);
+    bench.fake.html("opened", "opened");
+    bench.fake.html("after", "after");
+    let left = bench.message("left", |_| {}).await;
+    let opened = bench.message("opened", |_| {}).await;
+    let after = bench.message("after", |_| {}).await;
+    let ahead = |messages| ReadingCommand::FetchAhead { messages };
+    bench.send(ahead(vec![left]));
+    bench.until_asked("GET /messages/left").await;
+    bench.open(opened);
+    bench.send(ahead(vec![after]));
+    bench.body(opened).await;
+    bench.until_asked("GET /messages/after").await;
+}
+
+/// The pictures of a message that nobody looks at yet leave the connections to the one that is opened.
+#[tokio::test]
+async fn pictures_are_fetched_ahead_one_at_a_time() {
+    let mut bench = Bench::new().await;
+    bench
+        .fake
+        .html("m", "<img src='cid:a@x'><img src='cid:b@x'>");
+    let files = json!([inline("a1", "a@x"), inline("a2", "b@x")]);
+    bench.fake.files("m", &files);
+    let pictures = ["a1", "a2"].map(|id| format!("/messages/m/attachments/{id}/$value"));
+    let endless = || bytes_answer(PNG).set_delay(PATIENCE * 10);
+    for picture in &pictures {
+        bench.fake.serve("GET", picture, endless());
+    }
+    let id = bench.message("m", |_| {}).await;
+    let asked = |bench: &Bench| {
+        let asked = pictures
+            .iter()
+            .map(|one| bench.fake.asked(&format!("GET {one}")));
+        asked.sum::<usize>()
+    };
+    bench.send(ReadingCommand::FetchAhead { messages: vec![id] });
+    bench.until_asked(&format!("GET {}", pictures[0])).await;
+    bench.quiet(|_| false).await;
+    assert_eq!(asked(&bench), 1);
+}
+
 #[tokio::test]
 async fn a_picture_the_reader_waits_for_is_not_fetched_with_the_files() {
     let mut bench = Bench::new().await;
