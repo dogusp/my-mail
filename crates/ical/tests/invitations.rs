@@ -209,6 +209,30 @@ fn one_occurrence_is_changed() {
 }
 
 #[test]
+fn an_older_whole_brings_no_single_one_back() {
+    // She moves the 22nd, and then the series: the 22nd has another time to be known by. The two mails arrive the other way round.
+    let mut hers = meeting();
+    let one = hers.change(occurrence("22"), &berlin()).unwrap();
+    one.set_time(&local("20261223T080000"), &local("20261223T090000"));
+    one.touch(at(NOW), true);
+    let first = hers.to_request(at(NOW));
+    hers.move_to(
+        &local("20261215T090000"),
+        &local("20261215T100000"),
+        &berlin(),
+    );
+    hers.master_mut().unwrap().touch(at(LATER), true);
+    let second = hers.to_request(at(LATER));
+    let update = updated(judge(&second, JONAS, MARA, Some(&at_jonas())));
+    let all = |series: &Series| times(series, "2026-12-01", "2027-02-01");
+    assert_eq!(all(&update.series), all(&hers));
+    assert_eq!(
+        judge(&first, JONAS, MARA, Some(&update.series)),
+        Verdict::Ignore(Ignored::Older)
+    );
+}
+
+#[test]
 fn who_sent_it_is_said() {
     let held = at_jonas();
     let mut hers = meeting();

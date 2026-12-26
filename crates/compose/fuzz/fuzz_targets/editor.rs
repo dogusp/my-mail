@@ -6,11 +6,17 @@ use my_mail_compose::{Fragment, PictureSource};
 
 fuzz_target!(|html: &str| {
     let picture = |src: &str| Some(PictureSource::Inline(format!("{}@x", src.len())));
+    // The editor's colours are the user's own. Opened as a mail, words in the colour of their ground are given one that is seen, once.
+    let edited = Fragment::from_editor(html, picture).ok().map(|converted| {
+        let opened = Fragment::from_mail(converted.fragment.html()).fragment;
+        assert_eq!(opened.text(), converted.fragment.text());
+        opened
+    });
     let fragments = [
-        Fragment::from_editor(html, picture).map(|converted| converted.fragment),
-        Ok(Fragment::from_mail(html).fragment),
-        Ok(Fragment::from_paste(html).fragment),
-        Ok(Fragment::from_text(html)),
+        edited,
+        Some(Fragment::from_mail(html).fragment),
+        Some(Fragment::from_paste(html).fragment),
+        Some(Fragment::from_text(html)),
     ];
     for fragment in fragments.into_iter().flatten() {
         assert_eq!(

@@ -12,6 +12,25 @@ QtObject {
     required property T.Popup popup
     // What had the focus when it opened.
     property Item returnFocusTo: null
+    // The popup that was in, when it was in one: a button can be gone by the time the popup above it closes, and the keyboard must not
+    // fall behind a dialog that is still open.
+    property Item home: null
+    property bool hadOne: false
+    onReturnFocusToChanged: {
+        if (!returnFocusTo)
+            return
+        hadOne = true
+        home = popupOf(returnFocusTo)
+    }
+
+    function popupOf(target: Item): Item {
+        const overlay = target.T.Overlay.overlay
+        for (let one = target; one; one = one.parent) {
+            if (overlay && one.parent === overlay)
+                return one
+        }
+        return null
+    }
     property int reason: Qt.PopupFocusReason
     property bool leaving: false
     // One step back inside the popup, before `Esc` closes it: returns whether there was one.
@@ -122,7 +141,16 @@ QtObject {
     function giveBack() {
         const window = popup.parent ? popup.parent.Window.window : null
         const target = returnFocusTo
+        const around = home
+        // Out of the window, it is only waiting to be deleted.
+        const isGone = hadOne && !target?.Window.window
         returnFocusTo = null
+        home = null
+        hadOne = false
+        if (isGone && around?.visible && !taken(window, around)) {
+            around.forceActiveFocus(reason)
+            return
+        }
         if (!target || taken(window, target))
             return
         // It may be gone meanwhile (a page the window no longer shows).

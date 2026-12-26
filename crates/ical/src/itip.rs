@@ -280,7 +280,13 @@ impl Verdict {
         let is_guest = |by: &FromAttendee| !by.is_uninvited && is_known(by.sent_by, &by.claims);
         match self {
             Self::Ignore(_) => false,
-            Self::Update(update) => is_known(update.sent_by, &update.claims),
+            Self::Update(update) => {
+                // The organiser's list can be behind what the user answered since. What it says of that is left out of the series, so of a
+                // meeting that is there it takes nothing from the rest of the news.
+                let is_behind =
+                    |claim: &Claim| !update.is_new && matches!(claim, Claim::AnsweredForTheUser(_));
+                update.sent_by != SentBy::SomebodyElse && update.claims.iter().all(is_behind)
+            }
             Self::Answered { answers, .. } => answers.iter().all(is_guest),
             Self::Proposed { by, .. } | Self::AskedAgain(by) => is_guest(by),
             Self::ProposalDeclined {
@@ -794,6 +800,16 @@ impl Merged {
             .as_ref()
             .map(|master| (Shown::of(master), Own::of(master, parties.me)));
         let length_of_master = held.master.as_ref().and_then(length);
+        // The whole series was said anew after this message was written, single ones included: what it says of them is as old as what it says
+        // of the series, though each counts its versions by itself. A series that was moved since names them by other times, too.
+        let whole = match self.by {
+            SentBy::SomebodyElse => held.master.as_ref().map(version),
+            _ => self.proved.get(None),
+        };
+        let whole = whole.filter(|whole| {
+            let mut came = came.master.iter().map(version);
+            came.any(|came| came < *whole && came.1 < whole.1)
+        });
         let mut taken = HashMap::new();
         for change in &came.changed {
             let Some(id) = change_id(ids, change, came) else {
@@ -805,6 +821,10 @@ impl Merged {
             } else {
                 self.why_not_theirs(change, key)
             };
+            let why = why.or_else(|| {
+                let is_old = whole.is_some_and(|whole| change.stamp() < whole.1);
+                is_old.then_some(Ignored::Older)
+            });
             if let Some(why) = why {
                 self.problem = why;
                 continue;

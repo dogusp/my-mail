@@ -407,6 +407,11 @@ fn nobody_else_writes_the_users_answer_or_reminders() {
         }
         assert!(update.asks);
         assert_eq!(update.claims, [Claim::AnsweredForTheUser(Answer::Accepted)]);
+        // Her list can be behind the user's own: news of a meeting that is there waits for nobody because of that.
+        assert_eq!(
+            Verdict::Update(Box::new(update)).is_trusted(),
+            mine.is_some()
+        );
     }
 }
 

@@ -638,8 +638,8 @@ fn use_dav(desk: &Desk, app: &mut App, dav: &FakeDav) {
             asked.any(|request| request.path.starts_with(home))
         })
     });
-    // The dialog is gone.
-    app.focus("settingsBack");
+    // The dialog is gone, and the keyboard is on the row that it was opened from.
+    app.focus("change-calendar");
 }
 
 const FAMILY: [&str; 4] = ["Birthday", "Dentist", "Dinner", "School play"];

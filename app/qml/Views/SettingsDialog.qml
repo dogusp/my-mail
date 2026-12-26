@@ -606,9 +606,10 @@ Dialog {
             account: dialog.accountPage
             onBackRequested: dialog.leaveAccount()
             onCardRequested: (action, title) => {
-                if (action === "calendar" || action === "contacts")
+                if (action === "calendar" || action === "contacts") {
                     besidePopup.title = title
-                else
+                    besidePopup.askedBy = action
+                } else
                     dialog.cardTitle = title
             }
         }
@@ -752,7 +753,11 @@ Dialog {
     BesideDialog {
         id: besidePopup
 
+        // The row of the account's page that it was opened from.
+        property string askedBy: ""
+
         beside: dialog.beside
+        onClosed: (dialog.page as SettingsAccount)?.returnTo(askedBy)
     }
 
     component NavigationItem: Rectangle {

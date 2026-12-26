@@ -63,7 +63,7 @@ pub(super) fn one_of_each(keys: impl Iterator<Item = Cert>) -> Vec<Cert> {
                 *known = known
                     .clone()
                     .merge_public(key)
-                    .unwrap_or_else(|_| known.clone())
+                    .unwrap_or_else(|_| known.clone());
             }
             None => found.push(key),
         }

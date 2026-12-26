@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Templates as T
 import MyMail
 
 // An account's own page (DESIGN §3.35), inside Settings → Accounts: its line, its rows with what changes them, and what
@@ -27,8 +28,47 @@ SettingsPage {
                 leavingQuestion.openFromPointer()
             return
         }
+        page.asking = button
         page.cardRequested(action, title)
         page.account.press(action)
+    }
+
+    // The button that opened a card, and once it closed the row that waits for its button: while its server is asked the row has none, and
+    // the keyboard fell to somewhere else in the dialog. It comes back with the button, unless the user has moved on from there.
+    property Item asking: null
+    property string awaited: ""
+    property Item fellTo: null
+    readonly property Item keyboard: Window.activeFocusItem
+
+    // Qt gives a new button the focus by itself when the one before was the last in the page, and shows no ring then: that is no way on.
+    onKeyboardChanged: if (keyboard !== fellTo && !isIn(rowOf(page.column, awaited))) awaited = ""
+
+    function isIn(row: Item): bool {
+        for (let one = keyboard; one && row; one = one.parent) {
+            if (one === row)
+                return true
+        }
+        return false
+    }
+
+    function returnTo(action: string) {
+        // Still there: it has the keyboard again already.
+        if (asking)
+            return
+        fellTo = keyboard
+        awaited = action
+        giveBack((rowOf(page.column, action)?.controlItem as Loader)?.item as Item)
+    }
+
+    function giveBack(button: Item) {
+        if (awaited.length === 0 || !button)
+            return
+        awaited = ""
+        button.forceActiveFocus(Qt.TabFocusReason)
+        // Qt may have put it there already, with a reason of its own.
+        const control = button as T.Control
+        if (control)
+            control.focusReason = Qt.TabFocusReason
     }
 
     title: account.title
@@ -139,6 +179,10 @@ SettingsPage {
                         text: row.modelData.button
                         Accessible.name: row.modelData.button + " " + row.modelData.title
                         onClicked: page.press(row.modelData.action, row.modelData.title, changer)
+                        Component.onCompleted: {
+                            if (page.awaited.length > 0 && page.awaited === row.modelData.action)
+                                Qt.callLater(page.giveBack, changer)
+                        }
                     }
                 }
 

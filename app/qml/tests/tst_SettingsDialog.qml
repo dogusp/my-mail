@@ -1266,6 +1266,45 @@ TestCase {
         compare(h.dialog.subPage, "")
     }
 
+    // While its server is asked, a row has no button. The keyboard comes back to it, unless the user went on meanwhile.
+    function test_the_keyboard_comes_back_to_the_row_of_a_server_data() {
+        return [{ tag: "the row stays", gone: false, moves: false }, { tag: "it has no button for a while", gone: true, moves: false },
+                { tag: "the user goes on", gone: true, moves: true }]
+    }
+    function test_the_keyboard_comes_back_to_the_row_of_a_server(data) {
+        const h = make()
+        openFromKeyboard(h)
+        h.dialog.openAccount("a2", true)
+        const button = () => findChild(h.dialog.page, "change-calendar")
+        const calendar = text => [h.accountPage.row("servers", "Servers and password", "imap.example.org"),
+                                  h.accountPage.row("calendar", "Calendar", "dav.example.org", { button: text })]
+        h.accountPage.rows = calendar("Change…")
+        tryVerify(() => button() !== null)
+        button().forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        h.dialog.beside.show("password")
+        tryVerify(() => h.dialog.besideDialog.opened)
+        if (data.gone)
+            h.accountPage.rows = calendar("")
+        h.dialog.beside.shown = false
+        tryVerify(() => !h.dialog.besideDialog.visible)
+        if (data.gone) {
+            compare(button(), null)
+            verify(insideOf(testCase.Window.window.activeFocusItem, h.dialog), "the keyboard stays in the dialog that is open")
+            if (data.moves)
+                keyClick(Qt.Key_Tab)
+            h.accountPage.rows = calendar("Change…")
+        }
+        if (data.moves) {
+            wait(50)
+            verify(!button().activeFocus)
+        } else {
+            tryVerify(() => button().activeFocus)
+            // Qt puts the keyboard there first, the ring comes after it.
+            tryVerify(() => button().visualFocus)
+        }
+    }
+
     // An account with a password asks for one, not for a sign-in.
     function test_the_word_of_an_account_with_a_password() {
         const h = make()
