@@ -252,6 +252,18 @@ TestCase {
         verify(host.parts["7"].draft.calls.some(call => call.startsWith("setContent")), "handed over")
     }
 
+    function test_a_reply_to_a_search_result_leaves_the_search_open() {
+        const host = make()
+        host.search.setText("harbour")
+        tryVerify(() => host.screen.searching)
+        host.reading.fill("plain")
+        host.compose.inlineDraft = "7"
+        host.compose.raiseRequested("7")
+        tryVerify(() => host.screen.reply.activeFocus)
+        verify(host.screen.searching, "the results are there still")
+        compare(host.search.text, "harbour")
+    }
+
     // "Send it by mail" can be pressed in a toast, wherever one is: what is asked then is seen there too.
     function test_a_question_of_the_calendar_is_asked_over_the_mail() {
         const host = make()

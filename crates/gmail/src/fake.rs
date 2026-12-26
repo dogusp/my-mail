@@ -110,7 +110,8 @@ impl Fault {
     }
 }
 
-/// Hears of every request, as `METHOD path`, and can hold it for as long as it wants. Those inside a batch are not told of.
+/// Hears of every request, as `METHOD path`, and can hold it for as long as it wants. Those inside a batch are not told of. After a space
+/// it is said what the path leaves out: the draft that is sent, and where an upload goes (`drafts/r-1`, or `drafts` for a new one).
 pub trait Listener: Send + Sync + 'static {
     /// One has come. What goes wrong with it, if nothing else was [planned](FakeGmail::fail) before.
     fn comes<'a>(
@@ -734,7 +735,7 @@ async fn answer(
         body: body.collect().await.map_err(|_| lost())?.to_bytes(),
     };
     let listener = lock(state).listener.clone();
-    let line = format!("{} {}", ask.method, ask.path);
+    let line = lock(state).line(&ask);
     let mut fault = lock(state).fault(&ask);
     if let Some(listener) = &listener {
         let planned = listener.comes(&line).await;
@@ -1131,6 +1132,22 @@ impl State {
                 "multipart/mixed; boundary=batch_fake".to_owned(),
             )],
             body: out,
+        }
+    }
+
+    /// What a listener hears of a request.
+    fn line(&self, ask: &Ask) -> String {
+        let line = format!("{} {}", ask.method, ask.path);
+        let about = if ask.path.ends_with("/drafts/send") {
+            ask.json()["id"].as_str().map(str::to_owned)
+        } else if let Some((_, id)) = ask.path.split_once("/sessions/") {
+            self.sessions.get(id).map(|session| session.path.clone())
+        } else {
+            None
+        };
+        match about {
+            Some(about) => format!("{line} {about}"),
+            None => line,
         }
     }
 

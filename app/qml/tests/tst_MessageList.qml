@@ -159,10 +159,10 @@ TestCase {
         verify(part(maya, "rowSelection").visible)
         verify(Qt.colorEqual(part(maya, "rowPreview").color, Theme.accentOn))
         verify(Qt.colorEqual(part(maya, "rowTime").color, Theme.accentOn))
-        verify(Qt.colorEqual(part(maya, "selectionShape").color, Theme.accentFill))
+        verify(Qt.colorEqual(part(maya, "rowSelection").color, Theme.accentFill))
         maya.windowActive = false
         verify(Qt.colorEqual(part(maya, "rowPreview").color, Theme.textSoft))
-        verify(Qt.colorEqual(part(maya, "selectionShape").color, Theme.selectionInactive))
+        verify(Qt.colorEqual(part(maya, "rowSelection").color, Theme.selectionInactive))
     }
 
     function test_nothing_in_a_row_overlaps_data() {

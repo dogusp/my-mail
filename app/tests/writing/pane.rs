@@ -96,3 +96,36 @@ fn a_reply_that_is_thrown_away_comes_back_to_the_pane() {
     assert_eq!(sends(&desk), 1);
     end(app);
 }
+
+/// The search stays open under the reply, and what is typed at once is in it.
+#[test]
+fn a_reply_to_a_search_result_is_written_and_sent_over_the_results() {
+    let Some((desk, mut app)) = start() else {
+        return;
+    };
+    app.press(&[keysym::CONTROL, key(b'e')]);
+    app.focus("searchBoxField");
+    app.type_text("inbox");
+    app.expect_state("search shown", "state=\"rows\" messages=3 ");
+    app.press(&[keysym::DOWN]);
+    app.expect("result chosen row=0");
+    app.expect_state("message shown", "messages=1 ");
+    let mark = app.seen.len();
+    app.press(&[keysym::CONTROL, key(b'r')]);
+    app.expect_each(&[IN_THE_PANE, "focus moved item=bodyArea "]);
+    app.type_text("thanks");
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    app.drain();
+    assert!(
+        !app.seen[mark..]
+            .iter()
+            .any(|line| line.contains("search shown active=false") || line.contains(GONE)),
+        "the search or the reply went away"
+    );
+    app.press(&SEND);
+    app.expect(GONE);
+    desk.wait_until("it is sent", |desk| server(desk, "f-sent").len() == 1);
+    assert!(server(&desk, "f-sent")[0].1.contains("thanks"));
+    assert_eq!(sends(&desk), 1);
+    end(app);
+}

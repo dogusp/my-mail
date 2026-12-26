@@ -40,7 +40,7 @@ const UPLOAD: &str = "upload/gmail/v1/users/me/drafts";
 const BATCH: &str = "POST /batch/";
 const PIECE: &str = "PUT /upload/gmail/v1/sessions/";
 const DRAFTS: &str = "/gmail/v1/users/me/drafts/";
-const SEND: &str = "POST /gmail/v1/users/me/drafts/send";
+const SEND: &str = "POST /gmail/v1/users/me/drafts/send ";
 
 enum Happening {
     Goes(Wrong),
@@ -77,8 +77,7 @@ struct Book {
     slow: Option<(Slow, Duration)>,
     log: Vec<String>,
     record: Record,
-    /// What the upload under way of each account does, and the draft its last request was about.
-    uploads: [Option<Moment>; 2],
+    /// The draft the request that is looked at is about, of each account.
     about: [Option<String>; 2],
     /// The uploads that were cut off. The client asks after one by itself, and hears nothing more of it either.
     cut: BTreeSet<String>,
@@ -474,21 +473,23 @@ struct Due {
 impl Ear {
     /// Which moment this request is. It is noted which draft it is about.
     fn moment(&self, book: &mut Book, request: &str) -> Option<Moment> {
-        let (upload, about) = (&mut book.uploads[self.side], &mut book.about[self.side]);
-        if request == SEND {
+        let about = &mut book.about[self.side];
+        if let Some(id) = request.strip_prefix(SEND) {
+            *about = Some(id.to_owned());
             return Some(Moment::Send);
         }
-        if request.starts_with(PIECE) {
-            return *upload;
-        }
-        if let Some(rest) = request.split_once(UPLOAD).map(|(_, rest)| rest) {
-            let id = rest.strip_prefix('/');
-            *upload = Some(if id.is_some() {
+        if let Some(rest) = request.strip_prefix(PIECE) {
+            let (_, goes_to) = rest.split_once(' ')?;
+            let id = goes_to.strip_prefix("drafts/");
+            *about = id.map(str::to_owned);
+            return Some(if id.is_some() {
                 Moment::Write
             } else {
                 Moment::Make
             });
-            *about = id.map(str::to_owned);
+        }
+        if request.contains(UPLOAD) {
+            // It only opens the upload.
             return None;
         }
         let (method, id) = request.split_once(DRAFTS)?;
@@ -541,6 +542,8 @@ impl Ear {
         }
         let inner = self.inner.upgrade()?;
         let mut book = inner.book();
+        // Another request can have come while this one was held.
+        self.moment(&mut book, request);
         if let Some((draft, act, word)) = due.act {
             let is_done = inner.act(&mut book, self.side, &draft, act, &word);
             if is_done

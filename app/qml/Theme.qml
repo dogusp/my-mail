@@ -304,7 +304,6 @@ QtObject {
     readonly property int statusDot: 6
     readonly property int rowLineGap: 1
     readonly property int focusRingWidth: 2
-    readonly property int selectionBar: 3
 
     // Not in DESIGN's tables but in its words: borders are 1 px, and the focus ring is drawn
     // 1 px outside the control.
@@ -351,7 +350,7 @@ QtObject {
     // further in each level sits.
     readonly property int folderIndent: 32
     readonly property int folderChevronIndent: 16
-    readonly property int folderIndentStep: 22
+    readonly property int folderIndentStep: 12
     readonly property int accountGap: 8
 
     // Static placeholders while something loads: bar heights, and widths as parts of the space.

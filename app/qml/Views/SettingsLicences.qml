@@ -67,14 +67,6 @@ SettingsPage {
                     radius: Theme.radiusControl
                     color: current ? Theme.selection : hover.hovered ? Theme.hover : Theme.none
 
-                    Rectangle {
-                        visible: entry.current
-                        width: Theme.selectionBar
-                        height: parent.height
-                        radius: width / 2
-                        color: Theme.accent
-                    }
-
                     Label {
                         x: Theme.space10
                         anchors.right: kind.left

@@ -344,7 +344,7 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 30] = [
+const CHANGED_SINCE: [&str; 31] = [
     "account_dav_servers",
     "account_servers",
     "accounts",
@@ -358,6 +358,7 @@ const CHANGED_SINCE: [&str; 30] = [
     "folder_changes",
     "folder_numberings",
     "folders",
+    "handed_out",
     "import_targets",
     "item_changes",
     "message_arrivals",
@@ -631,7 +632,7 @@ const CONTACTS: usize = 30;
 /// The version before the drafts of events that were sent: a column, an index and two triggers.
 const SENT_DRAFTS: usize = 35;
 /// The versions before the migrations of one statement.
-const OF_ONE: [usize; 9] = [23, 37, 44, 46, 47, 51, 52, 53, 55];
+const OF_ONE: [usize; 8] = [23, 37, 44, 46, 47, 51, 52, 53];
 
 /// Of the migration that brings `before` to the next version.
 fn cut_off_after_every_statement(before: usize) {

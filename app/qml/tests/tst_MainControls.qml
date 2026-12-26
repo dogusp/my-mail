@@ -415,15 +415,12 @@ TestCase {
     function test_selection_fill(data) {
         Session.dark = data.dark
         const fill = make(fillComponent)
-        const shape = findChild(fill, "selectionShape")
-        verify(Qt.colorEqual(fill.color, Theme.accent))
-        verify(Qt.colorEqual(shape.color, Theme.selection))
-        compare(shape.x, Theme.selectionBar)
+        verify(Qt.colorEqual(fill.color, Theme.selection))
+        compare(fill.children.length, 0, "one plain fill, no strip at its edge")
         fill.content = true
-        verify(Qt.colorEqual(shape.color, Theme.accentFill))
-        verify(Qt.colorEqual(fill.color, Theme.accent), "the bar stays")
+        verify(Qt.colorEqual(fill.color, Theme.accentFill))
         fill.windowActive = false
-        verify(Qt.colorEqual(shape.color, Theme.selectionInactive))
+        verify(Qt.colorEqual(fill.color, Theme.selectionInactive))
     }
 
     function test_placeholder_bar() {

@@ -111,8 +111,9 @@ selected row shows no hover overlay. Three exceptions:
   folder one drags to) is filled with `selection`. Its words are `text`, `muted` becomes `textSoft`, `accent` words (unread counts) become `text`,
   icons keep their colours.
 - **While another window is in front** both are `selectionInactive`, with words in `text` and `textSoft` and icons in their own colours.
-- Rows keep the 3 px `accent` bar at the leading edge, chips and segments the 1 px `accent` outline: on the dark `pane` the fill alone is 2.6:1 and
-  `selection` 1.8:1, the bar is 7.1:1.
+- Rows have the fill alone, without a strip at the leading edge (the owner, 2026-12-26: the look stays plain). Chips and segments keep the 1 px `accent`
+  outline. On the dark `pane` the fill is 2.6:1 and `selection` 1.8:1, below the 3:1 of WCAG 1.4.11; what is chosen is therefore also said in words:
+  the open folder and section stand as the title beside them, the open message in the reading pane, and a screen reader hears "selected".
 
 **Disabled controls.** Disabled controls are drawn with tokens, never by fading the whole control
 with opacity. A fade mixes the control with whatever is behind it, so its colours change with the
@@ -195,7 +196,7 @@ table disagree, the test is right and the table gets corrected. All eight accent
 | white on macOS's own blue | 3.2 dark, 3.5 light | words stand on `accentFill` (6.3 / 5.4); the bright one is the dark `controlOn` and carries only marks, which need 3:1 |
 | dark `accent` on `accentFill`: ring, dot and links on a chosen row | 2.7 (light 1.1) | everything on it is `accentOn` (6.3 / 5.4), the focus ring inside the row too |
 | light `warning` on `accentFill`: the flag of a chosen row | 1.4 (dark 4.7) | it is `accentOn` there in both themes; its shape says what it is |
-| **state** of what is selected against its ground (WCAG 1.4.11): `accentFill` on `pane`; `selection` on `window` | 2.6 dark, 5.4 light; 1.4 dark, 1.1 light | the fill stays, and a second cue comes with it: the 3 px `accent` bar at the leading edge of a row or folder, the 1 px `accent` outline of a chip or segment |
+| **state** of what is selected against its ground (WCAG 1.4.11): `accentFill` on `pane`; `selection` on `window` | 2.6 dark, 5.4 light; 1.4 dark, 1.1 light | the fill stays, and a second cue comes with it: for a row or folder the title or the message beside it (its strip went on 2026-12-26, §2.1), for a chip or segment the 1 px `accent` outline |
 | dark `negative` on a menu row under the pointer ("Remove from my-mail") | 3.7 | it turns `negativeHover` (5.0 there). Light `negative` passes (8.8) and stays |
 | `muted` and `accent` on `selection` and `selectionInactive` | 4.0 to 4.6 | `textSoft` and `text`, in both themes and also where one of them would just pass: one rule |
 
@@ -378,7 +379,6 @@ new pill height gets its own token here, rather than computing it in QML.
 | `unreadDot` / `statusDot` | 7 / 6 | |
 | `rowLineGap` | 1 | between the text lines of a message row (comfortable) |
 | `focusRingWidth` | 2 | drawn 1 px outside the control (inside for list rows; on a selected one 2 px in from its edge, or white would run into the white pane) |
-| `selectionBar` | 3 | leading accent bar on a selected row or folder |
 
 **Panes and windows**
 
@@ -396,7 +396,7 @@ new pill height gets its own token here, rather than computing it in QML.
 | `splitterZone` | 6 | invisible drag zone, centred on the line |
 | `splitterStep` | 10 | one press of an arrow key on a focused splitter |
 | `scrollBarWidth` / `scrollBarHandle` / `scrollBarMinHandle` | 10 / 6 / 32 | the scroll bar's strip, its handle's thickness, and the handle's least length |
-| `folderIndent` / `folderChevronIndent` / `folderIndentStep` | 32 / 16 / 22 | where a folder's name starts; where its chevron starts when it has subfolders; one level further in |
+| `folderIndent` / `folderChevronIndent` / `folderIndentStep` | 32 / 16 / 12 | where a folder's name starts; where its chevron starts when it has subfolders; one level further in |
 | `accountGap` | 8 | above each account in the folder pane |
 | `placeholderRowHeight` | 67 | a row of the first load (comfortable; compact uses `messageRowHeight`) |
 | `placeholderBar` / `placeholderBarSmall` / `placeholderBarBody` | 10 / 9 / 12 | the bars where a name, a line of a row and a line of a body will be |
@@ -903,8 +903,8 @@ Surfaces: header, folder pane and status bar are `window`. The message list and 
 bar and under the reading toolbar.
 
 **Changes to the first drawing.** Drawn and approved by the owner on 2026-12-15, so they are built
-with this screen: the selection cue (a 3 px accent bar on selected rows and folders, a 1 px accent
-outline on the selected chip and switch segment, §2.2) and the sender's address next to the name
+with this screen: the selection cue (a 1 px accent outline on the selected chip and switch segment, §2.2; the strip on
+selected rows and folders was taken away again on 2026-12-26) and the sender's address next to the name
 in the reading header (below). The toast is drawn too (§3.8). Drawn and approved on 2026-12-22: the
 list's states, Focused and Other (§3.6), compact density (§3.7), expanded conversations, the folder
 pane's account states, the status bar's six states, and the reading pane's states with its
@@ -1046,8 +1046,8 @@ From top to bottom:
    account name 14/600 `text`, provider 11 `muted` ("Microsoft 365", "Outlook.com", "Gmail" or "Google" with one's own client, "iCloud", or the
    server's name for any other), or the unread
    total in its place while the account is collapsed), then its folders indented to 32 px. A folder
-   with subfolders has its chevron at 16 px, so its name starts at 38; its subfolders start 22 px
-   further in than its siblings. Well-known folders come first in Outlook's order (Inbox,
+   with subfolders has its chevron at 16 px and its name at 32 px too, in line with its siblings; its subfolders start 12 px
+   further in (the owner, 2026-12-26: at 22 px they stood too far to the right). Well-known folders come first in Outlook's order (Inbox,
    Drafts, Sent Items, Archive, Deleted Items, Junk Email, Snoozed when it exists), then the user's
    folders alphabetically, with subfolders under chevrons. Folder names are the server's, shown as
    they come. Gmail has its own order and its labels: §3.36.
@@ -1059,7 +1059,7 @@ From top to bottom:
    don't fit into 240 px).
 
 **Folder rows** (30, padding 0 10, gap 10, radius 6, 14 `textSoft`). Hover: overlay. Selected:
-`selection` + `text` + the accent bar. The count is on the right, 12. Unread counts (Inbox,
+`selection` + `text`. The count is on the right, 12. Unread counts (Inbox,
 Junk Email, user folders) are `accent` 600. Total counts (Drafts, the Flagged favourite) are
 `muted` 400. Sent Items, Archive and Deleted Items show none. A collapsed account shows the unread
 total of its inboxes. Drop target: dragging messages onto a folder highlights it with `selection`
@@ -1115,7 +1115,7 @@ scrolls, and the next one pushes it out. A list that is not by date has no group
 | Inside a conversation | Drawn and approved on 2026-12-22. Indented by 16 px, no avatar and no subject: sender and time, then the preview, also in compact and with previews off (there it is all that tells the messages apart). The user's own messages say "You". 59 tall, 50 in compact. |
 | Not read from the cache yet | Three static bars (`selectionInactive`) and the avatar's circle, in a row of the same height, so nothing moves when it arrives. |
 | Time format | today: clock time ("09:58"); this week: weekday ("Mon"); this year: date ("12 Dec"); older: "12 Dec 2025". In Snoozed: the wake time ("Tue 08:00"). Format rules in §6. |
-| States | hover: overlay. Selected: `accentFill` with everything on it in `accentOn`, and the accent bar (§2.1, "Two selections"). Another window in front: `selectionInactive`. Keyboard focus: 2 px ring inside the row, on a selected one in `accentOn` and 2 px in from its edge. Multi-selected: every selected row looks so, with a checked box in place of the avatar. |
+| States | hover: overlay. Selected: `accentFill` with everything on it in `accentOn` (§2.1, "Two selections"). Another window in front: `selectionInactive`. Keyboard focus: 2 px ring inside the row, on a selected one in `accentOn` and 2 px in from its edge. Multi-selected: every selected row looks so, with a checked box in place of the avatar. |
 
 **Interaction.** Click selects and shows the message. `Ctrl`-click and `Shift`-click select several.
 Double-click on a draft opens it in the writing window, on any other message its own window (§3.26). Drag rows to a
@@ -1730,8 +1730,7 @@ is read with "your mail server can't send to this address" ("… to somebody in 
   name needs, at most a third of the dialog, and scrolls when it is too low (2026-12-22).
   - Items: 32 tall (`control`), padding 0 10, radius 6, 14 `textSoft`.
   - Pointer: the `hover` overlay.
-  - Selected: `selection` fill, `text`, and the 3 px `accent` bar at the leading edge
-    (`selectionBar`).
+  - Selected: `selection` fill and `text`.
   - The list is one `Tab` stop. `Up`/`Down` move the selection and show the section at once.
 - **Content** (padding 22 28: `space22` `space28`; gap 6): the section title in `title` (20/600),
   then the section.
@@ -4745,7 +4744,7 @@ To try on a Mac: whether a service of the system holds ⇧⌘Y, and ⌥⌘ with 
 - **The screens of 2026-12-23** say what they are heard as in their own sections: the calendar §3.30, contacts §3.37, protection §3.39 and §3.40, rules
   §3.42, narrow windows §3.44. The bars over a list or grid are announced once and don't take the focus. Progress of an import is said at a quarter,
   half, three quarters and the end; the results of adding an account one by one.
-- **Not by colour alone.** Unread: weight and dot. Calendars: a shape and the name with the colour. How an event's time is meant: its form and a word. Selected: fill and accent bar/outline. Flagged, importance and errors: icon plus text. Focus: ring. Links in bodies: underlined.
+- **Not by colour alone.** Unread: weight and dot. Calendars: a shape and the name with the colour. How an event's time is meant: its form and a word. Selected: a row or folder has its fill, and its name or text stands beside it; a chip has fill and outline. Flagged, importance and errors: icon plus text. Focus: ring. Links in bodies: underlined.
 - **Contrast** as in §2.2, checked by `theme_contrast` for both themes (default accent; every accent
   once the accent setting exists). Higher
   contrast follows the portal.
@@ -4969,7 +4968,7 @@ on, on 2026-12-22 and 2026-12-23. The decisions about the whole product have a t
 | Thirteen dark category colours went lighter, the light ones stayed | On the new greys they were down to 2.4:1, and a dot needs 3:1. |
 | Text colours are shown in readable shades while writing, and sent as they are | Red was 2.2:1 on the dark grey. The colour belongs to the message, how it is shown here to us. |
 | On `selection`, `muted` → `textSoft` and `accent` → `text` | Both fail 4.5:1 there. |
-| Selected rows/folders get a 3 px accent bar, and selected chips/segments a 1 px accent outline (drawn and approved 2026-12-15) | The quiet fill alone is 1.1–1.8:1 and the strong one 2.6:1 in dark, which fails WCAG 1.4.11 for states. Outlook draws the same bar. |
+| Selected chips/segments get a 1 px accent outline (drawn and approved 2026-12-15); selected rows/folders have their fill alone (the owner, 2026-12-26) | The quiet fill alone is 1.1–1.8:1, which fails WCAG 1.4.11 for states. Rows had a 3 px accent strip for it; the owner took it away for a plainer look. The title beside them and the reading pane say what is chosen. |
 | `faint` is only for disabled things and decorative marks; `warning` was icons-only until the light value changed | `faint` doesn't reach 4.5:1 as text. |
 | Solid 2 px accent focus ring, keyboard-only | ≥ 3:1 on every surface, including the quiet selection (white on the strong one), and no rings on mouse clicks. |
 | ~~No shadows at all~~ superseded: only floating layers cast a shadow (`shadowPopup` for menus, popups, tooltips, toasts and the palette; `shadowDialog` for dialogs), the window and its surfaces none, and floating layers keep their `borderStrong` outline | As drawn and approved on 2026-12-15. A shadow there says "on top, temporary", which is information. Light alphas are derived from my-kde's shadow ratio because only dark was drawn. |

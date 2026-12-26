@@ -55,6 +55,9 @@ Item {
     // In a contrast theme a folder has the whole fill, as every selected row there (§3.45).
     readonly property bool lit: Theme.contrast && current && windowActive
     readonly property color inkColor: lit ? Theme.accentOn : account || current ? Theme.text : Theme.textSoft
+    // Beside a folder's chevron there is just the room that puts its name in line with its siblings' names.
+    readonly property real chevronGap: kind === "folder"
+        ? Theme.folderIndent - Theme.folderChevronIndent - Theme.iconSm : Theme.space10
     // Where the chevron, or the name of a row without one, starts.
     readonly property real indent: kind === "folder"
         ? (expandable ? Theme.folderChevronIndent : Theme.folderIndent) + depth * Theme.folderIndentStep
@@ -112,7 +115,7 @@ Item {
             id: warning
 
             objectName: "folderWarning"
-            x: chevron.x + (chevron.visible ? chevron.width + Theme.space10 : 0)
+            x: chevron.x + (chevron.visible ? chevron.width + row.chevronGap : 0)
             anchors.verticalCenter: parent.verticalCenter
             glyph: row.needsSignIn ? "warning" : ""
             size: Theme.iconRow
@@ -140,7 +143,7 @@ Item {
             Accessible.ignored: true
             anchors.left: parent.left
             anchors.leftMargin: row.indent
-                                + (chevron.visible ? chevron.width + Theme.space10 : 0)
+                                + (chevron.visible ? chevron.width + row.chevronGap : 0)
                                 + (warning.visible ? warning.width + Theme.space10 : 0)
                                 + (row.label ? dot.width + Theme.space10 : 0)
             anchors.right: trailing.left

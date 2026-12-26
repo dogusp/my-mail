@@ -778,17 +778,6 @@ Dialog {
             color: !item.selected && itemHover.hovered ? Theme.hover : Theme.none
         }
 
-        // The selection bar at the leading edge, inside the item.
-        Rectangle {
-            visible: item.selected
-            anchors.left: parent.left
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
-            width: Theme.selectionBar
-            radius: Theme.selectionBar / 2
-            color: Theme.accent
-        }
-
         Label {
             anchors.left: parent.left
             anchors.right: opens.visible ? opens.left : parent.right

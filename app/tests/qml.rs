@@ -2229,10 +2229,6 @@ fn qml_sources() -> Vec<(String, String)> {
 /// §2.2): only things without words are filled with `accent`. A new one is added with its reason.
 const ACCENT_FILLED: &[(&str, &str)] = &[
     ("qml/Controls/ProgressBar.qml", "how far it is"),
-    (
-        "qml/Controls/SelectionFill.qml",
-        "the bar; `selectionShape` covers the rest",
-    ),
     ("qml/Controls/TabGroup.qml", "the line under a tab"),
     (
         "qml/Views/AgendaRow.qml",
@@ -2259,20 +2255,8 @@ const ACCENT_FILLED: &[(&str, &str)] = &[
         "the line where a dragged account lands",
     ),
     (
-        "qml/Views/SettingsDialog.qml",
-        "the bar of the section one is in",
-    ),
-    (
         "qml/Views/SettingsRules.qml",
         "the line where a dragged rule lands",
-    ),
-    (
-        "qml/Views/SettingsLicences.qml",
-        "the bar of the chosen component",
-    ),
-    (
-        "qml/Views/SettingsReplies.qml",
-        "the bar of the chosen time zone",
     ),
 ];
 
@@ -3036,7 +3020,7 @@ const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
     ("2.4", 28),
     ("2.5", 17),
     ("2.6", 10),
-    ("2.7", 113),
+    ("2.7", 112),
     ("2.8", 5),
     ("2.9", 16),
     ("2.12", 131),

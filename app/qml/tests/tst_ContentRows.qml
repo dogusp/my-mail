@@ -149,7 +149,8 @@ TestCase {
         const row = createTemporaryObject(data.component, testCase, { windowActive: data.front })
         waitForRendering(row)
         const fill = data.front ? Theme.accentFill : Theme.selectionInactive
-        const shape = findChild(row, "selectionShape") ?? findChild(row, "agendaBar")
+        const names = ["rowSelection", "resultSelection", "outboxSelection", "contactSelection", "agendaSelection", "agendaBar"]
+        const shape = names.map(name => findChild(row, name)).find(item => item)
         verify(Qt.colorEqual(shape.color, fill))
         // The line under a message stands on its own fill, which is the same.
         const found = marks(row, fill, [])

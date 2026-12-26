@@ -664,7 +664,11 @@ FocusScope {
         function onRaiseRequested(draftId: string) {
             if (draftId !== screen.compose.inlineDraft || !screen.reply)
                 return
-            screen.show("mail")
+            // Among the mail it is in sight already, also above a search result: going there would end the search, and the reply with it.
+            if (screen.mail)
+                screen.closeOverlay(Qt.OtherFocusReason)
+            else
+                screen.show("mail")
             screen.reply.view.focusStart()
             // Its height is known after this.
             Qt.callLater(readingPane.showReply)

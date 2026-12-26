@@ -60,6 +60,7 @@ Item {
         height: Math.max(Theme.scaled(Theme.outboxRowHeight), lines.height + 2 * Theme.space10)
 
         SelectionFill {
+            objectName: "outboxSelection"
             anchors.fill: parent
             visible: row.selected
             content: true

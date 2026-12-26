@@ -122,6 +122,7 @@ TestCase {
         // Subfolders: the chevron before the parent, its children further in.
         const projects = row(host, "Projects")
         compare(part(projects, "folderChevron").x, Theme.folderChevronIndent)
+        compare(part(projects, "folderName").x, Theme.folderIndent, "in line with the folders without a chevron")
         compare(part(row(host, "Atlas"), "folderName").x, Theme.folderIndent + Theme.folderIndentStep)
         // Accounts: the provider while open, the unread total while closed.
         const work = row(host, "Work")
@@ -138,7 +139,7 @@ TestCase {
         const inbox = row(host, "Inbox")
         verify(inbox.windowActive)
         inbox.windowActive = false
-        verify(Qt.colorEqual(part(inbox, "selectionShape").color, Theme.selectionInactive))
+        verify(Qt.colorEqual(part(inbox, "folderSelection").color, Theme.selectionInactive))
     }
 
     function test_an_account_loading() {

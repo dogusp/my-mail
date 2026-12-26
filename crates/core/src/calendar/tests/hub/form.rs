@@ -797,7 +797,9 @@ async fn what_is_written_outlives_its_account() {
     bench
         .form(1, |shown| matches!(shown.keeping, Keeping::Kept(_)))
         .await;
-    let gone = shown.calendars[0].account;
+    // Both accounts have such an event, and the one that is read first is written to.
+    let its = |one: &&ListedCalendar| Some(one.id) == shown.calendar;
+    let gone = shown.calendars.iter().find(its).unwrap().account;
     let all = bench.mailboxes.borrow().clone();
     let mut left = all.clone();
     left.retain(|(account, _)| *account != gone);
