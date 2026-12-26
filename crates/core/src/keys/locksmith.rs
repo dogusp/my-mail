@@ -1037,6 +1037,14 @@ impl Workshop for Helper {
         }
     }
 
+    async fn cleaned(&self, kind: KeyKind, public: &[u8]) -> Result<Vec<u8>, Fault> {
+        if kind == KeyKind::Smime {
+            return Ok(public.to_vec());
+        }
+        let key = PublicKeys::read(public).map_err(|_| Fault::BadFile)?;
+        Ok(self.seals.clean(&key).await?.all().concat())
+    }
+
     fn merged(&self, kind: KeyKind, here: &[u8], found: &[u8]) -> Result<Vec<u8>, Fault> {
         if kind == KeyKind::Smime {
             // A certificate is what it is.

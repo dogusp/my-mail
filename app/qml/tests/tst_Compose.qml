@@ -550,6 +550,26 @@ TestCase {
         verify(!bar.visible)
     }
 
+    // A link that came with a quote can name another place than it leads to: the bar shows where before it opens.
+    function test_a_link_is_shown_before_it_opens() {
+        const view = make(["a@example.com"])
+        const area = view.text.bodyArea
+        area.text = "<a href=\"https://example.com/plan\">https://example.org</a> and more"
+        area.cursorPosition = area.length
+        area.refresh()
+        compare(area.link, "")
+        Editor.target = "https://example.com/plan"
+        Editor.targetRange = [0, 19]
+        const place = area.positionToRectangle(5)
+        const opened = () => view.draft.calls.includes("openLink https://example.com/plan")
+        mouseClick(area, place.x, place.y + place.height / 2, Qt.LeftButton, Qt.ControlModifier)
+        verify(!opened())
+        verify(area.cursorPosition < 19)
+        tryCompare(part(view, "linkBar"), "visible", true)
+        mouseClick(area, place.x, place.y + place.height / 2, Qt.LeftButton, Qt.ControlModifier)
+        verify(opened())
+    }
+
     // What the bar does with the pointer: a link without an address is none.
     function test_a_link_is_removed_with_the_keyboard() {
         const view = make(["a@example.com"])

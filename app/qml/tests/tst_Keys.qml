@@ -124,10 +124,12 @@ TestCase {
         compare(last(h), "act 2")
         tryVerify(() => h.dialog.opened)
         compare(h.dialog.title, "What it can't do")
-        compare(findAll(h.dialog.contentItem, "keyLimit").length, 8)
-        compare(findAll(h.dialog.contentItem, "keyLimit")[6].text, "What you wrote before you switched Encrypt on may stay on this "
+        compare(findAll(h.dialog.contentItem, "keyLimit").length, 9)
+        compare(findAll(h.dialog.contentItem, "keyLimit")[1].text, "Hide blind copies from your own mail server. The copy in your Sent "
+                + "folder can name them too.")
+        compare(findAll(h.dialog.contentItem, "keyLimit")[7].text, "What you wrote before you switched Encrypt on may stay on this "
                 + "computer's disk for a while, though my-mail deletes it.")
-        compare(findAll(h.dialog.contentItem, "keyLimit")[7].text, "Mails about meetings, such as invitations and answers, can't be encrypted.")
+        compare(findAll(h.dialog.contentItem, "keyLimit")[8].text, "Mails about meetings, such as invitations and answers, can't be encrypted.")
         verify(part(h, "keyContinue").visualFocus, "opened from the keyboard")
         // The key is here meanwhile: its row changes, and the button stays the one the keyboard was on.
         h.keys.rows = h.keys.rows.map(row => Object.assign({}, row, { action: "Manage" }))

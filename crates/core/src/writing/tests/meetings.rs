@@ -408,7 +408,9 @@ async fn a_second_answer_never_takes_the_place_of_one_that_may_be_out() {
     // The later one counts, also when the first turns out to be sent.
     hand.bench.send(WritingCommand::WasSent { draft: first });
     hand.is_gone(first).await;
-    assert_eq!(given(&hand.bench).await, [(Declined, false)]);
+    // The first is forgotten when the copy of the second is in Sent.
+    let is_so = async || given(&hand.bench).await == [(Declined, false)];
+    hand.bench.until("the later one counts", is_so).await;
     hand.bench.stop().await;
 }
 

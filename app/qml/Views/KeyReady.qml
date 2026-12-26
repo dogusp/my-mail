@@ -98,7 +98,7 @@ KeyStep {
         objectName: "keyAlong"
         visible: step.keys.canPublish
         text: "Send it along with my messages"
-        note: "Unseen, in every message from this account."
+        note: "Unseen, in every signed or encrypted message from this account."
         value: step.keys.sendAlong ? CheckMark.On : CheckMark.Off
         onToggleRequested: step.keys.setGoesAlong(!step.keys.sendAlong)
     }

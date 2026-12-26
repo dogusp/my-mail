@@ -1727,8 +1727,18 @@ impl<M: Mailbox> Hub<M> {
                 if laid.is_other_kept {
                     self.other_kept(id, false, None, Mail::None).await;
                 }
+                let subject = self
+                    .parcels
+                    .get(&id)
+                    .map(|parcel| parcel.fields.subject.clone());
                 if let Some(handing) = &job.handing {
                     self.handed(id, attempt, handing, laid.handed, now).await;
+                }
+                if let Some(went) = laid.went {
+                    self.tasks.spawn(async move {
+                        let is_other = went.otherwise().await;
+                        Report::Went(id, subject, is_other)
+                    });
                 }
             }
             End::Looked(result) => self.look_ended(id, result, now).await,
@@ -1736,15 +1746,26 @@ impl<M: Mailbox> Hub<M> {
             End::Filed(filed) => self.filed(id, *filed, now).await,
             End::Sealed(result) => self.seal_ended(id, result, now).await,
             End::Discarded(Ok(discarded)) => self.discarded(id, discarded, now).await,
-            End::Discarded(Err(Trouble::NotMadeYet)) => {
+            End::Discarded(Err(trouble)) => {
+                // What it saw there is written down by now, and the next try has to know it: one that was there and isn't any more was
+                // taken away, and doesn't come later.
+                self.reload(id).await;
+                self.not_discarded(id, &trouble, now).await;
+            }
+            End::File { .. } => {}
+        }
+    }
+
+    async fn not_discarded(&mut self, id: DraftId, trouble: &Trouble, now: Instant) {
+        match trouble {
+            Trouble::NotMadeYet => {
                 let pauses = self.config.pauses;
                 if let Some(parcel) = self.parcels.get_mut(&id) {
                     parcel.missing_since.get_or_insert(now);
                     parcel.put_off(now, None, &pauses);
                 }
             }
-            End::Discarded(Err(trouble)) => self.troubled(id, &trouble, now).await,
-            End::File { .. } => {}
+            trouble => self.troubled(id, trouble, now).await,
         }
     }
 
@@ -1773,7 +1794,7 @@ impl<M: Mailbox> Hub<M> {
                     self.was_sent_elsewhere(next)
                 }
                 // It is said at the next start.
-                Left::GoneBefore(next) => self.is_gone_before(next).await.is_ok(),
+                Left::GoneBefore(next) => matches!(self.is_gone_before(next).await, Ok(true)),
                 _ => false,
             };
             let Some(parcel) = self.parcels.get_mut(&id) else {
@@ -1790,11 +1811,16 @@ impl<M: Mailbox> Hub<M> {
         match left {
             Left::SentBefore(next) => self.sent_before(id, next, is_told).await,
             Left::GoneBefore(next) if !is_told => {
-                if let Err(error) = self.is_gone_before(next).await {
-                    if let Some(parcel) = self.parcels.get_mut(&id) {
-                        parcel.told_left = None;
+                match self.is_gone_before(next).await {
+                    Ok(true) => {}
+                    // What took its place is out, or thrown away.
+                    Ok(false) => self.tell_earlier_gone(next, id),
+                    Err(error) => {
+                        if let Some(parcel) = self.parcels.get_mut(&id) {
+                            parcel.told_left = None;
+                        }
+                        return self.troubled(id, &Trouble::from(error), now).await;
                     }
-                    return self.troubled(id, &Trouble::from(error), now).await;
                 }
             }
             Left::Other(other) if !is_told => {
@@ -1853,11 +1879,25 @@ impl<M: Mailbox> Hub<M> {
         }
     }
 
-    /// What was left behind of the draft `next` is gone, not through us. That is written down of `next`, and said from there.
-    async fn is_gone_before(&mut self, next: DraftId) -> Result<(), StoreError> {
+    /// What was left behind of the draft `next` is gone, not through us. That is written down of `next`, and said from there. `false` when
+    /// there is no `next` any more.
+    async fn is_gone_before(&mut self, next: DraftId) -> Result<bool, StoreError> {
+        if self.store.draft(next).await?.is_none_or(|row| row.dropped) {
+            return Ok(false);
+        }
         self.store.draft_was_gone(next).await?;
-        self.reload(next).await;
-        Ok(())
+        // Its window may be closed long since, and nothing be left to do for it: whoever says it needs it all the same.
+        self.take_on(next).await;
+        Ok(true)
+    }
+
+    /// An earlier version of `draft`, which is no draft any more, is gone; `known` still has its subject.
+    fn tell_earlier_gone(&self, draft: DraftId, known: DraftId) {
+        let subject = self.parcels.get(&known).map(|one| &one.fields.subject);
+        self.emit(WritingEvent::Notice(Notice::EarlierGone {
+            draft,
+            subject: subject.cloned().unwrap_or_default(),
+        }));
     }
 
     /// A version of the draft at a server was gone, and nobody can say whether another device sent it ([`DraftRow::was_gone`]). One that is
@@ -1872,7 +1912,16 @@ impl<M: Mailbox> Hub<M> {
         let Some(parcel) = self.parcels.get_mut(&id) else {
             return;
         };
-        if is_ending || parcel.item.is_some() {
+        if is_ending {
+            return;
+        }
+        if let Some(item) = parcel.item {
+            // It may be out already, or is: that is no question any more. While it goes it is said at the end of that ([`Hub::forget_sent`]).
+            let is_over = matches!(item.state(), State::Unknown(_) | State::Sent);
+            if is_over && parcel.told_gone == ToldGone::Nowhere {
+                parcel.told_gone = ToldGone::InPassing;
+                self.tell_earlier_gone(id, id);
+            }
             return;
         }
         let is_new = match parcel.told_gone {
@@ -2518,6 +2567,11 @@ impl<M: Mailbox> Hub<M> {
         }
         match self.store.delete_draft(id).await {
             Ok(()) => {
+                let is_unsaid =
+                    |one: &Parcel<M>| one.row.was_gone && one.told_gone == ToldGone::Nowhere;
+                if self.parcels.get(&id).is_some_and(is_unsaid) {
+                    self.tell_earlier_gone(id, id);
+                }
                 self.parcels.remove(&id);
             }
             Err(error) => {

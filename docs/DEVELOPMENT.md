@@ -381,8 +381,7 @@ desktop file, the AppStream metadata and the icon next to it. Install the tools 
 ```bash
 sudo dnf install flatpak-builder appstream desktop-file-utils
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak remote-add --user --if-not-exists flathub-beta https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo
-flatpak install --user flathub-beta org.kde.Sdk//6.12-beta org.kde.Platform//6.12-beta
+flatpak install --user flathub org.kde.Sdk//6.12 org.kde.Platform//6.12
 flatpak install --user flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
 ```
 
@@ -394,15 +393,10 @@ flatpak install --user flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
 - *WebEngine is in the 6.12 runtime itself* (since 2026-11-04, with the patches that make Chromium's
   sandbox through Flatpak), so the manifest has no `base`. There is no 6.12 branch of
   `io.qt.qtwebengine.BaseApp` and its maintainers plan none.
-- *Not stable yet:* on 2026-12-23 it is on `flathub-beta` only, as `6.12-beta`, built on 2026-11-15 with Qt
-  6.12.0. That Qt has a fault that 6.12.1 (and 6.11.3) has not: a list that comes from a signal's `var`
-  argument is empty in a function that takes `list<string>`, so such a list is made anew before it is
-  handed on (`ComposeView.qml`, dropped files). The stable runtime is to have 6.12.1. KDE renamed the branch to `6.12` for Flathub on 2026-12-20; the first try to publish it, on
-  2026-12-22, failed because its builds were not finished, and they have succeeded since.
-
-When `flatpak remote-info flathub org.kde.Platform//6.12` answers, `runtime-version` becomes `'6.12'` and the
-beta remote goes, here and in CI. That has to happen before the Flathub submission: Flathub
-accepts only stable runtimes.
+- *Stable since 2026-12-25:* `org.kde.Platform//6.12` is on Flathub. The beta before it had Qt 6.12.0, with a fault that
+  6.12.1 has not: a list that comes from a signal's `var` argument is empty in a function that takes `list<string>`, so such
+  a list is made anew before it is handed on (`ComposeView.qml`, dropped files). `release.yml` refuses a tag while the manifest
+  names a beta: nobody mends its Qt WebEngine in time.
 
 Build, install and run it:
 
@@ -680,7 +674,8 @@ gh workflow run release.yml --ref main
 ```
 
 Only the job that makes the draft may write to the repository, and it exists only for a pushed tag. It builds nothing and has no code of the
-repository: it checks the list of checksums and hands the files over.
+repository: it checks the list of checksums, has GitHub sign that these files came from this workflow and this commit (`gh attestation verify`),
+and hands them over.
 
 ## Rules for changes
 

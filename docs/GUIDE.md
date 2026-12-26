@@ -144,6 +144,13 @@ The release page has a file `SHA256SUMS`. To compare on Linux, put it beside the
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
+That says the download is whole. That it was built from my-mail's public source, by GitHub and by nobody's own computer, GitHub's
+program `gh` can tell for every file, on every system:
+
+```bash
+gh attestation verify my-mail-1.0.0-x86_64.AppImage --repo dogusp/my-mail
+```
+
 ### New versions
 
 my-mail never looks for a newer version by itself. Press **Check for a new version** in Settings → About, or in the main menu.

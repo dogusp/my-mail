@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
@@ -42,6 +42,8 @@ use crate::accounts::tokens::Reached;
 pub(super) const DRAFTS: &str = "Drafts";
 pub(super) const SENT: &str = "Sent";
 const TRASH: &str = "Trash";
+/// A little less than the tests' `late_patience`, which my-mail counts from a moment before the request.
+const NEARLY_GIVEN_UP: Duration = Duration::from_millis(300);
 pub(super) const INBOX: &str = "INBOX";
 
 /// What happens at a moment that comes.
@@ -98,6 +100,12 @@ struct Book {
     ours: BTreeSet<String>,
     /// The ones whose copy came into Sent after nobody waited for it any more.
     late_copies: BTreeSet<String>,
+    /// The drafts that were asked for and arrive later, with when that was, and those that came when nobody waited for them any more
+    /// (`late_patience`): they stay, as nobody knows of them.
+    on_their_way: BTreeMap<String, Instant>,
+    late_drafts: BTreeSet<String>,
+    /// The last copy my-mail put into Sent, at each side.
+    last_copies: BTreeMap<usize, String>,
     /// The drafts as they were at the last look, and the ones another device took away since.
     drafts: BTreeMap<String, Mail>,
     taken_elsewhere: BTreeSet<String>,
@@ -105,6 +113,10 @@ struct Book {
     unseen: Vec<Unseen>,
     /// What another device sent, at which server and at which line of the log: a mail that was just going could not know of it.
     crossed: Vec<(usize, usize, String)>,
+    /// The drafts others made of one whose upload had no answer. By its name alone nobody can say whose it is.
+    of_unheard: BTreeSet<String>,
+    /// Those of them that others sent: the side, how many had gone by then, and the sent message.
+    strays: Vec<(usize, usize, String)>,
 }
 
 /// The servers of one account, and the way to them.
@@ -505,7 +517,8 @@ impl Inner {
         let old = self.id(side, DRAFTS, uid);
         // Whatever else they made of it before they sent it.
         let was_sent = matches!(act, Act::Sent | Act::TextAndSent);
-        let is_unheard = was_sent && Self::is_unheard(book, side, uid);
+        let is_unheard = Self::is_unheard(book, side, uid);
+        let is_of_unheard = is_unheard || book.of_unheard.contains(&old);
         // The server goes on while we look: it may have gone since.
         let mut new = None;
         let was_there = match act {
@@ -518,6 +531,14 @@ impl Inner {
         };
         if !was_there {
             return false;
+        }
+        // A server says "OK" also when there was nothing left to replace: between the look before that and the command nobody can know.
+        let side_name = format!("{}: ", side + 1);
+        let last = book.log.iter().rfind(|line| line.starts_with(&side_name));
+        let is_being_replaced =
+            last.is_some_and(|line| line.contains(&format!("UID REPLACE {uid} ")));
+        if let (Some(new), true) = (new, is_being_replaced) {
+            book.record.apart.push(self.id(side, DRAFTS, new));
         }
         book.log
             .push(format!("another device: {act:?} {word} in {old}"));
@@ -540,6 +561,9 @@ impl Inner {
             if book.record.apart.contains(&old) {
                 book.record.apart.push(self.id(side, DRAFTS, new));
             }
+            if is_of_unheard {
+                book.of_unheard.insert(self.id(side, DRAFTS, new));
+            }
             if act == Act::TextAndSent {
                 assert!(post.send_elsewhere(new));
             }
@@ -550,6 +574,9 @@ impl Inner {
             if is_unheard {
                 book.record.excused.push(id);
             } else {
+                if is_of_unheard {
+                    book.strays.push((side, book.record.went.len(), id.clone()));
+                }
                 book.crossed.push((side, book.log.len(), id));
             }
         }
@@ -765,8 +792,19 @@ impl Listener for Ear {
         inner.do_act(self.side, asked, due.act, (false, false));
         let fate = due.fate.unwrap_or(Fate::Goes);
         let mut book = inner.book();
+        if asked.spot == Spot::Copy
+            && let Some(id) = read(&asked.message).internet_id
+        {
+            book.last_copies.insert(self.side, id);
+        }
         if asked.spot == Spot::Copy && fate == Fate::Late {
             book.late_copies.extend(read(&asked.message).internet_id);
+        }
+        if matches!(asked.spot, Spot::Make | Spot::Write)
+            && fate == Fate::Late
+            && let Some(id) = read(&asked.message).internet_id
+        {
+            book.on_their_way.insert(id, Instant::now());
         }
         if asked.spot == Spot::Look && asked.folder.as_deref() == Some(DRAFTS) && fate == Fate::Goes
         {
@@ -782,6 +820,13 @@ impl Listener for Ear {
             };
             let mut book = inner.book();
             inner.look_around(&mut book);
+            if matches!(asked.spot, Spot::Make | Spot::Write)
+                && let Some(id) = read(&asked.message).internet_id
+                && let Some((id, begun)) = book.on_their_way.remove_entry(&id)
+                && begun.elapsed() >= NEARLY_GIVEN_UP
+            {
+                book.late_drafts.insert(id);
+            }
             if asked.spot == Spot::End && !is_told {
                 book.record.unanswered += 1;
             }
@@ -1204,6 +1249,18 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
                 record.excused.push(id.clone());
             }
         }
+        for (side, at, id) in &book.strays {
+            // It is looked for a few times. Then the mail goes from the account it was moved to.
+            let stray = book.record.went.iter().find(|(_, mail)| mail.id == *id);
+            let went_from_another = |(_, stray): &(bool, Mail)| {
+                book.record.went[*at..].iter().any(|(is_ours, mail)| {
+                    *is_ours && usize::from(mail.owner) != side + 1 && mail.subject == stray.subject
+                })
+            };
+            if !record.excused.contains(id) && stray.is_some_and(went_from_another) {
+                record.excused.push(id.clone());
+            }
+        }
         drop(book);
         if let Some(graph) = &self.0.graph {
             let theirs = graph.record();
@@ -1301,6 +1358,20 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
         self.0.time.send_modify(|(_, heals)| *heals += 1);
     }
 
+    fn ended(&self, _is_killed: bool) {
+        let mut book = self.0.book();
+        let book = &mut *book;
+        for (side, id) in &book.last_copies {
+            let side = format!("{}: ", side + 1);
+            let mut last = book.log.iter().rev().filter(|line| line.starts_with(&side));
+            let last = last.find(|line| !line.contains("UID FETCH"));
+            if last.is_some_and(|line| line.contains("APPEND \"Sent\"")) {
+                // Which of two copies is ours was not written down before the end, and nobody can say it afterwards.
+                book.late_copies.insert(id.clone());
+            }
+        }
+    }
+
     fn keeps(&self, how: u8) {
         let late = Duration::from_millis(u64::from(how / 3));
         let keeps = [Keeps::Nothing, Keeps::AtOnce, Keeps::After(late)][usize::from(how % 3)];
@@ -1321,7 +1392,11 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
             let id = mail.internet_id.clone().unwrap_or_default();
             // Another device may leave what it changed the name of ours.
             let is_theirs = !theirs_in(&mail).is_empty();
-            mail.is_deleted || is_theirs || !book.ours.contains(&id) || known.contains(&id.as_str())
+            mail.is_deleted
+                || is_theirs
+                || !book.ours.contains(&id)
+                || book.late_drafts.contains(&id)
+                || known.contains(&id.as_str())
         })
     }
 

@@ -164,6 +164,25 @@ async fn a_key_that_is_here_gains_and_never_loses() {
     assert_eq!(world.all().await.len(), 1);
 }
 
+/// A part that only signs, the first one above all, is named only where it is missing.
+#[tokio::test]
+async fn a_key_file_without_the_part_that_signs_does_not_take_its_place() {
+    let world = World::new().await;
+    let whole = Made::pgp(1);
+    let key = here(&world.bring(std::slice::from_ref(&whole)).await)[0];
+    let before = world.stored(key).await.0;
+    // One more part that opens mail, renewed since; and the one that signs is kept elsewhere.
+    let less = Made {
+        parts: vec![1, 2, 3],
+        missing: vec![9],
+        said: whole.said + DAY,
+        ..whole
+    };
+    let came = world.bring(&[less]).await;
+    assert!(matches!(came.keys[..], [Came::Before(same)] if same == key));
+    assert_eq!(world.stored(key).await.0, before);
+}
+
 #[tokio::test]
 async fn a_key_whose_passphrase_is_lost_is_brought_back_by_the_same_file() {
     let world = World::new().await;

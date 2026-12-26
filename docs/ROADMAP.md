@@ -19,7 +19,7 @@ and this file says so. Windows and macOS follow from the same code (phase 4, 202
 | M7 | **Daily use** · built; waits for the live run | `mailto:` handling, automatic replies (out of office), settings, light and dark, keyboard shortcuts for everything |
 | R1 | **First release** · packages being prepared | only when the product is complete and the owner says so: the packages of phase 4 on GitHub's release page, user guide in `docs/GUIDE.md`, linked from the README |
 
-### Where phase 1 stands (2026-12-23)
+### Where phase 1 stands (2026-12-26)
 
 Only M0 is done. **Nothing has run against real Microsoft accounts**: everything that talks to Microsoft is
 tested against fakes built from Microsoft's documentation. The live tests are written and wait for the test
@@ -40,8 +40,8 @@ For all of them: the whole app in one green CI run.
 
 ## Phase 2: every other account, calendar and contacts
 
-**Written, not done (2026-12-25).** The code and its tests are there for points 1 to 5, apart from the two exceptions below. The parts
-written last have not been built and tested together yet, and nothing has run against a real account of any provider. The live tests are
+**Written and tested here, not done (2026-12-26).** The code and its tests are there for points 1 to 5, apart from the two exceptions below, and
+everything is built and tested together on Linux. Nothing has run against a real account of any provider. The live tests are
 written for Microsoft and Google (`crates/graph`, `crates/google`, `crates/gmail`). For IMAP, CalDAV and CardDAV there are tests against real
 server programs on this computer (Dovecot, Radicale, Cyrus, Nextcloud), started by scripts beside them; live tests against Yahoo, iCloud
 and Fastmail are not written.
@@ -72,9 +72,8 @@ together, right after phase 1, on one common base. Live tests come at the very e
 
 Part of the first release too (the owner, 2026-12-23), built beside phase 2 as places are free.
 
-**Written, not done (2026-12-25).** All three are written with their screens and tests, but the parts written last have not been built and tested
-together yet. Missing: finding encrypted mail by its text (`docs/DESIGN.md` §3.41), the independent security review, and a run against real
-accounts.
+**Written and tested here, not done (2026-12-26).** All three are written with their screens and tests, and built and tested together on Linux.
+Missing: the end of the independent security review, and a run against real accounts.
 
 - **S/MIME and OpenPGP:** reading, writing, signing and checking signatures, with proven libraries and no
   cryptography of our own; an independent security review of its own.

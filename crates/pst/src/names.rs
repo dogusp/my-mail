@@ -67,7 +67,10 @@ impl Names {
     /// The number of the property called `name` in `group`; `None` when the file has none.
     pub(crate) fn text(&self, group: &[u8; 16], name: &str) -> Option<u16> {
         self.find(group, |is_text, at| {
+            // Half a million entries can point at the same megabytes: only what is as long as the name is read.
             is_text
+                && u32_at(&self.strings, at as usize)
+                    .is_some_and(|length| length as usize / 2 == name.encode_utf16().count())
                 && string_at(&self.strings, at as usize)
                     .is_some_and(|own| own.eq_ignore_ascii_case(name))
         })
@@ -133,6 +136,7 @@ mod tests {
             strings: strings.to_vec(),
         };
         let find = |group, name| names.text(group, name);
+        assert_eq!(find(&INTERNET_HEADERS, "bb"), None);
         assert_eq!(find(&INTERNET_HEADERS, "B"), Some(0x8004));
         assert_eq!(find(&INTERNET_HEADERS, "a"), Some(0x8002));
         assert_eq!(find(&[1; 16], "b"), Some(0x8000));

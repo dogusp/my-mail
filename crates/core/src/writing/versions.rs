@@ -557,7 +557,11 @@ impl Courier {
                     tracing::info!("a version of a draft never arrived");
                     self.store.forget_draft_copy(copy.id).await?;
                 }
-                OwnLook::Nothing | OwnLook::Unsure => may_come = true,
+                OwnLook::Unsure => {
+                    self.has_our_name(copy).await?;
+                    may_come = true;
+                }
+                OwnLook::Nothing => may_come = true,
             }
         }
         if may_come {
@@ -565,6 +569,17 @@ impl Courier {
         } else {
             Ok(())
         }
+    }
+
+    /// Something at the server has the name of a version nobody answered for, and isn't that one: so ours arrived, and another device made
+    /// something else of it. It is written down, for it may send that, and then nothing is there any more. A server that couldn't describe what it
+    /// found counts too: then the user is asked once too often, and nothing goes twice.
+    async fn has_our_name(&self, copy: &DraftCopy) -> Result<(), Trouble> {
+        if !was_taken(copy) {
+            let noted = self.store.set_draft_copy_remote(copy.id, TAKEN.to_owned());
+            noted.await?;
+        }
+        Ok(())
     }
 
     /// Removes the versions another one took the place of. One that stays is tried again another time: the draft is saved.
@@ -1112,7 +1127,12 @@ impl Courier {
                             continue;
                         }
                         OwnLook::Nothing if is_last || self.is_over(copy) => None,
-                        OwnLook::Nothing | OwnLook::Unsure => {
+                        OwnLook::Unsure => {
+                            self.has_our_name(copy).await?;
+                            is_left = true;
+                            continue;
+                        }
+                        OwnLook::Nothing => {
                             is_left = true;
                             continue;
                         }

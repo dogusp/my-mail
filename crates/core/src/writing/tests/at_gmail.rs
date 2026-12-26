@@ -146,11 +146,13 @@ async fn it_goes_once_and_every_step_is_written_down_before_it() {
         (mail.to.len(), mail.bcc),
         (1, vec!["di@example.com".to_owned()])
     );
-    // And it keeps the copy itself.
-    let gmail = hand.google.gmail(1);
-    assert_eq!(gmail.messages().len(), 1);
-    assert_eq!(hand.google.asked("messages/"), 0);
+    // And it keeps the copy itself. That is read once: this Gmail gives it a `Message-ID` of its own.
+    let copy = "GET /gmail/v1/users/me/messages/";
+    let looked = async || hand.google.asked(copy) > 0;
+    hand.bench.until("what went is looked at", looked).await;
     hand.bench.stop().await;
+    assert_eq!(hand.google.asked(copy), 1, "{:#?}", hand.google.log());
+    assert_eq!(hand.google.gmail(1).messages().len(), 1);
 }
 
 #[tokio::test]
@@ -310,6 +312,24 @@ async fn a_draft_changed_elsewhere_stays_and_the_mail_goes_in_another() {
     }
 }
 
+/// Another device writes into the draft between the last look at it and the sending: it goes with that, and the user hears it.
+#[tokio::test]
+async fn what_slips_in_right_before_it_goes_is_told() {
+    for keeps in [true, false] {
+        let mut hand = Hand::unsaved().await;
+        hand.google.gmail(1).keep_message_ids(keeps);
+        hand.google
+            .act_around(Moment::Send, false, Act::Text, "theirs-0".to_owned());
+        let draft = hand.sends(WORDS).await;
+        let is_told = |notice: &Notice| matches!(notice, Notice::SentChanged { draft: of, subject } if *of == draft && subject == "Lunch");
+        hand.bench.notice(is_told).await;
+        let went = hand.google.went();
+        assert_eq!(went.len(), 1);
+        assert!(went[0].1.html.contains("theirs-0"));
+        hand.bench.stop().await;
+    }
+}
+
 /// When Gmail shows that it was sent from there, the user hears it; nothing of ours goes besides.
 #[tokio::test]
 async fn a_draft_sent_from_another_device_is_the_mail() {
@@ -365,7 +385,8 @@ async fn a_draft_changed_or_gone_after_an_attempt_without_an_answer_is_a_questio
     for (act, left) in [(Act::Text, 1), (Act::Deleted, 0)] {
         let mut hand = Hand::with(|config| {
             config.look_pauses = [Duration::ZERO; 3];
-            config.pauses = [Duration::from_millis(400); 4];
+            // Long enough to be seen on a slow computer.
+            config.pauses = [Duration::from_millis(1500); 4];
         })
         .await;
         hand.google.fail(Moment::Send, Wrong::NotDone);
@@ -397,7 +418,8 @@ async fn that_it_may_arrive_twice_is_agreed_to_for_one_sending() {
     for (act, left) in [(Act::Text, 1), (Act::Deleted, 0)] {
         let mut hand = Hand::with(|config| {
             config.look_pauses = [Duration::ZERO; 3];
-            config.pauses = [Duration::from_millis(400); 4];
+            // Long enough to be seen on a slow computer.
+            config.pauses = [Duration::from_millis(1500); 4];
         })
         .await;
         let is_later = |state: &OutboxState| matches!(state, OutboxState::Later { .. });
@@ -431,7 +453,8 @@ async fn a_draft_that_goes_while_the_mail_waits_is_not_made_again() {
     for act in [Act::Sent, Act::Deleted] {
         let mut hand = Hand::with(|config| {
             config.look_pauses = [Duration::ZERO; 3];
-            config.pauses = [Duration::from_millis(400); 4];
+            // Long enough to be seen on a slow computer.
+            config.pauses = [Duration::from_millis(1500); 4];
         })
         .await;
         // The client asks a second time by itself.

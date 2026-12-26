@@ -1,5 +1,8 @@
 #include "my-mail/shims/engine_policy.h"
 
+#include <cxx-qt-lib/qguiapplication.h>
+#include <cxx-qt-lib/core/qvector/qvector_QByteArray.h>
+
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
 #include <QtCore/QLibraryInfo>
@@ -103,6 +106,12 @@ RefusingInterceptor refusingInterceptor;
 } // namespace
 
 namespace mymail {
+
+std::unique_ptr<QGuiApplication> newApplication(const QByteArray& program)
+{
+    // As cxx-qt-lib makes it, which keeps the words for as long as Qt needs them.
+    return rust::cxxqtlib1::qguiapplicationNew(QVector<QByteArray>{program});
+}
 
 QStringList allowedImportPaths()
 {

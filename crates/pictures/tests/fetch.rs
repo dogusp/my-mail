@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use my_mail_pictures::{
     FetchError, Fetcher, Format, MAX_PICTURE_BYTES, PictureLoader, PictureProblem,
@@ -63,7 +63,14 @@ impl Server {
                     }
                     let request = String::from_utf8(request).unwrap();
                     let path = request.split(' ').nth(1).unwrap().to_owned();
-                    kept.lock().unwrap().push(request);
+                    let is_first = {
+                        let mut kept = kept.lock().unwrap();
+                        kept.push(request);
+                        kept.len() == 1
+                    };
+                    if path == "/hangs-up" || path == "/hangs-up-once" && is_first {
+                        return;
+                    }
                     if path == "/never" {
                         std::future::pending::<()>().await;
                     }
@@ -245,6 +252,20 @@ async fn a_server_that_never_answers_is_given_up() {
     assert_eq!(waiting.await.unwrap(), Err(FetchError::Timeout));
 }
 
+/// A server closes a connection it kept open whenever it likes, also just when it is asked again.
+#[tokio::test]
+async fn a_server_that_hangs_up_is_asked_once_more() {
+    for (path, expected) in [
+        ("hangs-up-once", Err(FetchError::Status(404))),
+        ("hangs-up", Err(FetchError::Unreachable)),
+    ] {
+        let server = Server::start(answer).await;
+        let url = format!("https://a.example.com/{path}");
+        let result = server.fetcher().fetch(&url).await.map(|_| ());
+        assert_eq!((result, server.requests().len()), (expected, 2), "{path}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_loader_answers_on_its_own_thread_until_it_is_told_not_to() {
     let server = Server::start(answer).await;
@@ -269,7 +290,10 @@ async fn the_loader_answers_on_its_own_thread_until_it_is_told_not_to() {
     drop(first);
 
     let cancelled = load("never");
+    let end = Instant::now() + wait;
     while server.requests().len() < 2 {
+        let told = results.try_recv();
+        assert!(told.is_err() && Instant::now() < end, "{told:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
     drop(cancelled);

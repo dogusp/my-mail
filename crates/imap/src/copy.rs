@@ -17,7 +17,7 @@ use crate::uids::{Uid, UidSet, UidValidity};
 /// How many are copied before their copies are looked for.
 const AT_ONCE: u64 = 500;
 /// The most that may have come into the target meanwhile. With more nobody looks through them.
-const MOST_ARRIVALS: u64 = 5_000;
+pub(crate) const MOST_ARRIVALS: u64 = 5_000;
 
 /// Whether one of the two can be a copy of the other: the headers a list shows, `Message-ID` among them, and the size.
 fn are_alike(one: &MessageRecord, other: &MessageRecord) -> bool {
@@ -198,7 +198,7 @@ impl Connection {
             name: &open.name,
             validity: open.validity,
         };
-        let last = self.newest_uids(folder, 1).await?.iter().max();
+        let last = self.newest_uids(folder, 1).await?.last();
         Uid::new(last.map_or(1, |last| last.get().saturating_add(1))).ok_or(ImapError::Incomplete)
     }
 

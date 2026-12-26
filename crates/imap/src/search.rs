@@ -5,6 +5,7 @@ use my_mail_model::Day;
 use crate::capability::Feature;
 use crate::command::Command;
 use crate::connection::{Connection, FolderRef, Incoming, keep_nothing};
+use crate::copy::MOST_ARRIVALS;
 use crate::error::ImapError;
 use crate::gmail::GmailLabel;
 use crate::response::{Keyword, Untagged, write_day};
@@ -330,7 +331,8 @@ impl Connection {
             && self.open.as_ref().is_some_and(|open| open.exists > 0)
         {
             let (listing, _) = self.uids_from(since).await?;
-            if !(listing.said && listing.whole) {
+            // So many can't have come since; a server that says so would have us ask for each of them.
+            if !(listing.said && listing.whole) || listing.uids.len() > MOST_ARRIVALS {
                 return Err(ImapError::Incomplete);
             }
             must_be_read = listing.uids;

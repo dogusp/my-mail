@@ -61,9 +61,10 @@ impl Parameter {
     /// Its values, without quotes and with the letters of RFC 6868 (`^n`, `^'`, `^^`) read.
     pub fn values(&self) -> impl Iterator<Item = String> + '_ {
         let mut rest = self.raw.as_deref();
+        let mut closes = true;
         std::iter::from_fn(move || {
             let text = rest?;
-            let (value, after) = next_value(text);
+            let (value, after) = next_value(text, &mut closes);
             rest = after;
             Some(uncaret(value))
         })
@@ -79,9 +80,10 @@ impl Parameter {
     }
 }
 
-/// The first of several values, and what comes after its comma.
-fn next_value(text: &str) -> (&str, Option<&str>) {
-    if let Some(inside) = text.strip_prefix('"') {
+/// The first of several values, and what comes after its comma. `closes` says whether a quote may still close a value: once none does,
+/// none after it will, and nobody looks again.
+fn next_value<'a>(text: &'a str, closes: &mut bool) -> (&'a str, Option<&'a str>) {
+    if *closes && let Some(inside) = text.strip_prefix('"') {
         // The quote that closes has a comma or nothing after it; others belong to the value.
         let mut from = 0;
         while let Some(at) = inside[from..].find('"') {
@@ -94,6 +96,7 @@ fn next_value(text: &str) -> (&str, Option<&str>) {
             }
             from += at + 1;
         }
+        *closes = false;
     }
     match text.split_once(',') {
         Some((value, after)) => (value, Some(after)),

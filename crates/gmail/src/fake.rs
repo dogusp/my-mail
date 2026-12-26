@@ -176,6 +176,8 @@ struct State {
     vacation: Value,
     filters: Vec<Value>,
     attachments: HashMap<String, (String, String)>,
+    /// What an upload that came too late laid into a draft.
+    late: Vec<String>,
     sessions: HashMap<String, Session>,
     codes: HashMap<String, Grant>,
     access: HashMap<String, String>,
@@ -269,6 +271,7 @@ impl FakeGmail {
             vacation: json!({"enableAutoReply": false}),
             filters: Vec::new(),
             attachments: HashMap::new(),
+            late: Vec::new(),
             sessions: HashMap::new(),
             codes: HashMap::new(),
             access: HashMap::new(),
@@ -573,6 +576,11 @@ impl FakeGmail {
             .map(|(id, message)| (DraftId::new(id).unwrap(), MessageId::new(message).unwrap()))
             .collect()
     }
+
+    /// Whether this message of a draft came of a request that was [late](Fault::Late).
+    pub fn came_late(&self, id: &MessageId) -> bool {
+        self.state().late.iter().any(|late| late == id.as_str())
+    }
 }
 
 /// `GET` at the listener of a sign-in, as the browser does it after Google's redirect.
@@ -762,7 +770,13 @@ async fn done(
             let state = Arc::clone(state);
             tokio::spawn(async move {
                 tokio::time::sleep(wait).await;
-                let _ = lock(&state).handle(&ask);
+                let mut state = lock(&state);
+                let before = state.drafts.clone();
+                let _ = state.handle(&ask);
+                let drafts = state.drafts.iter();
+                let late = drafts.filter(|(id, message)| before.get(*id) != Some(*message));
+                let late: Vec<_> = late.map(|(_, message)| message.clone()).collect();
+                state.late.extend(late);
             });
             return Err(lost());
         }

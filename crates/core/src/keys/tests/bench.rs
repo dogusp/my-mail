@@ -555,6 +555,10 @@ impl Workshop for FakeWorkshop {
         Ok([b"a file with ", public].concat())
     }
 
+    async fn cleaned(&self, _: KeyKind, public: &[u8]) -> Result<Vec<u8>, Fault> {
+        Ok(public.to_vec())
+    }
+
     fn merged(&self, _: KeyKind, here: &[u8], found: &[u8]) -> Result<Vec<u8>, Fault> {
         Ok(if here == found {
             here.to_vec()

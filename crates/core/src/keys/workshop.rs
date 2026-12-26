@@ -372,6 +372,13 @@ pub(crate) trait Workshop: Send + Sync + 'static {
     /// A public key as other programs read it from a file.
     fn public_file(&self, kind: KeyKind, public: &[u8]) -> Result<Vec<u8>, Fault>;
 
+    /// A public key without the signatures on it that say nothing of it: anybody can add those, and with too many nothing new fits.
+    fn cleaned(
+        &self,
+        kind: KeyKind,
+        public: &[u8],
+    ) -> impl Future<Output = Result<Vec<u8>, Fault>> + Send;
+
     /// What was here of a key and what was found of it, as one.
     fn merged(&self, kind: KeyKind, here: &[u8], found: &[u8]) -> Result<Vec<u8>, Fault>;
 

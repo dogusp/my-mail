@@ -269,6 +269,21 @@ TestCase {
         verify(find(h.bars, "keyringBar").visible, "as with a locked keyring")
     }
 
+    // Wanted again while it fades away.
+    function test_the_card_that_is_wanted_again_while_it_fades_away() {
+        const h = make()
+        h.notices.warnsOfQuestion = true
+        tryVerify(() => h.keychain.opened)
+        h.notices.warnsOfQuestion = false
+        tryVerify(() => h.keychain.keeper.leaving)
+        h.notices.warnsOfQuestion = true
+        // Longer than the fade.
+        wait(2 * Theme.fadeNormal + 50)
+        verify(h.keychain.opened && !h.keychain.keeper.leaving)
+        verify(find(h.keychain.contentItem, "keychainContinue").activeFocus)
+        compare(h.notices.calls, [])
+    }
+
     function test_the_card_waits_for_its_window() {
         const h = make()
         h.keychain.canShow = false

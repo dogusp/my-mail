@@ -367,7 +367,9 @@ impl<M: Mailbox> Calendars<M> {
             log(&error, "what is remembered of a meeting could not be read");
             None
         })?;
-        let delegates: Vec<Delegate> = serde_json::from_str(&kept.delegates).unwrap_or_default();
+        let delegates = kept.is_checked.then_some(kept.delegates);
+        let delegates = delegates.and_then(|kept| serde_json::from_str(&kept).ok());
+        let delegates: Vec<Delegate> = delegates.unwrap_or_default();
         Some(Remembered {
             series: kept.series,
             delegates: delegates.iter().map(Delegate::read).collect(),

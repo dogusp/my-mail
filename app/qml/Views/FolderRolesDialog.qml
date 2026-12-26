@@ -19,7 +19,8 @@ Dialog {
     onClosed: if (dialog.roles.shown) dialog.roles.close()
 
     function follow() {
-        if (dialog.roles.shown && !dialog.visible)
+        // One that comes while the last fades away opens it again.
+        if (dialog.roles.shown && (!dialog.visible || dialog.keeper.leaving))
             dialog.openFromKeyboard()
         else if (!dialog.roles.shown && dialog.visible)
             dialog.close()

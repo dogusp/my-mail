@@ -156,6 +156,10 @@ impl KeyFile {
                 (why, ..) => refused(why),
             };
             for bag in bags(&list).map_err(damaged)? {
+                // To look whether the numbers of a key fit takes a while. A renewed certificate has the same key, and a file has few.
+                if keys.len() + left_out.len() == KEYS && !matches!(bag, Bag::Certificate(_)) {
+                    return Err(Error::TooLarge);
+                }
                 let key = match bag {
                     Bag::Certificate(der) => {
                         // One that no message could name as its reader is nobody's.

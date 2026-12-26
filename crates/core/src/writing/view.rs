@@ -1687,6 +1687,14 @@ pub enum Notice {
         /// When it was changed there.
         changed_at: Option<Timestamp>,
     },
+    /// Another device changed or sent an earlier version of a mail, nobody can say which, and the mail itself is out by now, may be, or was
+    /// thrown away. That version may still be in Drafts.
+    EarlierGone {
+        /// The mail.
+        draft: DraftId,
+        /// Its subject.
+        subject: String,
+    },
     /// The other version could not be deleted; both are still there.
     OtherNotDeleted {
         /// The draft.
@@ -1770,6 +1778,7 @@ impl fmt::Debug for Notice {
             Self::ChangedElsewhere { draft, .. } => write!(f, "ChangedElsewhere({draft})"),
             Self::OtherKept { draft, .. } => write!(f, "OtherKept({draft})"),
             Self::CopyKept { was_sent, .. } => write!(f, "CopyKept(was_sent: {was_sent})"),
+            Self::EarlierGone { draft, .. } => write!(f, "EarlierGone({draft})"),
             Self::OtherNotDeleted { draft, .. } => write!(f, "OtherNotDeleted({draft})"),
             Self::HeldBack { draft, .. } => write!(f, "HeldBack({draft})"),
         }

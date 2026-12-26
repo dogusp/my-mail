@@ -23,6 +23,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -36,6 +38,10 @@ KNOWN = {}
 
 SYSTEMS = ["windows-2025", "macos-26", "macos-15-intel"]
 PARTS = ["crates", "app", "helper", "installer", "packages"]
+# So long without a word from the tests, and one of them hangs. The slowest say within a minute that they are slow, and end within ten.
+SILENCE = 20 * 60
+# Microsoft's debugger, where the machine has it.
+DEBUGGER = Path("C:/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe")
 # Only when it is asked for by name.
 QUESTIONS = ["random"]
 
@@ -59,8 +65,9 @@ class Part:
         self.log.write(line + "\n")
         self.log.flush()
 
-    def run(self, command, env=None, catch=False):
-        """Runs a command and copies what it says. With `catch` its standard output is given back instead."""
+    def run(self, command, env=None, catch=False, silence=None):
+        """Runs a command and copies what it says. With `catch` its standard output is given back instead. When it says nothing for
+        `silence` seconds, where the programs it started stand is written down, and they are ended."""
         self.say("$ " + " ".join(map(str, command)))
         caught = OUT / f"{self.name}.out"
         with open(caught, "w+b") as output:
@@ -72,13 +79,30 @@ class Part:
                 stdout=output if catch else subprocess.PIPE,
                 stderr=subprocess.PIPE if catch else subprocess.STDOUT,
             )
+            self.heard = time.monotonic()
+            over = threading.Event()
+            if silence:
+                threading.Thread(target=self.watch, args=(silence, over), daemon=True).start()
             for line in process.stderr if catch else process.stdout:
+                self.heard = time.monotonic()
                 self.say(line.decode("utf-8", "replace").rstrip())
             code = process.wait()
+            over.set()
             output.seek(0)
             text = output.read().decode("utf-8", "replace")
         caught.unlink()
         return code, text
+
+    def watch(self, silence, over):
+        while not over.wait(5):
+            if time.monotonic() - self.heard < silence:
+                continue
+            for number, program in programs():
+                self.say(f"HANGS: {program} said nothing for {silence} seconds; it stands here:")
+                self.say(stacks(number))
+                stop = ["taskkill", "/F", "/PID", number] if sys.platform == "win32" else ["kill", "-9", number]
+                subprocess.run(stop, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.heard = time.monotonic()
 
     def end(self, good, notes=(), result=None):
         self.save(result or ("passed" if good else "failed"), list(notes))
@@ -86,6 +110,35 @@ class Part:
             self.say(note)
         self.log.close()
         return 0 if good else 1
+
+
+def programs():
+    """The programs built here that are running: their numbers and paths."""
+    if sys.platform == "win32":
+        ask = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" }'
+        command = ["powershell", "-NoProfile", "-Command", ask]
+    else:
+        command = ["ps", "-axo", "pid=,command="]
+    said = subprocess.run(command, stdout=subprocess.PIPE, text=True, errors="replace").stdout
+    every = (line.strip().partition(" ") for line in said.splitlines())
+    ours = os.path.normcase(str(ROOT / "target" / "debug"))
+    return [(number, path) for number, _, path in every if os.path.normcase(path).startswith(ours)]
+
+
+def stacks(number):
+    """Where each thread of a program stands."""
+    if sys.platform == "win32":
+        command = [str(DEBUGGER), "-p", number, "-pv", "-lines", "-c", "~*kn 60; qd"]
+    elif sys.platform == "darwin":
+        command = ["sample", number, "3"]
+    else:
+        command = ["gdb", "-p", number, "-batch", "-ex", "thread apply all backtrace"]
+    try:
+        return subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=300
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"nobody can say: {error}"
 
 
 def options(arguments, *names):
@@ -162,7 +215,7 @@ def crates(name, *arguments):
         ran = "built, tests run"
         for some_packages, targets in runs:
             start = part.log.tell()
-            code, _ = part.run(cargo("test", "--locked", "--no-fail-fast", chosen=some_packages) + targets + chosen_tests)
+            code, _ = part.run(cargo("test", "--locked", "--no-fail-fast", chosen=some_packages) + targets + chosen_tests, silence=SILENCE)
             if code:
                 with open(OUT / f"{name}.log", encoding="utf-8") as log:
                     log.seek(start)

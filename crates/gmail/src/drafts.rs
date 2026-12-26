@@ -138,6 +138,7 @@ impl<T: AccessTokens> GmailClient<T> {
             limit: MAX_DRAFT_BYTES,
             repeat: Repeat::Never,
             units: 10,
+            last_seen: None,
             progress,
         };
         self.upload(&upload, Content::Here(message.into()), Draft::parse)
@@ -146,7 +147,8 @@ impl<T: AccessTokens> GmailClient<T> {
 
     /// Replaces the message of a draft, when it still is the one last seen: another computer or the
     /// web page may have changed it. Gmail has no condition for this, so the draft is looked at
-    /// right before. Thirty-five quota units.
+    /// right before, and again before the last piece when the message takes several or one has to be sent again.
+    /// Thirty-five quota units, and twenty for each further look.
     ///
     /// # Errors
     ///
@@ -181,6 +183,7 @@ impl<T: AccessTokens> GmailClient<T> {
             limit: MAX_DRAFT_BYTES,
             repeat: Repeat::Harmless,
             units: 15,
+            last_seen: Some(last_seen),
             progress,
         };
         self.upload(&upload, Content::Here(message.into()), Draft::parse)
@@ -188,25 +191,44 @@ impl<T: AccessTokens> GmailClient<T> {
     }
 
     /// Deletes a draft for good, when it still is the one last seen; not into the bin. The draft is looked at right
-    /// before, as in [`GmailClient::update_draft`]. Thirty quota units. Whether this deleted it: `false` when it was gone by then,
+    /// before each request, also before one that is sent again. Thirty quota units. Whether this deleted it: `false` when it was gone by then,
     /// because of somebody else or of an earlier request that had no answer.
     ///
     /// # Errors
     ///
     /// Any [`GmailError`] but "not found"; [`GmailError::DraftChanged`] when it holds another message, and stays.
     pub async fn delete_draft(&self, last_seen: &Draft) -> Result<bool, GmailError> {
-        let look = self.look(&last_seen.id).and_reserve(10);
-        let now = match self.json(&look).await {
-            Err(error) if error.is_not_found() => return Ok(false),
-            now => now?.read(Draft::parse)?,
-        };
-        if now.message_id != last_seen.message_id {
-            return Err(GmailError::DraftChanged);
+        let mut retry = 0;
+        loop {
+            let look = self.look(&last_seen.id).and_reserve(10);
+            let now = match self.json(&look).await {
+                Err(error) if error.is_not_found() => return Ok(false),
+                now => now?.read(Draft::parse)?,
+            };
+            if now.message_id != last_seen.message_id {
+                return Err(GmailError::DraftChanged);
+            }
+            let call = Call::delete(self.me(["drafts", last_seen.id.as_str()]), 0).once();
+            match self.done(&call).await {
+                Ok(()) => return Ok(true),
+                Err(error) if error.is_not_found() => return Ok(false),
+                // Another device can write into it during the pause.
+                Err(
+                    error @ (GmailError::Throttled { .. } | GmailError::ServiceUnavailable { .. }),
+                ) => self.wait(error, retry).await?,
+                Err(error) => return Err(error),
+            }
+            retry += 1;
         }
-        let call = Call::delete(self.me(["drafts", last_seen.id.as_str()]), 0);
-        match self.done(&call).await {
-            Err(error) if error.is_not_found() => Ok(false),
-            done => done.map(|()| true),
+    }
+
+    /// Whether a draft is there and still the one last seen.
+    pub(crate) async fn is_still(&self, last_seen: &Draft) -> Result<(), GmailError> {
+        let now = self.json(&self.look(&last_seen.id)).await?;
+        if now.read(Draft::parse)?.message_id == last_seen.message_id {
+            Ok(())
+        } else {
+            Err(GmailError::DraftChanged)
         }
     }
 
@@ -518,6 +540,7 @@ impl<T: AccessTokens> GmailClient<T> {
             limit: crate::uploads::MAX_INSERT_BYTES,
             repeat: Repeat::Never,
             units: 25,
+            last_seen: None,
             progress,
         };
         self.upload(&upload, message, Message::parse).await

@@ -578,6 +578,9 @@ async fn upkeep<V: Vault, W: Workshop>(keys: Keys<V, W>, news: Arc<News>, events
     let mut told = None;
     loop {
         let next = Instant::now() + DAILY;
+        if let Err(error) = keys.forget_unseen().await {
+            tracing::warn!(%error, "keys that nobody saw for a year are still here");
+        }
         let (mut pause, mut has_renewed) = (first_pause, false);
         loop {
             let left = settled(&keys).await;

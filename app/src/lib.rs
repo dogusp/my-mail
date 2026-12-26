@@ -30,7 +30,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQuickStyle, QString, QUrl};
+use cxx_qt_lib::{QByteArray, QGuiApplication, QQmlApplicationEngine, QQuickStyle, QString, QUrl};
 use my_mail_core::{AccountsConfig, AppConfig, Core, CoreConfig, CoreError};
 
 use crate::bridge::crash::ffi as crash;
@@ -69,6 +69,18 @@ pub const GC_STEP: &str = "0";
 /// The environment variable Qt reads [`GC_STEP`] from.
 pub const GC_STEP_VAR: &str = "QV4_GC_TIMELIMIT";
 
+/// The variables that have Qt load libraries, or start its engine's program, from another place than its own. Whoever starts my-mail could
+/// have code of theirs run in it, or show messages outside the sandbox; a desktop that sets them for its own Qt would only break ours.
+/// `main` takes them away before anything else runs.
+pub const LIBRARY_VARIABLES: [&str; 6] = [
+    "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+    "QT_QPA_GENERIC_PLUGINS",
+    "QTWEBENGINEPROCESS_PATH",
+    "QTWEBENGINE_RESOURCES_PATH",
+    "QTWEBENGINE_LOCALES_PATH",
+];
+
 /// What the application changed in its own environment at launch, with the user's values, so
 /// that a process it starts can be given the user's environment back (ARCHITECTURE.md §7).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,6 +91,8 @@ pub struct LaunchEnvironment {
     pub gc_step: Option<OsString>,
     /// The user's values of [`WEB_ENGINE_VARIABLES`], in its order.
     pub web_engine: [Option<OsString>; WEB_ENGINE_VARIABLES.len()],
+    /// The user's values of [`LIBRARY_VARIABLES`], in its order.
+    pub libraries: [Option<OsString>; LIBRARY_VARIABLES.len()],
 }
 
 impl LaunchEnvironment {
@@ -89,6 +103,7 @@ impl LaunchEnvironment {
             platform_theme: std::env::var_os(PLATFORM_THEME_VAR),
             gc_step: std::env::var_os(GC_STEP_VAR),
             web_engine: WEB_ENGINE_VARIABLES.map(std::env::var_os),
+            libraries: LIBRARY_VARIABLES.map(std::env::var_os),
         }
     }
 
@@ -97,6 +112,7 @@ impl LaunchEnvironment {
         let theirs = WEB_ENGINE_VARIABLES
             .into_iter()
             .zip(&self.web_engine)
+            .chain(LIBRARY_VARIABLES.into_iter().zip(&self.libraries))
             .chain([
                 (PLATFORM_THEME_VAR, &self.platform_theme),
                 (GC_STEP_VAR, &self.gc_step),
@@ -460,7 +476,9 @@ fn run_qt(ready: impl FnOnce()) -> Result<(), RunError> {
 
     // Before the application object, which Qt wants told.
     mail_engine::prepare_mail_engine();
-    let mut app = QGuiApplication::new();
+    let program = std::env::args_os().next().unwrap_or_default();
+    let program = QByteArray::from(program.to_string_lossy().as_bytes());
+    let mut app = engine_policy::new_application(&program);
     let mut engine = QQmlApplicationEngine::new();
     let (Some(mut app_ref), Some(mut engine_ref)) = (app.as_mut(), engine.as_mut()) else {
         return Err(RunError::QtApplication);
@@ -817,6 +835,19 @@ mod tests {
         for (index, name) in super::WEB_ENGINE_VARIABLES.into_iter().enumerate() {
             let value = command.get_envs().find(|(set, _)| *set == name);
             let theirs = (index == 0).then(|| OsStr::new("--theirs"));
+            assert_eq!(value, Some((OsStr::new(name), theirs)));
+        }
+    }
+
+    #[test]
+    fn a_child_loads_its_libraries_from_where_the_user_says() {
+        let mut launch = LaunchEnvironment::default();
+        launch.libraries[0] = Some(OsString::from("/their/plugins"));
+        let mut command = Command::new("true");
+        launch.restore_for(&mut command);
+        for (index, name) in super::LIBRARY_VARIABLES.into_iter().enumerate() {
+            let value = command.get_envs().find(|(set, _)| *set == name);
+            let theirs = (index == 0).then(|| OsStr::new("/their/plugins"));
             assert_eq!(value, Some((OsStr::new(name), theirs)));
         }
     }

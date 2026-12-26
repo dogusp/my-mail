@@ -19,7 +19,7 @@ use super::backup;
 use super::choose::{Candidate, Person, Standing};
 use super::locksmith::{self, For, seconds};
 use super::own::{Keys, NotDone};
-use super::people::{TRIES, whose};
+use super::people::{TRIES, whose, with_what_came};
 use super::view::{
     CompanyRow, KeyStanding, KeyTrouble, KeysDone, KeysTask, OfferedCompany, PeoplePage, PersonKey,
     PersonRow, PersonState,
@@ -418,8 +418,10 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
             let here = self.store.peer_key(key.key.clone()).await?;
             let bench = self.smith.bench(For::Eyes).await;
             let public = match &here {
-                Some(here) => bench.merged(key.key.kind(), &here.public, &key.public)?,
-                None => key.public.clone(),
+                Some(here) => {
+                    with_what_came(&*bench, key.key.kind(), &here.public, &key.public).await?
+                }
+                None => bench.cleaned(key.key.kind(), &key.public).await?,
             };
             drop(bench);
             let new = NewPeerKey {
@@ -654,6 +656,7 @@ impl Here {
         PersonKey {
             key: mark.key.clone(),
             groups: groups_of(&mark.key),
+            was_asked_for: was_asked_for(record.source),
             first_seen: record.first_seen,
             last_seen: record.last_seen,
             standing,
@@ -671,6 +674,14 @@ pub(crate) fn groups_of(key: &KeyRef) -> String {
     })
 }
 
+/// Whether the user went for a key himself.
+const fn was_asked_for(source: KeySource) -> bool {
+    match source {
+        KeySource::Domain | KeySource::PublicList | KeySource::File | KeySource::Own => true,
+        KeySource::Mail | KeySource::MailOfAnother | KeySource::Unknown => false,
+    }
+}
+
 fn candidate(one: &PersonKey) -> Candidate {
     Candidate {
         key: one.key.clone(),
@@ -681,6 +692,7 @@ fn candidate(one: &PersonKey) -> Candidate {
             KeyStanding::Seen | KeyStanding::NotYet => Standing::Seen,
         },
         is_usable: one.is_read && one.over.is_none(),
+        was_asked_for: one.was_asked_for,
         first_seen: one.first_seen.unix_millis(),
     }
 }

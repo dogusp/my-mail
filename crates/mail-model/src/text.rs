@@ -49,10 +49,16 @@ pub const fn is_default_ignorable(character: char) -> bool {
     )
 }
 
+/// Whether nothing is seen where `character` stands, though it takes room: white space, and the Braille pattern without dots, which
+/// Unicode counts among the signs.
+pub(crate) const fn is_blank(character: char) -> bool {
+    character.is_whitespace() || character == '\u{2800}'
+}
+
 /// Makes untrusted `text` safe to show on one line, at most `max_chars` characters long.
 ///
 /// Invisible characters ([`is_default_ignorable`]) are removed; control characters and every kind
-/// of whitespace (line and paragraph separators, tabs, no-break spaces) become one space, runs of
+/// of whitespace (line and paragraph separators, tabs, no-break spaces, [`is_blank`]) become one space, runs of
 /// them collapse to one, and none is left at either end; the result is cut at a character boundary
 /// so it holds at most `max_chars` characters. Cleaning a cleaned text changes nothing.
 pub(crate) fn clean_line(text: &str, max_chars: usize) -> String {
@@ -63,7 +69,7 @@ pub(crate) fn clean_line(text: &str, max_chars: usize) -> String {
         if is_default_ignorable(character) {
             continue;
         }
-        if character.is_whitespace() || character.is_control() {
+        if is_blank(character) || character.is_control() {
             pending_space = !cleaned.is_empty();
             continue;
         }
@@ -191,6 +197,7 @@ mod tests {
         assert_eq!(clean_line("  a \n\t b\u{2028}c  ", 10), "a b c");
         assert_eq!(clean_line("a\u{202E}b\u{200B}c", 10), "abc");
         assert_eq!(clean_line("\u{0}\u{7F}x\u{85}y", 10), "x y");
+        assert_eq!(clean_line("x\u{2800}\u{2800}y\u{2800}", 10), "x y");
         assert_eq!(clean_line("abcdef", 3), "abc");
         // A space that would be the last character goes with what follows it.
         assert_eq!(clean_line("ab cd", 3), "ab");

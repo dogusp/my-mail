@@ -9,6 +9,7 @@ use sequoia_openpgp::cert::ValidCert;
 use sequoia_openpgp::cert::amalgamation::ValidAmalgamation as _;
 use sequoia_openpgp::cert::amalgamation::key::ValidErasedKeyAmalgamation;
 use sequoia_openpgp::crypto::{KeyPair, Password, S2K};
+use sequoia_openpgp::packet::Tag;
 use sequoia_openpgp::packet::key::{
     PublicParts, SecretKeyMaterial, SecretParts, UnspecifiedParts, UnspecifiedRole,
 };
@@ -17,7 +18,7 @@ use sequoia_openpgp::parse::Parse;
 use sequoia_openpgp::policy::AsymmetricAlgorithm;
 use sequoia_openpgp::serialize::MarshalInto;
 use sequoia_openpgp::types::{HashAlgorithm, RevocationStatus};
-use sequoia_openpgp::{Cert, Error};
+use sequoia_openpgp::{Cert, Error, KeyHandle, Packet, PacketPile};
 
 use super::check::{About, is_policy, is_short, name, seconds};
 use super::own::fits;
@@ -30,6 +31,8 @@ use crate::smime::time;
 const ARGON_MEMORY: u8 = 19;
 const ARGON_TIMES: u8 = 16;
 const ARGON_ROWS: u8 = 16;
+/// The most that is kept of what others wrote to take a key back, as nobody can check it without their keys.
+const BY_OTHERS: usize = 16;
 
 /// Our own key as it was stored.
 pub(super) fn stored(own: &Locked) -> Result<Cert, Why> {
@@ -166,6 +169,47 @@ fn signs(key: &ValidErasedKeyAmalgamation<'_, PublicParts>) -> bool {
 /// Whether a message can be encrypted for a part of a key.
 pub(super) fn is_for_mail(key: &ValidErasedKeyAmalgamation<'_, PublicParts>) -> bool {
     key.for_transport_encryption()
+}
+
+/// The places of the signatures on this key that count for it: its own, checked, and what somebody whom it names for that wrote to take
+/// it back, which only his key can prove.
+pub(crate) fn counts(key: &[u8]) -> Result<Vec<u32>, Why> {
+    let cert = Cert::from_bytes(key).map_err(|_| Why::Damaged)?;
+    let policy = policy();
+    let revokers: Vec<_> = cert
+        .revocation_keys(&policy)
+        .map(|one| one.revoker().1.clone())
+        .collect();
+    let is_named = |one: &&Signature| {
+        let by = one.get_issuers();
+        by.iter()
+            .any(|by| revokers.iter().any(|one| by.aliases(KeyHandle::from(one))))
+    };
+    let mut good: Vec<&Signature> = Vec::new();
+    let mut by_others: Vec<&Signature> = Vec::new();
+    let first = cert.primary_key();
+    good.extend(first.self_signatures().chain(first.self_revocations()));
+    by_others.extend(first.other_revocations().filter(is_named));
+    for name in cert.userids() {
+        good.extend(name.self_signatures().chain(name.self_revocations()));
+    }
+    for part in cert.keys().subkeys() {
+        good.extend(part.self_signatures().chain(part.self_revocations()));
+        by_others.extend(part.other_revocations().filter(is_named));
+    }
+    good.extend(by_others.into_iter().take(BY_OTHERS));
+
+    let packets = PacketPile::from_bytes(key).map_err(|_| Why::Damaged)?;
+    let signatures = packets.children().filter(|one| one.tag() == Tag::Signature);
+    let is_good = |packet: &Packet| match packet {
+        // Sequoia adds to what isn't signed in them.
+        Packet::Signature(one) => good.iter().any(|good| good.normalized_eq(one)),
+        _ => false,
+    };
+    let places = signatures.enumerate().filter(|(_, one)| is_good(one));
+    places
+        .map(|(place, _)| u32::try_from(place).map_err(|_| Why::TooLarge))
+        .collect()
 }
 
 /// What each of these public keys says. `None` if it cannot be read.

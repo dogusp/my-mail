@@ -899,4 +899,19 @@ TestCase {
         tryVerify(() => !h.dialog.visible)
         compare(h.roles.calls[3], "close")
     }
+
+    // Asked for again while it fades away.
+    function test_folders_that_are_asked_for_again_while_the_dialog_fades_away() {
+        const h = createTemporaryObject(rolesHarness, testCase)
+        h.roles.open("a1")
+        tryVerify(() => h.dialog.opened)
+        h.roles.shown = false
+        tryVerify(() => h.dialog.keeper.leaving)
+        h.roles.shown = true
+        // Longer than the fade.
+        wait(2 * Theme.fadeNormal + 50)
+        verify(h.dialog.opened && !h.dialog.keeper.leaving)
+        verify(findChild(h.dialog.contentItem, "roleFolder0").activeFocus)
+        compare(h.roles.calls, ["open a1"])
+    }
 }

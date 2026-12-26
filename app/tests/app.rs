@@ -595,14 +595,18 @@ fn without_debug_only_information_is_logged() {
 }
 
 #[test]
-fn qt_options_on_the_command_line_reach_qt() {
-    // No display and no platform in the environment: only `-platform offscreen` can make it start.
+fn nothing_of_the_command_line_or_the_environment_has_qt_load_libraries() {
+    // What becomes of `mailto:a" -platform none …` on Windows, where the quote ends the argument. With any of it Qt would not start.
+    let folder = tempfile::tempdir().expect("a folder");
     let mut command = app();
     command
-        .env_remove("QT_QPA_PLATFORM")
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY");
-    let mut app = Running::spawn(command, &["-platform", "offscreen", "--theme=dark"]);
+        .env("QT_QPA_PLATFORM_PLUGIN_PATH", folder.path())
+        .env("QT_PLUGIN_PATH", folder.path())
+        .env("QT_QPA_GENERIC_PLUGINS", "none")
+        .env("QTWEBENGINEPROCESS_PATH", folder.path().join("none"));
+    let foreign = folder.path().to_str().expect("text");
+    let line = ["-platform", "none", "-platformpluginpath", foreign];
+    let mut app = Running::spawn(command, &[&line[..], &["--theme=dark"]].concat());
     app.wait_for("window created", START_TIMEOUT);
     app.wait_for("status shown status=\"Ready\" accounts=0", START_TIMEOUT);
     app.signal("TERM");

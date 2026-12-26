@@ -238,6 +238,7 @@ const fn laid(handed: Handed) -> Laid {
     Laid {
         handed,
         is_other_kept: false,
+        went: None,
     }
 }
 

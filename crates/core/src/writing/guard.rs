@@ -33,6 +33,8 @@ use crate::reading::{Problem, ProblemReason};
 pub(super) struct Kept {
     /// The user decided, so nothing changes it by itself.
     pub(super) is_decided: bool,
+    /// Whether everybody was marked "Always encrypt" when the user decided, or nobody knew.
+    pub(super) is_marked_decided: bool,
     /// "Don't encrypt this message."
     pub(super) is_refused: bool,
     /// It quotes an encrypted message, or has files of one.
@@ -309,6 +311,7 @@ impl Guard {
         self.wanted = wanted;
         self.is_unsure = false;
         self.kept.is_decided = true;
+        self.kept.is_marked_decided = self.standing().is_none_or(|standing| standing.always);
         self.not_saved = None;
     }
 
@@ -629,8 +632,14 @@ impl<M: Mailbox> Hub<M> {
             Err((_, always)) => (*always, false),
         };
         guard.known = Some((question, standing.map_err(|(fault, _)| fault)));
-        if guard.kept.is_decided {
+        // He decided for other people: these are always to get it encrypted, and he hasn't said anything of them.
+        let is_for_others = is_always && is_sure && !guard.kept.is_marked_decided;
+        if guard.kept.is_decided && !(is_for_others && guard.wanted != Protection::Encrypted) {
             return self.settle_subject(compose);
+        }
+        if guard.kept.is_decided {
+            guard.kept.is_decided = false;
+            guard.wanted = Protection::None;
         }
         let wanted = match guard.wanted {
             Protection::None if is_always => Protection::Encrypted,

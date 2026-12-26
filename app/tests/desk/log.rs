@@ -203,7 +203,8 @@ impl Log {
             .filter(|line| {
                 (line.contains(" WARN ") || line.contains("ERROR") || line.contains("qml:"))
                     && !line.contains("signing in against a test identity platform")
-                    && !line.ends_with("Message 2 rejected by interface blink.mojom.Widget")
+                    // `Widget` and `WidgetHost`: it is said on either side.
+                    && !line.contains(" rejected by interface blink.mojom.Widget")
                     && !self
                         .expected_warnings
                         .iter()

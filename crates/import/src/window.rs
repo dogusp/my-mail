@@ -13,6 +13,9 @@ use crate::damage::{Signs, Watch};
 
 const SIZE: usize = 256 * 1024;
 
+/// How much is read at once where the reading only looks ahead: the reader looks at so much.
+const AHEAD: usize = 8 * 1024;
+
 /// See the module.
 pub struct Window<'a, R = &'a File> {
     file: R,
@@ -32,8 +35,20 @@ pub struct Window<'a, R = &'a File> {
     watch: Watch,
     /// Where the reading goes on after a look ahead. What is read there comes again, and may begin within a line.
     back: Option<u64>,
+    /// What was read where the reading goes on, while it looks further ahead than that. Every message can ask for a look, and what
+    /// is around them would be read anew each time.
+    kept: Option<Kept>,
+    /// The buffer for looking ahead, while it isn't in use.
+    ahead: Vec<u8>,
     /// Set when nobody waits any more.
     stop: &'a AtomicBool,
+}
+
+struct Kept {
+    buffer: Vec<u8>,
+    filled: usize,
+    at: usize,
+    start: u64,
 }
 
 impl<'a, R: Read + Seek> Window<'a, R> {
@@ -55,6 +70,8 @@ impl<'a, R: Read + Seek> Window<'a, R> {
             is_line_start: true,
             watch: Watch::default(),
             back: None,
+            kept: None,
+            ahead: Vec::new(),
             stop,
         })
     }
@@ -138,6 +155,11 @@ impl<R: Read + Seek> Seek for Window<'_, R> {
         let to = to.ok_or(io::ErrorKind::InvalidInput)?;
         if self.back == Some(to) {
             self.back = None;
+            if let Some(kept) = self.kept.take() {
+                self.ahead = std::mem::replace(&mut self.buffer, kept.buffer);
+                (self.filled, self.at, self.start) = (kept.filled, kept.at, kept.start);
+                self.is_line_start = true;
+            }
         } else if self.back.is_none() && to > self.position() {
             self.back = Some(self.position());
         } else if self.back.is_none() && to < self.position() {
@@ -151,6 +173,16 @@ impl<R: Read + Seek> Seek for Window<'_, R> {
             if let Some(within) = within {
                 self.at = within;
             } else {
+                if self.back.is_some() && self.kept.is_none() {
+                    let mut ahead = std::mem::take(&mut self.ahead);
+                    ahead.resize(AHEAD, 0);
+                    self.kept = Some(Kept {
+                        buffer: std::mem::replace(&mut self.buffer, ahead),
+                        filled: self.filled,
+                        at: self.at,
+                        start: self.start,
+                    });
+                }
                 (self.start, self.at, self.filled) = (to, 0, 0);
             }
             self.is_line_start = true;
@@ -213,6 +245,43 @@ mod tests {
         window.seek(SeekFrom::Start(0)).unwrap();
         window.read_exact(&mut [0; 6]).unwrap();
         assert!(!window.signs().has_nearly());
+    }
+
+    /// A file that counts what is read from it.
+    struct Counted(Cursor<Vec<u8>>, std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl Read for Counted {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let count = self.0.read(out)?;
+            self.1.set(self.1.get() + count);
+            Ok(count)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn looking_ahead_does_not_read_everything_anew() {
+        let read = std::rc::Rc::default();
+        let bytes: Vec<u8> = (0..1_000_000_u32).map(|at| at.to_le_bytes()[1]).collect();
+        let file = Counted(Cursor::new(bytes.clone()), std::rc::Rc::clone(&read));
+        let mut window = Window::new(file, 0, &GO).unwrap();
+        for at in 0..100_usize {
+            let mut byte = [0; 10];
+            window.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, bytes[at * 10..][..10]);
+            window.seek(SeekFrom::End(0)).unwrap();
+            window.seek(SeekFrom::Start(900_000)).unwrap();
+            window.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, bytes[900_000..][..10]);
+            let back = u64::try_from(at * 10 + 10).unwrap();
+            assert_eq!(window.seek(SeekFrom::Start(back)).unwrap(), back);
+        }
+        assert!(read.get() <= SIZE + 100 * AHEAD, "{}", read.get());
     }
 
     #[test]

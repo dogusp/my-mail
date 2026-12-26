@@ -4,7 +4,7 @@ use std::fmt;
 
 use icu_normalizer::ComposingNormalizerBorrowed;
 
-use crate::text::is_default_ignorable;
+use crate::text::{is_blank, is_default_ignorable};
 
 /// The longest file name made, in bytes. Linux file systems take 255; the rest is left for what
 /// saving adds to a name (" (2)" when the file exists, a temporary suffix while it is written).
@@ -113,7 +113,7 @@ fn clean(untrusted: &str) -> String {
         if is_default_ignorable(character) {
             continue;
         }
-        if character.is_whitespace() || character.is_control() {
+        if is_blank(character) || character.is_control() {
             pending_space = !name.is_empty();
             continue;
         }
@@ -221,6 +221,11 @@ mod tests {
 
     #[test]
     fn a_name_is_not_hidden_an_option_or_a_device() {
+        let blanks = "\u{2800}".repeat(100);
+        assert_eq!(
+            safe(&format!("invoice.pdf{blanks}.exe")),
+            "invoice.pdf .exe"
+        );
         assert_eq!(safe(".bashrc"), "bashrc");
         assert_eq!(safe("-rf"), "_-rf");
         assert_eq!(safe("CON"), "_CON");

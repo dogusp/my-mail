@@ -28,6 +28,7 @@ fn one(no: u8, seen: i64, standing: KeyStanding) -> PersonKey {
         standing,
         over: None,
         is_read: true,
+        was_asked_for: false,
     }
 }
 

@@ -25,6 +25,19 @@ const OTHERS: &[Licence] = &[
         text: include_str!("../../../LICENSE"),
     },
     Licence {
+        name: "Mozilla's list of trusted roots for mail",
+        version: "",
+        licence: "MPL-2.0",
+        text: concat!(
+            "Its source, as it is and with what my-mail leaves out: \
+             https://github.com/dogusp/my-mail/tree/main/crates/trust/roots, made from Mozilla's NSS \
+             (https://github.com/mozilla/nss), ",
+            include_str!("../../trust/roots/SOURCE"),
+            "\n\n",
+            include_str!("../../trust/roots/LICENSE-MPL-2.0.txt"),
+        ),
+    },
+    Licence {
         name: "OpenSSL",
         version: "",
         licence: "Apache-2.0",
@@ -51,10 +64,34 @@ const OTHERS: &[Licence] = &[
         ),
     },
     Licence {
+        name: "Rust's standard library",
+        version: "",
+        licence: "MIT OR Apache-2.0",
+        text: concat!(
+            include_str!("../licences/Rust.txt"),
+            "\n\n\n",
+            // The Apache licence, whose text names nobody.
+            include_str!("../licences/OpenSSL.txt"),
+        ),
+    },
+    Licence {
         name: "SQLite",
         version: "",
         licence: "Public domain",
         text: include_str!("../licences/SQLite.txt"),
+    },
+    Licence {
+        name: "Thunderbird's list of mail servers",
+        version: "",
+        licence: "MPL-2.0",
+        text: concat!(
+            "Its source, as it is in my-mail: \
+             https://github.com/dogusp/my-mail/tree/main/crates/discover/table, made from \
+             https://github.com/thunderbird/autoconfig, commit ",
+            include_str!("../../discover/table/COMMIT"),
+            "\n\n",
+            include_str!("../../discover/table/LICENSE-MPL-2.0.txt"),
+        ),
     },
     Licence {
         name: "Ubuntu Sans",
@@ -131,6 +168,25 @@ mod tests {
                 .starts_with("The source code of sequoia-openpgp is at https://")
         );
         assert!(of("OpenSSL").unwrap().text.contains("Apache License"));
+        for (name, source) in [
+            (
+                "Thunderbird's list of mail servers",
+                "thunderbird/autoconfig, commit 713ec",
+            ),
+            ("Mozilla's list of trusted roots for mail", "NSS_3_135_RTM"),
+        ] {
+            let own = of(name).unwrap();
+            assert!(
+                own.text.contains(source) && own.text.contains("Mozilla Public License"),
+                "{name}"
+            );
+        }
+        assert!(
+            of("Rust's standard library")
+                .unwrap()
+                .text
+                .contains("Permission is hereby granted")
+        );
         for beside in ["openssl", "postcard"] {
             assert!(of(beside).is_some(), "{beside}");
         }

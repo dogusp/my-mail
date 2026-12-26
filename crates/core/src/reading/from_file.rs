@@ -304,6 +304,8 @@ async fn look(
         // No server says when it arrived, and what it says itself may be made up.
         arrived: Timestamp::now(),
         account: String::new(),
+        // It is read from the same bytes.
+        shown_from: None,
         chosen: Vec::new(),
         trying: job.trying.clone(),
         wanted: job.wanted.clone(),

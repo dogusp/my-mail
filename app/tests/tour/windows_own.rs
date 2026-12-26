@@ -206,10 +206,13 @@ fn fills_the_screen(stage: &Stage, window: HWND, how: &str, found: &mut Findings
         drawn == work,
         format!("{how}: it draws {drawn:?}, there is room for {work:?}"),
     );
-    // The corner belongs to Close.
+    // The corner belongs to Close. In a scaling such as 125 % the window's width is no whole number of Qt's pixels, and what is up to one of
+    // the screen's further out can't be hit.
     let close = place(stage, "Close");
     found.check(
-        close.is_some_and(|close| (close.right, close.top) == (work.right, work.top)),
+        close.is_some_and(|close| {
+            close.top == work.top && (work.right..=work.right + 1).contains(&close.right)
+        }),
         format!("{how}: Close is at {close:?}"),
     );
 }

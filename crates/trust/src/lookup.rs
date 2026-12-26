@@ -6,12 +6,14 @@
 //! These files are signed and mostly come over plain HTTP, as the standards have it. What came is not believed because of
 //! where it came from: the helper checks each.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use my_mail_seal::facts::Place;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, Url};
+use url::Host;
 
 use crate::Kept;
 
@@ -62,7 +64,8 @@ impl Lookup {
                 let from = attempt.previous().first();
                 let is_same = from.is_some_and(|from| from.host_str() == attempt.url().host_str());
                 // Whoever sits on the way of plain HTTP must not send us around in the person's own network.
-                let is_fine = is_same || attempt.url().scheme() == "https";
+                let may_go = cfg!(feature = "test-endpoints") || may_be_asked(attempt.url());
+                let is_fine = may_go && (is_same || attempt.url().scheme() == "https");
                 if attempt.previous().len() <= REDIRECTS && is_fine {
                     #[cfg(feature = "test-endpoints")]
                     my_mail_auth::guard::local_only(attempt.url());
@@ -153,10 +156,34 @@ impl Lookup {
     }
 }
 
+/// Whether the place isn't this computer, or one that answers only on this cable: no authority has its lists there, and whoever writes a
+/// certificate chooses the place. The rest of the person's own network is allowed, as a company's own authority may be in it.
+fn may_be_asked(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            name != "localhost" && !name.ends_with(".localhost")
+        }
+        Some(Host::Ipv4(ip)) => is_elsewhere(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => is_elsewhere(IpAddr::V6(ip).to_canonical()),
+        None => false,
+    }
+}
+
+fn is_elsewhere(ip: IpAddr) -> bool {
+    let is_link_local = match ip {
+        IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_link_local)
+}
+
 fn url(address: &str) -> Option<Url> {
     let url = Url::parse(address).ok()?;
     let is_plain = url.username().is_empty() && url.password().is_none();
     let is_fine = matches!(url.scheme(), "http" | "https") && is_plain;
+    // The servers of the tests are on this computer.
+    let is_fine = is_fine && (cfg!(feature = "test-endpoints") || may_be_asked(&url));
     #[cfg(feature = "test-endpoints")]
     if is_fine {
         my_mail_auth::guard::local_only(&url);
@@ -191,6 +218,29 @@ mod tests {
         Place {
             lists,
             ask: ask.map(|at| (at, vec![0x30, 9])),
+        }
+    }
+
+    #[test]
+    fn this_computer_is_never_asked() {
+        for (address, may) in [
+            ("http://crl.example.com/list", true),
+            ("http://10.0.0.5/list", true),
+            ("http://localhost:631/", false),
+            ("http://printer.localhost./", false),
+            ("http://127.0.0.1/", false),
+            ("http://2130706433/", false),
+            ("http://169.254.169.254/latest", false),
+            ("http://0.0.0.0/", false),
+            ("http://[::1]/", false),
+            ("http://[::ffff:127.0.0.1]/", false),
+            ("http://[fe80::1]/", false),
+        ] {
+            assert_eq!(
+                may_be_asked(&Url::parse(address).unwrap()),
+                may,
+                "{address}"
+            );
         }
     }
 

@@ -495,6 +495,10 @@ async fn secret_text(
         outer: Arc::new(outer),
         arrived: summary.received_at,
         account: account.to_string(),
+        shown_from: summary
+            .from
+            .as_ref()
+            .map(|from| from.address.as_str().to_owned()),
         chosen: store.chosen_keys(summary.id).await.unwrap_or_else(|error| {
             warn(error);
             Vec::new()
@@ -531,6 +535,8 @@ async fn secret_file(
         // As it is read (`reading/from_file.rs`): no server says when it arrived, or for which account.
         arrived: Timestamp::now(),
         account: String::new(),
+        // It is read from the same bytes.
+        shown_from: None,
         chosen: Vec::new(),
         trying: None,
         wanted: Vec::new(),

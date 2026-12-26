@@ -25,7 +25,6 @@ examples=$work/build/tests/release/examples
 export FLATPAK_USER_DIR=$work/flatpak
 flatpak() { command flatpak --user "$@"; }
 flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak remote-add --if-not-exists flathub-beta https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo
 ! flatpak info "$app" > /dev/null 2>&1 || flatpak uninstall -y --noninteractive "$app"
 flatpak install -y --noninteractive --bundle "$bundle"
 trap 'flatpak uninstall -y --noninteractive "$app"' EXIT

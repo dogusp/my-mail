@@ -47,6 +47,30 @@ pub(super) struct Laid {
     pub(super) handed: Handed,
     /// Somebody else changed the draft it was in. That one stays in Drafts, and the mail went into another.
     pub(super) is_other_kept: bool,
+    /// What went, where another device could change it in the moment before.
+    pub(super) went: Option<Box<Went>>,
+}
+
+/// A mail Gmail has just sent.
+#[derive(Debug)]
+pub(super) struct Went {
+    post: GmailPost,
+    letter: GmailLetter,
+    at: AtGmail,
+    sent: ServerId,
+}
+
+impl Went {
+    /// Whether it is another one than was laid down.
+    pub(super) async fn otherwise(self) -> bool {
+        let Self {
+            post,
+            letter,
+            at,
+            sent,
+        } = self;
+        post.went_otherwise(&letter, &at, &sent).await
+    }
 }
 
 /// Hands `letter` over, to all or to nobody. When `stop` completes it ends at once with what is true.
@@ -64,11 +88,23 @@ pub(super) async fn hand_over(
         () = &mut stop => Err(NotHanded::Stopped),
         ready = lay(store, post, &letter, notes, &is_other_kept) => ready,
     };
+    let mut went = None;
     let handed = match ready {
         Ok(Lies::There(at)) => {
             let mark = |at: AtGmail| notes.mark(at.to_text());
             match post.send(&at, mark, stop).await {
-                GmailDelivery::Accepted(_) => Handed::Accepted,
+                GmailDelivery::Accepted(sent) => {
+                    // Read while it is here: as soon as this is known it goes.
+                    went = read(store, letter.one).await.ok().map(|letter| {
+                        Box::new(Went {
+                            post: post.clone(),
+                            letter,
+                            at,
+                            sent,
+                        })
+                    });
+                    Handed::Accepted
+                }
                 // Sent or deleted elsewhere, right now or since it was laid down.
                 GmailDelivery::Unknown | GmailDelivery::NotSent(GmailPostError::Gone) => {
                     Handed::Unknown
@@ -90,6 +126,7 @@ pub(super) async fn hand_over(
     Laid {
         handed,
         is_other_kept: is_other_kept.into_inner(),
+        went,
     }
 }
 

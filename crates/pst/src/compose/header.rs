@@ -204,10 +204,14 @@ impl NoAddress {
     /// (RFC 6854).
     fn take_out(&self, field: &mut Field) {
         let address = format!("<{}>", self.0);
-        while let Some(at) = field.text.find(&address) {
-            let start = field.text[..at].trim_end().len();
-            field.text.replace_range(start..at + address.len(), ":;");
+        let mut parts = field.text.split(&address);
+        let mut text = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            text.truncate(text.trim_end().len());
+            text.push_str(":;");
+            text.push_str(part);
         }
+        field.text = text;
     }
 }
 
@@ -477,6 +481,20 @@ mod tests {
         assert!(is_structure("Mime-version: 1.0"));
         assert!(!is_structure("X-Content-Type: a"));
         assert!(!is_structure("To: a"));
+    }
+
+    #[test]
+    fn whoever_has_no_address_is_an_empty_group() {
+        let nobody = NoAddress::new(&[7; 32]);
+        let mut field = Field {
+            name: "To".to_owned(),
+            text: format!(
+                "To: Mara  <{0}>, <{0}> <{0}>, Sam <s@example.com>\r\n",
+                nobody.0
+            ),
+        };
+        nobody.take_out(&mut field);
+        assert_eq!(field.text, "To: Mara:;,:;:;, Sam <s@example.com>\r\n");
     }
 
     #[test]

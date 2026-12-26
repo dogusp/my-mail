@@ -116,6 +116,10 @@ struct Open {
     is_sending: Option<usize>,
     /// When it was pressed last.
     sent_at: Option<tokio::time::Instant>,
+    /// How often it was pressed since the last answer to that.
+    presses: usize,
+    /// As `is_sending`, when only the first of several presses was answered.
+    crossed: Option<usize>,
     /// Close was pressed before.
     wants_close: bool,
     /// It was stopped, and only goes out when Send is pressed again.
@@ -174,6 +178,8 @@ pub(super) struct Desk<W: World> {
     of_others: usize,
     of_changes: usize,
     told_sent: Vec<DraftId>,
+    /// The drafts of which it was said that another device changed them.
+    told_changed: BTreeSet<DraftId>,
     /// A request arrived late, or an account was away: then a mail may have a second draft of ours.
     may_double: bool,
     /// Something went wrong or my-mail ended: what only a look afterwards can tell may stay unsaid.
@@ -291,6 +297,7 @@ impl<W: World> Desk<W> {
             of_others: 0,
             of_changes: 0,
             told_sent: Vec::new(),
+            told_changed: BTreeSet::new(),
             may_double: false,
             is_rough: false,
             noted: 0,
@@ -448,6 +455,8 @@ impl<W: World> Desk<W> {
                     files: Vec::new(),
                     is_sending: None,
                     sent_at: None,
+                    presses: 0,
+                    crossed: None,
                     wants_close: false,
                     is_stopped: false,
                     may_stay: false,
@@ -500,7 +509,10 @@ impl<W: World> Desk<W> {
                 if let Some(open) = &mut self.window
                     && open.compose == compose
                 {
-                    open.is_sending = None;
+                    // Send pressed once more in the meantime is not answered by that, and may still be.
+                    let is_answered = std::mem::take(&mut open.presses) < 2;
+                    let sending = open.is_sending.take();
+                    open.crossed = sending.filter(|_| !is_answered);
                     open.is_closing = false;
                     open.pressed = None;
                 }
@@ -509,6 +521,7 @@ impl<W: World> Desk<W> {
                 draft, still_draft, ..
             }) => {
                 self.of_others += 1;
+                self.told_changed.insert(draft);
                 assert!(
                     self.may_double || self.was_touched(draft),
                     "nobody but us changed it"
@@ -532,6 +545,13 @@ impl<W: World> Desk<W> {
                     open.is_stopped = true;
                     open.is_closing = false;
                     open.pressed = None;
+                }
+            }
+            WritingEvent::Notice(Notice::EarlierGone { draft, .. }) => {
+                self.of_others += 1;
+                self.told_changed.insert(draft);
+                for letter in &mut self.letters {
+                    letter.are_two |= letter.draft == Some(draft);
                 }
             }
             WritingEvent::Notice(Notice::AlreadySent { .. } | Notice::DeletedElsewhere { .. }) => {
@@ -715,7 +735,7 @@ impl<W: World> Desk<W> {
                 letter.sendings.push(Sending {
                     files,
                     before: None,
-                    gone: open.is_sending.expect("Send was pressed"),
+                    gone: open.is_sending.or(open.crossed).expect("Send was pressed"),
                     account: letter.account,
                 });
                 (letter.deleted, letter.is_deleted) = (None, false);
@@ -881,6 +901,7 @@ impl<W: World> Desk<W> {
                 open.is_sending
                     .get_or_insert(self.world.record().went.len());
                 open.sent_at = Some(tokio::time::Instant::now());
+                open.presses += 1;
                 let compose = open.compose;
                 self.send(WritingCommand::Send {
                     compose,
@@ -1317,6 +1338,7 @@ impl<W: World> Desk<W> {
         // The end may wait for the server, and what is heard after it was said long before.
         self.ended_at = Some(tokio::time::Instant::now());
         self.bench.stop().await;
+        self.world.ended(false);
         self.hear_the_end();
         let rows = self.bench.store.drafts().await.unwrap();
         self.taken_back_unheard(&rows);
@@ -1361,6 +1383,7 @@ impl<W: World> Desk<W> {
     /// my-mail is killed. What was typed a moment ago may be lost; what is stored may not be, from here on.
     async fn kill(&mut self) {
         self.bench.kill().await;
+        self.world.ended(true);
         self.hear_the_end();
         let asked: Vec<usize> = self.coming.drain(..).map(|(_, letter)| letter).collect();
         self.was_cut_off = true;
@@ -1497,7 +1520,10 @@ impl<W: World> Desk<W> {
                                     || ((self.was_cut_off || self.was_away)
                                         && file.stored.is_none()))
                         }));
-                !row.dropped && !waits && is_saved
+                // That a version was gone is written down first, and said after that.
+                let is_said =
+                    !row.was_gone || row.outbox.is_some() || self.told_changed.contains(&row.id);
+                !row.dropped && !waits && is_saved && is_said
             };
             let is_closed = self.window.is_none() && self.aside.is_none();
             if is_closed
@@ -1505,8 +1531,11 @@ impl<W: World> Desk<W> {
                 && rows.iter().all(is_at_rest)
                 && self.world.is_tidy(&rows)
             {
-                // What was written down a moment ago is said after that.
+                // What was written down a moment ago is said after that, and what slipped in only when that was looked for.
                 self.hear(Duration::from_millis(30)).await;
+                while self.is_untold() && tokio::time::Instant::now() < end {
+                    self.hear(Duration::from_millis(30)).await;
+                }
                 return;
             }
             // One that was thrown away and refused is tried again after a minute, or at the next start.
@@ -1521,7 +1550,8 @@ impl<W: World> Desk<W> {
             }
             assert!(
                 tokio::time::Instant::now() < end,
-                "it does not come to rest: {rows:#?}"
+                "it does not come to rest: {rows:#?}; on the server: {:#?}",
+                self.world.mails()
             );
         }
     }
@@ -1603,6 +1633,19 @@ impl<W: World> Desk<W> {
             are_apart(&fits, &mut Vec::new()),
             "of {versions:#?} these went: {went:#?}"
         );
+    }
+
+    /// Something of another device went along that the user did not see, and nobody has said so yet.
+    fn is_untold(&self) -> bool {
+        let mut went = self.world.record().went.into_iter();
+        !self.is_rough
+            && self.of_changes + self.of_others == 0
+            && went.any(|(is_ours, mail)| {
+                is_ours
+                    && theirs_in(&mail)
+                        .iter()
+                        .any(|what| !self.seen.contains(what))
+            })
     }
 
     #[allow(clippy::too_many_lines, reason = "one promise after the other")]
@@ -1734,6 +1777,8 @@ impl<W: World> Desk<W> {
                 (is_draft || is_sent())
                     && letters_of(&mail.html, "mine").contains(name)
                     && !record.apart.contains(&mail.id)
+                    // What others made of a mail that was thrown away here is theirs.
+                    && (!letter.is_discarded || theirs_in(mail).is_empty())
             });
             let was_told = letter.are_two || letter.is_doubled;
             assert!(
@@ -1866,7 +1911,8 @@ impl Desk<Office<false>> {
             }
             assert!(
                 tokio::time::Instant::now() < end,
-                "it does not come to rest: {rows:#?}"
+                "it does not come to rest: {rows:#?}; on the server: {:#?}",
+                self.world.mails()
             );
         }
     }

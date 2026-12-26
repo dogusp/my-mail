@@ -638,8 +638,7 @@ pub(super) async fn newest_in(
     };
     let newest = connection.newest_uids(at, NEWEST).await?;
     Ok(newest
-        .iter()
-        .min()
+        .first()
         .map(|first| Mark::looked_from(validity, first)))
 }
 

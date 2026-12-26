@@ -410,6 +410,44 @@ impl GmailPost {
         }
     }
 
+    /// Whether another device put something else into the draft in the moment before it was sent, so that this is what went: Gmail sends what
+    /// the draft has then, and takes no condition along. `false` when nobody can tell.
+    ///
+    /// Gmail may write a message in its own way. So it is another one only when it has another `Message-ID` than was seen in the draft, and
+    /// other people, texts or files too.
+    pub async fn went_otherwise(
+        &self,
+        letter: &GmailLetter,
+        at: &AtGmail,
+        sent: &ServerId,
+    ) -> bool {
+        let (State::Laid(laid) | State::Handed(laid), Some(id)) =
+            (&at.0, MessageId::new(sent.as_str()))
+        else {
+            return false;
+        };
+        let look = async {
+            let Some(now) = self.described(&id).await? else {
+                return Ok(false);
+            };
+            let header = now.headers.get("Message-ID");
+            if header.is_some() && header == laid.header.as_deref() {
+                return Ok(false);
+            }
+            let whole = self.client.full_message(&id).await?;
+            let content = whole.and_then(|whole| whole.content);
+            Ok::<_, GmailError>(content.is_some_and(|top| {
+                !(letter.is_like(&now)
+                    && letter.has_these_people(&top.headers)
+                    && letter.has_this_content(&top))
+            }))
+        };
+        look.await.unwrap_or_else(|error| {
+            tracing::debug!(%error, "what was sent could not be read");
+            false
+        })
+    }
+
     /// Takes away what [`GmailPost::lay`] left at Gmail for a message that is not to go any more. Its text is on this computer; a draft
     /// that somebody else changed stays.
     ///
@@ -478,32 +516,38 @@ impl GmailPost {
             }
             Settled::Gone(found) => found,
         };
-        let ours = self.ours_of(letter, &found).await?;
-        Ok(ours.map_or(GmailLook::Unsure, GmailLook::Sent))
+        Ok(match self.ours_of(letter, &found).await? {
+            Likeness::This(id) => GmailLook::Sent(id),
+            Likeness::Another | Likeness::None => GmailLook::Unsure,
+        })
     }
 
-    /// The one of these sent messages that is this message, by its date, subject, people and content.
+    /// Whether one of these sent messages is this message, by its date, subject, people and content.
     async fn ours_of(
         &self,
         letter: &GmailLetter,
         sent: &[Message],
-    ) -> Result<Option<ServerId>, GmailError> {
+    ) -> Result<Likeness, GmailError> {
+        let mut likeness = Likeness::None;
         for message in sent.iter().filter(|message| letter.is_like(message)) {
             // The form of a list has no Bcc, and several parcels of one mail differ in nothing else.
             let whole = self.client.full_message(&message.id).await?;
             let content = whole.and_then(|whole| whole.content);
-            if content.is_some_and(|top| {
-                letter.has_these_people(&top.headers) && letter.has_this_content(&top)
-            }) && let Some(id) = server_id(&message.id)
+            let Some(top) = content.filter(|top| letter.has_these_people(&top.headers)) else {
+                continue;
+            };
+            if letter.has_this_content(&top)
+                && let Some(id) = server_id(&message.id)
             {
-                return Ok(Some(id));
+                return Ok(Likeness::This(id));
             }
+            likeness = Likeness::Another;
         }
-        Ok(None)
+        Ok(likeness)
     }
 
     /// A draft that was asked for and is not there may have been made and sent from another device since, while nobody here heard of it.
-    /// [`GmailPostError::SentElsewhere`] when this message was, and [`GmailPostError::Gone`] when it was an earlier sealing of it.
+    /// [`GmailPostError::SentElsewhere`] when this message was, and [`GmailPostError::Gone`] when it was an earlier sealing or text of it.
     async fn not_sent_elsewhere(
         &self,
         letter: &GmailLetter,
@@ -521,10 +565,21 @@ impl GmailPost {
             });
         }
         match self.ours_of(letter, &sent).await? {
-            Some(_) => Err(GmailPostError::SentElsewhere),
-            None => Ok(()),
+            Likeness::This(_) => Err(GmailPostError::SentElsewhere),
+            // Of the same second and to the same people: an earlier text of it, most likely. The user is asked before this one goes too.
+            Likeness::Another => Err(GmailPostError::Gone),
+            Likeness::None => Ok(()),
         }
     }
+}
+
+/// What a look through sent messages without our name showed.
+enum Likeness {
+    /// This message, with everything in it.
+    This(ServerId),
+    /// One of the same date, subject and people with something else in it.
+    Another,
+    None,
 }
 
 /// The message was laid into this draft, whatever became of that since.

@@ -249,6 +249,27 @@ TestCase {
         tryVerify(() => part(host, "saveKinds").activeFocus)
     }
 
+    // A step that comes while the dialog fades away opens it again, and nobody is told that it was closed.
+    function test_a_step_that_comes_while_the_dialog_fades_away() {
+        const host = makeSaving("what")
+        host.saving.show("")
+        tryVerify(() => host.dialog.keeper.leaving)
+        host.saving.show("as")
+        wait(2 * Theme.fadeNormal + 50)
+        verify(host.dialog.opened && !host.dialog.keeper.leaving)
+        verify(part(host, "saveKinds").activeFocus)
+        verify(!host.saving.calls.some(call => call.includes("close")))
+
+        const files = makeDialog("what")
+        MailFiles.show("")
+        tryVerify(() => files.dialog.keeper.leaving)
+        MailFiles.show("result")
+        wait(2 * Theme.fadeNormal + 50)
+        verify(files.dialog.opened && !files.dialog.keeper.leaving)
+        verify(part(files, "files-open-folder").activeFocus)
+        verify(!MailFiles.calls.includes("close"))
+    }
+
     // Tab right after a step appears isn't taken back at the end of the fade.
     function test_the_keyboard_is_there_during_the_fade() {
         const host = createTemporaryObject(dialogComponent, null)

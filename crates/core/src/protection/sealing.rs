@@ -22,6 +22,7 @@ use my_mail_mime::{
     Autocrypt, Cover, CoverOptions, FileContent, Hash, Outgoing, Protected, Readers,
     SubjectOutside, WriteError,
 };
+use my_mail_model::Timestamp;
 use my_mail_seal::pgp::{Message, Pick, PublicKeys};
 use my_mail_seal::protocol::{Locked, SmimeReader, Why};
 use my_mail_seal::{Error, OwnPgp, OwnSmime, Signers};
@@ -67,7 +68,7 @@ pub(crate) enum Reading {
     /// Everybody has a key.
     Everybody {
         way: KeyKind,
-        /// Those whose compared key was replaced by one that wasn't, each with the new key's name.
+        /// Those with a new key that nobody compared, each with the new key's name.
         ask_first: Vec<(String, String)>,
     },
     /// These have none.
@@ -603,7 +604,12 @@ impl<V: Vault> Protecting<V> {
                 Reading::Nobody => return Err(NotProtected::Missing(Vec::new())),
             }
             for (address, key) in keys {
-                let found = self.keys.store.peer_key(key).await?;
+                let found = self.keys.store.peer_key(key.clone()).await?;
+                // Nobody pushes out by sending mail what the user writes with.
+                let used = self.keys.store.peer_key_used(key, Timestamp::now());
+                if let Err(error) = used.await {
+                    tracing::warn!(%error, "it could not be noted that a key was used");
+                }
                 let who = address.as_str().to_owned();
                 match found {
                     Some(key) => readers.insert(who, key.public),
@@ -624,7 +630,7 @@ impl<V: Vault> Protecting<V> {
         Ok(Ready {
             protection,
             way,
-            autocrypt: (way == KeyKind::OpenPgp)
+            autocrypt: (way == KeyKind::OpenPgp && own.choices.goes_along)
                 .then(|| autocrypt(&wish.account, &form.public))
                 .flatten(),
             own: Some((own, form)),
@@ -1000,7 +1006,7 @@ fn autocrypt(account: &str, public: &[u8]) -> Option<Autocrypt> {
 }
 
 fn seconds() -> i64 {
-    my_mail_model::Timestamp::now().unix_millis() / 1000
+    Timestamp::now().unix_millis() / 1000
 }
 
 fn way_of(reading: &Reading) -> Option<KeyKind> {

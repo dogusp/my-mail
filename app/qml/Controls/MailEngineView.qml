@@ -47,6 +47,11 @@ WebEngineView {
         runBeside("innerWidth", (wide) => done(Number(wide)))
     }
 
+    // How high the page finds itself, in pixels of its own; never less than its view.
+    function askHeight(done: var) {
+        runBeside("document.scrollingElement.scrollHeight", (high) => done(Number(high)))
+    }
+
     activeFocusOnTab: true
     focus: true
     zoomFactor: wantedZoom

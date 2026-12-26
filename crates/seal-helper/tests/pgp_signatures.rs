@@ -259,6 +259,79 @@ fn it_matters_why_a_key_was_taken_back() {
     });
 }
 
+/// A copy from before does not undo it, however it comes: with the mail, or from what is known.
+#[test]
+fn an_older_copy_of_a_key_takes_nothing_back() {
+    within(60, async {
+        let mara = Person::new("Mara");
+        let made = mara.sign(TEXT, |one| one);
+        let whole = taken_back(&mara, ReasonForRevocation::KeyCompromised, 20);
+        let signing = mara.pair().public().fingerprint();
+        let part = mara.0.keys().subkeys().map(|one| one.key().clone());
+        let part = part.into_iter().find(|one| one.fingerprint() == signing);
+        let part = SubkeyRevocationBuilder::new()
+            .set_reason_for_revocation(ReasonForRevocation::KeyCompromised, b"")
+            .unwrap()
+            .build(&mut first(&mara), &mara.0, &part.unwrap(), None)
+            .unwrap();
+        let part = Person(mara.0.clone().insert_packets([part]).unwrap().0);
+        for back in [&whole, &part] {
+            for copies in [[back, &mara], [&mara, back]] {
+                let found = check_one(&made, TEXT, &everybody(&copies)).await;
+                assert_eq!(found.withdrawn.unwrap().why, WhyWithdrawn::Unsafe);
+                assert!(matches!(verdict(&found), Verdict::Withdrawn(_)));
+            }
+        }
+    });
+}
+
+/// Anybody can hang signatures on a key. Those that say nothing of it go, and what its owner said stays.
+#[test]
+fn a_key_is_cleaned_of_what_others_hung_on_it() {
+    within(60, async {
+        let (boss, eve) = (Person::new("Boss"), Person::new("Eve"));
+        let named = RevocationKey::from(&boss.0);
+        let mara = Person::made(builder("Mara").set_revocation_keys(vec![named]));
+        let mara = taken_back(&mara, ReasonForRevocation::KeyRetired, 20);
+        let by = |one: &Person| {
+            CertRevocationBuilder::new()
+                .set_reason_for_revocation(ReasonForRevocation::KeyCompromised, b"")
+                .unwrap()
+                .build(&mut first(one), &mara.0, None)
+                .unwrap()
+        };
+        let of_boss = Person(mara.0.clone().insert_packets([by(&boss)]).unwrap().0);
+        let clean = async |one: &Person| seals().clean(&one.public()).await.unwrap();
+        let wanted = clean(&of_boss).await;
+        // Nothing of the key's own was lost.
+        assert_eq!(wanted, of_boss.public());
+
+        let name = mara.0.userids().next().unwrap().userid().clone();
+        let mut flood: Vec<Signature> = Vec::new();
+        for _ in 0..5 {
+            let made = SignatureBuilder::new(SignatureType::GenericCertification);
+            let primary = mara.0.primary_key().key();
+            let made = made.sign_userid_binding(&mut first(&eve), primary, &name);
+            flood.push(made.unwrap());
+            flood.push(by(&eve));
+        }
+        // One of them says that it is Mara's own.
+        let mut forged = by(&eve);
+        let its = SubpacketValue::IssuerFingerprint(mara.0.fingerprint());
+        let its = Subpacket::new(its, false).unwrap();
+        forged.unhashed_area_mut().replace(its).unwrap();
+        flood.push(forged);
+        let flooded = Person(of_boss.0.clone().insert_packets(flood).unwrap().0);
+        assert_ne!(flooded.public(), of_boss.public());
+        assert_eq!(clean(&flooded).await, wanted);
+        let both = everybody(&[&mara, &eve]);
+        assert!(matches!(
+            seals().clean(&both).await,
+            Err(Error::Cannot(Why::Damaged))
+        ));
+    });
+}
+
 /// The private key of the whole.
 fn first(person: &Person) -> KeyPair {
     let key = person.0.primary_key().key().clone();

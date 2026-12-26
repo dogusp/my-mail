@@ -9,6 +9,7 @@ Column {
 
     readonly property var limits: [
         ["info", "Hide who wrote to whom, when, and how much. Mail servers need that."],
+        ["send", "Hide blind copies from your own mail server. The copy in your Sent folder can name them too."],
         ["mail", "Hide the subject in every program. With a key it is hidden, with a certificate it isn't."],
         ["people", "Protect what the others do with it. They can pass it on."],
         ["key", "Help when a key is lost. Without its backup, encrypted mail stays closed, for my-mail too."],

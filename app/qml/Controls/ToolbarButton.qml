@@ -33,8 +33,19 @@ T.Button {
     font.weight: Theme.weightMedium
 
     contentItem: Item {
-        implicitWidth: control.showText ? label.x + label.implicitWidth : icon.width
-        implicitHeight: label.implicitHeight
+        implicitWidth: control.showText ? label.x + natural.implicitWidth : icon.width
+        implicitHeight: natural.implicitHeight
+
+        // How wide the words are by themselves. The label can't say: on Windows it says something else once it was given a width,
+        // from which that of the button comes, and that went round in circles.
+        Text {
+            id: natural
+
+            visible: false
+            text: control.text
+            textFormat: Text.PlainText
+            font: control.font
+        }
 
         Icon {
             id: icon
@@ -51,7 +62,6 @@ T.Button {
             visible: control.showText
             x: icon.visible ? icon.width + control.spacing : 0
             anchors.verticalCenter: parent.verticalCenter
-            // Not by its own implicit width, from which that of the control comes: on Windows it went round in circles.
             width: Math.max(0, parent.width - x)
             text: control.text
             textFormat: Text.PlainText

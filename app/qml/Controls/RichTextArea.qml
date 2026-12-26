@@ -353,7 +353,16 @@ T.TextArea {
             const link = area.linkAt(mouse.x, mouse.y)
             const at = pictureUnder(mouse.x, mouse.y)
             if (mouse.button === Qt.LeftButton && (mouse.modifiers & Qt.ControlModifier) && link.length > 0) {
-                area.linkOpened(link)
+                // It may have come with what is quoted, and its words can name another place. So the first press shows where it leads, in the
+                // bar under it, and only then it opens.
+                const isShown = area.activeFocus && area.link === link && area.selectedText.length === 0
+                if (isShown) {
+                    area.linkOpened(link)
+                } else {
+                    area.forceActiveFocus(Qt.MouseFocusReason)
+                    area.cursorPosition = area.positionAt(mouse.x, mouse.y)
+                    area.refresh()
+                }
             } else if (at >= 0 && mouse.button !== Qt.MiddleButton) {
                 area.forceActiveFocus(Qt.MouseFocusReason)
                 area.choosePicture(at)

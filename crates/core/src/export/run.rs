@@ -273,11 +273,11 @@ impl<S: Source> Fetch<S> {
         };
         let (part, folder) = (part.to_path_buf(), self.root.join(folder));
         let stem = stem_of(message, self.item.date, &self.zone, &folder);
-        let found = blocking(move || {
-            Ok(part.is_file()
-                && (disk::is_put(&part, &folder, &stem, EML)?
-                    || disk::is_put(&part, &folder, names::shorter(&stem), EML)?))
-        });
+        let id = self.item.id;
+        let found =
+            blocking(
+                move || Ok(part.is_file() && disk::is_message_put(&part, &folder, &stem, id)?),
+            );
         found.await.map_err(Miss::Disk)
     }
 
@@ -315,8 +315,6 @@ async fn fetch_into<S: Source>(
     }
     Ok(file)
 }
-
-const EML: &str = ".eml";
 
 fn stem_of(message: &MessageSummary, date: Timestamp, zone: &TimeZone, folder: &Path) -> String {
     names::message(
@@ -642,7 +640,7 @@ impl<S: Source> Run<S> {
         }
         let part = disk::message_part(&self.root, item.id);
         if !message.is_put {
-            let (root, from) = (self.root.clone(), part.clone());
+            let (root, from, id) = (self.root.clone(), part.clone(), item.id);
             let stem = stem_of(
                 &message.message,
                 item.date,
@@ -652,13 +650,7 @@ impl<S: Source> Run<S> {
             let put = blocking(move || {
                 disk::make_folder(&root, &place)?;
                 let folder = root.join(&place);
-                match disk::put(&from, &folder, &stem, EML) {
-                    // Some disks take less: one that is encrypted, for example.
-                    Err(error) if error.kind() == Io::InvalidFilename => {
-                        disk::put(&from, &folder, names::shorter(&stem), EML)
-                    }
-                    put => put,
-                }
+                disk::put_message(&from, &folder, &stem, id)
             });
             put.await.map_err(|error| self.held_by(&error))?;
         }

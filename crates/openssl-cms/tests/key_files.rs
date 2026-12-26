@@ -300,6 +300,20 @@ fn a_file_cannot_keep_the_processor_busy() {
     ));
 }
 
+/// To look whether the numbers of a key fit takes a while: only so many are looked at.
+#[test]
+fn a_file_with_very_many_keys_is_refused() {
+    let (_, _, mara) = mara();
+    let plain = mara.key.private_key_to_pkcs8().unwrap();
+    let with = |count| {
+        let bags = vec![bag(1, &plain); count].concat();
+        KeyFile::open(&open_file(&[bags]), b"x")
+    };
+    let few = with(20);
+    assert!(!matches!(few, Err(Error::TooLarge)), "{few:?}");
+    assert!(matches!(with(21), Err(Error::TooLarge)));
+}
+
 #[test]
 fn a_file_protected_in_a_way_nobody_uses_is_refused() {
     let way = |kind: &[u8], values: &[u8]| der(0x30, &[&der(6, &[kind]), values]);

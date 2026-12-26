@@ -272,6 +272,25 @@ async fn an_address_that_is_written_in_another_way_has_the_same_key() {
     }
 }
 
+/// "Send it along with my messages", on and off.
+#[tokio::test]
+async fn our_key_goes_along_only_if_the_user_wants_it() {
+    let (desk, key) = Desk::with_pgp().await;
+    desk.meets(MATEO, 1).await;
+    for goes_along in [true, false] {
+        let set = desk
+            .keys
+            .store
+            .choose_for_own_key(key, move |choices| choices.goes_along = goes_along);
+        set.await.unwrap();
+        for protection in [Protection::Signed, Protection::Encrypted] {
+            let made = desk.makes(protection, (&[MATEO], &[]), Readers::ToAndCc, &[MATEO]);
+            let has_it = made.await.unwrap().contains("\r\nAutocrypt:");
+            assert_eq!(has_it, goes_along, "{protection:?}");
+        }
+    }
+}
+
 /// The version of an encrypted draft for its server, by the real program.
 #[tokio::test]
 async fn a_draft_for_the_server_can_be_read_by_its_writer_alone() {

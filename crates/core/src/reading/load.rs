@@ -464,6 +464,10 @@ impl<M: Mailbox> Reader<M> {
             outer: Arc::clone(body),
             arrived: message.received_at,
             account: account.map_or_else(String::new, |account| account.address.to_string()),
+            shown_from: message
+                .from
+                .as_ref()
+                .map(|from| from.address.as_str().to_owned()),
             chosen,
             trying: job.trying.clone(),
             wanted: job.wanted.clone(),

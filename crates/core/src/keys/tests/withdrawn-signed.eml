@@ -1,0 +1,25 @@
+From: Mateo Ruiz <mateo@example.org>
+To: me@example.com
+Subject: Tomorrow
+MIME-Version: 1.0
+Autocrypt: addr=mateo@example.org; keydata=mDMEay8+IBYJKwYBBAHaRw8BAQdAjdpQSqSoDlwgV4dndTX51SFXBxB5TJN436T/m51vMR+IeAQgFgoAIBYhBC7MwE98T8sVbgzb9JWD8OckX9d3BQJrLz4gAh0AAAoJEJWD8OckX9d30jkA/i89fnxJcMjqEkDgD0/iJehGtUfIz2zxfbe4uA+EJGlkAQDI8cJIL/2EYE2QJoRfx834h6BrIEUe3GI12sIPqOXXC7QeTWF0ZW8gUnVpeiA8bWF0ZW9AZXhhbXBsZS5vcmc+iJMEExYKADsWIQQuzMBPfE/LFW4M2/SVg/DnJF/XdwUCay8+IAIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAKCRCVg/DnJF/Xd6p9AP9AXmHDy9Tx2EzIIqI0RGyxDIswIQC/rsnXjAfPlWh9ZgEAl6mKYCyK57+MQdtF05g91hk6xkMcxbulM9vizzU6BQ4=
+Content-Type: multipart/signed; micalg=pgp-sha512;
+ protocol="application/pgp-signature"; boundary=out
+
+--out
+Content-Type: text/plain; charset=utf-8
+
+See you at nine.
+
+--out
+Content-Type: application/pgp-signature
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYKAB0WIQQuzMBPfE/LFW4M2/SVg/DnJF/XdwUCay8+IAAKCRCVg/DnJF/X
+dwaUAP91WGyKBTE1Ypbt2GTrLfYuLSukgxNiNVAnDFEVNu4sMQD7B3D9/IUX+y0e
+xP+IfN/rwLdaRqaZafxXT59NFxiCIw4=
+=n6wm
+-----END PGP SIGNATURE-----
+
+--out--

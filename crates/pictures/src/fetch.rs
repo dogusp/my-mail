@@ -175,6 +175,17 @@ impl Fetcher {
         }
         let host = url.host_str().ok_or(FetchError::Address)?;
         let _asked = self.asked.for_picture(host);
+        match self.send(url).await {
+            // A server may close a connection it kept open at the moment it is asked again. That says nothing about the picture.
+            Err(error) if !error.is_connect() && problem(&error) == FetchError::Unreachable => {
+                self.send(url).await
+            }
+            result => result,
+        }
+        .map_err(|error| problem(&error))
+    }
+
+    async fn send(&self, url: &Url) -> reqwest::Result<reqwest::Response> {
         self.http
             .get(url.clone())
             .header(
@@ -184,7 +195,6 @@ impl Fetcher {
             .header(ACCEPT_LANGUAGE, "en")
             .send()
             .await
-            .map_err(|error| problem(&error))
     }
 }
 

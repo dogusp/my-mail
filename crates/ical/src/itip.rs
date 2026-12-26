@@ -50,6 +50,9 @@ const ANSWERED: &str = "X-MY-MAIL-ANSWERED";
 /// The most single occurrences an answer or a cancellation is about: each is looked for by itself. People send one.
 const MAX_SINGLE: usize = 200;
 
+/// So much of what a guest writes beside an answer is kept, in characters. It comes into the calendar with each day he answers.
+const MAX_COMMENT: usize = 2000;
+
 /// The most comparisons of single occurrences of an answer or a cancellation with changed ones of the calendar.
 const MAX_COMPARED: usize = 100_000;
 /// How much the series of the calendar may be counted for one message.
@@ -639,7 +642,10 @@ impl Message {
                 claims: claims.all(),
                 comment: Some(event.comment())
                     .filter(|comment| !comment.is_empty())
-                    .unwrap_or_else(|| who.comment.clone()),
+                    .unwrap_or_else(|| who.comment.clone())
+                    .chars()
+                    .take(MAX_COMMENT)
+                    .collect(),
                 occurrence: id,
                 who,
             };

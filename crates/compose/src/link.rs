@@ -8,7 +8,8 @@ use url::Url;
 ///
 /// Links go to the web or to a mail address, as in the messages my-mail shows (ARCHITECTURE §7.1).
 /// A web address may be written without its scheme (`example.com/a`) and a mail address without
-/// `mailto:`.
+/// `mailto:`. A user's name and password are left out, as in the messages shown: before the `@` of
+/// `https://www.example.com@elsewhere.example` stands whatever its writer wants to be taken for the place.
 #[must_use]
 pub fn link_target(typed: &str) -> Option<String> {
     let typed = typed.trim();
@@ -16,9 +17,13 @@ pub fn link_target(typed: &str) -> Option<String> {
         matches!(url.scheme(), "http" | "https") && url.has_host()
             || url.scheme() == "mailto" && url.path().contains('@')
     };
-    if let Ok(url) = Url::parse(typed)
+    if let Ok(mut url) = Url::parse(typed)
         && allowed(&url)
     {
+        if url.scheme() != "mailto" {
+            url.set_username("").ok()?;
+            url.set_password(None).ok()?;
+        }
         return Some(url.into());
     }
     if let Ok(address) = typed.parse::<EmailAddress>() {
@@ -58,6 +63,10 @@ mod tests {
     fn addresses_are_completed() {
         for (typed, target) in [
             (" https://example.com ", "https://example.com/"),
+            (
+                "https://www.example.com:x@example.org/a",
+                "https://example.org/a",
+            ),
             ("http://intranet/a b", "http://intranet/a%20b"),
             ("example.com/a?b=1&c", "https://example.com/a?b=1&c"),
             ("example.com:8080/x", "https://example.com:8080/x"),

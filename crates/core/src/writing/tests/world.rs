@@ -81,6 +81,9 @@ pub(super) trait World: Sized {
     /// From now on its servers put copies into Sent by themselves, some time later, or not, where that is not the same for all.
     fn keeps(&self, _how: u8) {}
 
+    /// my-mail ended, or was killed. A request that was on its way then is still done, and nobody hears of it.
+    fn ended(&self, _is_killed: bool) {}
+
     /// Whether nothing of ours lies at these servers that is not wanted any more. `rows` is what is here.
     fn is_tidy(&self, _rows: &[DraftRow]) -> bool {
         true

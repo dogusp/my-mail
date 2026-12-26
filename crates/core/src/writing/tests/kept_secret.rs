@@ -205,6 +205,31 @@ async fn what_was_switched_on_by_an_error_goes_off_with_it() {
     }
 }
 
+/// "Don't encrypt" was said while nobody in the mail is marked. For somebody who is, that was never said.
+#[tokio::test]
+async fn what_was_decided_for_others_does_not_count_for_somebody_who_always_gets_it_encrypted() {
+    let mut bench = Bench::new().await;
+    bench.locks.with(&[SAM]);
+    let compose = bench.written(WORDS).await;
+    let offers = |state: &DraftState| matches!(state.protection.bar, ProtectionBar::Offer(_));
+    bench.state(compose, offers).await;
+    protect(&bench, compose, MailProtection::Encrypted);
+    bench.state(compose, is_encrypted).await;
+    protect(&bench, compose, MailProtection::None);
+    bench.state(compose, |state| !is_encrypted(state)).await;
+    bench.locks.change(|state| {
+        state.always.insert(SAM.to_owned());
+    });
+    bench.state(compose, is_for_everybody).await;
+    // Now he says it of him, and it stays so.
+    protect(&bench, compose, MailProtection::None);
+    bench.state(compose, |state| !is_encrypted(state)).await;
+    bench.sends(compose).await;
+    bench.outbox_is_empty().await;
+    assert!(locks::inside(bench.graph.sent()[0].raw.as_deref().unwrap_or_default()).is_none());
+    bench.stop().await;
+}
+
 /// It is certain that he is not marked, and only the rest isn't known: that keeps no mail from going.
 #[tokio::test]
 async fn an_error_about_somebody_who_is_not_marked_stops_nothing() {

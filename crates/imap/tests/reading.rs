@@ -509,6 +509,33 @@ async fn one_message_is_found_by_its_exact_id() {
     );
 }
 
+/// "Every number there is" is a short answer, and reading each of them would take for ever, or all of the memory.
+#[tokio::test]
+async fn a_server_that_names_every_number_is_not_believed() {
+    let everything = "* ESEARCH (TAG \"{tag}\") UID ALL 1:4294967295\r\n{tag} OK\r\n";
+    for limit in ["", " MESSAGELIMIT=1"] {
+        let fake = Fake::with_mails(&format!("{EVERYTHING}{limit}"), 12);
+        let mut connection = fake.connect().await;
+        let inbox = inbox();
+        // The index knows nothing, and the list of what came since says all.
+        fake.trick(
+            "HEADER Message-ID",
+            Trick::Say("* ESEARCH (TAG \"{tag}\") UID\r\n{tag} OK\r\n".to_owned()),
+        );
+        fake.trick("RETURN (ALL) UID 11:", Trick::Say(everything.to_owned()));
+        let found = connection
+            .find_message(at(&inbox), "<m12@example.org>", Some(uid(11)))
+            .await;
+        assert!(matches!(found, Err(ImapError::Incomplete)), "{found:?}");
+    }
+    let fake = Fake::with_mails(EVERYTHING, 12);
+    let mut connection = fake.connect().await;
+    let inbox = inbox();
+    fake.trick("UID SEARCH", Trick::Say(everything.to_owned()));
+    let newest = connection.newest_uids(at(&inbox), 3).await.unwrap();
+    assert_eq!(newest.len(), 3);
+}
+
 #[tokio::test]
 async fn the_beginning_of_a_content_is_enough() {
     let fake = Fake::with_mails(EVERYTHING, 1);

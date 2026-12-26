@@ -24,6 +24,8 @@ const KEYS: usize = 1000;
 const SIGNATURES: usize = 1000;
 /// The most names on one key.
 const NAMES: usize = 100;
+/// The most parts one key has below its first.
+const PARTS: usize = 100;
 /// The longest name.
 const NAME: usize = 2048;
 
@@ -196,6 +198,34 @@ impl PublicKeys {
         Self::read(&out).ok()
     }
 
+    /// The one key that is here with only those signatures whose places, counted from 0, are in `places`. A name or a part that has
+    /// none left goes as well.
+    pub(crate) fn only_signed(&self, places: &[u32]) -> Option<Self> {
+        let [key] = &self.0[..] else {
+            return None;
+        };
+        let (mut packets, mut out) = (Packets::new(key), Vec::new());
+        // What is written only once something signed follows it.
+        let mut waits: Option<Packet<'_>> = None;
+        let mut place = 0;
+        while let Some(packet) = packets.next().ok()? {
+            match packet.tag {
+                SIGNATURE => {
+                    if places.contains(&place) {
+                        if let Some(part) = waits.take() {
+                            packets::write(&mut out, part.tag, &[&part.body]).ok()?;
+                        }
+                        packets::write(&mut out, packet.tag, &[&packet.body]).ok()?;
+                    }
+                    place += 1;
+                }
+                PUBLIC_KEY => packets::write(&mut out, packet.tag, &[&packet.body]).ok()?,
+                _ => waits = Some(packet),
+            }
+        }
+        Self::read(&out).ok()
+    }
+
     /// One text with all of them, as other programs read it.
     #[must_use]
     pub fn to_text(&self) -> Vec<u8> {
@@ -213,7 +243,7 @@ impl PublicKeys {
     ///
     /// # Errors
     /// The place of the first key that has a part of a kind this crate does not know.
-    pub(crate) fn parts(&self) -> Result<Vec<Vec<Subkey>>, usize> {
+    pub fn parts(&self) -> Result<Vec<Vec<Subkey>>, usize> {
         let of = |(at, key): (usize, &Vec<u8>)| parts(key).ok_or(at);
         self.0.iter().enumerate().map(of).collect()
     }
@@ -383,7 +413,7 @@ fn read(file: &[u8], kind: Kind, mut give: impl FnMut(&[u8])) -> Result<(), Refu
     // private key behind.
     let mut keys = Zeroizing::new(Vec::with_capacity(3 * bytes.len()));
     let mut starts = Vec::new();
-    let (mut signatures, mut names, mut is_picture) = (0, 0, false);
+    let (mut signatures, mut names, mut parts, mut is_picture) = (0, 0, 0, false);
     let mut packets = Packets::new(&bytes);
     while let Some(packet) = packets.next()? {
         let Packet { tag, body } = &packet;
@@ -394,7 +424,7 @@ fn read(file: &[u8], kind: Kind, mut give: impl FnMut(&[u8])) -> Result<(), Refu
             if starts.len() == KEYS {
                 return Err(Refused::TooLarge);
             }
-            (signatures, names, is_picture) = (0, 0, false);
+            (signatures, names, parts, is_picture) = (0, 0, 0, false);
             starts.push(keys.len());
         }
         if starts.is_empty() {
@@ -409,10 +439,12 @@ fn read(file: &[u8], kind: Kind, mut give: impl FnMut(&[u8])) -> Result<(), Refu
             SIGNATURE => signatures += 1,
             USER_ID => names += 1,
             USER_ATTRIBUTE => {}
-            tag if tag == own || tag == below => {}
+            tag if tag == below => parts += 1,
+            tag if tag == own => {}
             _ => return Err(Refused::Damaged),
         }
-        if signatures > SIGNATURES || names > NAMES || (*tag == USER_ID && body.len() > NAME) {
+        let is_flooded = signatures > SIGNATURES || names > NAMES || parts > PARTS;
+        if is_flooded || (*tag == USER_ID && body.len() > NAME) {
             return Err(Refused::TooLarge);
         }
         // A picture goes, and with it the signatures that follow it.
@@ -557,6 +589,28 @@ mod tests {
     }
 
     #[test]
+    fn a_key_keeps_the_signatures_that_count() {
+        let first = (6, &[4, 0, 0, 0, 0, 27][..]);
+        let read = |packets: &[(u8, &[u8])]| PublicKeys::read(&file(packets)).unwrap();
+        let key = read(&[
+            first,
+            (2, &[1]),
+            (13, b"Mara"),
+            (2, &[2]),
+            (2, &[3]),
+            (13, b"M"),
+            (2, &[4]),
+            (14, &[3]),
+            (2, &[5]),
+        ]);
+        let left = [first, (13, b"Mara"), (2, &[3]), (14, &[3]), (2, &[5])];
+        assert_eq!(key.only_signed(&[2, 4, 99]), Some(read(&left)));
+        assert_eq!(key.only_signed(&[0, 1, 2, 3, 4]), Some(key.clone()));
+        assert_eq!(key.only_signed(&[]), Some(read(&[first])));
+        assert_eq!(PublicKeys::together([&key, &key]).only_signed(&[0]), None);
+    }
+
+    #[test]
     fn a_private_key_is_never_taken_for_a_public_one() {
         let private = file(&[(5, &[1]), (13, b"Mara"), (7, &[1])]);
         let public = file(&[(6, &[1]), (13, b"Mara")]);
@@ -596,6 +650,8 @@ mod tests {
         assert_eq!(with(2, &[1], SIGNATURES + 1), Err(Refused::TooLarge));
         assert_eq!(with(13, &[1], NAMES), Ok(1));
         assert_eq!(with(13, &[1], NAMES + 1), Err(Refused::TooLarge));
+        assert_eq!(with(14, &[1], PARTS), Ok(1));
+        assert_eq!(with(14, &[1], PARTS + 1), Err(Refused::TooLarge));
         assert_eq!(with(13, &[1; NAME], 1), Ok(1));
         assert_eq!(with(13, &[1; NAME + 1], 1), Err(Refused::TooLarge));
         assert_eq!(with(6, &[1], KEYS - 1), Ok(KEYS));

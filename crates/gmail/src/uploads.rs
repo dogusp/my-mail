@@ -11,6 +11,9 @@
 //! Every message goes this way, also a small one: it is one request more, and Gmail's other ways
 //! have no answer to "did it arrive?".
 //!
+//! What replaces a draft's content has no condition at Gmail. So the draft is looked at once more before its last piece, unless that is the
+//! first request after the session began.
+//!
 //! The session's address is a secret of its own. No access token is sent to it, as in Google's
 //! examples, and it is never logged.
 
@@ -28,6 +31,7 @@ use url::Url;
 use crate::client::{
     Answer, Call, Failure, GmailClient, Repeat, read_body, transport_error, unexpected,
 };
+use crate::drafts::Draft;
 use crate::error::GmailError;
 use crate::tokens::AccessTokens;
 
@@ -124,6 +128,8 @@ pub(crate) struct Upload<'a> {
     /// Whether it may be done twice: replacing a draft's content may, making one may not.
     pub(crate) repeat: Repeat,
     pub(crate) units: u32,
+    /// The draft whose content it replaces, as it was seen right before. The last piece does that, and it can come long after.
+    pub(crate) last_seen: Option<&'a Draft>,
     /// Told how many bytes arrived, after each piece.
     pub(crate) progress: &'a (dyn Fn(u64) + Send + Sync),
 }
@@ -160,7 +166,9 @@ impl<T: AccessTokens> GmailClient<T> {
         loop {
             let session = self.begin(upload, size).await?;
             sessions += 1;
-            match self.fill(upload, &mut message, &session, size).await? {
+            let is_first = sessions == 1;
+            let filled = self.fill(upload, &mut message, &session, size, is_first);
+            match filled.await? {
                 Ok(answer) => return answer.read(parse).map_err(|error| ends(error, true)),
                 Err(lost) if sessions >= MAX_SESSIONS => return Err(lost),
                 Err(_) => tracing::debug!("the upload's session is gone; beginning another"),
@@ -202,12 +210,23 @@ impl<T: AccessTokens> GmailClient<T> {
         message: &mut Content<'_>,
         session: &Session,
         size: u64,
+        mut was_just_seen: bool,
     ) -> Result<Result<Answer, GmailError>, GmailError> {
         let (mut arrived, mut most, mut retry) = (0, 0, 0);
         // The last piece left and nobody said what became of it.
         let mut in_doubt = false;
         loop {
             let end = (arrived + PIECE).min(size);
+            if let Some(draft) = upload.last_seen
+                && !was_just_seen
+                && (arrived < size && end == size)
+            {
+                // The session has done nothing yet: whatever is in the draft now is not from this piece.
+                self.is_still(draft)
+                    .await
+                    .map_err(|error| ends(error, in_doubt))?;
+            }
+            was_just_seen = false;
             let sent = if arrived < size {
                 self.piece(message, session, arrived, end, size).await
             } else {
@@ -261,7 +280,7 @@ impl<T: AccessTokens> GmailClient<T> {
     }
 
     /// Waits before a session is asked again after `failed`; gives `failed` back when it is final.
-    async fn wait(&self, failed: GmailError, retry: u32) -> Result<(), GmailError> {
+    pub(crate) async fn wait(&self, failed: GmailError, retry: u32) -> Result<(), GmailError> {
         let policy = self.inner.config.retry;
         let passing = matches!(
             failed,

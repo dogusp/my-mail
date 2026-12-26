@@ -2,8 +2,12 @@
 // other way to reach from Rust (docs/ARCHITECTURE.md §2).
 #pragma once
 
+#include <memory>
+
+#include <QtCore/QByteArray>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
+#include <QtGui/QGuiApplication>
 #include <QtQml/QQmlApplicationEngine>
 
 namespace mymail {
@@ -18,6 +22,11 @@ namespace mymail {
 //   Qt's own QML directory, never from `QML_IMPORT_PATH`, `QML2_IMPORT_PATH` or the working
 //   directory; QML plugins load only next to those modules.
 void secureEngine(QQmlApplicationEngine& engine);
+
+// Qt's application, which is told the name the program was started by and nothing else of the command line. Qt has options of its own
+// there that load libraries (`-platformpluginpath`), and the command line can hold what a link brought: on Windows a quote in it ends the
+// argument.
+std::unique_ptr<QGuiApplication> newApplication(const QByteArray& program);
 
 // The import paths `secureEngine` sets, in order.
 QStringList allowedImportPaths();

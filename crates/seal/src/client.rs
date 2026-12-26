@@ -525,6 +525,24 @@ impl Seals {
         Ok(looked)
     }
 
+    /// The one key in `key` without the signatures that say nothing of it. Anybody can hang as many of them on a key as he likes,
+    /// and with too many of them nothing new of its owner would fit.
+    ///
+    /// # Errors
+    /// [`Why::Damaged`] if it is not one key that can be read; and as for [`check_smime`](Self::check_smime).
+    pub async fn clean(&self, key: &PublicKeys) -> Result<PublicKeys, Error> {
+        let [one] = key.all() else {
+            return Err(Why::Damaged.into());
+        };
+        let work = Work::Content(ContentWork::Clean { key: one.clone() });
+        let mut done = self.ask(work, &[]).await?;
+        match (done.answers.pop(), done.answers.len()) {
+            // Only what was there can be left: the helper writes no key.
+            (Some(Answer::Counts(places)), 0) => key.only_signed(&places).ok_or(Error::Nonsense),
+            (answer, _) => Err(cannot(answer.as_ref())),
+        }
+    }
+
     /// Looks at a key of our own, tries its passphrase, and says what can be done with it here.
     ///
     /// # Errors

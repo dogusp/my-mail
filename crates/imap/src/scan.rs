@@ -489,7 +489,8 @@ impl Connection {
         if !(listing.said && listing.whole) {
             return Err(ImapError::Incomplete);
         }
-        Ok(listing.uids)
+        // A server can say more than it was asked for, up to every number there is.
+        Ok(listing.uids.split_newest(u64::from(count)).0)
     }
 
     /// Reads up to 500 messages for a list, the newest of `uids` first; the others are in

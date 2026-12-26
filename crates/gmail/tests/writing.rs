@@ -4,12 +4,13 @@
 
 mod common;
 
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
 
 use common::{config, count, mailbox};
-use my_mail_gmail::fake::{FakeGmail, FakeTokens, Fault};
+use my_mail_gmail::fake::{FakeGmail, FakeTokens, Fault, Listener};
 use my_mail_gmail::{
-    ErrorKind, GmailClient, GmailError, Insertion, LabelId, MAX_DRAFT_BYTES, RetryPolicy,
+    DraftId, ErrorKind, GmailClient, GmailError, Insertion, LabelId, MAX_DRAFT_BYTES, RetryPolicy,
     SendAttempt, Settled, SystemLabel,
 };
 use my_mail_model::Timestamp;
@@ -377,6 +378,112 @@ async fn a_draft_sent_during_its_update_is_gone() {
     let error = client.update_draft(&draft, large, &send).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotFound);
     assert_eq!(gmail.drafts().len(), 0);
+}
+
+/// Between a request that failed and the same one again another device writes into the draft. That stays, and nothing takes its place.
+#[tokio::test]
+async fn a_draft_changed_while_a_request_waits_to_be_repeated_stays() {
+    struct Other {
+        gmail: Weak<FakeGmail>,
+        draft: DraftId,
+        what: &'static str,
+        turns: Mutex<u8>,
+    }
+    impl Listener for Other {
+        fn comes<'a>(
+            &'a self,
+            request: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Option<Fault>> + Send + 'a>> {
+            Box::pin(async move {
+                if !request.starts_with(self.what) {
+                    return None;
+                }
+                let mut turns = self.turns.lock().unwrap();
+                *turns += 1;
+                (*turns == 1).then(|| {
+                    let gmail = self.gmail.upgrade().unwrap();
+                    gmail.rewrite_draft(&self.draft, &letter("theirs"));
+                    Fault::status(503, "backendError")
+                })
+            })
+        }
+
+        fn goes<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+    }
+    for what in ["DELETE", "PUT /upload/gmail/v1/sessions"] {
+        let (gmail, client) = mailbox().await;
+        let gmail = Arc::new(gmail);
+        let draft = client
+            .create_draft(letter("1"), None, &quiet)
+            .await
+            .unwrap();
+        gmail.listen(Arc::new(Other {
+            gmail: Arc::downgrade(&gmail),
+            draft: draft.id.clone(),
+            what,
+            turns: Mutex::new(0),
+        }));
+        if what == "DELETE" {
+            let error = client.delete_draft(&draft).await.unwrap_err();
+            assert!(matches!(error, GmailError::DraftChanged), "{error}");
+        } else {
+            let error = client
+                .update_draft(&draft, letter("2"), &quiet)
+                .await
+                .unwrap_err();
+            // The piece had no clear answer, and may still have been ours.
+            assert_eq!(error.kind(), ErrorKind::OutcomeUnknown, "{error}");
+        }
+        let now = gmail.drafts();
+        assert_eq!(now.len(), 1, "{what}");
+        assert_eq!(gmail.message(&now[0].1).unwrap().raw, letter("theirs"));
+    }
+}
+
+/// What nobody touched is deleted and replaced all the same, when Gmail fails once or a message takes several pieces.
+#[tokio::test]
+async fn a_draft_nobody_touched_is_looked_at_again_and_done_with() {
+    let (gmail, client) = mailbox().await;
+    let draft = client
+        .create_draft(letter("1"), None, &quiet)
+        .await
+        .unwrap();
+    let mut large = letter("2");
+    large.resize(9 * 1024 * 1024, b'x');
+    let looks = count(&gmail, "GET drafts/");
+    let draft = client.update_draft(&draft, large, &quiet).await.unwrap();
+    assert_eq!(count(&gmail, "GET drafts/"), looks + 2);
+    // One piece right after the look needs no other.
+    let draft = client
+        .update_draft(&draft, letter("3"), &quiet)
+        .await
+        .unwrap();
+    assert_eq!(count(&gmail, "GET drafts/"), looks + 3);
+    gmail.fail("DELETE drafts", 1, Fault::status(503, "backendError"));
+    assert!(client.delete_draft(&draft).await.unwrap());
+    assert_eq!(count(&gmail, "GET drafts/"), looks + 5);
+    assert_eq!(gmail.drafts().len(), 0);
+}
+
+/// A service that goes on failing is asked as often as the policy says, and the draft stays.
+#[tokio::test]
+async fn a_deletion_that_goes_on_failing_ends() {
+    let (gmail, client) = mailbox().await;
+    let draft = client
+        .create_draft(letter("1"), None, &quiet)
+        .await
+        .unwrap();
+    gmail.fail("DELETE drafts", 99, Fault::status(503, "backendError"));
+    let error = client.delete_draft(&draft).await.unwrap_err();
+    assert!(
+        matches!(error, GmailError::ServiceUnavailable { .. }),
+        "{error}"
+    );
+    // Once, and three times more.
+    assert_eq!(count(&gmail, "GET drafts/"), 4);
+    assert_eq!(gmail.drafts().len(), 1);
 }
 
 #[tokio::test]

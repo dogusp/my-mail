@@ -161,6 +161,8 @@ pub(crate) struct Call {
     download: bool,
     /// Many requests in one.
     batch: bool,
+    /// Whoever asks has to look before asking again.
+    once: bool,
 }
 
 impl Call {
@@ -175,6 +177,7 @@ impl Call {
             latest: None,
             download: false,
             batch: false,
+            once: false,
         }
     }
 
@@ -207,6 +210,12 @@ impl Call {
     /// `DELETE url`: what is gone stays gone.
     pub(crate) fn delete(url: Url, units: u32) -> Self {
         Self::new(Method::DELETE, url, Repeat::Harmless, units)
+    }
+
+    /// Not sent again after a failure: what it was asked on may be another by then.
+    pub(crate) fn once(mut self) -> Self {
+        self.once = true;
+        self
     }
 
     pub(crate) fn json(self, body: &Value) -> Self {
@@ -467,6 +476,9 @@ impl<T: AccessTokens> GmailClient<T> {
             }
             let failure = Failure::read(response).await;
             drop((slot, turn));
+            if call.once {
+                return Err(GmailError::from_answer(failure.error, failure.retry_after));
+            }
             let wait = self.after(&failure, call.repeat, retry)?;
             tokio::time::sleep(wait).await;
             retry += 1;

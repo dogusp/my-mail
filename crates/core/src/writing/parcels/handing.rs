@@ -221,6 +221,7 @@ async fn attempt_at_provider(
         Outlet::Server(_) => Laid {
             handed: Handed::Not(NotHanded::Stopped),
             is_other_kept: false,
+            went: None,
         },
     }
 }
@@ -322,6 +323,7 @@ impl Attempt {
                 Laid {
                     handed: handed.await,
                     is_other_kept: false,
+                    went: None,
                 }
             }
             outlet @ (Outlet::Gmail(_) | Outlet::Microsoft(_)) => {

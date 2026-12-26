@@ -1,7 +1,7 @@
 //! The command line and environment the application understands.
 //!
-//! Only our own options are read here. Every other argument is left for Qt, which takes its own
-//! (`-platform`, `-qwindowgeometry` and the like) when the application object is created.
+//! Only our own options are read here, and nobody else reads the command line: Qt has options that load libraries, and on Windows a link
+//! with a quote in it can bring arguments of its own. What isn't ours is ignored.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -88,7 +88,8 @@ pub(crate) fn usage() -> String {
          Environment:\n\
          \x20 {THEME_ENV}   Colour theme when --theme is not given\n\
          \n\
-         Qt's own options (for example -platform wayland) are passed on to Qt.\n"
+         Qt reads its own variables too (for example QT_QPA_PLATFORM=xcb), but not the\n\
+         command line.\n"
     )
 }
 

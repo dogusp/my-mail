@@ -39,8 +39,13 @@ Dialog {
     }
 
     function follow() {
-        if (saving.step.length > 0 && !visible) {
+        // One that comes while the last fades away opens it again.
+        if (saving.step.length > 0 && (!visible || keeper.leaving)) {
+            const isBack = visible
             openFromKeyboard()
+            // The last step's part had the keys, and is hidden now.
+            if (isBack)
+                Qt.callLater(dialog.focusFirst)
         } else if (saving.step.length === 0 && visible) {
             close()
         } else if (visible) {

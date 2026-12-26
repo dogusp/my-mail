@@ -65,6 +65,21 @@ TestCase {
         compare(h.beside.calls, [])
     }
 
+    // Asked for again while it fades away.
+    function test_a_card_that_comes_while_the_last_fades_away() {
+        const h = shown("password")
+        part(h, "besidePassword").text = "abc"
+        h.beside.shown = false
+        tryVerify(() => h.dialog.keeper.leaving)
+        h.beside.show("confirm")
+        // Longer than the fade.
+        wait(2 * Theme.fadeNormal + 50)
+        verify(h.dialog.opened && !h.dialog.keeper.leaving)
+        compare(h.beside.calls, [])
+        compare(part(h, "besidePassword").text, "")
+        verify(part(h, "besideButton-use").activeFocus)
+    }
+
     function test_escape_closes_it_and_tells_the_core() {
         const h = shown("confirm")
         keyClick(Qt.Key_Escape)

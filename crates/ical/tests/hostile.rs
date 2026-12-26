@@ -87,9 +87,14 @@ fn long_lines_and_open_quotes() {
         format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\n{line}\nEND:VEVENT\nEND:VCALENDAR")
     };
     #[allow(clippy::type_complexity, reason = "a table of cases")]
-    let lines: [(usize, fn(usize) -> String); 15] = [
+    let lines: [(usize, fn(usize) -> String); 16] = [
         (1_000_001, |count| {
             format!("ATTENDEE;CN={}:mailto:a@example.com", "\"".repeat(count))
+        }),
+        // Each looks for the quote that closes it, and none does.
+        (300_000, |count| {
+            let values = "\"x,".repeat(count);
+            format!("ATTENDEE;RSVP={values}\"x:mailto:a@example.com")
         }),
         (300_000, |count| {
             format!("ATTENDEE;CN=\"{}", "a:\"b;".repeat(count))
@@ -350,6 +355,31 @@ fn nothing_at_the_ends_of_time_breaks() {
         }
     }
     assert!(Rule::parse(&"X=1;".repeat(1_000_000)).is_err());
+}
+
+/// A rule can name every weekday of every week of a year, and is then asked about for every day.
+#[test]
+fn a_rule_that_names_hundreds_of_weekdays() {
+    let days = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+    let all = (1..=53).flat_map(|which| days.map(|day| format!("{which}{day},-{which}{day}")));
+    let all = all.collect::<Vec<_>>().join(",");
+    let part = |rules: usize| {
+        let rule = format!("RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=31;BYDAY={all}\n");
+        format!(
+            "BEGIN:VCALENDAR\nBEGIN:VTIMEZONE\nTZID:x\nBEGIN:STANDARD\nDTSTART:19700101T000000\n\
+             TZOFFSETFROM:+0100\nTZOFFSETTO:+0200\n{}END:STANDARD\nEND:VTIMEZONE\n\
+             BEGIN:VEVENT\nUID:1\nDTSTART;TZID=x:20261215T100000\n{rule}END:VEVENT\nEND:VCALENDAR",
+            rule.repeat(rules)
+        )
+    };
+    let read = soon_for_its_size("weekdays", 400, part, |text| {
+        let calendar = Calendar::read(text.as_bytes()).unwrap();
+        calendar.series.len()
+    });
+    assert_eq!(read, 1);
+    // They still count as before.
+    let rule = Rule::parse("FREQ=YEARLY;COUNT=3;BYDAY=53TH,-53TH,1MO").unwrap();
+    assert_eq!(rule.weekdays.len(), 3);
 }
 
 #[test]

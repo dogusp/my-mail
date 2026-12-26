@@ -101,6 +101,10 @@ struct Book {
     apart: Vec<(usize, Place)>,
     /// The mailboxes in which a draft can still be made by an upload nobody waits for any more.
     late_makes: BTreeSet<usize>,
+    /// How much was in the log when my-mail was last killed.
+    killed: Option<usize>,
+    /// The drafts a request that had no answer can still write anew.
+    late_writes: Vec<(usize, Place)>,
 }
 
 struct Inner {
@@ -273,6 +277,23 @@ impl Inner {
         made.map(|(id, _)| (side, id)).collect()
     }
 
+    /// Whether the last thing this mailbox was asked for is an upload whose answer my-mail didn't live to hear.
+    fn was_cut_by_the_end(book: &Book, side: usize) -> bool {
+        let Some(killed) = book.killed else {
+            return false;
+        };
+        let name = format!("{}: ", side + 1);
+        let of_side = |line: &&String| line.starts_with(&name);
+        let is_piece = |line: &String| line.contains(&format!(": {PIECE}"));
+        let (before, after) = book.log.split_at(killed.min(book.log.len()));
+        let mut after = after.iter().filter(of_side).peekable();
+        if after.peek().is_some() {
+            // Whatever a new start asks for first is something else.
+            return after.all(is_piece);
+        }
+        before.iter().rev().find(of_side).is_some_and(is_piece)
+    }
+
     /// The draft another device is at: this one, or the newest.
     fn draft_of(&self, side: usize, about: Option<&str>) -> Option<Place> {
         let drafts = self.sides[side].drafts();
@@ -317,6 +338,13 @@ impl Inner {
             name(side, message.as_str())
         ));
         book.record.acts.push((act, word.to_owned()));
+        if book.late_writes.contains(&(side, draft.clone())) {
+            // What is written over it was on its way before, and Gmail takes no condition along.
+            book.record.excused.push(word.to_owned());
+        }
+        if Self::was_cut_by_the_end(book, side) && !book.unheard.contains(&(side, draft.clone())) {
+            book.unheard.push((side, draft.clone()));
+        }
         let tried = book
             .tried
             .extract_if(.., |((at, place), _)| *at == side && place == draft);
@@ -529,6 +557,12 @@ impl Ear {
         if request.starts_with(PIECE) && is_unanswered {
             book.cut.insert(request.to_owned());
         }
+        if at == Moment::Write
+            && matches!(due.wrong, Some(Wrong::Late))
+            && let Some(draft) = inner.draft_of(self.side, book.about[self.side].as_deref())
+        {
+            book.late_writes.push((self.side, draft));
+        }
         if at == Moment::Make && matches!(due.wrong, Some(Wrong::Late)) {
             book.late_makes.insert(self.side);
         }
@@ -554,7 +588,13 @@ impl Ear {
                 // The drafts that are looked through are known by their `Message-ID`.
                 book.unheard.retain(|(side, _)| *side != self.side);
             }
-            let Some(at) = self.moment(&mut book, request) else {
+            let at = self.moment(&mut book, request);
+            if at != Some(Moment::Make) && book.late_makes.contains(&self.side) {
+                // Made by an earlier request that came too late, while this one was answered.
+                let made = inner.new_drafts(&book, self.side, &before);
+                book.unheard.extend(made);
+            }
+            let Some(at) = at else {
                 return;
             };
             if at == Moment::Make && book.cut.contains(request) {
@@ -745,6 +785,28 @@ impl World for Google {
         self.mails().into_iter().find(|mail| mail.id == went.id)
     }
 
+    fn ended(&self, is_killed: bool) {
+        if !is_killed {
+            return;
+        }
+        let mut book = self.0.book();
+        let book = &mut *book;
+        book.killed = Some(book.log.len());
+        // Another device can have sent it before that was written down, while my-mail was ending already.
+        let of_others = |line: &&String| line.starts_with("another device: ");
+        let since = book.log.iter().rev().take_while(of_others).count();
+        let is_sent = |line: &String| line.starts_with("another device: Sent ");
+        let (before, after) = book.log.split_at(book.log.len() - since);
+        if after.iter().any(is_sent)
+            && before
+                .last()
+                .is_some_and(|line| line.contains(&format!(": {PIECE}")))
+            && let Some((false, mail)) = book.record.went.last()
+        {
+            book.record.sent_unheard.push(mail.id.clone());
+        }
+    }
+
     fn keeps(&self, how: u8) {
         for gmail in &self.0.sides {
             gmail.keep_message_ids(how.is_multiple_of(2));
@@ -761,9 +823,11 @@ impl World for Google {
         let book = self.0.book();
         let mut places = self.0.sides.iter().enumerate().flat_map(|(side, gmail)| {
             let drafts = gmail.drafts();
-            drafts
+            // One that came when nobody waited for it any more is known to nobody.
+            let drafts = drafts
                 .into_iter()
-                .map(move |(id, message)| (id, name(side, message.as_str())))
+                .filter(|(_, message)| !gmail.came_late(message));
+            drafts.map(move |(id, message)| (id, name(side, message.as_str())))
         });
         places.all(|(id, message)| {
             let is_ours = book.drafts.get(&message).is_some_and(|mail| {

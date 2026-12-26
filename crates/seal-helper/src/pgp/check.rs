@@ -39,15 +39,36 @@ pub(super) struct Signers {
 }
 
 impl Signers {
-    /// One that cannot be read is nobody's: the others still serve.
+    /// One that cannot be read is nobody's: the others still serve. **Copies of one key are put together:** what any of them says
+    /// counts, or whoever sends an older one along would undo that the key was taken back.
     pub(super) fn new(keys: &[Vec<u8>], readers: Vec<Fingerprint>, now: SystemTime) -> Self {
-        let keys = keys.iter().filter_map(|key| Cert::from_bytes(key).ok());
         Self {
-            keys: keys.collect(),
+            keys: one_of_each(keys.iter().filter_map(|key| Cert::from_bytes(key).ok())),
             readers,
             now,
         }
     }
+}
+
+/// The keys in their order, all copies of one as one.
+pub(super) fn one_of_each(keys: impl Iterator<Item = Cert>) -> Vec<Cert> {
+    let mut found: Vec<Cert> = Vec::new();
+    for key in keys {
+        match found
+            .iter_mut()
+            .find(|one| one.fingerprint() == key.fingerprint())
+        {
+            // It fails for two different keys alone.
+            Some(known) => {
+                *known = known
+                    .clone()
+                    .merge_public(key)
+                    .unwrap_or_else(|_| known.clone())
+            }
+            None => found.push(key),
+        }
+    }
+    found
 }
 
 /// Checks signatures that stand beside the content.

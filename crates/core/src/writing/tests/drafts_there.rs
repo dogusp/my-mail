@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use my_mail_compose::{Recipient, Sender};
+use my_mail_gmail::fake::Fault;
 use my_mail_model::MessageId;
 use my_mail_store::{Agreed, DraftCopyState, DraftRow, OutboxRow, Protection};
 
@@ -14,6 +15,7 @@ use super::handing::{LONG, MOMENT, WORDS};
 use super::hidden;
 use super::office::{Office, written};
 use super::support::{Act, Bench, Mail};
+use super::wire::Spot;
 use super::world::{Moment, World, Wrong};
 
 pub(super) const MORE: &str = "and what came later";
@@ -635,6 +637,59 @@ async fn one_that_was_never_heard_of_and_changed_is_known_by_its_name() {
     hand.bench.stop().await;
 }
 
+/// The same, and the other device sends what it made of it before our look is given up. Nothing has our name any more by then, and it is known
+/// all the same that ours was there: the user is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_was_never_heard_of_changed_and_sent_is_asked_about() {
+    let mut hand = Hand::<Office<false>>::with(|config| config.late_patience = LONG).await;
+    hand.world.fail(Moment::Make, Wrong::Lost);
+    hand.world
+        .act_around(Moment::Make, true, Act::Text, "theirs".to_owned());
+    let compose = hand.bench.written(WORDS).await;
+    let is_noted = async || {
+        let rows = hand.rows().await;
+        let mut copies = rows.iter().flat_map(|row| &row.copies);
+        copies.any(|copy| copy.state == DraftCopyState::Asked && copy.remote.is_some())
+    };
+    hand.bench.until("its name was seen", is_noted).await;
+    let theirs = hand.world.drafts().remove(0);
+    hand.world.act(&theirs.id, Act::Sent, "theirs");
+    let draft = hand.bench.sends(compose).await;
+    hand.bench.outbox(is_asked).await;
+    assert!(hand.world.record().went.iter().all(|(is_ours, _)| !is_ours));
+    hand.bench.send(WritingCommand::SendAgain { draft });
+    let sent = hand
+        .bench
+        .notice(|notice| *notice == Notice::Sent { draft });
+    sent.await;
+    hand.is_nowhere().await;
+    hand.bench.stop().await;
+}
+
+/// Its upload was not heard of when the mail moved to the other account. It is found and noted there, another device sends it just before it
+/// is removed, and the server's answer is lost: the next look knows that it was there, and the user is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_is_sent_while_it_is_removed_is_asked_about() {
+    let mut hand = Hand::<Office<false>>::with(|config| config.late_patience = LONG).await;
+    let second = hand.both().await;
+    let gate = hand.world.hold(Spot::Make, 0, true);
+    let compose = hand.bench.written(WORDS).await;
+    gate.reached().await;
+    hand.world
+        .act_around(Moment::Bin, false, Act::Sent, "theirs".to_owned());
+    hand.world.fail(Moment::Bin, Wrong::Lost);
+    hand.bench.send(WritingCommand::SetAccount {
+        compose,
+        account: second,
+    });
+    hand.bench.sends(compose).await;
+    hand.bench.outbox(is_asked).await;
+    gate.open();
+    let went = hand.world.record().went;
+    assert!(went.len() == 1 && !went[0].0, "{went:?}");
+    hand.bench.stop().await;
+}
+
 /// At Gmail it is known before the next version is there. Whoever presses Send meanwhile hears it first, and it goes when they press it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn at_gmail_send_stops_while_one_is_saved_beside_one_that_is_gone() {
@@ -668,6 +723,66 @@ async fn at_gmail_send_stops_while_one_is_saved_beside_one_that_is_gone() {
     sent.await;
     hand.is_nowhere().await;
     assert_eq!(hand.world.record().went.len(), 1);
+    hand.bench.stop().await;
+}
+
+/// What was left in the first account is found gone late, when the window is closed and nothing is left to do for the mail: that is said right
+/// then, not after the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_left_behind_and_is_gone_is_told_after_the_window_closed() {
+    let mut hand = Hand::<Google>::new().await;
+    let second = hand.both().await;
+    let compose = hand.bench.written(WORDS).await;
+    let mail = hand.alone(&[WORDS]).await;
+    hand.is_settled().await;
+    hand.world.act(&mail.id, Act::Deleted, "theirs");
+    let gate = hand.world.hold(Moment::Look, false);
+    hand.bench.send(WritingCommand::SetAccount {
+        compose,
+        account: second,
+    });
+    let is_there = async || {
+        let drafts = hand.world.drafts();
+        drafts.len() == 1 && drafts[0].owner == 2
+    };
+    hand.bench.until("it is at the other one", is_there).await;
+    gate.reached().await;
+    hand.closes(compose).await;
+    assert!(hand.rows().await.iter().all(|row| !row.was_gone));
+    gate.open();
+    hand.bench.notice(is_said_to_be_gone).await;
+    hand.bench.stop().await;
+}
+
+/// The same when the mail has gone from the second account by then: it is no draft of its own any more, and that is said as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_left_behind_and_is_gone_is_told_after_the_mail_went() {
+    let mut hand = Hand::<Google>::new().await;
+    let second = hand.both().await;
+    let compose = hand.bench.written(WORDS).await;
+    let mail = hand.alone(&[WORDS]).await;
+    hand.is_settled().await;
+    hand.world.act(&mail.id, Act::Deleted, "theirs");
+    // For longer than the mail waits to hear what became of it.
+    let first = hand.world.gmail(1);
+    first.fail("GET drafts/", 1000, Fault::status(503, "backendError"));
+    hand.bench.send(WritingCommand::SetAccount {
+        compose,
+        account: second,
+    });
+    let draft = hand.bench.sends(compose).await;
+    let sent = hand
+        .bench
+        .notice(|notice| *notice == Notice::Sent { draft });
+    sent.await;
+    let is_out = async || hand.rows().await.iter().all(|row| row.id != draft);
+    hand.bench.until("nothing is left of it here", is_out).await;
+    hand.world.gmail(1).work_again();
+    let is_said = |notice: &Notice| {
+        assert!(!is_said_to_be_gone(notice), "{notice:?}");
+        matches!(notice, Notice::EarlierGone { draft: of, .. } if *of == draft)
+    };
+    hand.bench.notice(is_said).await;
     hand.bench.stop().await;
 }
 

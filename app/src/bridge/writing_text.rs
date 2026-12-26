@@ -819,6 +819,10 @@ pub(crate) fn notice(notice: &Notice, account: &str, place: &str) -> String {
             "{} was changed on another device too. That version is still in Drafts.",
             upper(&named(subject))
         ),
+        Notice::EarlierGone { subject, .. } => format!(
+            "An earlier version of {} was sent or changed on another device. It may still be in Drafts.",
+            named(subject)
+        ),
         Notice::ChangedElsewhere { subject, .. } => format!(
             "{} was changed on another device too. Both versions are in Drafts.",
             upper(&named(subject))

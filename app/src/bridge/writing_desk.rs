@@ -1631,6 +1631,7 @@ impl Desk {
             }
             Notice::ChangedElsewhere { .. }
             | Notice::OtherKept { .. }
+            | Notice::EarlierGone { .. }
             | Notice::CopyKept { .. }
             | Notice::SentChanged { .. } => Told {
                 kind: "info",

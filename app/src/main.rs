@@ -17,6 +17,7 @@ fn main() -> ExitCode {
     use_generic_platform_theme();
     collect_garbage_in_one_go();
     lock_web_engine_environment();
+    load_only_our_own_libraries();
     my_mail::run(&launch)
 }
 
@@ -49,5 +50,15 @@ fn lock_web_engine_environment() {
                 None => std::env::remove_var(name),
             }
         }
+    }
+}
+
+/// Has Qt load its plugins and its engine from its own place alone ([`my_mail::LIBRARY_VARIABLES`]). It reads them when the application
+/// object is created and when the engine starts.
+#[allow(unsafe_code)]
+fn load_only_our_own_libraries() {
+    for name in my_mail::LIBRARY_VARIABLES {
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(name) };
     }
 }

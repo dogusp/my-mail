@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use my_mail_model::Timestamp;
 use my_mail_store::{
     Kept, KeyAddress, KeyKind, KeyRef, KeySource, KeyStore, KeyWithdrawal, KeyWord, NewPeerKey,
-    OwnKeyId, StoreError, WhyWithdrawn,
+    OwnKeyId, StoreError, StrangersKey, WhyWithdrawn,
 };
 
 use super::locksmith::{For, key_address};
@@ -20,6 +20,9 @@ use crate::accounts::ports::Vault;
 
 /// Another my-mail may write the same key at the same moment, but not for ever.
 pub(super) const TRIES: usize = 5;
+
+/// How many times it is asked at one start which keys weren't seen for a year: some hundreds come each time.
+const FORGOTTEN_AT_ONCE: usize = 20;
 
 /// What the last search offered, and for whom.
 #[derive(Debug, Default)]
@@ -50,6 +53,24 @@ impl From<KeyPlace> for KeySource {
             KeyPlace::File => Self::File,
         }
     }
+}
+
+/// What is here of a key with what came of it. Most copies bring nothing new, and only for the others the helper is asked which of their
+/// signatures count.
+pub(super) async fn with_what_came(
+    bench: &impl Workshop,
+    kind: KeyKind,
+    here: &[u8],
+    came: &[u8],
+) -> Result<Vec<u8>, Fault> {
+    if let Ok(whole) = bench.merged(kind, here, came)
+        && whole == here
+    {
+        return Ok(whole);
+    }
+    let known = bench.cleaned(kind, here).await?;
+    let came = bench.cleaned(kind, came).await?;
+    bench.merged(kind, &known, &came)
 }
 
 impl<V: Vault, W: Workshop> Keys<V, W> {
@@ -197,9 +218,10 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
         for _ in 0..TRIES {
             let here = self.store.peer_key(found.key.clone()).await?;
             let bench = self.smith.bench(For::Later).await;
+            let kind = found.key.kind();
             let public = match &here {
-                Some(here) => bench.merged(found.key.kind(), &here.public, &found.public)?,
-                None => found.public.clone(),
+                Some(here) => with_what_came(&*bench, kind, &here.public, &found.public).await?,
+                None => bench.cleaned(kind, &found.public).await?,
             };
             drop(bench);
             let new = NewPeerKey {
@@ -238,11 +260,14 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
             let here = self.store.peer_key(key.clone()).await?;
             let whole = match (&here, &public) {
                 (None, None) => return Ok(()),
-                (None, Some(public)) => Some(public.clone()),
+                (None, Some(public)) => {
+                    let bench = self.smith.bench(For::Later).await;
+                    Some(bench.cleaned(key.kind(), public).await?)
+                }
                 (Some(_), None) => None,
                 (Some(here), Some(public)) => {
                     let bench = self.smith.bench(For::Later).await;
-                    let whole = bench.merged(key.kind(), &here.public, public)?;
+                    let whole = with_what_came(&*bench, key.kind(), &here.public, public).await?;
                     (whole != here.public).then_some(whole)
                 }
             };
@@ -250,10 +275,11 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
                 // Nothing new, but that it was seen.
                 let now = Timestamp::now();
                 let (who, key) = (who.clone(), key.clone());
-                self.store
-                    .peer_key_seen(who, key, KeySource::Mail, now)
-                    .await?;
-                return Ok(());
+                let seen = self.store.peer_key_seen(who, key, KeySource::Mail, now);
+                match seen.await? {
+                    Kept::NoRoom(others) if self.make_room(&others).await? => continue,
+                    _ => return Ok(()),
+                }
             };
             let new = NewPeerKey {
                 key: key.clone(),
@@ -268,6 +294,7 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
                 at: Timestamp::now(),
             };
             match self.store.keep_peer_key(new).await {
+                Ok(Kept::NoRoom(others)) if self.make_room(&others).await? => {}
                 // Where there is no room for one more that nobody asked for, it comes again with the next mail.
                 Ok(_) => return Ok(()),
                 Err(StoreError::KeyChanged) => {}
@@ -275,6 +302,70 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
             }
         }
         Err(NotDone::Changed)
+    }
+
+    /// Lets one of these go, which only came with mail, that nobody needs: the one that wasn't seen for longest. **The first key of an
+    /// address stays**, or whoever sends enough of them would push it out, and his own would be the only one, about which nobody is asked.
+    /// So does one of somebody who is always written to encrypted. Answers whether one went.
+    async fn make_room(&self, others: &[StrangersKey]) -> Result<bool, NotDone> {
+        for one in others {
+            if self.is_needed(one).await? {
+                continue;
+            }
+            let gone = self
+                .store
+                .let_go_peer_keys(vec![one.key.clone()], Timestamp::now());
+            if gone.await? > 0 {
+                return Ok(true);
+            }
+        }
+        tracing::info!("there is no room for one more key that came with a mail");
+        Ok(false)
+    }
+
+    async fn is_needed(&self, one: &StrangersKey) -> Result<bool, NotDone> {
+        let marked = self.store.always_encrypted(one.addresses.clone()).await?;
+        if !marked.is_empty() {
+            return Ok(true);
+        }
+        for address in &one.addresses {
+            let records = self.store.peer_records(Some(address.clone())).await?;
+            let ours = records.iter().filter(|its| its.kind == one.key.kind());
+            let first = ours
+                .filter(|its| its.found != KeyWord::Other)
+                .min_by_key(|its| its.first_seen);
+            if first.is_some_and(|first| first.name == *one.key.name()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lets go what only came with mail and wasn't seen for a year, but for those who are always written to encrypted.
+    pub(super) async fn forget_unseen(&self) -> Result<(), NotDone> {
+        let now = Timestamp::now();
+        // Some come at a time, and what is needed isn't named again.
+        for _ in 0..FORGOTTEN_AT_ONCE {
+            let unseen = self.store.unseen_peer_keys(now).await?;
+            if unseen.is_empty() {
+                break;
+            }
+            let (mut needed, mut over) = (Vec::new(), Vec::new());
+            for one in unseen {
+                let marked = self.store.always_encrypted(one.addresses).await?;
+                if marked.is_empty() {
+                    &mut over
+                } else {
+                    &mut needed
+                }
+                .push(one.key);
+            }
+            if !needed.is_empty() {
+                self.store.peer_keys_needed(needed, now).await?;
+            }
+            self.store.let_go_peer_keys(over, now).await?;
+        }
+        Ok(())
     }
 
     /// Puts a key on the public list, once, and notes that it is there.

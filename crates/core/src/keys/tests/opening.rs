@@ -189,6 +189,7 @@ fn asked(source: &str) -> Asked {
         outer: outer(""),
         arrived: Timestamp::now(),
         account: ME.to_owned(),
+        shown_from: None,
         chosen: Vec::new(),
         trying: None,
         wanted: Vec::new(),
@@ -269,6 +270,110 @@ async fn a_new_key_in_place_of_a_compared_one_is_a_warning_with_its_day() {
     let Some(Notice::KeyChanged { until: Some(_) }) = opened.view.notice else {
         panic!("{:?}", opened.view.notice);
     };
+}
+
+/// The key's own word that it was taken back came with a mail, and is known from then on. Made once with GnuPG, and its private key
+/// thrown away.
+#[tokio::test]
+async fn what_a_mail_says_of_a_key_that_is_here_is_kept() {
+    let desk = Desk::new().await;
+    let signed = include_str!("withdrawn-signed.eml");
+    let before = include_str!("withdrawn-before.b64").replace('\n', "");
+    let before = STANDARD.decode(before).unwrap();
+    let before = PublicKeys::read(&before).unwrap();
+    let name = before.names()[0].unwrap();
+    // As my-mail writes it.
+    let before = before.all().concat();
+    let key = my_mail_store::KeyRef::openpgp(my_mail_store::KeyName::new(name.bytes()).unwrap());
+    // Nobody knows the key: it isn't kept for that.
+    let (opened, _) = desk.read(signed).await;
+    assert!(!matches!(
+        opened.view.signature,
+        Some(Mark::SignedBy { .. })
+    ));
+    assert!(
+        desk.keys
+            .store
+            .peer_key(key.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let new = my_mail_store::NewPeerKey {
+        key: key.clone(),
+        public: before.clone(),
+        above: Vec::new(),
+        from: None,
+        addresses: vec![key_address(MATEO).unwrap()],
+        source: my_mail_store::KeySource::Mail,
+        at: Timestamp::now(),
+    };
+    desk.keys.store.keep_peer_key(new).await.unwrap();
+    desk.read(signed).await;
+    let kept = desk.keys.store.peer_key(key.clone()).await.unwrap();
+    let kept = kept.unwrap().public;
+    assert!(kept.len() > before.len());
+    // The same mail as it was sent before that brings the old copy, and nothing is forgotten.
+    let start = signed.find("keydata=").unwrap();
+    let end = start + signed[start..].find('\n').unwrap();
+    let old = format!("keydata={}", STANDARD.encode(&before));
+    let old = format!("{}{old}{}", &signed[..start], &signed[end..]);
+    let (opened, _) = desk.read(&old).await;
+    assert!(!matches!(
+        opened.view.signature,
+        Some(Mark::SignedBy { .. } | Mark::NotCompared { .. })
+    ));
+    let again = desk.keys.store.peer_key(key).await.unwrap().unwrap();
+    assert_eq!(again.public, kept);
+}
+
+/// Whoever has a stolen key sends an old copy of it along.
+#[tokio::test]
+async fn a_key_that_was_taken_back_stays_so_when_an_old_copy_comes() {
+    let desk = Desk::new().await;
+    let letter = desk.letter().await;
+    desk.read(&letter).await;
+    desk.say(&desk.mateo, KeyWord::Same).await;
+    let (before, _) = desk.read(&letter).await;
+    assert!(matches!(before.view.signature, Some(Mark::SignedBy { .. })));
+    let withdrawal = my_mail_store::KeyWithdrawal {
+        key: desk.mateo.key.clone(),
+        why: my_mail_store::WhyWithdrawn::Unsafe,
+        since: None,
+        source: my_mail_store::KeySource::PublicList,
+        learnt_at: Timestamp::now(),
+    };
+    desk.keys.store.withdraw_key(withdrawal).await.unwrap();
+    let (after, _) = desk.read(&letter).await;
+    let was_good = matches!(after.view.signature, Some(Mark::SignedBy { .. }));
+    assert!(!was_good, "{:?}", after.view.signature);
+}
+
+/// A server can find another address in the same `From` than we do. What stands on the screen is what the signature has to be of.
+#[tokio::test]
+async fn a_signature_of_another_than_the_one_shown_is_not_good() {
+    let desk = Desk::new().await;
+    desk.read(&desk.letter().await).await;
+    desk.say(&desk.mateo, KeyWord::Same).await;
+    let letter = desk.letter().await;
+    let shown = |from: &str| Asked {
+        shown_from: Some(from.to_owned()),
+        ..asked(&letter)
+    };
+    let (same, _) = desk.open(shown(MATEO)).await;
+    assert!(matches!(same.view.signature, Some(Mark::SignedBy { .. })));
+    let (other, _) = desk.open(shown("the.boss@example.com")).await;
+    let view = desk.said_now(&other).await;
+    for said in [&other.view, &view] {
+        assert!(
+            said.signature == Some(Mark::SomebodyElse)
+                && matches!(&said.notice, Some(Notice::OtherSigner(who)) if *who == [MATEO]),
+            "{:?} {:?}",
+            said.signature,
+            said.notice
+        );
+    }
 }
 
 #[tokio::test]
@@ -592,6 +697,45 @@ async fn a_certificate_counts_when_the_user_compared_it() {
     assert_eq!(details.kind, Some(KeyKind::Smime));
     // Nobody is asked about it, whoever presses.
     assert!(!desk.opening.look_up(&opened).await);
+}
+
+/// "It isn't theirs" outlives the certificate, which is here again with the next mail.
+#[tokio::test]
+async fn a_certificate_that_is_not_theirs_stays_so_after_it_was_removed() {
+    let desk = Desk::new().await;
+    let data = include_str!("signed-smime.b64");
+    let source = mail(
+        "",
+        &format!(
+            "Content-Type: application/pkcs7-mime; smime-type=signed-data\nContent-Transfer-Encoding: base64\n\n{data}"
+        ),
+    );
+    let (opened, _) = desk.read(&source).await;
+    let key = opened.view.details.signer.as_ref().unwrap().key.clone();
+    let public = include_str!("signed-smime.cer.b64").replace('\n', "");
+    let mateo = crate::keys::key_address(MATEO).unwrap();
+    let store = &desk.keys.store;
+    let new = my_mail_store::NewPeerKey {
+        key: key.clone(),
+        public: STANDARD.decode(public).unwrap(),
+        above: Vec::new(),
+        from: None,
+        addresses: vec![mateo.clone()],
+        source: my_mail_store::KeySource::Mail,
+        at: Timestamp::now(),
+    };
+    store.keep_peer_key(new).await.unwrap();
+    let said = store.say_of_peer_key(mateo.clone(), key, KeyWord::Other, Timestamp::now());
+    said.await.unwrap();
+    let (opened, _) = desk.read(&source).await;
+    assert_eq!(opened.view.signature, Some(Mark::NotTheirKey));
+    store.remove_peer(mateo.clone()).await.unwrap();
+    for _ in 0..2 {
+        let (opened, _) = desk.read(&source).await;
+        assert_eq!(opened.view.signature, Some(Mark::NotTheirKey));
+        // The mail that brings it once more doesn't put it back.
+        assert_eq!(store.peer_keys_of(mateo.clone()).await.unwrap(), []);
+    }
 }
 
 #[tokio::test]

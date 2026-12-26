@@ -1328,7 +1328,8 @@ half of the window.
 **The text.** Formats, lists, quotes, links, pictures and ten colours, all with keys (§4.2) and undo.
 - *Links*: `Ctrl+K` or the button opens a 360 panel under the button (at the text when a link is changed) with Text and Address; the selected words and a web address
   on the clipboard are filled in. With the cursor in a link a bar under it shows the address (opens it), Edit,
-  Copy, Remove link. `Ctrl`+click opens. What is typed after a link is not part of it.
+  Copy, Remove link. `Ctrl`+click puts the cursor into the link, so that the bar shows where it leads, and opens it when the bar already does: a link that came with
+  a quote can name another place than it goes to. What is typed after a link is not part of it.
 - *Pictures*: a chosen one has a 2 px accent frame and corners that resize it, never wider than the text. Its
   menu (right click, `Menu`): Fit to the text, Small, Original size, Describe the picture…, Send as an
   attachment.
@@ -3387,7 +3388,7 @@ sends nothing and moves the focus into the bar.
 | --- | --- | --- |
 | Some have only certificates, the others only keys | "Priya has a certificate and Mateo a key. One message can't be encrypted for both, so write to them separately, or find a key for Priya." (named is the side with fewer people; more than one: "Priya and Lena have certificates, Mateo has a key. …") | Find a key…, Send without encryption |
 | The same, with oneself | "Priya has a certificate, and your account has a key. One message can't be encrypted for both." | Find a key…, Send without encryption |
-| A key that took the place of a compared one | "Mateo has a new key that nobody has compared. If it isn't Mateo's, somebody else could read this." | Compare the key…, Encrypt with it anyway |
+| A key that took the place of a compared one, or came by itself with a mail where another key was already: whoever writes a mail chooses the key in it | "Mateo has a new key that nobody has compared. If it isn't Mateo's, somebody else could read this." | Compare the key…, Encrypt with it anyway |
 | Too large at Microsoft; said while files are added | "Too large to encrypt: Microsoft takes about 2 MB of files in an encrypted message." | Remove a file (the focus goes to the files), Send without encryption |
 | The keyring is locked, or one's key | "To encrypt, my-mail needs your system's keyring, and it is locked." · "To encrypt, unlock your key." Encrypt stays off until it is | Unlock… (one's key: the passphrase as in §3.39) |
 | No keyring runs | "To encrypt, my-mail needs your system's keyring, and none is running." | Try again |
@@ -3502,7 +3503,7 @@ the passphrase" (Never, After 15 minutes, When my-mail starts, Every time; "Othe
 encrypted mail by its text" (off); "People's keys" with their number and Show.
 
 **"What it can't do"** opens under "What does encrypting do?" and once with the first key: "Hide who wrote to whom, when, and how much. Mail servers
-need that." · "Hide the subject in every program. With a key it is hidden, with a certificate it isn't." · "Protect what the others do with it. They
+need that." · "Hide blind copies from your own mail server. The copy in your Sent folder can name them too." · "Hide the subject in every program. With a key it is hidden, with a certificate it isn't." · "Protect what the others do with it. They
 can pass it on." · "Help when a key is lost. Without its backup, encrypted mail stays closed, for my-mail too." · "Be found by its text, unless you
 allow that here." · "Be read on your phone or in the browser, unless your key is there as well." · "What you wrote before you switched Encrypt on may
 stay on this computer's disk for a while, though my-mail deletes it." · "Mails about meetings, such as invitations and
@@ -3516,7 +3517,7 @@ answers, can't be encrypted." (the last two approved by the owner without a draw
    is no backup, nobody can open your encrypted mail again.", "Passphrase for the backup" and "Again" ("At least 12 characters. Write it down on
    paper."), **Save the backup…**, "Later" (reminds after a week, then every month).
 3. "Club can use encryption", "Backup saved as alex-club-key.asc", "Others need your public key to write to you encrypted. It is no secret.", the
-   check boxes "Send it along with my messages" (on; "Unseen, in every message from this account.") and "Put it on the public list" (off;
+   check boxes "Send it along with my messages" (on; "Unseen, in every signed or encrypted message from this account.") and "Put it on the public list" (off;
    "keys.openpgp.org: anybody who knows your address can find it. They ask you by mail first."), **Done**.
 
 **A passphrase that is easy to guess** (2026-12-23; not drawn, approved by the owner, 2026-12-24). Where one chooses a passphrase, for the backup or
@@ -4808,7 +4809,7 @@ Settings, automatic replies and what is around them (M7):
 | Not drawn, approved by the owner, 2026-12-24: settings | "None yet" (allowed senders), "Couldn't free up space. Your mail is as it was.", "Couldn't open your browser.", "Couldn't ask the desktop to open a mail link.", "Close this window" (the keys of a message's window) |
 | Not drawn, approved by the owner, 2026-12-24: automatic replies | "On until 4 January 2027 08:00", "They start tomorrow 17:00", "UTC+1 · same time as here", "Automatic replies are off in Work", "Couldn't turn off the automatic replies. They are still on.", "my-mail isn't sure your last change was saved." with "Look again" (`warning`, over the form), "my-mail isn't sure the automatic replies are off." and "… are on again." (2026-12-23, as the toast "my-mail isn't sure “…” was sent": no answer came and it is being looked for), "Couldn't turn the automatic replies on again. They are still off.", "3 messages are still waiting to send" |
 | Not drawn, approved by the owner, 2026-12-24: automatic replies, why they couldn't be saved at other providers (2026-12-23; the middle of "Couldn't save the changes. …; people still get the text from before.") | "my-mail needs one more permission", "The Gmail API is off", "Your mail server can't be reached safely from this network", "There is no secure connection to your mail server" |
-| Not drawn, approved by the owner, 2026-12-24: another version of a draft | "Couldn't delete the other version. You're offline. Both are in Drafts.", "“Offsite” was sent or changed on another device. What is written here is a draft of its own now.", "“Offsite” was sent from another device. It is in Sent Items." (it was discarded here), "“Offsite” was sent with a change made on another device. Sent Items has what was sent." |
+| Not drawn, approved by the owner, 2026-12-24: another version of a draft | "Couldn't delete the other version. You're offline. Both are in Drafts.", "“Offsite” was sent or changed on another device. What is written here is a draft of its own now.", "“Offsite” was sent from another device. It is in Sent Items." (it was discarded here), "An earlier version of “Offsite” was sent or changed on another device. It may still be in Drafts." (the message itself is sent, may be, or was discarded; 2026-12-26), "“Offsite” was sent with a change made on another device. Sent Items has what was sent." |
 | Not drawn, approved by the owner, 2026-12-24: a copy that was on the server alone | "“Lunch” was changed on another device too. That version is still in Drafts.", "“Lunch” was sent from another device. It is in Sent Items." |
 | Not drawn, approved by the owner, 2026-12-24: something in the Outbox that was not done (the error toast; ": the disk may be full" only when it may be) | "Couldn't delete the message: the disk may be full. It is still in the Outbox.", and so "Couldn't send the message…", "Couldn't send the message without its files…", "Couldn't remove the message…" (after "It was sent, remove it"), "Couldn't look in Sent Items again…"; "The message has changed meanwhile." in place of the last sentence when it has; "Couldn't show the text of the message." with the usual reason; "Couldn't bring back the message. It stays deleted.", "Couldn't bring back the draft. It stays discarded.", "Couldn't delete the other version: the disk may be full. Both are in Drafts." |
 | Not drawn, approved by the owner, 2026-12-24: other ends of a message in the Outbox | "Too late: the message is on its way.", "The message you deleted had been sent already. It is in Sent Items.", "2 files couldn't be uploaded. Nobody has received it yet. Try again, or remove the files." When my-mail's own copy of an attached file is no longer what was attached, or can't be read: "my-mail's copy of plan.pdf is damaged or gone, so the message wasn't sent. Attach the file again." |

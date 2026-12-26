@@ -12,11 +12,9 @@ app-id: io.github.dogusp.my-mail
 # my-mail is built and tested with Qt 6.12, the LTS series. From 6.12 on the runtime brings Qt
 # WebEngine itself, with Chromium's sandbox made through Flatpak; there is no 6.12 branch of
 # io.qt.qtwebengine.BaseApp and none is coming, so there is no `base` here.
-# On 2026-12-23 the runtime is on flathub-beta only, as `6.12-beta`. KDE is moving it to Flathub:
-# when `org.kde.Platform//6.12` is there this becomes `'6.12'`, and the Flathub submission (R1)
-# needs that (docs/DEVELOPMENT.md, "Flatpak").
+# It has been on Flathub itself since 2026-12-25. A release is never made with a beta of it (.github/workflows/release.yml).
 runtime: org.kde.Platform
-runtime-version: '6.12-beta'
+runtime-version: '6.12'
 sdk: org.kde.Sdk
 sdk-extensions:
   # The Rust toolchain matching the runtime's freedesktop base (26.08).

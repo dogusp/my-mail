@@ -7,7 +7,7 @@ mod own;
 mod seal;
 
 pub(crate) use check::check;
-pub(crate) use keys::{look_at, look_at_own};
+pub(crate) use keys::{counts, look_at, look_at_own};
 pub(crate) use open::{open, unlock};
 pub(crate) use own::{change, make, take};
 pub(crate) use seal::{seal, sign};

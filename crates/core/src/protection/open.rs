@@ -83,6 +83,8 @@ pub(crate) struct Asked {
     pub(crate) arrived: Timestamp,
     /// The address of the account that got it.
     pub(crate) account: String,
+    /// Whom the message is shown as being from, where that isn't read from `source`.
+    pub(crate) shown_from: Option<String>,
     /// The keys that were chosen for it before, each with its part.
     pub(crate) chosen: Vec<(String, Vec<u8>)>,
     /// The one that is tried now.
@@ -156,8 +158,14 @@ struct Known {
     brought: PublicKeys,
     pgp: Vec<Record<Fingerprint>>,
     smime: Vec<Record<Vec<u8>>>,
+    /// What the user said of certificates that aren't here any more.
+    smime_gone: Vec<(KeyName, Found)>,
+    /// Whether everything that is known could be read.
+    is_whole: bool,
     certificates: Vec<Vec<u8>>,
     peers: Vec<PeerKey>,
+    /// Whether the message is shown as being from somebody else than it says itself.
+    is_shown_as_another: bool,
     /// When a key of theirs that the user had compared was seen last.
     compared_until: Option<Timestamp>,
 }
@@ -207,7 +215,8 @@ impl<V: Vault> Opening<V> {
                 return None;
             }
         };
-        let known = self.known(Some(&source)).await;
+        let mut known = self.known(Some(&source)).await;
+        known.is_shown_as_another = known.is_another_than(asked.shown_from.as_deref());
         let work = self.work(&known, &asked).await;
         let reader = work.reader(&known, &asked, WHOLE);
         let layers = reader.message(&source).await;
@@ -217,6 +226,9 @@ impl<V: Vault> Opening<V> {
             key: None,
             chosen: Vec::new(),
         };
+        if let Some(layers) = &layers {
+            known.meet(layers);
+        }
         let mut opened = if let Some(layers) = layers {
             self.whole(&work, &known, &asked, layers, &mut keep).await
         } else {
@@ -231,6 +243,7 @@ impl<V: Vault> Opening<V> {
                 body: Some(Arc::new(kept(&asked.outer, body, WHOLE))),
                 layers: None,
                 keys: known.listed.clone(),
+                is_shown_as_another: known.is_shown_as_another,
             }
         };
         let inside = match &opened.layers {
@@ -295,11 +308,14 @@ impl<V: Vault> Opening<V> {
             .and_then(|from| key_address(&from.to_string()));
         let Some(keys) = &self.keys else {
             known.signers = known.brought.clone();
+            known.is_whole = true;
             return known;
         };
         if let Err(error) = known.fill(keys, from.as_ref()).await {
             // What is known already still counts: a signature then says "not compared", and never more.
             tracing::warn!(%error, "what is known of keys could not be read");
+        } else {
+            known.is_whole = true;
         }
         known.signers = PublicKeys::together([&known.signers, &known.brought]);
         known
@@ -315,7 +331,7 @@ impl<V: Vault> Opening<V> {
         keep: &mut ToKeep,
     ) -> Opened {
         let layers = Arc::new(layers);
-        let mark = layers.mark(known.records());
+        let mark = known.mark(&layers);
         let mut rules = layers.rules(&mark);
         let mut view = self.view_of(&layers, known, &mark);
         keep.protection = match (layers.encryption(), layers.place()) {
@@ -380,6 +396,7 @@ impl<V: Vault> Opening<V> {
             files,
             layers: Some(layers),
             keys: known.listed.clone(),
+            is_shown_as_another: known.is_shown_as_another,
         }
     }
 
@@ -502,6 +519,7 @@ impl<V: Vault> Opening<V> {
             files: HashMap::new(),
             layers: None,
             keys: known.listed.clone(),
+            is_shown_as_another: known.is_shown_as_another,
         };
         Some((opened, keep))
     }
@@ -671,6 +689,11 @@ impl<V: Vault> Opening<V> {
         let (Some(keys), Some(from)) = (&self.keys, &known.from) else {
             return;
         };
+        // Nobody could check a word of somebody else: whoever sends it along could have written it.
+        let is_withdrawn = matches!(
+            mark.verdict,
+            Some(Verdict::Withdrawn(back)) if back.why != WhyWithdrawn::Unchecked
+        );
         let is_theirs = matches!(
             mark.verdict,
             Some(
@@ -684,9 +707,15 @@ impl<V: Vault> Opening<V> {
             .verdict
             .as_ref()
             .and_then(|verdict| known.signer_of(layers, verdict));
-        let Some(signer) = signer.filter(|_| is_theirs) else {
+        let Some(signer) = signer else {
             return;
         };
+        // That a key was taken back is its own word, whoever sent it. It is noted of a key that is here, and no other is kept for it.
+        let is_here = self::is_here(&known.peers, &signer.key);
+        let counts = is_theirs || (is_withdrawn && is_here);
+        if !counts {
+            return;
+        }
         if known.listed.iter().any(|own| own.key == signer.key) {
             return;
         }
@@ -715,6 +744,10 @@ impl<V: Vault> Opening<V> {
     }
 }
 
+fn is_here(peers: &[PeerKey], key: &KeyRef) -> bool {
+    peers.iter().any(|peer| peer.key == *key)
+}
+
 impl<V: Vault> Opens for Opening<V> {
     fn open(&self, asked: Asked) -> Coming<'_, Option<(Opened, ToKeep)>> {
         Box::pin(self.look(asked))
@@ -736,8 +769,10 @@ impl<V: Vault> Opens for Opening<V> {
             if opened.view.is_closed {
                 return same();
             }
-            let known = self.known(Some(layers.outside())).await;
-            let mark = layers.mark(known.records());
+            let mut known = self.known(Some(layers.outside())).await;
+            known.is_shown_as_another = opened.is_shown_as_another;
+            known.meet(layers);
+            let mark = known.mark(layers);
             Again::Said(Box::new(ProtectionView {
                 frames: opened.view.frames.clone(),
                 is_closed: opened.view.is_closed,
@@ -913,12 +948,57 @@ impl Known {
                     let its = self.peers.iter().find(|peer| {
                         peer.key.kind() == KeyKind::Smime && *peer.key.name() == record.name
                     });
-                    let key = its.and_then(|peer| key_in(&peer.public));
-                    self.smime.extend(key.map(|key| Record { key, found }));
+                    match its.and_then(|peer| key_in(&peer.public)) {
+                        Some(key) => self.smime.push(Record { key, found }),
+                        None => self.smime_gone.push((record.name, found)),
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Whether a message that is shown as being from `shown` says something else itself. Two that read the same `From` can find another
+    /// address in it, and what a signature is held against has to be what is on the screen.
+    fn is_another_than(&self, shown: Option<&str>) -> bool {
+        let shown = shown.and_then(key_address);
+        shown.is_some() && shown != self.from
+    }
+
+    /// Puts what the user said of certificates that were removed since to those that come with this message.
+    fn meet(&mut self, layers: &Layers) {
+        for certificate in certificates_of(layers) {
+            let Some(key) = key_in(certificate) else {
+                continue;
+            };
+            let name = KeyName::of_smime(&key);
+            if let Some((_, found)) = self.smime_gone.iter().find(|(gone, _)| *gone == name) {
+                self.smime.push(Record { key, found: *found });
+            }
+        }
+    }
+
+    /// What is said of the message as a whole.
+    fn mark(&self, layers: &Layers) -> Mark {
+        let mut mark = layers.mark(self.records());
+        let is_good = matches!(
+            mark.verdict,
+            Some(
+                Verdict::InOrder(_)
+                    | Verdict::NotChecked(_)
+                    | Verdict::NotCompared { .. }
+                    | Verdict::KeyChanged
+                    | Verdict::ForOthers { .. }
+            )
+        );
+        if is_good && self.is_shown_as_another {
+            let its = self.from.iter().map(|from| from.as_str().to_owned());
+            mark.verdict = Some(Verdict::OtherSender(its.collect()));
+        } else if is_good && !self.is_whole {
+            // The user may have said that it isn't theirs.
+            mark.verdict = Some(Verdict::NotCompared { is_first: false });
+        }
+        mark
     }
 
     fn records(&self) -> Records<'_> {
@@ -945,8 +1025,10 @@ impl Known {
 
     /// Whether my-mail heard elsewhere that the key was taken back.
     fn withdrawn(&self, signer: &Signer) -> Option<Withdrawn> {
-        let peer = self.peers.iter().find(|peer| peer.key == signer.key)?;
-        let withdrawal = peer.withdrawal.as_ref()?;
+        let peers = self.peers.iter().map(|peer| (&peer.key, &peer.withdrawal));
+        let own = self.listed.iter().map(|own| (&own.key, &own.withdrawal));
+        let mut its = peers.chain(own).filter(|(key, _)| **key == signer.key);
+        let withdrawal = its.find_map(|(_, withdrawal)| withdrawal.as_ref())?;
         Some(Withdrawn {
             why: match withdrawal.why {
                 Reason::Unsafe => WhyWithdrawn::Unsafe,
@@ -1172,6 +1254,7 @@ pub(crate) fn too_large(protection: Option<MessageProtection>) -> Opened {
         files: HashMap::new(),
         layers: None,
         keys: Vec::new(),
+        is_shown_as_another: false,
     }
 }
 

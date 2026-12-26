@@ -263,6 +263,10 @@ fn with_content(work: ContentWork, content: &[u8]) -> Result<Done, Why> {
             let facts = smime::judge(&certificates)?;
             Ok((vec![Answer::Judged(facts)], Vec::new()))
         }
+        ContentWork::Clean { key } => {
+            let places = pgp::counts(&key)?;
+            Ok((vec![Answer::Counts(places)], Vec::new()))
+        }
         ContentWork::LookAt { keys, now } => {
             let looked = pgp::look_at(&keys, now).into_iter();
             Ok((looked.map(Answer::Key).collect(), Vec::new()))

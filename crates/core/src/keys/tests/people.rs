@@ -257,3 +257,85 @@ async fn a_key_goes_on_the_list_once_and_a_certificate_never() {
     assert!(matches!(refused, Err(NotDone::Fault(Fault::Unusable(_)))));
     assert_eq!(world.work.asked().len(), 1);
 }
+
+/// How the user has the key of this number, if he has it.
+async fn has(world: &World, no: u8) -> bool {
+    let key = Made::pgp(no).key();
+    world.keys.store.peer_key(key).await.unwrap().is_some()
+}
+
+async fn comes(world: &World, no: u8) {
+    let paul = key_address(PAUL).unwrap();
+    let made = Made::pgp(no);
+    let (key, public) = (made.key(), Some(made.form(WORDS).public));
+    let kept = world.keys.keep_from_mail(&paul, &key, public, Vec::new());
+    kept.await.unwrap();
+    // Two that come in the same moment have no order.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+}
+
+/// Whoever writes in somebody's name again and again takes no place that the right one needs, and never that of the first.
+#[tokio::test]
+async fn keys_that_come_with_mail_make_room_for_one_another_but_not_the_first() {
+    let world = World::new().await;
+    for no in 1..=6 {
+        comes(&world, no).await;
+        assert!(has(&world, no).await, "{no} has a place");
+    }
+    assert!(has(&world, 1).await, "the first stays");
+    assert!(!has(&world, 2).await && !has(&world, 3).await);
+    // One that is known and only seen again needs no place.
+    comes(&world, 1).await;
+    assert!(has(&world, 6).await);
+}
+
+/// Somebody who is always written to encrypted loses none of his.
+#[tokio::test]
+async fn nothing_of_somebody_marked_is_let_go() {
+    let world = World::new().await;
+    world.keys.always(PAUL, true).await.unwrap();
+    for no in 1..=5 {
+        comes(&world, no).await;
+    }
+    for no in 1..=4 {
+        assert!(has(&world, no).await, "{no}");
+    }
+    assert!(
+        !has(&world, 5).await,
+        "there is no room, and it comes again"
+    );
+}
+
+/// What nobody saw for a year goes, but for those who are always written to encrypted, and what the user went for himself.
+#[tokio::test]
+async fn what_was_not_seen_for_a_year_is_forgotten() {
+    let world = World::new().await;
+    let long_ago = Timestamp::from_unix_millis(Timestamp::now().unix_millis() - 400 * DAY * 1000);
+    for (no, who, source) in [
+        (1, PAUL, KeySource::Mail),
+        (2, "sam@example.org", KeySource::Mail),
+        (3, "ines@example.org", KeySource::File),
+    ] {
+        let made = Made::pgp(no);
+        let new = my_mail_store::NewPeerKey {
+            key: made.key(),
+            public: made.form(WORDS).public,
+            above: Vec::new(),
+            from: None,
+            addresses: vec![key_address(who).unwrap()],
+            source,
+            at: long_ago,
+        };
+        world.keys.store.keep_peer_key(new).await.unwrap();
+    }
+    comes(&world, 4).await;
+    world.keys.always("sam@example.org", true).await.unwrap();
+    world.keys.forget_unseen().await.unwrap();
+    let here = [
+        has(&world, 1).await,
+        has(&world, 2).await,
+        has(&world, 3).await,
+        has(&world, 4).await,
+    ];
+    assert_eq!(here, [false, true, true, true]);
+}

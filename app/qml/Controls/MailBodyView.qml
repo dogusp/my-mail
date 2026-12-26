@@ -163,6 +163,12 @@ FocusScope {
     property int zoomAsks: 0
     readonly property int patientZoomAsks: 8
     property bool pageLoaded: false
+    // On its way to a new zoom or width the engine may tell a height between, and would tell a lower one only while its view is one pixel
+    // high. So the page itself is asked before a height counts, and measured on when it says another, each time for twice as long.
+    property int doubts: 0
+    readonly property int mostDoubts: 6
+    // What is asked while one height is looked for is not answered for the next.
+    property int measureRound: 0
 
     implicitHeight: mail.state === "failed" ? notice.implicitHeight
                   : mail.state === "empty" ? 0
@@ -243,6 +249,8 @@ FocusScope {
     function measure() {
         measuring = true
         sized = false
+        doubts = 0
+        ++measureRound
         wait(pageLoaded ? patience : longPatience)
     }
 
@@ -361,19 +369,47 @@ FocusScope {
         id: measured
 
         // Set by `wait`.
-        onTriggered: {
-            view.contentHeight = view.engine.contentsSize.height
-            // Without an answer there is nothing in it, or a busy computer is late: it is asked again
-            // for a while, and what comes later makes it higher.
-            if (!view.sized) {
-                view.asking = view.patientAsks
-                nudging.restart()
-            }
-            view.sized = true
-            view.measuring = false
-            view.fit()
-            view.lookSoon()
+        onTriggered: view.believe()
+    }
+
+    function believe() {
+        // A new page is not shown before it is measured, and has no height before that.
+        if (mail.state !== "shown" || !measuring || doubts >= mostDoubts) {
+            endMeasuring()
+            return
         }
+        const round = measureRound
+        const time = patience * Math.pow(2, doubts)
+        ++doubts
+        // Without an answer it is asked again.
+        wait(time)
+        engine.askHeight((high) => {
+            if (round !== view.measureRound || !view.measuring || mail.state !== "shown")
+                return
+            // The page tells whole pixels of its own.
+            if (Math.abs(high * view.pageZoom - view.engine.contentsSize.height) <= view.pageZoom + 1) {
+                view.endMeasuring()
+                return
+            }
+            // It says what has changed only together with its size.
+            view.nudged = !view.nudged
+        })
+    }
+
+    function endMeasuring() {
+        measured.stop()
+        ++measureRound
+        contentHeight = engine.contentsSize.height
+        // Without an answer there is nothing in it, or a busy computer is late: it is asked again
+        // for a while, and what comes later makes it higher.
+        if (!sized) {
+            asking = patientAsks
+            nudging.restart()
+        }
+        sized = true
+        measuring = false
+        fit()
+        lookSoon()
     }
 
     // --- The engine's size ---------------------------------------------------------------------------
@@ -382,7 +418,7 @@ FocusScope {
     // one is a hole in the window. So a page that is shown is held on screen as it is, the engine gets
     // its size behind that, and it is let go when the page is drawn.
 
-    readonly property size wantedSize: Qt.size(width, measuring ? 1
+    readonly property size wantedSize: Qt.size(width, measuring ? (nudged ? 2 : 1)
         : Math.max(nudged ? 2 : 1, Math.min(height, maximumHeight) - (nudged ? 1 : 0)))
     property bool held: false
     property bool fits: false
@@ -497,7 +533,7 @@ FocusScope {
         function onContentsSizeChanged() {
             if (view.measuring) {
                 // As high as its view, it is not laid out yet, or has nothing in it.
-                view.sized = view.engine.contentsSize.height > 1
+                view.sized = view.engine.contentsSize.height > 2
                 view.wait(view.sized ? view.settleTime
                     : view.pageLoaded ? view.patience : view.longPatience)
             } else if (!view.sized) {

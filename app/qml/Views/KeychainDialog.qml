@@ -19,7 +19,8 @@ Dialog {
     readonly property string choice: "Always Allow."
 
     function follow() {
-        if (wanted && !visible)
+        // One that comes while the last fades away opens it again.
+        if (wanted && (!visible || keeper.leaving))
             openFromPointer()
         else if (!wanted && visible)
             close()

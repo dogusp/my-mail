@@ -7,6 +7,12 @@ pub mod ffi {
         include!("cxx-qt-lib/qqmlapplicationengine.h");
         /// Qt's QML application engine.
         type QQmlApplicationEngine = cxx_qt_lib::QQmlApplicationEngine;
+        include!("cxx-qt-lib/qguiapplication.h");
+        /// Qt's application.
+        type QGuiApplication = cxx_qt_lib::QGuiApplication;
+        include!("cxx-qt-lib/qbytearray.h");
+        /// Qt's bytes.
+        type QByteArray = cxx_qt_lib::QByteArray;
         include!("cxx-qt-lib/qstring.h");
         /// Qt's string type.
         type QString = cxx_qt_lib::QString;
@@ -23,6 +29,10 @@ pub mod ffi {
         /// application's resources and Qt's own QML directory. Call before loading anything.
         #[cxx_name = "secureEngine"]
         fn secure_engine(engine: Pin<&mut QQmlApplicationEngine>);
+
+        /// Qt's application, told the name of the program and nothing else of the command line.
+        #[cxx_name = "newApplication"]
+        fn new_application(program: &QByteArray) -> UniquePtr<QGuiApplication>;
 
         /// The import paths `secure_engine` sets.
         #[cxx_name = "allowedImportPaths"]

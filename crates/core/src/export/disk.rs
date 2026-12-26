@@ -19,7 +19,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use super::names::{self, MBOX, PART};
+use super::names::{self, EML, MBOX, PART};
 
 /// So many names are tried.
 const NAMES: u32 = 10_000;
@@ -237,6 +237,40 @@ pub(super) fn is_put(part: &Path, folder: &Path, stem: &str, ending: &str) -> io
 pub(super) fn put(part: &Path, folder: &Path, stem: &str, ending: &str) -> io::Result<PathBuf> {
     let second_name = |part: &Path, to: &Path| fs::hard_link(part, to);
     put_by(second_name, part, folder, stem, ending)
+}
+
+/// The names a message can get, in this order. Some disks take shorter ones only: one that is encrypted, for example. And somebody can
+/// send as many alike as he likes: then its own number is in the name.
+fn stems(stem: &str, id: i64) -> [String; 3] {
+    let short = names::shorter(stem);
+    [stem.to_owned(), short.to_owned(), format!("{short} ({id})")]
+}
+
+/// [`put`] for a message with this number.
+pub(super) fn put_message(part: &Path, folder: &Path, stem: &str, id: i64) -> io::Result<PathBuf> {
+    let [long, short, numbered] = stems(stem, id);
+    match put(part, folder, &long, EML) {
+        Err(error) if error.kind() == ErrorKind::InvalidFilename => {
+            match put(part, folder, &short, EML) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    put(part, folder, &numbered, EML)
+                }
+                put => put,
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => put(part, folder, &numbered, EML),
+        put => put,
+    }
+}
+
+/// [`is_put`] for a message with this number.
+pub(super) fn is_message_put(part: &Path, folder: &Path, stem: &str, id: i64) -> io::Result<bool> {
+    for stem in stems(stem, id) {
+        if is_put(part, folder, &stem, EML)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn put_by(
@@ -593,6 +627,22 @@ mod tests {
         remove(&part).unwrap();
         assert_eq!(names(root), ["Offer 2.eml", "Offer 3.eml", "Offer.eml"]);
         assert_eq!(left(root).unwrap(), []);
+    }
+
+    #[test]
+    fn where_all_names_are_taken_a_message_gets_its_number() {
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path();
+        for number in 1..=NAMES {
+            File::create(root.join(names::numbered("Offer", number, EML))).unwrap();
+        }
+        let part = message_part(root, 7);
+        new_part(&part).unwrap().write_all(b"message").unwrap();
+        assert!(!is_message_put(&part, root, "Offer", 7).unwrap());
+        let put = put_message(&part, root, "Offer", 7).unwrap();
+        assert!(put.ends_with("Offer (7).eml"));
+        new_part(&part).unwrap().write_all(b"message").unwrap();
+        assert!(is_message_put(&part, root, "Offer", 7).unwrap());
     }
 
     #[test]

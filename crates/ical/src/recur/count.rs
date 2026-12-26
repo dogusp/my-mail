@@ -137,6 +137,9 @@ struct Times<'a> {
     months: Vec<u8>,
     month_days: Vec<i8>,
     weekdays: Vec<WeekdayOf>,
+    /// The same for each day of the week, Monday first: a bit for each `which`, that of 0 in the middle. A rule can name hundreds, and
+    /// they are asked about for every day.
+    marks: [u128; 7],
     /// The number of the next period to look at.
     next_period: i64,
     days: Vec<i64>,
@@ -149,6 +152,14 @@ struct Times<'a> {
     after: i64,
     /// Nothing after this is looked for. A rule can go on for ever without being met once.
     stop: i64,
+}
+
+/// The bit of "the first" (1), "the last" (-1) and every such day (0), up to 63.
+const fn mark(which: i16) -> u128 {
+    if which < -63 || which > 63 {
+        return 0;
+    }
+    1 << (which + 63)
 }
 
 impl<'a> Times<'a> {
@@ -164,6 +175,7 @@ impl<'a> Times<'a> {
             months: rule.months.clone(),
             month_days: rule.month_days.clone(),
             weekdays: rule.weekdays.clone(),
+            marks: [0; 7],
             next_period: 0,
             days: Vec::new(),
             clocks: Clocks::default(),
@@ -173,6 +185,12 @@ impl<'a> Times<'a> {
             stop: i64::MAX,
         };
         times.fill_in();
+        for weekday in &times.weekdays {
+            let marks = usize::try_from(weekday.index()).ok();
+            if let Some(marks) = marks.and_then(|index| times.marks.get_mut(index)) {
+                *marks |= mark(weekday.which.into());
+            }
+        }
         let or = |list: &[i8], own: i8| {
             if list.is_empty() {
                 vec![own]
@@ -533,11 +551,14 @@ impl<'a> Times<'a> {
         };
         let from_start = (place - 1).div_euclid(7) + 1;
         let from_end = -((length - place).div_euclid(7) + 1);
-        self.weekdays.iter().any(|weekday| {
-            let which = i16::from(weekday.which);
-            i64::from(weekday.index()) == index
-                && (which == 0 || length == 0 || which == from_start || which == from_end)
-        })
+        let marks = usize::try_from(index).ok();
+        let marks = marks.and_then(|index| self.marks.get(index).copied());
+        let counts = if length == 0 {
+            u128::MAX
+        } else {
+            mark(0) | mark(from_start) | mark(from_end)
+        };
+        marks.is_some_and(|marks| marks & counts != 0)
     }
 
     /// Goes on with the first period at or after `to`.

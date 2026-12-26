@@ -24,7 +24,15 @@ fn key(way: KeyKind, no: u8, standing: Standing) -> Candidate {
         key: reference(way, no),
         standing,
         is_usable: true,
+        was_asked_for: false,
         first_seen: no.into(),
+    }
+}
+
+fn fetched(key: Candidate) -> Candidate {
+    Candidate {
+        was_asked_for: true,
+        ..key
     }
 }
 
@@ -79,8 +87,32 @@ fn the_best_key_of_a_person_is_used() {
     let is = |way, no, asks| Some((reference(way, no), asks));
     for (way, keys, wanted) in [
         (PGP, vec![], None),
-        // Whatever came last with mail, and an older one again if the newer can't be used.
-        (PGP, vec![pgp(1, Seen), pgp(2, Seen)], is(PGP, 2, false)),
+        // Whoever writes a mail chooses the key in it: another than was here is asked about, though nobody compared the first either, and
+        // though that one can't be used any more.
+        (PGP, vec![pgp(1, Seen), pgp(2, Seen)], is(PGP, 2, true)),
+        (
+            PGP,
+            vec![over(pgp(1, Seen)), pgp(2, Seen)],
+            is(PGP, 2, true),
+        ),
+        (
+            PGP,
+            vec![fetched(pgp(1, Seen)), pgp(2, Seen)],
+            is(PGP, 2, true),
+        ),
+        // One the user went for himself is what he wants.
+        (
+            PGP,
+            vec![pgp(1, Seen), fetched(pgp(2, Seen))],
+            is(PGP, 2, false),
+        ),
+        // What wasn't theirs is no key of theirs that was replaced.
+        (
+            PGP,
+            vec![pgp(1, NotTheirs), pgp(2, Seen)],
+            is(PGP, 2, false),
+        ),
+        // The older one again if the newer can't be used.
         (
             PGP,
             vec![pgp(1, Seen), over(pgp(2, Seen))],
@@ -120,12 +152,19 @@ fn the_best_key_of_a_person_is_used() {
             vec![pgp(1, Compared), pgp(2, Compared)],
             is(PGP, 2, false),
         ),
-        // The other way's keys say nothing about this one's.
+        // Somebody whose certificate is known gets no key that came by itself without a question either; an unknown one says nothing.
         (
             PGP,
             vec![smime(1, Compared), pgp(2, Seen)],
+            is(PGP, 2, true),
+        ),
+        (PGP, vec![smime(1, Vouched), pgp(2, Seen)], is(PGP, 2, true)),
+        (
+            PGP,
+            vec![smime(1, Compared), fetched(pgp(2, Seen))],
             is(PGP, 2, false),
         ),
+        (PGP, vec![smime(1, Seen), pgp(2, Seen)], is(PGP, 2, false)),
         (PGP, vec![smime(1, Compared)], None),
     ] {
         assert_eq!(picked(way, &keys), wanted, "{keys:?}");

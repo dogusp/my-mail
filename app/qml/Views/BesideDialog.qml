@@ -65,7 +65,8 @@ Dialog {
     }
 
     function follow() {
-        if (beside.shown && !visible) {
+        // One that comes while the last fades away opens it again.
+        if (beside.shown && (!visible || keeper.leaving)) {
             fill()
             openFromKeyboard()
         } else if (!beside.shown && visible) {

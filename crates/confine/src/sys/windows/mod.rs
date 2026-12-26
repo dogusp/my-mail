@@ -338,7 +338,8 @@ async fn watch(job: Weak<Job>, is_used_up: Arc<AtomicBool>, seconds: u32) {
         let Some(job) = job.upgrade() else {
             return;
         };
-        if job.used().is_ok_and(|(_, all)| all >= seconds.into()) {
+        // One that can't be counted is not let go on.
+        if job.used().map_or(true, |(_, all)| all >= seconds.into()) {
             is_used_up.store(true, Ordering::Relaxed);
             job.end();
             return;

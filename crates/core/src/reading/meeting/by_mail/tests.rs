@@ -1173,6 +1173,17 @@ fn what_is_learned_says_when_it_can_be_forgotten() {
     assert_eq!(read.series[0].uid(), "m1");
     let weekly = learned(&format!("{EVENT}RRULE:FREQ=WEEKLY\r\n"));
     assert_eq!(weekly.last_at, None);
+    // Who may send in the organiser's name is believed only where it was proven who said so.
+    let for_her = format!("ORGANIZER;SENT-BY=\"mailto:{SAM}\";");
+    let request = mail("REQUEST", &with(&[("ORGANIZER;", &for_her)]));
+    for (request, count) in [(proven(&request), 1), (request, 0)] {
+        let (_, offers) = offered(&request, &priya(), Held::NotAsked);
+        let learned = offers.learned.unwrap();
+        assert_eq!(
+            (learned.delegates.len(), learned.is_checked),
+            (count, count == 1)
+        );
+    }
     // Who may send for the organiser reads back as it was.
     let delegate = Delegate {
         who: SAM.to_owned(),

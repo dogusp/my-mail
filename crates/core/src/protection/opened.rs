@@ -40,6 +40,8 @@ pub(crate) struct Opened {
     pub(super) layers: Option<Arc<Layers>>,
     /// One's own keys as they were then: only when there are others now may more of it open.
     pub(super) keys: Vec<OwnKey>,
+    /// Whether it says itself that it is from somebody else than it is shown as being from.
+    pub(super) is_shown_as_another: bool,
 }
 
 impl Opened {
@@ -68,6 +70,7 @@ impl Opened {
             files: file.map(inside).into_iter().collect(),
             layers: None,
             keys: Vec::new(),
+            is_shown_as_another: false,
         }
     }
 

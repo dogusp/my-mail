@@ -19,6 +19,8 @@ const FOLDERS: usize = 120;
 const FOLDER: usize = 60;
 const LEAST_FOLDER: usize = 8;
 
+/// The ending of a message.
+pub(super) const EML: &str = ".eml";
 /// What a mailbox file ends with, and one that is not whole yet.
 pub(super) const MBOX: &str = ".mbox";
 pub(super) const PART: &str = ".part";

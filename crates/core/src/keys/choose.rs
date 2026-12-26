@@ -29,6 +29,9 @@ pub(crate) struct Candidate {
     pub(crate) standing: Standing,
     /// Whether it can be encrypted for now: it is for that, hasn't ended, and wasn't taken back.
     pub(crate) is_usable: bool,
+    /// Whether the user went for it himself, at a server or in a file. Others came with a mail, and **whoever writes one chooses the key in
+    /// it and the name on it**.
+    pub(crate) was_asked_for: bool,
     /// When it was first seen for this person, in any unit that grows.
     pub(crate) first_seen: i64,
 }
@@ -57,7 +60,7 @@ pub(crate) struct Person {
 pub(crate) struct Pick<'a> {
     pub(crate) key: &'a KeyRef,
     pub(crate) is_known: bool,
-    /// It took the place of one that was compared, and wasn't compared itself.
+    /// It took the place of one that was compared, or came by itself where another was already, and wasn't compared itself.
     pub(crate) asks_first: bool,
 }
 
@@ -80,10 +83,21 @@ impl Person {
         let is_after = |one: &&Candidate| last_compared.is_some_and(|last| one.first_seen > last);
         // Somebody who has a newer key may not have the old one any more.
         let best = seen.filter(is_after).or(compared).or(vouched).or(seen)?;
+        // The other way's keys count too, if somebody knows them to be theirs.
+        let was_before = |one: &Candidate| {
+            let counts = match one.standing {
+                Standing::NotTheirs => false,
+                Standing::Seen => one.key.kind() == way,
+                Standing::Vouched | Standing::Compared => true,
+            };
+            counts && one.key != best.key && one.first_seen <= best.first_seen
+        };
+        let came_by_itself = !best.was_asked_for && self.keys.iter().any(was_before);
         Some(Pick {
             key: &best.key,
             is_known: best.standing != Standing::Seen,
-            asks_first: best.standing == Standing::Seen && last_compared.is_some(),
+            asks_first: best.standing == Standing::Seen
+                && (last_compared.is_some() || came_by_itself),
         })
     }
 }
@@ -105,7 +119,7 @@ pub(crate) enum Chosen {
         way: KeyKind,
         /// In the order of the people.
         keys: Vec<(KeyAddress, KeyRef)>,
-        /// Those whose compared key was replaced by one that wasn't: the user says yes first.
+        /// Those with a new key that nobody compared ([`Pick::asks_first`]): the user says yes first.
         ask_first: Vec<KeyAddress>,
     },
     /// These have no key that can be used.

@@ -751,6 +751,8 @@ pub struct PersonKey {
     pub first_seen: Timestamp,
     /// When last.
     pub last_seen: Timestamp,
+    /// Whether the user went for it himself, at a server or in a file. Others came with a mail.
+    pub was_asked_for: bool,
     /// How far it is known.
     pub standing: KeyStanding,
     /// Why no mail can be encrypted for it, if so.

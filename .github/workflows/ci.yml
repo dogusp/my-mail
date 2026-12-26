@@ -85,6 +85,9 @@ jobs:
       - name: The check for OpenSSL's repairs works
         run: packaging/openssl/test-check.sh
 
+      - name: The check for Qt's repairs works
+        run: packaging/bundle/test-check.sh
+
   # What we carry of others and nobody else watches for us. Weekly and by hand only: it says nothing
   # about a change that is pushed.
   carried:
@@ -99,6 +102,10 @@ jobs:
 
       - name: Our own OpenSSL is the newest of its series
         run: packaging/openssl/check.sh
+
+      - name: Our Qt and its browser engine are the newest of their series
+        if: always()
+        run: packaging/bundle/check.sh
 
       - name: Install Rust
         if: always()
@@ -194,14 +201,24 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # The tests are jobs side by side, as one took longer than its limit: the crates with the longest tests in
-  # `test-core`, everything else in `test`. Both leave nothing out: `test` is the workspace without exactly what
-  # `test-core` names.
+  # `test-core`, the application and everything else in `test`. Together they leave nothing out: "the other crates" are
+  # the workspace without exactly what the other parts name.
   test:
-    name: Tests (Fedora 45, Qt 6.12)
+    name: Tests of ${{ matrix.part }} (Fedora 45, Qt 6.12)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: the application
+            what: "-p my-mail"
+          - part: the other crates
+            what: >-
+              --workspace --exclude my-mail
+              --exclude my-mail-core --exclude my-mail-store --exclude my-mail-sync --exclude my-mail-provider
     runs-on: ubuntu-24.04
     # A run that is cut off never says why a test failed that its unfinished test program had already seen, so there
-    # is room.
-    timeout-minutes: 90
+    # is room: the application takes about 85 minutes (2026-12-26), a quarter of that to build.
+    timeout-minutes: 150
     container: &fedora-tests
       image: *fedora
       # The message view shows HTML only inside Chromium's sandbox, which needs unprivileged user
@@ -246,20 +263,21 @@ jobs:
       - name: my-mail-seal, for the tests of the application
         run: packaging/openssl/helper.sh system build --locked
 
-      # Everything but the four crates of `test-core`: the bridge, the QML tests (qmltestrunner and qmllint, offscreen),
+      # The application: the bridge, the QML tests (qmltestrunner and qmllint, offscreen),
       # the built application (offscreen) and the live X11 test, which needs an X server: Xvfb. With
       # `CI` set (GitHub sets it) that test fails instead of skipping when there is no display.
       # `-noreset`: by default Xvfb resets whenever its last client leaves, and a test connecting
       # at that moment fails (the tests open and close connections all the time).
       - name: cargo test
         run: >-
-          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace --locked --no-fail-fast
-          --exclude my-mail-core --exclude my-mail-store --exclude my-mail-sync --exclude my-mail-provider
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --locked --no-fail-fast
+          ${{ matrix.what }}
 
       # The guard the packages run on the release binary must still know every test hook: each one has to
       # be found in the binary `cargo test` built (with `test-endpoints`). One that is not was renamed, and
       # the guard's list is stale.
       - name: The release-binary guard knows every test hook
+        if: matrix.part == 'the application'
         run: packaging/check-release-binary.sh --test-build target/debug/my-mail
 
   test-core:
@@ -369,14 +387,12 @@ jobs:
           desktop-file-validate packaging/flatpak/io.github.dogusp.my-mail.desktop
           appstreamcli validate --no-net --explain packaging/flatpak/io.github.dogusp.my-mail.metainfo.xml
 
-      # The manifest builds against the KDE 6.12 runtime (Qt WebEngine is in it), which Flathub has
-      # only on its beta remote so far (see the manifest). Installed here; the Rust extension comes
-      # from Flathub.
+      # The manifest builds against the KDE 6.12 runtime (Qt WebEngine is in it), from Flathub like the Rust
+      # extension.
       - name: Install the runtime
         run: |
           flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak remote-add --if-not-exists flathub-beta https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo
-          flatpak install -y --noninteractive flathub-beta org.kde.Sdk//6.12-beta org.kde.Platform//6.12-beta
+          flatpak install -y --noninteractive flathub org.kde.Sdk//6.12 org.kde.Platform//6.12
           flatpak install -y --noninteractive flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
 
       - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
@@ -384,8 +400,8 @@ jobs:
           manifest-path: packaging/flatpak/io.github.dogusp.my-mail.yml
           bundle: my-mail.flatpak
           # The bundle fetches its runtime from here when it is installed.
-          repository-name: flathub-beta
-          repository-url: https://dl.flathub.org/beta-repo/flathub-beta.flatpakrepo
+          repository-name: flathub
+          repository-url: https://dl.flathub.org/repo/flathub.flatpakrepo
           # The action appends the architecture, and falls back to the newest cache whose key
           # starts with `flatpak-builder-x86_64` when this exact one does not exist yet.
           cache-key: flatpak-builder-x86_64-${{ hashFiles('Cargo.lock', 'packaging/flatpak/**') }}

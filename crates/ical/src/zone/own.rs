@@ -21,6 +21,8 @@ const LAST: Date = date(2200, 1, 1);
 const MAX_CHANGES: usize = 4000;
 /// The most parts of one zone.
 const MAX_PARTS: usize = 400;
+/// The most rules read from one part. Real ones have one.
+const MAX_RULES: usize = 8;
 
 /// From when on an offset holds.
 struct Change {
@@ -90,7 +92,7 @@ fn read_part(part: &Component, is_summer: bool, steps: &mut Steps, changes: &mut
             add(at);
         }
     }
-    for property in part.all("RRULE") {
+    for property in part.all("RRULE").take(MAX_RULES) {
         let Ok(rule) = Rule::parse(property.value()) else {
             continue;
         };

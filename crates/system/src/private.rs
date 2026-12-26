@@ -163,7 +163,12 @@ mod tests {
         let place = tempfile::tempdir().unwrap();
         let path = place.path().join("copy.txt");
         fs::write(&path, "text").unwrap();
+        let day = std::time::UNIX_EPOCH + std::time::Duration::from_hours(400_000);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(day).unwrap();
+        drop(file);
         mark_from_the_internet(&path);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), day);
         assert_eq!(fs::read(&path).unwrap(), b"text");
         read_only(&path).unwrap();
         assert!(fs::metadata(&path).unwrap().permissions().readonly());

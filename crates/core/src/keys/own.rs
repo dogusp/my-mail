@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use my_mail_auth::Ask;
 use my_mail_confine::Secret;
 use my_mail_model::Timestamp;
+use my_mail_seal::pgp::PublicKeys;
 use my_mail_store::{
     AddedKey, AskPassphrase, FormId, KeyAddress, KeyForm, KeyKind, KeyStore, NewOwnKey,
     NewPassphrase, OwnKey, OwnKeyId, StoreError, StoredForm,
@@ -25,6 +26,27 @@ use super::locksmith::{For, Locksmith, NoPassphrase, chance, key_address, read_f
 use super::view::KeyTrouble;
 use super::workshop::{Fault, Forged, InFile, KeyFacts, LeftOut, Workshop};
 use crate::accounts::ports::Vault;
+
+/// Whether a secret that is in `old` isn't in `new`: one of a part that is missing there, or that nothing in it speaks of.
+fn loses(kind: KeyKind, old: &KeyForm, new: &KeyForm) -> bool {
+    let missing = |form: &KeyForm| -> BTreeSet<_> {
+        let parts = form.parts.iter().filter(|part| part.is_missing);
+        parts.map(|part| part.name.clone()).collect()
+    };
+    if !missing(new).is_subset(&missing(old)) {
+        return true;
+    }
+    let all = |form: &KeyForm| -> Option<BTreeSet<_>> {
+        let parts = PublicKeys::read(&form.public).ok()?.parts().ok()?;
+        Some(parts.into_iter().flatten().map(|part| part.name).collect())
+    };
+    kind == KeyKind::OpenPgp
+        && match (all(old), all(new)) {
+            (Some(old), Some(new)) => !old.is_subset(&new),
+            // What can't be read is no reason to give a key away.
+            _ => true,
+        }
+}
 
 /// Why something with a key wasn't done. The key is then what it was before.
 #[derive(Debug, thiserror::Error)]
@@ -450,7 +472,9 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
         if !had.iter().all(|part| has.contains(part)) {
             return Ok(false);
         }
-        if has.len() > had.len() {
+        // A part that only signs, the first one above all, has no name among those that are here.
+        let loses = loses(forged.key.kind(), &stored.form, &forged.form);
+        if has.len() > had.len() && !loses {
             return Ok(true);
         }
         // Its passphrase may be lost, and then this is how it comes back.
@@ -462,7 +486,11 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
             None => !self.opens_with(forged.key.kind(), stored, words).await?,
         };
         if is_lost {
+            // What is here stays beside it, for whoever finds the passphrase.
             return Ok(true);
+        }
+        if loses {
+            return Ok(false);
         }
         let now = SystemTime::now();
         let bench = self.smith.bench(For::Later).await;

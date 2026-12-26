@@ -137,6 +137,9 @@ fn answer_of(said: Said) -> Option<Answer> {
     }
 }
 
+/// So many days of a series can be answered in one mail without anybody being asked. Each is written into the calendar by itself.
+const FEW: usize = 10;
+
 impl Judging<'_> {
     /// What the mail does to the calendar. It takes the buttons for an answer off `card` where the calendar has something else first.
     pub(super) fn offers(&self, verdict: &Verdict, card: Option<&mut Meeting>) -> Offers {
@@ -151,7 +154,9 @@ impl Judging<'_> {
                 offers.is_by_itself = is_proven && self.is_there() && !update.is_new;
                 offers.learned = self.learned(update, is_proven);
             }
-            Verdict::Answered { .. } => offers.is_by_itself = is_proven && self.is_there(),
+            Verdict::Answered { answers, .. } => {
+                offers.is_by_itself = is_proven && self.is_there() && answers.len() <= FEW;
+            }
             Verdict::ProposalDeclined { .. } => offers.is_proposal_declined = is_proven,
             _ => {}
         }
@@ -214,7 +219,12 @@ impl Judging<'_> {
         // Whoever passed an invitation on says nothing for its organiser.
         (update.sent_by != SentBy::SomebodyElse).then(|| Learned {
             series: update.series.to_calendar().to_text(),
-            delegates: update.delegates.iter().filter_map(Delegate::of).collect(),
+            // Who may send in the organiser's name only the organiser can say, and nobody proved that this is he.
+            delegates: if is_proven {
+                update.delegates.iter().filter_map(Delegate::of).collect()
+            } else {
+                Vec::new()
+            },
             is_checked: is_proven,
             last_at: self.last_at(&update.series),
         })
@@ -239,7 +249,10 @@ impl Judging<'_> {
         let is_known = !one.is_uninvited && one.claims.is_empty();
         if self.reading.is_thrown_away
             || !self.is_there()
-            || (self.sender == SenderCheck::Checked && is_theirs && is_known)
+            || (self.sender == SenderCheck::Checked
+                && is_theirs
+                && is_known
+                && answers.len() <= FEW)
         {
             return None;
         }

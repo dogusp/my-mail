@@ -2198,6 +2198,29 @@ fn a_version_of_another_device_that_was_kept_is_said() {
 }
 
 #[test]
+fn an_earlier_version_that_is_gone_is_said() {
+    let mut bench = Bench::new();
+    for (subject, text) in [
+        (
+            "Lunch",
+            "An earlier version of \u{201c}Lunch\u{201d} was sent or changed on another device. It may still be in Drafts.",
+        ),
+        (
+            "",
+            "An earlier version of your message was sent or changed on another device. It may still be in Drafts.",
+        ),
+    ] {
+        bench.hear(WritingEvent::Notice(Notice::EarlierGone {
+            draft: draft(3),
+            subject: subject.to_owned(),
+        }));
+        let told = bench.told();
+        assert_eq!((told.text.as_str(), told.kind), (text, "info"));
+        assert!(told.offer.is_none() && !told.error);
+    }
+}
+
+#[test]
 fn a_copy_kept_on_the_server_alone_is_said() {
     let mut bench = Bench::new();
     for (was_sent, text) in [

@@ -341,7 +341,7 @@ impl Form {
         form
     }
 
-    /// Whether everything that opens something in `other` is in this one too.
+    /// Whether every secret in `other` is in this one too.
     pub(super) fn has_all_of(&self, other: &Self) -> bool {
         let here = |form: &Self| -> BTreeSet<KeyName> {
             let parts = form.stored.form.parts.iter();
@@ -350,7 +350,15 @@ impl Form {
                 .map(|part| part.name.clone())
                 .collect()
         };
-        here(self).is_superset(&here(other))
+        let missing = |form: &Self| -> BTreeSet<KeyName> {
+            let parts = form.stored.form.parts.iter();
+            parts
+                .filter(|part| part.is_missing)
+                .map(|part| part.name.clone())
+                .collect()
+        };
+        // One that only signs is named when it is missing, and not when it is here.
+        here(self).is_superset(&here(other)) && missing(self).is_subset(&missing(other))
     }
 }
 

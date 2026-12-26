@@ -3,12 +3,13 @@
 # Reference: https://embarkstudios.github.io/cargo-deny/
 
 [graph]
-# my-mail is built for Linux today, so only Linux dependencies are checked; Windows and macOS are added with
-# their ports (ARCHITECTURE §1). Crates
-# that exist only for Windows, macOS, UEFI or WASI never reach a build and are left out.
+# The systems there are packages for. Crates that exist only for others (UEFI, WASI) never reach a build and are left out.
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
 ]
 all-features = true
 

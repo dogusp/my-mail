@@ -56,6 +56,7 @@ impl Addresses {
         let mut reader = Reader {
             all: self,
             pieces: Vec::new(),
+            has_at: false,
             is_apart: false,
             before_angle: None,
             comment: None,
@@ -70,6 +71,8 @@ struct Reader<'a> {
     all: &'a mut Addresses,
     /// The words of the entry so far, or since its `<`.
     pieces: Vec<Piece>,
+    /// Whether an `@` is one of them, so that nobody has to look through them for every `:`.
+    has_at: bool,
     is_apart: bool,
     /// The words before the `<`, once there was one.
     before_angle: Option<Vec<Piece>>,
@@ -123,7 +126,7 @@ impl Reader<'_> {
                         // The one before has no end.
                         self.end();
                     }
-                    self.before_angle = Some(std::mem::take(&mut self.pieces));
+                    self.before_angle = Some(self.take_pieces());
                     in_angle = true;
                 }
                 '>' if in_angle => {
@@ -173,6 +176,7 @@ impl Reader<'_> {
     }
 
     fn piece(&mut self, text: String, kind: Kind) {
+        self.has_at |= kind == Kind::At;
         self.pieces.push(Piece {
             text,
             kind,
@@ -184,11 +188,17 @@ impl Reader<'_> {
         self.group.is_none()
             && self.before_angle.is_none()
             && !self.pieces.is_empty()
-            && self.pieces.iter().all(|piece| piece.kind != Kind::At)
+            && !self.has_at
+    }
+
+    /// The words so far, which are no longer being read.
+    fn take_pieces(&mut self) -> Vec<Piece> {
+        self.has_at = false;
+        std::mem::take(&mut self.pieces)
     }
 
     fn start_group(&mut self) {
-        let name = DisplayName::new(&phrase(&std::mem::take(&mut self.pieces)));
+        let name = DisplayName::new(&phrase(&self.take_pieces()));
         self.comment = None;
         self.group = Some((name, self.all.mailboxes.len()));
     }
@@ -206,7 +216,8 @@ impl Reader<'_> {
 
     /// The entry is over.
     fn end(&mut self) {
-        let pieces = std::mem::take(&mut self.pieces);
+        let has_at = self.has_at;
+        let pieces = self.take_pieces();
         // One in the middle of an address is not its name.
         let comment = self
             .comment
@@ -214,7 +225,7 @@ impl Reader<'_> {
             .filter(|(_, at)| *at == 0 || *at == pieces.len())
             .map(|(comment, _)| comment)
             .unwrap_or_default();
-        let is_address = self.before_angle.is_some() || pieces.iter().any(|p| p.kind == Kind::At);
+        let is_address = self.before_angle.is_some() || has_at;
         if std::mem::take(&mut self.follows_address) && !is_address {
             return;
         }
@@ -519,6 +530,8 @@ mod tests {
             for text in ["(", "\"", "\"\\", "<", "(a "] {
                 let _ = read(&text.repeat(300_000));
             }
+            // No group's name, which every one of the colons asks about.
+            let _ = read(&format!("{}@{}", "a ".repeat(300_000), ":".repeat(300_000)));
             done.send(()).unwrap();
         });
         let limit = std::time::Duration::from_secs(20);

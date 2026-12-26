@@ -9,8 +9,11 @@ const INTERNET: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
 
 pub(super) fn set(path: &Path) -> io::Result<()> {
     // It would make a file of that name.
-    fs::metadata(path)?;
+    let modified = fs::metadata(path)?.modified()?;
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
-    fs::write(stream, INTERNET)
+    fs::write(stream, INTERNET)?;
+    // For Windows the file was changed just now. A saved message has the day it is from.
+    let file = fs::File::options().write(true).open(path)?;
+    file.set_modified(modified)
 }

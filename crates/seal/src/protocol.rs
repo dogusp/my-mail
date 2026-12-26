@@ -244,6 +244,11 @@ pub enum ContentWork {
     },
     /// Judges a certificate by those above it.
     Judge(Certificates),
+    /// Finds out which signatures on a public key count for it: its own, and those of whoever it named to take it back.
+    Clean {
+        /// The whole public key.
+        key: Vec<u8>,
+    },
     /// Looks at public keys.
     LookAt {
         /// Whole public keys.
@@ -320,6 +325,8 @@ pub enum Answer {
     Made,
     /// One key; there is an answer for each that was given, in their order.
     Key(Option<PgpKey>),
+    /// Which signatures of a public key count, by their places among all of them.
+    Counts(Vec<u32>),
     /// One of our own keys was looked at.
     OwnKey {
         /// What it is, and what can be done with it **here**: it signs with what is here, and is encrypted for only if

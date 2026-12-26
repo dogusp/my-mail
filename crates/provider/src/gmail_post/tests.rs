@@ -954,8 +954,51 @@ async fn an_earlier_version_of_the_same_second_is_not_this_one() {
         made.await.unwrap();
         bench.send_elsewhere().await;
         let laid = bench.lay(&letter).await;
-        let is_known = matches!(laid, Err(GmailPostError::SentElsewhere));
-        assert_eq!(is_known, is_it, "{laid:?}: {what}");
+        // Of an earlier version the user hears before the later one goes too.
+        assert!(
+            match laid {
+                Err(GmailPostError::SentElsewhere) => is_it,
+                Err(GmailPostError::Gone) => !is_it,
+                _ => false,
+            },
+            "{laid:?}: {what}"
+        );
+        assert_eq!(bench.gmail.drafts().len(), 0);
+    }
+}
+
+/// Gmail sends what is in the draft at that moment. What another device put there right before is found out afterwards.
+#[tokio::test]
+async fn what_went_in_place_of_it_is_told_afterwards() {
+    for keeps in [true, false] {
+        for (elsewhere, is_other) in [
+            (None, false),
+            // Saved again as it is, as a program does that only opened it.
+            (Some(raw("two", PEOPLE, "Lunch")), false),
+            (Some(raw("two", PEOPLE, "Dinner")), true),
+            (Some(raw("two", "To: bo@example.com\r\n", "Lunch")), true),
+            (Some(with_files("two", "At two?", &[])), true),
+        ] {
+            let bench = Bench::new().await;
+            bench.gmail.keep_message_ids(keeps);
+            let letter = letter("one");
+            let at = bench.lay(&letter).await.unwrap();
+            let what = format!(
+                "{keeps} {:?}",
+                elsewhere.as_deref().map(String::from_utf8_lossy)
+            );
+            if let Some(elsewhere) = elsewhere {
+                bench.change_elsewhere(elsewhere).await;
+            }
+            bench.send_elsewhere().await;
+            let messages = bench.gmail.messages();
+            let sent = messages.iter().find(|one| one.labels.contains("SENT"));
+            let sent: ServerId = sent.unwrap().id.as_str().parse().unwrap();
+            let is_told = bench.post.went_otherwise(&letter, &at, &sent).await;
+            assert_eq!(is_told, is_other, "{what}");
+            let gone: ServerId = "18cffffffffffff0".parse().unwrap();
+            assert!(!bench.post.went_otherwise(&letter, &at, &gone).await);
+        }
     }
 }
 

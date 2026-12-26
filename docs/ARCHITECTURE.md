@@ -826,6 +826,8 @@ version is the whole message with all its files. At a mail server it is another 
   the text, the files and Bcc are inside. It is known by a mark (`X-My-Mail-Draft`) that stands outside and inside and belongs to its `Message-ID`; an encrypted draft without it is another program's and is
   not opened. What the message can't say (that it quotes an encrypted one, how many files it has) goes along inside, without anything of this computer. Opened on another
   computer it is written down there encrypted as well. One of which a file is missing isn't opened, as the next version would take its place.
+  The mark proves nothing: whoever can write into the mailbox can lay a draft there that is encrypted for its owner. It is opened by the owner, read, and sent by nobody else.
+- **The copy in Sent of an encrypted mail names Bcc outside** where my-mail lays it there itself (accounts at mail servers): its server had these addresses when it sent the mail, and nobody else gets that copy.
 - **At Microsoft** an encrypted draft is a whole message laid into Drafts, while every other draft there is changed in parts. Exchange may write its frame in other words, so what is encrypted in it says whether it is still ours;
   visible text, other recipients or another number of files mean that another device changed it, and both stay. Graph takes a whole message of about 3 MB (`LARGEST_WHOLE`): a larger one stays on this computer, and the window says so.
   A draft that is only signed stays on this computer at every provider.
@@ -870,7 +872,7 @@ then hands it to the outgoing server. This way is for accounts at mail servers a
 - **While the draft is there the mail was not sent.** Such a proof mail servers don't have: after an attempt without an answer the same draft is looked at, and the mail goes again by itself, at most as often as others that
   fail (`TriedTooOften` after that). What was sent is known by the message itself, then by its `Message-ID`, then by its words and people.
 - A draft that is **gone**, and nothing that was sent is ours, is a question for the user: it may have been sent and deleted. Only "Send again" lays down another one. What was sent since the draft was made counts, not only since it was asked to be sent.
-- A draft that another device **changed** is somebody else's text: it stays, the mail goes in a new one, and `OtherKept` says so. After an attempt without an answer it is a question instead: that request can still come through and send what is there. A draft sent from another device as it was is the mail.
+- A draft that another device **changed** is somebody else's text: it stays, the mail goes in a new one, and `OtherKept` says so. After an attempt without an answer it is a question instead: that request can still come through and send what is there. A draft sent from another device as it was is the mail. Gmail sends what is in the draft at that moment and takes no condition along: what went is compared afterwards by its `Message-ID`, people, texts and files, and `SentChanged` says when it was another.
 - Gmail reads from the header who gets the mail, so it gets the bytes with Bcc, and takes Bcc out for the others. It keeps the copy in Sent itself: nothing is looked for or uploaded there.
 - **What does not go any more leaves no draft there** (`parcels/giving_back.rs`). Taken back, thrown away, sealed in fewer parts or sent from another account, the note stays in the database without the mail
   (`Store::laid_behind`) until its draft is deleted, over restarts and without a connection too. One that was only asked for may come late and is looked for during ten minutes. One that another device changed stays, and `CopyKept` says so.
@@ -1504,6 +1506,15 @@ of calendars and windows (2026-12-24).
   What a killed my-mail left there (`.my-mail-key-….part`) goes at the next backup into that folder, unless it is locked.
   Where files can't be locked (a folder of the document portal), it stays: it is under the passphrase, and another my-mail could be
   writing it.
+- **Others' keys that come by themselves** (with a mail, unasked) are used without a word only when they are the first of their address.
+  Whoever can write in somebody's name could otherwise put his own key in the place of the right one, and a mail would be encrypted for
+  him: so where another key was there before, the user is asked first (`crates/core/src/keys/choose.rs`). A key the user looked for,
+  brought from a file or compared is not asked about. A few are kept for each address and a certain number of all
+  (`crates/store/src/keys/limits.rs`). A new one pushes out the one that wasn't seen for longest, never the first of an address and none of
+  somebody who is always written to encrypted; those that weren't seen for a year go. Our own key goes along (`Autocrypt`) only where the account's choice says so.
+- **Whether a certificate was withdrawn** is asked at the address the certificate names, which is plain HTTP nearly everywhere: the answer
+  is signed, so it is the one exception to "no plain HTTP". The address comes from a stranger, so this computer and its link-local
+  neighbours are never asked, also not by a redirect; servers of the company's network are, as companies keep their lists there.
 - **The agenda** (`crates/store/src/agenda.rs`): one whole reading for each account with its span and time, replaced in one
   transaction, and how the series in it repeat (§9.9).
 - **Search:** a local **SQLite FTS5** index, in the same database, over subject, people, body text
@@ -1867,6 +1878,12 @@ contacts, a shelf gives its items one by one. A file is gone through once in pie
   D-Bus, so no process inherits anything; a command the application ever has to spawn calls
   `LaunchEnvironment::restore_for` on it, so a browser or viewer it opens does not run with
   Qt's generic theme. Nothing is spawned today.
+- **Nobody has Qt load a library.** Qt takes `-platformpluginpath`, `-qmljsdebugger` and others from every program's command line, and folders of
+  plugins and QML modules from the environment. A web page can open a `mailto:` link, and whoever writes a desktop file or a shortcut chooses the words
+  behind the program. So Qt is told the program's name and nothing else (`engine_policy::new_application`; our own arguments are read before that,
+  `cli.rs`), and `main` takes the variables that name folders of libraries out of the environment (`LIBRARY_VARIABLES`) and gives them back to what it
+  starts. **What this can't stop:** somebody who can already run programs as the user, through the loader's own variables. On macOS the hardened
+  runtime would refuse those, which needs a paid certificate.
 
 ### 7.1 The sanitiser
 
@@ -1900,7 +1917,7 @@ neither depends on the other.
 | `body` becomes the element `my-mail-body`; in the page every selector of the message ends in `:where(my-mail-body, my-mail-body *)`; ids and classes that start with `my-mail-` are removed | A message cannot style or name anything of ours. `:where` adds nothing to a selector's weight, so the message's rules win over each other and over the page's own (`:where(:any-link)`) as they should. `@scope` was tried first: in `@scope (my-mail-body)` a rule for `body` matches nothing, and in `@scope (body)` the message reaches our `<body>`. `:where` also needs no recent Chromium (88; Qt 6.12 has 140). |
 | Rules for `prefers-color-scheme` are removed | A message with colours of its own is shown on white paper in both themes (DESIGN §3.1). |
 | Allowed pictures load over HTTPS only; `http:` addresses are asked for over HTTPS | Everyone on the way could see what is read and change it. Browsers do the same with pictures in secure pages. A server without HTTPS shows nothing. |
-| Pictures on the user's own machine or network (`localhost`, private addresses, `.local`…) never load | A message must not send requests to the user's router. |
+| Pictures on the user's own machine or network (`localhost`, private addresses, `.local`…) never load | A message must not send requests to the user's router. Behind a proxy of the system the proxy finds the address of a name, so there only the address as it is written can be checked; what is left is that the proxy tries to reach it, over HTTPS and with a certificate for that name. The same goes for the servers a domain names. |
 | Tracking pixels (at most 1 × 1, or hidden) are counted as remote content and never load, even when pictures are allowed. Size and visibility are read from attributes, `style`, rules for one name, class or id, and hidden elements around the picture; backgrounds of 1 × 1 boxes count too | They show nothing; their only use is to report the reader. Not recognised: pixels sized by longer selectors or `@media`, pixels stretched to a visible size, and hidden pictures in a message that has a rule to show something (`display: block`), since they can be its variant for narrow windows. |
 | No picture and no `display` in `:hover`, `:visited`, `:active` and `:focus` rules, no rules for print (`screen` becomes `all`), no `<details>` | They would load a picture when the reader does something, and tell the sender. A message is printed as it is shown. Remaining: a rule for another width can show a picture when the window is resized or the paper is narrower; messages that adapt to their width need these. |
 | No rules that ask for the height or orientation of the window | The view is as high as the message, so such a rule could change what it asks about, back and forth. |
@@ -4323,7 +4340,7 @@ What is unsent in an account, for the question before it is removed, is the rows
 there. A mail about a meeting has `MeetingSending`, `MeetingWaits`, `MeetingFailed`, `MeetingUnsure` and, whatever became of it,
 `MeetingOver`; it is among the messages of the outbox only when it needs the user (`is_about_meeting`), and `TakeMeetingBack` is its Undo.
 `Notice` is what toasts say: `Sending { left }` each second, `WaitsForFiles`, `WaitsForConnection`, `Sent`, `Failed`, `Unsure`, `TooLate`
-`ChangedElsewhere` (with when, and whether the other device still has a draft), `SentChanged` and `OtherKept` (a draft that was thrown away here, or left behind by moving the mail
+`ChangedElsewhere` (with when, and whether the other device still has a draft), `EarlierGone` (a version left behind by moving the mail to another account was sent or changed there, found out when the mail itself is out or thrown away), `SentChanged` and `OtherKept` (a draft that was thrown away here, or left behind by moving the mail
 to another account, had been changed or, `was_sent`, sent on another device: that version is still in Drafts or in Sent Items) and `CopyKept { subject, was_sent }` (the same of a
 copy that was saved with Microsoft alone because this computer had no room; it has no `DraftId`). A mail that went to another account while its old copy was sent from another device
 says `AlreadySent` as long as it still waits, and it waits until that is known; in an open window where Send was pressed it is `ChangedElsewhere` without `still_draft`. The number that needs the user goes to the notifications by itself (§9.9).
