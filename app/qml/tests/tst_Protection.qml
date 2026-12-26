@@ -139,6 +139,20 @@ TestCase {
         verify(!host.pane.engaged)
     }
 
+    function test_the_panel_leads_to_trusting_a_company() {
+        const host = make("untrusted")
+        const panel = findChild(host, "protectionPanel")
+        shown(host, "protectionMark")[0].forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(panel, "opened", true)
+        const button = all(panel.contentItem, "protectionLineButton").filter(one => one.visible)
+        compare(button.map(one => one.text), ["Trust your company's certificate…"])
+        verify(button[0].x + button[0].width <= panel.contentItem.width, "it fits")
+        button[0].forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryCompare(host.reading, "calls", ["actOnProtection 0 \"\" trust-company"])
+    }
+
     function test_the_panel_leads_to_the_key() {
         const host = make("signed")
         const panel = findChild(host, "protectionPanel")

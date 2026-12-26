@@ -50,6 +50,7 @@ pub mod qobject {
         #[qml_element]
         #[qml_singleton]
         #[qproperty(bool, labels, READ, NOTIFY)]
+        #[qproperty(bool, outlook, READ, NOTIFY)]
         #[qproperty(QString, manage_title, READ, NOTIFY)]
         #[qproperty(QString, new_name, READ, NOTIFY)]
         #[qproperty(QString, new_colour, READ, NOTIFY)]
@@ -188,6 +189,7 @@ const FIRST_ROLE: i32 = 256;
 /// The Rust side of `CategoryPicker`.
 pub struct CategoryPickerRust {
     labels: bool,
+    outlook: bool,
     manage_title: QString,
     new_name: QString,
     new_colour: QString,
@@ -215,6 +217,7 @@ impl Default for CategoryPickerRust {
             .map(|(id, name, _)| object([("colour", text(id)), ("name", text(name))]));
         Self {
             labels: false,
+            outlook: false,
             manage_title: QString::default(),
             new_name: QString::default(),
             new_colour: QString::default(),
@@ -366,6 +369,10 @@ impl qobject::CategoryPicker {
         if before.labels != next.labels {
             self.as_mut().rust_mut().labels = next.labels;
             self.as_mut().labels_changed();
+        }
+        if before.outlook != next.outlook {
+            self.as_mut().rust_mut().outlook = next.outlook;
+            self.as_mut().outlook_changed();
         }
         if before.manage_title != next.manage_title {
             self.as_mut().rust_mut().manage_title = QString::from(&*next.manage_title);

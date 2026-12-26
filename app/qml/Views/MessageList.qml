@@ -132,6 +132,17 @@ FocusScope {
         color: Theme.pane
     }
 
+    // What is said over the list goes once it is answered, and Focused and Other with the folder.
+    KeyboardKeeper {
+        place: signInBar
+        nearby: false
+        onLeft: (reason) => pane.focusList(reason)
+    }
+    KeyboardKeeper {
+        place: noticesPlace
+        onLeft: (reason) => pane.focusList(reason)
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -281,6 +292,8 @@ FocusScope {
 
         // --- The keyring, automatic replies, keys, and links to addresses (DESIGN §3.23, §3.48) ---
         Loader {
+            id: noticesPlace
+
             objectName: "listNotices"
             active: pane.notices !== null
             visible: (item as ListNotices)?.speaks ?? false

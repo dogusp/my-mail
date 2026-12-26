@@ -64,6 +64,34 @@ TestCase {
         compare(row.name, "Number on the Dock icon")
     }
 
+    function test_the_mac_refuses_them() {
+        const host = make()
+        const notice = findChild(host, "notificationsRefused")
+        host.notifications.isRefused = true
+        verify(!notice.visible, "only on the Mac")
+        compare(host.notifications.calls, [], "nobody is asked elsewhere")
+        tryVerify(() => host.Window.active)
+        Session.system = "macos"
+        verify(notice.visible)
+        compare(host.notifications.calls, ["askRefused"])
+        compare([notice.title, notice.text],
+                ["macOS doesn't let my-mail show notifications", "Until they are allowed you see new mail only here, in my-mail."])
+        const button = findChild(host, "openSystemSettings")
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(host.notifications.calls, ["askRefused", "openSystemSettings"])
+        // Whoever wants none isn't told that there are none.
+        host.notifications.showNotifications = false
+        verify(!notice.visible)
+        host.notifications.showNotifications = true
+        // The user comes back and has allowed them.
+        host.visible = false
+        host.visible = true
+        compare(host.notifications.calls[2], "askRefused")
+        host.notifications.isRefused = false
+        verify(!notice.visible)
+    }
+
     function test_the_choices() {
         const host = make()
         const group = options(host)

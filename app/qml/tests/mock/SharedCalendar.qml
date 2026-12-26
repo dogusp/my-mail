@@ -82,7 +82,8 @@ ListModel {
             append(line("ask-directory", "Search example.com for “" + text + "”", "", "", ""))
     }
     function line(kind: string, name: string, address: string, initials: string, trailing: string): var {
-        return { kind: kind, name: name, nameMarks: "", address: address, addressMarks: "", initials: initials, trailing: trailing }
+        return { kind: kind, name: name, nameMarks: "", address: address, addressMarks: "", initials: initials, trailing: trailing,
+                 key: address.length > 0 ? address : "directory example.com", company: address.length > 0 ? "" : "example.com" }
     }
     function accept(row: int) {
         record("accept " + row)

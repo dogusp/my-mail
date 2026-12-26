@@ -346,6 +346,12 @@ fn every_doubtful_signature_has_its_mark_and_its_reason() {
 #[test]
 fn what_a_doubtful_signature_leads_to() {
     let first = |mark: SignatureMark| Case::new(signed(mark, None)).said().lines[0].button.clone();
+    let trust = first(SignatureMark::Doubtful(Doubt::Untrusted)).expect("a button");
+    assert_eq!(
+        (trust.act, trust.text.as_str()),
+        (Act::TrustCompany, "Trust your company's certificate…")
+    );
+    assert_eq!(first(SignatureMark::Doubtful(Doubt::Ended)), None);
     let find = first(SignatureMark::KeyNotKnown).expect("a button");
     assert_eq!(
         (find.act, find.text.as_str()),

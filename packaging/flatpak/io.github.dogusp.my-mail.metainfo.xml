@@ -7,14 +7,14 @@
   <project_license>GPL-3.0-or-later AND Ubuntu-font-1.0</project_license>
 
   <name>my-mail</name>
-  <summary>Microsoft 365 and Outlook.com mail</summary>
+  <summary>Mail, calendar and contacts</summary>
   <developer id="io.github.dogusp">
     <name>dogusp</name>
   </developer>
 
   <description>
     <p>
-      A native mail client for Linux, written in Rust with a Qt Quick interface. It looks and works
+      A native mail client, written in Rust with a Qt Quick interface. It looks and works
       the same on every distribution and every desktop, on Wayland and on X11.
     </p>
     <p>
@@ -27,8 +27,8 @@
       pictures load only when you ask, and attachments never open by themselves.
     </p>
     <p>
-      my-mail is in development: Microsoft 365 and Outlook.com accounts come first, and
-      every other provider follows.
+      It works with Microsoft 365 and Outlook.com, Gmail and Google Workspace, Yahoo, iCloud,
+      Fastmail, and any other server with IMAP and SMTP. my-mail is in development.
     </p>
   </description>
 
@@ -52,6 +52,10 @@
     <keyword>outlook</keyword>
     <keyword>microsoft 365</keyword>
     <keyword>exchange</keyword>
+    <keyword>gmail</keyword>
+    <keyword>imap</keyword>
+    <keyword>calendar</keyword>
+    <keyword>contacts</keyword>
   </keywords>
 
   <supports>
@@ -69,7 +73,7 @@
   <releases>
     <release version="0.1.0" type="development" date="2026-12-15">
       <description>
-        <p>Not released yet: in development, for Microsoft 365 and Outlook.com accounts.</p>
+        <p>Not released yet: in development.</p>
       </description>
     </release>
   </releases>

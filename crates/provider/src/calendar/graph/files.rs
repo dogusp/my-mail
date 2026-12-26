@@ -30,7 +30,7 @@ use tokio::io::AsyncWrite;
 use super::cut::is_ours;
 use super::{Microsoft, place, told};
 use crate::calendar::Attempt;
-use crate::calendar::error::{CalendarError, Refusal};
+use crate::calendar::error::{CalendarError, Refusal, ends_it, in_doubt};
 use crate::calendar::files::{Carried, named};
 use crate::error::ErrorKind;
 use crate::reading::{DownloadError, DownloadProgress};
@@ -63,22 +63,6 @@ impl From<Stopped> for CalendarError {
             Stopped::ForGood(refusal) => refusal.into(),
             Stopped::ForNow(error) => error,
         }
-    }
-}
-
-/// Whether the server refused this very step, so that what was done for it is taken back. A step nobody knows the outcome of is none: it is
-/// looked at again.
-pub(super) fn ends_it(error: &CalendarError) -> bool {
-    error.is_about_the_call() && error.kind() != ErrorKind::OutcomeUnknown
-}
-
-/// What refusing to look at something, or to take it back, comes to: it is still there, so that must not be told as if nothing had been made.
-pub(super) fn in_doubt(error: impl Into<CalendarError>) -> CalendarError {
-    let error = error.into();
-    if ends_it(&error) {
-        CalendarError::NotSeen
-    } else {
-        error
     }
 }
 
@@ -880,26 +864,6 @@ mod tests {
         assert_eq!(finds(&both, &series, &[], false), "s2");
         assert_eq!(finds(&both, &series[..1], &[], true), "nowhere");
         assert_eq!(finds(&both, &[], &[], true), "removed");
-    }
-
-    #[test]
-    fn what_cannot_be_looked_at_is_no_refusal() {
-        let refused = in_doubt(GraphError::InvalidInput("no such thing"));
-        assert!(matches!(refused, CalendarError::NotSeen));
-        // What passes is asked again as it is.
-        let busy = in_doubt(GraphError::CheckAgain);
-        assert!(matches!(busy, CalendarError::Graph(GraphError::CheckAgain)));
-    }
-
-    #[test]
-    fn only_an_answer_about_the_step_itself_takes_it_back() {
-        assert!(ends_it(&Refusal::FileRefused.into()));
-        for error in [GraphError::CheckAgain, GraphError::Cancelled] {
-            assert!(!ends_it(&error.into()));
-        }
-        // Looking again may show that it was done.
-        assert!(!ends_it(&CalendarError::Unsettled));
-        assert!(!ends_it(&CalendarError::NotSeen));
     }
 
     fn stopped(error: GraphError) -> Option<Refusal> {

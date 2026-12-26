@@ -21,7 +21,7 @@ use my_mail_core::{
 };
 
 use super::list_rows::{Edit, End, Planned, Row, Rows};
-use super::mail_data::MailData;
+use super::mail_data::{MailData, inside};
 use super::message_text::{self, Shown};
 use super::messages_view::{RowFacts, facts_of};
 use super::reading_room::Room;
@@ -1168,7 +1168,12 @@ impl SearchView {
                 ResultKey::Stored(_) => "Couldn't open this message.".to_owned(),
             },
             ProblemReason::Busy | ProblemReason::NoAnswer => {
-                "Couldn't get this message: Microsoft didn't answer.".to_owned()
+                let account = match result {
+                    ResultKey::OnServer { account, .. } => Some(*account),
+                    ResultKey::Stored(_) => None,
+                };
+                let whose = inside(self.data.server_name(account));
+                format!("Couldn't get this message: {whose} didn't answer.")
             }
             _ => "Couldn't open this message.".to_owned(),
         }

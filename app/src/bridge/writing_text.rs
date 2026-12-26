@@ -8,9 +8,13 @@ use my_mail_core::writing::{
     MailTask, MeetingMailKind, Notice, OutboxMessage, OutboxState, OutboxTask, Question,
     RecipientEntry, SaveState, SendBlocker,
 };
-use my_mail_core::{InvitationAnswer, Mailbox, Problem, ProblemReason, Recipient, SafeFileName};
+use my_mail_core::{
+    EmailAddress, InvitationAnswer, Mailbox, Problem, ProblemReason, Recipient, SafeFileName,
+};
 
 use super::calendar_change_text::{self, Doing};
+use super::draft_protection_view::{first_names, some};
+use super::mail_data::inside;
 use super::message_text::{first_name, letters};
 use super::reading_text::{clean, quoted, reason, size};
 use super::when::Calendar;
@@ -139,10 +143,12 @@ pub(crate) enum Stop {
     Said(String),
 }
 
+/// What stops the sending. `whose` is as in [`reason`].
 pub(crate) fn stop(
     blocker: &SendBlocker,
     entry: impl Fn(Field, usize) -> Option<String>,
     files: &[FileRow],
+    whose: &str,
 ) -> Stop {
     match blocker {
         SendBlocker::NoRecipient => {
@@ -177,7 +183,7 @@ pub(crate) fn stop(
         ),
         SendBlocker::NotKept(problem) => Stop::Said(format!(
             "my-mail couldn't put this message in the Outbox. {}",
-            reason(problem.reason)
+            reason(problem.reason, whose)
         )),
         _ => Stop::Said("This message can't be sent as it is.".to_owned()),
     }
@@ -204,15 +210,16 @@ pub(crate) fn only_to(sender: Option<&Recipient>) -> String {
     }
 }
 
-/// What is lost when a mail that can be kept nowhere is closed.
-pub(crate) fn lost(problem: &Problem) -> String {
+/// What is lost when a mail that can be kept nowhere is closed. `whose` is as in [`reason`].
+pub(crate) fn lost(problem: &Problem, whose: &str) -> String {
     match problem.reason {
-        ProblemReason::Storage | ProblemReason::Offline => {
-            "This computer can't store it and Microsoft can't be reached, so closing now loses the text."
-        }
-        _ => "It can be kept neither on this computer nor online, so closing now loses the text.",
+        ProblemReason::Storage | ProblemReason::Offline => format!(
+            "This computer can't store it and {} can't be reached, so closing now loses the text.",
+            inside(whose)
+        ),
+        _ => "It can be kept neither on this computer nor online, so closing now loses the text."
+            .to_owned(),
     }
-    .to_owned()
 }
 
 /// "On Tuesday 15 December 2026, 09:42, Tom Becker wrote:".
@@ -541,16 +548,33 @@ pub(crate) fn spoken_entry(entry: &RecipientEntry) -> String {
                 clean(person.address().as_str())
             )
         }
+        RecipientEntry::Group(group) => format!(
+            "{}, group of {}",
+            clean(group.name().as_str()),
+            group.people().len()
+        ),
         RecipientEntry::Invalid(invalid) => {
             format!("{}. This isn't a valid address", clean(invalid.text()))
         }
     }
 }
 
+/// What stands on its chip: "Platform team · 11" for a group.
+pub(crate) fn entry_label(entry: &RecipientEntry) -> String {
+    match entry {
+        RecipientEntry::Group(group) => format!(
+            "{} · {}",
+            clean(group.name().as_str()),
+            group.people().len()
+        ),
+        entry => clean(entry.label()),
+    }
+}
+
 /// An entry as text again, to be edited.
 pub(crate) fn entry_text(entry: &RecipientEntry) -> String {
     match entry {
-        RecipientEntry::Valid(person) => person.to_string(),
+        RecipientEntry::Valid(_) | RecipientEntry::Group(_) => entry.to_string(),
         RecipientEntry::Invalid(invalid) => invalid.text().to_owned(),
     }
 }
@@ -594,14 +618,14 @@ pub(crate) fn named(subject: &str) -> String {
     format!("“{}…”", kept.trim_end())
 }
 
-/// What takes the mail of an account without a server of its own ([`AtServer`]).
+/// What takes the mail of an account at Microsoft, which has no [`AtServer`].
 pub(crate) const MICROSOFT: &str = "Microsoft";
 
 /// Whether the words for it name who refused.
 const fn is_refusal(reason: FailureReason) -> bool {
     matches!(
         reason,
-        FailureReason::Refused | FailureReason::TriedTooOften
+        FailureReason::Refused | FailureReason::TriedTooOften | FailureReason::InternationalAddress
     )
 }
 
@@ -612,6 +636,7 @@ fn why(reason: FailureReason, account: &str, place: &str) -> String {
         FailureReason::TooLarge => format!("it is too large for {account}"),
         FailureReason::SendingNotAllowed => format!("{account} may not send mail now"),
         FailureReason::FromRefused => format!("{account} may not send from this address"),
+        FailureReason::InternationalAddress => format!("{place} doesn't take one of its addresses"),
         FailureReason::AttachmentFailed => "a file couldn't be uploaded".to_owned(),
         FailureReason::FileDamaged => damaged(&[]),
         FailureReason::Refused => format!("{place} refused it"),
@@ -651,15 +676,15 @@ fn damaged(names: &[SafeFileName]) -> String {
     }
 }
 
-/// Why drafts were not thrown away from the list; `others` were.
-pub(crate) fn not_discarded(why: ProblemReason, others: bool) -> String {
+/// Why drafts were not thrown away from the list; `others` were. `whose` is as in [`reason`].
+pub(crate) fn not_discarded(why: ProblemReason, others: bool, whose: &str) -> String {
     if others {
         return "Couldn't discard all of them.".to_owned();
     }
     let why = match why {
         // It waits in the outbox, or was sent or thrown away meanwhile.
-        ProblemReason::NotFound => "It isn't a draft any more.",
-        why => reason(why),
+        ProblemReason::NotFound => "It isn't a draft any more.".to_owned(),
+        why => reason(why, whose),
     };
     format!("Couldn't discard the draft. {why}")
 }
@@ -673,14 +698,22 @@ fn cause(why: ProblemReason) -> &'static str {
 }
 
 /// What was not done with a message of the outbox, or with a draft that is in no window (`is_draft`), and
-/// where it is now.
-pub(crate) fn not_answered(to: OutboxTask, why: ProblemReason, is_draft: bool) -> String {
+/// where it is now. `whose` is as in [`reason`].
+pub(crate) fn not_answered(
+    to: OutboxTask,
+    why: ProblemReason,
+    is_draft: bool,
+    whose: &str,
+) -> String {
     let (what, after) = match to {
         OutboxTask::UndoDiscard if is_draft => ("bring back the draft", "It stays discarded."),
         OutboxTask::UndoDiscard => ("bring back the message", "It stays deleted."),
         OutboxTask::DropOtherVersion => ("delete the other version", "Both are in Drafts."),
         OutboxTask::Text => {
-            return format!("Couldn't show the text of the message. {}", reason(why));
+            return format!(
+                "Couldn't show the text of the message. {}",
+                reason(why, whose)
+            );
         }
         OutboxTask::DeleteUnsent => ("delete the message", STILL_THERE),
         OutboxTask::WasSent => ("remove the message", STILL_THERE),
@@ -688,7 +721,7 @@ pub(crate) fn not_answered(to: OutboxTask, why: ProblemReason, is_draft: bool) -
         OutboxTask::SendAgain => ("send the message", STILL_THERE),
         OutboxTask::SendWithoutFiles => ("send the message without its files", STILL_THERE),
         OutboxTask::Look => ("look in Sent Items again", STILL_THERE),
-        _ => return reason(why).to_owned(),
+        _ => return reason(why, whose),
     };
     let after = match why {
         // It is not what it was when the button was pressed, and may be gone.
@@ -704,8 +737,8 @@ pub(crate) const SENT_THOUGH_DELETED: &str =
 
 const STILL_THERE: &str = "It is still in the Outbox.";
 
-/// What was not done in a mail that is open.
-pub(crate) fn not_done(task: MailTask, why: ProblemReason) -> String {
+/// What was not done in a mail that is open. `whose` is as in [`reason`].
+pub(crate) fn not_done(task: MailTask, why: ProblemReason, whose: &str) -> String {
     let (what, after) = match task {
         MailTask::SetAccount => ("change the account", " The message keeps the one it had."),
         MailTask::AttachPicture => ("add the picture", ""),
@@ -716,7 +749,7 @@ pub(crate) fn not_done(task: MailTask, why: ProblemReason) -> String {
         MailTask::TakeHiddenOut => ("take Bcc out", " The people are still in it."),
         MailTask::LeaveHiddenIn => ("keep your answer", " Please choose again."),
         MailTask::ShowHidden => ("show who is in Bcc", ""),
-        _ => return reason(why).to_owned(),
+        _ => return reason(why, whose),
     };
     format!("Couldn't {what}{}.{after}", cause(why))
 }
@@ -745,12 +778,20 @@ pub(crate) fn notice(notice: &Notice, account: &str, place: &str) -> String {
             subject,
             reason,
             files,
+            missed,
             ..
         } => {
             let why = match reason {
                 FailureReason::FileDamaged => damaged(files),
                 reason => why(*reason, account, place),
             };
+            if !missed.is_empty() {
+                let why = match reason {
+                    FailureReason::RecipientRefused => format!("{place} refused the address"),
+                    _ => why,
+                };
+                return format!("{} didn't get {}: {why}.", short_of(missed), named(subject));
+            }
             format!("Couldn't send {}: {why}.", named(subject))
         }
         Notice::Unsure { subject, .. } => {
@@ -792,7 +833,7 @@ pub(crate) fn notice(notice: &Notice, account: &str, place: &str) -> String {
         Notice::TooLate { .. } => "Too late: the message is on its way.".to_owned(),
         Notice::OtherNotDeleted { problem, .. } => format!(
             "Couldn't delete the other version. {} Both are in Drafts.",
-            reason(problem.reason)
+            reason(problem.reason, &upper(place))
         ),
         Notice::ChangedElsewhere {
             subject,
@@ -859,7 +900,7 @@ fn doing(about: &AboutMeeting) -> Doing {
     }
 }
 
-fn upper(text: &str) -> String {
+pub(crate) fn upper(text: &str) -> String {
     let mut letters = text.chars();
     letters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(letters).collect()
@@ -895,6 +936,9 @@ pub(crate) fn outbox_state(
     calendar: &Calendar,
 ) -> (&'static str, String) {
     match told_apart(state) {
+        OutboxState::PartlySent { missed, .. } => {
+            ("failed", format!("{} didn't get it", short_of(missed)))
+        }
         OutboxState::Unsure => ("unsure", "Not sure whether it was sent".to_owned()),
         OutboxState::NotSentAgain { .. } => ("unsure", "Couldn't send it again".to_owned()),
         OutboxState::AlreadySent => ("unsure", "Already sent from another device".to_owned()),
@@ -939,8 +983,10 @@ pub(crate) fn outbox_state(
 pub(crate) struct AtServer {
     /// What answers: "iCloud", or "the mail server".
     pub(crate) place: String,
-    /// "iCloud needs a new password".
+    /// "iCloud needs a new password", or "Work needs you to sign in again".
     pub(crate) needs: String,
+    /// It signs in with a password that my-mail keeps, not in the browser.
+    pub(crate) has_password: bool,
     /// It is known to put a copy of everything it sends into Sent, so a mail that is not there was probably not sent.
     pub(crate) keeps_copy: bool,
 }
@@ -979,6 +1025,7 @@ pub(crate) fn explained_at(
     let Some(AtServer {
         place,
         needs,
+        has_password,
         keeps_copy,
     }) = server
     else {
@@ -1026,11 +1073,14 @@ pub(crate) fn explained_at(
         }
         OutboxState::SignIn => {
             card.title.clone_from(needs);
-            card.actions = vec![("sign-in", "Enter password")];
+            if *has_password {
+                card.actions = vec![("sign-in", "Enter password")];
+            }
         }
         OutboxState::Failed { reason, files } if is_refusal(*reason) => {
             card.text = not_sent(*reason, files, account, place);
         }
+        OutboxState::PartlySent { .. } => card.text = partly_sent(state, account, place),
         OutboxState::Later { at } => {
             card.text = format!(
                 "{} didn't take it yet. my-mail tries again at {}.",
@@ -1051,8 +1101,21 @@ pub(crate) struct Explained {
     pub(crate) text: String,
     pub(crate) progress: f64,
     pub(crate) actions: Vec<(&'static str, &'static str)>,
+    /// The words of "again" when it goes only to some: "Send to Paul again".
+    pub(crate) again: Option<String>,
     /// The first of them is what my-mail advises.
     pub(crate) has_primary: bool,
+}
+
+impl Explained {
+    /// What stands on its buttons.
+    pub(crate) fn action_texts(&self) -> Vec<String> {
+        let words = |(action, words): &(&'static str, &'static str)| match &self.again {
+            Some(again) if *action == "again" => again.clone(),
+            _ => (*words).to_owned(),
+        };
+        self.actions.iter().map(words).collect()
+    }
 }
 
 /// Words with nothing on its way; the first button, if there is one, is what my-mail advises.
@@ -1062,10 +1125,12 @@ fn say(title: &str, text: &str, actions: &[(&'static str, &'static str)]) -> Exp
         text: text.to_owned(),
         progress: -1.0,
         actions: actions.to_vec(),
+        again: None,
         has_primary: !actions.is_empty(),
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one reason after the other")]
 pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar) -> Explained {
     if let OutboxState::Failed { reason, .. } = state
         && let Some(card) = protection_failed(*reason)
@@ -1108,6 +1173,18 @@ pub(crate) fn explained(state: &OutboxState, account: &str, calendar: &Calendar)
             "It may have been sent or deleted on another device. If it was sent, sending it here delivers it twice.",
             &[("again", "Send anyway"), ("edit", "Open as a draft")],
         ),
+        // It can't be taken back, as somebody has it.
+        OutboxState::PartlySent { missed, .. } => Explained {
+            again: Some(match first_names(missed).as_slice() {
+                [one] => format!("Send to {one} again"),
+                _ => "Send to them again".to_owned(),
+            }),
+            ..say(
+                &format!("{} didn't get it", short_of(missed)),
+                &partly_sent(state, account, MICROSOFT),
+                &[("again", "Try again")],
+            )
+        },
         OutboxState::Failed { reason, files } => say(
             "Couldn't send this message",
             &not_sent(*reason, files, account, MICROSOFT),
@@ -1222,6 +1299,60 @@ fn protection_failed(reason: FailureReason) -> Option<Explained> {
     })
 }
 
+/// "Paul", or "2 people".
+fn short_of(missed: &[Recipient]) -> String {
+    match first_names(missed).as_slice() {
+        [one] => one.clone(),
+        several => format!("{} people", several.len()),
+    }
+}
+
+/// Who has a message, who doesn't, and why. Nothing for another state.
+fn partly_sent(state: &OutboxState, account: &str, place: &str) -> String {
+    let OutboxState::PartlySent {
+        reason,
+        got,
+        missed,
+        is_bcc,
+    } = state
+    else {
+        return String::new();
+    };
+    // Only the first was refused; the others were not tried after that.
+    let refused = missed.first().map(Recipient::address);
+    let why = match (reason, refused) {
+        (FailureReason::RecipientRefused, Some(address)) => {
+            format!("{place} refused {}", clean(address.as_str()))
+        }
+        (FailureReason::InternationalAddress, Some(address)) => {
+            doesnt_take(address, place).unwrap_or_else(|| why(*reason, account, place))
+        }
+        _ => why(*reason, account, place),
+    };
+    format!(
+        "Sent to {}. {}{} did not get it: {why}.",
+        some(&first_names(got)),
+        some(&first_names(missed)),
+        if *is_bcc { " (Bcc)" } else { "" },
+    )
+}
+
+/// "iCloud can't send to jörg@example.net: it doesn't take the letter “ö” in an address"; `None` for an address that every server takes.
+pub(crate) fn doesnt_take(address: &EmailAddress, place: &str) -> Option<String> {
+    let letter = address.letter_outside_ascii()?;
+    Some(format!(
+        "{place} can't send to {}: it doesn't take the letter “{letter}” in an address",
+        clean(address.as_str())
+    ))
+}
+
+/// The same for a message of the outbox to `people` that was not sent for it.
+pub(crate) fn not_taken(people: &[RecipientEntry], place: &str) -> Option<String> {
+    let mut people = people.iter().flat_map(RecipientEntry::people);
+    let text = people.find_map(|one| doesnt_take(one.address(), place))?;
+    Some(format!("{}. Nobody received the message.", upper(&text)))
+}
+
 /// Why nobody has it, and what helps.
 fn not_sent(reason: FailureReason, names: &[SafeFileName], account: &str, place: &str) -> String {
     if reason == FailureReason::FileDamaged {
@@ -1256,6 +1387,7 @@ fn refused_again(reason: FailureReason) -> Explained {
             again,
             ("sent", "It was sent, remove it"),
         ],
+        again: None,
         // Sending again could deliver it twice: no way stands out.
         has_primary: false,
     }
@@ -1272,7 +1404,9 @@ fn failed(reason: FailureReason, names: &[SafeFileName], account: &str, place: &
 
 fn advice(reason: FailureReason, names: &[SafeFileName]) -> &'static str {
     match reason {
-        FailureReason::RecipientRefused => " Check the addresses.",
+        FailureReason::RecipientRefused | FailureReason::InternationalAddress => {
+            " Check the addresses."
+        }
         FailureReason::TooLarge => " Remove a file, or send it in two parts.",
         FailureReason::AttachmentFailed if names.len() > 1 => " Try again, or remove the files.",
         FailureReason::AttachmentFailed => " Try again, or remove the file.",

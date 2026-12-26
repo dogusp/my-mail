@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use my_mail_core::{
-    AccountSummary, FileText, FolderName, ImportLeftOut, ImportNotNow, ImportRefusal, ImportTarget,
-    ImportThings, LabelMeans,
+    AccountSummary, FileText, FolderName, ImportLeftOut, ImportNotNow, ImportRefusal, ImportStays,
+    ImportTarget, ImportThings, LabelMeans,
 };
 
 use super::super::mail_data::tests::{account, folder, folder_id, tree};
@@ -651,6 +651,7 @@ fn things(name: &str, chosen: u64, there: u64) -> ImportThings {
             there,
             ..ImportResult::default()
         },
+        stays: None,
     }
 }
 
@@ -1800,6 +1801,40 @@ fn a_packed_file_leads_to_its_folder() {
 }
 
 #[test]
+fn a_removed_import_says_that_its_calendar_stays() {
+    let mut bench = bench();
+    let mut row = bench.row(ImportState::Removed, None);
+    row.ended = Some(Timestamp::from_unix_millis(NOW));
+    (row.messages, row.result) = (0, ImportResult::default());
+    let mut events = things("Imported from club", 3, 3);
+    events.result.removed = 3;
+    row.events = Some(events);
+    let (text, warns, buttons) = bench.standing(row.clone());
+    assert!(
+        text.starts_with("Removed on ") && !text.contains(" · "),
+        "{text}"
+    );
+    assert_eq!((warns, buttons), (false, vec![]));
+    for (stays, says, is_warning) in [
+        (
+            ImportStays::InUse,
+            " · the calendar “Imported from club” stays: something of yours is in it",
+            false,
+        ),
+        (
+            ImportStays::NotDeleted,
+            " · the calendar “Imported from club” may still be there: my-mail couldn't delete it",
+            true,
+        ),
+    ] {
+        row.events.as_mut().unwrap().stays = Some(stays);
+        let (text, warns, _) = bench.standing(row.clone());
+        assert!(text.ends_with(says), "{text}");
+        assert_eq!(warns, is_warning);
+    }
+}
+
+#[test]
 fn quarters_are_announced() {
     let mut bench = bench();
     let row = bench.row(ImportState::Running, None);
@@ -2051,6 +2086,7 @@ proptest! {
             is_there: true,
             chosen: result.there + result.already + result.failed + result.unsure,
             result: *result,
+            stays: None,
         };
         let only_mail = of(&[mail]);
         let mut row = bench.row(ImportState::Done, None);

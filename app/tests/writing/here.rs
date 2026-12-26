@@ -118,9 +118,12 @@ fn a_draft_of_this_computer_is_thrown_away_from_the_results() {
     app.press(&[keysym::DELETE]);
     app.expect_each(&["undoable=true", "state=\"empty\" messages=0 "]);
     app.press(&[keysym::CONTROL, keysym::Z]);
-    app.expect("state=\"rows\" messages=1 ");
+    app.expect_each(&[
+        "state=\"rows\" messages=1 ",
+        "focus moved item=resultsControl ",
+    ]);
 
-    // The keys are on the results still. From its menu, where Delete is the first line: the others are for messages.
+    // The keys are on the results again. From its menu, where Delete is the first line: the others are for messages.
     app.press(&[keysym::DOWN]);
     app.expect("result chosen row=0");
     app.press(&[keysym::MENU]);
@@ -128,7 +131,10 @@ fn a_draft_of_this_computer_is_thrown_away_from_the_results() {
     app.press(&[keysym::RETURN]);
     app.expect_each(&["undoable=true", "state=\"empty\" messages=0 "]);
     app.press(&[keysym::CONTROL, keysym::Z]);
-    app.expect("state=\"rows\" messages=1 ");
+    app.expect_each(&[
+        "state=\"rows\" messages=1 ",
+        "focus moved item=resultsControl ",
+    ]);
 
     // Chosen while the server gets it: it is a message then, and is read.
     app.press(&[keysym::DOWN]);

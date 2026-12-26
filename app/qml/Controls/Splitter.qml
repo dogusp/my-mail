@@ -87,10 +87,17 @@ T.Control {
         else
             return
         event.accepted = true
+        Qt.callLater(splitter.saySize)
     }
+    signal announced(string text)
+    function saySize() {
+        Accessible.announce(spokenSize)
+        announced(spokenSize)
+    }
+    readonly property string spokenSize: Math.round(size) + " wide"
 
     Accessible.role: Accessible.Splitter
     Accessible.name: name
-    Accessible.description: "Left and Right change it, Enter resets it"
+    Accessible.description: spokenSize + ". Left and Right change it, Enter resets it"
     Accessible.focusable: true
 }

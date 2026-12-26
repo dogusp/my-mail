@@ -2,7 +2,8 @@
 //! Every decision, no I/O.
 //!
 //! A change ends as "not done" only by a [`Refusal`] to the very first try, which is given before anything is sent, or by
-//! [`CalendarError::TakenBack`], after which nothing is there and another try would write to people again. After any other error
+//! [`CalendarError::TakenBack`] of any provider, after which nothing is there and another try would write to people again; that is an ending of its
+//! own ([`Ending::TakenBack`]), as the next try needs another key. After any other error
 //! the same call is made again, and the store counts those the server gave about the call itself. So a change that may have
 //! been done is never offered as one that was not.
 
@@ -11,7 +12,9 @@ use std::time::Duration;
 use my_mail_model::Kept;
 use my_mail_provider::ErrorKind;
 use my_mail_provider::calendar::{Attempt, CalendarError, Refusal};
-use my_mail_store::{CALENDAR_GONE, CHANGED_ELSEWHERE, GONE, ItemCall, ItemOutcome, KEPT_LOST};
+use my_mail_store::{
+    BOTH_STAY, CALENDAR_GONE, CHANGED_ELSEWHERE, GONE, ItemCall, ItemOutcome, KEPT_LOST,
+};
 
 use super::after::Afterwards;
 use crate::status::ProblemKind;
@@ -126,6 +129,8 @@ pub(super) enum Ending {
     },
     /// Nothing was sent, and nothing would be by trying again.
     Failed(String),
+    /// The same, after something was made and is certainly deleted again: the next try may not make it under the same name.
+    TakenBack(String),
     /// Nothing was sent: the user decides.
     Question(&'static str),
 }
@@ -141,13 +146,22 @@ pub(super) enum Pace {
     Later,
 }
 
-/// What `error` says, for the store: its kind, and the details.
+/// What `error` says, for the store: its kind, and the details. Where the server refused only the look at what became of it, that is
+/// "not seen": named by the refusal alone it would read as if nothing had been done.
 pub(super) fn problem(error: &CalendarError) -> String {
-    let word = match (error, error.refusal()) {
+    // Why it was refused is what the user can do something about, whatever was taken back for it.
+    let why = match error {
+        CalendarError::TakenBack(why) => &**why,
+        other => other,
+    };
+    let word = match (why, why.refusal()) {
         (_, Some(refusal)) => format!("{refusal:?}"),
         (CalendarError::Unsettled, None) => "Unsettled".to_owned(),
         (CalendarError::NotSeen, None) => "NotSeen".to_owned(),
         (CalendarError::NoCalendar, None) => "NoCalendar".to_owned(),
+        _ if error.kind() == ErrorKind::OutcomeUnknown && error.is_about_the_call() => {
+            "NotSeen".to_owned()
+        }
         _ => format!("{:?}", error.underlying_kind()),
     };
     format!("{}: {error}", first_word(&word))
@@ -192,6 +206,8 @@ pub enum WhyNot {
     Unsettled,
     /// It was refused in the middle, and what became of it could not be looked at. It may be there.
     NotSeen,
+    /// A move left it in both calendars, as somebody changed the new one meanwhile.
+    BothStay,
     /// What this computer kept of the event is lost. Trying again has it read, and nothing more.
     LostHere,
     /// The server refused it for another reason.
@@ -212,6 +228,7 @@ impl WhyNot {
             GONE => return Self::Gone,
             CALENDAR_GONE => return Self::CalendarGone,
             KEPT_LOST => return Self::LostHere,
+            BOTH_STAY => return Self::BothStay,
             _ => {}
         }
         match first_word(problem) {
@@ -267,7 +284,7 @@ pub(super) fn ending(
         };
     }
     if matches!(error, CalendarError::TakenBack(_)) {
-        return Ending::Failed(problem(error));
+        return Ending::TakenBack(problem(error));
     }
     let is_about_it = error.is_about_the_call();
     Ending::Again {
@@ -294,6 +311,7 @@ mod tests {
     use std::sync::Arc;
 
     use my_mail_dav::{DavError, Network};
+    use my_mail_google::GoogleError;
     use my_mail_graph::{GraphError, TokenProblem, TokenUnavailable};
     use my_mail_model::{
         CalendarCall, CalendarOutcome, CalendarWork, ClaimedAddress, CutSince, DisplayName,
@@ -450,11 +468,30 @@ mod tests {
     #[test]
     fn what_people_got_a_cancellation_for_is_not_tried_again() {
         for attempt in [Attempt::First, Attempt::Again] {
-            let error = CalendarError::TakenBack(GraphError::InvalidInput("no such thing"));
-            let Ending::Failed(problem) = of(attempt, &error) else {
-                panic!("{attempt:?}")
-            };
-            assert_eq!(WhyNot::of(&problem), WhyNot::Refused);
+            for (why, expected) in [
+                (
+                    GraphError::InvalidInput("no such thing").into(),
+                    WhyNot::Refused,
+                ),
+                (
+                    GoogleError::InvalidInput("no such thing").into(),
+                    WhyNot::Refused,
+                ),
+                (DavError::Full.into(), WhyNot::NoRoom),
+                (DavError::TooLarge { limit: None }.into(), WhyNot::TooLarge),
+                // It is no refusal of the first try any more, which would say that nothing was sent; but it is named.
+                (Refusal::FileGone.into(), WhyNot::FileGone),
+                (Refusal::WouldTell.into(), WhyNot::Refused),
+                (Refusal::UsedUp.into(), WhyNot::Refused),
+            ] {
+                let error = CalendarError::TakenBack(Box::new(why));
+                // Never as a plain failure: the store would have it made under the same name again.
+                let Ending::TakenBack(problem) = of(attempt, &error) else {
+                    panic!("{attempt:?}: {error:?}")
+                };
+                assert_eq!(WhyNot::of(&problem), expected, "{error:?}");
+                assert!(!has_to_be_read(&error));
+            }
         }
     }
 
@@ -532,6 +569,7 @@ mod tests {
             done(reached.clone(), true),
             ItemOutcome::Event(EventOutcome::Gone),
             ItemOutcome::Event(EventOutcome::ChangedElsewhere(Vec::new())),
+            ItemOutcome::Event(EventOutcome::ChangedElsewhere(Vec::new()).after_taking_back()),
         ] {
             assert_eq!(after(outcome), None);
         }
@@ -711,6 +749,18 @@ mod tests {
         assert!(!after.to_stored().unwrap().contains("held"));
     }
 
+    /// It was sent, and the look at what became of it was refused: that is no refusal of the change.
+    #[test]
+    fn a_refused_look_is_not_told_as_a_refusal() {
+        let unknown = |beneath| CalendarError::from(GraphError::OutcomeUnknown(Arc::new(beneath)));
+        let error = unknown(GraphError::InvalidInput("no such thing"));
+        assert_eq!(WhyNot::from(&error), WhyNot::NotSeen);
+        let away = unknown(GraphError::Token(TokenUnavailable::bare(
+            TokenProblem::SignInAgain,
+        )));
+        assert_eq!(WhyNot::from(&away), WhyNot::SignInAgain);
+    }
+
     #[test]
     fn why_it_failed_is_read_from_what_is_stored() {
         let refused = |refusal| CalendarError::Refused(refusal);
@@ -736,6 +786,7 @@ mod tests {
             (refused(Refusal::TooLarge), WhyNot::TooLarge),
             (refused(Refusal::QuotaExceeded), WhyNot::NoRoom),
             (refused(Refusal::FileRefused), WhyNot::Refused),
+            (refused(Refusal::UsedUp), WhyNot::Refused),
             (CalendarError::Unsettled, WhyNot::Unsettled),
             (CalendarError::NotSeen, WhyNot::NotSeen),
             (CalendarError::NoCalendar, WhyNot::CalendarGone),
@@ -746,6 +797,7 @@ mod tests {
             (GONE, WhyNot::Gone),
             (CALENDAR_GONE, WhyNot::CalendarGone),
             (KEPT_LOST, WhyNot::LostHere),
+            (BOTH_STAY, WhyNot::BothStay),
             ("SignInAgain: 401", WhyNot::SignInAgain),
             ("AccessDenied: 403", WhyNot::NotAllowed),
             ("NotFound: 404", WhyNot::Gone),

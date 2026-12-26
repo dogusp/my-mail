@@ -347,7 +347,8 @@ fn reason(revocation: &Signature) -> Withdrawn {
 /// The worst reason counts, and of those the first time.
 fn worst(all: Vec<Withdrawn>) -> Option<Withdrawn> {
     let rank = |why| match why {
-        WhyWithdrawn::Unsafe => 0,
+        // Certificates alone have the other.
+        WhyWithdrawn::Unsafe | WhyWithdrawn::Other => 0,
         WhyWithdrawn::Unchecked => 1,
         WhyWithdrawn::Retired => 2,
     };

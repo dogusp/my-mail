@@ -34,7 +34,7 @@ Item {
             Accessible.description: bar.roomy ? "" : bar.form.keptText
 
             ToolTip {
-                visible: !bar.roomy && text.length > 0 && (parent as Button).hovered
+                visible: !bar.roomy && text.length > 0 && ((parent as Button).hovered || (parent as Button).visualFocus)
                 text: bar.form.keptText
             }
         }

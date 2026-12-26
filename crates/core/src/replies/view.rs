@@ -139,6 +139,17 @@ pub enum RepliesOn {
     },
 }
 
+/// Whom the replies are narrowed to at Google. It is set there, and my-mail doesn't change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Narrowed {
+    /// Those in the contacts.
+    Contacts,
+    /// Those in the organisation.
+    Organisation,
+    /// Those who are in both.
+    ContactsInOrganisation,
+}
+
 /// Why the form cannot be sent as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepliesMistake {
@@ -160,7 +171,7 @@ pub struct RepliesPage {
     pub form: Option<RepliesForm>,
     /// Another number when the form has other texts than what was edited: load them into the editor.
     pub revision: u64,
-    /// What is true at Microsoft.
+    /// What is true at the provider.
     pub on: RepliesOn,
     /// The form has something that is not saved.
     pub changed: bool,
@@ -168,13 +179,15 @@ pub struct RepliesPage {
     pub saving: bool,
     /// Why the last save failed.
     pub problem: Option<Problem>,
-    /// Nobody knows yet whether the last change reached Microsoft: no answer came, and they were not
+    /// Nobody knows yet whether the last change reached the provider: no answer came, and they were not
     /// read since. `on` is what was true before it.
     pub in_doubt: bool,
     /// Why nothing was sent.
     pub mistake: Option<RepliesMistake>,
     /// One text for all: a personal account, or one at Gmail.
     pub one_text: bool,
+    /// Fewer than all get it, by a setting at Google. With [`RepliesState::Current`] and [`RepliesState::AsOf`].
+    pub narrowed: Option<Narrowed>,
     /// The organisation let the replies to people outside it not go out.
     pub outside_refused: bool,
     /// Of which texts a part is missing in the form, because the editor cannot have all of it: the one for the organisation,
@@ -267,8 +280,8 @@ pub enum RepliesCommand {
         /// What was typed.
         text: String,
     },
-    /// Outlook on the web's page for them, in the browser.
-    OpenOutlook {
+    /// The provider's own page for them, in the browser: Outlook or Gmail on the web.
+    OpenOnTheWeb {
         /// The account.
         account: AccountId,
         /// The window it is opened for.
@@ -290,7 +303,7 @@ impl fmt::Debug for RepliesCommand {
             Self::TurnOff { .. } => "TurnOff",
             Self::UndoTurnOff { .. } => "UndoTurnOff",
             Self::FindZone { .. } => "FindZone",
-            Self::OpenOutlook { .. } => "OpenOutlook",
+            Self::OpenOnTheWeb { .. } => "OpenOnTheWeb",
         })
     }
 }
@@ -314,7 +327,7 @@ pub enum RepliesEvent {
         /// Why.
         problem: Problem,
     },
-    /// Undo did not reach Microsoft; they are still off.
+    /// Undo did not reach the provider; they are still off.
     UndoFailed {
         /// The account.
         account: AccountId,
@@ -331,7 +344,7 @@ pub enum RepliesEvent {
     },
     /// The zones for what was typed, at most 20.
     Zones(Vec<Zone>),
-    /// Outlook on the web could not be opened.
+    /// The provider's page could not be opened.
     LinkFailed {
         /// The link, so that it can be copied.
         url: String,

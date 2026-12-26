@@ -1988,6 +1988,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     .changes
                     .saturating_add(u32::try_from(there.drafts.len()).unwrap_or(u32::MAX)),
                 unsent: there.unsent,
+                event_drafts: there.event_drafts,
                 snoozed: there.snoozed,
             })),
             Err(error) => self.problem(AccountAction::Remove, id, &error).await,

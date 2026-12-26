@@ -45,4 +45,4 @@ pub use folders::{Contents, Entry, Folder, LeftOut, Role, Step};
 pub use ids::{FolderId, MessageId};
 pub use kinds::{FolderKind, ItemKind};
 pub use output::{Output, Patch};
-pub use pst::{About, Limits, Options, Pst, WrittenItem};
+pub use pst::{About, Limits, MAX_ITEM_BYTES, Options, Pst, WrittenItem};

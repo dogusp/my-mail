@@ -6,6 +6,8 @@
 mod authority;
 mod common;
 
+use std::sync::Arc;
+
 use authority::{Authority, DAY, Wish, now};
 use common::{TEXT, seals, within};
 use my_mail_cms_envelope::Digest;
@@ -50,7 +52,7 @@ impl World {
             kept,
             now: now(),
         };
-        let others = [self.below.der()];
+        let others = Arc::from([self.below.der()]);
         judge.signer(&signature, &others, arrived).await.unwrap()
     }
 }
@@ -104,11 +106,125 @@ fn a_certificate_is_believed_for_whom_it_names() {
         let judged = world.judge(&who, now(), &kept).await;
         assert!(is_good(&judged.verdict(&[], &mara())));
         // She is on the second one.
+        for (reason, why) in [
+            (Some(1), WhyWithdrawn::Unsafe),
+            (Some(4), WhyWithdrawn::Retired),
+            // Nothing is said of her key.
+            (None, WhyWithdrawn::Other),
+        ] {
+            let back = [(&who, now() - 2 * DAY, reason)];
+            kept.put_list(LIST.into(), world.below.list(now() - DAY, until, &back));
+            let judged = world.judge(&who, now(), &kept).await;
+            let verdict = judged.verdict(&[], &mara());
+            assert!(matches!(verdict, Verdict::Withdrawn(one) if one.why == why));
+            assert_eq!(judged.chain().next().unwrap().1.unwrap().why, why);
+        }
+    });
+}
+
+/// Whoever sits on the way of plain HTTP gives something that is no list, one that a stranger made, or one from before.
+#[test]
+fn a_list_that_is_none_or_older_does_not_take_the_place_of_a_good_one() {
+    within(60, async {
+        let world = World::new().await;
+        let list = format!("URI:{LIST}");
+        let who = Wish::person("Mara").says("crlDistributionPoints", &list);
+        let who = who.by(&world.below);
+        let until = Some(now() + 9 * DAY);
         let back = [(&who, now() - 2 * DAY, Some(1))];
-        kept.put_list(LIST.into(), world.below.list(now() - DAY, until, &back));
+        let seals = seals();
+        let sift = async |kept: &Kept, list: Vec<u8>| {
+            let judged = world.judge(&who, now(), kept).await;
+            let judge = Judge {
+                seals: &seals,
+                roots: &world.roots,
+                kept,
+                now: now(),
+            };
+            let mut news = Kept::default();
+            news.put_list(LIST.into(), list);
+            // One nobody asked for.
+            news.put_list("http://example.org/else".into(), vec![0x30, 0]);
+            let good = judge.sift(&judged, &news).await.unwrap();
+            let mut now_kept = kept.clone();
+            now_kept.add(good.clone());
+            let judge = Judge {
+                kept: &now_kept,
+                ..judge
+            };
+            let again = judge.again(&judged).await.unwrap();
+            (good, again)
+        };
+        let is_back = |judged: &Certified| matches!(judged.verdict(&[], &mara()), Verdict::Withdrawn(one) if one.why == WhyWithdrawn::Unsafe);
+        let named = world.below.list(now() - 3 * DAY, until, &back);
+        let (mut kept, judged) = sift(&Kept::default(), named.clone()).await;
+        assert_eq!(kept.lists().collect::<Vec<_>>(), [(LIST, &named[..])]);
+        assert!(is_back(&judged) && !judged.is_unknown());
+        // What is for good is told for the certificate it was said of, and not for the one above it.
+        let chain: Vec<_> = judged.chain().collect();
+        assert_eq!(chain.len(), 2);
+        let (own, above) = (who.der(), world.below.der());
+        assert_eq!((chain[0].0, chain[1].0), (&own[..], &above[..]));
+        let since = back[0].1;
+        assert_eq!(chain[0].1.unwrap().when, Some(since));
+        assert!(chain[1].1.is_none());
+
+        let stranger = Wish::authority("Below").alone();
+        for bad in [
+            vec![0x30, 0],
+            world.below.list(now() - 4 * DAY, until, &[]),
+            stranger.list(now(), until, &[]),
+            world.root.list(now(), until, &[]),
+        ] {
+            let (good, judged) = sift(&kept, bad.clone()).await;
+            assert!(good.is_empty() && is_back(&judged));
+            // Where nothing is here yet, nobody said anything of the one above.
+            let (_, judged) = sift(&Kept::default(), bad).await;
+            assert!(!is_back(&judged) && judged.is_unknown());
+        }
+        // A newer one does. By its issuer's word it was never taken back.
+        let newer = world.below.list(now() - DAY, until, &[]);
+        let (good, _) = sift(&kept, newer).await;
+        kept.add(good);
+        kept.put_list(ABOVE.into(), world.root.list(now() - DAY, until, &[]));
         let judged = world.judge(&who, now(), &kept).await;
-        let verdict = judged.verdict(&[], &mara());
-        assert!(matches!(verdict, Verdict::Withdrawn(one) if one.why == WhyWithdrawn::Unsafe));
+        assert!(is_good(&judged.verdict(&[], &mara())) && !judged.is_unknown());
+    });
+}
+
+#[test]
+fn an_older_answer_does_not_take_the_place_of_a_newer_one() {
+    within(60, async {
+        let world = World::new().await;
+        let who =
+            Wish::person("Mara").says("authorityInfoAccess", "OCSP;URI:http://example.org/ask");
+        let who = who.by(&world.below);
+        let until = Some(now() + 9 * DAY);
+        let judged = world.judge(&who, now(), &Kept::default()).await;
+        let (address, question) = judged.places()[0].ask.clone().unwrap();
+        let answer = |made, back| {
+            let mut one = Kept::default();
+            let answer = world.below.answer(&world.below, (&who, made, until), back);
+            one.put_answer(address.clone(), question.clone(), answer);
+            one
+        };
+        let kept = answer(now() - DAY, Some((now() - 2 * DAY, 1)));
+        let seals = seals();
+        let judge = Judge {
+            seals: &seals,
+            roots: &world.roots,
+            kept: &kept,
+            now: now(),
+        };
+        let old = judge.sift(&judged, &answer(now() - 2 * DAY, None)).await;
+        assert!(old.unwrap().is_empty());
+        let newer = judge.sift(&judged, &answer(now(), None)).await;
+        assert_eq!(newer.unwrap().answers().count(), 1);
+        let judged = judge.again(&judged).await.unwrap();
+        assert!(matches!(
+            judged.verdict(&[], &mara()),
+            Verdict::Withdrawn(_)
+        ));
     });
 }
 
@@ -242,7 +358,7 @@ fn whom_the_administrator_forbids_carries_nobody() {
                 kept: &kept,
                 now: now(),
             };
-            let others = [world.below.der()];
+            let others = Arc::from([world.below.der()]);
             let judged = judge.signer(&signature, &others, now()).await.unwrap();
             let verdict = judged.verdict(&[], &mara());
             assert_eq!(verdict == Verdict::Untrusted, !is_trusted);

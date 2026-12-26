@@ -40,6 +40,18 @@ const ZONE_LAST: Duration = Duration::from_secs(2);
 /// Outlook on the web's page for automatic replies, for work and for personal accounts.
 const OUTLOOK_WORK: &str = "https://outlook.office.com/mail/options/mail/automaticReplies";
 const OUTLOOK_PERSONAL: &str = "https://outlook.live.com/mail/0/options/mail/automaticReplies";
+/// The page of Gmail's settings that has the vacation responder.
+const GMAIL: &str = "https://mail.google.com/mail/#settings/general";
+
+/// The provider's own page for the automatic replies of such an account.
+pub(super) const fn page_on_the_web(kind: AccountKind) -> &'static str {
+    match kind {
+        AccountKind::Personal => OUTLOOK_PERSONAL,
+        AccountKind::Gmail | AccountKind::GoogleWorkspace => GMAIL,
+        // A mail server has no automatic replies my-mail could ask for.
+        AccountKind::WorkOrSchool | AccountKind::MailServer => OUTLOOK_WORK,
+    }
+}
 
 /// An account's automatic replies.
 struct Own<M> {
@@ -580,7 +592,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             RepliesCommand::TurnOff { account } => self.asked(account, Course::turn_off),
             RepliesCommand::UndoTurnOff { account } => self.asked(account, Course::undo),
             RepliesCommand::FindZone { text } => self.find_zone(text),
-            RepliesCommand::OpenOutlook { account, window } => self.open_outlook(account, window),
+            RepliesCommand::OpenOnTheWeb { account, window } => {
+                self.open_on_the_web(account, window);
+            }
         }
     }
 
@@ -615,12 +629,9 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
         });
     }
 
-    fn open_outlook(&mut self, account: AccountId, window: ParentWindow) {
+    fn open_on_the_web(&mut self, account: AccountId, window: ParentWindow) {
         let kind = self.accounts.get(&account).map(|own| own.kind);
-        let url = match kind {
-            Some(AccountKind::Personal) => OUTLOOK_PERSONAL,
-            _ => OUTLOOK_WORK,
-        };
+        let url = page_on_the_web(kind.unwrap_or(AccountKind::WorkOrSchool));
         let (desktop, report) = (Arc::clone(&self.desktop), self.report.clone());
         self.tasks.spawn(async move {
             match desktop.open_link(url.to_owned(), window).await {
@@ -629,7 +640,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 Err(error) => {
                     tracing::warn!(
                         kind = error.kind(),
-                        "Outlook on the web could not be opened"
+                        "the page of the automatic replies could not be opened"
                     );
                     let _ = report.send(Report::LinkFailed(url.to_owned()));
                 }

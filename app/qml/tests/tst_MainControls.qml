@@ -367,6 +367,20 @@ TestCase {
         compare(host.size, 240)
     }
 
+    // Where it stands is said, once for a held key's last step.
+    function test_splitter_says_its_size() {
+        const host = make(splitterComponent)
+        const bar = host.splitter
+        const said = []
+        bar.announced.connect(text => said.push(text))
+        verify(bar.Accessible.description.startsWith("240 wide"))
+        bar.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Right)
+        tryVerify(() => said.length > 0)
+        compare(said[said.length - 1], (240 + Theme.splitterStep) + " wide")
+        verify(bar.Accessible.description.startsWith((240 + Theme.splitterStep) + " wide"))
+    }
+
     // --- ScrollBar ----------------------------------------------------------------------------------------------
 
     function test_scroll_bar() {

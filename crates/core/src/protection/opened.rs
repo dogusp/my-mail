@@ -5,17 +5,19 @@
 //! of the user's, off at first: its [words](Opened::words) go to the store for the search ([`my_mail_store::OpenedTexts`]).
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 
 use my_mail_layers::{Layers, Rules, Source};
 use my_mail_mime::PartPath;
-use my_mail_model::ServerId;
+use my_mail_model::{Mailbox, ServerId, Subject};
 use my_mail_sanitize::{Limits, plain_text};
-use my_mail_store::{AttachmentRecord, BodyKind, KeptBody, OwnKey};
+use my_mail_store::{AttachmentRecord, BodyKind, CompanyId, KeptBody, OwnKey};
+use my_mail_trust::{Headers, Kept};
 
 use crate::reading::AttachedFile;
 
-use super::view::{EncryptionMark, FrameState, ProtectionNotice, ProtectionView};
+use super::view::{EncryptionMark, FrameState, ProtectionNotice, ProtectionView, SignatureMark};
 
 /// Where a file inside is.
 #[derive(Debug, Clone)]
@@ -25,6 +27,63 @@ pub(super) struct Inside {
     pub(super) record: AttachmentRecord,
 }
 
+/// Whom an answer to a message goes to, as it says **inside**, where no server can write anybody in.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct People {
+    /// Where answers are to go. Empty: to whoever wrote it.
+    pub(crate) reply_to: Vec<Mailbox>,
+    /// Who got it.
+    pub(crate) to: Vec<Mailbox>,
+    /// Who got a copy.
+    pub(crate) cc: Vec<Mailbox>,
+}
+
+impl fmt::Debug for People {
+    /// Without who they are.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let all = [&self.reply_to, &self.to, &self.cc].map(Vec::len);
+        write!(formatter, "People({all:?})")
+    }
+}
+
+impl People {
+    /// The headers inside count alone, **also where they name nobody**: whoever stands only outside was written there on the way. If the
+    /// message names another sender inside, an answer goes to the one outside, whom the servers checked, and to nobody else. `None` if
+    /// nothing inside says who has to do with it, as programs did that protected the subject alone: then there is only what stands
+    /// outside.
+    pub(super) fn of(headers: &Headers<'_>) -> Option<Self> {
+        let message = headers.inside()?;
+        if headers.other_sender().is_some() {
+            return Some(Self::default());
+        }
+        let mut names = ["from", "to", "cc", "reply-to"].into_iter();
+        names
+            .any(|name| message.header(name).is_some())
+            .then(|| Self {
+                reply_to: message.reply_to().mailboxes,
+                to: message.to().mailboxes,
+                cc: message.cc().mailboxes,
+            })
+    }
+}
+
+/// What a message is about, as it says inside. A server can change the subject outside, and no signature covers that one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubjectInside {
+    pub(crate) subject: Subject,
+    /// Whether it says something else outside, or nothing: then only the readers know it, and it goes nowhere where others can read it.
+    pub(crate) is_hidden: bool,
+}
+
+/// By what the certificates of a message were judged. When it is something else now, they are judged again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct JudgedBy {
+    /// What had been looked up.
+    pub(super) kept: Arc<Kept>,
+    /// Whom the user trusted.
+    pub(super) companies: Vec<CompanyId>,
+}
+
 /// What came of looking.
 #[derive(Debug, Clone)]
 pub(crate) struct Opened {
@@ -32,6 +91,11 @@ pub(crate) struct Opened {
     pub(crate) view: ProtectionView,
     /// Its text and files. `None` when it stayed closed.
     pub(crate) body: Option<Arc<KeptBody>>,
+    /// Whom an answer goes to. `None`: only what stands outside says that.
+    pub(crate) people: Option<People>,
+    /// What it is about, as it says inside. **Whoever shows it asks [`subject_beside`](Self::subject_beside)**: it isn't always the one
+    /// that counts.
+    pub(crate) subject: Option<SubjectInside>,
     /// What must not be done with it.
     pub(crate) rules: Rules,
     /// Where its files are, those of its frames too.
@@ -40,8 +104,11 @@ pub(crate) struct Opened {
     pub(super) layers: Option<Arc<Layers>>,
     /// One's own keys as they were then: only when there are others now may more of it open.
     pub(super) keys: Vec<OwnKey>,
-    /// Whether it says itself that it is from somebody else than it is shown as being from.
+    /// Whether it says itself that it is from somebody else than it is shown as being from. Then nothing of it is quoted, and an answer
+    /// goes to nobody but the one who is shown.
     pub(super) is_shown_as_another: bool,
+    /// By what its certificates were judged.
+    pub(super) judged_by: JudgedBy,
 }
 
 impl Opened {
@@ -66,11 +133,14 @@ impl Opened {
         Self {
             view,
             body: body.map(Arc::new),
+            people: None,
+            subject: None,
             rules,
             files: file.map(inside).into_iter().collect(),
             layers: None,
             keys: Vec::new(),
             is_shown_as_another: false,
+            judged_by: JudgedBy::default(),
         }
     }
 
@@ -93,6 +163,15 @@ impl Opened {
     /// Whether all of it came encrypted.
     pub(crate) fn is_encrypted(&self) -> bool {
         self.view.encryption == Some(EncryptionMark::Whole)
+    }
+
+    /// The subject to show when `view` is what is said of the message: the one inside if it came encrypted, or if its signature is good,
+    /// because that covers it. `None`: the one outside stays. **The one rule for the pane, the lists and what is written.**
+    pub(crate) fn subject_beside(&self, view: &ProtectionView) -> Option<&SubjectInside> {
+        let is_signed = view.signature.as_ref().is_some_and(SignatureMark::is_good);
+        self.subject
+            .as_ref()
+            .filter(|_| self.is_encrypted() || is_signed)
     }
 
     /// What it says, as text, to be found by: what was encrypted and is open, and what stands around that. `None` when nothing is. It is

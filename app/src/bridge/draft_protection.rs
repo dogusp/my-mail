@@ -33,6 +33,7 @@ pub mod qobject {
         #[qproperty(QString, draft_id, READ, WRITE = put_draft_id, NOTIFY)]
         #[qproperty(bool, can, READ, NOTIFY)]
         #[qproperty(QString, mode, READ, NOTIFY)]
+        #[qproperty(bool, signs, READ, NOTIFY)]
         #[qproperty(bool, always, READ, NOTIFY)]
         #[qproperty(bool, can_always, READ, NOTIFY)]
         #[qproperty(QVariant, bar, READ, NOTIFY)]
@@ -79,10 +80,12 @@ pub mod qobject {
 }
 
 /// The Rust side of `DraftProtection`.
+#[allow(clippy::struct_excessive_bools)] // one flag per property
 pub struct DraftProtectionRust {
     draft_id: QString,
     can: bool,
     mode: QString,
+    signs: bool,
     always: bool,
     can_always: bool,
     bar: QVariant,
@@ -101,6 +104,7 @@ impl Default for DraftProtectionRust {
             draft_id: QString::default(),
             can: false,
             mode: face.mode.to_qt(),
+            signs: false,
             always: false,
             can_always: false,
             bar: face.bar.to_qt(),
@@ -171,6 +175,7 @@ impl qobject::DraftProtection {
         show_face!(self, next, {
             can => can_changed,
             mode => mode_changed,
+            signs => signs_changed,
             always => always_changed,
             can_always => can_always_changed,
             bar => bar_changed,

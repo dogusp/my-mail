@@ -5,12 +5,12 @@
 use std::fmt;
 
 use my_mail_model::{
-    AccountId, AttendeeKind, CalendarWork, EventRecord, EventWork, ItemChangeId, Kept, Telling,
-    TellingChoice, Timestamp,
+    AccountId, AttendeeKind, CalendarId, CalendarWork, EventId, EventKind, EventRecord, EventWork,
+    ItemChangeId, Kept, Mailbox, OccurrenceKey, RemoteId, Telling, TellingChoice, Timestamp,
 };
 use my_mail_store::{
-    CHANGED_ELSEWHERE, FATE_UNKNOWN, ItemCall, ItemState, OpenEvent, ShownCalendar, Store,
-    StoreError, ToldGuests, WHICH_OCCURRENCE, WOULD_COME_BACK, WaitingItem,
+    CHANGED_ELSEWHERE, FATE_UNKNOWN, ItemCall, ItemState, LateTold, OpenEvent, ShownCalendar,
+    Store, StoreError, ToldGuests, WHICH_OCCURRENCE, WaitingItem, would_come_back,
 };
 use my_mail_sync::{
     INVITATIONS_UNDECIDED, LOSES_SOMETHING, SERVER_MAY_TELL, WHOLE_SERIES, WOULD_TELL, WhyNot,
@@ -43,6 +43,54 @@ pub struct WaitingChange {
     pub told: ToldGuests,
     /// The mail guests may have got already of the same, with a change that was let go. They would get it a second time.
     pub told_before: ToldGuests,
+    /// How far it came, when an event is moved to another calendar ([`Deed::Move`]).
+    pub moved: Option<Moving>,
+}
+
+/// An event on its way to another calendar, or one that didn't get there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
+pub struct Moving {
+    /// The event, and the meetings of its series that differ from it. What is shown of any of them is on its way.
+    pub events: Vec<EventId>,
+    /// It is a whole series.
+    pub is_series: bool,
+    /// Where it was; `None` when that calendar is not there any more.
+    pub from: Option<MovePlace>,
+    /// Where it goes.
+    pub to: Option<MovePlace>,
+    /// These meetings were called off and would come back there ([`Asks::WouldComeBack`]). Empty where nobody knows which.
+    pub come_back: Vec<OccurrenceKey>,
+    /// Something of it may be done: until it is over the event can be in both calendars, and is in one of them at least.
+    pub has_begun: bool,
+    /// That was a day ago, and it goes on still. Said until [`CalendarCommand::SeenLate`](super::CalendarCommand::SeenLate).
+    pub is_late: bool,
+    /// That it is late was said in passing already ([`CalendarCommand::SaidLate`](super::CalendarCommand::SaidLate)).
+    pub is_said: bool,
+    /// It stopped, the event is where it was, and nothing of it is left in the other calendar. Whoever tries it again begins anew, with
+    /// [`Act::GoOn`](super::Act::GoOn). Of any other move that stopped nobody can say how far it came: the same one is asked for once more.
+    pub begins_anew: bool,
+}
+
+/// One of the two calendars of a move.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MovePlace {
+    /// Which.
+    pub calendar: CalendarId,
+    /// The account it is in.
+    pub account: AccountId,
+    /// What it is called.
+    pub name: String,
+}
+
+impl fmt::Debug for MovePlace {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MovePlace")
+            .field("calendar", &self.calendar)
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for WaitingChange {
@@ -146,9 +194,9 @@ impl Asks {
             },
             Some(LOSES_SOMETHING) => Self::LosesSomething,
             Some(WHOLE_SERIES) => Self::WholeSeries,
-            Some(WOULD_COME_BACK) => Self::WouldComeBack,
             Some(WHICH_OCCURRENCE) => Self::WhichMeeting,
             Some(FATE_UNKNOWN) => Self::WasItDone,
+            Some(problem) if would_come_back(problem).is_some() => Self::WouldComeBack,
             _ => Self::Unknown,
         }
     }
@@ -239,6 +287,26 @@ pub(super) struct Waiting {
     pub(super) call: ItemCall,
     /// The event as the user sees it while they decide. What somebody writes after that is not overwritten unseen.
     pub(super) kept: Option<Kept>,
+    /// Since when something of it may be done.
+    pub(super) begun_at: Option<Timestamp>,
+    /// The user knows that it goes on for long.
+    pub(super) is_known: bool,
+}
+
+/// So long a move may take before the user hears that it isn't over: a day.
+const LATE: i64 = 24 * 60 * 60 * 1000;
+
+impl Waiting {
+    /// Whether it is a move that goes on for a day and isn't over, and the user hasn't said that they know.
+    pub(super) fn is_late(&self, now: Timestamp) -> bool {
+        let Some(begun) = self.begun_at else {
+            return false;
+        };
+        self.told.moved.is_some()
+            && !self.is_known
+            && matches!(self.told.stands, Stands::OnItsWay { .. })
+            && now.unix_millis().saturating_sub(begun.unix_millis()) >= LATE
+    }
 }
 
 /// Every change of calendars and events that waits, failed or asks something, in the order they were made.
@@ -256,8 +324,9 @@ pub(super) async fn read(
         };
         accounts.contains(&item.account) && is_theirs
     });
-    let is_calendar = |item: &WaitingItem| matches!(item.call, ItemCall::Calendar(_));
-    let calendars = if items.iter().any(is_calendar) {
+    let names_calendars =
+        |item: &WaitingItem| matches!(item.call, ItemCall::Calendar(_) | ItemCall::Move(_));
+    let calendars = if items.iter().any(names_calendars) {
         store.calendars().await?
     } else {
         Vec::new()
@@ -298,9 +367,10 @@ async fn one(
         deed: deed(&item.call),
         stands: stands(&item),
         guests: open.as_ref().map_or(0, |open| guests(&open.event)),
-        needed_by: item.needed_by,
+        needed_by: item.needed_by.clone(),
         told: item.told,
         told_before: item.told_before,
+        moved: moving(&item, open.as_ref(), calendars),
     };
     let is_about_telling = matches!(
         told.stands,
@@ -319,7 +389,73 @@ async fn one(
         told,
         call: item.call,
         kept,
+        begun_at: item.begun_at,
+        is_known: item.late_told == Some(LateTold::Known),
     })
+}
+
+/// What is told of a move.
+fn moving(
+    item: &WaitingItem,
+    open: Option<&OpenEvent>,
+    calendars: &[ShownCalendar],
+) -> Option<Moving> {
+    let ItemCall::Move(call) = &item.call else {
+        return None;
+    };
+    let place = |account: AccountId, remote: &RemoteId| {
+        let is_it =
+            |one: &&ShownCalendar| one.account == account && one.record.calendar.id == *remote;
+        calendars.iter().find(is_it).map(|one| MovePlace {
+            calendar: one.id,
+            account,
+            name: one.record.calendar.name.clone(),
+        })
+    };
+    Some(Moving {
+        events: item.moves.clone(),
+        is_series: open.is_some_and(|open| matches!(open.event.kind, EventKind::Series(_))),
+        from: place(item.account, &call.from),
+        to: place(call.account.unwrap_or(item.account), &call.to),
+        come_back: item
+            .problem
+            .as_deref()
+            .and_then(would_come_back)
+            .unwrap_or_default(),
+        has_begun: item.begun_at.is_some(),
+        is_late: false,
+        is_said: item.late_told.is_some(),
+        begins_anew: begins_anew(stands(item)),
+    })
+}
+
+/// Whether a move that stands so has ended for certain, with the event where it was.
+pub(super) const fn begins_anew(stands: Stands) -> bool {
+    match stands {
+        Stands::Asks(Asks::ChangedElsewhere | Asks::WouldComeBack) => true,
+        Stands::Asks(_) | Stands::OnItsWay { .. } => false,
+        Stands::Failed(why) => match why {
+            // It was asked for in vain, or was taken back as far as it came.
+            WhyNot::NotAllowed
+            | WhyNot::Gone
+            | WhyNot::CalendarGone
+            | WhyNot::NoRoom
+            | WhyNot::TooLarge
+            | WhyNot::NotYours
+            | WhyNot::NotInvited
+            | WhyNot::ProposalPassed
+            | WhyNot::MainCalendar
+            | WhyNot::NotSupported
+            | WhyNot::Refused => true,
+            WhyNot::NoAnswer
+            | WhyNot::SignInAgain
+            | WhyNot::FileGone
+            | WhyNot::Unsettled
+            | WhyNot::NotSeen
+            | WhyNot::BothStay
+            | WhyNot::LostHere => false,
+        },
+    }
 }
 
 const fn has_plan(work: &EventWork) -> bool {
@@ -348,7 +484,7 @@ fn asker(call: &ItemCall, account: AccountId) -> Option<AccountId> {
     (!is_between).then_some(account)
 }
 
-fn stands(item: &WaitingItem) -> Stands {
+pub(super) fn stands(item: &WaitingItem) -> Stands {
     match item.state {
         ItemState::Held | ItemState::Ready | ItemState::Asked => Stands::OnItsWay {
             undo_until: item.due_at.filter(|_| item.state == ItemState::Held),
@@ -417,11 +553,16 @@ fn name(item: &WaitingItem, calendars: &[ShownCalendar]) -> String {
 
 /// How many people are in it besides the one who holds it and rooms.
 pub(super) fn guests(event: &EventRecord) -> usize {
+    named(event).count() + event.unread_people
+}
+
+/// Those of them who can be read.
+pub(super) fn named(event: &EventRecord) -> impl Iterator<Item = &Mailbox> {
     let organizer = event.organizer.as_ref().map(|who| who.address.key());
-    let named = event.people.iter().filter(|person| {
+    let guests = event.people.iter().filter(move |person| {
         person.kind != AttendeeKind::Resource && Some(person.who.address.key()) != organizer
     });
-    named.count() + event.unread_people
+    guests.map(|person| &person.who)
 }
 
 #[cfg(test)]
@@ -464,7 +605,8 @@ mod tests {
             (WOULD_TELL, Asks::WouldTell),
             (LOSES_SOMETHING, Asks::LosesSomething),
             (WHOLE_SERIES, Asks::WholeSeries),
-            (WOULD_COME_BACK, Asks::WouldComeBack),
+            ("would_come_back", Asks::WouldComeBack),
+            ("would_come_back 20270112", Asks::WouldComeBack),
             (WHICH_OCCURRENCE, Asks::WhichMeeting),
             (FATE_UNKNOWN, Asks::WasItDone),
             ("something newer", Asks::Unknown),
@@ -656,6 +798,9 @@ mod tests {
                 told: ToldGuests::default(),
                 told_before: ToldGuests::default(),
                 is_mailed_instead: false,
+                begun_at: None,
+                late_told: None,
+                moves: Vec::new(),
             }
         };
         let yes = Some(my_mail_model::Reply::new(my_mail_model::Answer::Accepted));
@@ -680,6 +825,82 @@ mod tests {
         };
         assert_eq!(stands(&refused(true)), Stands::Asks(Asks::MailedInstead));
         assert_eq!(stands(&refused(false)), Stands::Failed(WhyNot::NoRoom));
+    }
+
+    #[test]
+    fn only_a_move_that_left_nothing_behind_begins_anew() {
+        for why in [WhyNot::Refused, WhyNot::NoRoom, WhyNot::CalendarGone] {
+            assert!(begins_anew(Stands::Failed(why)), "{why:?}");
+        }
+        for why in [
+            WhyNot::NoAnswer,
+            WhyNot::NotSeen,
+            WhyNot::BothStay,
+            WhyNot::Unsettled,
+        ] {
+            assert!(!begins_anew(Stands::Failed(why)), "{why:?}");
+        }
+        assert!(begins_anew(Stands::Asks(Asks::ChangedElsewhere)));
+        assert!(begins_anew(Stands::Asks(Asks::WouldComeBack)));
+        assert!(!begins_anew(Stands::Asks(Asks::WasItDone)));
+        assert!(!begins_anew(Stands::Asks(Asks::LosesSomething)));
+        let on_its_way = Stands::OnItsWay {
+            undo_until: None,
+            retry_at: None,
+        };
+        assert!(!begins_anew(on_its_way));
+    }
+
+    #[test]
+    fn a_move_is_late_after_a_day_and_nothing_else_ever_is() {
+        let day = 86_400_000;
+        let at = Timestamp::from_unix_millis;
+        let waiting = |begun_at, moved: bool, stands| Waiting {
+            told: WaitingChange {
+                id: ItemChangeId::from_raw(1).unwrap(),
+                step: 1,
+                account: account(1),
+                key: None,
+                title: String::new(),
+                deed: Deed::Move,
+                stands,
+                guests: 0,
+                needed_by: Vec::new(),
+                told: ToldGuests::default(),
+                told_before: ToldGuests::default(),
+                moved: moved.then(|| Moving {
+                    events: Vec::new(),
+                    is_series: false,
+                    from: None,
+                    to: None,
+                    come_back: Vec::new(),
+                    has_begun: true,
+                    is_late: false,
+                    is_said: false,
+                    begins_anew: false,
+                }),
+            },
+            call: deletion(),
+            kept: None,
+            begun_at,
+            is_known: false,
+        };
+        let goes = Stands::OnItsWay {
+            undo_until: None,
+            retry_at: None,
+        };
+        let begun = Some(at(1_000));
+        assert!(!waiting(begun, true, goes).is_late(at(999 + day)));
+        assert!(waiting(begun, true, goes).is_late(at(1_000 + day)));
+        // It never got to a server, stopped, or is no move.
+        assert!(!waiting(None, true, goes).is_late(at(9 * day)));
+        let stopped = Stands::Failed(WhyNot::Refused);
+        assert!(!waiting(begun, true, stopped).is_late(at(9 * day)));
+        assert!(!waiting(begun, false, goes).is_late(at(9 * day)));
+        // Or the user knows.
+        let mut known = waiting(begun, true, goes);
+        known.is_known = true;
+        assert!(!known.is_late(at(9 * day)));
     }
 
     #[test]

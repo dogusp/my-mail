@@ -241,23 +241,26 @@ pub(crate) fn body_state(body: &BodyState) -> &'static str {
     }
 }
 
-/// Why there is no body, and the technical text behind it.
-pub(crate) fn body_error(body: &BodyState) -> (String, String) {
+/// Why there is no body, and the technical text behind it. `whose` is as in [`reason`].
+pub(crate) fn body_error(body: &BodyState, whose: &str) -> (String, String) {
     match body {
-        BodyState::Error(problem) => (reason(problem.reason).to_owned(), problem.details.clone()),
+        BodyState::Error(problem) => (reason(problem.reason, whose), problem.details.clone()),
         _ => (String::new(), String::new()),
     }
 }
 
-/// What went wrong, in a sentence, and what helps.
-pub(crate) fn reason(reason: ProblemReason) -> &'static str {
-    match reason {
+/// What went wrong, in a sentence, and what helps. `whose` is the server that was asked, at the start of a sentence
+/// ([`MailData::server_name`](super::mail_data::MailData::server_name)).
+pub(crate) fn reason(reason: ProblemReason, whose: &str) -> String {
+    let words = match reason {
         ProblemReason::Offline => "You're offline. Try again when you're back online.",
         ProblemReason::SignInAgain => "This account needs you to sign in again.",
         ProblemReason::KeyringLocked => "Unlock your system's keyring, then try again.",
-        ProblemReason::Busy => "Microsoft is slow to answer. Try again in a moment.",
+        ProblemReason::Busy => {
+            return format!("{whose} is slow to answer. Try again in a moment.");
+        }
         ProblemReason::NoAnswer => {
-            "Microsoft didn't answer as expected. Trying again usually helps."
+            return format!("{whose} didn't answer as expected. Trying again usually helps.");
         }
         ProblemReason::NotFound => "It isn't in the mailbox any more.",
         ProblemReason::NotAllowed => {
@@ -285,7 +288,8 @@ pub(crate) fn reason(reason: ProblemReason) -> &'static str {
             "This draft was encrypted by another program, so my-mail can't open it for writing."
         }
         _ => "Something unexpected went wrong. Trying again usually helps.",
-    }
+    };
+    words.to_owned()
 }
 
 fn position(value: usize) -> Cell {
@@ -456,15 +460,16 @@ fn file_problem(problem: &FileProblem) -> &'static str {
     }
 }
 
-/// The same as a sentence after "Couldn't save the files."
-pub(crate) fn file_reason(problem: &FileProblem) -> &'static str {
-    match problem {
-        FileProblem::Fetch(problem) => reason(problem.reason),
+/// The same as a sentence after "Couldn't save the files." `whose` is as in [`reason`].
+pub(crate) fn file_reason(problem: &FileProblem, whose: &str) -> String {
+    let words = match problem {
+        FileProblem::Fetch(problem) => return reason(problem.reason, whose),
         FileProblem::DiskFull => "The disk is full.",
         FileProblem::NotAllowed => "You may not write to that folder.",
         FileProblem::NoFolder => "The folder is gone.",
         _ => "Try again, or choose another folder.",
-    }
+    };
+    words.to_owned()
 }
 
 // ----- Invitations -----

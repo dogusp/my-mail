@@ -50,6 +50,7 @@ mod server_draft;
 mod signatures;
 mod versions;
 mod view;
+mod whom;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,17 +64,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 pub(crate) use meeting::{MeetingLetter, MeetingTask, NotQueued, OrderNews, OrderState, order_of};
 pub use my_mail_compose::{
     AnswerKind, FailureReason, Field, InvalidRecipient, MailLink, MailLinkError, Recipient,
-    RecipientEntry, RecipientList, RecipientProblem, SignatureId, UndoWindow,
+    RecipientEntry, RecipientGroup, RecipientList, RecipientProblem, SignatureId, UndoWindow,
 };
 pub use my_mail_model::DraftId;
 pub use my_mail_store::{HiddenFate, HiddenPeople};
 pub use view::{
-    AboutMeeting, AccountSignatures, Closed, ComposeId, Content, DraftKind, DraftState, FileFault,
-    FileProgress, FileRow, HiddenIn, MailProtection, MailTask, MeetingMailKind, Missing, NewKey,
-    Notice, OutboxMessage, OutboxState, OutboxTask, OwnKeyTrouble, PictureFrom, ProtectionBar,
-    Question, QuoteNotice, SaveState, SendBlocker, ShownSignature, SignatureChange, SignatureRow,
-    Signatures, Start, Suggestion, TypedPassphrase, WritingCommand, WritingEvent,
-    WritingProtection,
+    AboutMeeting, AccountSignatures, Candidate, Closed, ComposeId, Content, DraftKind, DraftState,
+    FileFault, FileProgress, FileRow, HiddenIn, MailProtection, MailTask, MeetingMailKind, Missing,
+    NewKey, Notice, OutboxMessage, OutboxState, OutboxTask, OwnKeyTrouble, PictureFrom,
+    ProtectionBar, Question, QuoteNotice, SaveState, SendBlocker, ShownSignature, SignatureChange,
+    SignatureRow, Signatures, Start, SuggestedGroup, Suggestion, TypedPassphrase, Whom,
+    WritingCommand, WritingEvent, WritingProtection,
 };
 
 use crate::Settings;

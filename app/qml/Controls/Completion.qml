@@ -17,27 +17,55 @@ T.Popup {
     // Someone went to a line. The one that asks the company's directory is never taken without that: what is typed goes nowhere by itself,
     // and Enter after a whole address makes a chip of it.
     property bool chosen: false
+    // Which line that was, by its key: whatever comes or goes above it doesn't move the mark to somebody else, or to another company.
+    property var held: null
     readonly property Suggested current: found.count > marked ? found.itemAt(marked) as Suggested : null
     readonly property bool takes: visible && current !== null && !current.restful && (current.kind !== "ask-directory" || chosen)
-    readonly property bool waits: visible && chosen && current?.kind === "searching"
+
+    // A directory is being asked, whether or not the lines are in sight.
+    readonly property bool asks: chosen && current?.kind === "searching"
+    readonly property bool waits: visible && asks
 
     signal taken(int row)
 
+    function lineAt(row: int): Suggested {
+        return found.itemAt(row) as Suggested
+    }
     function kindOf(row: int): string {
-        return (found.itemAt(row) as Suggested)?.kind ?? ""
+        return lineAt(row)?.kind ?? ""
     }
     // Something else was typed.
     function restart() {
         marked = 0
         chosen = false
+        held = null
     }
     function goTo(row: int) {
         marked = row
         chosen = true
+        const line = found.itemAt(row) as Suggested
+        held = line ? { key: line.key, company: line.line ? line.company : "" } : null
     }
-    // The list got shorter under the mark; one that only changes a line has it back by now.
-    function keepInside() {
-        if (lineCount > 0 && marked >= lineCount)
+    // The lines are others: the mark goes with the one it was on. From the line of a directory it goes to the first of those found there,
+    // and never to another directory, which nobody chose. Whoever is gone leaves it to the first. The keys ask for it, too: they may be
+    // quicker.
+    function follow() {
+        if (lineCount === 0)
+            return
+        let same = -1
+        let person = -1
+        for (let row = 0; held && row < lineCount; ++row) {
+            const line = lineAt(row)
+            if (line?.key === held.key)
+                same = row
+            else if (person < 0 && line?.kind === "directory-person" && line.company === held.company)
+                person = row
+        }
+        if (person >= 0 && (same < 0 || kindOf(same) === "nobody"))
+            goTo(person)
+        else if (same >= 0)
+            marked = same
+        else if (held || marked >= lineCount)
             restart()
     }
 
@@ -48,7 +76,22 @@ T.Popup {
         if (!line || line.restful)
             return
         goTo(wanted)
-        input.Accessible.announce(line.Accessible.name)
+    }
+
+    // What Enter and Tab would take, or what the directory answered, is said whenever it is another: the focus is in the field, and nobody
+    // is to write to somebody they didn't hear of.
+    readonly property string offered: takes || visible && chosen && current?.restful ? current?.spoken ?? "" : ""
+    onOfferedChanged: Qt.callLater(completion.say)
+    signal announced(string text)
+    // The list is a new one with each letter: the same line on it isn't said again.
+    property string said
+    onVisibleChanged: if (!visible) said = ""
+    function say() {
+        if (offered.length === 0 || offered === said)
+            return
+        said = offered
+        input.Accessible.announce(offered)
+        announced(offered)
     }
 
     objectName: "completion"
@@ -78,7 +121,8 @@ T.Popup {
 
             model: completion.people
 
-            onCountChanged: Qt.callLater(completion.keepInside)
+            onItemAdded: Qt.callLater(completion.follow)
+            onItemRemoved: Qt.callLater(completion.follow)
 
             delegate: Suggested {}
         }
@@ -94,12 +138,15 @@ T.Popup {
         required property string address
         required property string addressMarks
         required property string initials
-        // `kind` and `trailing` are only there with contacts.
-        required property var model
-        readonly property string kind: model.kind ?? "person"
-        readonly property string trailing: model.trailing ?? ""
+        required property string kind
+        // What stands at the far edge: the company of somebody from its directory, "Try again".
+        required property string trailing
+        // Which line it is, however it changes, and whose directory it is about.
+        required property string key
+        required property string company
         // No person and no group, but a line about the directory.
         readonly property bool line: ["ask-directory", "searching", "nobody"].includes(kind)
+        readonly property string spoken: [name, address, trailing].filter(part => part.length > 0).join(", ")
         readonly property bool restful: kind === "searching" || kind === "nobody"
         readonly property bool marked: index === completion.marked && completion.takes
         readonly property real lineGap: line && index > 0 ? Theme.borderWidth + 2 * Theme.menuSeparatorMargin : 0
@@ -220,7 +267,7 @@ T.Popup {
         }
 
         Accessible.role: restful ? Accessible.StaticText : Accessible.ListItem
-        Accessible.name: [name, address, trailing].filter(part => part.length > 0).join(", ")
+        Accessible.name: spoken
         Accessible.selectable: !restful
         Accessible.selected: marked
         Accessible.onPressAction: completion.taken(index)

@@ -1,7 +1,11 @@
 //! "This one and all later ones" at a `CalDAV` server. A file says everything, so everything comes along but the answers:
 //! what differs, what was called off, the link to join, files, and what my-mail does not know.
+//!
+//! The server's client takes the new series back when a part is refused for good. Here stands what that means: people who heard of it get no
+//! second round ([`CalendarError::TakenBack`]), and where nobody did the same call can be made again. One that is made again after a stop, and
+//! finds no new series, sends it as a later version: guests may have an invitation to the first one, and its cancellation.
 
-use my_mail_dav::{Item, Split};
+use my_mail_dav::{DavError, Item, Second, Split};
 use my_mail_ical::{Address, Calendar, CannotCut, Series};
 use my_mail_model::{
     CutLosses, CutPlan, CutSince, CutStart, EventField, EventOutcome, EventSaved, EventSeen,
@@ -9,8 +13,9 @@ use my_mail_model::{
 };
 
 use super::{CalDav, Made, Reader, Writer, keep, read_item, remote_id, told};
+use crate::calendar::Attempt;
 use crate::calendar::cut::{self, Standing};
-use crate::calendar::error::{CalendarError, Refusal};
+use crate::calendar::error::{CalendarError, Refusal, in_doubt};
 use crate::calendar::times;
 
 impl CalDav {
@@ -71,9 +76,21 @@ impl CalDav {
         })))
     }
 
-    pub(super) fn after_split(&self, split: Split, me: &[Address]) -> EventOutcome {
+    pub(super) fn after_split(
+        &self,
+        split: Result<Split, DavError>,
+        attempt: Attempt,
+        me: &[Address],
+    ) -> Result<EventOutcome, CalendarError> {
+        let split = split.map_err(|error| match error {
+            // What is there is somebody else's, so none of ours is.
+            DavError::NameTaken => error.into(),
+            // Nothing was looked at yet, and the new series of an earlier try may be there.
+            _ if attempt == Attempt::Again => in_doubt(error),
+            _ => error.into(),
+        })?;
         let news = |item: &Item<Calendar>| self.news(item, me).unwrap_or_default();
-        match split {
+        Ok(match split {
             Split::Done { before, after } => {
                 let mut all = news(&before.item);
                 all.extend(news(&after.item));
@@ -87,9 +104,31 @@ impl CalDav {
                     since: CutSince::Nothing,
                 }
             }
-            Split::ChangedElsewhere(now) => EventOutcome::ChangedElsewhere(news(&now)),
+            Split::ChangedElsewhere { now, is_taken_back } => {
+                let changed = EventOutcome::ChangedElsewhere(news(&now));
+                if is_taken_back {
+                    changed.after_taking_back()
+                } else {
+                    changed
+                }
+            }
             Split::Gone => EventOutcome::Gone,
+            Split::Refused { error, second } => return Err(refused(error, &second)),
+        })
+    }
+}
+
+/// What a cut that was refused comes to, by what became of the new series.
+fn refused(error: DavError, second: &Second) -> CalendarError {
+    use my_mail_dav::Told as There;
+
+    match second {
+        Second::TakenBack(There::ByServer { .. } | There::Unknown) => {
+            CalendarError::TakenBack(Box::new(error.into()))
         }
+        // my-mail writes to people only once a change is done.
+        Second::TakenBack(There::Nobody | There::ByMail) | Second::Missing => error.into(),
+        Second::Unsure => CalendarError::NotSeen,
     }
 }
 
@@ -144,7 +183,7 @@ impl Writer<'_> {
         later
     }
 
-    /// Both files: the old series up to the occurrence, and the new one with what is wished.
+    /// Both files: the old series up to the occurrence, and the new one with what is wished, also in its meetings that differ.
     pub(super) fn split(
         &self,
         item: &Item<Calendar>,
@@ -159,8 +198,20 @@ impl Writer<'_> {
             .try_split_at(id, &name.id(), self.moment(), self.own)
             .map_err(|_| Refusal::Unsupported(EventField::Repeats))?;
         self.change_times(&mut after, wish)?;
-        self.say(after.master_mut().ok_or(Refusal::Kept)?, wish)?;
+        self.say_to_all(&mut after, wish, true)?;
         Ok((before.to_calendar(), after.to_calendar()))
+    }
+
+    /// The same new series as a later version of it, for guests who may have heard that the one before was called off: whoever tells them of that
+    /// may have counted once by itself.
+    pub(super) fn later_version(&self, after: &Calendar) -> Calendar {
+        let mut later = after.clone();
+        for event in later.series.iter_mut().flat_map(Series::events_mut) {
+            for _ in 0..2 {
+                event.touch(self.moment(), true);
+            }
+        }
+        later
     }
 
     /// Ends the series before an occurrence.

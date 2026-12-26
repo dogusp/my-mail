@@ -24,6 +24,8 @@ T.Button {
     font.underline: hovered
 
     contentItem: Text {
+        id: words
+
         text: control.text
         textFormat: Text.PlainText
         font: control.font
@@ -39,6 +41,12 @@ T.Button {
             shown: control.visualFocus
             targetRadius: Theme.radiusSmall
         }
+    }
+
+    ToolTip {
+        objectName: "linkToolTip"
+        visible: words.truncated && (control.hovered || control.visualFocus)
+        text: control.text
     }
 
     // While a key is held it presses once. A press that is still shown is not begun again: its click would wait for the last of them.

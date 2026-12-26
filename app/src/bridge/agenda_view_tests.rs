@@ -618,18 +618,22 @@ fn a_page_says_why_there_are_no_days() {
     );
     let failed = Known::Unavailable { offline: false };
     let title = "Couldn't load your agenda";
-    let keeps = "Microsoft didn't answer. my-mail keeps trying.";
-    for troubles in [
-        &[][..],
-        &[(summary.id, Trouble::NoAnswer)],
-        &[
-            (summary.id, Trouble::SignInAgain),
-            (work(), Trouble::NoAnswer),
-        ],
+    for (whose, troubles) in [
+        ("The server", &[][..]),
+        ("Microsoft", &[(summary.id, Trouble::NoAnswer)]),
+        // Nobody knows whose the other one is.
+        (
+            "The server",
+            &[
+                (summary.id, Trouble::SignInAgain),
+                (work(), Trouble::NoAnswer),
+            ],
+        ),
     ] {
+        let keeps = format!("{whose} didn't answer. my-mail keeps trying.");
         assert_eq!(
             shown(failed, troubles),
-            words("failed", title, keeps, "Try again")
+            words("failed", title, &keeps, "Try again")
         );
     }
     let again = [

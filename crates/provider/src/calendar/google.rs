@@ -292,7 +292,7 @@ impl<G: AccessTokens> Google<G> {
             }
             EventWork::End { seen } => {
                 // It takes many calls; the others need not carry them.
-                return Box::pin(self.end_series(&at, from, seen, call.telling)).await;
+                return Box::pin(self.end_series(&at, from, seen, call.telling, attempt)).await;
             }
             _ => {}
         }

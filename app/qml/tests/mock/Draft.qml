@@ -46,6 +46,7 @@ QtObject {
     signal contentWanted()
     signal settleWanted()
     signal mentionFound(string words)
+    signal askWanted()
     signal hiddenWanted()
     signal hiddenPeopleWanted()
     signal pictureReady(string name, var bytes, bool place)
@@ -121,6 +122,13 @@ QtObject {
     function answerAsk(anyway: bool) {
         record("answerAsk " + anyway)
         askKind = ""
+    }
+
+    // The server is known not to take an address; `askWanted` comes once Send was pressed.
+    function askAboutAddress(address: string, letter: string) {
+        askText = `The mail server can't send to ${address}: it doesn't take the letter “${letter}” in an address.`
+        askAction = "Remove the address"
+        askKind = "address"
     }
 
     // A file with people in its Bcc; `stopped` once Send was pressed.

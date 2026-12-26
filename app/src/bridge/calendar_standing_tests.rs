@@ -104,6 +104,7 @@ fn change(number: i64, account: &AccountSummary, stands: Stands) -> WaitingChang
         needed_by: Vec::new(),
         told: ToldGuests::default(),
         told_before: ToldGuests::default(),
+        moved: None,
     }
 }
 

@@ -137,6 +137,16 @@ QtObject {
         foot = [{ id: "edit", text: "Edit", icon: "pencil", kind: "words" }, windowIcon,
                 { id: "delete", text: "Delete", icon: "delete", kind: "icon", keys: "Del" }, moreIcon]
     }
+    // In a calendar that can only be read.
+    function holiday() {
+        title = "Christmas Day"
+        shape = "circle"
+        colour = "green"
+        facts = [{ icon: "clock", text: "Friday 25 December" }, { icon: "retry", text: "Every year" }]
+        rows = [{ label: "Calendar", value: "Work · Holidays in Germany", shape: "circle", colour: "green" }, { label: "Shows as", value: "Free" }]
+        foot = [{ id: "copy", text: "Copy to my calendar", icon: "calendar", kind: "words",
+                  note: "Only for you: its people and files don't come along." }, windowIcon]
+    }
     function busy() {
         title = "Busy"
         shape = "triangle"
@@ -198,6 +208,30 @@ QtObject {
             icon: "info",
             text: "The 4 people may have got an invitation for the later meetings, and the old ones may have been called off. Nothing has changed in your calendar.",
             actions: [{ id: "mail-everyone", text: "Mail everyone", kind: "secondary" }, { id: "got-it", text: "Got it", kind: "secondary" }]
+        }
+    }
+    // On its way to another calendar; it isn't over after a day; and it didn't get there.
+    function beingMoved() {
+        review()
+        notice = { icon: "info", title: "",
+                   text: "Still being moved. Other devices may show it in both calendars. my-mail goes on by itself.", actions: [] }
+    }
+    function movedLate() {
+        review()
+        notice = {
+            icon: "warning", title: "Not moved completely",
+            text: "my-mail keeps trying. To end it yourself, delete the one you don't want in the provider's own app.",
+            actions: [{ id: "got-it", text: "Got it", kind: "secondary" }]
+        }
+    }
+    function notMoved() {
+        review()
+        notice = {
+            icon: "warning", title: "This event wasn't moved",
+            text: "Google refused it. It is still in Work · Calendar, as it was. Nothing of it is left in Personal. "
+                  + "The 4 people may have got an invitation and its cancellation. This meeting still takes place.",
+            actions: [{ id: "again", text: "Try again", kind: "secondary" }, { id: "mail-everyone", text: "Mail everyone", kind: "secondary" },
+                      { id: "got-it", text: "Got it", kind: "secondary" }]
         }
     }
     function gone() {

@@ -608,7 +608,7 @@ mod tests {
             .entries
             .iter()
             .map(|entry| match entry {
-                RecipientEntry::Valid(recipient) => recipient.to_string(),
+                RecipientEntry::Valid(_) | RecipientEntry::Group(_) => entry.to_string(),
                 RecipientEntry::Invalid(invalid) => format!("!{}", invalid.text()),
             })
             .collect()

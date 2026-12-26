@@ -149,7 +149,8 @@ pub enum ContactsCommand {
     /// Searches the directory of an account's organisation: [`ContactsEvent::Directory`]. **To be sent only when the user pressed for it**:
     /// what was typed leaves the computer with it.
     AskDirectory {
-        /// The number of this search; what was asked before is dropped.
+        /// The number of this search. Its upper half says who asks: what the same one asked before is dropped, and what others
+        /// asked goes on beside it.
         request: u64,
         /// The account.
         account: AccountId,

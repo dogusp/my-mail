@@ -34,8 +34,10 @@ struct People(Arc<Mutex<Vec<Holder>>>, Arc<Mutex<Words>>);
 struct Words {
     /// The keys whose words were forgotten.
     forgotten: Vec<Vec<u8>>,
-    /// They can't be: the disk is full.
+    /// They can't be: the disk is full. Nothing can be counted then either.
     is_full: bool,
+    /// How many messages the keys of these names opened.
+    opened: Vec<(Vec<u8>, u32)>,
 }
 
 #[allow(clippy::unused_async_trait_impl)] // The real one asks the accounts.
@@ -54,6 +56,15 @@ impl Holders for People {
         }
         words.forgotten.push(key);
         Ok(())
+    }
+
+    async fn count_opened_with(&self, key: Vec<u8>) -> Result<u32, StoreError> {
+        let words = self.1.lock().unwrap();
+        if words.is_full {
+            return Err(StoreError::KeyNotFound);
+        }
+        let found = words.opened.iter().find(|(name, _)| *name == key);
+        Ok(found.map_or(0, |(_, count)| *count))
     }
 }
 
@@ -1045,6 +1056,67 @@ async fn a_key_that_drafts_need_is_not_removed() {
     let heard = std::mem::take(&mut hub.drafts.lock().unwrap().heard);
     let stayed = [Some(key), None].repeat(6);
     assert_eq!(heard, [stayed, vec![Some(key)]].concat());
+}
+
+/// Each key for itself, by the name that opening a message notes. Where nobody can say, nobody is told, and the hub goes on.
+#[tokio::test]
+async fn how_many_messages_need_a_key_is_counted_for_each() {
+    let world = World::new().await;
+    let first = world.keys.make("Alex", ME, None).await.unwrap();
+    let older = world.keys.make("Alex", ME, None).await.unwrap();
+    let mut hub = Running::start(&world);
+    let name = async |key| {
+        let name = world.keys.store.own_key_ref(key).await.unwrap();
+        name.name().as_bytes().to_vec()
+    };
+    let opened = vec![(name(first).await, 214), (name(older).await, 1)];
+    hub.people.1.lock().unwrap().opened = opened;
+    let unknown = OwnKeyId::from_bytes([9; 16]);
+    for (key, count) in [(first, 214), (older, 1)] {
+        // What nobody can say isn't answered: the next answer is that to the next question.
+        hub.send(KeysCommand::CountMessages { key: unknown });
+        hub.send(KeysCommand::CountMessages { key });
+        let asked = hub.asked.get();
+        let counted = hub.next(|event| match event {
+            KeysEvent::Counted { task, messages } => Some((task, messages)),
+            KeysEvent::Done { .. } | KeysEvent::NotDone { .. } => panic!("{event:?}"),
+            _ => None,
+        });
+        assert_eq!(counted.await, (asked, count));
+    }
+    hub.people.1.lock().unwrap().is_full = true;
+    hub.send(KeysCommand::CountMessages { key: first });
+    let nothing = tokio::time::timeout(
+        Duration::from_millis(300),
+        hub.next(|event| matches!(event, KeysEvent::Counted { .. }).then_some(())),
+    );
+    assert!(nothing.await.is_err());
+    hub.stop().await;
+}
+
+/// The real store of the mail: only what this key opened counts.
+#[tokio::test]
+async fn the_mail_says_how_many_messages_a_key_opened() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = my_mail_store::Store::open(folder.path().join("data"))
+        .await
+        .unwrap();
+    assert_eq!(store.count_opened_with(vec![7; 20]).await.unwrap(), 0);
+    let database = rusqlite::Connection::open(folder.path().join("data").join("mail.db")).unwrap();
+    // The messages themselves don't matter here.
+    database
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO opened_messages (message_id, key_name) VALUES
+                 (1, x'0707070707070707070707070707070707070707'),
+                 (2, x'0707070707070707070707070707070707070707'),
+                 (3, x'0808080808080808080808080808080808080808'),
+                 (4, NULL);",
+        )
+        .unwrap();
+    assert_eq!(store.count_opened_with(vec![7; 20]).await.unwrap(), 2);
+    assert_eq!(store.count_opened_with(vec![8; 20]).await.unwrap(), 1);
+    assert_eq!(store.count_opened_with(vec![9; 20]).await.unwrap(), 0);
 }
 
 /// What a key opened isn't found by its words any more once the key is gone; when those can't be deleted, it is said, and the key stays.

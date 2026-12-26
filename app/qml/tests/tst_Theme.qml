@@ -147,6 +147,33 @@ TestCase {
         verify(Qt.colorEqual(Theme.muted, Theme.textSoft))
     }
 
+    // A line that says where something ends is seen on everything it stands on (WCAG 1.4.11).
+    function test_the_strong_border_of_higher_contrast_is_seen_data() {
+        return [{ tag: "dark", dark: true }, { tag: "light", dark: false }]
+    }
+
+    function test_the_strong_border_of_higher_contrast_is_seen(data) {
+        const part = value => value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4)
+        const light = colour => 0.2126 * part(colour.r) + 0.7152 * part(colour.g) + 0.0722 * part(colour.b)
+        const contrast = (one, other) => {
+            const [low, high] = [light(one), light(other)].sort((a, b) => a - b)
+            return (high + 0.05) / (low + 0.05)
+        }
+        Session.dark = data.dark
+        Session.highContrast = true
+        for (const ground of ["window", "pane", "raised", "selection", "selectionInactive"])
+            verify(contrast(Theme.borderStrong, Theme[ground]) >= 3, ground + ": " + contrast(Theme.borderStrong, Theme[ground]))
+    }
+
+    function test_no_target_is_lower_than_a_pointer_needs() {
+        Session.textScale = 0.9
+        for (const compact of [false, true]) {
+            Session.compactDensity = compact
+            for (const token of ["folderRowHeight", "controlSm", "allDayRow", "smallMonthRow", "calendarRow"])
+                verify(Theme[token] >= 24, token + ": " + Theme[token])
+        }
+    }
+
     function test_reduced_motion_stops_movement_and_keeps_short_fades() {
         Session.reduceMotion = false
         compare(Theme.fadeNormal, 150)

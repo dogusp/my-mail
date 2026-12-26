@@ -65,6 +65,7 @@ pub mod qobject {
         #[qproperty(i32, text, READ, NOTIFY)]
         #[qproperty(i32, audience, READ, NOTIFY)]
         #[qproperty(QString, unheard_text, READ, NOTIFY)]
+        #[qproperty(QString, narrowed_text, READ, NOTIFY)]
         #[qproperty(bool, can_copy_other, READ, NOTIFY)]
         #[qproperty(QString, text_missing, READ, NOTIFY)]
         #[qproperty(QString, save_text, READ, NOTIFY)]
@@ -88,7 +89,7 @@ pub mod qobject {
         /// The time zones.
         fn zones(self: &Replies) -> QVariant;
 
-        /// The page is seen: the core reads what Microsoft has.
+        /// The page is seen: the core reads what the server has.
         #[qinvokable]
         fn open(self: Pin<&mut Replies>);
 
@@ -132,7 +133,7 @@ pub mod qobject {
         #[qinvokable]
         fn save(self: Pin<&mut Replies>);
 
-        /// Back to what Microsoft has.
+        /// Back to what the server has.
         #[qinvokable]
         fn discard(self: Pin<&mut Replies>);
 
@@ -197,6 +198,7 @@ pub struct RepliesRust {
     text: i32,
     audience: i32,
     unheard_text: QString,
+    narrowed_text: QString,
     can_copy_other: bool,
     text_missing: QString,
     save_text: QString,
@@ -238,6 +240,7 @@ impl Default for RepliesRust {
             text: face.text.to_qt(),
             audience: face.audience.to_qt(),
             unheard_text: face.unheard_text.to_qt(),
+            narrowed_text: face.narrowed_text.to_qt(),
             can_copy_other: face.can_copy_other.to_qt(),
             text_missing: face.text_missing.to_qt(),
             save_text: face.save_text.to_qt(),
@@ -374,6 +377,7 @@ impl qobject::Replies {
             text => text_changed,
             audience => audience_changed,
             unheard_text => unheard_text_changed,
+            narrowed_text => narrowed_text_changed,
             can_copy_other => can_copy_other_changed,
             text_missing => text_missing_changed,
             save_text => save_text_changed,

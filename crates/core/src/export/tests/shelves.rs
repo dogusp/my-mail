@@ -3,11 +3,16 @@
 use my_mail_ical::{Calendar, CardVersion, Contact};
 use my_mail_import::items::Shelf;
 use my_mail_model::{
-    CalendarRecord, CalendarRights, ContactPlaceRecord, ContactRights, RemoteCalendar,
+    CalendarRecord, CalendarRights, Changeable, ContactPlaceRecord, ContactRights, EventKind,
+    EventNews, EventRecord, EventTime, Kept, MoveCall, NewItemKey, Online, PlaceName, Privacy,
+    Reminders, RemoteCalendar, ShowAs, StoredEvent, Telling,
 };
 use my_mail_provider::calendar::{SaveLoss, SavedEvent, SavedEvents};
 use my_mail_provider::contacts::{ContactLoss, SavedContact, SavedContacts};
-use my_mail_store::{ExportChoice, ExportPlace, ExportShelfState, FileText, SavedShelf};
+use my_mail_store::{
+    ExportChoice, ExportPlace, ExportShelfState, FileText, ItemCall, ItemsAdded, NewItemChange,
+    SavedShelf,
+};
 
 use super::super::things::{Answer, Portion, Reading, Thing, Things, Unread};
 use super::*;
@@ -715,4 +720,108 @@ async fn address_books_become_one_file() {
             ("book_gone", None)
         ]
     );
+}
+
+fn lunch() -> StoredEvent {
+    let first = Day::EPOCH;
+    StoredEvent {
+        event: EventRecord {
+            id: "lunch".parse().unwrap(),
+            version: None,
+            uid: String::new(),
+            kind: EventKind::Single,
+            title: Subject::new("Lunch"),
+            description: None,
+            place: PlaceName::default(),
+            time: EventTime::AllDay {
+                first,
+                until: first.plus(1),
+            },
+            moments: None,
+            zone_is_guessed: false,
+            organizer: None,
+            is_own: true,
+            people: Vec::new(),
+            unread_people: 0,
+            answer: None,
+            wants_answer: false,
+            takes_proposals: false,
+            show_as: ShowAs::Busy,
+            privacy: Privacy::Normal,
+            categories: Vec::new(),
+            reminders: Reminders::Usual,
+            online: Online::No,
+            has_files: false,
+            is_cancelled: false,
+            is_tentative: false,
+            changeable: Changeable::All,
+        },
+        kept: Some(Kept::new("{}".to_owned())),
+        kept_with: None,
+    }
+}
+
+/// A move waits with the account it goes out of. The file of either calendar says that it is not in it, and no other file does, also where
+/// two servers call a calendar the same.
+#[tokio::test]
+async fn an_event_on_its_way_between_accounts_is_said_to_be_missing() {
+    // Out of which account and calendar, into which, and how many each file of the first account lacks.
+    let ways = [
+        ((1, "work"), (0, "club"), [None, Some(1)]),
+        ((1, "work"), (0, "work"), [Some(1), None]),
+        ((0, "work"), (1, "work"), [Some(1), None]),
+        ((0, "club"), (0, "work"), [Some(1), Some(1)]),
+        ((1, "work"), (1, "far"), [None, None]),
+    ];
+    for (from, to, lacks) in ways {
+        let mut bench = Bench::new().await;
+        bench.usual(1).await;
+        bench.shelved().await;
+        let far = vec![calendar("work", "Work", true), calendar("far", "Far", true)];
+        let put = bench
+            .store
+            .put_calendars(bench.accounts[1], far, 0, Timestamp::now());
+        put.await.unwrap();
+        let calendars = bench.store.calendars().await.unwrap();
+        let place = calendars.iter().find(|own| {
+            own.account == bench.accounts[from.0] && own.record.calendar.id.as_str() == from.1
+        });
+        let news = vec![EventNews::Event(Box::new(lunch()))];
+        let put = bench.store.put_read_event(place.unwrap().id, news);
+        put.await.unwrap();
+        let call = ItemCall::Move(MoveCall {
+            from: from.1.parse().unwrap(),
+            event: "lunch".parse().unwrap(),
+            account: (from.0 != to.0).then_some(bench.accounts[to.0]),
+            to: to.1.parse().unwrap(),
+            key: NewItemKey::random(Timestamp::now()),
+            telling: Telling::Nobody,
+            called_off: None,
+            at: Timestamp::now(),
+        });
+        let change = NewItemChange {
+            account: bench.accounts[from.0],
+            call,
+            kept: Some(Kept::new("{}".to_owned())),
+        };
+        let added = bench.store.add_item_changes(vec![change], None).await;
+        assert!(matches!(added.unwrap(), ItemsAdded::Step(_)));
+        bench.save_shelves().await;
+        let row = bench.ended().await;
+        assert_eq!(row.state, ExportState::Done);
+        let (export, after) = (row.export, 0);
+        bench.send(ExportCommand::ThingLosses { export, after });
+        let losses = loop {
+            if let ExportEvent::ThingLosses { rows, .. } = bench.event().await {
+                break rows;
+            }
+        };
+        let unsent = |shelf| {
+            let mut own = losses.iter();
+            let own = own.find(|own| own.shelf == shelf && own.what == ExportThingLoss::Unsent);
+            own.map(|own| own.count.unwrap())
+        };
+        assert_eq!([unsent(1), unsent(2)], lacks, "{from:?} {to:?}");
+        assert_eq!(unsent(3), None, "{from:?} {to:?}");
+    }
 }

@@ -1,4 +1,5 @@
-//! Whom to write to: the people in the user's own mail whose name or address fits what was typed.
+//! Whom to write to: the people in the user's own mail whose name or address fits what was typed. The contacts are put before them by
+//! [`whom`](super::whom).
 //!
 //! Nothing is asked of a server and nothing is collected: the list is counted from the messages kept
 //! here, read when a mail is opened and again after a while.
@@ -8,17 +9,20 @@
 //! address. **The order**: those the user wrote to before those who only wrote; among them the
 //! more often, with old habits fading: a message counts half after 90 days.
 
+use std::sync::Arc;
+
 use my_mail_compose::{Recipient, RecipientList};
-use my_mail_model::Timestamp;
+use my_mail_model::{Timestamp, address_key};
 use my_mail_store::KnownPerson;
 
 use super::view::Suggestion;
-
-/// How many are offered (DESIGN §3.2).
-const OFFERED: usize = 6;
+use crate::contacts::Written;
 
 /// After how long a correspondence counts half.
 const HALF_LIFE_MILLIS: f64 = 90.0 * 24.0 * 3600.0 * 1000.0;
+
+/// What one mail written today counts among the contacts, whose habits are whole numbers.
+const PER_MAIL: f64 = 1000.0;
 
 /// A person with everything compared in lower case.
 struct Entry {
@@ -32,10 +36,12 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct People {
     entries: Vec<Entry>,
+    written: Arc<Written>,
 }
 
 impl People {
     pub(super) fn new(known: Vec<KnownPerson>, now: Timestamp) -> Self {
+        let mut written = Written::new();
         let mut entries: Vec<Entry> = known
             .into_iter()
             .filter_map(|known| {
@@ -51,6 +57,19 @@ impl People {
                 #[allow(clippy::cast_precision_loss, reason = "an age in days is exact enough")]
                 let fading = 0.5_f64.powf(age as f64 / HALF_LIFE_MILLIS);
                 let person = Recipient::new(known.name.as_str(), address);
+                if known.written > 0 {
+                    // Whom one ever wrote to stays before those one never did.
+                    let habit = (f64::from(known.written) * fading * PER_MAIL).ceil();
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "it is above zero, and the greatest number is as good as any beyond it"
+                    )]
+                    let habit = (habit as u32).max(1);
+                    let key = address_key(&person.address().to_string());
+                    let known = written.entry(key).or_default();
+                    *known = habit.max(*known);
+                }
                 Some(Entry {
                     name: lower(person.name().as_str()),
                     address: lower(&person.address().to_string()),
@@ -62,11 +81,24 @@ impl People {
             })
             .collect();
         entries.sort_by(|a, b| b.weight.total_cmp(&a.weight));
-        Self { entries }
+        Self {
+            entries,
+            written: Arc::new(written),
+        }
     }
 
-    /// Those that fit `text`, without the ones in `there`.
-    pub(super) fn find(&self, text: &str, there: &[&RecipientList]) -> Vec<Suggestion> {
+    /// How often and how lately one wrote to an address, by its key: only good for comparing.
+    pub(super) fn written(&self) -> Arc<Written> {
+        Arc::clone(&self.written)
+    }
+
+    /// Those that fit `text`, without the ones in `there`: at most `most`.
+    pub(super) fn find(
+        &self,
+        text: &str,
+        there: &[&RecipientList],
+        most: usize,
+    ) -> Vec<Suggestion> {
         let text = lower(text);
         let typed: Vec<&str> = text.split_whitespace().collect();
         if typed.is_empty() {
@@ -85,7 +117,7 @@ impl People {
         found.sort_by_key(|(rank, _, _)| *rank);
         found
             .into_iter()
-            .take(OFFERED)
+            .take(most)
             .map(|(_, entry, marks)| Suggestion {
                 person: entry.person.clone(),
                 name_marks: marks.name,
@@ -187,6 +219,7 @@ mod tests {
     use super::*;
 
     const DAY: i64 = 24 * 3600 * 1000;
+    const SOME: usize = 6;
 
     fn known(name: &str, address: &str, written: u32, received: u32, days_ago: i64) -> KnownPerson {
         KnownPerson {
@@ -213,8 +246,23 @@ mod tests {
             known("Tom Old", "old@example.com", 30, 0, 720),
             known("Tom Now", "now@example.com", 3, 0, 1),
         ]);
-        let found = people.find("tom", &[]);
+        let found = people.find("tom", &[], SOME);
         assert_eq!(names(&found), ["Tom Now", "Tom Often", "Tom Old"]);
+    }
+
+    #[test]
+    fn a_habit_is_how_often_and_how_lately() {
+        let people = people(vec![
+            known("Old", "old@example.com", 30, 0, 720),
+            known("Now", "NOW@example.com", 3, 0, 0),
+            known("Once", "once@example.com", 1, 0, 9_000),
+            known("Heard", "heard@example.com", 0, 90, 0),
+        ]);
+        let written = people.written();
+        assert_eq!(written.get("now@example.com"), Some(&3000));
+        assert_eq!(written.get("old@example.com"), Some(&118));
+        assert_eq!(written.get("once@example.com"), Some(&1));
+        assert_eq!(written.len(), 3, "who only wrote is no habit");
     }
 
     #[test]
@@ -224,31 +272,33 @@ mod tests {
             known("", "tom.becker@example.org", 1, 0, 0),
             known("Atom Beckerman", "x@example.net", 1, 0, 0),
         ]);
-        let found = people.find("beck tom", &[]);
+        let found = people.find("beck tom", &[], SOME);
         assert_eq!(names(&found), ["Tom Becker", "tom.becker@example.org"]);
         assert_eq!(found[0].name_marks, [(4, 4), (0, 3)]);
         assert_eq!(found[1].address_marks, [(4, 4), (0, 3)]);
         // One word may stand anywhere in an address, but comes last.
         assert_eq!(
-            names(&people.find("ecker", &[])),
+            names(&people.find("ecker", &[], SOME)),
             ["tom.becker@example.org"]
         );
-        assert!(people.find("nobody", &[]).is_empty() && people.find("  ", &[]).is_empty());
+        assert!(
+            people.find("nobody", &[], SOME).is_empty() && people.find("  ", &[], SOME).is_empty()
+        );
         // A domain fits after the people of that name.
-        assert_eq!(people.find("example", &[]).len(), 3);
+        assert_eq!(people.find("example", &[], SOME).len(), 3);
     }
 
     #[test]
-    fn at_most_six_and_nobody_twice_or_who_is_there_already() {
+    fn no_more_than_asked_for_and_nobody_twice_or_who_is_there_already() {
         let many = (0..9)
             .map(|n| known("Sam", &format!("s{n}@example.com"), 9 - n, 0, 0))
             .collect();
         let people = people(many);
-        assert_eq!(people.find("sam", &[]).len(), 6);
+        assert_eq!(people.find("sam", &[], SOME).len(), 6);
         let mut there = RecipientList::new();
         there.add_text("S0@example.com");
         assert_eq!(
-            people.find("sam", &[&there])[0]
+            people.find("sam", &[&there], SOME)[0]
                 .person
                 .address()
                 .to_string(),
@@ -264,14 +314,14 @@ mod tests {
             known("Shop", "/o=Example/cn=shop", 4, 0, 0),
             known("Shop", "noreply@example.org", 1, 0, 0),
         ]);
-        assert_eq!(people.find("shop", &[]).len(), 1, "written to once");
+        assert_eq!(people.find("shop", &[], SOME).len(), 1, "written to once");
     }
 
     proptest! {
         #[test]
         fn marks_are_in_the_text(name in "\\PC{0,20}", typed in "\\PC{1,8}") {
             let people = people(vec![known(&name, "tom.becker@example.com", 1, 0, 0)]);
-            for found in people.find(&typed, &[]) {
+            for found in people.find(&typed, &[], SOME) {
                 let (name, address) = (found.person.name().as_str(), found.person.address().to_string());
                 for (start, len) in found.name_marks {
                     prop_assert!(name.get(start..start + len).is_some());

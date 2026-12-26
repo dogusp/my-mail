@@ -274,7 +274,7 @@ fn nobody_is_asked_about_a_certificate_for_a_lie() {
             assert_eq!(place.lists, ["http://example.org/list"]);
             assert_eq!(place.ask, None);
         }
-        for lie in ['a', 'h', 'v', 'w'] {
+        for lie in ['a', 'h', 'v', 'w', 'V', 'W'] {
             assert!(matches!(judge(lie).await, Err(Error::Nonsense)), "{lie}");
         }
     });

@@ -286,12 +286,14 @@ impl qobject::CalendarQuestion {
                 Effect::TellInTurn(notice, seen) => {
                     hub::tell_in_turn(notice, seen.map(Command::Calendar));
                 }
+                Effect::TellBoth(notice, second) => hub::tell_both_in_turn(notice, second),
                 Effect::Count {
                     step,
                     notice,
+                    second,
                     starts,
                 } => {
-                    hub::tell_step(step, notice, starts);
+                    hub::tell_step(step, notice, second, starts);
                     if starts {
                         self.as_mut().call_the_seconds();
                     }
@@ -403,6 +405,11 @@ impl qobject::CalendarQuestion {
     /// What stands in a form is to be sent.
     pub(crate) fn send_form(self: Pin<&mut Self>, form: FormId, about: About) {
         self.with(|logic| logic.send_form(form, about));
+    }
+
+    /// This is to be done with the event of a form.
+    pub(crate) fn act_of_form(self: Pin<&mut Self>, form: FormId, act: Act, about: About) {
+        self.with(|logic| logic.act_of_form(form, act, about));
     }
 
     fn choose(self: Pin<&mut Self>, id: &QString) {

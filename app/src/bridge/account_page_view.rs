@@ -7,6 +7,7 @@ use my_mail_core::{
     SentCopy, Tags,
 };
 
+use my_mail_core::calendar::{CalendarCommand, Invitations, TellingChoice};
 use my_mail_core::contacts::{Access, Pane, PaneAccount};
 
 use super::accounts_view::{kind_line, name_of};
@@ -26,6 +27,16 @@ pub(crate) const OWN_CLIENT: &str = "own-client";
 /// The same after the page's question.
 pub(crate) const OWN_CLIENT_ANYWAY: &str = "own-client-anyway";
 
+/// Who sends the invitations of its calendars.
+pub(crate) const INVITATIONS: &str = "invitations";
+
+/// What its menu offers, and what each means.
+const TELLS: [(&str, Option<TellingChoice>); 3] = [
+    ("Ask each time", None),
+    ("By mail from my-mail", Some(TellingChoice::ByMail)),
+    ("Tell nobody", Some(TellingChoice::Nobody)),
+];
+
 /// One line of "What works with this account".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Works {
@@ -44,6 +55,8 @@ pub(crate) enum Control {
     Text,
     /// A check box called `value`.
     Check,
+    /// A menu of `choices`, of which `value` holds.
+    Choice,
 }
 
 impl Control {
@@ -52,6 +65,7 @@ impl Control {
             Self::Button => "button",
             Self::Text => "text",
             Self::Check => "check",
+            Self::Choice => "choice",
         }
     }
 }
@@ -94,6 +108,8 @@ pub(crate) struct Row {
     pub(crate) control: Control,
     pub(crate) value: String,
     pub(crate) checked: bool,
+    /// The lines of its menu.
+    pub(crate) choices: Vec<&'static str>,
 }
 
 const CHANGE: &str = "Change…";
@@ -132,6 +148,8 @@ pub(crate) struct AccountPageView {
     folders: Option<AccountFolders>,
     contacts: Option<Pane>,
     beside: Option<Beside>,
+    /// Who sends its invitations, as its server says and as the user said once and for all.
+    telling: (Option<Invitations>, Option<TellingChoice>),
     /// Its labels; `None` where there are categories in their place, or before they were told.
     labels: Option<Vec<Category>>,
     label_query: String,
@@ -191,7 +209,56 @@ fn folders_line(folders: Option<&AccountFolders>, is_guessed: bool) -> String {
     parts
 }
 
+/// Who sends the invitations: only where the server leaves it open, or where something was chosen when it did.
+fn invitations((server, choice): (Option<Invitations>, Option<TellingChoice>)) -> Option<Row> {
+    let line = match (server, choice) {
+        (Some(Invitations::Undecided), _) => "This server doesn't say who sends them.",
+        (_, None) => return None,
+        (Some(Invitations::ByServer), Some(TellingChoice::ByMail)) => {
+            "This server now sends them itself. Meetings you invited to by mail stay by mail."
+        }
+        (Some(Invitations::ByServer), Some(TellingChoice::Nobody)) => {
+            "This server now sends them itself. New meetings are saved without telling anybody. Before a change to one it already has, \
+             my-mail asks."
+        }
+        (Some(Invitations::ByMail), Some(_)) => "This server now says that it sends none.",
+        // It is being asked, or doesn't answer.
+        (Some(Invitations::Unknown) | None, Some(_)) => "",
+    };
+    let (name, _) = TELLS.iter().find(|(_, means)| *means == choice)?;
+    Some(Row {
+        action: INVITATIONS,
+        title: "Invitations",
+        line: line.to_owned(),
+        control: Control::Choice,
+        value: (*name).to_owned(),
+        choices: TELLS.map(|(name, _)| name).into(),
+        ..Row::default()
+    })
+}
+
 impl AccountPageView {
+    pub(crate) fn telling_told(
+        &mut self,
+        account: AccountId,
+        server: Option<Invitations>,
+        choice: Option<TellingChoice>,
+    ) {
+        if self.account.as_ref().map(|account| account.id) == Some(account) {
+            self.telling = (server, choice);
+        }
+    }
+
+    /// A line of a row's menu was chosen.
+    pub(crate) fn chosen(&self, action: &str, index: usize) -> Option<CalendarCommand> {
+        let account = self.account.as_ref()?.id;
+        let (_, choice) = TELLS.get(index).filter(|_| action == INVITATIONS)?;
+        (*choice != self.telling.1).then_some(CalendarCommand::SetTelling {
+            account,
+            choice: *choice,
+        })
+    }
+
     /// How the accounts' contacts stand.
     pub(crate) fn contacts_told(&mut self, pane: &Pane) {
         self.contacts = Some(pane.clone());
@@ -375,6 +442,7 @@ impl AccountPageView {
                 ..Row::default()
             });
         }
+        rows.extend(invitations(self.telling));
         if let Some(beside) = self.beside.as_ref().filter(|_| self.has_beside()) {
             let domain = domain_of(&account.address);
             rows.extend(
@@ -468,6 +536,89 @@ mod tests {
             Event::Mail(MailEvent::Folders(tree)) => tree,
             other => panic!("folders, not {other:?}"),
         }
+    }
+
+    #[test]
+    fn who_sends_the_invitations_is_there_while_it_means_something() {
+        use Invitations::{ByMail, ByServer, Undecided, Unknown};
+        let account = mailbox("mail.example.org");
+        let row = |server, choice| {
+            let mut view = AccountPageView::default();
+            view.open(&account, None);
+            view.page_told(account.id, &Ok(page(Capabilities::IMAP, None)));
+            view.telling_told(AccountId::random(), Some(Undecided), None);
+            assert!(view.face().rows.iter().all(|row| row.action != INVITATIONS));
+            view.telling_told(account.id, server, choice);
+            let mut rows = view.face().rows.into_iter();
+            rows.find(|row| row.action == INVITATIONS)
+        };
+        let (mail, nobody) = (Some(TellingChoice::ByMail), Some(TellingChoice::Nobody));
+        for server in [None, Some(Unknown), Some(ByServer), Some(ByMail)] {
+            assert_eq!(row(server, None), None, "{server:?}");
+        }
+        let open = "This server doesn't say who sends them.";
+        for (server, choice, line, value) in [
+            (Some(Undecided), None, open, "Ask each time"),
+            (Some(Undecided), mail, open, "By mail from my-mail"),
+            (Some(Undecided), nobody, open, "Tell nobody"),
+            (
+                Some(ByServer),
+                mail,
+                "This server now sends them itself. Meetings you invited to by mail stay by mail.",
+                "By mail from my-mail",
+            ),
+            (
+                Some(ByServer),
+                nobody,
+                "This server now sends them itself. New meetings are saved without telling anybody. Before a change to one it already has, my-mail asks.",
+                "Tell nobody",
+            ),
+            (
+                Some(ByMail),
+                nobody,
+                "This server now says that it sends none.",
+                "Tell nobody",
+            ),
+            (Some(Unknown), mail, "", "By mail from my-mail"),
+            (None, nobody, "", "Tell nobody"),
+        ] {
+            let row = row(server, choice).expect("a row");
+            assert_eq!((row.line.as_str(), row.value.as_str()), (line, value));
+            assert_eq!((row.title, row.control), ("Invitations", Control::Choice));
+            assert_eq!(
+                row.choices,
+                ["Ask each time", "By mail from my-mail", "Tell nobody"]
+            );
+        }
+    }
+
+    #[test]
+    fn another_way_to_send_invitations_goes_to_the_core() {
+        let mut view = AccountPageView::default();
+        assert!(view.chosen(INVITATIONS, 1).is_none());
+        let account = mailbox("mail.example.org");
+        view.open(&account, None);
+        view.telling_told(
+            account.id,
+            Some(Invitations::Undecided),
+            Some(TellingChoice::ByMail),
+        );
+        let choice = |index| match view.chosen(INVITATIONS, index) {
+            Some(CalendarCommand::SetTelling {
+                account: of,
+                choice,
+            }) => {
+                assert_eq!(of, account.id);
+                Some(choice)
+            }
+            None => None,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(choice(0), Some(None));
+        assert_eq!(choice(1), None, "it is so already");
+        assert_eq!(choice(2), Some(Some(TellingChoice::Nobody)));
+        assert_eq!(choice(3), None);
+        assert!(view.chosen(SENT_COPY, 0).is_none());
     }
 
     fn shown(account: &AccountSummary, page: &Result<AccountPage, String>) -> Face {

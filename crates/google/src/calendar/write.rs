@@ -219,7 +219,9 @@ impl<T: AccessTokens> CalendarClient<T> {
             },
             // "409: The requested identifier already exists": an earlier request had arrived.
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                match self.find(calendar, id, zone).await? {
+                // It may be there, so a look that fails says nothing against it.
+                let there = self.find(calendar, id, zone).await;
+                match there.map_err(GoogleError::in_doubt)? {
                     Found::Event(event) => Ok(*event),
                     Found::Cancelled | Found::Nothing => Err(error),
                 }

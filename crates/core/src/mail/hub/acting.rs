@@ -12,7 +12,7 @@ use my_mail_model::{
     AccountId, ConfirmFolderError, ConfirmedFolders, FolderId, FolderRole, LabelId, MailAction,
     MessageId, ServerId, StepId, Timestamp,
 };
-use my_mail_store::{Acted, Chosen, Deletion, StepFailure, StoreError, Touched};
+use my_mail_store::{Acted, Chosen, Deletion, LongWait, StepFailure, StoreError, Touched};
 use tokio::time::Instant;
 
 use super::super::Mailbox;
@@ -30,6 +30,9 @@ use crate::{notify, reading, storage};
 /// meanwhile, or its clock been set, which no timer notices.
 const LOOK_AGAIN: Duration = Duration::from_mins(1);
 
+/// What waits for longer than this is said also where nothing is known to be wrong (DESIGN §3.1).
+const LONG: Duration = Duration::from_hours(24);
+
 /// The state of the actions.
 #[derive(Debug, Default)]
 pub(super) struct Acting {
@@ -38,6 +41,9 @@ pub(super) struct Acting {
     questions: u64,
     /// What was told last.
     waiting: Option<WaitingChanges>,
+    long: Vec<LongWait>,
+    /// That is told again, also when it is the same.
+    long_again: bool,
     history: Option<UndoHistory>,
     /// Somebody shows what failed. The core runs before the interface is there.
     is_heard: bool,
@@ -50,6 +56,7 @@ impl Acting {
     /// Tell everything again.
     pub(super) fn forget_told(&mut self) {
         self.waiting = None;
+        self.long_again = true;
         self.history = None;
         self.categories.clear();
     }
@@ -577,6 +584,21 @@ impl<M: Mailbox> Hub<M> {
         }
         // What is due and did not come back cannot yet: its folder list or its row is not here.
         self.plan_wake(LOOK_AGAIN).await;
+        if let Err(error) = self.tell_long().await {
+            unreadable(&error);
+        }
+    }
+
+    async fn tell_long(&mut self) -> Result<(), StoreError> {
+        let now = Timestamp::now().unix_millis();
+        let long = i64::try_from(LONG.as_millis()).unwrap_or(i64::MAX);
+        let before = Timestamp::from_unix_millis(now.saturating_sub(long));
+        let waits = self.store.waiting_since(before).await?;
+        if std::mem::take(&mut self.acting.long_again) || self.acting.long != waits {
+            self.acting.long.clone_from(&waits);
+            self.did(ActionEvent::WaitsLong(waits));
+        }
+        Ok(())
     }
 
     /// Plans when to look for snoozed messages next: at the earliest time there is, or after `overdue`
@@ -661,6 +683,7 @@ impl<M: Mailbox> Hub<M> {
             self.acting.waiting = Some(waiting);
             self.did(ActionEvent::Waiting(waiting));
         }
+        self.tell_long().await?;
         let history = UndoHistory {
             newest: self.store.undoable().await?,
         };

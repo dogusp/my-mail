@@ -258,7 +258,7 @@ impl<U: Unlock> Reader<'_, U> {
             ..
         } = checked.map_err(|why| unchecked(&why))?;
         // Those in the message first: they are what the signer sent for this.
-        let others = [&certificates, self.certificates].concat();
+        let others: Arc<[Vec<u8>]> = [&certificates, self.certificates].concat().into();
         for signature in signatures {
             match self.judge.signer(&signature, &others, self.arrived).await {
                 Ok(certified) => layers.signatures.push(Signed::Smime {
@@ -434,7 +434,7 @@ fn smime(message: Vec<u8>, own: &[Option<Owner>]) -> Layer {
             key,
             entry,
             header,
-            content: envelope.content().collect::<Vec<_>>().concat(),
+            content: envelope.content().joined(),
         })
     });
     Layer::Smime(encryption, sealed)

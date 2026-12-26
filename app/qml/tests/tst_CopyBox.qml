@@ -62,6 +62,29 @@ TestCase {
         compare(right, box.width - Theme.copyBoxPaddingRight)
     }
 
+    // What is wrong is said by the field itself, whoever finds it: when it comes, and again when it is something else.
+    function test_a_problem_is_said() {
+        const field = createTemporaryObject(fieldComponent, testCase)
+        const said = []
+        field.announced.connect(text => said.push(text))
+        field.problem = "This isn't an ID."
+        tryVerify(() => said.length === 1)
+        field.problem = "It is too short."
+        tryVerify(() => said.length === 2)
+        compare(said, ["This isn't an ID.", "It is too short."])
+        field.problem = ""
+        wait(20)
+        field.visible = false
+        field.problem = "Nobody sees this."
+        wait(20)
+        field.visible = true
+        field.problem = ""
+        field.saysProblem = false
+        field.problem = "Its owner says this."
+        wait(20)
+        compare(said.length, 2)
+    }
+
     function test_copy_says_copied_for_a_while() {
         const box = createTemporaryObject(boxComponent, testCase, { buttonName: "Copy the sign-in link" })
         let asked = 0

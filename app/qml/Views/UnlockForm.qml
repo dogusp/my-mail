@@ -23,11 +23,10 @@ Column {
     topPadding: Theme.space4
     spacing: Theme.space10
 
-    // Said, and the field has the keyboard again if it had it.
+    // The field says it, and has the keyboard again if it had it.
     onProblemChanged: {
         if (problem.length === 0 || !visible)
             return
-        Accessible.announce(problem)
         if (held)
             input.forceActiveFocus(Qt.TabFocusReason)
     }
@@ -74,18 +73,10 @@ Column {
             onClicked: form.unlock()
         }
 
-        Spinner {
+        WaitingLine {
             anchors.verticalCenter: parent.verticalCenter
-            visible: form.busy
-            running: form.busy
-        }
-
-        Label {
-            anchors.verticalCenter: parent.verticalCenter
-            visible: form.busy
-            textStyle: Label.Note
-            tone: Label.Soft
-            text: "Unlocking…"
+            waiting: form.busy
+            words: "Unlocking…"
         }
     }
 }

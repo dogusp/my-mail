@@ -15,9 +15,9 @@ T.Control {
     required property string spokenName
     // The sign of whether they can read an encrypted mail: "lock", "warning", or nothing.
     required property string readable
-    property real maximumWidth: Infinity
     // A group stays one chip (§3.38): it has the people's sign, and a menu in place of being edited.
-    property bool group: false
+    required property bool isGroup
+    property real maximumWidth: Infinity
     // It can only be read.
     property bool fixed: false
 
@@ -40,22 +40,22 @@ T.Control {
         MouseArea {
             anchors.fill: parent
             onPressed: chip.forceActiveFocus(Qt.MouseFocusReason)
-            onClicked: if (chip.group && !chip.fixed) chip.menuRequested(false)
-            onDoubleClicked: if (!chip.group && !chip.fixed) chip.editRequested()
+            onClicked: if (chip.isGroup && !chip.fixed) chip.menuRequested(false)
+            onDoubleClicked: if (!chip.isGroup && !chip.fixed) chip.editRequested()
         }
 
         Icon {
             id: signIcon
 
-            readonly property bool shown: chip.invalid || chip.group || chip.readable.length > 0
+            readonly property bool shown: chip.invalid || chip.isGroup || chip.readable.length > 0
 
             objectName: "chipSign"
             anchors.verticalCenter: parent.verticalCenter
             visible: shown
             width: shown ? Theme.iconSm : 0
-            glyph: chip.invalid ? "warning" : chip.group ? "people" : chip.readable
+            glyph: chip.invalid ? "warning" : chip.isGroup ? "people" : chip.readable
             size: Theme.iconSm
-            color: chip.invalid ? Theme.negative : !chip.group && chip.readable === "warning" ? Theme.warning : Theme.muted
+            color: chip.invalid ? Theme.negative : !chip.isGroup && chip.readable === "warning" ? Theme.warning : Theme.muted
         }
 
         AnyScriptLabel {
@@ -102,14 +102,14 @@ T.Control {
     ToolTip {
         objectName: "chipToolTip"
         text: chip.invalid ? "This isn't a valid address" : chip.address
-        visible: chip.hovered && !remove.hovered && (chip.invalid || chip.address !== nameText.text)
+        visible: (chip.hovered && !remove.hovered || chip.visualFocus) && (chip.invalid || chip.address !== nameText.text)
     }
 
     Keys.onPressed: (event) => {
         if (fixed)
             return
         const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-        if (group && (enter || event.key === Qt.Key_F2 || event.key === Qt.Key_Menu
+        if (isGroup && (enter || event.key === Qt.Key_F2 || event.key === Qt.Key_Menu
                       || event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier))
             menuRequested(true)
         else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_F2)
@@ -123,6 +123,6 @@ T.Control {
 
     Accessible.role: Accessible.ListItem
     Accessible.name: spokenName
-    Accessible.description: fixed ? "" : group ? "Enter opens the menu, Delete removes" : "Enter edits, Delete removes"
+    Accessible.description: fixed ? "" : isGroup ? "Enter opens the menu, Delete removes" : "Enter edits, Delete removes"
     Accessible.focusable: true
 }

@@ -191,7 +191,7 @@ Item {
                     textStyle: Label.Sm
                     tone: Label.Warning
                     text: "Needs you to sign in again: its mail is not updating"
-                    elide: Text.ElideRight
+                    wrapMode: Text.Wrap
                     Accessible.ignored: true
                 }
             }

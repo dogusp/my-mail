@@ -361,6 +361,235 @@ async fn what_cannot_be_taken_back_yet_is_not_over() {
     assert_eq!((here.len(), there.len()), (1, 0));
 }
 
+/// The invitations are refused, for any reason a server has, and with `with_deletion` taking back what was made is refused too. Returns what the
+/// first try came to.
+async fn refused_invitation(
+    pair: &Pair,
+    call: &MoveCall,
+    plan: &my_mail_model::MovePlan,
+    (status, code): (u16, &'static str),
+    with_deletion: bool,
+) -> Result<MoveOutcome, CalendarError> {
+    let mut is_planted = false;
+    let sent = pair.run(call, plan);
+    let outcome = pair.target().among(sent, async |world, _| {
+        let Fake::Microsoft(fake) = &world.fake else {
+            unreachable!()
+        };
+        // It is there, and nobody is invited yet.
+        if is_planted || fake.mailbox().calendar().subjects("c-club").is_empty() {
+            return;
+        }
+        is_planted = true;
+        let trouble = crate::graph::Trouble::Refused(status, code);
+        let times = if with_deletion { 2 } else { 1 };
+        fake.mailbox().write_fails("/events", times, trouble);
+    });
+    let outcome = outcome.await;
+    assert!(is_planted);
+    outcome
+}
+
+/// However the server says that it won't invite people, what was made goes again before that is told.
+#[tokio::test]
+async fn an_invitation_that_is_refused_leaves_no_second_event() {
+    for from in 0..4 {
+        for reason in [
+            (400, "ErrorInvalidRecipients"),
+            (404, "ErrorItemNotFound"),
+            (403, "ErrorAccessDenied"),
+        ] {
+            let mut pair = Pair::of(from, Some(0)).await;
+            let (title, telling) = Scene::WithBen.set(&mut pair).await;
+            let plan = pair.plan(title).await;
+            let call = pair.call(title, telling);
+            let what = format!("{}, {reason:?}", pair.name());
+            let first = refused_invitation(&pair, &call, &plan, reason, false).await;
+            let outcome = match first {
+                // It was not there for a moment: it is looked at again.
+                Err(error) if !is_over(&error) => {
+                    let text = (&plan.kept, Attempt::Again);
+                    go_on(&mut pair, &call, text, true, &what).await.0
+                }
+                outcome => outcome,
+            };
+            let (here, there) = pair.agendas().await;
+            let sizes = (here.len(), there.len());
+            match outcome {
+                Ok(MoveOutcome::Done(_)) => {
+                    assert_eq!((reason.0, sizes), (404, (0, 1)), "{what}");
+                }
+                Err(error) => {
+                    assert!(is_over(&error), "{what}: {error}");
+                    assert_eq!(sizes, (1, 0), "{what}: {error}");
+                    if reason.0 == 400 {
+                        assert_eq!(error.kind(), ErrorKind::InvalidRecipients);
+                    }
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// It can't be taken back either: both are there, so that is no plain refusal, and the next try goes on with the one that was made.
+#[tokio::test]
+async fn what_was_refused_and_not_taken_back_is_in_doubt() {
+    for from in 0..4 {
+        let mut pair = Pair::of(from, Some(0)).await;
+        let (title, telling) = Scene::WithBen.set(&mut pair).await;
+        let plan = pair.plan(title).await;
+        let call = pair.call(title, telling);
+        let reason = (400, "ErrorInvalidRecipients");
+        let first = refused_invitation(&pair, &call, &plan, reason, true).await;
+        let name = pair.name();
+        assert!(
+            matches!(first, Err(CalendarError::NotSeen)),
+            "{name}: {first:?}"
+        );
+        let (here, there) = pair.agendas().await;
+        assert_eq!((here.len(), there.len()), (1, 1), "{name}");
+        let text = (&plan.kept, Attempt::Again);
+        let (outcome, _) = go_on(&mut pair, &call, text, true, &name).await;
+        assert!(
+            matches!(outcome, Ok(MoveOutcome::Done(_))),
+            "{name}: {outcome:?}"
+        );
+        let (here, there) = pair.agendas().await;
+        assert_eq!((here.len(), there.len()), (0, 1), "{name}");
+    }
+}
+
+/// Renames the new one, or deletes it, as somebody does on another device. Nobody hears of that.
+async fn act_there(pair: &mut Pair, title: &str, new_title: Option<&str>) {
+    let to = pair.to.clone();
+    let world = pair.there.as_mut().unwrap();
+    let own = std::mem::replace(&mut world.calendar, to);
+    world.agenda_anew().await;
+    let new = world.seen(title, None);
+    let outcome = match new_title {
+        Some(new_title) => world.change(new, titled(new_title), Telling::Nobody).await,
+        None => world.delete(new, Telling::Nobody).await,
+    };
+    done(outcome.unwrap());
+    world.calendar = own;
+}
+
+/// Somebody changes the new one on another device before the move is over. Neither is deleted, and that is an outcome of its own: the same move,
+/// asked for again, writes nothing and makes no third one, and goes on once one of the two is gone.
+#[tokio::test]
+async fn both_stay_when_the_new_one_was_changed_and_no_third_one_is_made() {
+    for from in 0..4 {
+        for into in 0..4 {
+            for stages in 1..=2 {
+                let mut pair = Pair::of(from, Some(into)).await;
+                pair.here.put_review(false);
+                pair.here.read().await;
+                let plan = pair.plan("Design review").await;
+                let call = pair.call("Design review", Telling::Nobody);
+                let what = format!("{}, after {stages}", pair.name());
+                let mut kept = stored(&plan.kept);
+                for _ in 0..stages {
+                    match pair.send(&call, &kept, Attempt::First).await.unwrap() {
+                        MoveOutcome::GoesOn(next) => kept = stored(&next),
+                        other => panic!("{what}: {other:?}"),
+                    }
+                }
+                act_there(&mut pair, "Design review", Some("Review")).await;
+                let told = pair.told();
+                for attempt in [Attempt::First, Attempt::Again, Attempt::Again] {
+                    let text = (&kept, attempt);
+                    let (outcome, _) = go_on(&mut pair, &call, text, true, &what).await;
+                    assert!(
+                        matches!(outcome, Ok(MoveOutcome::BothStay(_))),
+                        "{what}: {outcome:?}"
+                    );
+                    let (here, there) = pair.agendas().await;
+                    assert_eq!(here, ["03-16 13:00 Design review"], "{what}");
+                    assert_eq!(there, ["03-16 13:00 Review"], "{what}");
+                }
+                assert_eq!(pair.told(), told, "{what}");
+                // The user keeps the new one.
+                pair.here.delete_elsewhere(&call.event).await;
+                let text = (&kept, Attempt::Again);
+                let (outcome, _) = go_on(&mut pair, &call, text, true, &what).await;
+                assert!(matches!(outcome, Ok(MoveOutcome::Done(_))), "{what}");
+                let (here, there) = pair.agendas().await;
+                assert_eq!((here.len(), there.len()), (0, 1), "{what}");
+            }
+        }
+    }
+}
+
+/// The new one is there, its guests are invited, and nobody heard of that. Somebody changes it, and then it is asked for again: nobody is
+/// invited a second time.
+#[tokio::test]
+async fn guests_hear_nothing_twice_of_a_new_one_that_was_changed() {
+    for from in 0..4 {
+        for into in 0..4 {
+            let mut pair = Pair::of(from, Some(into)).await;
+            let (title, telling) = Scene::WithBen.set(&mut pair).await;
+            let plan = pair.plan(title).await;
+            let call = pair.call(title, telling);
+            let what = pair.name();
+            // The answer of the whole first stage is lost.
+            let made = pair.send(&call, &plan.kept, Attempt::First).await.unwrap();
+            assert!(matches!(made, MoveOutcome::GoesOn(_)), "{what}: {made:?}");
+            let to = pair.to.clone();
+            let world = pair.there.as_mut().unwrap();
+            let own = std::mem::replace(&mut world.calendar, to);
+            world.agenda_anew().await;
+            let new = world.seen(title, None);
+            done(world.change(new, titled("Review"), telling).await.unwrap());
+            world.calendar = own;
+            let told = pair.told();
+            for _ in 0..2 {
+                let text = (&plan.kept, Attempt::Again);
+                let (outcome, _) = go_on(&mut pair, &call, text, true, &what).await;
+                assert!(
+                    matches!(outcome, Ok(MoveOutcome::BothStay(_))),
+                    "{what}: {outcome:?}"
+                );
+            }
+            assert_eq!(pair.told(), told, "{what}");
+            let (here, there) = pair.agendas().await;
+            assert_eq!((here.len(), there.len()), (1, 1), "{what}");
+        }
+    }
+}
+
+/// The new one was changed while it was still being made, and the user deletes it: then nothing is left, which is told as that.
+#[tokio::test]
+async fn once_the_changed_one_is_gone_the_move_left_nothing() {
+    for from in 0..4 {
+        let mut pair = Pair::of(from, Some((from + 1) % 4)).await;
+        pair.here.put_review(false);
+        pair.here.read().await;
+        let plan = pair.plan("Design review").await;
+        let call = pair.call("Design review", Telling::Nobody);
+        let what = pair.name();
+        let mut kept = stored(&plan.kept);
+        for _ in 0..2 {
+            match pair.send(&call, &kept, Attempt::First).await.unwrap() {
+                MoveOutcome::GoesOn(next) => kept = stored(&next),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        act_there(&mut pair, "Design review", Some("Review")).await;
+        let both = pair.send(&call, &kept, Attempt::First).await;
+        assert!(matches!(both, Ok(MoveOutcome::BothStay(_))), "{what}");
+        act_there(&mut pair, "Review", None).await;
+        let text = (&kept, Attempt::Again);
+        let (outcome, _) = go_on(&mut pair, &call, text, true, &what).await;
+        assert!(
+            matches!(outcome, Ok(MoveOutcome::ChangedElsewhere(_))),
+            "{what}: {outcome:?}"
+        );
+        let (here, there) = pair.agendas().await;
+        assert_eq!((here.len(), there.len()), (1, 0), "{what}");
+    }
+}
+
 /// It changes in the instant after it was read and before the new one is made: people are not invited to that.
 #[tokio::test]
 async fn nobody_is_invited_to_what_changed_since() {

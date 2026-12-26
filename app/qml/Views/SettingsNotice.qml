@@ -16,6 +16,28 @@ Rectangle {
     // Under the buttons.
     default property alias more: column.data
 
+    signal announced(string text)
+
+    property string said
+
+    // Said when it comes, and again only with other words.
+    onVisibleChanged: {
+        if (visible)
+            Qt.callLater(notice.say)
+        else
+            said = ""
+    }
+    onTextChanged: Qt.callLater(notice.say)
+    Component.onCompleted: Qt.callLater(notice.say)
+    function say() {
+        const sentence = title + ". " + text
+        if (!visible || text.length === 0 || sentence === said)
+            return
+        said = sentence
+        Accessible.announce(sentence)
+        announced(sentence)
+    }
+
     implicitHeight: column.height + 2 * Theme.space12
     radius: Theme.radiusCard
     color: Theme.none

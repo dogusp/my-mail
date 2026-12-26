@@ -2,8 +2,9 @@
 //!
 //! - **The message as it came**, still closed, beside its body ([`Store::keep_protected_body`]): so it opens offline, and it goes when the body goes.
 //! - **What of it is protected** (`messages.protection`): from the list a sign, after the first look at the bytes what they are.
-//! - **What opening it told** ([`Store::note_opened`]): the subject it hides, which the list and the search have from then on, and
-//!   which of one's keys opened it. **Never its text or its files.**
+//! - **What opening it told** ([`Store::note_opened`]): the subject inside, which the list and the search have from then on, and
+//!   which of one's keys opened it. **Never its text or its files.** That a subject is shown because the sender signed it, and that it was
+//!   hidden, are two things: only a hidden one is to be kept from others.
 //! - **The key the user chose** where a message doesn't say for which it is ([`Store::choose_key_for`]), so that they are asked once.
 
 use std::sync::Arc;
@@ -61,13 +62,20 @@ pub(crate) const SCHEMA: &str = "
                 WHERE id = new.id;
         END;";
 
+/// Whether the subject inside was hidden outside. All that were noted before were: a subject that is only signed was not kept.
+pub(crate) const SIGNED_SUBJECT: &str = "
+    ALTER TABLE opened_messages ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 1 CHECK (is_hidden IN (0, 1));";
+
 /// What opening a message told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedNote {
     /// What of it is protected.
     pub protection: MessageProtection,
-    /// Its subject, if it stands only inside.
+    /// Its subject as it stands inside, if that is the one to show: it came encrypted, or a good signature covers it. A server may have
+    /// changed the one outside, so from now on that is shown nowhere.
     pub subject: Option<Subject>,
+    /// Whether that says something else than what the sender wrote outside, and is to be kept from others.
+    pub hides_subject: bool,
     /// Which of one's own keys opened it, if it was encrypted and is open: the key's name.
     pub key: Option<Vec<u8>>,
 }
@@ -144,22 +152,26 @@ impl Store {
                 return Ok(false);
             }
             let subject = note.subject.as_ref();
+            let is_hidden = subject.is_some() && note.hides_subject;
             // That a subject is a hidden one is news too, also when it is the one that stood there.
-            let is_told = subject.is_some()
+            let is_told = is_hidden
                 && !db.exists(
-                    "SELECT 1 FROM opened_messages WHERE message_id = ?1 AND subject IS NOT NULL",
+                    "SELECT 1 FROM opened_messages WHERE message_id = ?1 AND subject IS NOT NULL AND is_hidden = 1",
                     [id.raw()],
                 )?;
-            // A message that stayed closed this time still has what was learnt before.
+            // A message that stayed closed this time still has what was learnt before, and what was hidden once stays so.
             db.run(
-                "INSERT INTO opened_messages (message_id, key_name, subject, subject_key) VALUES (?1, ?2, ?3, ?4) \
+                "INSERT INTO opened_messages (message_id, key_name, subject, subject_key, is_hidden) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT (message_id) DO UPDATE SET key_name = coalesce(excluded.key_name, key_name), \
-                 subject = coalesce(excluded.subject, subject), subject_key = coalesce(excluded.subject_key, subject_key)",
+                 subject = coalesce(excluded.subject, subject), subject_key = coalesce(excluded.subject_key, subject_key), \
+                 is_hidden = (is_hidden = 1 AND subject IS NOT NULL) OR excluded.is_hidden = 1",
                 params![
                     id.raw(),
                     note.key,
                     subject.map(Subject::as_str),
-                    subject.map(Subject::sort_key)
+                    subject.map(Subject::sort_key),
+                    is_hidden
                 ],
             )?;
             let mut changed = db.run(

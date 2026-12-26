@@ -8,6 +8,7 @@ ListModel {
 
     property string page: "categories"
     property bool labels: false
+    property bool outlook: true
     property string manageTitle: "Categories in Work"
     property int markedRow: -1
     property string markedText
@@ -140,6 +141,7 @@ ListModel {
     // Gmail's: the same with the other word.
     function gmail() {
         labels = true
+        outlook = false
         manageTitle = "Labels in Personal"
         newPlace = "Personal (top level)"
         findPlace("")

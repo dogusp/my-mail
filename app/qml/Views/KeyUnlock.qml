@@ -26,7 +26,6 @@ KeyStep {
         onProblemChanged: {
             if (problem.length === 0)
                 return
-            Accessible.announce(problem)
             input.forceActiveFocus(Qt.TabFocusReason)
         }
         onAccepted: step.go()

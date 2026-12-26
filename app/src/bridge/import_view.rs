@@ -11,13 +11,14 @@ use my_mail_core::{
     AccountId, AccountKind, Chosen, Command, Event, ExportId, FileChoice, FileText, FolderId,
     FolderRole, ImportCommand, ImportDialog, ImportEvent, ImportFolderRow, ImportId, ImportKind,
     ImportLabelRow, ImportLossKind, ImportLossRow, ImportPlace, ImportReason, ImportResult,
-    ImportRow, ImportShelfRow, ImportState, ImportTarget, ImportTick, ImportTrouble, ImportUnsure,
-    ImportWhere, MailEvent, ParentWindow, Permission, PermissionCommand, PermissionState,
-    SafeFileName, SignInFailure, SignInState, TakesImports, TakesThings, Timestamp, TypedPassword,
+    ImportRow, ImportShelfRow, ImportState, ImportStays, ImportTarget, ImportTick, ImportTrouble,
+    ImportUnsure, ImportWhere, MailEvent, ParentWindow, Permission, PermissionCommand,
+    PermissionState, SafeFileName, SignInFailure, SignInState, TakesImports, TakesThings,
+    Timestamp, TypedPassword,
 };
 
 use super::import_text as words;
-use super::mail_data::MailData;
+use super::mail_data::{MailData, SERVER};
 use super::reading_text::file_reason;
 use super::reading_view::Notice;
 use super::saving_view::{self, SavingView};
@@ -480,9 +481,10 @@ impl FilesView {
                     error: false,
                     undoable: false,
                 },
-                Err(problem) => {
-                    Notice::error(format!("Couldn't save the list. {}", file_reason(problem)))
-                }
+                Err(problem) => Notice::error(format!(
+                    "Couldn't save the list. {}",
+                    file_reason(problem, SERVER)
+                )),
             })],
             ImportEvent::Failed(_) => vec![Effect::Tell(Notice::error(
                 "my-mail couldn't write to its data on this computer; the disk may be full."
@@ -1080,7 +1082,14 @@ impl FilesView {
                 let stays = row.result.there > row.result.removed;
                 let buttons = open().filter(|_| stays).into_iter().collect();
                 let text = words::removed(&day_of(row, calendar), &parts_of(row));
-                Standing::of("check", text, buttons)
+                let is_not_deleted =
+                    |part: &words::Part<'_>| part.stays == Some(ImportStays::NotDeleted);
+                let sign = if parts_of(row).iter().any(is_not_deleted) {
+                    "warning"
+                } else {
+                    "check"
+                };
+                Standing::of(sign, text, buttons)
             }
             ImportState::Done => {
                 let missing = sum(row, |result| result.failed);
@@ -1793,6 +1802,7 @@ fn mail_of(row: &ImportRow) -> words::Part<'_> {
         result: &row.result,
         place: row.folder.as_deref(),
         unsure: row.unsure,
+        stays: None,
     }
 }
 
@@ -1897,6 +1907,7 @@ fn parts_of(row: &ImportRow) -> Vec<words::Part<'_>> {
                 result: &things.result,
                 place: Some(&things.name),
                 unsure: ImportUnsure::default(),
+                stays: things.stays,
             })
         })
         .collect();

@@ -53,7 +53,13 @@ Item {
         visible: host.toasts.showing
 
         onActionTriggered: host.toasts.act()
-        onSecondActionTriggered: host.toasts.actSecond()
+        onSecondActionTriggered: {
+            const hadFocus = secondActionButton.activeFocus
+            host.toasts.actSecond()
+            // It can go alone: what is left keeps the keyboard.
+            if (hadFocus && host.toasts.showing)
+                actionButton.forceActiveFocus(Qt.TabFocusReason)
+        }
         onDismissed: host.toasts.dismiss()
         onExpired: host.toasts.expire()
         onAboutToHide: {

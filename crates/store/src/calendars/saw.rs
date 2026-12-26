@@ -298,7 +298,7 @@ impl Seen {
             root: series
                 .as_ref()
                 .map(|series| Says::of(&series.event, series.is_new)),
-            off: shown::left_out(db, row.calendar, row.family())?,
+            off: shown::called_off(db, calendar, row.family(), series.as_ref())?,
             ..Self::default()
         };
         for part in EventRow::parts(db, row.calendar, row.family())? {
@@ -310,51 +310,33 @@ impl Seen {
                 seen.off.insert(part.key);
                 continue;
             }
-            let says = Says::of(&shown.event, false);
-            let plain = match (&series, part.occurrence(db)?) {
-                (Some(series), Some(key)) => Some(Says::of(&series.at(key), false)),
-                _ => None,
-            };
-            let is_plain = plain.is_some_and(|plain| {
-                plain.begins == says.begins && says.is_like(&plain, |part, _| part == Part::Repeats)
-            });
-            if shown.speaks && !is_plain {
-                seen.apart.insert(part.key, says);
+            if shown.speaks {
+                seen.differs(part.key, &shown.event, series.as_ref());
             }
         }
-        if series.is_some_and(|series| series.is_new) {
-            seen.come_along(db, calendar, row)?;
+        // What differs in the series a new one was cut from is in the new one too, where it comes along, whether it has a row yet or not.
+        if let Some(series) = &series {
+            for (key, event) in series.along(&calendar.record.usual_reminders) {
+                if !seen.apart.contains_key(&key) && !seen.off.contains(&key) {
+                    seen.differs(key, &event, Some(series));
+                }
+            }
         }
         Ok(seen)
     }
 
-    /// What differs in the series a new one was cut from is in the new one too, once the server has it.
-    fn come_along(
-        &mut self,
-        db: Db<'_>,
-        calendar: &CalendarRow,
-        row: &EventRow,
-    ) -> Result<(), StoreError> {
-        let Some(maker) = ChangeRow::maker(db, row.id)? else {
-            return Ok(());
-        };
-        let ItemCall::Event(call) = &maker.call else {
-            return Ok(());
-        };
-        let (EventWork::Cut { seen, .. }, Some(from)) = (&call.work, maker.event) else {
-            return Ok(());
-        };
-        let from = EventRow::of(db, from)?;
-        let (Some(from), Some(key)) = (from, seen.occurrence) else {
-            return Ok(());
-        };
-        let key = key.to_string();
-        let old = Self::whole(db, calendar, &from, maker.id)?;
-        self.apart
-            .extend(old.apart.into_iter().filter(|(one, _)| *one >= key));
-        self.off
-            .extend(old.off.into_iter().filter(|one| *one >= key));
-        Ok(())
+    /// Takes in an occurrence, unless it says what its series says.
+    fn differs(&mut self, key: String, event: &EventRecord, series: Option<&shown::Root>) {
+        let says = Says::of(event, false);
+        let plain = series
+            .zip(event.key())
+            .map(|(series, key)| Says::of(&series.at(key), false));
+        let is_plain = plain.is_some_and(|plain| {
+            plain.begins == says.begins && says.is_like(&plain, |part, _| part == Part::Repeats)
+        });
+        if !is_plain {
+            self.apart.insert(key, says);
+        }
     }
 
     /// Whether both say the same of the event.

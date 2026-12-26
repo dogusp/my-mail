@@ -4,7 +4,9 @@ use my_mail_compose::AnswerKind;
 use my_mail_model::MessageId;
 
 use super::super::*;
-use super::protected::{WORDS, blocked, has_file, kept_here, nothing_on_disk, opened, protect};
+use super::protected::{
+    WORDS, blocked, everybody, has_file, kept_here, nothing_on_disk, opened, protect,
+};
 use super::support::*;
 use crate::reading::FileMail;
 
@@ -196,4 +198,68 @@ async fn an_encrypted_one_that_is_too_large_is_not_opened() {
     assert_eq!(content.quote, "");
     let is_told = |state: &DraftState| state.protection.quote == QuoteNotice::LeftOutClosed;
     bench.state(compose, is_told).await;
+}
+
+// ----- Signed ones -----
+
+const SIGNED: &str = "From: \"Ada\" <ada@example.com>\r\nReply-To: ray@example.com\r\nTo: tom@example.com\r\n\
+    Cc: ana@example.com\r\nSubject: Offer\r\nMessage-ID: <signed@example.com>\r\nMIME-Version: 1.0\r\n\
+    Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=b\r\n\r\n\
+    --b\r\nContent-Type: text/plain\r\n\r\nThe offer\r\n\
+    --b\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n\
+    --b--\r\n";
+
+/// Whom an answer goes to that can't look inside.
+fn to_ada_alone() -> [Vec<String>; 2] {
+    [vec!["ada@example.com".to_owned()], Vec::new()]
+}
+
+/// Whoever had the file can have written anybody outside, and nobody can check that.
+#[tokio::test]
+async fn a_signed_one_that_is_too_large_is_answered_to_its_sender_alone() {
+    let mut bench = Bench::new().await;
+    let path = bench.dir.path().join("large.eml");
+    std::fs::write(&path, SIGNED).unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(my_mail_seal::MESSAGE as u64 + 1).unwrap();
+    let mail = FileMail::open(&path).unwrap();
+    let message = mail.id();
+    bench.from_files.add(std::sync::Arc::new(mail));
+    bench.locks.state().inside = Some(std::sync::Arc::new(|| opened(false, true)));
+    assert_eq!(everybody(&mut bench, message).await, to_ada_alone());
+}
+
+#[tokio::test]
+async fn a_signed_one_nobody_can_look_into_is_answered_to_its_sender_alone() {
+    let mut bench = Bench::new().await;
+    bench.locks.state().is_missing = true;
+    bench.kill().await;
+    bench.start();
+    let message = take_this(&bench, SIGNED);
+    assert_eq!(everybody(&mut bench, message).await, to_ada_alone());
+}
+
+/// It was looked at, and what is signed is only a part of it, as in a mail that a list of people sent on: then it is as any mail. One that
+/// isn't signed at all is, too, whether somebody could look or not.
+#[tokio::test]
+async fn one_that_is_not_signed_as_a_whole_is_answered_by_what_stands_outside() {
+    let around =
+        "Content-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\nContent-Type: multipart/signed;";
+    let partly = SIGNED.replace("Content-Type: multipart/signed;", around)
+        + "--a\r\nContent-Type: text/plain\r\n\r\nSent to a list\r\n--a--\r\n";
+    let (head, _) = SIGNED.split_once("Content-Type: multipart/signed").unwrap();
+    let plain = format!("{head}Content-Type: text/plain\r\n\r\nThe offer\r\n");
+    for (mail, is_missing) in [(&partly, false), (&plain, false), (&plain, true)] {
+        let mut bench = Bench::new().await;
+        bench.locks.state().is_missing = is_missing;
+        bench.kill().await;
+        bench.start();
+        let message = take_this(&bench, mail);
+        let expected = [
+            vec!["ray@example.com".to_owned(), "tom@example.com".to_owned()],
+            vec!["ana@example.com".to_owned()],
+        ];
+        assert_eq!(everybody(&mut bench, message).await, expected, "{mail}");
+        bench.stop().await;
+    }
 }

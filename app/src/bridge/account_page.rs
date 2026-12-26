@@ -5,6 +5,7 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
+use my_mail_core::calendar::{CalendarCommand, CalendarEvent};
 use my_mail_core::contacts::{ContactsCommand, ContactsEvent};
 use my_mail_core::{
     AccountChange, AccountId, ActionCommand, ActionEvent, BesideCommand, BesideState, Command,
@@ -69,6 +70,10 @@ pub mod qobject {
         /// The check box of a row.
         #[qinvokable]
         fn check(self: &AccountPage, action: &QString, checked: bool);
+
+        /// A line of a row's menu, by its place in `choices`.
+        #[qinvokable]
+        fn choose(self: &AccountPage, action: &QString, index: i32);
 
         /// The button of a row or of the notice: its `action`. Where there is a `question`, it is asked before the notice's, and the yes is
         /// "own-client-anyway".
@@ -158,6 +163,10 @@ impl ToQt for Vec<Row> {
                 ("control", text(row.control.name())),
                 ("value", text(&row.value)),
                 ("checked", QVariant::from(&row.checked)),
+                (
+                    "choices",
+                    list(row.choices.iter().map(|choice| text(choice))),
+                ),
             ])
         }))
     }
@@ -206,6 +215,7 @@ impl cxx_qt::Initialize for qobject::AccountPage {
                     | Event::AccountPage { .. }
                     | Event::Beside(_)
                     | Event::Contacts(ContactsEvent::Pane(_))
+                    | Event::Calendar(CalendarEvent::Telling { .. })
                     | Event::Mail(
                         MailEvent::Folders(_)
                             | MailEvent::Did(
@@ -259,6 +269,11 @@ impl qobject::AccountPage {
             }
             Event::AccountPage { account, page } => view.page_told(*account, page),
             Event::Contacts(ContactsEvent::Pane(pane)) => view.contacts_told(pane),
+            Event::Calendar(CalendarEvent::Telling {
+                account,
+                server,
+                choice,
+            }) => view.telling_told(*account, *server, *choice),
             Event::Mail(MailEvent::Folders(folders)) => view.folders_told(folders),
             Event::Mail(MailEvent::Did(ActionEvent::Categories(told))) => {
                 view.categories_told(told);
@@ -308,6 +323,9 @@ impl qobject::AccountPage {
             });
             if is_here {
                 send(Command::ShowAccount { account });
+                send(Command::Calendar(CalendarCommand::Telling {
+                    account: Some(account),
+                }));
                 // The switch, and the question for the permission, which "Not now" put off until here.
                 send(Command::Contacts(ContactsCommand::AskLater {
                     account,
@@ -413,12 +431,23 @@ impl qobject::AccountPage {
         }
     }
 
+    fn choose(&self, action: &QString, index: i32) {
+        let index = usize::try_from(index).ok();
+        let chosen = index.and_then(|index| self.view.chosen(&action.to_string(), index));
+        if let Some(command) = chosen {
+            send(Command::Calendar(command));
+        }
+    }
+
     /// Opens Settings at the page of this account.
     pub(crate) fn show_in_settings(self: Pin<&mut Self>, account: AccountId) {
         self.wanted(QString::from(&account.to_string()));
     }
 
     fn close(self: Pin<&mut Self>) {
+        send(Command::Calendar(CalendarCommand::Telling {
+            account: None,
+        }));
         self.with(|view| *view = AccountPageView::default());
     }
 }

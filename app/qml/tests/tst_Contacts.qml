@@ -373,6 +373,23 @@ TestCase {
         compare(host.asked, ["place false", "new"])
     }
 
+    // What the star means is said on the row the keys are on, and on no other.
+    function test_the_star_is_explained_by_keyboard() {
+        const host = make()
+        list(host)
+        let at = 0
+        while (host.contacts.get(at).name !== "Sam Lee")
+            ++at
+        for (let step = 0; host.contacts.currentRow !== at && step < at; ++step)
+            keyClick(Qt.Key_Down)
+        compare(host.contacts.currentRow, at)
+        const tip = part(part(host, "contact" + at), "starToolTip")
+        tryCompare(tip, "opened", true)
+        verify(tip.text.includes("Kept on this computer"))
+        keyClick(Qt.Key_Up)
+        tryCompare(tip, "visible", false)
+    }
+
     function test_the_places_with_the_keys() {
         const host = make()
         host.pane.focusPlaces(Qt.TabFocusReason)
@@ -601,6 +618,26 @@ TestCase {
         keyClick(Qt.Key_Delete)
         said(host.details, "act delete-group")
         verify(!host.contacts.calls.includes("deleteChosen"))
+    }
+
+    // The first one goes: the one after it takes its place, and was heard already.
+    function test_a_notice_is_said_once() {
+        const host = make()
+        const page = part(host, "contactPage")
+        const heard = []
+        page.announced.connect(text => heard.push(text))
+        host.details.showGroup()
+        tryVerify(() => heard.length === 2)
+        verify(heard[1].startsWith("Rosa Duarte"))
+        host.details.notices = host.details.notices.slice(1)
+        wait(20)
+        compare(heard.length, 2)
+        host.details.notices = [Object.assign({}, host.details.notices[0], { text: "Other words." })]
+        tryVerify(() => heard.length === 3)
+        compare(heard[2], "Other words.")
+        // In another group the same words are news.
+        host.details.name = "Rowing club"
+        tryVerify(() => heard.length === 4)
     }
 
     function test_somebody_who_can_only_be_read() {

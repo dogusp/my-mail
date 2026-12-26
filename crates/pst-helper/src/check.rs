@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use my_mail_model::FolderName;
-use my_mail_pst::{Contents, Folder, FolderId, ItemKind, Loss, MessageId, Role};
+use my_mail_pst::{
+    Contents, Folder, FolderId, ItemKind, LeftOut, Loss, MAX_ITEM_BYTES, MessageId, Role,
+};
 
 use crate::error::Lie;
 use crate::protocol::{Answer, Entry, NotRead, NotWritten};
@@ -15,6 +17,8 @@ const MAX_FOLDER_NAME: usize = 2048;
 /// A real folder has a few hundred thousand messages. This is what keeps the sum of all from being too large for a
 /// number.
 const MAX_ITEMS: u64 = u32::MAX as u64;
+/// What is left out of all folders together: so many things in as many folders as there can be.
+const MAX_LEFT_OUT: u64 = MAX_ITEMS * MAX_FOLDERS as u64;
 const MAX_DEPTH: usize = 70;
 const MAX_LOSSES: usize = 50_000;
 /// Characters.
@@ -115,6 +119,21 @@ impl Survey {
     }
 }
 
+/// Whether a number is one that no file has. They are added up later.
+fn has_too_many(left_out: &LeftOut) -> bool {
+    // Every one of them by its name, so that one more is not forgotten here.
+    let LeftOut {
+        calendar,
+        contacts,
+        tasks,
+        notes,
+        journal,
+        other,
+    } = left_out;
+    let all = [calendar, contacts, tasks, notes, journal, other];
+    all.into_iter().any(|count| *count > MAX_LEFT_OUT)
+}
+
 impl Task for Survey {
     type Done = Result<Contents, NotRead>;
 
@@ -136,6 +155,9 @@ impl Task for Survey {
                 // The reader says it otherwise when there are none.
                 if self.folders.is_empty() {
                     return Err(Lie::NoAnswer);
+                }
+                if has_too_many(&left_out) {
+                    return Err(Lie::TooMany);
                 }
                 self.found = Some(Ok(Contents {
                     folders: std::mem::take(&mut self.folders),
@@ -327,7 +349,8 @@ impl Task for Content {
     }
 }
 
-/// An appointment or a contact. What comes is what comes of a message, but for its end; and nothing in it is changed later.
+/// An appointment or a contact. What comes is what comes of a message, but for its end; and nothing in it is changed later. It goes into the
+/// memory of my-mail, so it has a size of its own ([`MAX_ITEM_BYTES`]), at which the reader stops too.
 #[derive(Default)]
 pub struct Thing {
     content: Content,
@@ -359,7 +382,11 @@ impl Task for Thing {
     }
 
     fn content(&mut self, bytes: usize) -> Result<(), Lie> {
-        self.content.content(bytes)
+        self.content.content(bytes)?;
+        if self.content.size > MAX_ITEM_BYTES {
+            return Err(Lie::TooMany);
+        }
+        Ok(())
     }
 
     fn done(self) -> Result<Self::Done, Lie> {
@@ -455,6 +482,57 @@ mod tests {
         let many = |count| folders((1..=count).map(|id| folder(id, None))).err();
         assert_eq!(many(100_100), None);
         assert_eq!(many(100_101), Some(Lie::TooMany));
+    }
+
+    #[test]
+    fn what_is_left_out_has_limits() {
+        type Change = fn(&mut LeftOut) -> &mut u64;
+        let fields: [Change; 6] = [
+            |own| &mut own.calendar,
+            |own| &mut own.contacts,
+            |own| &mut own.tasks,
+            |own| &mut own.notes,
+            |own| &mut own.journal,
+            |own| &mut own.other,
+        ];
+        for (at, field) in fields.into_iter().enumerate() {
+            let told = |count| {
+                let mut left_out = LeftOut::default();
+                *field(&mut left_out) = count;
+                let mut survey = folders([folder(3, None)])?;
+                survey.answer(Answer::Contents {
+                    left_out,
+                    is_damaged: false,
+                    is_complete: true,
+                })
+            };
+            assert_eq!(told(MAX_LEFT_OUT), Ok(()), "{at}");
+            for count in [MAX_LEFT_OUT + 1, u64::MAX] {
+                assert_eq!(told(count), Err(Lie::TooMany), "{at} {count}");
+            }
+        }
+        // All of them together are still a number.
+        assert!(MAX_LEFT_OUT.checked_mul(1000).is_some());
+    }
+
+    /// An appointment goes into the memory, and a message to the disk.
+    #[test]
+    fn a_thing_has_a_size() {
+        let most = usize::try_from(MAX_ITEM_BYTES).unwrap();
+        let mut thing = Thing::default();
+        assert_eq!(thing.content(most - 1), Ok(()));
+        assert_eq!(thing.content(1), Ok(()));
+        let end = Answer::ItemWritten {
+            kind: ItemKind::Calendar,
+            size: MAX_ITEM_BYTES,
+        };
+        assert_eq!(thing.answer(end), Ok(()));
+        assert!(matches!(thing.done(), Ok(Ok((ItemKind::Calendar, _)))));
+        let mut thing = Thing::default();
+        assert_eq!(thing.content(most), Ok(()));
+        assert_eq!(thing.content(1), Err(Lie::TooMany));
+        let mut message = Content::default();
+        assert_eq!(message.content(most + 1), Ok(()));
     }
 
     #[test]

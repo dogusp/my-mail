@@ -299,6 +299,10 @@ pub struct Settings {
     pub spelling_languages: Option<SpellingLanguages>,
     /// By what contacts are sorted.
     pub contact_sort: ContactSort,
+    /// Whether every mail that is written here is signed, where its account has a key.
+    pub sign_mail: bool,
+    /// Whether encrypting is offered when everybody a mail goes to can read it.
+    pub offer_encryption: bool,
     /// Those of the calendar.
     pub calendar: CalendarSettings,
 }
@@ -332,6 +336,8 @@ impl Default for Settings {
             spelling: true,
             spelling_languages: None,
             contact_sort: ContactSort::default(),
+            sign_mail: false,
+            offer_encryption: true,
             calendar: CalendarSettings::default(),
         }
     }
@@ -393,6 +399,10 @@ pub enum SettingChange {
     SpellingLanguages(Option<SpellingLanguages>),
     /// [`Settings::contact_sort`].
     ContactSort(ContactSort),
+    /// [`Settings::sign_mail`].
+    SignMail(bool),
+    /// [`Settings::offer_encryption`].
+    OfferEncryption(bool),
     /// One of [`Settings::calendar`].
     Calendar(CalendarChange),
 }
@@ -423,6 +433,8 @@ const MESSAGE_WINDOW: &str = "message_window";
 const SPELLING: &str = "spelling";
 const SPELLING_LANGUAGES: &str = "spelling_languages";
 const CONTACT_SORT: &str = "contact_sort";
+const SIGN_MAIL: &str = "sign_mail";
+const OFFER_ENCRYPTION: &str = "offer_encryption";
 const CALENDAR: &str = "calendar";
 
 impl Settings {
@@ -522,6 +534,8 @@ impl Settings {
             contact_sort: word(CONTACT_SORT)
                 .and_then(ContactSort::from_word)
                 .unwrap_or(default.contact_sort),
+            sign_mail: switch(SIGN_MAIL, default.sign_mail),
+            offer_encryption: switch(OFFER_ENCRYPTION, default.offer_encryption),
             calendar: CalendarSettings::read(file.get(CALENDAR)),
         }
     }
@@ -577,6 +591,8 @@ impl Settings {
             (UNDO_SEND, self.undo_send.duration().as_secs().into()),
             (SPELLING, self.spelling.into()),
             (CONTACT_SORT, self.contact_sort.as_str().into()),
+            (SIGN_MAIL, self.sign_mail.into()),
+            (OFFER_ENCRYPTION, self.offer_encryption.into()),
         ] {
             file.insert(name.to_owned(), value);
         }
@@ -625,6 +641,8 @@ impl Settings {
             SettingChange::Spelling(on) => self.spelling = on,
             SettingChange::SpellingLanguages(languages) => self.spelling_languages = languages,
             SettingChange::ContactSort(sort) => self.contact_sort = sort,
+            SettingChange::SignMail(on) => self.sign_mail = on,
+            SettingChange::OfferEncryption(on) => self.offer_encryption = on,
             SettingChange::Calendar(change) => self.calendar = self.calendar.after(change),
         }
         self
@@ -662,7 +680,8 @@ mod tests {
             "theme": "blue", "accent": "#fff", "text_size": 95, "motion": true,
             "desktop_title_bar": "yes", "mark_read": 3, "after_removing": "", "keep_offline": 12,
             "body_zoom": 49, "undo_send_seconds": 7, "message_window": { "width": 0, "height": 700 },
-            "spelling": "yes", "spelling_languages": ["../etc", 3], "contact_sort": "company", "calendar": 7
+            "spelling": "yes", "spelling_languages": ["../etc", 3], "contact_sort": "company", "sign_mail": "always",
+            "offer_encryption": 0, "calendar": 7
         }));
         let expected = Settings {
             list_pane_width: Some(400),
@@ -717,6 +736,8 @@ mod tests {
             SettingChange::Spelling(false),
             SettingChange::SpellingLanguages(SpellingLanguages::new(["tr_TR", "en_US"])),
             SettingChange::ContactSort(ContactSort::LastName),
+            SettingChange::SignMail(true),
+            SettingChange::OfferEncryption(false),
             SettingChange::Calendar(CalendarChange::Online(false)),
         ] {
             let after = settings.after(change);
@@ -754,6 +775,8 @@ mod tests {
             spelling: false,
             spelling_languages: SpellingLanguages::new(["tr_TR", "en_US"]),
             contact_sort: ContactSort::LastName,
+            sign_mail: true,
+            offer_encryption: false,
             calendar: CalendarSettings::default().after(CalendarChange::Online(false)),
         };
         assert_eq!(settings, expected);
@@ -838,7 +861,7 @@ mod tests {
             .prop_map(SpellingLanguages::new);
         (
             widths,
-            any::<[bool; 11]>(),
+            any::<[bool; 13]>(),
             content,
             BODY_ZOOMS,
             look,
@@ -877,6 +900,8 @@ mod tests {
                     spelling: on[7],
                     spelling_languages: languages,
                     contact_sort: mail.4,
+                    sign_mail: on[11],
+                    offer_encryption: on[12],
                     calendar: mail.5,
                 },
             )

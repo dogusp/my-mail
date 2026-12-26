@@ -123,7 +123,7 @@ impl Store {
     }
 
     /// Forgets the meetings that ended more than a year ago, and those without an end or a proof that did not change for a year; how
-    /// many. For the start, and every now and then.
+    /// many. For the start, and once a day.
     ///
     /// # Errors
     ///

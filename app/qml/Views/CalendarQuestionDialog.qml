@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // A question of the calendar as a dialog (DESIGN §3.29): its title and words, what would go (`lines`), two ways to choose from
@@ -24,6 +23,7 @@ Dialog {
     // Another question stands here now.
     function begin() {
         rest.restart()
+        reason.said = question.actNote
     }
     function act() {
         if (!question.canAct || !settled)
@@ -49,7 +49,13 @@ Dialog {
     initialFocusItem: ({ act: actButton, message: messageField, cards: cardList })[question.focused] ?? keepButton
 
     contentItem: FocusScope {
-        implicitHeight: middle.contentHeight + buttons.height + Theme.space18
+        id: frame
+
+        readonly property real footHeight: buttons.height + (reason.visible ? reason.height + Theme.space8 : 0)
+
+        implicitHeight: middle.contentHeight + footHeight + Theme.space18
+        // From the buttons too, which stand under what scrolls.
+        Keys.onPressed: (event) => event.accepted = middle.scrollWith(event)
 
         Shortcut {
             sequences: ["Ctrl+Return", "Ctrl+Enter"]
@@ -63,31 +69,17 @@ Dialog {
             interval: Theme.questionRest
         }
 
-        Flickable {
+        ScrollPage {
             id: middle
 
             objectName: "questionMiddle"
             width: parent.width
-            height: Math.max(0, parent.height - buttons.height - Theme.space18)
-            contentWidth: width
-            contentHeight: column.height
-            boundsBehavior: Flickable.StopAtBounds
-            interactive: contentHeight > height
-            clip: interactive
-
+            height: Math.max(0, parent.height - frame.footHeight - Theme.space18)
             // What the keyboard comes to is brought into sight: a day or a button of a line can stand below.
-            readonly property Item focused: Window.activeFocusItem
-            onFocusedChanged: {
-                let one = focused
-                while (one && one !== column)
-                    one = one.parent
-                if (!one || !interactive)
-                    return
-                const top = focused.mapToItem(column, 0, 0).y
-                contentY = Math.max(0, Math.min(top, Math.max(contentY, top + focused.height - height)))
-            }
-
-            T.ScrollBar.vertical: ScrollBar {}
+            followed: column
+            barLasts: true
+            contentHeight: column.height
+            clip: interactive
 
             Column {
                 id: column
@@ -128,15 +120,15 @@ Dialog {
                     width: parent.width
 
                     Repeater {
-                        model: dialog.question.lines
+                        // The lines stay when what they say changes, and the keyboard with them.
+                        model: dialog.question.lines.length
 
                         CalendarLoss {
                             required property int index
-                            required property var modelData
 
                             objectName: "questionLine" + index
                             width: column.width
-                            loss: modelData
+                            loss: dialog.question.lines[index] ?? ({ icon: "", title: "" })
                             onOpened: (day) => dialog.question.openDay(index, day)
                             onActed: dialog.question.actLine(index)
                         }
@@ -192,6 +184,29 @@ Dialog {
             }
         }
 
+        // Why the main button is off, in words: nothing to point at, and no keyboard reaches a button that is off. Its room stays while the
+        // question does, or the dialog would move under the pointer that chooses.
+        Label {
+            id: reason
+
+            readonly property string note: dialog.question.actNote
+            property string said: note
+            onNoteChanged: if (note.length > 0) said = note
+
+            objectName: "questionWhyNot"
+            anchors.right: parent.right
+            anchors.bottom: buttons.top
+            anchors.bottomMargin: Theme.space8
+            visible: said.length > 0 && dialog.question.cards.length > 0
+            opacity: dialog.question.canAct ? 0 : 1
+            width: Math.min(implicitWidth, parent.width)
+            textStyle: Label.Note
+            tone: Label.Muted
+            text: said
+            wrapMode: Text.Wrap
+            Accessible.ignored: dialog.question.canAct
+        }
+
         Flow {
             id: buttons
 
@@ -215,11 +230,6 @@ Dialog {
                 text: dialog.question.actText
                 onClicked: dialog.act()
                 Accessible.description: dialog.question.actNote
-
-                ToolTip {
-                    visible: !actButton.enabled && noteHover.hovered && text.length > 0
-                    text: dialog.question.actNote
-                }
             }
             Button {
                 id: otherButton
@@ -238,14 +248,6 @@ Dialog {
                 text: dialog.question.backText
                 onClicked: dialog.close()
             }
-        }
-        // A button that is off sees no pointer itself.
-        HoverHandler {
-            id: noteHover
-
-            enabled: !actButton.enabled
-            target: null
-            parent: buttons
         }
     }
 }

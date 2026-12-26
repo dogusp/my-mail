@@ -16,7 +16,7 @@ use super::import_view::{
     Button, Effect, Face as FilesFace, Note, Row, Standing, act, button, index, link, part,
     primary, server,
 };
-use super::mail_data::MailData;
+use super::mail_data::{MailData, SERVER};
 use super::reading_text::{file_reason, size};
 use super::reading_view::Notice;
 use super::replies_view::End;
@@ -834,7 +834,7 @@ fn as_face(step: &ExportAs, ticks: &[ExportShelfTick]) -> Face {
             step.place.as_deref().map(last_name).unwrap_or_default(),
             size(*free)
         )),
-        Some(ExportTrouble::Place(problem)) => Some(file_reason(problem).to_owned()),
+        Some(ExportTrouble::Place(problem)) => Some(file_reason(problem, SERVER)),
         // The field is empty, and "Choose…" beside it.
         Some(ExportTrouble::NoPlace) | None => None,
         Some(_) => Some(String::new()),

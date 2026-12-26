@@ -268,6 +268,34 @@ fn our_own_key_says_what_it_needs() {
     let said = of(&signed, &around()).bar;
     assert!(said.text.starts_with("To sign, "));
     assert_eq!(acts(&said)[1], ("readable", "Send without signing"));
+    let not_here = WritingProtection {
+        wanted: MailProtection::Signed,
+        ..shown(ProtectionBar::NotHere)
+    };
+    let said = of(&not_here, &around()).bar;
+    assert_eq!(
+        said.text,
+        "Encryption doesn't work on this computer, so this can't be signed."
+    );
+    assert_eq!(acts(&said)[1], ("readable", "Send without signing"));
+    let silent = bar(ProtectionBar::KeysSilent);
+    assert!(silent.text.ends_with("so this can't be signed."));
+    assert_eq!(
+        acts(&silent),
+        [("again", "Try again"), ("readable", "Send without signing")]
+    );
+}
+
+#[test]
+fn a_mail_that_is_signed_by_itself_says_so() {
+    let signs = WritingProtection {
+        signs: true,
+        wanted: MailProtection::Signed,
+        ..shown(ProtectionBar::Nothing)
+    };
+    let face = of(&signs, &around());
+    assert_eq!((face.mode, face.signs), ("signed", true));
+    assert!(!of(&shown(ProtectionBar::Nothing), &around()).signs);
 }
 
 #[test]
@@ -416,6 +444,23 @@ fn chips_are_marked_only_when_it_is_to_be_encrypted() {
     // Whom the core doesn't know yet, and what is no address.
     assert_eq!(mark(&shown, &lena()), Mark::None);
     assert_eq!(Mark::of(&shown, None), Mark::None);
+    // A group is as good as the one who can't.
+    assert_eq!(Mark::of_all(&shown, &[priya()]), Mark::CanRead);
+    assert_eq!(Mark::of_all(&shown, &[priya(), lena()]), Mark::None);
+    assert_eq!(
+        Mark::of_all(&shown, &[lena(), paul(), priya()]),
+        Mark::CanNot
+    );
+    assert_eq!(Mark::of_all(&shown, &[]), Mark::None);
+    assert_eq!(
+        Mark::CanNot.spoken_of_all(),
+        ", somebody has no key and can't read this encrypted"
+    );
+    assert_eq!(
+        Mark::CanRead.spoken_of_all(),
+        ", everybody can read this encrypted"
+    );
+    assert_eq!(Mark::None.spoken_of_all(), "");
     shown.wanted = MailProtection::None;
     assert_eq!(mark(&shown, &paul()), Mark::None);
 }

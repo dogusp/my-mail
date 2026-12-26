@@ -117,10 +117,13 @@ pub(crate) fn signs(row: &Row) -> String {
         ("lock", row.is_private),
         ("retry", row.repeats),
         ("pencil", row.meaning == Meaning::Draft),
-        ("offline", row.saving == Saving::Waiting),
+        (
+            "offline",
+            matches!(row.saving, Saving::Waiting | Saving::Moving),
+        ),
         // What the user has to answer first isn't saved either.
         ("error", matches!(row.saving, Saving::Failed | Saving::Asks)),
-        ("warning", row.is_untold),
+        ("warning", row.is_untold || row.saving == Saving::NotMoved),
     ];
     let shown: Vec<&str> = signs
         .into_iter()
@@ -312,6 +315,8 @@ impl Words<'_> {
             Saving::Saved => "",
             Saving::Waiting => "Waiting to be saved.",
             Saving::Asks | Saving::Failed => "Not saved.",
+            Saving::Moving => "Still being moved.",
+            Saving::NotMoved => "Wasn't moved.",
         };
         let meaning = match row.meaning {
             Meaning::Busy => "",

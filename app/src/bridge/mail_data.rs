@@ -231,19 +231,24 @@ impl MailData {
         }
     }
 
-    /// For the words of mail that leaves from it: `None` for an account whose mail goes over an API.
+    /// For the words of mail that leaves from it: `None` for an account at Microsoft, whose words are the usual ones.
     pub(crate) fn at_server(&self, id: AccountId) -> Option<AtServer> {
         let account = self
             .account(id)
-            .filter(|account| account.server.is_some())?;
-        let place = account
-            .provider()
-            .map_or("the mail server", |one| one.name());
+            .filter(|account| !account.kind.is_microsoft())?;
+        // Google's own interface names no server.
+        let is_google = account.server.is_none() || account.provider() == Some(Provider::Google);
+        let place = match account.provider() {
+            _ if is_google => Provider::Google.name(),
+            Some(provider) => provider.name(),
+            None => "the mail server",
+        };
         Some(AtServer {
             place: place.to_owned(),
             needs: self.needs_words(id),
             // Only Gmail promises it; every other server is asked no more than whether the mail is there.
-            keeps_copy: account.provider() == Some(Provider::Google),
+            keeps_copy: is_google,
+            has_password: account.server.is_some(),
         })
     }
 
@@ -295,6 +300,38 @@ impl MailData {
             .collect()
     }
 
+    /// Who didn't answer, at the start of a sentence: "Microsoft", "iCloud", "mail.example.org", or "The server". Where nobody knows
+    /// which account it was about, it is the one that all of them share.
+    pub(crate) fn server_name(&self, account: Option<AccountId>) -> &str {
+        let id = match (account, self.accounts()) {
+            (Some(id), _) => id,
+            (None, [one]) => one.id,
+            (None, all) => {
+                let all: Vec<_> = all.iter().map(|one| one.id).collect();
+                return self.company(&all);
+            }
+        };
+        let Some(account) = self.account(id) else {
+            return SERVER;
+        };
+        self.whose_servers(&[id])
+            .or_else(|| account.provider().map(my_mail_core::Provider::name))
+            .or(account.server.as_deref())
+            .unwrap_or(SERVER)
+    }
+
+    /// The same for their calendars and contacts, which can be at another server than the mail: only a company is named.
+    pub(crate) fn company(&self, accounts: &[AccountId]) -> &'static str {
+        self.whose_servers(accounts).unwrap_or(SERVER)
+    }
+
+    /// Whether what is put on messages there are Outlook's categories, neither labels nor the keywords of a mail server.
+    pub(crate) fn has_outlook_categories(&self, id: AccountId) -> bool {
+        let told = self.categories.get(&id);
+        told.is_none_or(|told| told.tags == Tags::Categories)
+            && self.account(id).is_some_and(|one| one.kind.is_microsoft())
+    }
+
     /// Whose servers the mail of these accounts is at, when all of it is at one company's that has a name in the interface.
     pub(crate) fn whose_servers(&self, accounts: &[AccountId]) -> Option<&'static str> {
         let is_google =
@@ -337,6 +374,18 @@ pub(crate) fn provider(kind: AccountKind) -> &'static str {
     }
 }
 
+/// A server that has no name, at the start of a sentence.
+pub(crate) const SERVER: &str = "The server";
+
+/// The name of a server inside a sentence.
+pub(crate) fn inside(server: &str) -> &str {
+    if server == SERVER {
+        "the server"
+    } else {
+        server
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use my_mail_core::{AccountSync, FavouriteCounts, FolderName};
@@ -375,6 +424,62 @@ pub(crate) mod tests {
             own_registration: false,
             needs_sign_in: false,
         }
+    }
+
+    #[test]
+    fn whoever_did_not_answer_is_named() {
+        let work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
+        let home = account(AccountKind::Personal, "alex@example.org");
+        let gmail = account(AccountKind::Gmail, "alex.morgan@example.net");
+        let at = |host: &str| AccountSummary {
+            server: Some(host.to_owned()),
+            ..account(AccountKind::MailServer, "club@example.org")
+        };
+        let (icloud, club) = (at("imap.mail.me.com"), at("mail.example.org"));
+        let nameless = account(AccountKind::MailServer, "old@example.org");
+        let data = |accounts: &[&AccountSummary]| {
+            let mut data = MailData::default();
+            let accounts = accounts.iter().map(|one| (*one).clone()).collect();
+            data.apply(&Event::Accounts(accounts));
+            data
+        };
+        let all = data(&[&work, &home, &gmail, &icloud, &club, &nameless]);
+        for (one, name, calendar) in [
+            (&work, "Microsoft", "Microsoft"),
+            (&home, "Microsoft", "Microsoft"),
+            (&gmail, "Google", "Google"),
+            (&icloud, "iCloud", "The server"),
+            (&club, "mail.example.org", "The server"),
+            (&nameless, "The server", "The server"),
+        ] {
+            assert_eq!(all.server_name(Some(one.id)), name);
+            assert_eq!(all.company(&[one.id]), calendar);
+        }
+        // An account that left, and one that nobody knows.
+        assert_eq!(all.server_name(Some(AccountId::random())), "The server");
+        assert_eq!(all.server_name(None), "The server");
+        assert_eq!(data(&[&work, &home]).server_name(None), "Microsoft");
+        assert_eq!(data(&[&club]).server_name(None), "mail.example.org");
+        assert_eq!(MailData::default().server_name(None), "The server");
+        assert_eq!(inside("The server"), "the server");
+        assert_eq!(inside("Google"), "Google");
+    }
+
+    #[test]
+    fn only_microsoft_has_outlooks_categories() {
+        let work = account(AccountKind::WorkOrSchool, "alex.morgan@example.com");
+        let club = account(AccountKind::MailServer, "club@example.org");
+        let mut data = MailData::default();
+        data.apply(&Event::Accounts(vec![work.clone(), club.clone()]));
+        assert!(data.has_outlook_categories(work.id));
+        assert!(!data.has_outlook_categories(club.id));
+        let told = AccountCategories {
+            account: club.id,
+            tags: Tags::Keywords,
+            categories: Vec::new(),
+        };
+        data.apply(&Event::Mail(MailEvent::Did(ActionEvent::Categories(told))));
+        assert!(!data.has_outlook_categories(club.id));
     }
 
     pub(crate) fn folder_id(id: i64) -> FolderId {

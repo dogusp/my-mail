@@ -805,6 +805,119 @@ async fn a_move_that_goes_on_begins_its_next_stage_untried() {
     assert_eq!(asked.kept.unwrap().as_str(), "second");
 }
 
+/// The event is in both calendars: tried again, it is the very same move, as far as it came.
+#[tokio::test]
+async fn a_move_that_left_both_goes_on_as_the_same_one() {
+    let (mut world, name) = one_event(Kind::Apart, "lunch", 10, None).await;
+    let event = shown(&world, "lunch").await.event;
+    let call = to_other(&mut world, &name);
+    world.add(call, Some(event), None).await;
+    let waiting = only(&world).await.id;
+    let first = ask(&world, waiting).await;
+    let next = MoveOutcome::GoesOn(Kept::new("second".to_owned()));
+    end(&world, waiting, ItemOutcome::Move(next)).await;
+    ask(&world, waiting).await;
+    let both = ItemOutcome::Move(MoveOutcome::BothStay(Vec::new()));
+    assert_eq!(end(&world, waiting, both).await, ItemEnd::Failed);
+    world.restart().await;
+    let stopped = only(&world).await;
+    assert_eq!(stopped.state, ItemState::Failed);
+    assert_eq!(stopped.problem.as_deref(), Some(BOTH_STAY));
+    world.store.retry_item_change(waiting).await.unwrap();
+    let again = ask(&world, waiting).await;
+    assert_eq!(again.call, first.call);
+    assert_eq!(again.kept.unwrap().as_str(), "second");
+    assert!(again.last_at.is_some());
+}
+
+/// Which days stopped a move is known after a restart, and what is done with the event since goes on once the user let the move go.
+#[tokio::test]
+async fn a_move_that_stopped_names_the_days_and_holds_nobody_off() {
+    let (mut world, name) = one_event(Kind::Apart, "daily", 10, Some((1, 5))).await;
+    let event = shown(&world, "daily").await.event;
+    let mut apart = change(&name, "exam");
+    if let EventWork::Change { seen, .. } = &mut apart {
+        seen.occurrence = Some(key(10 + 24));
+    }
+    act(&mut world, 0, event, apart).await;
+    let exam = only(&world).await.id;
+    ask(&world, exam).await;
+    let kind = EventKind::Occurrence {
+        series: id(&name),
+        key: key(10 + 24),
+        differs: true,
+    };
+    let part = id(&format!("{name}@{}", 10 + 24));
+    let done = EventOutcome::Done(EventSaved {
+        news: vec![EventNews::Event(Box::new(StoredEvent {
+            event: record(&part, "exam", 10 + 24, kind),
+            kept: Some(Kept::new("k".to_owned())),
+            kept_with: None,
+        }))],
+        told: Told::Nobody,
+        is_as_wished: true,
+    });
+    end(&world, exam, ItemOutcome::Event(done)).await;
+    world.count().await;
+    let exam = shown(&world, "exam").await.event;
+
+    let call = to_other(&mut world, &name);
+    world.add(call, Some(event), None).await;
+    let waiting = only(&world).await;
+    assert_eq!(waiting.begun_at, None);
+    assert_eq!(waiting.moves, [event, exam]);
+    ask(&world, waiting.id).await;
+    let begun_at = only(&world).await.begun_at;
+    assert_eq!(begun_at, Some(Timestamp::from_unix_millis(world.now + 100)));
+    // The server is away for hours. Trying again doesn't begin it anew.
+    for hours in 1..4 {
+        let at = Timestamp::from_unix_millis(world.now + 100 + hours * 3_600_000);
+        let away = Some("Server".to_owned());
+        let again = world.store.item_change_again(waiting.id, at, away, false);
+        assert_eq!(again.await.unwrap(), Some(ItemState::Ready));
+        let asked = world.store.ask_item_change(waiting.id, at).await.unwrap();
+        assert!(asked.unwrap().last_at.is_some());
+        assert_eq!(only(&world).await.begun_at, begun_at);
+    }
+    let off = vec![key(10 + 48), key(10 + 72)];
+    let stops = ItemOutcome::Move(MoveOutcome::WouldComeBack(off.clone()));
+    assert_eq!(end(&world, waiting.id, stops).await, ItemEnd::Question);
+    world.restart().await;
+    let stopped = only(&world).await;
+    let problem = stopped.problem.as_deref().unwrap();
+    assert_eq!(would_come_back(problem), Some(off));
+    assert_eq!(stopped.begun_at, begun_at);
+    // What the user knows of it going on for long outlives a restart, and doesn't become less.
+    assert_eq!(only(&world).await.late_told, None);
+    for (told, then) in [
+        (LateTold::Said, LateTold::Said),
+        (LateTold::Known, LateTold::Known),
+        (LateTold::Said, LateTold::Known),
+    ] {
+        world.store.note_late(waiting.id, told).await.unwrap();
+        world.restart().await;
+        assert_eq!(only(&world).await.late_told, Some(then));
+    }
+    // It is where it was, and can be changed there.
+    act(&mut world, 0, event, change(&name, "weekly")).await;
+    let due = world.store.items_to_ask(moment(100)).await.unwrap();
+    assert_eq!(due, []);
+    assert!(world.store.let_item_change_go(waiting.id).await.unwrap());
+    let due = world.store.items_to_ask(moment(100)).await.unwrap();
+    assert_eq!(due.len(), 1);
+}
+
+#[test]
+fn the_days_that_would_come_back_are_read_as_they_were_written() {
+    let day = my_mail_model::OccurrenceKey::Day(Day::from_epoch_days(20_830).unwrap());
+    let word = format!("would_come_back {day}");
+    assert_eq!(would_come_back(&word), Some(vec![day]));
+    assert_eq!(would_come_back(&format!("{word} what")), Some(vec![day]));
+    assert_eq!(would_come_back("would_come_back"), Some(Vec::new()));
+    assert_eq!(would_come_back("would_come_back_later"), None);
+    assert_eq!(would_come_back("changed_elsewhere"), None);
+}
+
 #[tokio::test]
 async fn what_is_still_to_be_done_after_a_change_is_stored_with_its_outcome() {
     let (mut world, name) = one_event(Kind::Files, "lunch", 10, None).await;

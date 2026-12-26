@@ -1841,8 +1841,15 @@ async fn two_computers_change_one_series() {
 
 /// Ben was invited to the later part, and the old series can't be ended: he gets one cancellation, and no second invitation by another try.
 #[tokio::test]
-async fn a_cut_that_was_taken_back_is_not_tried_again() {
-    let mut bench = Bench::ready(World::microsoft().await).await;
+async fn a_cut_that_was_taken_back_is_tried_again_by_the_user_alone() {
+    for world in [World::microsoft().await, World::google().await] {
+        taken_back_and_tried_again(world).await;
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one scene after the other")]
+async fn taken_back_and_tried_again(world: World) {
+    let mut bench = Bench::ready(world).await;
     let telling = |call: ItemCall| {
         let ItemCall::Event(call) = call else {
             unreachable!("it is about an event")
@@ -1876,10 +1883,18 @@ async fn a_cut_that_was_taken_back_is_not_tried_again() {
     let my_mail_model::CutStart::Cut(plan) = plan.await.unwrap() else {
         panic!("nothing to cut")
     };
-    let old = format!("/events/{}", open.event.id.as_str());
-    let trouble = graph::Trouble::Refused(403, "ErrorAccessDenied");
-    let graph = bench.world.graph();
-    graph.mailbox().write_fails(&old, 99, trouble);
+    match &bench.world.fake {
+        Fake::Microsoft(fake) => {
+            let old = format!("/events/{}", open.event.id.as_str());
+            let trouble = graph::Trouble::Refused(403, "ErrorAccessDenied");
+            fake.mailbox().write_fails(&old, 99, trouble);
+        }
+        Fake::Google(fake) => {
+            let fault = my_mail_google::fake::Fault::status(403, "forbidden");
+            fake.fail("PATCH", 99, fault);
+        }
+        Fake::Dav(_) => unreachable!(),
+    }
     let work = EventWork::Cut {
         seen: EventSeen {
             id: open.event.id,
@@ -1901,11 +1916,49 @@ async fn a_cut_that_was_taken_back_is_not_tried_again() {
     );
     tokio::time::sleep(bench.config.changes_every * 3).await;
     assert_eq!(bench.world.count(), 1);
-    let mut mailbox = bench.world.graph().mailbox();
-    let mails = mailbox.calendar().mails.iter();
-    let later = mails.filter(|mail| mail.subject == "Later");
-    let kinds: Vec<&str> = later.map(|mail| mail.kind.as_str()).collect();
-    assert_eq!(kinds, ["invitation", "cancellation"]);
+    // What Ben got of the later part, in order. Google's fake keeps no mails.
+    let mails = |bench: &Bench| -> Vec<String> {
+        let Fake::Microsoft(fake) = &bench.world.fake else {
+            return Vec::new();
+        };
+        let mut mailbox = fake.mailbox();
+        let mails = mailbox.calendar().mails.iter();
+        let later = mails.filter(|mail| mail.subject == "Later");
+        later.map(|mail| mail.kind.clone()).collect()
+    };
+    let is_microsoft = bench.world.is_microsoft();
+    let expected = |kinds: &[&str]| -> Vec<String> {
+        let kinds = kinds.iter().filter(|_| is_microsoft);
+        kinds.map(|kind| (*kind).to_owned()).collect()
+    };
+    assert_eq!(mails(&bench), expected(&["invitation", "cancellation"]));
+
+    // The server lets it by now, and the user presses "Try again": it is made under another key, and once.
+    match &bench.world.fake {
+        Fake::Microsoft(fake) => fake.mailbox().heal(),
+        Fake::Google(fake) => fake.mend(),
+        Fake::Dav(_) => unreachable!(),
+    }
+    let made_under = |call: &ItemCall| match call {
+        ItemCall::Event(EventCall {
+            work: EventWork::Cut { key, .. },
+            ..
+        }) => *key,
+        other => panic!("{other:?}"),
+    };
+    let before = made_under(&waiting[0].call);
+    let id = waiting[0].id;
+    bench.store().retry_item_change(id).await.unwrap();
+    let again = bench.waiting().await;
+    if let Some(again) = again.first() {
+        assert_ne!(made_under(&again.call), before);
+    }
+    bench.engine().changed();
+    bench.ends(ItemEnd::Over).await;
+    assert_eq!(bench.waiting().await, []);
+    assert_eq!(bench.world.count(), 2);
+    let kinds = ["invitation", "cancellation", "invitation"];
+    assert_eq!(mails(&bench), expected(&kinds));
 }
 
 /// Between the plan and its turn the user's own change of a later occurrence goes out, which a cut loses at Microsoft: that is

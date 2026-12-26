@@ -11,6 +11,16 @@ FocusScope {
 
     readonly property int box: actions.everything ? CheckMark.On : actions.count > 0 ? CheckMark.Some : CheckMark.Off
 
+    // "Select all 214" goes once all are: the box says that they are.
+    KeyboardKeeper {
+        place: bar
+        nearby: false
+        onLeft: (reason) => {
+            if (bar.visible)
+                all.forceActiveFocus(reason)
+        }
+    }
+
     implicitHeight: Theme.controlSm + Theme.space10
 
     // At large text in a narrow list not everything fits: how many there are comes first, and the

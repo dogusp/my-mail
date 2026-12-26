@@ -10,7 +10,7 @@
 //!   so a run that comes later knows which one is next.
 //! - **Events and contacts hold up neither each other nor the mail.**
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,7 +52,7 @@ const QUIET: i64 = 60_000;
 /// After so many of those the server does not do its part, whatever it says.
 const MOST_QUIET: u32 = 4;
 
-/// The most letters of a title in the list of what is missing.
+/// The most letters of a title or a name in the list of what is missing.
 const TITLE: usize = 200;
 
 /// What the name of a calendar or a group can be.
@@ -120,6 +120,8 @@ impl About {
             FileText::new(title)
         });
         let title = title.filter(|title| !title.as_str().is_empty());
+        // A stranger's word can be as long as the file.
+        let name = name.map(|name| name.chars().take(TITLE).collect());
         losses::of_thing(&self.thing, (title, self.date), kind, count, name)
     }
 }
@@ -215,17 +217,14 @@ fn recipe(
     }
     let more = more.into_iter();
     lost.extend(more.map(|Loss { what, name }| (what.into(), 1, name)));
-    let mut missing: Vec<LossToAdd> = Vec::new();
-    for (kind, count, name) in lost {
-        let own = about.loss(kind, count, name);
-        // The reader and the way into the account can say the same.
-        if !missing.contains(&own) {
-            missing.push(own);
-        }
-    }
+    // The reader and the way into the account can say the same.
+    let mut said = HashSet::new();
+    lost.retain(|own| said.insert(own.clone()));
+    let lost = lost.into_iter();
+    let lost = lost.map(|(kind, count, name)| about.loss(kind, count, name));
     Ok(Recipe {
         acts,
-        lost: missing,
+        lost: lost.collect(),
     })
 }
 
@@ -774,15 +773,24 @@ impl<W: Way, F: Files> Run<W, F> {
         }
         self.take_out_all(&targets).await?;
         for target in self.job.store.import_targets(self.id).await? {
-            if target.state == TargetState::There
-                && let Some(change) = self.deletion_of(&target).await?
-            {
-                let store = self.job.store.clone();
-                let sent = store.remove_import_target(self.id, target.kind, change);
-                if sent.await? {
-                    self.job.homes.changed(self.job.account, target.kind);
-                }
+            if target.state != TargetState::There {
+                continue;
             }
+            let store = self.job.store.clone();
+            let is_in_use = match self.way_out(&target).await? {
+                WayOut::Deletion(change) => {
+                    let sent = store.remove_import_target(self.id, target.kind, *change);
+                    if sent.await? {
+                        self.job.homes.changed(self.job.account, target.kind);
+                    }
+                    continue;
+                }
+                WayOut::Nothing => continue,
+                WayOut::InUse => true,
+                WayOut::Gone => false,
+            };
+            let noted = store.note_import_target(self.id, target.kind, is_in_use);
+            noted.await?;
         }
         self.wait_for_all().await?;
         self.has_new_things = true;
@@ -865,44 +873,65 @@ impl<W: Way, F: Files> Run<W, F> {
         Some(self.change(call, Some(kept)))
     }
 
-    /// How the calendar or the group goes again; `None` when something is in it, or it goes by itself.
-    async fn deletion_of(&mut self, target: &ImportTarget) -> Result<Option<NewItemChange>, Stop> {
+    /// How the calendar or the group goes again. The server only knows what arrived there: what the user has on its way is for the store to
+    /// see, in the step that stores this ([`Store::remove_import_target`]).
+    ///
+    /// [`Store::remove_import_target`]: my_mail_store::Store::remove_import_target
+    async fn way_out(&mut self, target: &ImportTarget) -> Result<WayOut, Stop> {
         let id: Option<RemoteId> = target.remote_id.as_deref().and_then(|id| id.parse().ok());
         let Some(id) = id.filter(|_| !target.is_only_named) else {
-            return Ok(None);
+            return Ok(WayOut::Nothing);
         };
         let (account, at) = (self.job.account, self.now());
         if target.kind == ImportKind::Contacts {
             let (key, store) = (GroupKey::Item(id), &self.job.store);
             for group in store.contact_groups().await? {
-                if group.account != account || group.people > 0 {
+                if group.account != account {
                     continue;
                 }
                 let open = store.open_contact_group(group.id).await?;
-                let is_it = open.is_some_and(|open| open.key == key && open.members.is_empty());
-                if let Some(place) = target.place.clone().filter(|_| is_it) {
-                    let work = ContactWork::DeleteGroup {
-                        group: key,
-                        members: Vec::new(),
-                    };
-                    let call = ItemCall::Contact(ContactCall { place, work, at });
-                    return Ok(Some(self.change(call, None)));
+                let Some(open) = open.filter(|open| open.key == key) else {
+                    continue;
+                };
+                if group.people > 0 || !open.members.is_empty() {
+                    return Ok(WayOut::InUse);
                 }
+                let Some(place) = target.place.clone() else {
+                    return Ok(WayOut::Nothing);
+                };
+                let work = ContactWork::DeleteGroup {
+                    group: key,
+                    members: Vec::new(),
+                };
+                let call = ItemCall::Contact(ContactCall { place, work, at });
+                return Ok(WayOut::Deletion(Box::new(self.change(call, None))));
             }
-            return Ok(None);
+            return Ok(WayOut::Gone);
         }
         let homes = Arc::clone(&self.job.homes);
         match homes.is_empty(account, &id).await {
             Ok(true) => {
                 let work = CalendarWork::Delete { calendar: id };
                 let call = ItemCall::Calendar(CalendarCall { work, at });
-                Ok(Some(self.change(call, None)))
+                Ok(WayOut::Deletion(Box::new(self.change(call, None))))
             }
-            Ok(false) => Ok(None),
-            Err(fault) if fault.kind == ErrorKind::NotFound => Ok(None),
+            Ok(false) => Ok(WayOut::InUse),
+            Err(fault) if fault.kind == ErrorKind::NotFound => Ok(WayOut::Gone),
             Err(fault) => Err(self.fault(fault)),
         }
     }
+}
+
+/// What becomes of the calendar or the group of an import when what came in is out again.
+enum WayOut {
+    /// This deletes it.
+    Deletion(Box<NewItemChange>),
+    /// Something is in it.
+    InUse,
+    /// Somebody deleted it already.
+    Gone,
+    /// It is a group that is only a name on its contacts, or nobody knows where it is.
+    Nothing,
 }
 
 impl Clone for Into {

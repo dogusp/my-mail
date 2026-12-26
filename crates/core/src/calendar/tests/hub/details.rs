@@ -261,3 +261,36 @@ async fn the_first_answer_is_for_the_whole_series_and_a_later_one_is_asked_about
     );
     bench.stop().await;
 }
+
+/// Whoever looks at an event on its way to another calendar sees it where it stands: in the new one.
+#[tokio::test]
+async fn an_event_on_its_way_is_said_to_be_in_its_new_calendar() {
+    let fake = dav().await;
+    fake.add_collection(Kind::Calendars, "home", "Home");
+    let mut bench = Bench::new(vec![at_dav(&fake).await]).await;
+    bench.show(View::Day, Goal::Today);
+    let view = bench.has(&["stand-up"]).await;
+    let (key, from) = (key(&view, "stand-up"), view.rows[0].calendar.unwrap());
+    let calendars = bench.store.calendars().await.unwrap();
+    let to = calendars.iter().find(|one| one.id != from).unwrap().id;
+    let is_in = |looked: &Looked, wanted| match looked {
+        Looked::At(now) => {
+            now.calendar == wanted && (now.calendar_name == "Home") == (wanted == to)
+        }
+        _ => false,
+    };
+    bench.looks_at(1, Some(key.clone()));
+    bench.looked(1, |looked| is_in(looked, from)).await;
+    let act = Act::Move { key, to };
+    bench.does(&act, Agreed::default()).await;
+    bench.looked(1, |looked| is_in(looked, to)).await;
+    bench.waits_out();
+    // It is there, and in no other.
+    bench
+        .looked(1, |looked| {
+            let saved = |now: &Details| now.saving == crate::calendar::Saving::Saved;
+            is_in(looked, to) && matches!(looked, Looked::At(now) if saved(now))
+        })
+        .await;
+    bench.stop().await;
+}

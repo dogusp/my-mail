@@ -18,7 +18,6 @@ FocusScope {
                                        .filter(part => part.length > 0).join(" ")
     // Send stopped before the words were here.
     property bool wanted: false
-    property bool held: false
 
     // `take`, `leave`, `remove`, or `show` who they are.
     signal acted(string act)
@@ -56,16 +55,10 @@ FocusScope {
         if (wanted)
             Qt.callLater(takeFocus)
     }
-    onActiveFocusChanged: if (visible) held = activeFocus
-    onVisibleChanged: {
-        if (visible)
-            return
-        if (panel.visible)
-            panel.close()
-        if (held) {
-            held = false
-            Qt.callLater(focusLeft)
-        }
+    onVisibleChanged: if (!visible && panel.visible) panel.close()
+    KeyboardKeeper {
+        place: bar
+        onLeft: bar.focusLeft()
     }
 
     objectName: "hiddenBar"

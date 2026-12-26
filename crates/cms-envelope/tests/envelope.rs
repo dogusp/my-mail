@@ -43,7 +43,7 @@ fn a_message_is_the_same_however_it_was_written() {
     let [whole, streamed] = FORMS.map(|form| enveloped(form, &entries));
     for bytes in [&whole, &streamed] {
         let envelope = Envelope::read(bytes).unwrap();
-        assert_eq!(envelope.content().collect::<Vec<_>>().concat(), CONTENT);
+        assert_eq!(envelope.content().joined(), CONTENT);
         // As often as one likes.
         assert_eq!(envelope.content().flatten().count(), CONTENT.len());
         assert_eq!(envelope.content_header().cipher, Cipher::Aes256Cbc);
@@ -53,6 +53,23 @@ fn a_message_is_the_same_however_it_was_written() {
     assert_eq!(header(&whole, &MARA), header(&streamed, &MARA));
     assert_eq!(key(&header(&whole, &MARA).unwrap().unwrap()), [2; 256]);
     assert_eq!(key(&header(&whole, &OSKAR).unwrap().unwrap()), [1; 256]);
+}
+
+/// Two bytes of mail for each empty piece: somebody could fill a message with millions of them.
+#[test]
+fn a_content_in_more_pieces_than_any_program_writes_is_refused() {
+    let with = |empty: usize| {
+        let pieces = [[4, 0].repeat(empty), der(4, &[CONTENT])].concat();
+        let content = open(0xa0, &[&pieces]);
+        let content = open(0x30, &[&der(6, &[DATA]), &cbc(), &content]);
+        let entries = der(0x31, &[&rsa(&MARA.by_number(), &[2; 256])]);
+        let inner = open(0x30, &[&[2, 1, 2], &entries, &content]);
+        open(0x30, &[&der(6, &[ENVELOPED]), &open(0xa0, &[&inner])])
+    };
+    let most = with(999_999);
+    assert_eq!(Envelope::read(&most).unwrap().content().joined(), CONTENT);
+    let more = with(1_000_000);
+    assert_eq!(Envelope::read(&more).map(|_| ()), Err(Refused::TooLarge));
 }
 
 #[test]
@@ -141,7 +158,7 @@ fn what_was_made_is_written_anew_for_its_readers_alone() {
         assert_eq!(Some(found), before.unwrap());
     }
     let read = Envelope::read(&good).unwrap();
-    assert_eq!(read.content().collect::<Vec<_>>().concat(), CONTENT);
+    assert_eq!(read.content().joined(), CONTENT);
     assert_eq!(with(&good, cbc_kind, 16).unwrap(), good);
 
     // However it was written, and whatever stood beside: nothing of that is left.

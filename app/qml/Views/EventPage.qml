@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // The whole of an event (DESIGN §3.28): in its own window with the people beside it, and beside the agenda (§3.15) with the people
@@ -142,83 +141,20 @@ FocusScope {
         }
     }
 
-    component Scroller: T.Control {
-        id: control
+    // Another event starts at its top.
+    Connections {
+        target: page.details
 
-        default property alias parts: column.data
-        required property string objectBase
-        property real beside: Theme.space28
-        property real above: Theme.space22
-        property color ground: Theme.none
-        readonly property alias view: flick
-
-        visible: page.shown
-        padding: 0
-        focusPolicy: flick.contentHeight > flick.height ? Qt.TabFocus : Qt.NoFocus
-
-        background: Rectangle {
-            color: control.ground
-        }
-        contentItem: Flickable {
-            id: flick
-
-            objectName: control.objectBase + "Flick"
-            contentWidth: width
-            contentHeight: column.height + 2 * control.above
-            boundsBehavior: Flickable.StopAtBounds
-            acceptedButtons: Qt.NoButton
-            clip: true
-
-            function scrollBy(distance: real) {
-                contentY = Math.max(0, Math.min(Math.max(0, contentHeight - height), contentY + distance))
-            }
-
-            T.ScrollBar.vertical: ScrollBar {}
-
-            Column {
-                id: column
-
-                x: control.beside
-                y: control.above
-                width: Math.max(0, flick.width - 2 * control.beside)
-                spacing: Theme.space14
-            }
-        }
-
-        Keys.onPressed: (event) => {
-            if (!activeFocus || event.modifiers !== Qt.NoModifier && event.modifiers !== Qt.KeypadModifier)
-                return
-            const most = flick.contentHeight
-            const step = {
-                [Qt.Key_Up]: -Theme.space40, [Qt.Key_Down]: Theme.space40, [Qt.Key_PageUp]: Theme.space40 - height,
-                [Qt.Key_PageDown]: height - Theme.space40, [Qt.Key_Space]: height - Theme.space40,
-                [Qt.Key_Home]: -most, [Qt.Key_End]: most
-            }[event.key]
-            if (step === undefined)
-                return
-            flick.scrollBy(step)
-            event.accepted = true
-        }
-
-        FocusRing {
-            shown: control.visualFocus
-            inside: true
-            targetRadius: 0
-        }
-
-        // Another event starts at its top.
-        Connections {
-            target: page.details
-
-            function onReplaced() {
-                flick.contentY = 0
-            }
+        function onReplaced() {
+            scroller.toTop()
+            besideIt.toTop()
         }
     }
 
-    Scroller {
+    KeyScroller {
         id: scroller
 
+        visible: page.shown
         objectName: "eventScroller"
         objectBase: "event"
         anchors.top: toolbar.bottom
@@ -292,18 +228,19 @@ FocusScope {
             spacing: Theme.space10
 
             Repeater {
-                model: page.details.files
+                // By their number: the list is a new one with each step of a download, and a card with the keyboard would go with it.
+                model: page.details.files.length
 
                 ReadingAttachment {
                     required property int index
-                    required property var modelData
+                    readonly property var file: page.details.files[index] ?? ({ name: "", note: "", status: "", progress: 0 })
 
                     objectName: "eventFile" + index
                     width: Math.min(implicitWidth, parent.width)
-                    name: modelData.name
-                    note: modelData.note
-                    status: modelData.status
-                    progress: modelData.progress
+                    name: file.name
+                    note: file.note
+                    status: file.status
+                    progress: file.progress
                     onOpenRequested: page.details.openFile(index)
                     onSaveRequested: page.details.saveFile(index)
                     onRetryRequested: page.details.retryFile(index)
@@ -318,7 +255,9 @@ FocusScope {
         }
     }
 
-    Scroller {
+    KeyScroller {
+        id: besideIt
+
         objectName: "eventAside"
         objectBase: "eventAside"
         visible: page.shown && page.parted

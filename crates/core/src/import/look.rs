@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use my_mail_import::items::ItemKind;
 use my_mail_import::{
-    Found, Given, GivenItem, ItemNow, Key, Kind, Losses, OpenError, Options, Overview, ReadError,
-    Record, Source, Step, What,
+    Account, Found, Given, GivenItem, ItemNow, Key, Kind, Losses, OpenError, Options, Overview,
+    ReadError, Record, Source, Step, What,
 };
 use my_mail_model::Timestamp;
 use my_mail_store::{ImportId, ImportKind, ImportShelf, ItemToAdd, LossToAdd, Store, StoreError};
@@ -332,13 +332,10 @@ pub(super) async fn run<F: Files>(
     kept?;
     let (record, losses) = looked?;
     // The first of three sums (`import-core.md` §3): what is there was handed over, stored, or is told.
-    let account = losses.account;
-    let missing = account.given.abs_diff(added);
-    let missing = missing.max(account.seen.abs_diff(account.given + account.left_out));
-    if missing > 0 {
+    let uncounted = uncounted(losses.account, added);
+    if let Some(missing) = uncounted {
         tracing::error!(missing, "the numbers of a source do not add up");
     }
-    let uncounted = (missing > 0).then_some(missing);
     let rows = losses::of_source(&losses.left_out, &record, uncounted);
     Ok(Seen {
         kind,
@@ -349,6 +346,15 @@ pub(super) async fn run<F: Files>(
         largest,
         password,
     })
+}
+
+/// Of how many things nobody can say what became of them, when `added` were stored; `None` when it adds up. The numbers can be a stranger's,
+/// however large.
+fn uncounted(account: Account, added: u64) -> Option<u64> {
+    let told = account.given.saturating_add(account.left_out);
+    let missing = account.given.abs_diff(added);
+    let missing = missing.max(account.seen.abs_diff(told));
+    (missing > 0).then_some(missing)
 }
 
 /// What a calendar or an address book of a source holds, as the store calls it.
@@ -388,4 +394,28 @@ pub(super) fn left_out(losses: &Losses) -> Vec<(What, Option<u64>)> {
         }
     }
     sums
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_became_of_everything_adds_up_however_large_it_is() {
+        for (seen, given, left_out, added, expected) in [
+            (5, 3, 2, 3, None),
+            (5, 3, 2, 1, Some(2)),
+            (9, 3, 2, 3, Some(4)),
+            (0, 0, 0, 0, None),
+            (u64::MAX, 1, u64::MAX, 1, None),
+            (u64::MAX, u64::MAX, u64::MAX, 0, Some(u64::MAX)),
+        ] {
+            let account = Account {
+                seen,
+                given,
+                left_out,
+            };
+            assert_eq!(uncounted(account, added), expected, "{account:?} {added}");
+        }
+    }
 }

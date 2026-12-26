@@ -3,12 +3,12 @@
 use std::cmp::Reverse;
 use std::fmt;
 
-use my_mail_model::{CalendarId, Day, OccurrenceTime, Timestamp};
+use my_mail_model::{CalendarId, Day, EventId, OccurrenceTime, Timestamp};
 use my_mail_search::{Field, Highlighter};
 use my_mail_store::{ViewRow, ViewSpan};
 
 use super::shown::{Here, Listed, stored_row};
-use super::view::Row;
+use super::view::{Row, Saving};
 use crate::search::utf16_marks;
 use crate::times::plus_months;
 
@@ -149,20 +149,26 @@ pub(super) fn wanted(search: &EventSearch, here: &Here) -> my_mail_store::EventS
     }
 }
 
-/// What is shown of it.
+/// What is shown of it; `moves`: the events that are on their way to another calendar, or didn't get there.
 pub(super) fn found(
     request: u64,
     text: &str,
     stored: &my_mail_store::EventsFound,
-    listed: &Listed,
+    (listed, moves): (&Listed, &[(EventId, Saving)]),
     here: &Here,
 ) -> EventsFound {
     let marks = Highlighter::of_words(text);
     let marked = |text: &str| utf16_marks(text, &marks.matches(Field::Subject, text));
     let rows = |rows: &[ViewRow]| -> Vec<FoundRow> {
-        let rows = rows
-            .iter()
-            .filter_map(|row| stored_row(row, &[], listed, here));
+        let rows = rows.iter().filter_map(|row| {
+            let shown = stored_row(row, &[], listed, here)?;
+            // On its way to another calendar, or didn't get there: said as the calendar says it.
+            let on_its_way = moves.iter().find(|(event, _)| *event == row.event);
+            Some(Row {
+                saving: on_its_way.map_or(shown.saving, |(_, saving)| *saving),
+                ..shown
+            })
+        });
         rows.map(|row| FoundRow {
             title_marks: marked(&row.title),
             place_marks: marked(&row.place.room),

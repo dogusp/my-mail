@@ -10,6 +10,7 @@
 //! So a wish that is taken back is a deleted row, and no copy of an old state can go stale.
 
 mod after_cut;
+mod again;
 mod by_mail;
 pub(crate) mod changes;
 mod counting;
@@ -35,10 +36,11 @@ mod windows;
 mod working;
 
 pub use after_cut::FoundBy;
+pub(crate) use again::TAKEN_BACK;
 pub(crate) use by_mail::hash_of;
 pub use by_mail::{EventOfUid, EventsOfUid, MAX_REMEMBERED, MOST_REMEMBERED, MeetingByMail};
 pub use changes::{
-    AskedItem, Exchanged, ItemCall, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, LetGone,
+    AskedItem, Exchanged, ItemCall, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, LateTold, LetGone,
     MOST_TRIES, NewItemChange, WaitingItem,
 };
 pub use counting::{Counted, ToCount};
@@ -48,15 +50,15 @@ pub(crate) use keeps::EACH_REMINDER;
 pub use keeps::{EventDraftRow, ReminderMark};
 pub use list::{CalendarContents, CalendarLook, NextEvent, ShownCalendar};
 pub use managing::CalendarDeletion;
-pub(crate) use managing::FOR_NEW;
+pub(crate) use managing::{FOR_NEW, is_in_use};
 pub use news::{CalendarPage, MOST_PARTS};
 pub use outcomes::{
-    CALENDAR_GONE, CHANGED_ELSEWHERE, FATE_UNKNOWN, GONE, ItemEnd, ItemNotice, ItemOutcome,
-    LOSES_SOMETHING, WHICH_OCCURRENCE, WOULD_COME_BACK,
+    BOTH_STAY, CALENDAR_GONE, CHANGED_ELSEWHERE, FATE_UNKNOWN, GONE, ItemEnd, ItemNotice,
+    ItemOutcome, LOSES_SOMETHING, WHICH_OCCURRENCE, WOULD_COME_BACK, would_come_back,
 };
 pub use places::UsedPlace;
 pub use saw::EventSight;
-pub(crate) use schema::{SCHEMA, SENT_DRAFTS};
+pub(crate) use schema::{LATE_TOLD, MADE_AT, SCHEMA, SENT_DRAFTS};
 pub use search::{EventSearch, EventsFound, FoundEvent, FoundEvents};
 pub use view::{
     CalendarMonth, CalendarView, EventName, EventSigns, EventsAhead, MissingMeetings, MonthDay,

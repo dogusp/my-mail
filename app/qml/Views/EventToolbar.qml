@@ -11,7 +11,7 @@ FocusScope {
     id: bar
 
     required property string name
-    // `[{ id, text, icon, kind, keys }]`
+    // `[{ id, text, icon, kind, keys, note }]`; `note`, of one with words, is what it leads to
     required property var entries
     property real inset: Theme.space12
 
@@ -85,7 +85,10 @@ FocusScope {
             model: bar.words
 
             ToolbarButton {
+                id: tool
+
                 required property var modelData
+                readonly property string note: modelData.note ?? ""
                 readonly property string actionId: modelData.id
 
                 objectName: "tool-" + modelData.id
@@ -95,6 +98,13 @@ FocusScope {
                 focusPolicy: modelData.id === bar.stopId ? Qt.TabFocus : Qt.NoFocus
                 onActiveFocusChanged: if (activeFocus) bar.last = modelData.id
                 onClicked: bar.chosen(modelData.id, this, visualFocus)
+                Accessible.description: note.length > 0 ? note : shortcut.length > 0 ? "Shortcut: " + Session.shownKeys(shortcut) : ""
+
+                ToolTip {
+                    objectName: "tip-" + tool.modelData.id
+                    visible: text.length > 0 && (tool.hovered || tool.visualFocus)
+                    text: tool.note
+                }
             }
         }
     }

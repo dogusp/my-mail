@@ -23,6 +23,8 @@ QtObject {
                              { text: "Personal · Calendar", shape: "ring", colour: "orange", chosen: false }]
     property string calendarText: "Work · Calendar"
     property string calendarNote
+    // Its event is saved already: another calendar moves it at once, which the core does.
+    property bool saved: false
     property string shape: "square"
     property string colour: "blue"
     property bool optionalShown: false
@@ -73,6 +75,8 @@ QtObject {
     }
     function chooseCalendar(index: int) {
         record("chooseCalendar " + index)
+        if (saved)
+            return
         calendars = calendars.map((one, at) => Object.assign({}, one, { chosen: at === index }))
         calendarText = calendars[index].text
         shape = calendars[index].shape

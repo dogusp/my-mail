@@ -208,6 +208,31 @@ TestCase {
         compare(MailFiles.calls, ["close"])
     }
 
+    // In a low window the words scroll from the buttons under them, which stay.
+    function scrollsFrom(host: var, page: var, button: var) {
+        host.height = 300
+        tryVerify(() => page.height > 0 && page.contentHeight > page.height)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        verify(button.activeFocus)
+        keyClick(Qt.Key_End)
+        compare(page.contentY, page.contentHeight - page.height)
+        keyClick(Qt.Key_Home)
+        compare(page.contentY, 0)
+        keyClick(Qt.Key_Down)
+        verify(page.contentY > 0)
+        verify(button.activeFocus)
+    }
+
+    function test_a_low_window_scrolls_from_its_buttons() {
+        const host = makeDialog("result")
+        scrollsFrom(host, part(host, "filesPage"), part(host, "files-open-folder"))
+    }
+
+    function test_saving_scrolls_from_its_buttons() {
+        const host = makeSaving("what")
+        scrollsFrom(host, part(host, "savePage"), part(host, "save-continue"))
+    }
+
     function test_it_closes_when_the_core_says_so() {
         const host = makeDialog("looking")
         MailFiles.show("")

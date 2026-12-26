@@ -180,6 +180,21 @@ impl Desk {
     }
 
     /// As if everything before this step had been done.
+    /// "Remove…": the question opens, and how many messages need the key is asked beside it.
+    fn asks_to_remove(&mut self) {
+        self.view.ask_to_remove();
+        self.counts();
+    }
+
+    fn counts(&mut self) {
+        let key = number(1);
+        assert_eq!(self.sent(), KeysCommand::CountMessages { key });
+    }
+
+    fn counted(&mut self, task: KeysTask, messages: u32) {
+        self.hear(&Event::Keys(KeysEvent::Counted { task, messages }));
+    }
+
     fn open_at(&mut self, step: Step) {
         self.view.piece.turn(Some(step));
     }
@@ -556,7 +571,7 @@ fn a_certificate_says_who_it_is_from_and_when_it_ended() {
 fn removing_asks_and_offers_a_backup() {
     let mut desk = Desk::with_key();
     desk.manage();
-    desk.view.ask_to_remove();
+    desk.asks_to_remove();
     let face = desk.face();
     assert_eq!(face.step, "remove");
     assert!(face.title.starts_with("Remove the key for ") && face.title.ends_with('?'));
@@ -571,6 +586,8 @@ fn removing_asks_and_offers_a_backup() {
     let _ = desk.choose(Chosen::Path("/usb/key.asc".into()));
     let _ = desk.sent();
     desk.done(KeysDone::BackedUp(number(1)));
+    // The question is another one, so it is counted again.
+    desk.counts();
     desk.page.keys[0].backed_up_at = Some(Timestamp::from_unix_millis(MADE * 1000));
     desk.show();
     let face = desk.face();
@@ -591,6 +608,58 @@ fn removing_asks_and_offers_a_backup() {
     desk.page.keys.clear();
     desk.show();
     desk.done(KeysDone::Removed(number(1)));
+    assert_eq!(desk.step(), "");
+}
+
+/// The question is there at once and doesn't wait for the number. Without one it says what is true anyway.
+#[test]
+fn the_question_says_how_many_messages_need_the_key_once_that_is_known() {
+    const WITHOUT: &str = "Without its backup, encrypted mail stays closed, for my-mail too.";
+    let mut desk = Desk::with_key();
+    desk.manage();
+    desk.asks_to_remove();
+    let first = desk.asked;
+    let before = desk.face();
+    assert_eq!(before.message, WITHOUT);
+    // An answer to somebody else's question.
+    desk.counted(KeysTask::next(), 5);
+    assert_eq!(desk.face(), before);
+    desk.counted(first, 214);
+    let face = desk.face();
+    assert_eq!(
+        face.message,
+        "At least 214 encrypted messages can be read only with this key. There may be more that you haven't opened here. Without it they \
+         stay closed, on this computer and everywhere else."
+    );
+    // Nothing else of the question moves: the keyboard stays where it is.
+    assert_eq!(
+        face,
+        Face {
+            message: face.message.clone(),
+            ..before
+        }
+    );
+
+    // Asked once more, the last answer isn't taken for the new one, and one that comes too late neither.
+    desk.view.close();
+    desk.manage();
+    desk.asks_to_remove();
+    assert_eq!(desk.face().message, WITHOUT);
+    desk.counted(first, 214);
+    assert_eq!(desk.face().message, WITHOUT);
+    // It is no work the question waits for, and comes while the key is being removed too.
+    let second = desk.asked;
+    desk.view.remove();
+    assert_eq!(desk.sent(), removal(&[]));
+    desk.counted(second, 0);
+    let face = desk.face();
+    assert!(face.busy);
+    assert_eq!(
+        face.message,
+        "my-mail found no message that needs this key, but there may be some that you haven't opened here."
+    );
+    desk.done(KeysDone::Removed(number(1)));
+    desk.counted(second, 1);
     assert_eq!(desk.step(), "");
 }
 
@@ -615,7 +684,7 @@ fn removal(with_drafts: &[i64]) -> KeysCommand {
 fn a_key_that_drafts_need_is_removed_only_with_those_the_user_was_asked_about() {
     let mut desk = Desk::with_key();
     desk.manage();
-    desk.view.ask_to_remove();
+    desk.asks_to_remove();
     desk.view.remove();
     assert_eq!(desk.sent(), removal(&[]));
     desk.fails(KeysWork::Remove(number(1)), needed_by(&[4]));
@@ -681,7 +750,7 @@ fn a_key_that_drafts_need_is_removed_only_with_those_the_user_was_asked_about() 
 fn a_key_that_drafts_need_stays_when_the_dialog_is_closed() {
     let mut desk = Desk::with_key();
     desk.manage();
-    desk.view.ask_to_remove();
+    desk.asks_to_remove();
     desk.view.remove();
     let _ = desk.sent();
     desk.fails(KeysWork::Remove(number(1)), needed_by(&[5, 6]));
@@ -690,7 +759,7 @@ fn a_key_that_drafts_need_stays_when_the_dialog_is_closed() {
     desk.nothing_sent();
     // From the beginning, no number is agreed to.
     desk.manage();
-    desk.view.ask_to_remove();
+    desk.asks_to_remove();
     desk.view.remove();
     assert_eq!(desk.sent(), removal(&[]));
     desk.view.close();
@@ -1127,7 +1196,7 @@ fn every_kind_of_late_answer_leaves_the_open_dialog_alone() {
     for done in late {
         let mut desk = Desk::with_key();
         desk.manage();
-        desk.view.ask_to_remove();
+        desk.asks_to_remove();
         desk.view.remove();
         let _ = desk.sent();
         let before = desk.face();
@@ -1151,7 +1220,7 @@ fn every_kind_of_late_answer_leaves_the_open_dialog_alone() {
         ] {
             let mut desk = Desk::with_key();
             desk.manage();
-            desk.view.ask_to_remove();
+            desk.asks_to_remove();
             desk.view.remove();
             let _ = desk.sent();
             let before = desk.face();
@@ -1350,6 +1419,10 @@ fn whoever_leaves_a_backup_leaves_its_passphrase_and_its_chooser() {
             assert!(holds_a_secret(&desk.view));
             goes(&mut desk);
             assert!(!holds_a_secret(&desk.view), "{way}, {from:?}");
+            if way == "Later" && matches!(from, From::Remove) {
+                // The question before it is removed is there again.
+                desk.counts();
+            }
             comes_too_late(&mut desk, request, way);
         }
     }
@@ -1403,10 +1476,10 @@ fn a_late_file_does_not_come_over_a_key_that_is_removed_or_renewed() {
         (desk, request)
     };
     let (mut asked, request) = started();
-    asked.view.ask_to_remove();
+    asked.asks_to_remove();
     comes_too_late(&mut asked, request, "asked");
     let (mut removed, request) = started();
-    removed.view.ask_to_remove();
+    removed.asks_to_remove();
     removed.view.remove();
     comes_too_late(&mut removed, request, "removing");
     assert!(removed.face().busy);
@@ -1750,7 +1823,7 @@ fn a_key_waits_with_its_removal_for_the_damaged_file() {
     desk.page.damaged_files = Vec::new();
     desk.show();
     desk.manage();
-    desk.view.ask_to_remove();
+    desk.asks_to_remove();
     assert_eq!(desk.step(), "remove");
     desk.view.remove();
     let _ = desk.sent();
@@ -1761,7 +1834,7 @@ fn a_key_waits_with_its_removal_for_the_damaged_file() {
     desk.manage();
     desk.page.damaged_files = Vec::new();
     desk.show();
-    desk.view.ask_to_remove();
+    desk.asks_to_remove();
     desk.view.remove();
     let _ = desk.sent();
     desk.view.close();

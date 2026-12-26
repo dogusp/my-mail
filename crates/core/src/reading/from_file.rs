@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use my_mail_mime::{MAX_MESSAGE_BYTES, Mime};
 use my_mail_model::{
     AccountId, Classification, FlagStatus, FolderId, FolderRole, MessageId, MessageProtection,
-    MessageSummary, Preview, SUMMARY_RECIPIENTS, SafeFileName, ServerId, Subject, Timestamp,
+    MessageSummary, Preview, SUMMARY_RECIPIENTS, SafeFileName, ServerId, Timestamp,
 };
 use my_mail_pictures::{Picture, PictureRoom};
 use my_mail_provider::{Names, Readable, loose_file, read_loose};
@@ -31,7 +31,7 @@ use super::load::{
     remote_of, tell_opened, to_show,
 };
 use super::view::Attachments;
-use crate::protection::{self, Asked, Opened, Opens};
+use crate::protection::{self, Asked, Opened, Opens, SubjectInside};
 
 /// The first number of a message that is a file. The store counts from 1.
 const FIRST: i64 = 1 << 62;
@@ -67,8 +67,8 @@ pub(crate) struct FileMail {
     pub(crate) names: Names,
     /// What of it is signed or encrypted.
     protection: Option<MessageProtection>,
-    /// What it is about, as it says inside: known once it was opened.
-    subject: OnceLock<Subject>,
+    /// What it is about, as it says inside: known once it was opened and that is the one that counts.
+    subject: OnceLock<SubjectInside>,
 }
 
 impl FileMail {
@@ -167,11 +167,16 @@ impl FileMail {
     /// As it is shown: about what it says inside, once that is known.
     pub(crate) fn to_read(&self) -> MessageToRead {
         let mut read = self.read.clone();
-        if let Some(subject) = self.subject.get() {
-            read.message.subject = subject.clone();
-            read.message.hides_subject = true;
+        if let Some(inside) = self.subject.get() {
+            read.message.subject = inside.subject.clone();
+            read.message.hides_subject = inside.is_hidden;
         }
         read
+    }
+
+    /// From now on it is about what it says inside. Opened again, it says the same.
+    pub(super) fn is_about(&self, inside: SubjectInside) {
+        let _ = self.subject.set(inside);
     }
 
     pub(crate) fn id(&self) -> MessageId {
@@ -312,8 +317,7 @@ async fn look(
     };
     let (opened, found) = opens.open(asked).await?;
     if let Some(subject) = found.subject {
-        // Opened again, it says the same.
-        let _ = mail.subject.set(subject.clone());
+        mail.is_about(subject.clone());
         tell(Told::Subject(subject));
     }
     Some(Arc::new(opened))

@@ -145,6 +145,22 @@ pub(crate) fn lost_with_key(count: usize) -> String {
     }
 }
 
+/// How many messages need a key that is to be removed, as many as were opened with it here. A message that was never opened on this
+/// computer doesn't say which key it needs, so it is never the whole number.
+pub(crate) fn needed_by_messages(count: u32) -> String {
+    match count {
+        0 => "my-mail found no message that needs this key, but there may be some that you haven't opened here."
+            .to_owned(),
+        1 => "At least 1 encrypted message can be read only with this key. There may be more that you haven't opened here. Without it, it \
+              stays closed, on this computer and everywhere else."
+            .to_owned(),
+        _ => format!(
+            "At least {count} encrypted messages can be read only with this key. There may be more that you haven't opened here. Without \
+             it they stay closed, on this computer and everywhere else."
+        ),
+    }
+}
+
 /// Why damaged files are still there.
 pub(crate) fn not_deleted(why: &KeyTrouble, files: usize) -> String {
     match why {
@@ -171,6 +187,7 @@ const fn easy_to_guess(why: Easy) -> &'static str {
         Easy::Run => "A plain run is easy to guess.",
         Easy::Common => "A common word is easy to guess.",
         Easy::Own => "Your own address or name is easy to guess.",
+        Easy::Number => "A number alone is easy to guess.",
     }
 }
 

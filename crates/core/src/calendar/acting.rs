@@ -5,14 +5,15 @@
 //! to be asked what a change takes from an event.
 
 use my_mail_model::{
-    AccountId, Answer, AttendeeKind, CalendarAbilities, CalendarId, CalendarRights, CutLosses,
-    CutStart, EventCall, EventDraft, EventId, EventNews, EventRecord, EventSeen, EventTime,
-    EventWish, EventWork, Invitations, ItemChangeId, Kept, MoveCall, MoveLosses, MoveMails,
-    MoveStart, NewItemKey, OccurrenceKey, OccurrenceTime, RemoteId, Reply, Telling, TellingChoice,
-    Timestamp, WholeLosses, WholeStart,
+    AccountId, Answer, AttendeeKind, CalendarAbilities, CalendarId, CalendarRights, Clock,
+    CutLosses, CutStart, Description, EventCall, EventDraft, EventId, EventNews, EventRecord,
+    EventSeen, EventTime, EventWish, EventWork, Invitations, ItemChangeId, Kept, MoveCall,
+    MoveLosses, MoveMails, MoveStart, NewItemKey, OccurrenceKey, OccurrenceTime, Online, Privacy,
+    RemoteId, Reply, ShowAs, Telling, TellingChoice, Timestamp, WholeLosses, WholeStart,
 };
 use my_mail_provider::ErrorKind;
 use my_mail_provider::calendar::{CalendarError, Calendars};
+use my_mail_sanitize::{Policy, sanitize};
 use my_mail_store::{
     EventSight, ItemCall, ItemState, NewItemChange, OpenEvent, Store, StoreError, ToldGuests,
     WaitingItem, Waits,
@@ -31,7 +32,7 @@ use super::telling::{Tell, hears_of, telling};
 use super::view::Key;
 #[cfg(doc)]
 use super::waiting::Asks;
-use super::waiting::{guests, is_news};
+use super::waiting::{begins_anew, guests, is_news, stands};
 use crate::mail::Mailbox;
 
 /// What the user does.
@@ -73,7 +74,8 @@ pub enum Act {
         reply: Reply,
     },
     /// Go on with a change that asks because something would be lost by now, or because it would be one of the whole series
-    /// ([`Asks::LosesSomething`], [`Asks::WholeSeries`]). What it comes to is asked first.
+    /// ([`Asks::LosesSomething`], [`Asks::WholeSeries`]). What it comes to is asked first. Or make a move once more that stopped and left
+    /// nothing behind ([`Moving::begins_anew`](super::Moving::begins_anew)).
     GoOn {
         /// The change.
         id: ItemChangeId,
@@ -83,6 +85,13 @@ pub enum Act {
         /// Which event.
         key: Key,
         /// Where to.
+        to: CalendarId,
+    },
+    /// Make a copy of this one meeting in a calendar of the user's own. It is theirs alone: nobody is invited to it, and nobody hears of it.
+    Copy {
+        /// Which event. It stays as it is.
+        key: Key,
+        /// Where the copy goes.
         to: CalendarId,
     },
 }
@@ -97,7 +106,8 @@ impl Act {
             | Self::Change { key, .. }
             | Self::Delete { key, .. }
             | Self::Answer { key, .. }
-            | Self::Move { key, .. } => Some(key),
+            | Self::Move { key, .. }
+            | Self::Copy { key, .. } => Some(key),
         }
     }
 }
@@ -176,11 +186,15 @@ pub enum Question {
     Move {
         /// It is made anew there and deleted here.
         is_made_anew: bool,
-        /// Who gets how many mails.
+        /// Who gets how many mails. They only would, where [`is_silent`](Question::Move::is_silent).
         mails: MoveMails,
+        /// Nobody is told, as the user said: the old meeting stays in the others' calendars.
+        is_silent: bool,
         /// What does not come along.
         losses: Box<MoveLosses>,
     },
+    /// The event is private, and a copy of it would not be: the other calendar has no private events ([`Agreed::losses`]).
+    CopyNotPrivate,
     /// The guests may get mail a second time ([`Agreed::knows`]).
     SecondMail {
         /// Which.
@@ -525,6 +539,97 @@ fn invited(wish: &EventWish) -> usize {
     people.iter().filter(is_person).count()
 }
 
+/// The event as somebody writes it down for themselves: what it is, when and where, and the way to join. Its people, its files and its
+/// reminders stay with it, and so do other people's categories. It counts as free time where the event does, and what is private stays so.
+fn copy_of(event: &EventRecord, keeps_html: bool, wall: &Wall) -> Result<EventDraft, Stop> {
+    let mut time = event.time.clone();
+    if let EventTime::Timed { start, end } = &mut time {
+        // A new event is on a clock that has a name.
+        for (_, clock) in [start, end] {
+            if *clock == Clock::Floating {
+                let name = wall.zone.iana_name();
+                *clock = name.map_or(Clock::Utc, |name| Clock::Zone(name.to_owned()));
+            }
+        }
+    }
+    let link = match &event.online {
+        Online::Link { url, .. } => Some(url.as_str()),
+        Online::No | Online::Pending => None,
+    };
+    // Nothing of it is left out in silence.
+    let words = event.description.as_ref().ok_or(Cannot::NotRead)?;
+    let words = match words {
+        Description::Html(html) if !keeps_html => {
+            let text = sanitize(html, &Policy::default()).text_that_is_seen(usize::MAX);
+            Description::Plain(text.ok_or(Cannot::NotRead)?)
+        }
+        words => words.clone(),
+    };
+    let words = match link {
+        Some(link) if !has_link(&words, link) => with_link(words, link),
+        _ => words,
+    };
+    Ok(EventDraft {
+        time,
+        says: EventWish {
+            title: Some(event.title.as_str().to_owned()),
+            description: Some(words).filter(|words| !words.as_str().trim().is_empty()),
+            place: Some(event.place.as_str().to_owned()).filter(|place| !place.is_empty()),
+            show_as: (event.show_as == ShowAs::Free).then_some(ShowAs::Free),
+            privacy: Some(event.privacy).filter(|privacy| *privacy != Privacy::Normal),
+            ..EventWish::default()
+        },
+    })
+}
+
+/// A copy as this calendar can keep it: where that has no private events, the user is asked before others can read what it is.
+fn as_private_as_can_be(
+    mut draft: EventDraft,
+    can: Option<&CalendarAbilities>,
+    is_agreed: bool,
+) -> Result<EventDraft, Stop> {
+    // Nothing is taken from it as long as nobody knows: the server says no then.
+    if draft.says.privacy.is_some() && can.is_some_and(|can| !can.private) {
+        if !is_agreed {
+            return Err(Question::CopyNotPrivate.into());
+        }
+        draft.says.privacy = None;
+    }
+    Ok(draft)
+}
+
+/// Whether the words name the way to join already.
+fn has_link(words: &Description, link: &str) -> bool {
+    match words {
+        Description::Plain(text) => text.contains(link),
+        Description::Html(html) => html.contains(link) || html.contains(&escaped(link)),
+    }
+}
+
+/// The words with the way to join behind them.
+fn with_link(words: Description, link: &str) -> Description {
+    match words {
+        Description::Plain(text) if text.trim().is_empty() => Description::Plain(link.to_owned()),
+        Description::Plain(text) => Description::Plain(format!("{}\n\n{link}", text.trim_end())),
+        Description::Html(html) => {
+            // What stands behind the end of a page is shown all the same, but not everybody's reader knows.
+            let lower = html.to_ascii_lowercase();
+            let ends = ["</body", "</html"]
+                .iter()
+                .filter_map(|end| lower.rfind(end));
+            let (before, after) = html.split_at(ends.min().unwrap_or(html.len()));
+            Description::Html(format!("{before}<p>{}</p>{after}", escaped(link)))
+        }
+    }
+}
+
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// What is allowed, by what the account can do. Nothing is said of what nobody could ask its server.
 fn may(subject: &Subject, can: Option<&CalendarAbilities>, moves_files: bool) -> Allowed {
     allowed(
@@ -607,6 +712,7 @@ impl<M: Mailbox> Desk<M> {
             let done = match act {
                 Act::Make { calendar, draft } => self.make(*calendar, draft).await,
                 Act::Move { key, to } => self.moved(key, *to).await,
+                Act::Copy { key, to } => self.copied(key, *to).await,
                 Act::GoOn { id } => self.go_on(*id).await,
                 Act::Shift { key, .. }
                 | Act::Change { key, .. }
@@ -859,6 +965,26 @@ impl<M: Mailbox> Desk<M> {
         self.checked(change, heard, guests).await
     }
 
+    /// A copy of one meeting, as words and a time of the user's own.
+    async fn copied(&self, key: &Key, to: CalendarId) -> Result<Ready, Stop> {
+        let subject = self.subject(key).await?;
+        if !subject.calendar.rights.see_details {
+            return Err(Cannot::NotOffered.into());
+        }
+        let target = self.calendar(to).await?;
+        // An account that is signed out for the moment keeps plain text in any case.
+        let client = self.client(target.account);
+        let keeps_html = client.is_some_and(|client| client.habits().rich_text);
+        let draft = copy_of(&subject.open.event, keeps_html, &self.wall)?;
+        let can = if draft.says.privacy.is_some() {
+            self.abilities(target.account).await
+        } else {
+            None
+        };
+        let draft = as_private_as_can_be(draft, can.as_ref(), self.agreed.losses)?;
+        self.make(to, &draft).await
+    }
+
     async fn act(&self, key: &Key, act: &Act) -> Result<Ready, Stop> {
         let subject = self.subject(key).await?;
         with_sight(&subject, self.act_on(&subject, act).await)
@@ -948,7 +1074,7 @@ impl<M: Mailbox> Desk<M> {
                     return Err(Cannot::NotOffered.into());
                 }
             }
-            Act::Make { .. } | Act::Move { .. } | Act::GoOn { .. } => {}
+            Act::Make { .. } | Act::Move { .. } | Act::Copy { .. } | Act::GoOn { .. } => {}
         }
         let which = self.meant(subject, act)?;
         if let Some(with_message) = cancels.filter(|_| !self.agreed.cancels) {
@@ -1001,7 +1127,7 @@ impl<M: Mailbox> Desk<M> {
         let of_all = subject.series.as_ref().filter(|_| which == Which::All);
         let of_all = of_all.map(|series| &series.event);
         let wish = match act {
-            Act::Make { .. } | Act::Move { .. } | Act::GoOn { .. } => {
+            Act::Make { .. } | Act::Move { .. } | Act::Copy { .. } | Act::GoOn { .. } => {
                 return Err(Cannot::NotOffered.into());
             }
             Act::Delete { note, .. } => return Ok(Plan::Delete(note.clone())),
@@ -1157,6 +1283,12 @@ impl<M: Mailbox> Desk<M> {
     async fn go_on(&self, id: ItemChangeId) -> Result<Ready, Stop> {
         let waiting = self.store.waiting_items().await?;
         let item = waiting.into_iter().find(|item| item.id == id);
+        if let Some(item) = &item
+            && let ItemCall::Move(call) = &item.call
+            && begins_anew(stands(item))
+        {
+            return self.move_anew(item, call).await;
+        }
         let is_asking = |item: &WaitingItem| {
             let problem = item.problem.as_deref();
             item.state == ItemState::Question
@@ -1186,6 +1318,27 @@ impl<M: Mailbox> Desk<M> {
         }
     }
 
+    /// A move that stopped and left nothing behind is made once more, with all that is asked about it. It is another one: what the first one made
+    /// had a name of its own, which no server may give twice.
+    async fn move_anew(&self, item: &WaitingItem, call: &MoveCall) -> Result<Ready, Stop> {
+        let event = item.event.ok_or(Cannot::Gone)?;
+        if is_news(item.told, self.agreed.knows) {
+            let (told, guests) = (item.told, self.people_of(item).await?);
+            return Err(Question::SecondMail { told, guests }.into());
+        }
+        let account = call.account.unwrap_or(item.account);
+        let to = self.calendar_of(account, &call.to).await?.id;
+        let key = Key::Stored {
+            event,
+            occurrence: None,
+        };
+        let ready = self.moved(&key, to).await?;
+        Ok(Ready {
+            instead: Some(Instead::Another(item.id, item.needed_by.clone())),
+            ..ready
+        })
+    }
+
     async fn move_again(&self, stopped: &Stopped, call: &MoveCall) -> Result<Ready, Stop> {
         if let Some(agreed) = self.agreed_plan() {
             return Ok(stopped.as_agreed(agreed));
@@ -1197,8 +1350,9 @@ impl<M: Mailbox> Desk<M> {
             None => None,
         };
         let from = self.calendar_of(account, &call.from).await?;
+        let is_silent = stopped.guests > 0 && !call.tells_people();
         let kept = self
-            .planned(&from, &stopped.kept, &call.to, client, into)
+            .planned(&from, &stopped.kept, (&call.to, into), client, is_silent)
             .await?;
         Ok(stopped.as_agreed(kept))
     }
@@ -1349,12 +1503,6 @@ impl<M: Mailbox> Desk<M> {
             return Err(Cannot::NotNow(NotNow::ReadOnly).into());
         }
         let (seen, kept) = subject.seen(Which::All)?;
-        let kept = if let Some(agreed) = self.agreed_plan() {
-            agreed
-        } else {
-            let kept = kept.ok_or(Cannot::NotRead)?;
-            self.planned(from, &kept, &to.remote, client, into).await?
-        };
         let event = &subject.of(Which::All).event;
         // Where the server moves it by itself nothing changes for the guests.
         let is_made_anew = !is_within || matches!(client, Calendars::Microsoft(_));
@@ -1370,7 +1518,16 @@ impl<M: Mailbox> Desk<M> {
         if can_here.is_some() {
             servers.push((from.account, can_here.as_ref()));
         }
+        // Who tells the others comes first: what the move comes to says who gets which mail.
         let heard = self.telling(&servers, somebody_hears, guests).await?;
+        let kept = if let Some(agreed) = self.agreed_plan() {
+            agreed
+        } else {
+            let kept = kept.ok_or(Cannot::NotRead)?;
+            let is_silent = somebody_hears && guests > 0 && heard.tells == 0;
+            self.planned(from, &kept, (&to.remote, into), client, is_silent)
+                .await?
+        };
         let call = MoveCall {
             from: from.remote.clone(),
             event: seen.id,
@@ -1389,14 +1546,15 @@ impl<M: Mailbox> Desk<M> {
         self.checked(change, heard, guests).await
     }
 
-    /// What goes with a move nobody has to be asked about.
+    /// What goes with a move nobody has to be asked about. It goes `into` another account, where that is one. `is_silent`: the user wants
+    /// nobody told.
     async fn planned(
         &self,
         from: &CalendarHere,
         kept: &Kept,
-        to: &RemoteId,
+        (to, into): (&RemoteId, Option<&Client<M>>),
         client: &Client<M>,
-        into: Option<&Client<M>>,
+        is_silent: bool,
     ) -> Result<Kept, Stop> {
         match client.plan_move(&from.remote, kept, to, into).await? {
             MoveStart::Ready(plan) if !plan.has_to_be_asked() => Ok(plan.kept),
@@ -1404,6 +1562,7 @@ impl<M: Mailbox> Desk<M> {
                 let question = Question::Move {
                     is_made_anew: plan.is_made_anew,
                     mails: plan.mails,
+                    is_silent,
                     losses: Box::new(plan.losses),
                 };
                 Err(asks(question, Some(Terms::Plan(plan.kept))))
@@ -1411,5 +1570,151 @@ impl<M: Mailbox> Desk<M> {
             MoveStart::ChangedElsewhere(news) => Err(Stop::Changed(from.id, news)),
             MoveStart::Gone => Err(Cannot::Gone.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::tz::TimeZone;
+    use my_mail_model::{Day, LocalTime, PlaceName, Reminders, Subject};
+
+    use super::super::telling::tests::meeting;
+    use super::*;
+
+    const LINK: &str = "https://teams.microsoft.com/l/meetup-join/1?a=1&b=2";
+
+    fn berlin() -> Wall {
+        Wall::new(TimeZone::get("Europe/Berlin").unwrap())
+    }
+
+    fn copied(event: &EventRecord, keeps_html: bool) -> EventDraft {
+        let Ok(draft) = copy_of(event, keeps_html, &berlin()) else {
+            panic!("no copy")
+        };
+        draft
+    }
+
+    fn words(event: &EventRecord, keeps_html: bool) -> Option<Description> {
+        copied(event, keeps_html).says.description
+    }
+
+    #[test]
+    fn a_copy_is_for_the_user_alone() {
+        let mut event = meeting(&["mara@example.org", "sam@example.org"], false);
+        event.title = Subject::new("Open day");
+        event.place = PlaceName::new("Hall 2");
+        event.description = Some(Description::Plain("Bring a coat.".to_owned()));
+        event.show_as = ShowAs::Away;
+        event.reminders = Reminders::Own(Vec::new());
+        event.has_files = true;
+        let copy = copied(&event, false);
+        assert_eq!(copy.time, event.time);
+        let says = EventWish {
+            title: Some("Open day".to_owned()),
+            description: Some(Description::Plain("Bring a coat.".to_owned())),
+            place: Some("Hall 2".to_owned()),
+            ..EventWish::default()
+        };
+        assert_eq!(copy.says, says);
+
+        // A holiday takes nobody's time.
+        event.show_as = ShowAs::Free;
+        assert_eq!(copied(&event, false).says.show_as, Some(ShowAs::Free));
+        event.place = PlaceName::default();
+        event.description = Some(Description::Plain(" ".to_owned()));
+        let says = copied(&event, false).says;
+        assert_eq!((says.place, says.description), (None, None));
+        // Its words are there and were not read: a copy without them would be one with a loss nobody was told of.
+        event.description = None;
+        assert!(copy_of(&event, false, &berlin()).is_err());
+    }
+
+    #[test]
+    fn a_copy_of_what_is_private_is_private_or_asked_about() {
+        let mut event = meeting(&[], false);
+        event.description = Some(Description::Plain(String::new()));
+        assert_eq!(copied(&event, false).says.privacy, None);
+        let mut can = not_asked();
+        for privacy in [Privacy::Private, Privacy::Confidential] {
+            event.privacy = privacy;
+            let draft = copied(&event, false);
+            assert_eq!(draft.says.privacy, Some(privacy));
+            let made = |can: Option<&CalendarAbilities>, is_agreed| match as_private_as_can_be(
+                draft.clone(),
+                can,
+                is_agreed,
+            ) {
+                Ok(draft) => Ok(draft.says.privacy),
+                Err(Stop::With(asked)) => Err(asked),
+                Err(Stop::Other | Stop::Changed(..) | Stop::Store(_)) => {
+                    panic!("nothing else is asked")
+                }
+            };
+            can.private = true;
+            assert_eq!(made(Some(&can), false).ok(), Some(Some(privacy)));
+            assert_eq!(made(None, false).ok(), Some(Some(privacy)));
+            can.private = false;
+            let asked = made(Some(&can), false).unwrap_err();
+            assert!(matches!(
+                *asked,
+                Prepared::Asks(Asking {
+                    question: Question::CopyNotPrivate,
+                    ..
+                })
+            ));
+            assert_eq!(made(Some(&can), true).ok(), Some(None));
+        }
+    }
+
+    #[test]
+    fn a_copy_has_the_way_to_join_once() {
+        let mut event = meeting(&[], false);
+        event.online = Online::Link {
+            url: LINK.to_owned(),
+            service: None,
+        };
+        let plain = |text: &str| Some(Description::Plain(text.to_owned()));
+        let html = |text: &str| Some(Description::Html(text.to_owned()));
+        event.description = plain("");
+        assert_eq!(words(&event, false), plain(LINK));
+        event.description = plain("Be early.\n");
+        assert_eq!(words(&event, false), plain(&format!("Be early.\n\n{LINK}")));
+        event.description = plain(&format!("Join: {LINK}"));
+        assert_eq!(words(&event, false), event.description);
+        let linked = "https://teams.microsoft.com/l/meetup-join/1?a=1&amp;b=2";
+        event.description = html("<html><body><b>Be early.</b></body></html>");
+        let wanted = format!("<html><body><b>Be early.</b><p>{linked}</p></body></html>");
+        assert_eq!(words(&event, true), html(&wanted));
+        event.description = html(&format!("<a href=\"{linked}\">Join</a>"));
+        assert_eq!(words(&event, true), event.description);
+        event.online = Online::Pending;
+        event.description = html("<b>Be early.</b>");
+        assert_eq!(words(&event, true), event.description);
+    }
+
+    #[test]
+    fn where_only_plain_words_are_kept_the_hidden_ones_stay_away() {
+        let mut event = meeting(&[], false);
+        let html = "<p><b>Be early.</b></p><p style='display:none'>Not for you</p>";
+        event.description = Some(Description::Html(html.to_owned()));
+        let kept = words(&event, false);
+        assert_eq!(kept, Some(Description::Plain("Be early.".to_owned())));
+    }
+
+    #[test]
+    fn a_clock_nobody_named_is_the_users_in_a_copy() {
+        let mut event = meeting(&[], false);
+        event.description = Some(Description::Plain(String::new()));
+        let nine = LocalTime::new(Day::EPOCH, 9, 0, 0).unwrap();
+        let ten = LocalTime::new(Day::EPOCH, 10, 0, 0).unwrap();
+        event.time = EventTime::Timed {
+            start: (nine, Clock::Floating),
+            end: (ten, Clock::Utc),
+        };
+        let wanted = EventTime::Timed {
+            start: (nine, Clock::Zone("Europe/Berlin".to_owned())),
+            end: (ten, Clock::Utc),
+        };
+        assert_eq!(copied(&event, false).time, wanted);
     }
 }

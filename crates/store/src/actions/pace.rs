@@ -13,7 +13,7 @@
 //! Many changes go in one piece, and one of them can be what the server stumbles over, with the others behind it. After a piece nothing was heard of
 //! the next ones are smaller, down to a single change, and with every answer they grow again.
 
-use my_mail_model::Timestamp;
+use my_mail_model::{AccountId, Timestamp};
 use rusqlite::params;
 
 use super::queue::Work;
@@ -315,16 +315,42 @@ pub(crate) fn heard_categories(db: Db<'_>, account: &str) -> Result<(), StoreErr
     }
 }
 
-/// When the user took the oldest step that is still on its way. Those of an account that is being removed do not count.
-pub(crate) fn waiting_since(db: Db<'_>) -> Result<Option<Timestamp>, StoreError> {
-    let oldest: Option<Option<i64>> = db.first(
+/// What of one account has waited for long though nothing is known to be wrong. A server that is too busy never ends a change, so this is
+/// how one that comes to nothing again and again is noticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongWait {
+    /// The account.
+    pub account: AccountId,
+    /// How many things the user did wait for so long, in mail, calendars and contacts.
+    pub changes: u32,
+    /// When the oldest of them was done.
+    pub since: Timestamp,
+}
+
+/// What the user did at `before` or earlier and is still on its way, by accounts, the longest wait first. What can still be undone, needs the
+/// user or belongs to an import is told elsewhere; and nothing of an account that is being removed is sent.
+pub(crate) fn waiting_since(db: Db<'_>, before: Timestamp) -> Result<Vec<LongWait>, StoreError> {
+    let rows = db.all(
         &format!(
-            "SELECT min(s.begun_at) FROM {} AS w JOIN action_steps AS s ON s.id = w.step_id \
-             JOIN accounts AS a ON a.id = w.account_id WHERE a.removal_pending = 0",
+            "SELECT w.account_id, count(DISTINCT w.what), min(w.at) FROM ( \
+                SELECT o.account_id, 'step ' || o.step_id AS what, s.begun_at AS at \
+                FROM {} AS o JOIN action_steps AS s ON s.id = o.step_id \
+                UNION ALL SELECT i.account_id, 'item ' || i.step, i.made_at FROM item_changes AS i \
+                WHERE i.state IN ('ready', 'asked') AND NOT EXISTS (SELECT 1 FROM import_calls AS c WHERE c.change_id = i.id) \
+             ) AS w JOIN accounts AS a ON a.id = w.account_id \
+             WHERE a.removal_pending = 0 AND w.at <= ?1 GROUP BY w.account_id ORDER BY min(w.at), w.account_id",
             steps::WAITING
         ),
-        [],
-        |row| row.get(0),
+        [before.unix_millis()],
+        |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    Ok(oldest.flatten().map(Timestamp::from_unix_millis))
+    rows.into_iter()
+        .map(|(account, changes, since)| {
+            Ok(LongWait {
+                account: account.parse().map_err(|_| db.invalid("accounts", "id"))?,
+                changes,
+                since: Timestamp::from_unix_millis(since),
+            })
+        })
+        .collect()
 }

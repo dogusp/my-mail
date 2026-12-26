@@ -40,7 +40,7 @@ SettingsPage {
                 width: parent.width
                 textStyle: Label.Heading
                 weight: Theme.weightSemiBold
-                elide: Text.ElideRight
+                wrapMode: Text.Wrap
                 text: page.people.person
                 Accessible.role: Accessible.Heading
             }
@@ -50,7 +50,7 @@ SettingsPage {
                 width: parent.width
                 textStyle: Label.Note
                 tone: Label.Muted
-                elide: Text.ElideMiddle
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 text: page.people.personAddress
             }
             Label {

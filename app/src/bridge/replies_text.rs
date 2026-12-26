@@ -1,17 +1,18 @@
 //! The words of automatic replies (DESIGN §3.22, §3.23). Plain Rust, tested without Qt.
 
-use my_mail_core::{Problem, ProblemReason, ReminderOf, RepliesMistake, RepliesOn, Zone};
+use my_mail_core::{Narrowed, Problem, ProblemReason, ReminderOf, RepliesMistake, RepliesOn, Zone};
 
+use super::reading_text::reason;
 use super::when::Calendar;
 
-/// Why something failed, as the middle of a sentence.
-fn why(problem: &Problem) -> &'static str {
-    match problem.reason {
+/// Why something failed, as the middle of a sentence. `whose` is the provider's name, or "The server".
+fn why(problem: &Problem, whose: &str) -> String {
+    let words = match problem.reason {
         ProblemReason::Offline => "You're offline",
         ProblemReason::SignInAgain => "This account needs you to sign in again",
         ProblemReason::KeyringLocked => "Your system's keyring is locked",
-        ProblemReason::Busy => "Microsoft is slow to answer",
-        ProblemReason::NoAnswer => "Microsoft didn't answer as expected",
+        ProblemReason::Busy => return format!("{whose} is slow to answer"),
+        ProblemReason::NoAnswer => return format!("{whose} didn't answer as expected"),
         ProblemReason::NotAllowed => "Your organisation doesn't allow it",
         ProblemReason::PermissionMissing => "my-mail needs one more permission",
         ProblemReason::ApiDisabled => "The Gmail API is off",
@@ -21,6 +22,25 @@ fn why(problem: &Problem) -> &'static str {
         ProblemReason::NotSecure => "There is no secure connection to your mail server",
         ProblemReason::MailboxUnavailable => "This account has no mailbox my-mail can reach",
         _ => "Something unexpected went wrong",
+    };
+    words.to_owned()
+}
+
+/// Why they could not be read, and what helps.
+pub(crate) fn not_read(problem: &Problem, whose: &str) -> String {
+    reason(problem.reason, whose)
+}
+
+/// Fewer than all get them, as it is set at Google; my-mail only says so.
+pub(crate) const fn narrowed(to: Narrowed) -> &'static str {
+    match to {
+        Narrowed::Contacts => "At Google it is set that only your contacts get this.",
+        Narrowed::Organisation => {
+            "At Google it is set that only people in your organisation get this."
+        }
+        Narrowed::ContactsInOrganisation => {
+            "At Google it is set that only your contacts in your organisation get this."
+        }
     }
 }
 
@@ -28,8 +48,8 @@ fn why(problem: &Problem) -> &'static str {
 pub(crate) const NOT_SURE: &str = "my-mail isn't sure your last change was saved.";
 
 /// They could not be saved; `on` is what is true all the same.
-pub(crate) fn not_saved(problem: &Problem, on: &RepliesOn) -> String {
-    let why = why(problem);
+pub(crate) fn not_saved(problem: &Problem, on: &RepliesOn, whose: &str) -> String {
+    let why = why(problem, whose);
     match on {
         RepliesOn::Off => {
             format!("Couldn't turn on the automatic replies. {why}; nobody gets a reply yet.")
@@ -48,7 +68,7 @@ pub(crate) fn as_of(calendar: &Calendar, read_at: my_mail_core::Timestamp) -> St
     format!("You're offline. This is how it was {when}; it can be changed when you're back online.")
 }
 
-/// What is true at Microsoft: "On since Monday 08:00".
+/// What is true at the provider: "On since Monday 08:00".
 pub(crate) fn state(calendar: &Calendar, on: &RepliesOn) -> String {
     match on {
         RepliesOn::Off => String::new(),
@@ -191,13 +211,17 @@ mod tests {
     #[test]
     fn a_save_that_failed_says_what_is_true_all_the_same() {
         assert_eq!(
-            not_saved(&problem(ProblemReason::NoAnswer), &RepliesOn::Off),
+            not_saved(
+                &problem(ProblemReason::NoAnswer),
+                &RepliesOn::Off,
+                "Microsoft"
+            ),
             "Couldn't turn on the automatic replies. Microsoft didn't answer as expected; nobody gets \
              a reply yet."
         );
         let on = RepliesOn::On { since: None };
         assert_eq!(
-            not_saved(&problem(ProblemReason::Offline), &on),
+            not_saved(&problem(ProblemReason::Offline), &on, "Google"),
             "Couldn't save the changes. You're offline; people still get the text from before."
         );
         for reason in [
@@ -208,7 +232,44 @@ mod tests {
             ProblemReason::MailboxUnavailable,
             ProblemReason::Unexpected,
         ] {
-            assert!(!why(&problem(reason)).ends_with('.'), "{reason:?}");
+            assert!(
+                !why(&problem(reason), "Google").ends_with('.'),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn whoever_does_not_answer_is_named() {
+        let busy = problem(ProblemReason::Busy);
+        let silent = problem(ProblemReason::NoAnswer);
+        assert_eq!(why(&busy, "Google"), "Google is slow to answer");
+        assert_eq!(
+            not_read(&busy, "Google"),
+            "Google is slow to answer. Try again in a moment."
+        );
+        assert_eq!(
+            not_read(&silent, "The server"),
+            "The server didn't answer as expected. Trying again usually helps."
+        );
+        assert_eq!(
+            not_read(&problem(ProblemReason::Offline), "Google"),
+            "You're offline. Try again when you're back online."
+        );
+    }
+
+    #[test]
+    fn whom_google_narrows_them_to_is_said() {
+        for (to, whom) in [
+            (Narrowed::Contacts, "your contacts"),
+            (Narrowed::Organisation, "people in your organisation"),
+            (
+                Narrowed::ContactsInOrganisation,
+                "your contacts in your organisation",
+            ),
+        ] {
+            let text = format!("At Google it is set that only {whom} get this.");
+            assert_eq!(narrowed(to), text);
         }
     }
 

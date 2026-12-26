@@ -38,6 +38,10 @@ impl Sheet {
 
     /// What stands beside Discard: what it waits for, or where it is kept. While it leaves, this is also why nothing else can be done with it.
     pub(super) fn kept_text(&self, shown: &ShownForm) -> String {
+        if self.is_moving {
+            // The status bar says what is looked into, and the toast what came of it.
+            return String::new();
+        }
         if self.is_leaving() {
             let text = if shown.sends {
                 "Sending…"

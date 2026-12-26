@@ -13,6 +13,9 @@ use super::{ItemKind, MOST_ZONES};
 
 /// The most items of a file, and the most calendars in one.
 const MOST_ITEMS: usize = 1_000_000;
+/// The most events and contacts, each changed time of an event by itself, of all files that are gone through together. A place in the memory
+/// is kept for each, and one can be as short as thirty bytes in a file.
+pub(super) const MOST_PIECES: usize = 4_000_000;
 /// The most of the lines about a calendar itself.
 const MOST_PROPERTIES: u64 = 256 * 1024;
 /// How much of a line is looked at: more than any that begins or ends something has.
@@ -109,10 +112,14 @@ struct Scan {
     is_in_uid: bool,
     /// The lines of a calendar that belong to nothing in it, up to where the last one ended.
     properties: Option<Span>,
+    /// How many events and contacts there may still be.
+    left: usize,
 }
 
 impl Index {
-    pub(super) fn of(file: &mut impl Read) -> io::Result<Self> {
+    /// Goes through `file`. It has at most `left` events and contacts, of which those it has are taken off; the others are counted in
+    /// [`rest`](Self::rest).
+    pub(super) fn of(file: &mut impl Read, left: &mut usize) -> io::Result<Self> {
         let mut scan = Scan {
             index: Self::default(),
             open: Vec::new(),
@@ -120,6 +127,7 @@ impl Index {
             uid: None,
             is_in_uid: false,
             properties: None,
+            left: *left,
         };
         let mut buffer = vec![0; 64 * 1024];
         let mut position = 0;
@@ -152,6 +160,7 @@ impl Index {
         while !scan.open.is_empty() {
             scan.close(position, true);
         }
+        *left = scan.left;
         Ok(scan.index)
     }
 }
@@ -344,11 +353,16 @@ impl Scan {
     }
 
     fn add(&mut self, uid: Option<[u8; 16]>, span: Span, is_cut: bool) {
+        if self.left == 0 {
+            self.index.rest += 1;
+            return;
+        }
         if let Some(at) = uid.and_then(|uid| self.by_uid.get(&uid)) {
             let group = &mut self.index.groups[*at];
             // What does not end takes nothing with it that does.
             if !is_cut && !group.is_cut {
                 group.spans.push(span);
+                self.left -= 1;
                 return;
             }
         }
@@ -359,6 +373,7 @@ impl Scan {
         if let Some(uid) = uid {
             self.by_uid.insert(uid, self.index.groups.len());
         }
+        self.left -= 1;
         self.index.groups.push(Group {
             spans: vec![span],
             is_cut,

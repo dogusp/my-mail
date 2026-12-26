@@ -201,6 +201,88 @@ async fn contacts_come_into_their_group_once_and_go_again() {
     }
 }
 
+/// Somebody the user puts into the group of an import, and who isn't at the server yet or was refused there, is still to be in it: the group
+/// stays until that is over.
+#[tokio::test]
+async fn a_group_the_user_puts_somebody_into_stays() {
+    for (kind, is_refused) in [
+        (Kind::Items, false),
+        (Kind::Items, true),
+        (Kind::Files, false),
+        (Kind::Files, true),
+    ] {
+        let (mut world, import, made) = both_in(kind, Fate::Fine).await;
+        take_out(&mut world, import, made).await;
+        let remote = target(&world, import).await.remote_id.unwrap();
+        let group = GroupKey::Item(id(&remote));
+        let work = ContactWork::Create {
+            key: world.key(),
+            card: Box::new(card("Eve Moss", &["eve@example.com".to_owned()], "")),
+            groups: vec![group.clone()],
+        };
+        world.add(vec![(0, "main", work, None)], !is_refused).await;
+        if is_refused {
+            assert!(world.ask(0, Fate::Refused).await);
+        }
+        let store = world.store.clone();
+        let waiting = store.waiting_items().await.unwrap();
+        assert_eq!(waiting.len(), 1, "{kind:?}");
+        for is_free in [false, true] {
+            if is_free {
+                if is_refused {
+                    assert!(store.let_item_change_go(waiting[0].id).await.unwrap());
+                } else {
+                    assert!(store.undo_item_step(waiting[0].step).await.unwrap());
+                }
+            }
+            let work = ContactWork::DeleteGroup {
+                group: group.clone(),
+                members: Vec::new(),
+            };
+            let delete = change(&mut world, work, None);
+            let removed = store.remove_import_target(import, ImportKind::Contacts, delete);
+            assert_eq!(removed.await.unwrap(), is_free, "{kind:?} {is_refused}");
+            if !is_free {
+                assert_eq!(store.waiting_items().await.unwrap(), waiting);
+                let own = target(&world, import).await;
+                assert_eq!((own.state, own.is_in_use), (TargetState::There, true));
+            }
+        }
+    }
+}
+
+/// Somebody came into it after it was looked at, and before the deletion was stored. Nothing waits any more.
+#[tokio::test]
+async fn a_group_that_was_empty_a_moment_ago_stays() {
+    for kind in [Kind::Items, Kind::Files] {
+        let (mut world, import, made) = both_in(kind, Fate::Fine).await;
+        take_out(&mut world, import, made).await;
+        let remote = target(&world, import).await.remote_id.unwrap();
+        let group = GroupKey::Item(id(&remote));
+        let work = ContactWork::Create {
+            key: world.key(),
+            card: Box::new(card("Eve Moss", &["eve@example.com".to_owned()], "")),
+            groups: vec![group.clone()],
+        };
+        world.add(vec![(0, "main", work, None)], false).await;
+        world.work().await;
+        world.sync().await;
+        let store = world.store.clone();
+        assert_eq!(store.waiting_items().await.unwrap(), [], "{kind:?}");
+        let work = ContactWork::DeleteGroup {
+            group,
+            members: Vec::new(),
+        };
+        let delete = change(&mut world, work, None);
+        let removed = store.remove_import_target(import, ImportKind::Contacts, delete);
+        assert!(!removed.await.unwrap(), "{kind:?}");
+        assert_eq!(store.waiting_items().await.unwrap(), [], "{kind:?}");
+        let own = target(&world, import).await;
+        assert_eq!((own.state, own.is_in_use), (TargetState::There, true));
+        assert_eq!(world.boards().await, world.servers_boards(), "{kind:?}");
+    }
+}
+
 /// The answer to them was lost. What the server says when it is asked again can be what somebody made of them by then, so nobody knows what
 /// was ours: they stay, and are counted as staying.
 #[tokio::test]

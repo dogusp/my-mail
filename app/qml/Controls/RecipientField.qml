@@ -195,9 +195,6 @@ FocusScope {
             delegate: RecipientChip {
                 id: chip
 
-                // Not in every list of people.
-                required property var model
-                group: model.isGroup ?? false
                 onMenuRequested: (byKeyboard) => field.menuRequested(index, chip, byKeyboard)
                 objectName: field.fieldName + "Chip" + index
                 fixed: field.readOnly
@@ -289,8 +286,9 @@ FocusScope {
                 completion.restart()
             }
             onActiveFocusChanged: {
-                // What was typed is somebody to write to, also when the user goes on elsewhere.
-                if (!activeFocus && !inputMenu.taken)
+                // What was typed is somebody to write to, also when the user goes on elsewhere; but not while the browser asks whether a
+                // directory may be searched for it.
+                if (!activeFocus && !inputMenu.taken && !(completion.asks && !field.Window.active))
                     field.commit()
             }
 
@@ -298,6 +296,7 @@ FocusScope {
                 const plain = (event.modifiers & ~Qt.KeypadModifier) === 0
                 const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
                 event.accepted = true
+                completion.follow()
                 if (plain && completion.takes && (enter || event.key === Qt.Key_Tab))
                     field.accept(completion.marked)
                 else if (plain && enter && completion.waits)

@@ -5,16 +5,15 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
-use my_mail_core::utf16_marks;
-use my_mail_core::writing::{ComposeId, Suggestion};
+use my_mail_core::writing::ComposeId;
 
 use super::compose::{draft_of, run};
 use super::hub;
-use super::message_text::letters;
 use super::row_steps::{FIRST_ROLE, qt_index, replay, role_names, steps};
 use super::values::text;
+use super::whom_view::Line;
 use super::writing_desk as desk;
-use super::writing_text::{field, in_order, mailbox};
+use super::writing_text::field;
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -59,7 +58,7 @@ pub mod qobject {
         #[qinvokable]
         fn clear(self: Pin<&mut Suggestions>);
 
-        /// Adds the person of a row to the field that asked.
+        /// Adds the person or the group of a row to the field that asked, or asks the directory the row is about.
         #[qinvokable]
         fn accept(self: Pin<&mut Suggestions>, row: i32);
     }
@@ -120,14 +119,24 @@ pub mod qobject {
     impl cxx_qt::Initialize for Suggestions {}
 }
 
-const ROLES: [&str; 5] = ["name", "address", "initials", "nameMarks", "addressMarks"];
+const ROLES: [&str; 9] = [
+    "name",
+    "address",
+    "initials",
+    "nameMarks",
+    "addressMarks",
+    "kind",
+    "trailing",
+    "key",
+    "company",
+];
 
 /// The Rust side of `Suggestions`.
 #[derive(Default)]
 pub struct SuggestionsRust {
     draft_id: QString,
     of: Option<ComposeId>,
-    rows: Vec<Suggestion>,
+    rows: Vec<Line>,
 }
 
 impl cxx_qt::Initialize for qobject::Suggestions {
@@ -150,9 +159,9 @@ impl qobject::Suggestions {
     pub(crate) fn refresh(mut self: Pin<&mut Self>) {
         let next = self
             .of
-            .and_then(|id| desk::with(|desk| desk.suggestions(id).map(<[Suggestion]>::to_vec)))
+            .and_then(|id| desk::with(|desk| desk.suggestions(id)))
             .unwrap_or_default();
-        let steps = steps(&self.rows, &next, |row| row.person.key());
+        let steps = steps(&self.rows, &next, |row| row.key.clone());
         replay!(self, steps);
     }
 
@@ -166,8 +175,9 @@ impl qobject::Suggestions {
 
     fn clear(self: Pin<&mut Self>) {
         // Said at every step of the keys; mostly there is nothing to take away.
-        if let Some(id) = self.of {
-            desk::with(|desk| desk.no_suggestions(id));
+        let asked = self.of.filter(|id| desk::with(|desk| desk.is_asked(*id)));
+        if let Some(id) = asked {
+            run(|desk| desk.no_suggestions(id));
             self.refresh();
         }
     }
@@ -184,15 +194,16 @@ impl qobject::Suggestions {
         let Some(row) = row.and_then(|row| self.rows.get(row)) else {
             return QVariant::default();
         };
-        let (name, address) = (row.person.label(), row.person.address().as_str());
-        let marks = |of: &str, marks: &[(usize, usize)]| text(&utf16_marks(of, &in_order(marks)));
         match role - FIRST_ROLE {
-            0 => text(name),
-            1 => text(address),
-            2 => text(&letters(&mailbox(&row.person))),
-            3 if name == address => text(""),
-            3 => marks(name, &row.name_marks),
-            4 => marks(address, &row.address_marks),
+            0 => text(&row.name),
+            1 => text(&row.address),
+            2 => text(&row.initials),
+            3 => text(&row.name_marks),
+            4 => text(&row.address_marks),
+            5 => text(row.kind),
+            6 => text(&row.trailing),
+            7 => text(&row.key),
+            8 => text(&row.company),
             _ => QVariant::default(),
         }
     }

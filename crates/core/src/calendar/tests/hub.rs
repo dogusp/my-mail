@@ -203,6 +203,8 @@ struct Bench {
     events: Events,
     hub: JoinHandle<()>,
     request: u64,
+    /// Whom one could write to about what was done last.
+    whom: Vec<my_mail_model::Mailbox>,
     dir: tempfile::TempDir,
 }
 
@@ -266,6 +268,7 @@ impl Bench {
             events: Events::new(rx),
             hub: tokio::spawn(opened.run),
             request: 0,
+            whom: Vec::new(),
             dir,
         }
     }
@@ -834,6 +837,45 @@ async fn another_time_zone_moves_the_view_and_midnight_brings_the_day() {
     bench.clock.pass(20 * 3_600_000, true);
     let view = bench.view(|view| view.days[2].is_today).await;
     assert!(!view.days[1].is_today);
+    bench.stop().await;
+}
+
+#[tokio::test]
+async fn a_meeting_that_came_by_mail_is_forgotten_a_year_after_it_ended() {
+    let bench = Bench::new(vec![Where::Nowhere]).await;
+    let account = bench.account(0);
+    let ended = |at: &str| my_mail_store::MeetingByMail {
+        series: Some("BEGIN:VCALENDAR".to_owned()),
+        delegates: String::new(),
+        is_checked: true,
+        answer: None,
+        last_at: Some(local(at)),
+    };
+    // A year has 366 days here: tomorrow the first one is over it.
+    for (uid, at) in [("old", "2025-12-22T07:00"), ("new", "2026-12-21T09:00")] {
+        let now = local("2026-12-22T08:00");
+        let store = &bench.store;
+        assert!(
+            store
+                .remember_meeting(account, uid.to_owned(), ended(at), now)
+                .await
+                .unwrap()
+        );
+    }
+    let is_there = async |uid: &str| {
+        let meeting = bench.store.meeting_by_mail(account, uid.to_owned()).await;
+        meeting.unwrap().is_some()
+    };
+    assert!(is_there("old").await);
+    bench.clock.pass(24 * 3_600_000, true);
+    tokio::time::timeout(PATIENCE, async {
+        while is_there("old").await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it is forgotten the next day");
+    assert!(is_there("new").await);
     bench.stop().await;
 }
 

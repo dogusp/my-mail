@@ -179,6 +179,7 @@ TestCase {
         add.forceActiveFocus(Qt.TabFocusReason)
         h.people.adding = true
         verify(part(h.dialog.page, "peopleAdding").visible)
+        compare(part(part(h.dialog.page, "peopleAdding"), "waitingWords").text, "Reading the file…")
         verify(add.activeFocus, "the keyboard stays where it is")
         h.people.adding = false
         verify(!part(h.dialog.page, "peopleAdding").visible)

@@ -306,6 +306,20 @@ TestCase {
         verify(!host.search.active)
     }
 
+    // The last result was deleted: the keyboard is where one goes on.
+    function test_the_last_result_leaves_the_keyboard_in_the_results() {
+        const host = make(true)
+        host.results.focusResults(Qt.TabFocusReason)
+        verify(host.results.activeFocus)
+        host.search.clear()
+        host.search.currentRow = -1
+        host.search.state = "empty"
+        tryVerify(() => {
+            const now = host.Window.activeFocusItem
+            return now && now.visible && now !== host.results && host.results.activeFocus
+        })
+    }
+
     function test_a_protected_message() {
         const host = make(true)
         const result = part(host.results, "result1")
@@ -420,6 +434,27 @@ TestCase {
         // Without a button the keyboard goes to the filters.
         host.results.focusResults(Qt.TabFocusReason)
         verify(part(host.results, "filter-from").activeFocus)
+    }
+
+    // The only result is deleted, and brought back with Undo.
+    function test_results_that_come_back_have_the_keyboard_again() {
+        const host = make(true)
+        const list = part(host.results, "resultsControl")
+        waitForRendering(host.results)
+        for (const goesOn of [false, true]) {
+            host.search.state = "rows"
+            tryVerify(() => list.visible)
+            list.forceActiveFocus(Qt.TabFocusReason)
+            host.search.state = "empty"
+            const from = part(host.results, "filter-from")
+            tryVerify(() => from.activeFocus || part(host.results, "emptyPictureAction").activeFocus)
+            // The user takes it elsewhere meanwhile: there it stays.
+            if (goesOn)
+                part(host.results, "resultsSort").forceActiveFocus(Qt.TabFocusReason)
+            host.search.state = "rows"
+            wait(0)
+            compare(list.activeFocus, !goesOn)
+        }
     }
 
     function test_a_row_that_was_not_read_yet() {

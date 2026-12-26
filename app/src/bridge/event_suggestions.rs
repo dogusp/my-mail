@@ -5,17 +5,14 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
-use my_mail_core::utf16_marks;
-use my_mail_core::writing::Suggestion;
 
-use super::event_desk::{self as desk, EventDesk, FormId};
+use super::event_desk::{self as desk, FormId};
 use super::event_forms::{form_of, run};
 use super::event_guests::row_of;
 use super::hub;
-use super::message_text::letters;
 use super::row_steps::{FIRST_ROLE, qt_index, replay, role_names, steps};
 use super::values::text;
-use super::writing_text::{in_order, mailbox};
+use super::whom_view::Line;
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -60,7 +57,7 @@ pub mod qobject {
         #[qinvokable]
         fn clear(self: Pin<&mut EventSuggestions>);
 
-        /// Invites the person of a row, where it was asked for.
+        /// Invites the person or everybody in the group of a row, where it was asked for, or asks the directory the row is about.
         #[qinvokable]
         fn accept(self: Pin<&mut EventSuggestions>, row: i32);
     }
@@ -126,14 +123,24 @@ pub mod qobject {
     impl cxx_qt::Initialize for EventSuggestions {}
 }
 
-const ROLES: [&str; 5] = ["name", "address", "initials", "nameMarks", "addressMarks"];
+const ROLES: [&str; 9] = [
+    "name",
+    "address",
+    "initials",
+    "nameMarks",
+    "addressMarks",
+    "kind",
+    "trailing",
+    "key",
+    "company",
+];
 
 /// The Rust side of `EventSuggestions`.
 #[derive(Default)]
 pub struct EventSuggestionsRust {
     form_id: QString,
     of: Option<FormId>,
-    rows: Vec<Suggestion>,
+    rows: Vec<Line>,
 }
 
 impl cxx_qt::Initialize for qobject::EventSuggestions {
@@ -157,7 +164,7 @@ impl qobject::EventSuggestions {
         let next = self
             .of
             .map_or_else(Vec::new, |form| desk::with(|desk| desk.people_found(form)));
-        let steps = steps(&self.rows, &next, |row| row.person.key());
+        let steps = steps(&self.rows, &next, |row| row.key.clone());
         replay!(self, steps);
     }
 
@@ -171,8 +178,9 @@ impl qobject::EventSuggestions {
 
     fn clear(self: Pin<&mut Self>) {
         // Said at every step of the keys; mostly there is nothing to take away.
-        if let Some(id) = self.of {
-            desk::with(|desk: &mut EventDesk| desk.no_people(id));
+        let asked = self.of;
+        if let Some(id) = asked.filter(|id| desk::with(|desk| desk.is_inviting(*id))) {
+            run(|desk| desk.no_people(id));
             self.refresh();
         }
     }
@@ -189,15 +197,16 @@ impl qobject::EventSuggestions {
         let Some(row) = row.and_then(|row| self.rows.get(row)) else {
             return QVariant::default();
         };
-        let (name, address) = (row.person.label(), row.person.address().as_str());
-        let marks = |of: &str, marks: &[(usize, usize)]| text(&utf16_marks(of, &in_order(marks)));
         match role - FIRST_ROLE {
-            0 => text(name),
-            1 => text(address),
-            2 => text(&letters(&mailbox(&row.person))),
-            3 if name == address => text(""),
-            3 => marks(name, &row.name_marks),
-            4 => marks(address, &row.address_marks),
+            0 => text(&row.name),
+            1 => text(&row.address),
+            2 => text(&row.initials),
+            3 => text(&row.name_marks),
+            4 => text(&row.address_marks),
+            5 => text(row.kind),
+            6 => text(&row.trailing),
+            7 => text(&row.key),
+            8 => text(&row.company),
             _ => QVariant::default(),
         }
     }

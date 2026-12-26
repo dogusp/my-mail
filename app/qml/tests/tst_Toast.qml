@@ -313,6 +313,23 @@ TestCase {
         tryVerify(() => h.host.toast.counting)
     }
 
+    // Writing beside a change leaves its Undo, and the keyboard goes there (DESIGN §3.29).
+    function test_a_second_button_that_goes_leaves_the_keyboard_at_undo() {
+        const h = makeHost()
+        h.toasts.countsOn = true
+        h.toasts.show("Telling 5 people about the new time in 10 s", "Undo", false, true)
+        h.toasts.secondActionText = "Add a message"
+        tryCompare(h.host.toast, "opened", true)
+        const second = h.host.toast.secondActionButton
+        verify(second.visible)
+        second.forceActiveFocus(Qt.TabFocusReason)
+        verify(second.activeFocus)
+        keyClick(Qt.Key_Space)
+        compare(h.toasts.calls, ["actSecond"])
+        verify(h.toasts.showing && !second.visible)
+        verify(h.host.toast.actionButton.activeFocus)
+    }
+
     function test_f6_without_an_action_reaches_dismiss() {
         const h = makeHost()
         h.field.forceActiveFocus(Qt.TabFocusReason)

@@ -565,13 +565,15 @@ pub(crate) struct CalendarRow {
     pub(crate) account: AccountId,
     pub(crate) remote: String,
     pub(crate) record: CalendarRecord,
-    /// The server counts out its series.
+    /// The server counts out its series. It is Microsoft's, which also puts back what differs in a series when that takes place otherwise.
     pub(crate) is_counted_there: bool,
+    /// Everything of a series is one file (`CalDAV`), so a meeting that differs is written with what is wished of its series.
+    pub(crate) is_in_files: bool,
 }
 
 pub(crate) fn calendar(db: Db<'_>, id: i64) -> Result<Option<CalendarRow>, StoreError> {
     let found = db.first(
-        "SELECT c.remote_id, c.record, a.access = 'graph', c.account_id FROM calendars AS c \
+        "SELECT c.remote_id, c.record, a.access = 'graph', a.access = 'imap', c.account_id FROM calendars AS c \
          JOIN accounts AS a ON a.id = c.account_id WHERE c.id = ?1 AND substr(c.remote_id, 1, 1) <> char(1)",
         [id],
         |row| {
@@ -579,11 +581,12 @@ pub(crate) fn calendar(db: Db<'_>, id: i64) -> Result<Option<CalendarRow>, Store
                 row.get(0)?,
                 row.get::<_, String>(1)?,
                 row.get(2)?,
-                row.get::<_, String>(3)?,
+                row.get(3)?,
+                row.get::<_, String>(4)?,
             ))
         },
     )?;
-    let Some((remote, record, is_counted_there, account)) = found else {
+    let Some((remote, record, is_counted_there, is_in_files, account)) = found else {
         return Ok(None);
     };
     let record =
@@ -596,5 +599,6 @@ pub(crate) fn calendar(db: Db<'_>, id: i64) -> Result<Option<CalendarRow>, Store
         remote,
         record,
         is_counted_there,
+        is_in_files,
     }))
 }

@@ -1,5 +1,7 @@
 //! Events of files on their way into a calendar.
 
+use std::fmt::Write as _;
+
 use my_mail_ical::Calendar;
 use my_mail_model::{CountedBy, EventTime, RepeatOn};
 
@@ -264,4 +266,189 @@ fn an_event_that_ends_before_it_begins_has_no_length() {
         panic!("a day")
     };
     assert_eq!(start, end);
+}
+
+/// Runs `work`, and falls when it takes as long as something that goes through everything for each of its parts.
+fn soon<T>(work: impl FnOnce() -> T) -> T {
+    let since = std::time::Instant::now();
+    let done = work();
+    assert!(since.elapsed().as_secs() < 30, "{:?}", since.elapsed());
+    done
+}
+
+fn guests(count: usize) -> String {
+    let guest = |at| format!("ATTENDEE:mailto:guest{at}@example.com\n");
+    let guests: String = (0..count).map(guest).collect();
+    guests.trim_end().to_owned()
+}
+
+#[test]
+fn an_event_with_a_crowd_names_some_and_counts_the_others() {
+    let text = event(&format!(
+        "ORGANIZER:mailto:priya@example.com\n{}",
+        guests(200_000)
+    ));
+    let (events, losses) = soon(|| brought(&text));
+    assert_eq!(losses, [EventLoss::Details]);
+    let lines: Vec<_> = words(&events[0]).lines().collect();
+    assert_eq!(lines.len(), MOST_PEOPLE + 1);
+    assert_eq!(lines[..2], ["priya@example.com", "guest0@example.com"]);
+    assert_eq!(lines[MOST_PEOPLE], "and 199,701 more people");
+
+    // Exactly as many as there is room for, and one more.
+    let named = |count| {
+        let holder = "ORGANIZER:mailto:priya@example.com";
+        let (events, losses) = brought(&event(&format!("{holder}\n{}", guests(count))));
+        let last = words(&events[0]).lines().last().map(str::to_owned);
+        (last.unwrap(), losses)
+    };
+    assert_eq!(
+        named(MOST_PEOPLE - 1),
+        ("guest298@example.com".to_owned(), vec![])
+    );
+    assert_eq!(
+        named(MOST_PEOPLE),
+        ("and 1 more person".to_owned(), vec![EventLoss::Details])
+    );
+}
+
+#[test]
+fn a_crowd_beside_a_long_description_is_brought_in_soon() {
+    // Every beginning of an address is in it, and none of them whole.
+    let long = "guest1@example.co ".repeat(1_000_000);
+    let text = event(&format!(
+        "DESCRIPTION:guest7@example.com {long}\nLOCATION:guest8@example.com or https://example.com/8/map\n\
+         ATTACH:https://example.com/8/map\nATTACH:https://example.com/9/map\n{}",
+        guests(100_000)
+    ));
+    let (events, losses) = soon(|| brought(&text));
+    assert_eq!(losses, [EventLoss::Details]);
+    let said = words(&events[0]);
+    assert!(said.len() > long.len() && said.len() < long.len() + 2 * MOST_ENDING);
+    let (_, ending) = said.rsplit_once("\n\n").unwrap();
+    // Who is in its words already is not named again.
+    let has = |name: &str| ending.lines().any(|line| line == name);
+    assert!(has("guest6@example.com") && has("guest9@example.com"));
+    assert!(!has("guest7@example.com"));
+    // However long the description is, what stands in the location is seen.
+    assert!(!has("guest8@example.com"));
+    assert!(has("https://example.com/9/map") && !has("https://example.com/8/map"));
+}
+
+#[test]
+fn guests_who_stay_guests_are_all_there() {
+    let text = event(&format!(
+        "ORGANIZER:mailto:me@example.com\n{}",
+        guests(50_000)
+    ));
+    let (events, losses) = soon(|| brought(&text));
+    assert_eq!(losses, []);
+    assert_eq!(
+        events[0].draft.says.people.as_ref().map(Vec::len),
+        Some(50_000)
+    );
+}
+
+#[test]
+fn many_files_are_named_as_far_as_there_is_room() {
+    let file = |at| format!("ATTACH;VALUE=BINARY;ENCODING=BASE64;FILENAME={at}.png:aGFsbG8=\n");
+    let of = |count: usize| {
+        let files: String = (0..count).chain(0..count).map(file).collect();
+        soon(|| brought(&event(files.trim_end()))).1
+    };
+    let named = |count| (0..count).map(|at| EventLoss::File(Some(format!("{at}.png"))));
+    assert_eq!(of(MOST_FILES), named(MOST_FILES).collect::<Vec<_>>());
+    let all: Vec<_> = named(MOST_FILES)
+        .chain([EventLoss::MoreFiles(99_900)])
+        .collect();
+    assert_eq!(of(100_000), all);
+}
+
+#[test]
+fn many_links_are_named_as_far_as_there_is_room() {
+    let link = |at| format!("ATTACH:https://example.com/{at}/map\n");
+    let links = |count: usize| (0..count).map(link).collect::<String>();
+    let (events, losses) = brought(&event(links(MOST_LINKS).trim_end()));
+    assert_eq!(
+        (words(&events[0]).lines().count(), losses),
+        (MOST_LINKS, vec![])
+    );
+    let (events, losses) = soon(|| brought(&event(links(100_000).trim_end())));
+    assert_eq!(losses, [EventLoss::Details]);
+    assert_eq!(words(&events[0]).lines().count(), MOST_LINKS);
+
+    // One that alone is too long, and one that still has room after it.
+    let long = "x".repeat(MOST_ENDING);
+    let two = format!("ATTACH:https://example.com/{long}\nATTACH:https://example.com/map");
+    let (events, losses) = brought(&event(&two));
+    assert_eq!(losses, [EventLoss::Details]);
+    assert_eq!(words(&events[0]), "https://example.com/map");
+}
+
+/// What the descriptions end with is copied into each changed time that has a description of its own.
+#[test]
+fn changed_times_do_not_multiply_what_descriptions_end_with() {
+    let name = "n".repeat(200);
+    let people: String = (0..MOST_PEOPLE)
+        .map(|at| {
+            [
+                "ATTENDEE;CN=",
+                &name,
+                ":mailto:guest",
+                &at.to_string(),
+                "@example.com\n",
+            ]
+            .concat()
+        })
+        .collect();
+    let mut times = String::new();
+    for at in 0..2000 {
+        let (day, hour, minute) = (4 + at / 1440, at / 60 % 24, at % 60);
+        let id = format!("202503{day:02}T{hour:02}{minute:02}00");
+        write!(times,
+                "\nBEGIN:VEVENT\nUID:1\nRECURRENCE-ID;TZID={ZONE}:{id}\nDTSTART;TZID={ZONE}:{id}\nSUMMARY:Regatta\nDESCRIPTION:Time {at}\nEND:VEVENT"
+            )
+            .unwrap();
+    }
+    let series = event(&format!("RRULE:FREQ=DAILY\n{}", people.trim_end()));
+    let (events, losses) = soon(|| brought(&format!("{series}{times}")));
+    let [made] = &events[..] else {
+        panic!("{events:?}")
+    };
+    assert_eq!(losses, [EventLoss::Details]);
+    assert!(words(made).contains("guest0@example.com"));
+    let said = made
+        .apart
+        .iter()
+        .filter_map(|(_, wish)| wish.description.as_ref());
+    let said: Vec<_> = said.map(Description::as_str).collect();
+    assert_eq!(said.len(), 2000);
+    assert!(said[0].contains("guest0@example.com"));
+    assert_eq!(said[1999], "Time 1999");
+    let all: usize = said.iter().map(|said| said.len()).sum();
+    assert!(all < MOST_ENDINGS + 2000 * 20, "{all}");
+}
+
+#[test]
+fn a_new_face_at_one_time_of_a_series_is_seen() {
+    let series = event(&format!("RRULE:FREQ=WEEKLY\n{MEETING}"));
+    let one = |guest: &str| {
+        format!(
+            "{series}\nBEGIN:VEVENT\nUID:1\nRECURRENCE-ID;TZID={ZONE}:20250310T100000\nDTSTART;TZID={ZONE}:20250310T110000\nDTEND;TZID={ZONE}:20250310T120000\nSUMMARY:Regatta\nORGANIZER:mailto:me@example.com\nATTENDEE:mailto:{guest}\nEND:VEVENT"
+        )
+    };
+    assert_eq!(brought(&one("BEN@example.com")).1, []);
+    assert_eq!(brought(&one("zoe@example.com")).1, [EventLoss::Details]);
+}
+
+#[test]
+fn large_numbers_are_grouped() {
+    for (number, text) in [
+        (7, "7"),
+        (1000, "1,000"),
+        (1_204, "1,204"),
+        (1_000_050, "1,000,050"),
+    ] {
+        assert_eq!(grouped(number), text);
+    }
 }

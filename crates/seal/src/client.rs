@@ -8,7 +8,8 @@ use my_mail_confine::{Error as HelperError, Event, Helper, Limits, Program, Secr
 
 use crate::MESSAGE;
 use crate::facts::{
-    ChainFacts, Checked, PgpKey, PgpSignature, PgpState, SmimeSignature, are_certificates, hold_to,
+    ChainFacts, Checked, PgpKey, PgpSignature, PgpState, Place, SmimeSignature, are_certificates,
+    hold_to,
 };
 use crate::own::Looked;
 use crate::pgp::{self, Fingerprint, PublicKeys, SecretKey, Signatures, Subkey};
@@ -200,7 +201,7 @@ impl Seals {
         header: KeyHeader,
         own: Locked,
     ) -> Result<Vec<u8>, Error> {
-        let content = message.content().collect::<Vec<_>>().concat();
+        let content = message.content().joined();
         let content_header = message.content_header().clone();
         self.open_smime_content(content_header, &content, header, own)
             .await
@@ -490,10 +491,16 @@ impl Seals {
     /// [`Why::Damaged`] if the certificate cannot be read; [`Error::TooLarge`] if there is more than 60 MB of it; and as
     /// for [`check_smime`](Self::check_smime).
     pub async fn judge(&self, certificates: Certificates) -> Result<ChainFacts, Error> {
+        let given = (certificates.lists.len(), certificates.answers.len());
         let work = Work::Content(ContentWork::Judge(certificates));
         let mut done = self.ask(work, &[]).await?;
+        // A word for each that was given, or nobody could say which is meant.
+        let is_for_each = |place: &Place| (place.by_lists.len(), place.by_answers.len()) == given;
         match (done.answers.pop(), done.answers.len()) {
-            (Some(Answer::Judged(facts)), 0) => facts.checked().ok_or(Error::Nonsense),
+            (Some(Answer::Judged(facts)), 0) => facts
+                .checked()
+                .filter(|facts| facts.places.iter().all(is_for_each))
+                .ok_or(Error::Nonsense),
             (answer, _) => Err(cannot(answer.as_ref())),
         }
     }

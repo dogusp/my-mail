@@ -12,12 +12,14 @@ FocusScope {
     property bool roomy: true
 
     readonly property string mode: protection?.mode ?? "none"
-    readonly property bool on: mode !== "none"
+    // Whoever signs every message sees nothing of that here: the switch is then for encrypting alone, and off is signed.
+    readonly property bool signs: protection?.signs ?? false
+    readonly property bool on: mode === "encrypted" || (mode === "signed" && !signs)
     readonly property alias options: menu
 
     function toggle() {
         if (visible)
-            protection.setMode(on ? "none" : "encrypted")
+            protection.setMode(!on ? "encrypted" : signs ? "signed" : "none")
     }
 
     visible: protection?.can ?? false
@@ -45,7 +47,7 @@ FocusScope {
         // The chevron stands close to the word.
         rightPadding: root.roomy ? Theme.space4 : Theme.space6
         iconName: "lock"
-        text: root.mode === "signed" ? "Sign only" : "Encrypt"
+        text: root.on && root.mode === "signed" ? "Sign only" : "Encrypt"
         shortcut: "Ctrl+Shift+Y"
         onClicked: root.toggle()
         Keys.onDownPressed: (event) => {

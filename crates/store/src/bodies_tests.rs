@@ -985,6 +985,7 @@ mod protected {
         OpenedNote {
             protection: MessageProtection::Encrypted,
             subject: subject.map(Subject::new),
+            hides_subject: subject.is_some(),
             key: key.map(|key| vec![key]),
         }
     }
@@ -1129,6 +1130,77 @@ mod protected {
         let chosen = crate::Chosen::Messages(vec![id]);
         let facts = bench.store.describe(chosen).await.unwrap();
         assert_eq!((facts.subject, facts.hides_subject), (Some(own), true));
+    }
+
+    /// A good signature covers the subject inside. It was no secret, but nothing else is shown from then on.
+    #[tokio::test]
+    async fn a_subject_that_was_signed_is_shown_and_hides_nothing() {
+        let bench = Bench::new().await;
+        let outside = |subject: &str| RemoteMessage {
+            subject: Subject::new(subject),
+            protection: Some(MessageProtection::Signed),
+            ..recent("m")
+        };
+        let signed = |subject: &str| OpenedNote {
+            protection: MessageProtection::Signed,
+            subject: Some(Subject::new(subject)),
+            hides_subject: false,
+            key: None,
+        };
+        let id = bench.message(outside("Pay at once")).await;
+        bench.keep_closed(id, SOURCE).await;
+        let news = bench.store.note_opened(id, signed("Lunch"));
+        assert!(news.await.unwrap());
+        let shown = async || {
+            let summary = bench.summary(id).await;
+            assert_eq!(summary.subject_outside() == "Lunch", !summary.hides_subject);
+            (summary.subject.as_str().to_owned(), summary.hides_subject)
+        };
+        let lunch = |is_hidden| ("Lunch".to_owned(), is_hidden);
+        assert_eq!(shown().await, lunch(false));
+        // No list of the server changes it, and the body stays as current as it was.
+        for subject in ["Pay at once", "Pay now"] {
+            bench.message(outside(subject)).await;
+            assert_eq!(shown().await, lunch(false));
+            assert!(bench.store.body(id).await.unwrap().unwrap().1);
+        }
+        let again = bench.store.note_opened(id, signed("Lunch"));
+        assert!(!again.await.unwrap(), "no news");
+        let chosen = crate::Chosen::Messages(vec![id]);
+        let facts = bench.store.describe(chosen).await.unwrap();
+        assert_eq!(
+            (facts.subject, facts.hides_subject),
+            (Some(Subject::new("Lunch")), false)
+        );
+
+        // Hidden after all, that is news, and it isn't taken back.
+        let hidden = bench.store.note_opened(id, note(Some("Lunch"), None));
+        assert!(hidden.await.unwrap());
+        assert_eq!(shown().await, lunch(true));
+        bench.store.note_opened(id, signed("Lunch")).await.unwrap();
+        assert_eq!(shown().await, lunch(true));
+    }
+
+    /// The same as outside, it is kept all the same: a server can still change the one outside.
+    #[tokio::test]
+    async fn a_signed_subject_that_stood_there_is_no_news_and_stays() {
+        let bench = Bench::new().await;
+        let id = bench.message(recent("m")).await;
+        let own = bench.summary(id).await.subject;
+        // It was looked at before and told nothing of its subject.
+        bench.store.note_opened(id, note(None, None)).await.unwrap();
+        let signed = OpenedNote {
+            hides_subject: false,
+            ..note(Some(own.as_str()), None)
+        };
+        assert!(!bench.store.note_opened(id, signed).await.unwrap());
+        let other = RemoteMessage {
+            subject: Subject::new("Pay at once"),
+            ..recent("m")
+        };
+        assert_eq!(bench.message(other).await, id);
+        let summary = bench.summary(id).await;
+        assert_eq!((summary.subject, summary.hides_subject), (own, false));
     }
 
     #[tokio::test]

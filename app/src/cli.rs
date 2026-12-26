@@ -75,8 +75,9 @@ pub(crate) fn usage() -> String {
     format!(
         "Usage: my-mail [OPTIONS] [MAILTO-LINK | FILE.eml]\n\
          \n\
-         A mail client for Microsoft 365 and Outlook.com. With a mailto: link it writes a\n\
-         message to its address, and a message that is a file (.eml) it shows.\n\
+         A mail client for Microsoft 365, Gmail and any other mail server. With a mailto:\n\
+         link it writes a message to its address, and a message that is a file (.eml)\n\
+         it shows.\n\
          \n\
          Options:\n\
          \x20 --theme <system|light|dark>  Colour theme (default: as in the settings)\n\

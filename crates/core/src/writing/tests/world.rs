@@ -84,6 +84,9 @@ pub(super) trait World: Sized {
     /// my-mail ended, or was killed. A request that was on its way then is still done, and nobody hears of it.
     fn ended(&self, _is_killed: bool) {}
 
+    /// The first account leaves my-mail. What was on its way for it is given up, at once or a little later, and nobody hears of it either.
+    fn account_left(&self) {}
+
     /// Whether nothing of ours lies at these servers that is not wanted any more. `rows` is what is here.
     fn is_tidy(&self, _rows: &[DraftRow]) -> bool {
         true

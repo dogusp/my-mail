@@ -18,6 +18,9 @@ Item {
 
     readonly property bool several: reading.state === "several"
 
+    // "Flag" becomes "Clear flag", and all the buttons are made anew.
+    KeyboardKeeper { place: rows }
+
     component Action: Button {
         required property string command
 

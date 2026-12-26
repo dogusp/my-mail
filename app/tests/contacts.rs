@@ -289,6 +289,18 @@ fn step(app: &mut App, keys: &[u32], item: &str) {
     app.focus(item);
 }
 
+/// Tab until the keyboard is on `item`.
+fn tab_to(app: &mut App, item: &str) {
+    for _ in 0..40 {
+        app.press(&[keysym::TAB]);
+        let moved = app.expect("focus moved item=");
+        if moved.contains(&format!("item={item} ")) {
+            return;
+        }
+    }
+    panic!("Tab never reaches {item}");
+}
+
 /// "Allow contacts", at the foot of the list: Microsoft is asked in the browser, and its people come.
 fn allow_contacts(desk: &Desk, app: &mut App) {
     desk.answers.lock().unwrap().push(Answer::Contacts);
@@ -586,5 +598,100 @@ fn there_is_one_place_at_a_time_in_a_narrow_window() {
     pictured(&desk, "narrow-form");
     step(&mut app, &[keysym::ESCAPE], "backToContacts");
     step(&mut app, &[keysym::ESCAPE], "contactsList");
+    app.quit();
+}
+
+/// A group of the contacts, and somebody only the organisation's directory knows, are written to from the keyboard. The directory is asked
+/// when its line is pressed, not before.
+#[test]
+fn a_group_and_a_colleague_are_written_to_with_the_keyboard() {
+    let Some((mut desk, _servers)) = desk_with_three((1280, 800)) else {
+        return;
+    };
+    {
+        let mut mailbox = desk.graph.mailbox();
+        for id in ["contact-1", "contact-2"] {
+            let group = json!({"categories": ["Platform team"]});
+            mailbox.contacts().change_elsewhere(id, &group);
+        }
+        mailbox.directory().push(json!({
+            "id": "p1", "displayName": "Priya Shah", "givenName": "Priya", "surname": "Shah",
+            "mail": "priya@example.com", "jobTitle": "Lawyer",
+        }));
+    }
+    let Some(eyes) = Eyes::open(&mut desk) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must have at-spi2-core for this test"
+        );
+        eprintln!("skipped: at-spi2-core is not installed");
+        return;
+    };
+    let mut app = start(&desk);
+    open_contacts(&mut app);
+    allow_contacts(&desk, &mut app);
+    step(&mut app, &[keysym::CONTROL, key(b'1')], "messageList");
+    app.press(&[keysym::CONTROL, key(b'n')]);
+    app.expect("writing windows shown windows=1");
+    app.keys.as_mut().unwrap().go_to_new_window();
+    app.focus("toInput");
+
+    // The group is the only one it could be, and Enter takes it.
+    write(&app, "plat");
+    desk.wait_until("the group is suggested", |desk| {
+        eyes.sees(desk, "Platform team, Group")
+    });
+    pictured(&desk, "write-group");
+    app.press(&[keysym::RETURN]);
+    step(&mut app, &[keysym::LEFT], "toChip0");
+    eyes.hears("Platform team, group of 2");
+    // Its people, and back to the chip.
+    step(&mut app, &[keysym::RETURN], "menu-show-people");
+    app.press(&[keysym::RETURN]);
+    app.focus("peopleList");
+    pictured(&desk, "write-group-people");
+    step(&mut app, &[keysym::ESCAPE], "toChip0");
+    step(&mut app, &[keysym::RIGHT], "toInput");
+
+    // Nobody of the contacts is called so. The browser asks once, and then the directory answers.
+    write(&app, "pri");
+    let line = "Search example.com for “pri”";
+    desk.wait_until("the directory is offered", |desk| eyes.sees(desk, line));
+    assert!(!eyes.sees(&desk, "Priya Shah"), "nobody asked it");
+    app.press(&[keysym::DOWN]);
+    app.press(&[keysym::RETURN]);
+    desk.wait_until("the colleague is found", |desk| {
+        eyes.sees(desk, "Priya Shah, priya@example.com, example.com")
+    });
+    pictured(&desk, "write-directory");
+    app.press(&[keysym::RETURN]);
+    step(&mut app, &[keysym::LEFT], "toChip1");
+    eyes.hears("Priya Shah");
+    step(&mut app, &[keysym::RIGHT], "toInput");
+    pictured(&desk, "write-chips");
+
+    // Everybody of the group gets the mail, each by an address of their own.
+    tab_to(&mut app, "subjectInput");
+    write(&app, "plan");
+    app.press(&[keysym::CONTROL, keysym::RETURN]);
+    app.expect("writing windows shown windows=0");
+    desk.wait_up_to(UNTIL_SENT, "the mail is sent", |desk| {
+        desk.graph.mailbox().wrote("/send") == 1
+    });
+    let people = {
+        let mailbox = desk.graph.mailbox();
+        let mut messages = mailbox.messages.values();
+        let sent = messages.find(|message| message.folder == "f-sent");
+        sent.expect("it is in Sent Items").properties["toRecipients"].clone()
+    };
+    let people = people.as_array().unwrap().iter();
+    let mut to: Vec<&str> = people
+        .map(|one| one["emailAddress"]["address"].as_str().unwrap())
+        .collect();
+    to.sort_unstable();
+    assert_eq!(
+        to,
+        ["lena@example.com", "priya@example.com", "tom@example.com"]
+    );
     app.quit();
 }

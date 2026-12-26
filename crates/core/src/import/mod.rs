@@ -47,7 +47,7 @@ pub(crate) use homes::{Answer, Homes, RealHomes};
 pub use losses::{ImportLossKind, ImportLossRow};
 pub use view::{
     ImportCommand, ImportDialog, ImportEvent, ImportFolderRow, ImportLabelRow, ImportLeftOut,
-    ImportNotNow, ImportPlace, ImportReason, ImportRefusal, ImportRow, ImportShelfRow,
+    ImportNotNow, ImportPlace, ImportReason, ImportRefusal, ImportRow, ImportShelfRow, ImportStays,
     ImportTarget, ImportThings, ImportTick, ImportTrouble, ImportUnsure, ImportWhere, TakesImports,
     TakesThings,
 };

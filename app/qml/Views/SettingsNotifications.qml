@@ -11,7 +11,33 @@ SettingsPage {
 
     readonly property list<string> levels: ["full", "sender", "hidden"]
 
+    // Whether it is refused is asked when the page comes, and again when the user comes back from the system's settings. On the Mac alone.
+    readonly property bool asks: Session.system === "macos" && visible && Window.active
+
     title: "Notifications"
+    onAsksChanged: {
+        if (asks)
+            page.notifications.askRefused()
+    }
+    Component.onCompleted: {
+        if (asks)
+            page.notifications.askRefused()
+    }
+
+    SettingsNotice {
+        objectName: "notificationsRefused"
+        visible: Session.system === "macos" && page.notifications.isRefused && page.notifications.showNotifications
+        width: parent.width
+        title: "macOS doesn't let my-mail show notifications"
+        textName: "notificationsRefusedText"
+        text: "Until they are allowed you see new mail only here, in my-mail."
+        buttons: Button {
+            objectName: "openSystemSettings"
+            size: Button.Small
+            text: "Open System Settings"
+            onClicked: page.notifications.openSystemSettings()
+        }
+    }
 
     SettingsHeading {
         gap: Theme.space10

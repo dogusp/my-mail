@@ -107,6 +107,8 @@ Dialog {
     contentItem: FocusScope {
         implicitWidth: dialog.preferredWidth
         implicitHeight: dialog.preferredHeight
+        // From the buttons too, which stand under what scrolls.
+        Keys.onPressed: (event) => event.accepted = page.scrollWith(event)
 
         // The keyboard begins here, until the step is there: the scope itself would give it to what had it when the dialog
         // was closed, which can be on another step.

@@ -31,6 +31,7 @@ use super::calendar_change_text::would_be_readable;
 use super::invitation_text;
 use super::keys_text::{self, trouble};
 use super::list_rows::common;
+use super::mail_data::{MailData, SERVER};
 use super::mail_page::{Missing, Page, PublishedPage, SharedRoom, publish};
 use super::meeting_proposal_view::{About, Proposal};
 use super::message_text::{first_name, subject_outside};
@@ -315,6 +316,21 @@ pub(crate) enum Offer {
     ShowContact(my_mail_core::contacts::ContactId),
     /// This event in the calendar, on this day.
     ShowEvent(my_mail_core::calendar::Key, my_mail_core::Day),
+    /// A new mail to these people of a meeting.
+    WriteTo {
+        account: my_mail_core::AccountId,
+        to: Vec<my_mail_core::Recipient>,
+        subject: my_mail_core::Subject,
+    },
+    /// The window of this event.
+    EventWindow(my_mail_core::calendar::Key),
+    /// Goes on with this change of the calendar that stopped, with what has to be asked about it first.
+    GoOnWith(Box<my_mail_core::calendar::WaitingChange>),
+    /// Makes a copy of this event in the calendar for new events.
+    CopyEvent {
+        key: my_mail_core::calendar::Key,
+        title: String,
+    },
     /// The form of an event that was kept or thrown away.
     EventForm(super::event_desk::Opening),
     /// The small panel of a new event, with what was typed when it was closed.
@@ -594,6 +610,8 @@ pub(crate) struct ReadingView {
     uses: u64,
     /// The names of the user's accounts and their addresses.
     accounts: Vec<(String, String)>,
+    /// The accounts alone, for whose server didn't answer.
+    data: MailData,
     effects: Vec<Effect>,
     /// Chooses the word that marks where messages begin and end for a screen reader.
     seed: usize,
@@ -798,7 +816,10 @@ impl ReadingView {
         let summary = &message.read.message;
         let from = summary.from.as_ref();
         let own = words::is_own(&message.read, from);
-        let (body, error) = (&message.body, words::body_error(&message.body));
+        let (body, error) = {
+            let whose = self.data.server_name(Some(summary.account));
+            (&message.body, words::body_error(&message.body, whose))
+        };
         let mut row = Row {
             id: (pane, RowId::Message(summary.id)),
             more: String::new(),
@@ -1088,14 +1109,16 @@ impl ReadingView {
                 }
             }
             ReadingEvent::File { file, state } => self.file_told(file, state),
-            ReadingEvent::SaveAllFailed { problem, .. } => {
-                let text = format!("Couldn't save the files. {}", words::file_reason(&problem));
+            ReadingEvent::SaveAllFailed { message, problem } => {
+                let whose = self.data.server_name(self.account_with(message));
+                let why = words::file_reason(&problem, whose);
+                let text = format!("Couldn't save the files. {why}");
                 self.effects.push(Effect::Tell(Notice::error(text)));
             }
-            ReadingEvent::RemoveFromCalendarFailed { problem, .. } => {
+            ReadingEvent::RemoveFromCalendarFailed { message, problem } => {
                 let text = format!(
                     "Couldn't remove the meeting from your calendar. {}",
-                    words::reason(problem.reason)
+                    words::reason(problem.reason, self.calendar_server(message))
                 );
                 self.effects.push(Effect::Tell(Notice::error(text)));
             }
@@ -1137,6 +1160,18 @@ impl ReadingView {
             }
             _ => {}
         }
+    }
+
+    /// The account of a message that is shown.
+    fn account_with(&self, id: MessageId) -> Option<AccountId> {
+        let message = self.messages.iter().find(|one| one.id() == id);
+        message.map(|one| one.read.message.account)
+    }
+
+    /// Whose calendar an invitation is about, at the start of a sentence.
+    fn calendar_server(&self, id: MessageId) -> &'static str {
+        let account = self.account_with(id);
+        self.data.company(account.as_slice())
     }
 
     /// The message of a showing that is on screen.
@@ -1293,6 +1328,7 @@ impl ReadingView {
             let known = (invitation.title.clone(), AnswerProgress::None);
             self.answered.entry(message).or_insert(known);
         }
+        let whose = self.calendar_server(message);
         if let Some((title, before)) = self.answered.get_mut(&message) {
             let after = invitation.progress.clone();
             let changed = std::mem::replace(before, after.clone()) != after;
@@ -1301,7 +1337,7 @@ impl ReadingView {
                 AnswerProgress::Failed(problem) if changed => {
                     let text = format!(
                         "Couldn't send your answer{about}. {}",
-                        words::reason(problem.reason)
+                        words::reason(problem.reason, whose)
                     );
                     self.answered.remove(&message);
                     self.effects.push(Effect::Tell(Notice::error(text)));
@@ -1391,6 +1427,11 @@ impl ReadingView {
         self.accounts = accounts;
     }
 
+    /// The same accounts, without their folders: for whose server didn't answer.
+    pub(crate) fn set_data(&mut self, data: MailData) {
+        self.data = data;
+    }
+
     /// A button that belongs to what is said of a message, or of one of its parts.
     pub(crate) fn act(&mut self, row: usize, part: &str, act: &str) {
         let Some(act) = Act::ALL.into_iter().find(|one| one.id() == act) else {
@@ -1452,6 +1493,7 @@ impl ReadingView {
                 self.effects.extend(address.map(Effect::ShowPerson));
             }
             Act::AddKey => self.effects.push(Effect::Key(KeyHelp::AddFromFile)),
+            Act::TrustCompany => self.effects.push(Effect::Key(KeyHelp::TrustCompany)),
             Act::OpenPart => self.send(ReadingCommand::OpenPart {
                 pane,
                 message,
@@ -1705,7 +1747,7 @@ impl ReadingView {
 
     pub(crate) fn copy_error_details(&mut self, row: usize) {
         if let Some((_, message)) = self.at(row) {
-            let (_, details) = words::body_error(&message.body);
+            let (_, details) = words::body_error(&message.body, SERVER);
             if !details.is_empty() {
                 self.effects.push(Effect::Copy(details));
             }

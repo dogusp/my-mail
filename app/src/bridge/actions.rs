@@ -368,6 +368,10 @@ impl qobject::Actions {
                 let changes = waiting.changes;
                 hub::status(move |status| status.show_waiting(changes));
             }
+            ActionEvent::WaitsLong(waits) => {
+                let waits = waits.clone();
+                hub::status(move |status| status.show_long_waits(waits));
+            }
             _ => {}
         }
     }
@@ -641,7 +645,11 @@ impl qobject::Actions {
             "outside" => Went::Nowhere,
             _ => Went::Back,
         };
-        let (command, notice) = self.as_mut().rust_mut().drag.end(went);
+        let whose = acting::with(|acting| {
+            let account = acting.account(true);
+            acting.data.server_name(account).to_owned()
+        });
+        let (command, notice) = self.as_mut().rust_mut().drag.end(went, &whose);
         if let Some(command) = command {
             send(command);
         }

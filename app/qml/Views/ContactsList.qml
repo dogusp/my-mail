@@ -80,6 +80,13 @@ FocusScope {
         }
     }
 
+    // Its button goes with the banner.
+    KeyboardKeeper {
+        place: banner
+        nearby: false
+        onLeft: (reason) => pane.focusList(reason)
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -158,6 +165,8 @@ FocusScope {
         }
 
         CalendarNotice {
+            id: banner
+
             objectName: "contactsBanner"
             Layout.fillWidth: true
             Layout.leftMargin: Theme.space12

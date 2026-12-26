@@ -71,20 +71,28 @@ fn smime(state: SmimeState) -> SmimeSignature {
     }
 }
 
-fn judged(chain: Chain, places: usize) -> Answer {
+fn facts(chain: Chain, places: usize) -> ChainFacts {
     let place = Place {
+        certificate: [7; 32],
+        withdrawn: None,
         lists: vec![
             "file:///etc/passwd".into(),
             "http://example.org/list".into(),
         ],
         ask: Some(("https://example.org/".into(), vec![0; 5000])),
+        by_lists: Vec::new(),
+        by_answers: Vec::new(),
     };
-    Answer::Judged(ChainFacts {
+    ChainFacts {
         chain,
         validity: Validity::Ended,
         withdrawal: Withdrawal::No,
         places: vec![place; places],
-    })
+    }
+}
+
+fn judged(chain: Chain, places: usize) -> Answer {
+    Answer::Judged(facts(chain, places))
 }
 
 /// A packet with a part of a key: the version, when it was made, its kind, and something.
@@ -303,6 +311,21 @@ fn lie(number: u8) -> (Vec<Answer>, Vec<u8>) {
         b'u' => vec![judged(Chain::Trusted, 8)],
         b'v' => vec![judged(Chain::Trusted, 9)],
         b'w' => vec![judged(Chain::Trusted, 1), judged(Chain::Trusted, 1)],
+        // It was taken back, and nothing that was given says so.
+        b'W' => {
+            let mut facts = facts(Chain::Trusted, 2);
+            facts.places[1].withdrawn = Some(Withdrawn {
+                when: Some(1),
+                why: WhyWithdrawn::Unsafe,
+            });
+            vec![Answer::Judged(facts)]
+        }
+        // It says when a list was made that nobody gave it.
+        b'V' => {
+            let mut facts = facts(Chain::Trusted, 1);
+            facts.places[0].by_lists = vec![Some(1)];
+            vec![Answer::Judged(facts)]
+        }
         _ => panic!("a secret"),
     };
     let content = match number {

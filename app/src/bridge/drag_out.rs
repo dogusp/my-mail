@@ -100,10 +100,11 @@ impl DragOut {
     }
 
     /// The messages were let go. What went wrong is said only when they were to go somewhere else.
-    pub(crate) fn end(&mut self, went: Went) -> (Option<Command>, Option<Notice>) {
+    /// `whose` is as in [`file_reason`].
+    pub(crate) fn end(&mut self, went: Went, whose: &str) -> (Option<Command>, Option<Notice>) {
         let step = std::mem::take(&mut self.step);
         let notice = if went == Went::Nowhere {
-            said(&step).map(Notice::error)
+            said(&step, whose).map(Notice::error)
         } else {
             None
         };
@@ -116,7 +117,7 @@ impl DragOut {
 }
 
 /// Why nothing went out.
-fn said(step: &Step) -> Option<String> {
+fn said(step: &Step, whose: &str) -> Option<String> {
     Some(match step {
         Step::None | Step::There(_) => return None,
         Step::TooMany => "Up to 100 messages can be dragged out at once. “Save…” in Settings saves more.".to_owned(),
@@ -124,7 +125,7 @@ fn said(step: &Step) -> Option<String> {
         Step::Naming | Step::Fetching => {
             "Nothing was saved: the files weren't ready yet. Hold them outside the window a little longer.".to_owned()
         }
-        Step::Failed(problem) => format!("Couldn't save the message. {}", file_reason(problem)),
+        Step::Failed(problem) => format!("Couldn't save the message. {}", file_reason(problem, whose)),
     })
 }
 
@@ -194,20 +195,23 @@ mod tests {
             .collect();
         assert_eq!(paths, files);
         assert!(drag.urls()[0].is_ascii(), "as an address is written");
-        assert_eq!(drag.end(Went::Out), (Some(over(true)), None));
+        assert_eq!(drag.end(Went::Out, "Google"), (Some(over(true)), None));
         assert_eq!(drag.urls(), [""; 0]);
-        assert_eq!(drag.end(Went::Back), (None, None));
+        assert_eq!(drag.end(Went::Back, "Google"), (None, None));
     }
 
     #[test]
     fn let_go_too_early_nothing_is_kept() {
-        let (command, notice) = fetching().end(Went::Nowhere);
+        let (command, notice) = fetching().end(Went::Nowhere, "Google");
         assert_eq!(command, Some(over(false)));
         assert!(notice.unwrap().text.starts_with("Nothing was saved: "));
-        assert_eq!(fetching().end(Went::Back), (Some(over(false)), None));
+        assert_eq!(
+            fetching().end(Went::Back, "Google"),
+            (Some(over(false)), None)
+        );
         let mut drag = DragOut::default();
         drag.begin(chosen(), 1);
-        assert_eq!(drag.end(Went::Back), (None, None));
+        assert_eq!(drag.end(Went::Back, "Google"), (None, None));
         let late = named(1, MessageId::from_raw(7).into_iter().collect());
         assert_eq!(drag.apply(&late), None);
     }
@@ -218,12 +222,12 @@ mod tests {
         assert_eq!(drag.begin(None, 1), None);
         assert_eq!(drag.begin(chosen(), 0), None);
         assert_eq!(drag.begin(chosen(), 101), None);
-        let (command, notice) = drag.end(Went::Nowhere);
+        let (command, notice) = drag.end(Went::Nowhere, "Google");
         assert_eq!(command, None);
         assert!(notice.unwrap().text.starts_with("Up to 100 messages"));
         assert!(drag.begin(chosen(), 100).is_some());
         assert_eq!(drag.apply(&named(1, Vec::new())), None);
-        let (command, notice) = drag.end(Went::Nowhere);
+        let (command, notice) = drag.end(Went::Nowhere, "Google");
         assert_eq!(command, None);
         assert_eq!(
             notice.unwrap().text,
@@ -234,18 +238,19 @@ mod tests {
     #[test]
     fn a_failure_is_said_when_they_were_to_go_out() {
         let problem = Problem {
-            reason: ProblemReason::Offline,
+            reason: ProblemReason::NoAnswer,
             details: String::new(),
         };
         for (went, said) in [(Went::Nowhere, true), (Went::Back, false)] {
             let mut drag = fetching();
             drag.apply(&fetched(1, Err(FileProblem::Fetch(problem.clone()))));
             assert_eq!(drag.urls(), [""; 0]);
-            let (command, notice) = drag.end(went);
+            let (command, notice) = drag.end(went, "Google");
             assert_eq!(command, None, "the core has nothing left");
             assert_eq!(notice.is_some(), said);
             assert!(
-                notice.is_none_or(|notice| notice.text.starts_with("Couldn't save the message. "))
+                notice.is_none_or(|notice| notice.text
+                    == "Couldn't save the message. Google didn't answer as expected. Trying again usually helps.")
             );
         }
     }

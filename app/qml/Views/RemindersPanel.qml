@@ -43,6 +43,9 @@ FocusScope {
         panel.finish(() => panel.reminders.gotIt())
     }
 
+    // "Join" goes with a meeting that is over.
+    KeyboardKeeper { place: panel }
+
     FloatingSurface {
         anchors.fill: parent
         elevation: FloatingSurface.Popup
@@ -77,7 +80,8 @@ FocusScope {
         anchors.bottomMargin: Theme.space14
         x: Theme.space16
         width: parent.width - 2 * x
-        model: panel.reminders.rows
+        // By their number: the times are counted down in a new list, and "Join" would lose the keyboard with each.
+        model: panel.reminders.rows.length
         clip: true
         spacing: Theme.space10
         boundsBehavior: Flickable.StopAtBounds
@@ -90,7 +94,7 @@ FocusScope {
             id: row
 
             required property int index
-            required property var modelData
+            readonly property var modelData: panel.reminders.rows[index] ?? ({ title: "", time: "", shape: "", colour: "", joinable: false })
 
             objectName: "reminder" + index
             width: ListView.view.width

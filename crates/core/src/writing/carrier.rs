@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use my_mail_compose::{FailureReason, Outcome, Wait};
 use my_mail_graph::GraphError;
-use my_mail_model::{EmailAddress, Timestamp};
+use my_mail_model::{AccountId, EmailAddress, Timestamp};
 use my_mail_provider::ErrorKind;
 use my_mail_provider::gmail_post::GmailPostError;
 use my_mail_provider::post::{
-    Delivery, Envelope, MarkError, Next, Post, PostError, Refusal, Sealed as Handing,
+    Delivery, Envelope, MarkError, Next, Post, PostError, PostLimits, Refusal, Sealed as Handing,
 };
-use my_mail_store::{Store, StoreError};
+use my_mail_store::{PostTakes, Store, StoreError};
 
 use super::seal::{Look, NotSealed, look};
 use super::server_draft::{Remedy, later, remedy};
@@ -35,6 +35,8 @@ pub(super) struct Pauses<'a> {
 /// A sealed mail as it is stored.
 #[derive(Clone)]
 pub(super) struct Load {
+    /// Whose mail it is.
+    pub(super) account: AccountId,
     /// The name of its bytes in the store.
     pub(super) file: String,
     /// What was found when they were written.
@@ -109,7 +111,9 @@ where
         // The addresses were tried when it was sealed, so what is stored is not what was written.
         let envelope =
             Envelope::new(&load.sender, &load.recipients).map_err(|_| NotHanded::Damaged)?;
-        Ok((bytes, envelope, post.connect().await?))
+        let connection = post.connect().await?;
+        note_limits(store, load.account, connection.limits()).await;
+        Ok((bytes, envelope, connection))
     };
     let ready = tokio::select! {
         biased;
@@ -135,6 +139,18 @@ where
         }
         Delivery::NotSent(error) => Handed::Not(error.into()),
         Delivery::Unknown => Handed::Unknown,
+    }
+}
+
+/// Keeps what the server says that it takes: the next mail that doesn't fit is told so while it is written.
+async fn note_limits(store: &Store, account: AccountId, limits: PostLimits) {
+    let said = PostTakes {
+        max_size: limits.max_size,
+        eight_bit: limits.takes_8bit,
+        international: limits.takes_international,
+    };
+    if let Err(error) = store.note_post_takes(account, said, Timestamp::now()).await {
+        tracing::warn!(%error, "what a server takes could not be written down");
     }
 }
 

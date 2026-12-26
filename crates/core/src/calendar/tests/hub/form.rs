@@ -165,6 +165,75 @@ fn stand_up(lines: &str) -> String {
     )
 }
 
+/// The form of an event that is saved names the calendars it can be moved to, and follows it there. While it is on its way it stays on it.
+#[tokio::test]
+async fn a_form_follows_its_event_to_another_calendar() {
+    let fake = dav().await;
+    fake.add_collection(Kind::Calendars, "home", "Home");
+    let mut bench = Bench::new(vec![at_dav(&fake).await]).await;
+    let (key, _) = bench.opens(1, "stand-up").await;
+    bench.settle().await;
+    // One that opens now has everything that is known.
+    bench.fills(1, FormAct::Close);
+    bench.ends(1).await;
+    bench.fills(2, FormAct::Edit { key: key.clone() });
+    let shown = bench.form(2, |shown| shown.calendars.len() == 2).await;
+    let from = shown.calendar;
+    let other = shown.calendars.iter().find(|one| Some(one.id) != from);
+    let to = other.unwrap().id;
+    // The calendar of an event that is saved is nothing that stands in its form.
+    bench.sets(2, FormValue::Calendar(to));
+    let shown = bench.form(2, |_| true).await;
+    assert_eq!((shown.calendar, shown.is_changed), (from, false));
+
+    // `does` takes in what the form says meanwhile, so it is asked again after it.
+    bench.does(&Act::Move { key, to }, Agreed::default()).await;
+    bench.sets(2, title("Offsite"));
+    let shown = bench
+        .form(2, |shown| {
+            shown.calendar == Some(to) && shown.is_moving && shown.is_changed
+        })
+        .await;
+    assert!(shown.key.is_some() && shown.elsewhere.is_none());
+    assert_eq!(shown.calendars.len(), 1);
+    bench.waits_out();
+    holds(&fake, "home", 1).await;
+    let shown = bench.form(2, |shown| shown.calendars.len() == 2).await;
+    assert!(!shown.is_moving);
+    assert_eq!((shown.calendar, shown.edits), (Some(to), Edits::All));
+    assert_eq!(shown.says.title, "Offsite");
+    bench.stop().await;
+}
+
+/// Somebody else's meeting stays where it came to, unless its server moves files as they are, and then inside the account alone.
+#[tokio::test]
+async fn a_form_of_somebody_elses_meeting_names_calendars_of_its_account_alone() {
+    let (first, second) = (dav().await, FakeDav::start(Manner::default()).await);
+    first.remove("work", "stand-up.ics");
+    first.add_collection(Kind::Calendars, "home", "Home");
+    first.put(
+        "work",
+        "stand-up.ics",
+        stand_up(
+            "ORGANIZER:mailto:mara@example.org\r\nATTENDEE:mailto:mara@example.org\r\n\
+             ATTENDEE;PARTSTAT=ACCEPTED:mailto:me1@example.com",
+        ),
+    );
+    let places = vec![at_dav(&first).await, at_dav(&second).await];
+    let mut bench = Bench::new(places).await;
+    let (key, _) = bench.opens(1, "stand-up").await;
+    bench.settle().await;
+    bench.fills(1, FormAct::Close);
+    bench.ends(1).await;
+    bench.fills(2, FormAct::Edit { key });
+    let shown = bench.form(2, |shown| shown.calendars.len() == 2).await;
+    assert_eq!(bench.store.calendars().await.unwrap().len(), 3);
+    let account = bench.account(0);
+    assert!(shown.calendars.iter().all(|one| one.account == account));
+    assert_eq!(shown.edits, Edits::OwnPart);
+    bench.stop().await;
+}
+
 #[tokio::test]
 async fn a_new_event_is_written_kept_sent_and_brought_back() {
     let fake = dav().await;

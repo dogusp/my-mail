@@ -8,9 +8,9 @@ use cxx_qt_lib::QString;
 use my_mail_core::{Event, MessageId, ReadingEvent};
 
 use super::desktop::parent_window;
-use super::hub;
 use super::message_source_view::{Effect, Face, SourceView};
 use super::sign_in::send;
+use super::{acting, hub};
 use crate::context;
 use crate::dispatch::Delivery;
 
@@ -54,6 +54,8 @@ pub struct MessageSourceRust {
     note: QString,
     problem: QString,
     face: Face,
+    /// The server of the message that was opened or saved last, for the words of what goes wrong.
+    whose: String,
     view: SourceView,
 }
 
@@ -78,7 +80,10 @@ impl cxx_qt::Initialize for qobject::MessageSource {
                 return Delivery::Delivered;
             }
             let event = event.clone();
-            match thread.queue(move |source| source.with(|view| view.apply(&event))) {
+            match thread.queue(move |source| {
+                let whose = source.whose.clone();
+                source.with(|view| view.apply(&event, &whose));
+            }) {
                 Ok(()) => Delivery::Delivered,
                 Err(_) => Delivery::Gone,
             }
@@ -109,7 +114,7 @@ impl qobject::MessageSource {
             self.as_mut().note_changed();
         }
         if before.problem != next.problem {
-            self.as_mut().rust_mut().problem = QString::from(next.problem);
+            self.as_mut().rust_mut().problem = QString::from(&next.problem);
             self.as_mut().problem_changed();
         }
         // Last, so that what a view shows for it is there already.
@@ -120,11 +125,21 @@ impl qobject::MessageSource {
         }
     }
 
-    pub(crate) fn open(self: Pin<&mut Self>, message: MessageId) {
+    /// Both are about a message that is chosen or read, so its account is the chosen one.
+    fn note_server(self: Pin<&mut Self>) {
+        self.rust_mut().whose = acting::with(|acting| {
+            let account = acting.account(true);
+            acting.data.server_name(account).to_owned()
+        });
+    }
+
+    pub(crate) fn open(mut self: Pin<&mut Self>, message: MessageId) {
+        self.as_mut().note_server();
         self.with(|view| Some(view.open(message)));
     }
 
-    pub(crate) fn save(self: Pin<&mut Self>, message: MessageId, subject: &str) {
+    pub(crate) fn save(mut self: Pin<&mut Self>, message: MessageId, subject: &str) {
+        self.as_mut().note_server();
         self.with(|view| view.save(message, subject, parent_window()));
     }
 

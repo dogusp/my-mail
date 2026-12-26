@@ -1200,6 +1200,7 @@ FocusScope {
         signIn: screen.signIn
         onSignInRequested: screen.signInRequested(false)
         onOutboxRequested: screen.outbox.open()
+        onFocusLeft: (reason) => screen.focusMain(reason)
         onAgeRequested: screen.settingRequested("About/version")
         onImportRequested: screen.settingRequested("Import and export")
     }

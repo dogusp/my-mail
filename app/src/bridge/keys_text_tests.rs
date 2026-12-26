@@ -212,6 +212,10 @@ fn troubles_are_said_as_designed() {
             KeyTrouble::Easy(Easy::Own),
             "Your own address or name is easy to guess. Use four or five words that don't belong together.",
         ),
+        (
+            KeyTrouble::Easy(Easy::Number),
+            "A number alone is easy to guess. Use four or five words that don't belong together.",
+        ),
         (KeyTrouble::TooShort, "At least 12 characters."),
         (KeyTrouble::OnlyPublic, "This file has no key in it."),
         // 17 is DSA (RFC 9580, 9.1).
@@ -245,6 +249,28 @@ fn troubles_are_said_as_designed() {
         not_backed_up(&KeyTrouble::WrongPassphrase),
         "That isn't the passphrase of this key."
     );
+}
+
+/// Never the whole number: a message that was never opened here doesn't say which key it needs.
+#[test]
+fn how_many_messages_need_a_key_is_said_as_the_least_there_are() {
+    let said = [
+        (
+            0,
+            "my-mail found no message that needs this key, but there may be some that you haven't opened here.",
+        ),
+        (
+            1,
+            "At least 1 encrypted message can be read only with this key. There may be more that you haven't opened here. Without it, it stays closed, on this computer and everywhere else.",
+        ),
+        (
+            2,
+            "At least 2 encrypted messages can be read only with this key. There may be more that you haven't opened here. Without it they stay closed, on this computer and everywhere else.",
+        ),
+    ];
+    for (count, expected) in said {
+        assert_eq!(needed_by_messages(count), expected);
+    }
 }
 
 #[test]

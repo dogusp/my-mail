@@ -31,9 +31,8 @@ use my_mail_model::{
 use serde::{Deserialize, Serialize};
 
 use super::copying::{self, Copy, Target};
-use super::error::{CalendarError, Refusal};
+use super::error::{CalendarError, Refusal, ends_it, in_doubt};
 use super::{Attempt, Calendars, FORM, cut, times};
-use crate::error::ErrorKind;
 
 /// The name what is agreed to is stored under, and how far a move is.
 const MOVE: &str = "calendar move";
@@ -158,13 +157,14 @@ impl Stage {
             .ok()
     }
 
-    fn read(kept: &Kept, call: &MoveCall) -> Result<Self, Refusal> {
-        let stage = Self::stored(kept).ok_or(Refusal::Kept)?;
+    fn read(kept: &Kept, call: &MoveCall) -> Result<Self, CalendarError> {
+        // How far it came stood in it: something may have been made.
+        let stage = Self::stored(kept).ok_or(CalendarError::NotSeen)?;
         let agreed = stage.agreed();
         if agreed.from == call.from && agreed.to == call.to {
             Ok(stage)
         } else {
-            Err(Refusal::Kept)
+            Err(Refusal::Kept.into())
         }
     }
 
@@ -178,7 +178,7 @@ impl Stage {
     }
 
     fn goes_on(&self) -> Result<MoveOutcome, CalendarError> {
-        let text = stored::write(STAGE, FORM, self).map_err(|_| Refusal::Kept)?;
+        let text = stored::write(STAGE, FORM, self).map_err(|_| in_doubt(Refusal::Kept))?;
         Ok(MoveOutcome::GoesOn(Kept::new(text)))
     }
 }
@@ -284,18 +284,6 @@ fn mails(look: &Look) -> MoveMails {
         two: all.len(),
         only_cancelled: single.difference(&all).count(),
     }
-}
-
-/// Whether something will not be otherwise when it is asked for again.
-fn is_final(error: &CalendarError) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::AccessDenied
-            | ErrorKind::Unsupported
-            | ErrorKind::TooLarge
-            | ErrorKind::QuotaExceeded
-            | ErrorKind::Other
-    )
 }
 
 /// Whether an id is that of a file, or of an occurrence in it.
@@ -433,9 +421,9 @@ impl<M: GraphTokens, G: GoogleTokens> Calendars<M, G> {
     ///
     /// # Errors
     ///
-    /// Any [`CalendarError`]. After every one that is no [`Refusal`] and not final (access denied, unsupported, too large, no
-    /// room, other) the same call may be made again, as [`Attempt::Again`]. After the others it is only where it was: what was made was
-    /// taken back. As long as that is not certain, the error is none of those.
+    /// Any [`CalendarError`]. After one about the call itself ([`CalendarError::is_about_the_call`]) whose outcome is known it is only where it
+    /// was: what was made was taken back. As long as that is not certain, the error is none of those, and the same call may be made again, as
+    /// [`Attempt::Again`].
     pub async fn move_event(
         &self,
         call: &MoveCall,
@@ -501,8 +489,7 @@ impl<M: GraphTokens, G: GoogleTokens> Calendars<M, G> {
         match moved {
             // It is over only where the event is still where it was; it may have been moved, and something after that refused.
             Err(error)
-                if is_final(&error)
-                    && !matches!(self.look(&call.from, seen).await, Ok(Some(_))) =>
+                if ends_it(&error) && !matches!(self.look(&call.from, seen).await, Ok(Some(_))) =>
             {
                 Err(CalendarError::NotSeen)
             }
@@ -673,7 +660,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
             Ok(Copied::Stops(outcome)) => Ok(outcome),
             // Refused before anything was made.
             Err(error) if made.is_none() && self.attempt == Attempt::First => return Err(error),
-            Err(error) if is_final(&error) => Err(error),
+            Err(error) if ends_it(&error) => Err(error),
             Err(error) => return Err(error),
         };
         let left = self.leave_nothing(made).await?;
@@ -689,7 +676,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
     ) -> Result<MoveOutcome, CalendarError> {
         let look = match left {
             Left::Nothing => return end,
-            Left::Both(news) => return Ok(MoveOutcome::ChangedElsewhere(news)),
+            Left::Both(news) => return Ok(MoveOutcome::BothStay(news)),
             Left::Only(look) => look,
         };
         // It is moved, whoever deleted it here.
@@ -718,38 +705,39 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 None => Ok(Left::Nothing),
             }
         };
-        taken.await.map_err(|error: CalendarError| {
-            if is_final(&error) {
-                CalendarError::NotSeen
-            } else {
-                error
-            }
-        })
+        taken.await.map_err(in_doubt)
     }
 
     /// Whether what was made is still that, and nobody else wrote anything in it. What the guests answered counts for nothing. `is_known`: it
     /// was compared with what was kept of it when it was made; otherwise all there is to compare is what it was made of.
     fn is_ours(&self, look: &Look, is_known: bool) -> bool {
         let says = &self.copy.draft.says;
-        let own = self.there.zone();
-        let is_text = |now: &str, wished: Option<&String>| {
-            letters(now) == letters(wished.map_or("", String::as_str))
-        };
         let is_rule = match (&look.event.kind, says.repeats.flatten()) {
             (EventKind::Series(Repeats::By(now)), Some(rule)) => *now == rule,
             (EventKind::Single, None) => true,
             _ => false,
         };
-        let is_as_made = is_text(look.event.title.as_str(), says.title.as_ref())
-            && is_text(look.event.place.as_str(), says.place.as_ref())
-            && times::span(&look.event.time, own) == times::span(&self.copy.draft.time, own)
-            && look.off.iter().all(|key| self.copy.off.contains(key))
-            && look.changed.iter().all(|one| self.is_apart(one));
+        let is_as_made = self.is_as_made(look);
         if !is_as_made || is_known {
             return is_as_made && look.is_as_seen;
         }
         let words = look.event.description.as_ref();
         is_rule && plain(words) == plain(says.description.as_ref())
+    }
+
+    /// Whether it says what it was made with, as far as every server gives that back: title, place and time, and nothing differs in it that was
+    /// not to.
+    fn is_as_made(&self, look: &Look) -> bool {
+        let says = &self.copy.draft.says;
+        let own = self.there.zone();
+        let is_text = |now: &str, wished: Option<&String>| {
+            letters(now) == letters(wished.map_or("", String::as_str))
+        };
+        is_text(look.event.title.as_str(), says.title.as_ref())
+            && is_text(look.event.place.as_str(), says.place.as_ref())
+            && times::span(&look.event.time, own) == times::span(&self.copy.draft.time, own)
+            && look.off.iter().all(|key| self.copy.off.contains(key))
+            && look.changed.iter().all(|one| self.is_apart(one))
     }
 
     /// Whether an occurrence differs as it was made to.
@@ -812,7 +800,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 return Stage::Deleting { agreed, made }.goes_on();
             }
             Ok(Some(outcome)) => Ok(outcome),
-            Err(error) if is_final(&error) => Err(error),
+            Err(error) if ends_it(&error) => Err(error),
             Err(error) => return Err(error),
         };
         let left = self.leave_nothing(Some(made.kept())).await?;
@@ -834,7 +822,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
     /// Deletes it here, now that all of it is there.
     async fn delete(&self, made: &Made) -> Result<MoveOutcome, CalendarError> {
         match self.deleted(made).await {
-            Err(error) if is_final(&error) => {
+            Err(error) if ends_it(&error) => {
                 // It may be deleted by now, for all that anybody knows: then what was made is the only one.
                 if !self.is_still_here().await {
                     return Err(CalendarError::NotSeen);
@@ -863,7 +851,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
         let (kept, is_here) = match source {
             Source::Same(now) if self.is_ours(&there, true) => (now.kept, true),
             // Somebody works with the new one, which is not what the user agreed to: both stay, and the user is asked.
-            Source::Same(now) => return Ok(MoveOutcome::ChangedElsewhere(now.news)),
+            Source::Same(now) => return Ok(MoveOutcome::BothStay(now.news)),
             // By an earlier try, or by somebody else: what was made is the only one.
             Source::Gone => (self.agreed.seen(), false),
             Source::Other(_) => return self.taking_back(made),
@@ -882,6 +870,7 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
                 EventOutcome::Gone => {}
                 EventOutcome::ChangedElsewhere(_) => return self.taking_back(made),
                 EventOutcome::Cut { .. }
+                | EventOutcome::TakenBack(_)
                 | EventOutcome::WouldComeBack(_)
                 | EventOutcome::WouldLose(_) => {
                     return Err(CalendarError::Unsettled);
@@ -945,6 +934,12 @@ impl<M: GraphTokens, G: GoogleTokens> Step<'_, M, G> {
     /// Makes of the bare event all it is to be. `made` is what is there after each step.
     async fn fill(&self, first: &Kept, made: &mut Option<Kept>) -> Result<Copied, CalendarError> {
         let mut look = self.made(first).await?;
+        if !self.is_as_made(&look) {
+            // An earlier try made it, and somebody works with it since: nothing is written into it, and nobody is invited to it. What is to go
+            // is compared with what it was made of, not with what it is now.
+            *made = None;
+            return Ok(Copied::Stops(MoveOutcome::BothStay(Vec::new())));
+        }
         let mut is_as_wished = true;
         let mut absent = Vec::new();
         for key in &self.copy.off {

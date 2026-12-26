@@ -207,6 +207,7 @@ fn a_server_that_does_not_take_it() {
             needed_by: Vec::new(),
             told: ToldGuests::default(),
             told_before: ToldGuests::default(),
+            moved: None,
         };
         not_changed(&change, "Google")
     };

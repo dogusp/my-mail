@@ -333,8 +333,12 @@ TestCase {
         h.width = 480
         h.dialog.openFromKeyboard()
         tryVerify(() => h.dialog.opened)
-        const page = h.dialog.contentItem
+        const page = h.dialog.contentItem.view
         verify(page.contentHeight > page.height, "it scrolls")
+        const done = find(h.dialog.contentItem, "linkDone")
+        verify(done.activeFocus && done.mapToItem(null, 0, done.height).y <= 400, "its button stays in sight")
+        keyClick(Qt.Key_End)
+        compare(page.contentY, page.contentHeight - page.height)
         verify(h.dialog.height <= 400)
         window.width = testCase.width
         window.height = testCase.height
@@ -381,6 +385,46 @@ TestCase {
         press(find(find(h.recovery, "linkFileBar"), "noticeDismiss"))
         compare(h.notes.calls, ["showOtherVersion", "keepThisVersion", "dismissRecovered", "dismissLink"])
         verify(!h.recovery.visible)
+    }
+
+    // Each that is answered leaves the keyboard to the next, and the last one to the text.
+    function test_recovery_by_keyboard() {
+        const h = make()
+        h.notes.recoveredText = "my-mail stopped unexpectedly. This is your text as of 09:51."
+        h.notes.linkText = "The link wanted to attach a file. my-mail doesn't let links do that."
+        let left = 0
+        h.recovery.focusLeft.connect(() => ++left)
+        const recovered = find(find(h.recovery, "recoveredBar"), "noticeDismiss")
+        const refused = find(find(h.recovery, "linkFileBar"), "noticeDismiss")
+        recovered.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => refused.activeFocus)
+        compare(left, 0)
+        wait(refused.hold.gap + 20)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => left === 1)
+        compare(h.notes.calls, ["dismissRecovered", "dismissLink"])
+    }
+
+    // While a bar stands it is said again when it says something else, and only then.
+    function test_changed_words_are_said() {
+        const h = make()
+        const bar = find(h.bars, "repliesBar")
+        const said = []
+        bar.announced.connect(text => said.push(text))
+        h.notices.repliesText = "Automatic replies on until Thu 08:00"
+        tryCompare(said, "length", 1)
+        h.notices.repliesText = "Automatic replies on until Fri 08:00"
+        tryCompare(said, "length", 2)
+        h.notices.repliesText = "Automatic replies on until Thu 08:00"
+        h.notices.repliesText = "Automatic replies on until Fri 08:00"
+        wait(20)
+        compare(said, ["Automatic replies on until Thu 08:00", "Automatic replies on until Fri 08:00"])
+        // It comes back: that is news again.
+        h.notices.repliesText = ""
+        wait(20)
+        h.notices.repliesText = "Automatic replies on until Fri 08:00"
+        tryCompare(said, "length", 3)
     }
 
     function test_toasts_say_what_they_are_about_data() {

@@ -8,14 +8,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use my_mail_core::calendar::{
-    AttendeeKind, CalendarCommand, CalendarEvent, Cannot, Edits, EventTime, FormAct, FormEnd,
+    Act, AttendeeKind, CalendarCommand, CalendarEvent, Cannot, Edits, EventTime, FormAct, FormEnd,
     FormFields, FormProblem, FormValue, Invitee, Key, ListedCalendar, OccurrenceKey, Privacy,
     RepeatDay, RepeatRule, Repeats, ShownForm, ShownWords, Wall, WordsStand, moments,
 };
 use my_mail_core::writing::{RecipientEntry, RecipientList, WritingEvent, split_recipients};
 use my_mail_core::{
-    AccountId, CalendarId, CategoryName, Day, EmailAddress, Event, OccurrenceTime, ParentWindow,
-    Recipient, Weekday, address_key,
+    AccountId, CalendarId, CategoryName, Command, Day, EmailAddress, Event, OccurrenceTime,
+    ParentWindow, Recipient, SignInAttempt, Weekday, address_key,
 };
 
 use super::calendar_change::About;
@@ -37,8 +37,8 @@ mod files;
 mod free;
 
 use files::Leaving;
-use free::{Asked, Panel};
 pub(crate) use free::{Columns, FreeFace, SuggestedTimes};
+use free::{Inviting, Panel};
 
 /// The number of a form; the interface gives it.
 pub(crate) type FormId = u64;
@@ -80,6 +80,8 @@ pub(crate) enum Effect {
     Send(CalendarCommand),
     /// It is to be sent: the questions about it are `CalendarQuestion`'s.
     Ask(FormId, About),
+    /// This is to be done with its event at once; what is asked about it is asked in its window.
+    Do(FormId, Act, About),
     /// Its window comes to the front.
     Raise(FormId),
     /// What has to be put right gets the keyboard.
@@ -99,6 +101,10 @@ pub(crate) enum Effect {
         text: String,
         there: Vec<EmailAddress>,
     },
+    /// About a directory: a question, or an end to asking for its permission.
+    Core(Command),
+    /// Asks in the browser whether the directory of this account's organisation may be searched.
+    Allow(SignInAttempt, AccountId),
     Tell(Notice),
 }
 
@@ -208,8 +214,8 @@ struct Sheet {
     /// What it was called where it was opened, until the core has said more of it.
     title: String,
     panel: Panel,
-    /// Whom to invite was asked for.
-    asked: Option<Asked>,
+    /// Whom to invite.
+    inviting: Inviting,
     shown: Option<Box<ShownForm>>,
     own: Option<Own>,
     /// The chips of the two rows, those that are no address among them, which only this computer knows.
@@ -219,6 +225,8 @@ struct Sheet {
     unread: Option<End>,
     /// Send was pressed, and the core has not said what came of it.
     is_sending: bool,
+    /// Another calendar was chosen for its event, and the core has not said what comes of it.
+    is_moving: bool,
     /// People was left with something that is no address when Send was pressed.
     names_missing: bool,
     /// "Go on" was pressed about what was written before.
@@ -244,13 +252,14 @@ impl Sheet {
             with_people,
             title,
             panel: Panel::default(),
-            asked: None,
+            inviting: Inviting::default(),
             shown: None,
             own: None,
             rows: [RecipientList::new(), RecipientList::new()],
             optional_shown: false,
             unread: None,
             is_sending: false,
+            is_moving: false,
             names_missing: false,
             is_known: false,
             asks_new: false,
@@ -266,6 +275,7 @@ impl Sheet {
 
     fn is_held(&self) -> bool {
         self.is_sending
+            || self.is_moving
             || self
                 .shown
                 .as_ref()
@@ -274,7 +284,27 @@ impl Sheet {
 
     /// It is being sent, or is asked about first: what stands in it is what goes out.
     fn is_leaving(&self) -> bool {
-        self.is_sending || self.shown.as_ref().is_some_and(|form| form.is_held)
+        self.is_sending || self.is_moving || self.shown.as_ref().is_some_and(|form| form.is_held)
+    }
+
+    /// Something in it isn't saved, whether the core has heard of it or not.
+    fn has_changes(&self) -> bool {
+        let is_heard = |own: &Own| {
+            own.title.is_heard()
+                && own.place.is_heard()
+                && own.time.is_heard()
+                && own.people.is_heard()
+        };
+        self.shown.as_ref().is_some_and(|form| form.is_changed)
+            || self.is_edited
+            || self.unread.is_some()
+            || !self.own.as_ref().is_none_or(is_heard)
+    }
+
+    /// Its event is saved already and can go to another calendar, which it does at once: not while something else in it would be left behind.
+    fn waits_to_move(&self) -> bool {
+        let can_move = |form: &ShownForm| form.is_change && form.calendars.len() > 1;
+        self.shown.as_deref().is_some_and(can_move) && self.has_changes()
     }
 
     /// Nothing is sent of an event that isn't here whole.
@@ -579,9 +609,12 @@ impl EventDesk {
     pub(crate) fn apply(&mut self, event: &Event) -> bool {
         let event = match event {
             Event::Calendar(event) => event,
-            Event::Writing(WritingEvent::PeopleFound { request, people }) => {
-                self.found_people(*request, people);
+            Event::Writing(WritingEvent::PeopleFound { request, whom }) => {
+                self.found_people(*request, whom);
                 return true;
+            }
+            Event::Contacts(_) | Event::Permissions(_) | Event::SignIn { .. } => {
+                return self.directory_told(event);
             }
             Event::FileChosen { request, chosen } => return self.files_chosen(*request, chosen),
             _ => return self.data.apply(event),
@@ -644,6 +677,8 @@ impl EventDesk {
     }
 
     fn ended(&mut self, form: FormId, end: FormEnd) {
+        // Nobody waits for the browser any more.
+        self.no_people(form);
         let Some(sheet) = self.sheets.remove(&form) else {
             return;
         };
@@ -905,14 +940,59 @@ impl EventDesk {
     }
 
     pub(crate) fn choose_calendar(&mut self, form: FormId, index: usize) {
-        let chosen = self
-            .takes(form)
-            .filter(|shown| !shown.is_change)
-            .and_then(|shown| shown.calendars.get(index))
-            .map(|one| one.id);
-        if let Some(calendar) = chosen {
-            self.set(form, FormValue::Calendar(calendar));
+        let Some(shown) = self.takes(form) else {
+            return;
+        };
+        let Some(chosen) = shown.calendars.get(index) else {
+            return;
+        };
+        let (to, name) = (chosen.id, self.name(chosen));
+        if shown.is_change {
+            self.move_event(form, to, name);
+        } else {
+            self.set(form, FormValue::Calendar(to));
         }
+    }
+
+    /// The event of a form goes to another calendar at once, with its whole series.
+    fn move_event(&mut self, form: FormId, to: CalendarId, name: String) {
+        let Some(sheet) = self.sheets.get_mut(&form) else {
+            return;
+        };
+        if sheet.has_changes() {
+            return;
+        }
+        let Some(shown) = sheet.shown.as_deref() else {
+            return;
+        };
+        let Some(key) = shown
+            .key
+            .clone()
+            .filter(|_| shown.calendar.is_some_and(|here| here != to))
+        else {
+            return;
+        };
+        let is_one_of_many = matches!(
+            key,
+            Key::Stored {
+                occurrence: Some(_),
+                ..
+            }
+        );
+        let about = About {
+            title: shown.says.title.clone(),
+            calendar: shown.calendar,
+            doing: Doing::Move {
+                to: name,
+                series: is_one_of_many || shown.says.repeats.is_some(),
+            },
+            day: None,
+            dropped: None,
+            row: -1,
+        };
+        sheet.is_moving = true;
+        self.effects
+            .push(Effect::Do(form, Act::Move { key, to }, about));
     }
 
     pub(crate) fn set_online(&mut self, form: FormId, on: bool) {
@@ -1131,7 +1211,7 @@ impl EventDesk {
         let Some(sheet) = self.sheets.get_mut(&form) else {
             return;
         };
-        sheet.is_sending = false;
+        (sheet.is_sending, sheet.is_moving) = (false, false);
         let Some(Cannot::Unfinished(problem)) = why else {
             return;
         };
@@ -1290,8 +1370,13 @@ impl EventDesk {
             starts_at: if sheet.with_people { "people" } else { "title" },
             calendars: self.places(shown),
             calendar_text: own_calendar.map_or_else(String::new, |one| self.name(one)),
-            // Where an event can go is its menu's "Move to a calendar…".
-            calendar_note: String::new(),
+            calendar_note: if shown.is_moving {
+                words::STILL_MOVING.to_owned()
+            } else if sheet.waits_to_move() {
+                words::SAVE_FIRST.to_owned()
+            } else {
+                String::new()
+            },
             shape: own_calendar.map_or("", |one| shape(one.look.shape)),
             colour: own_calendar.map_or("", |one| one.look.colour()),
             optional_shown: sheet.optional_shown,

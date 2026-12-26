@@ -184,6 +184,10 @@ fn a_toast_says_what_was_done_and_who_hears_of_it() {
         assert_eq!(said(doing, tells, silent, seconds), words);
     }
     assert_eq!(
+        done(&Doing::Copy("Team".to_owned()), "Lunch", 0, false, Some(9)),
+        "Copied “Lunch” to Team"
+    );
+    assert_eq!(
         done(&Doing::Delete, " ", 0, false, None),
         "Deleted “(No title)”"
     );
@@ -346,6 +350,7 @@ fn what_goes_with_a_change_is_counted() {
         needed_by: (0..needed_by).map(|one| numbered(10 + one)).collect(),
         told: my_mail_core::calendar::ToldGuests::default(),
         told_before: my_mail_core::calendar::ToldGuests::default(),
+        moved: None,
     };
     let failed = Stands::Failed(WhyNot::Refused);
     let elsewhere = Stands::Asks(Asks::ChangedElsewhere);
@@ -439,6 +444,7 @@ fn a_server_that_didnt_take_it_is_said_with_its_reason() {
         (WhyNot::NotAllowed, " You may not add events there."),
         (WhyNot::NotSupported, " This calendar can't keep that."),
         (WhyNot::Unsettled, " Others keep changing it."),
+        (WhyNot::BothStay, " It is in both calendars."),
         (
             WhyNot::NotSeen,
             " my-mail couldn't check it, so it may be there all the same.",
@@ -511,7 +517,8 @@ fn a_change_that_waits_for_the_user_says_why() {
         assert_eq!(and_tell_them(deed), "Cancel and tell them");
     }
     assert_eq!(and_tell_them(Deed::Answer), "Send my answer");
-    for deed in [Deed::Change, Deed::ChangeLater, Deed::Make, Deed::Move] {
+    assert_eq!(and_tell_them(Deed::Move), "Move and tell them");
+    for deed in [Deed::Change, Deed::ChangeLater, Deed::Make] {
         assert_eq!(and_tell_them(deed), "Save and tell them");
     }
 }
@@ -526,6 +533,7 @@ fn an_undo_that_comes_too_late_says_what_stands() {
             to: "Team".to_owned(),
             series: false,
         },
+        Doing::Copy("Team".to_owned()),
     ] {
         assert_eq!(
             too_late(&doing, "Lunch"),
@@ -693,7 +701,7 @@ fn a_move_names_its_mails_and_what_the_other_calendar_cant_keep() {
         two,
         only_cancelled,
     };
-    let lines = move_lines(mails(1, 0), &losses, AccountKind::Gmail, &calendar);
+    let lines = move_lines(mails(1, 0), false, &losses, AccountKind::Gmail, &calendar);
     assert_eq!(
         titles(&lines),
         [
@@ -729,6 +737,7 @@ fn a_move_names_its_mails_and_what_the_other_calendar_cant_keep() {
     assert_eq!(
         move_lines(
             mails(0, 0),
+            true,
             &MoveLosses::default(),
             AccountKind::Gmail,
             &calendar
@@ -742,7 +751,8 @@ fn a_move_names_its_mails_and_what_the_other_calendar_cant_keep() {
             vec!["4 people get two mails", "2 people only get a cancellation"],
         ),
     ] {
-        let lines = move_lines(mails, &MoveLosses::default(), AccountKind::Gmail, &calendar);
+        let nothing = MoveLosses::default();
+        let lines = move_lines(mails, false, &nothing, AccountKind::Gmail, &calendar);
         assert_eq!(titles(&lines), expected);
         let last = lines.last().expect("a line");
         assert_eq!(
@@ -753,6 +763,247 @@ fn a_move_names_its_mails_and_what_the_other_calendar_cant_keep() {
             )
         );
     }
+}
+
+#[test]
+fn a_move_nobody_is_told_of_leaves_the_old_meeting_with_the_others() {
+    let calendar = calendar(NOW);
+    let nothing = MoveLosses::default();
+    for (two, only_cancelled, title, words) in [
+        (
+            3,
+            1,
+            "4 people aren't told",
+            "The old meeting stays in their calendars, and they don't know of the new one.",
+        ),
+        (
+            1,
+            0,
+            "1 person isn't told",
+            "The old meeting stays in that person's calendar, and that person doesn't know of the new one.",
+        ),
+    ] {
+        let mails = MoveMails {
+            two,
+            only_cancelled,
+        };
+        let lines = move_lines(mails, true, &nothing, AccountKind::Personal, &calendar);
+        assert_eq!(titles(&lines), [title]);
+        assert_eq!(lines[0].words, words);
+    }
+}
+
+/// A single event that went from Work to Personal, and how it stands.
+fn moving(stands: Stands) -> (WaitingChange, Moving, Route) {
+    let moved = Moving {
+        events: Vec::new(),
+        is_series: false,
+        from: None,
+        to: None,
+        come_back: Vec::new(),
+        has_begun: true,
+        is_late: false,
+        is_said: false,
+        begins_anew: true,
+    };
+    let change = WaitingChange {
+        id: my_mail_core::calendar::ItemChangeId::from_raw(9).expect("a change"),
+        step: 1,
+        account: account(AccountKind::Gmail, "alex@example.com").id,
+        key: None,
+        title: "Design review".to_owned(),
+        deed: Deed::Move,
+        stands,
+        guests: 0,
+        needed_by: Vec::new(),
+        told: my_mail_core::calendar::ToldGuests::default(),
+        told_before: my_mail_core::calendar::ToldGuests::default(),
+        moved: Some(moved.clone()),
+    };
+    let route = Route {
+        from: "Work · Calendar".to_owned(),
+        to: "Personal · Calendar".to_owned(),
+        there: "Personal".to_owned(),
+        server: "Google",
+    };
+    (change, moved, route)
+}
+
+#[test]
+fn a_move_names_the_calendars_and_the_server_it_can_be() {
+    let work = account(AccountKind::WorkOrSchool, "alex@example.com");
+    let home = account(AccountKind::Personal, "alex@example.org");
+    let google = account(AccountKind::Gmail, "alex@example.net");
+    let mut data = MailData::default();
+    data.apply(&my_mail_core::Event::Accounts(vec![
+        work.clone(),
+        home.clone(),
+        google.clone(),
+    ]));
+    let place = |account: &my_mail_core::AccountSummary| {
+        Some(MovePlace {
+            calendar: my_mail_core::CalendarId::from_raw(1).expect("a calendar"),
+            account: account.id,
+            name: "Calendar".to_owned(),
+        })
+    };
+    let (_, moved, _) = moving(Stands::Failed(WhyNot::Refused));
+    let route = |from, to| {
+        Route::of(
+            &Moving {
+                from,
+                to,
+                ..moved.clone()
+            },
+            &data,
+        )
+    };
+    let both = route(place(&work), place(&home));
+    assert_eq!(both.server, "Microsoft");
+    assert_eq!(both.from, format!("{} · Calendar", data.name(work.id)));
+    assert_eq!(both.to, format!("{} · Calendar", data.name(home.id)));
+    assert_eq!(both.there, data.name(home.id));
+    // Either of two can have refused it.
+    assert_eq!(route(place(&work), place(&google)).server, "The server");
+    let nowhere = route(None, None);
+    assert_eq!((nowhere.from.as_str(), nowhere.to.as_str()), ("", ""));
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "a table of sentences")]
+fn the_notice_of_a_move_says_why_and_where_the_event_is() {
+    let calendar = calendar(NOW);
+    let said = |stands| {
+        let (change, moved, route) = moving(stands);
+        why_not_moved(&change, &moved, &route, &calendar)
+    };
+    let rest = "It is still in Work · Calendar, as it was. Nothing of it is left in Personal.";
+    for (why, reason) in [
+        (WhyNot::Refused, "Google refused it."),
+        (WhyNot::TooLarge, "It is too large for that calendar."),
+        (WhyNot::NoRoom, "There is no room left in Personal."),
+        (WhyNot::NotAllowed, "You may not add events there."),
+        (WhyNot::CalendarGone, "That calendar isn't there any more."),
+    ] {
+        assert_eq!(
+            said(Stands::Failed(why)),
+            ("This event wasn't moved", format!("{reason} {rest}"))
+        );
+    }
+    let (_, words) = said(Stands::Asks(Asks::ChangedElsewhere));
+    assert_eq!(
+        words,
+        "Somebody else changed it while it was being moved. It is still in Work · Calendar. Nothing of it is left in Personal."
+    );
+    // Guests may have been told before it stopped.
+    let (mut change, mut moved, route) = moving(Stands::Failed(WhyNot::Refused));
+    (change.guests, change.told.invited) = (4, true);
+    let (_, words) = why_not_moved(&change, &moved, &route, &calendar);
+    assert!(words.ends_with(
+        " The 4 people may have got an invitation and its cancellation. This meeting still takes place."
+    ));
+    change.guests = 1;
+    let (_, words) = why_not_moved(&change, &moved, &route, &calendar);
+    assert!(words.contains(" The other person may have got an invitation "));
+    // The calendars are gone, and it never got to a server.
+    moved.has_begun = false;
+    change.told.invited = false;
+    let (_, words) = why_not_moved(&change, &moved, &Route::default(), &calendar);
+    assert_eq!(words, "refused it. It is still where it was.");
+
+    let (change, mut moved, route) = moving(Stands::Asks(Asks::WouldComeBack));
+    moved.is_series = true;
+    for (days, words) in [
+        (
+            vec![],
+            "Some of its meetings were called off, and Personal · Calendar would bring them back.",
+        ),
+        (
+            vec![22],
+            "Tue 22 December was called off, and Personal · Calendar would bring it back.",
+        ),
+        (
+            vec![22, 29],
+            "Tue 22 December and Tue 29 December were called off, and Personal · Calendar would bring them back.",
+        ),
+        (
+            vec![15, 22, 23, 29, 30],
+            "Tue 15 December, Tue 22 December, Wed 23 December and 2 more were called off, and Personal · Calendar would bring them back.",
+        ),
+    ] {
+        moved.come_back = days.into_iter().map(on).collect();
+        let (title, said) = why_not_moved(&change, &moved, &route, &calendar);
+        assert_eq!(title, "This series wasn't moved");
+        assert_eq!(
+            said,
+            format!("{words} The series is still in Work · Calendar, as it was.")
+        );
+    }
+
+    let (change, mut moved, route) = moving(Stands::Failed(WhyNot::NotSeen));
+    moved.begins_anew = false;
+    let (title, words) = why_not_moved(&change, &moved, &route, &calendar);
+    assert_eq!(title, "Not moved completely");
+    let toast = not_moved("Lunch", change.stands, &moved, &route);
+    assert!(toast.contains("may be in both calendars"));
+    assert!(words.starts_with("my-mail couldn't find out how far the move came, so it may be in both calendars. Try again,"));
+    assert!(words.ends_with(
+        " To end it yourself, delete the one you don't want in the provider's own app."
+    ));
+
+    // It is known to be in both.
+    let (change, mut moved, route) = moving(Stands::Failed(WhyNot::BothStay));
+    moved.begins_anew = false;
+    let toast = not_moved("Lunch", change.stands, &moved, &route);
+    assert_eq!(
+        toast,
+        "“Lunch” is in both calendars: somebody changed the new one while it was being moved."
+    );
+    let (title, words) = why_not_moved(&change, &moved, &route, &calendar);
+    assert_eq!(title, "Not moved completely");
+    assert_eq!(
+        words,
+        "Somebody changed the new one while it was being moved, so my-mail deleted neither, and it is in both calendars. Delete the one you don't want, then try again, and my-mail goes on from there."
+    );
+}
+
+/// "Work" would be the account it is still in.
+#[test]
+fn within_one_account_the_calendar_is_named_that_has_nothing_left() {
+    let (change, mut moved, mut route) = moving(Stands::Failed(WhyNot::Refused));
+    let place = |raw, name: &str| MovePlace {
+        calendar: my_mail_core::CalendarId::from_raw(raw).expect("a calendar"),
+        account: change.account,
+        name: name.to_owned(),
+    };
+    moved.from = Some(place(1, "Calendar"));
+    moved.to = Some(place(2, "Team"));
+    (route.to, route.there) = ("Work · Team".to_owned(), "Work".to_owned());
+    let (_, words) = why_not_moved(&change, &moved, &route, &calendar(NOW));
+    assert_eq!(
+        words,
+        "Google refused it. It is still in Work · Calendar, as it was. Nothing of it is left in Work · Team."
+    );
+}
+
+#[test]
+fn an_event_on_its_way_says_where_it_can_be() {
+    let (_, mut moved, _) = moving(Stands::Failed(WhyNot::Refused));
+    let (title, words) = on_its_way(&moved);
+    assert_eq!(title, "");
+    assert_eq!(
+        words,
+        "Still being moved. Other devices may show it in both calendars. my-mail goes on by itself."
+    );
+    moved.has_begun = false;
+    assert_eq!(
+        on_its_way(&moved).1,
+        "Still being moved. my-mail goes on by itself."
+    );
+    (moved.has_begun, moved.is_late) = (true, true);
+    let (title, words) = on_its_way(&moved);
+    assert_eq!(title, "Not moved completely");
+    assert!(words.starts_with("my-mail keeps trying. To end it yourself,"));
 }
 
 #[test]

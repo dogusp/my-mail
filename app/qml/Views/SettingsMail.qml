@@ -150,7 +150,7 @@ SettingsPage {
 
     SettingsHeading {
         text: "Mail on this computer"
-        note: "Every message is in the list, always. The text and files of older ones come from Microsoft when you open them."
+        note: "Every message is in the list, always. The text and files of older ones come from the server when you open them."
     }
 
     Column {

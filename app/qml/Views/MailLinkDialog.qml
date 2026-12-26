@@ -19,151 +19,128 @@ Dialog {
     header: null
     initialFocusItem: done
 
-    contentItem: Flickable {
-        id: page
+    // Large text in a low window: the words scroll and the buttons stay.
+    contentItem: DialogBody {
+        id: column
 
-        // Large text in a low window: it scrolls.
-        implicitHeight: column.implicitHeight
-        contentWidth: width
-        contentHeight: column.implicitHeight
-        interactive: contentHeight > height
-        boundsBehavior: Flickable.StopAtBounds
-        clip: true
+        topPadding: Theme.space22
+        bottomPadding: Theme.space20
+        footGap: Theme.space18
+        spacing: Theme.space10
 
-        Column {
-            id: column
+        Label {
+            width: column.room
+            textStyle: Label.Xl
+            wrapMode: Text.Wrap
+            text: dialog.title
+            Accessible.role: Accessible.Heading
+        }
 
-            readonly property real room: width - leftPadding - rightPadding
+        Label {
+            width: column.room
+            textStyle: Label.Paragraph
+            tone: Label.Soft
+            wrapMode: Text.Wrap
+            text: "Your desktop decides which app opens them, and apps can't change that for you."
+        }
 
-            width: page.width
-            topPadding: Theme.space22
-            leftPadding: Theme.space24
-            rightPadding: Theme.space24
-            bottomPadding: Theme.space20
-            spacing: Theme.space10
+        Repeater {
+            model: dialog.steps
 
-            Label {
+            Item {
+                id: step
+
+                required property int index
+                required property var modelData
+
                 width: column.room
-                textStyle: Label.Xl
-                wrapMode: Text.Wrap
-                text: dialog.title
-                Accessible.role: Accessible.Heading
-            }
+                implicitHeight: Math.max(number.height, words.implicitHeight)
 
-            Label {
-                width: column.room
-                textStyle: Label.Paragraph
-                tone: Label.Soft
-                wrapMode: Text.Wrap
-                text: "Your desktop decides which app opens them, and apps can't change that for you."
-            }
+                Rectangle {
+                    id: number
 
-            Repeater {
-                model: dialog.steps
+                    width: Theme.stepNumber
+                    height: width
+                    radius: width / 2
+                    color: Theme.selectionInactive
 
-                Item {
-                    id: step
+                    Label {
+                        anchors.centerIn: parent
+                        textStyle: Label.Sm
+                        weight: Theme.weightSemiBold
+                        tone: Label.Soft
+                        text: step.index + 1
+                        Accessible.ignored: true
+                    }
+                }
 
-                    required property int index
-                    required property var modelData
+                Flow {
+                    id: words
 
-                    width: column.room
-                    implicitHeight: Math.max(number.height, words.implicitHeight)
+                    x: number.width + Theme.space12
+                    width: parent.width - x
 
-                    Rectangle {
-                        id: number
-
-                        width: Theme.stepNumber
-                        height: width
-                        radius: width / 2
-                        color: Theme.selectionInactive
+                    // Every second part is a name to look for.
+                    Repeater {
+                        model: step.modelData
 
                         Label {
-                            anchors.centerIn: parent
-                            textStyle: Label.Sm
-                            weight: Theme.weightSemiBold
-                            tone: Label.Soft
-                            text: step.index + 1
+                            required property int index
+                            required property string modelData
+
+                            textStyle: Label.Base
+                            weight: index % 2 === 1 ? Theme.weightSemiBold : Theme.weightRegular
+                            tone: index % 2 === 1 ? Label.Normal : Label.Soft
+                            text: modelData
                             Accessible.ignored: true
                         }
                     }
+                }
 
-                    Flow {
-                        id: words
+                Accessible.role: Accessible.ListItem
+                Accessible.name: (index + 1) + ". " + modelData.join("")
+            }
+        }
 
-                        x: number.width + Theme.space12
-                        width: parent.width - x
+        Label {
+            width: column.room
+            topPadding: Theme.space6
+            textStyle: Label.Note
+            tone: Label.Muted
+            wrapMode: Text.Wrap
+            text: "Or run this in a terminal; it works on most desktops:"
+        }
 
-                        // Every second part is a name to look for.
-                        Repeater {
-                            model: step.modelData
+        CopyBox {
+            objectName: "linkCommand"
+            width: column.room
+            whole: true
+            text: dialog.notices.linkCommand
+            buttonName: "Copy the command"
+            onCopyRequested: dialog.notices.copyLinkCommand()
+        }
 
-                            Label {
-                                required property int index
-                                required property string modelData
+        foot: Flow {
+            width: column.room
+            spacing: Theme.space8
+            layoutDirection: Qt.RightToLeft
 
-                                textStyle: Label.Base
-                                weight: index % 2 === 1 ? Theme.weightSemiBold : Theme.weightRegular
-                                tone: index % 2 === 1 ? Label.Normal : Label.Soft
-                                text: modelData
-                                Accessible.ignored: true
-                            }
-                        }
-                    }
+            Button {
+                id: done
 
-                    Accessible.role: Accessible.ListItem
-                    Accessible.name: (index + 1) + ". " + modelData.join("")
+                objectName: "linkDone"
+                variant: Button.Primary
+                text: "Done"
+                onClicked: {
+                    dialog.closedFromKeyboard = visualFocus
+                    dialog.close()
                 }
             }
 
-            Label {
-                width: column.room
-                topPadding: Theme.space6
-                textStyle: Label.Note
-                tone: Label.Muted
-                wrapMode: Text.Wrap
-                text: "Or run this in a terminal; it works on most desktops:"
-            }
-
-            CopyBox {
-                objectName: "linkCommand"
-                width: column.room
-                whole: true
-                text: dialog.notices.linkCommand
-                buttonName: "Copy the command"
-                onCopyRequested: dialog.notices.copyLinkCommand()
-            }
-
-            Item {
-                width: column.room
-                implicitHeight: buttons.implicitHeight + Theme.space8
-
-                Flow {
-                    id: buttons
-
-                    y: Theme.space8
-                    width: parent.width
-                    spacing: Theme.space8
-                    layoutDirection: Qt.RightToLeft
-
-                    Button {
-                        id: done
-
-                        objectName: "linkDone"
-                        variant: Button.Primary
-                        text: "Done"
-                        onClicked: {
-                            dialog.closedFromKeyboard = visualFocus
-                            dialog.close()
-                        }
-                    }
-
-                    Button {
-                        objectName: "linkTry"
-                        text: "Try a mail link"
-                        onClicked: dialog.notices.tryMailLink()
-                    }
-                }
+            Button {
+                objectName: "linkTry"
+                text: "Try a mail link"
+                onClicked: dialog.notices.tryMailLink()
             }
         }
     }

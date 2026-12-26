@@ -102,7 +102,7 @@ TestCase {
         verify(!find(h, "replyBox").visible)
         verify(!find(h, "replyDates").visible)
         verify(!find(h, "replySave").visible)
-        compare(find(h, "replyFoot").text, "Changes here are the same in Outlook.")
+        compare(find(h, "replyFoot").text, "Every app that uses this account shows the same.")
         tabTo(find(h, "replyMode"))
         keyClick(Qt.Key_Right)
         compare(h.replies.calls, ["setMode 1"])
@@ -228,7 +228,7 @@ TestCase {
         const menu = findChild(audience, "dropDownMenu")
         tryVerify(() => menu.opened)
         verify(menu.itemAt(0).height >= Theme.menuRowTall)
-        compare(menu.itemAt(1).Accessible.description, "Only people in your Outlook contacts")
+        compare(menu.itemAt(1).Accessible.description, "Only people in this account's contacts")
         keyClick(Qt.Key_End)
         keyClick(Qt.Key_Down)
         keyClick(Qt.Key_Down)
@@ -252,6 +252,23 @@ TestCase {
         verify(!find(h, "replyAudience").visible)
         verify(find(h, "replyEditor").visible)
         compare(find(h, "replyEditor").name, "Automatic reply")
+    }
+
+    // Google can narrow who gets it. It is said under the text, and the button stays in sight.
+    function test_whom_google_narrows_it_to_is_said_under_the_text() {
+        const h = make("personal")
+        const line = find(h, "replyNarrowed")
+        verify(!line.visible)
+        h.replies.show("google")
+        verify(line.visible)
+        compare(line.text, "At Google it is set that only your contacts get this.")
+        verify(waitForPolish(testCase.Window.window))
+        const box = find(h, "replyBox")
+        verify(line.y >= box.y + box.height)
+        const save = find(h, "replySave")
+        verify(save.mapToItem(null, 0, 0).y >= line.mapToItem(null, 0, line.height).y)
+        h.replies.setMode(0)
+        verify(!line.visible)
     }
 
     function test_choosing_a_day() {

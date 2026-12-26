@@ -87,6 +87,12 @@ pub enum KeysCommand {
         /// Which key.
         key: OwnKeyId,
     },
+    /// How many messages need a key, for the question before it is removed. Answered with [`KeysEvent::Counted`], or **not at all** when
+    /// nobody can say: the question doesn't wait for it.
+    CountMessages {
+        /// Which key. Each is counted for itself, older ones too.
+        key: OwnKeyId,
+    },
     /// Removes a key for good. The user was asked.
     Remove {
         /// Which key.
@@ -213,6 +219,7 @@ impl fmt::Debug for KeysCommand {
             Self::Unlock { .. } => "Unlock",
             Self::AskWhen { .. } => "AskWhen",
             Self::Renew { .. } => "Renew",
+            Self::CountMessages { .. } => "CountMessages",
             Self::Remove { .. } => "Remove",
             Self::SendAlong { .. } => "SendAlong",
             Self::RemindLater { .. } => "RemindLater",
@@ -267,6 +274,14 @@ pub enum KeysEvent {
         /// What was found.
         looked: Looked,
     },
+    /// What came of [`KeysCommand::CountMessages`].
+    Counted {
+        /// What it answers.
+        task: KeysTask,
+        /// So many encrypted messages were opened with the key **on this computer**. One that was never opened here doesn't say which key
+        /// it needs, so there may be more.
+        messages: u32,
+    },
     /// The bar over the list, or none.
     Reminder(Option<KeyReminder>),
 }
@@ -281,6 +296,7 @@ impl KeysEvent {
             Self::Done { .. } => "Keys::Done",
             Self::NotDone { .. } => "Keys::NotDone",
             Self::Looked { .. } => "Keys::Looked",
+            Self::Counted { .. } => "Keys::Counted",
             Self::Reminder(_) => "Keys::Reminder",
         }
     }

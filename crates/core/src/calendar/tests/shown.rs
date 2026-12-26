@@ -374,6 +374,21 @@ fn what_was_written_and_not_sent_is_where_it_would_be() {
 }
 
 #[test]
+fn what_is_on_its_way_to_another_calendar_says_so() {
+    let mut stored = stored(vec![
+        row(1, timed("2026-12-22T10:00", "2026-12-22T11:00")),
+        row(2, timed("2026-12-22T12:00", "2026-12-22T13:00")),
+        row(3, timed("2026-12-22T14:00", "2026-12-22T15:00")),
+    ]);
+    let event = |number| EventId::from_raw(number).unwrap();
+    stored.moves = vec![(event(1), Saving::Moving), (event(3), Saving::NotMoved)];
+    let here = here("2026-12-22T08:00");
+    let shown = show(&asked(View::Day, tuesday(), 1), &stored, &here);
+    let saving: Vec<_> = shown.rows.iter().map(|row| row.saving).collect();
+    assert_eq!(saving, [Saving::Moving, Saving::Saved, Saving::NotMoved]);
+}
+
+#[test]
 fn a_look_is_given_once_and_stays() {
     let account = AccountId::random();
     let red = Rgb([0xc0, 0x20, 0x20]);

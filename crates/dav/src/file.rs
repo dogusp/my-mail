@@ -416,6 +416,11 @@ pub fn is_same<F: File>(one: &F, other: &F) -> bool {
     lines(one) == lines(other)
 }
 
+/// Whether `now` is this very version of an event, by its time stamps.
+pub(crate) fn is_version<F: File>(version: &F, now: &F) -> bool {
+    stamps(version) == stamps(now)
+}
+
 /// Whether what `wished` changed in `base` is in `now`: everything it added is there, and nothing it took out. What else
 /// is different is somebody else's and stays.
 ///

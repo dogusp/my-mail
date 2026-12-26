@@ -68,15 +68,11 @@ PickerPopup {
         }
     }
 
-    contentItem: Flickable {
+    contentItem: ScrollPage {
         implicitHeight: column.height
-        contentWidth: width
+        followed: column
         contentHeight: column.height
-        boundsBehavior: Flickable.StopAtBounds
-        interactive: contentHeight > height
         clip: interactive
-
-        T.ScrollBar.vertical: ScrollBar {}
 
         // The keys of the event act here too (§4.4).
         Keys.onPressed: (event) => {

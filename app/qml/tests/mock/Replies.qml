@@ -31,13 +31,14 @@ QtObject {
     property string html: texts[0]
     property int audience: 0
     property string unheardText
+    property string narrowedText
     property bool canCopyOther: true
     property string textMissing
     property string saveText
     property bool canSave: false
     property bool canDiscard: false
     property bool saving: false
-    property string footText: "Changes here are the same in Outlook."
+    property string footText: "Every app that uses this account shows the same."
     property string footKind
 
     signal contentReplaced()
@@ -104,6 +105,9 @@ QtObject {
             show("on")
             notice = "Your organisation doesn't allow automatic replies to people outside it. Colleagues get yours."
             noticeKind = "warning"
+        } else if (what === "google") {
+            show("personal")
+            narrowedText = "At Google it is set that only your contacts get this."
         } else if (what === "personal") {
             account = 1
             textNames = []
@@ -131,7 +135,7 @@ QtObject {
         mode = index
         saveText = index === 0 ? "" : "Turn on"
         canSave = index > 0
-        footText = index === 0 ? "Changes here are the same in Outlook." : "Each person gets it once, however often they write."
+        footText = index === 0 ? "Every app that uses this account shows the same." : "Each person gets it once, however often they write."
     }
     function selectText(index: int) {
         record("selectText " + index)

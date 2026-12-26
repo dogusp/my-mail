@@ -35,7 +35,7 @@ impl Bench {
             .send_modify(|settings| settings.calendar = settings.calendar.after(change));
     }
 
-    fn finds(&mut self, text: &str, dates: EventDates) -> u64 {
+    pub(super) fn finds(&mut self, text: &str, dates: EventDates) -> u64 {
         self.request += 1;
         self.send(CalendarCommand::Search {
             request: self.request,
@@ -48,7 +48,7 @@ impl Bench {
         self.request
     }
 
-    async fn found(&mut self, wanted: impl Fn(&EventsFound) -> bool) -> EventsFound {
+    pub(super) async fn found(&mut self, wanted: impl Fn(&EventsFound) -> bool) -> EventsFound {
         self.told(|event| match event {
             CalendarEvent::Found(found) if wanted(&found) => Some(*found),
             _ => None,

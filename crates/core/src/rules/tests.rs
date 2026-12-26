@@ -1594,6 +1594,7 @@ async fn a_rule_like_a_message_takes_no_word_of_a_hidden_subject() {
     let note = my_mail_store::OpenedNote {
         protection: my_mail_model::MessageProtection::Encrypted,
         subject: Some(my_mail_model::Subject::new("Booking")),
+        hides_subject: true,
         key: None,
     };
     assert!(bench.store.note_opened(message, note).await.unwrap());

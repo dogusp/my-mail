@@ -124,9 +124,13 @@ pub(crate) async fn platform(
             let form: HashMap<String, String> = url::form_urlencoded::parse(&request.body)
                 .into_owned()
                 .collect();
-            // Contacts and colleagues' calendars are asked for only when they are used, and then stay allowed.
+            // Contacts, colleagues' calendars and the directory are asked for only when they are used, and then stay allowed.
             let mut further = String::new();
-            for name in ["Contacts.ReadWrite", "Calendars.ReadWrite.Shared"] {
+            for name in [
+                "Contacts.ReadWrite",
+                "Calendars.ReadWrite.Shared",
+                "User.ReadBasic.All",
+            ] {
                 let asked = form.get("scope").is_some_and(|asked| asked.contains(name));
                 if asked || (answer == Answer::Contacts && name == "Contacts.ReadWrite") {
                     further.push_str(" https://graph.microsoft.com/");

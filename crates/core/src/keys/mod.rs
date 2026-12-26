@@ -44,7 +44,7 @@ pub use view::{
 pub use workshop::{Easy, KeyFacts, KeyOver, KeyPlace, LeftOut, PlaceTrouble};
 pub(crate) use {
     entries::NoStore,
-    known::{Memory as PeopleMemory, groups_of},
+    known::{Memory as PeopleMemory, certificate_ref, groups_of},
     locksmith::{
         Bench, For, Helper, NoKey, NoPassphrase, Opener, fingerprint, key_address, subkey,
     },
@@ -86,6 +86,12 @@ pub(crate) trait Holders: Send + Sync + 'static {
 
     /// Forgets the words of the messages that the key named `key` opened, where they are kept to be found by.
     fn forget_words_of(&self, key: Vec<u8>) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// How many messages the key named `key` opened here.
+    fn count_opened_with(
+        &self,
+        key: Vec<u8>,
+    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
 }
 
 impl Holders for my_mail_store::Store {
@@ -104,6 +110,10 @@ impl Holders for my_mail_store::Store {
             address: account.address.as_str().to_owned(),
         };
         accounts.into_iter().filter(is_here).map(holder).collect()
+    }
+
+    async fn count_opened_with(&self, key: Vec<u8>) -> Result<u32, StoreError> {
+        self.messages_opened_with(key).await
     }
 
     async fn forget_words_of(&self, key: Vec<u8>) -> Result<(), StoreError> {

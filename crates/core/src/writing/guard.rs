@@ -134,8 +134,8 @@ pub(super) enum LeftOut {
     Closed,
 }
 
-/// What is asked of the keys: for whom, and as of which news of theirs.
-type Question = (Wish, u64);
+/// What is asked of the keys: for whom, as of which news of theirs, and whether every mail is to be signed.
+type Question = (Wish, u64, bool);
 /// The same with what came of it. `bool`: whether everybody counts as marked "Always encrypt" though the rest isn't known.
 pub(super) type Answer = (Question, Result<Standing, (Fault, bool)>);
 
@@ -158,6 +158,10 @@ pub(super) struct Guard {
     known: Option<(Question, Result<Standing, Fault>)>,
     /// It is encrypted by itself only because nobody could say that it needn't be.
     is_unsure: bool,
+    /// Every mail is to be signed, and the account of this one has a key, or nobody could say that it has none.
+    signs: bool,
+    /// Whether encrypting is offered ([`crate::Settings::offer_encryption`]).
+    offers: bool,
     /// Why the newest text could not be kept encrypted.
     pub(super) not_saved: Option<Fault>,
     /// The key of ours that this needs, when it has to be opened first.
@@ -307,6 +311,15 @@ impl Guard {
         draft.subject = subject;
     }
 
+    /// How it goes when nobody chose anything and it need not be encrypted.
+    const fn by_itself(&self) -> Protection {
+        if self.signs {
+            Protection::Signed
+        } else {
+            Protection::None
+        }
+    }
+
     fn decide(&mut self, wanted: Protection) {
         self.wanted = wanted;
         self.is_unsure = false;
@@ -347,7 +360,10 @@ impl Guard {
             _ if self.kept.is_secret && people.has_secret => {
                 return ProtectionBar::AnswerGoesReadable;
             }
-            Protection::Signed => return self.own_bar().unwrap_or_default(),
+            Protection::Signed if matches!(self.known, Some((_, Err(Fault::Passing)))) => {
+                return ProtectionBar::KeysSilent;
+            }
+            Protection::Signed => return self.own_bar().unwrap_or_else(|| self.offer(people)),
             Protection::None => return self.offer(people),
         }
         if let Some(bar) = self.own_bar() {
@@ -421,7 +437,7 @@ impl Guard {
             matches!(standing.own, OwnState::Ready { .. })
                 && matches!(&standing.reading, Reading::Everybody { ask_first, .. } if ask_first.is_empty())
         });
-        if is_possible && !self.kept.is_refused && !self.kept.is_decided {
+        if self.offers && is_possible && !self.kept.is_refused && !self.kept.is_decided {
             ProtectionBar::Offer(people.all())
         } else {
             ProtectionBar::Nothing
@@ -463,6 +479,7 @@ impl Guard {
                 Protection::Signed => MailProtection::Signed,
                 Protection::Encrypted => MailProtection::Encrypted,
             },
+            signs: self.signs,
             bar: self.bar(people, is_readable_there),
             people: people_shown.unwrap_or_default(),
             always: standing.is_some_and(|standing| standing.always),
@@ -546,15 +563,20 @@ impl<M: Mailbox> Hub<M> {
                         people: Vec::new(),
                         answers: None,
                     };
-                    window.guard.known = Some(((nobody, 0), Err(Fault::NotHere)));
+                    window.guard.known = Some(((nobody, 0, false), Err(Fault::NotHere)));
                 }
             }
             return;
         };
         let news = self.key_news_now();
+        let (signs, offers) = {
+            let settings = self.settings.borrow();
+            (settings.sign_mail, settings.offer_encryption)
+        };
         for (compose, window) in &mut self.windows {
-            let question = (wish_of(window), news);
+            let question = (wish_of(window), news, signs);
             let guard = &mut window.guard;
+            guard.offers = offers;
             let is_known = guard
                 .known
                 .as_ref()
@@ -587,16 +609,18 @@ impl<M: Mailbox> Hub<M> {
         self.key_news.as_ref().map_or(0, |news| *news.borrow())
     }
 
-    /// Whether it is known how this mail goes, as it is addressed now and after all that was done to keys. Until then it goes nowhere:
+    /// Whether it is known how this mail goes, as it is addressed now and after all that was done to keys and settings. Until then it goes nowhere:
     /// it may be for somebody who always gets it encrypted.
     pub(super) fn is_standing_known(&self, compose: ComposeId) -> bool {
         let Some(window) = self.windows.get(&compose) else {
             return false;
         };
         let known = window.guard.known.as_ref();
+        let signs = self.settings.borrow().sign_mail;
         self.protects.is_none()
-            || known
-                .is_some_and(|(question, _)| *question == (wish_of(window), self.key_news_now()))
+            || known.is_some_and(|(question, _)| {
+                *question == (wish_of(window), self.key_news_now(), signs)
+            })
     }
 
     /// Asks once more, though nothing changed that would be seen: the credential store may be open by now.
@@ -631,6 +655,12 @@ impl<M: Mailbox> Hub<M> {
             Ok(standing) => (standing.always, true),
             Err((_, always)) => (*always, false),
         };
+        // Neither does it mean that a mail goes unsigned: it stops, and says why.
+        let can_sign = match &standing {
+            Ok(standing) => standing.own != OwnState::None,
+            Err((fault, _)) => *fault != Fault::Own(OwnKeyTrouble::None),
+        };
+        guard.signs = question.2 && can_sign;
         guard.known = Some((question, standing.map_err(|(fault, _)| fault)));
         // He decided for other people: these are always to get it encrypted, and he hasn't said anything of them.
         let is_for_others = is_always && is_sure && !guard.kept.is_marked_decided;
@@ -642,11 +672,15 @@ impl<M: Mailbox> Hub<M> {
             guard.wanted = Protection::None;
         }
         let wanted = match guard.wanted {
-            Protection::None if is_always => Protection::Encrypted,
-            Protection::Encrypted if is_sure && !is_always && guard.is_unsure => Protection::None,
-            wanted => wanted,
+            Protection::Encrypted if is_sure && !is_always && guard.is_unsure => guard.by_itself(),
+            Protection::Encrypted => Protection::Encrypted,
+            _ if is_always => Protection::Encrypted,
+            // Nobody chose it for this mail, so it goes with the setting and the account.
+            _ => guard.by_itself(),
         };
-        guard.is_unsure = !is_sure && (guard.is_unsure || wanted != guard.wanted);
+        guard.is_unsure = wanted == Protection::Encrypted
+            && !is_sure
+            && (guard.is_unsure || wanted != guard.wanted);
         if wanted != guard.wanted {
             guard.wanted = wanted;
             guard.not_saved = None;
@@ -742,7 +776,12 @@ impl<M: Mailbox> Hub<M> {
                 self.touch(compose);
             }
             WritingCommand::SendReadable { .. } => {
-                window.guard.decide(Protection::None);
+                // As `WritingProtection::without` has it.
+                let next = match window.guard.wanted {
+                    Protection::Encrypted => window.guard.by_itself(),
+                    _ => Protection::None,
+                };
+                window.guard.decide(next);
                 self.settle_subject(compose);
                 self.touch(compose);
             }

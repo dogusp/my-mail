@@ -52,6 +52,31 @@ TestCase {
         verify(folder.x >= link.x + link.width)
     }
 
+    // Since when it waits is said under the pointer and with the keyboard; without that the words are no stop.
+    function test_since_when_changes_wait() {
+        const host = createTemporaryObject(hostComponent, testCase)
+        host.status.waitingText = "3 changes waiting"
+        waitForRendering(host)
+        const words = findChild(host, "statusWaiting")
+        const tip = findChild(words, "statusWaitingToolTip")
+        verify(words.visible && !words.activeFocusOnTab)
+        words.forceActiveFocus(Qt.TabFocusReason)
+        verify(!tip.visible)
+        host.status.waitingTip = "Rowing club: waiting since yesterday, 09:41. my-mail goes on trying."
+        verify(words.activeFocusOnTab)
+        tryCompare(tip, "opened", true)
+        compare(tip.text, host.status.waitingTip)
+        compare(words.Accessible.description, host.status.waitingTip)
+        host.status.waitingTip = ""
+        tryCompare(tip, "visible", false)
+        host.status.waitingTip = "Rowing club: waiting since yesterday, 09:41. my-mail goes on trying."
+        host.bar.forceActiveFocus()
+        findChild(host, "statusText").forceActiveFocus()
+        tryCompare(tip, "visible", false)
+        mouseMove(words, 10, words.height / 2)
+        tryCompare(tip, "opened", true)
+    }
+
     function test_states_data() {
         const rows = []
         for (const dark of [false, true]) {
@@ -132,6 +157,57 @@ TestCase {
         const host = createTemporaryObject(hostComponent, testCase)
         host.status.text = ""
         verify(!findChild(host, "statusDot").visible)
+    }
+
+    // The links stay in the smallest window: what else there is gives way, and can still be read whole.
+    function test_the_links_stay_in_a_small_window() {
+        const host = createTemporaryObject(hostComponent, testCase, { width: 500 })
+        host.status.show("offline")
+        host.status.outboxText = "2 messages waiting to send · 2 need you"
+        host.status.importText = "Bringing in mail · 38%"
+        host.status.ageText = "my-mail is 3 months old"
+        waitForRendering(host)
+        const links = ["statusOutbox", "statusImport", "statusAge"].map(name => findChild(host, name))
+        let end = 0
+        for (const link of links) {
+            verify(link.visible && link.width > 0, link.objectName)
+            verify(link.x >= end, link.objectName + " after the one before")
+            end = link.x + link.width
+        }
+        verify(end <= 500)
+        const words = findChild(host, "statusText")
+        verify(words.truncated && words.width > 0)
+        // Cut, it is a stop, and says all of it there.
+        verify(words.activeFocusOnTab)
+        words.forceActiveFocus(Qt.TabFocusReason)
+        const tip = findChild(words, "statusToolTip")
+        tryCompare(tip, "opened", true)
+        compare(tip.text, words.text)
+        const cut = links.find(link => link.width < link.implicitWidth)
+        verify(cut)
+        cut.forceActiveFocus(Qt.TabFocusReason)
+        const whole = findChild(cut, "linkToolTip")
+        tryCompare(whole, "opened", true)
+        compare(whole.text, cut.text)
+        host.width = 1280
+        waitForRendering(host)
+        verify(!words.truncated && !words.activeFocusOnTab)
+        for (const link of links)
+            compare(link.width, link.implicitWidth)
+    }
+
+    function test_a_link_that_goes_hands_the_keyboard_on() {
+        const host = createTemporaryObject(hostComponent, testCase)
+        host.status.importText = "Bringing in mail · 38%"
+        host.status.ageText = "my-mail is 3 months old"
+        const spy = createTemporaryObject(spyComponent, testCase, { target: host.bar, signalName: "focusLeft" })
+        const age = findChild(host, "statusAge")
+        findChild(host, "statusImport").forceActiveFocus(Qt.TabFocusReason)
+        host.status.importText = ""
+        tryCompare(age, "activeFocus", true)
+        compare(spy.count, 0)
+        host.status.ageText = ""
+        tryCompare(spy, "count", 1)
     }
 
     // What the state says stays; the hint goes first, then the counts are cut.

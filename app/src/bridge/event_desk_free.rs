@@ -8,14 +8,15 @@ use my_mail_core::calendar::{
     AttendeeKind, EventTime, FormAct, FormValue, FreeTimes, NotFree, NotFreeThen, PersonsTimes,
     Taken, UsedPlace, Verdict, Wall, matching_places, moments, on_own_clock, on_the_wall,
 };
-use my_mail_core::writing::Suggestion;
-use my_mail_core::{Day, EmailAddress, OccurrenceTime, Timestamp, initials};
+use my_mail_core::writing::{RecipientList, Whom};
+use my_mail_core::{Day, EmailAddress, Event, OccurrenceTime, Recipient, Timestamp, initials};
 
 use super::super::agenda_text::span;
 use super::super::calendar_change_text::short_day;
 use super::super::calendar_view::editing::moment;
 use super::super::event_form_text::Warning;
 use super::super::when::Calendar;
+use super::super::whom_view::{Act as SearchAct, Line, Picked, Search};
 use super::{Around, Effect, EventDesk, FormId, Row, Sheet};
 
 const MINUTE: i64 = 60_000;
@@ -49,10 +50,11 @@ struct Pulled {
 }
 
 /// Whom to invite, for what is typed in a row.
-pub(super) struct Asked {
-    request: u64,
-    row: Row,
-    people: Vec<Suggestion>,
+#[derive(Default)]
+pub(super) struct Inviting {
+    /// The row in which one types, and the number of the question to the core.
+    asked: Option<(Row, u64)>,
+    search: Search,
 }
 
 /// A suggested time.
@@ -807,60 +809,113 @@ impl EventDesk {
             return;
         };
         let people = sheet.own.iter().flat_map(|own| own.people.shown.iter());
-        let there: Vec<EmailAddress> = people.map(|one| one.address.clone()).collect();
-        // Those that were found last stay until the next ones come.
-        let people = sheet.asked.take().filter(|asked| asked.row == row);
-        sheet.asked = Some(Asked {
-            request,
-            row,
-            people: people.map_or_else(Vec::new, |asked| asked.people),
-        });
+        let there: Vec<_> = people.map(|one| one.address.clone()).collect();
+        let inviting = &mut sheet.inviting;
+        if inviting.asked.is_some_and(|(of, _)| of != row) {
+            // The other row: nobody was asked for there.
+            inviting.search.clear();
+        }
+        inviting.asked = Some((row, request));
+        let addresses = there.iter().map(EmailAddress::as_str);
+        inviting.search.look_for(text, addresses);
         self.effects.push(Effect::Find {
             request,
             text: text.to_owned(),
             there,
         });
+        self.search_acts(form);
     }
 
-    pub(super) fn found_people(&mut self, request: u64, people: &[Suggestion]) {
-        let mut asked = self
-            .sheets
-            .values_mut()
-            .filter_map(|one| one.asked.as_mut());
-        if let Some(asked) = asked.find(|asked| asked.request == request) {
-            asked.people = people.to_vec();
+    /// What follows from what was done with a form's search.
+    pub(super) fn search_acts(&mut self, form: FormId) {
+        let Some(sheet) = self.sheets.get_mut(&form) else {
+            return;
+        };
+        let acts = sheet.inviting.search.take_acts();
+        self.effects.extend(acts.into_iter().map(|act| match act {
+            SearchAct::Send(command) => Effect::Core(command),
+            SearchAct::Allow(attempt, account) => Effect::Allow(attempt, account),
+        }));
+    }
+
+    pub(super) fn found_people(&mut self, request: u64, whom: &Whom) {
+        let mut sheets = self.sheets.iter_mut();
+        let asked = sheets.find_map(|(form, sheet)| {
+            let is_it = sheet.inviting.asked.is_some_and(|(_, of)| of == request);
+            is_it.then_some((*form, sheet))
+        });
+        if let Some((form, sheet)) = asked {
+            sheet.inviting.search.found(whom);
+            self.search_acts(form);
         }
+    }
+
+    /// News of a directory or of the permission for it: each form knows its own questions.
+    pub(super) fn directory_told(&mut self, event: &Event) -> bool {
+        let mut is_known = false;
+        let forms: Vec<FormId> = self.sheets.keys().copied().collect();
+        for form in forms {
+            if let Some(sheet) = self.sheets.get_mut(&form) {
+                is_known |= sheet.inviting.search.apply(event);
+            }
+            self.search_acts(form);
+        }
+        is_known
+    }
+
+    /// Whether whom to invite is being looked for.
+    pub(crate) fn is_inviting(&self, form: FormId) -> bool {
+        let sheet = self.sheets.get(&form);
+        sheet.is_some_and(|sheet| sheet.inviting.asked.is_some())
     }
 
     pub(crate) fn no_people(&mut self, form: FormId) {
         if let Some(sheet) = self.sheets.get_mut(&form) {
-            sheet.asked = None;
+            sheet.inviting.asked = None;
+            sheet.inviting.search.clear();
+            self.search_acts(form);
         }
     }
 
-    /// The people who fit what is typed.
-    pub(crate) fn people_found(&self, form: FormId) -> Vec<Suggestion> {
-        let asked = self
-            .sheets
+    /// The rows under the field in which one types.
+    pub(crate) fn people_found(&self, form: FormId) -> Vec<Line> {
+        let name = |account| self.data.name(account).to_owned();
+        self.sheets
             .get(&form)
-            .and_then(|sheet| sheet.asked.as_ref());
-        asked.map_or_else(Vec::new, |asked| asked.people.clone())
+            .map_or_else(Vec::new, |sheet| sheet.inviting.search.lines(&name))
     }
 
-    /// One of them is invited, in the row that asked.
+    /// One of them is invited, in the row that asked: of a group everybody in it who isn't invited yet, each on their own.
     pub(crate) fn invite(&mut self, form: FormId, index: usize) {
-        let asked = self
-            .sheets
-            .get(&form)
-            .and_then(|sheet| sheet.asked.as_ref());
-        let chosen = asked.and_then(|asked| {
-            let person = asked.people.get(index)?.person.to_string();
-            Some((asked.row, person))
-        });
-        if let Some((row, person)) = chosen {
-            self.add(form, row, &person);
-            self.no_people(form);
-        }
+        let Some(sheet) = self.sheets.get_mut(&form) else {
+            return;
+        };
+        let Some((row, _)) = sheet.inviting.asked else {
+            return;
+        };
+        let picked = sheet.inviting.search.choose(index);
+        self.search_acts(form);
+        let people = match picked {
+            Some(Picked::Person(person)) => person.to_string(),
+            Some(Picked::Group(group)) => {
+                // Whoever is invited already stays in the row they are in: nobody chose them here.
+                let rows = self.sheets.get(&form).map(|sheet| &sheet.rows);
+                let is_invited = |who: &Recipient| {
+                    let mut all = rows
+                        .into_iter()
+                        .flatten()
+                        .flat_map(RecipientList::recipients);
+                    all.any(|one| one.key() == who.key())
+                };
+                let people = group.people().iter().filter(|one| !is_invited(one));
+                let people: Vec<_> = people.map(ToString::to_string).collect();
+                people.join(", ")
+            }
+            // A directory was asked, or it is a line that is only read.
+            None => return,
+        };
+        self.add(form, row, &people);
+        self.no_people(form);
     }
 }
 

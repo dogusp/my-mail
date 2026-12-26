@@ -124,6 +124,8 @@ pub(crate) enum KeyHelp {
     Show(SignedKey),
     /// "Add a key from a file…".
     AddFromFile,
+    /// "Trust your company's certificate…": the same file as "Add from a file…" on the page takes, and the same question.
+    TrustCompany,
 }
 
 /// What is over the page.
@@ -510,7 +512,7 @@ impl PeopleKeysView {
             return;
         }
         let (signed, is_compared) = match help {
-            KeyHelp::AddFromFile => return self.choose_keys(true, window),
+            KeyHelp::AddFromFile | KeyHelp::TrustCompany => return self.choose_keys(true, window),
             KeyHelp::Compare(signed) => (signed, true),
             KeyHelp::Show(signed) => (signed, false),
         };

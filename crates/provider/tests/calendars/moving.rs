@@ -56,11 +56,7 @@ enum Pause {
 
 /// Whether the core gives up after this.
 fn is_over(error: &CalendarError) -> bool {
-    error.refusal().is_some()
-        || matches!(
-            error.kind(),
-            ErrorKind::AccessDenied | ErrorKind::Unsupported | ErrorKind::TooLarge
-        )
+    error.is_about_the_call() && error.kind() != ErrorKind::OutcomeUnknown
 }
 
 /// A kept text as it comes out of the store.
@@ -660,7 +656,9 @@ async fn what_somebody_does_meanwhile_is_not_lost() {
                         MoveOutcome::Done(_) => {
                             assert_eq!((here.len(), there.len()), (0, 1), "{what}");
                         }
-                        MoveOutcome::WouldComeBack(_) | MoveOutcome::GoesOn(_) => panic!("{what}"),
+                        MoveOutcome::WouldComeBack(_)
+                        | MoveOutcome::BothStay(_)
+                        | MoveOutcome::GoesOn(_) => panic!("{what}"),
                     }
                 }
             }

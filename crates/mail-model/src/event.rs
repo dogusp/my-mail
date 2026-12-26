@@ -567,7 +567,8 @@ impl fmt::Debug for EventWish {
 }
 
 /// What a new event or contact is made under, so that it is never made twice: a random id and the moment the user pressed
-/// the button. **It is stored before the first call**, and stays that item's until it is known to be there.
+/// the button. **It is stored before the first call**, and stays that item's until it is known to be there, or certainly deleted again
+/// ([`EventOutcome::TakenBack`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NewItemKey {
     id: Uuid,
@@ -737,6 +738,18 @@ pub enum EventOutcome {
     /// Nothing was written: the change would take something from the series the user was not shown. These are the occurrences that
     /// differ, as they are now.
     WouldLose(Vec<EventNews>),
+    /// The new series of a cut was made and **is certainly deleted again**, by this call or an earlier one, and then it came to this. What was
+    /// made under its key may never be made under it again: Google takes no id twice, and guests' programs may take a second invitation with
+    /// the name of a meeting that was called off for an old one. So the next try needs another [`NewItemKey`].
+    TakenBack(Box<Self>),
+}
+
+impl EventOutcome {
+    /// This, after the new series of a cut was deleted again.
+    #[must_use]
+    pub fn after_taking_back(self) -> Self {
+        Self::TakenBack(Box::new(self))
+    }
 }
 
 /// Something that was written.

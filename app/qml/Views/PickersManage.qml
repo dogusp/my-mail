@@ -39,8 +39,9 @@ Dialog {
             x: Theme.space20
             y: Theme.space14
             width: parent.width - 2 * x
-            // At Gmail they are no categories of Outlook.
-            visible: !dialog.picker.labels
+            objectName: "manageHint"
+            // Gmail's labels and the keywords of a mail server are no categories of Outlook.
+            visible: dialog.picker.outlook
             textStyle: Label.Note
             tone: Label.Muted
             text: "They are kept in your mailbox, so Outlook shows the same ones."
@@ -69,14 +70,17 @@ Dialog {
             keyNavigationEnabled: true
 
             // The keys stay where the deleted row was.
-            function deleteRow(row: int) {
+            function deleteRow(row: int, byKeyboard: bool) {
                 const words = dialog.picker.deleteQuestion(row)
                 if (words.length === 0) {
                     deleteNow(row)
                     return
                 }
                 [question.title, question.message] = words.split("\n")
-                question.openFromKeyboard()
+                if (byKeyboard)
+                    question.openFromKeyboard()
+                else
+                    question.openFromPointer()
             }
 
             function deleteNow(row: int) {
@@ -90,7 +94,7 @@ Dialog {
                 else if (event.key === Qt.Key_End)
                     currentIndex = count - 1
                 else if (event.key === Qt.Key_Delete && currentIndex >= 0 && currentIndex < count)
-                    deleteRow(currentIndex)
+                    deleteRow(currentIndex, true)
                 else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter
                           || event.key === Qt.Key_Space) && currentItem)
                     (currentItem as ManageRow).chooseColour(true)
@@ -258,9 +262,10 @@ Dialog {
                 focusPolicy: row.cursor ? Qt.TabFocus : Qt.NoFocus
                 onClicked: {
                     // The row goes: the keys go to the list, not nowhere.
-                    if (visualFocus)
+                    const byKeyboard = visualFocus
+                    if (byKeyboard)
                         rows.forceActiveFocus(Qt.TabFocusReason)
-                    rows.deleteRow(row.index)
+                    rows.deleteRow(row.index, byKeyboard)
                 }
             }
         }

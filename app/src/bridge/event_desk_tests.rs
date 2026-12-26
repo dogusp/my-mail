@@ -54,6 +54,10 @@ impl Run {
         Self { desk, listed }
     }
 
+    pub(super) fn account(&self) -> AccountId {
+        self.listed[0].account
+    }
+
     /// A new event, open.
     pub(super) fn open() -> (Self, FormId) {
         let mut run = Self::new();
@@ -899,6 +903,101 @@ fn the_choices_go_to_the_core() {
         face.is_private && face.can_be_private,
         "it can be opened up"
     );
+}
+
+/// An event that is saved goes to another calendar at once, which the core asks about in this window: nothing of it stands in the form.
+#[test]
+fn another_calendar_moves_an_event_that_is_saved() {
+    let key = |occurrence| Key::Stored {
+        event: EventId::from_raw(3).expect("an event"),
+        occurrence,
+    };
+    let monday = OccurrenceKey::Day(day(21));
+    for (occurrence, is_series) in [(None, false), (Some(monday), true)] {
+        let (mut run, form) = Run::change();
+        let mut shown = run.shown();
+        shown.is_change = true;
+        shown.key = Some(key(occurrence));
+        run.hear(form, shown.clone());
+        run.effects();
+        assert_eq!(run.face(form).calendar_note, "");
+        // Where it is already, and where nothing is.
+        run.desk.choose_calendar(form, 0);
+        run.desk.choose_calendar(form, 9);
+        assert_eq!(run.effects(), []);
+        run.desk.choose_calendar(form, 1);
+        let effects = run.effects();
+        let [Effect::Do(of, act, about)] = effects.as_slice() else {
+            panic!("{effects:?}")
+        };
+        let wanted = Act::Move {
+            key: key(occurrence),
+            to: id(2),
+        };
+        assert_eq!((*of, act), (form, &wanted));
+        assert_eq!(
+            (about.title.as_str(), about.calendar),
+            ("Design review", Some(id(1)))
+        );
+        let Doing::Move { to, series } = &about.doing else {
+            panic!("{about:?}")
+        };
+        assert!(to.ends_with(" · Team"), "{to}");
+        assert_eq!(*series, is_series);
+        // Nothing is written meanwhile, and it is asked for once.
+        let face = run.face(form);
+        assert_eq!((face.held, face.kept_text.as_str()), (true, ""));
+        run.desk.choose_calendar(form, 1);
+        run.desk.set_title(form, "Offsite");
+        assert_eq!(run.effects(), []);
+        run.desk.stays(form, None);
+        assert!(!run.face(form).held);
+    }
+}
+
+/// What was changed here would be left behind.
+#[test]
+fn other_changes_are_saved_before_an_event_goes_to_another_calendar() {
+    const NOTE: &str = "Save your other changes first.";
+    let (mut run, form) = Run::change();
+    let mut shown = run.shown();
+    shown.is_change = true;
+    shown.key = Some(Key::Draft(7));
+    run.hear(form, shown.clone());
+    run.effects();
+    // The core has not heard of it yet.
+    run.desk.set_title(form, "Offsite");
+    run.effects();
+    assert_eq!(run.face(form).calendar_note, NOTE);
+    run.desk.choose_calendar(form, 1);
+    assert_eq!(run.effects(), []);
+    shown.says.title = "Offsite".to_owned();
+    shown.is_changed = true;
+    run.hear(form, shown.clone());
+    assert_eq!(run.face(form).calendar_note, NOTE);
+    // It says again what is saved.
+    shown.says.title = "Design review".to_owned();
+    shown.is_changed = false;
+    run.hear(form, shown.clone());
+    assert_eq!(run.face(form).calendar_note, "");
+    run.desk.type_time(form, End::Start, "soon");
+    assert_eq!(run.face(form).calendar_note, NOTE);
+    run.desk.type_time(form, End::Start, "11:00");
+    assert_eq!(run.face(form).calendar_note, "");
+    // On its way it can go nowhere else, whatever is written meanwhile.
+    shown.is_moving = true;
+    run.hear(form, shown.clone());
+    assert_eq!(run.face(form).calendar_note, "Still being moved.");
+    shown.is_moving = false;
+    // With nowhere to go there is nothing to say, and a new event can be in any.
+    shown.is_changed = true;
+    shown.calendars.truncate(1);
+    run.hear(form, shown.clone());
+    assert_eq!(run.face(form).calendar_note, "");
+    shown.calendars = run.shown().calendars;
+    shown.is_change = false;
+    run.hear(form, shown);
+    assert_eq!(run.face(form).calendar_note, "");
 }
 
 #[test]

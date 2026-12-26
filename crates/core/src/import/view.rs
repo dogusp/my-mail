@@ -540,6 +540,17 @@ pub struct ImportThings {
     pub chosen: u64,
     /// What became of them so far.
     pub result: ImportResult,
+    /// Why the calendar or the group is still there after everything was taken out; `None` when it isn't, or as long as that is not over.
+    pub stays: Option<ImportStays>,
+}
+
+/// Why the calendar or the group of an import stayed when what came in was taken out again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportStays {
+    /// Something is in it, or on its way there.
+    InUse,
+    /// It could not be deleted, or nobody knows whether it was.
+    NotDeleted,
 }
 
 /// An import on the page.

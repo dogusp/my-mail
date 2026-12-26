@@ -8,8 +8,8 @@ import MyMail
 Item {
     id: place
 
-    // The core's `GroupPeople`, or null.
-    property var people: null
+    // The core's `ChipPeople` of the mail.
+    required property var people
 
     // The `Recipients` and the chip that had the menu last.
     property var recipients: null
@@ -44,7 +44,6 @@ Item {
     Loader {
         id: panel
 
-        active: place.people !== null
         sourceComponent: ContactPeoplePanel {
             picker: place.people
         }

@@ -10,71 +10,59 @@ Dialog {
     preferredWidth: Theme.keyDialogWidth
     initialFocusItem: done
 
-    contentItem: ScrollPage {
-        id: page
+    // In a low window the words scroll and the button stays.
+    contentItem: DialogBody {
+        id: column
 
-        implicitHeight: column.height
-        followed: column
-        contentHeight: column.height
+        topPadding: Theme.space22
+        bottomPadding: Theme.space20
+        footGap: Theme.space12
+        spacing: Theme.space12
 
-        Column {
-            id: column
+        Label {
+            width: column.room
+            horizontalAlignment: Text.AlignLeft
+            textStyle: Label.Xl
+            wrapMode: Text.Wrap
+            text: dialog.title
+            Accessible.role: Accessible.Heading
+        }
 
-            readonly property real room: width - leftPadding - rightPadding
+        Label {
+            objectName: "encryptDoes"
+            width: column.room
+            horizontalAlignment: Text.AlignLeft
+            textStyle: Label.Paragraph
+            tone: Label.Soft
+            wrapMode: Text.Wrap
+            text: "Only the people it goes to, and you, can read the text and files. It is signed too, so they see that it is from you "
+                  + "and that nobody changed it."
+        }
 
-            width: page.width
-            topPadding: Theme.space22
-            bottomPadding: Theme.space20
-            leftPadding: Theme.space24
-            rightPadding: Theme.space24
-            spacing: Theme.space12
+        Label {
+            width: column.room
+            horizontalAlignment: Text.AlignLeft
+            textStyle: Label.Base
+            weight: Theme.weightSemiBold
+            wrapMode: Text.Wrap
+            text: "What it can't do"
+            Accessible.role: Accessible.Heading
+        }
 
-            Label {
-                width: column.room
-                horizontalAlignment: Text.AlignLeft
-                textStyle: Label.Xl
-                wrapMode: Text.Wrap
-                text: dialog.title
-                Accessible.role: Accessible.Heading
-            }
+        KeyLimitLines {
+            width: column.room
+        }
 
-            Label {
-                objectName: "encryptDoes"
-                width: column.room
-                horizontalAlignment: Text.AlignLeft
-                textStyle: Label.Paragraph
-                tone: Label.Soft
-                wrapMode: Text.Wrap
-                text: "Only the people it goes to, and you, can read the text and files. It is signed too, so they see that it is from you "
-                      + "and that nobody changed it."
-            }
+        foot: Row {
+            anchors.right: parent.right
 
-            Label {
-                width: column.room
-                horizontalAlignment: Text.AlignLeft
-                textStyle: Label.Base
-                weight: Theme.weightSemiBold
-                wrapMode: Text.Wrap
-                text: "What it can't do"
-                Accessible.role: Accessible.Heading
-            }
+            Button {
+                id: done
 
-            KeyLimitLines {
-                width: column.room
-            }
-
-            Row {
-                anchors.right: parent.right
-                anchors.rightMargin: parent.rightPadding
-
-                Button {
-                    id: done
-
-                    objectName: "encryptHelpClose"
-                    variant: Button.Primary
-                    text: "Close"
-                    onClicked: dialog.close()
-                }
+                objectName: "encryptHelpClose"
+                variant: Button.Primary
+                text: "Close"
+                onClicked: dialog.close()
             }
         }
     }

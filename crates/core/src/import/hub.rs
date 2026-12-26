@@ -33,7 +33,7 @@ use super::losses::ImportLossKind;
 use super::run::{self, Ended, Job, Progress, Said};
 use super::view::{
     ImportCommand, ImportDialog, ImportEvent, ImportFolderRow, ImportLabelRow, ImportLeftOut,
-    ImportPlace, ImportReason, ImportRefusal, ImportRow, ImportShelfRow, ImportTarget,
+    ImportPlace, ImportReason, ImportRefusal, ImportRow, ImportShelfRow, ImportStays, ImportTarget,
     ImportThings, ImportTrouble, ImportUnsure, ImportWhere, TakesImports, TakesThings,
 };
 use super::wait::{GoesOn, Hold};
@@ -2147,8 +2147,18 @@ pub(super) async fn takes_of(homes: &dyn Homes, account: AccountId) -> [TakesThi
     [events, contacts]
 }
 
-pub(super) fn things_of(target: &my_mail_store::ImportTarget) -> ImportThings {
+/// What the page says of the events or the contacts of an import that is this far.
+pub(super) fn things_of(target: &my_mail_store::ImportTarget, state: ImportState) -> ImportThings {
     let sums = target.sums;
+    // A group that is only a name is there as long as somebody has it.
+    let is_left = state == ImportState::Removed
+        && target.state == TargetState::There
+        && !target.is_only_named;
+    let stays = if target.is_in_use {
+        ImportStays::InUse
+    } else {
+        ImportStays::NotDeleted
+    };
     ImportThings {
         name: target.name.as_str().to_owned(),
         is_there: target.state == TargetState::There,
@@ -2163,6 +2173,7 @@ pub(super) fn things_of(target: &my_mail_store::ImportTarget) -> ImportThings {
             unnamed: sums.unnamed,
             changed: sums.changed,
         },
+        stays: is_left.then_some(stays),
     }
 }
 
@@ -2261,8 +2272,10 @@ async fn rows(
             (None, None) => None,
         };
         let things = store.import_targets(own.id).await?;
-        let things = [ImportKind::Calendar, ImportKind::Contacts]
-            .map(|kind| things.iter().find(|own| own.kind == kind).map(things_of));
+        let things = [ImportKind::Calendar, ImportKind::Contacts].map(|kind| {
+            let target = things.iter().find(|own| own.kind == kind)?;
+            Some(things_of(target, own.state))
+        });
         let (losses, more) = store.import_loss_numbers(own.id).await?;
         let is_queued = own.state == ImportState::Queued;
         let is_first = holds_up(&own);

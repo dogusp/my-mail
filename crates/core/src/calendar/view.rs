@@ -8,8 +8,9 @@
 use std::fmt;
 
 use my_mail_model::{
-    AccountId, Answer, CalendarId, CalendarRights, Day, EventFile, EventId, ItemChangeId, Mailbox,
-    OccurrenceKey, OccurrenceTime, RemoteId, ShowAs, Timestamp, Weekday,
+    AccountId, Answer, CalendarId, CalendarRights, Day, EventFile, EventId, Invitations,
+    ItemChangeId, Mailbox, OccurrenceKey, OccurrenceTime, RemoteId, ShowAs, TellingChoice,
+    Timestamp, Weekday,
 };
 use my_mail_provider::calendar::Colleague;
 use my_mail_store::{SeriesInPart, ToldGuests, UsedPlace};
@@ -225,6 +226,30 @@ pub enum CalendarCommand {
         /// [`After`]'s.
         id: i64,
     },
+    /// It was said in passing that a move goes on for a day and isn't over ([`Moving::is_late`](super::Moving::is_late)): that is said once,
+    /// also over a restart. The event says it until [`Self::SeenLate`].
+    SaidLate {
+        /// Which one.
+        id: ItemChangeId,
+    },
+    /// The user read that, and knows: it is said no more. Answered with [`CalendarEvent::NotWritten`] when it can't be stored.
+    SeenLate {
+        /// Which one.
+        id: ItemChangeId,
+    },
+    /// The page of an account is open, and shows who sends its invitations: answered with [`CalendarEvent::Telling`], and again whenever
+    /// that is something else. `None`: it is closed.
+    Telling {
+        /// Whose.
+        account: Option<AccountId>,
+    },
+    /// Who tells people for this account where its server leaves it open; with `None` the user is asked each time.
+    SetTelling {
+        /// Whose.
+        account: AccountId,
+        /// Who does.
+        choice: Option<TellingChoice>,
+    },
     /// Nobody knows whether the server told people of a change, and my-mail tells them now, by mail: they may hear of it twice. It can be
     /// taken back as long as the mails wait in the outbox. Answered with [`CalendarEvent::NotMailed`] when it can't be done, and with
     /// [`CalendarEvent::TellingAsks`] when it would go readable to somebody the user always encrypts to: nothing went then.
@@ -424,6 +449,15 @@ pub enum CalendarEvent {
         /// What.
         answer: SharedAnswer,
     },
+    /// Who sends the invitations of the account whose page is open ([`CalendarCommand::Telling`]).
+    Telling {
+        /// Whose.
+        account: AccountId,
+        /// What its server says; `None` as long as it hasn't been asked, or can't be.
+        server: Option<Invitations>,
+        /// What the user said once and for all.
+        choice: Option<TellingChoice>,
+    },
     /// It is done, and on its way to the server.
     Done {
         /// The [`CalendarCommand::Act`] it answers.
@@ -434,6 +468,8 @@ pub enum CalendarEvent {
         undo_until: Option<Timestamp>,
         /// So many people hear of it.
         tells: usize,
+        /// Who hears that a meeting takes place at another time, so that one can write to them beside it. Empty for everything else.
+        whom: Vec<Mailbox>,
     },
     /// The user has to say something first. Nothing was done.
     Asks {
@@ -635,6 +671,7 @@ impl CalendarEvent {
             Self::Missed(_) => "Calendar.Missed",
             Self::MoreReminders(_) => "Calendar.MoreReminders",
             Self::LinkFailed { .. } => "Calendar.LinkFailed",
+            Self::Telling { .. } => "Calendar.Telling",
             Self::Done { .. } => "Calendar.Done",
             Self::Asks { .. } => "Calendar.Asks",
             Self::CannotBeDone { .. } => "Calendar.CannotBeDone",
@@ -909,6 +946,10 @@ pub enum Saving {
     Asks,
     /// "Not saved."
     Failed,
+    /// It is on its way to another calendar: "Still being moved."
+    Moving,
+    /// It didn't get there, and is where it was, or nobody can say: "Wasn't moved."
+    NotMoved,
 }
 
 /// How the time of an event is meant, which its form shows.

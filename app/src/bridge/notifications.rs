@@ -10,6 +10,7 @@ use cxx_qt_lib::QString;
 use my_mail_core::calendar::CalendarCommand;
 use my_mail_core::writing::{OutboxMessage, WritingCommand, WritingEvent};
 use my_mail_core::{Activation, Command, Event, MailEvent, SettingChange, Timestamp};
+use my_mail_system::notice_rights;
 
 use super::calendar;
 use super::desktop::ffi::follow_active_window;
@@ -42,6 +43,7 @@ pub mod qobject {
         #[qproperty(bool, show_reminders, READ, NOTIFY)]
         #[qproperty(bool, show_icon_number, READ, NOTIFY)]
         #[qproperty(i32, unread, READ, NOTIFY)]
+        #[qproperty(bool, is_refused, READ, NOTIFY)]
         type Notifications = super::NotificationsRust;
 
         /// Whether there are notifications at all.
@@ -59,6 +61,14 @@ pub mod qobject {
         /// Whether the number of unread mail is on my-mail's icon.
         #[qinvokable]
         fn set_show_icon_number(self: &Notifications, show: bool);
+
+        /// Asks the system whether the user refused my-mail its notifications; `isRefused` says it a moment later. Only macOS knows.
+        #[qinvokable]
+        fn ask_refused(self: &Notifications);
+
+        /// Opens the system's page where they can be allowed.
+        #[qinvokable]
+        fn open_system_settings(self: &Notifications);
 
         /// How much a notification shows: `full`, `sender` or `hidden`; anything else does nothing.
         #[qinvokable]
@@ -82,6 +92,8 @@ pub struct NotificationsRust {
     show_icon_number: bool,
     /// The unread mail in all inboxes.
     unread: i32,
+    /// The user told the system that my-mail may show none.
+    is_refused: bool,
     view: NotificationsView,
 }
 
@@ -95,6 +107,7 @@ impl Default for NotificationsRust {
             show_reminders: settings.reminders,
             show_icon_number: settings.icon_number,
             unread: 0,
+            is_refused: false,
             view: NotificationsView::default(),
         }
     }
@@ -235,6 +248,26 @@ impl qobject::Notifications {
             self.as_mut().rust_mut().level = next;
             self.level_changed();
         }
+    }
+
+    fn ask_refused(&self) {
+        let thread = self.qt_thread();
+        notice_rights::ask(move |is_refused| {
+            // Nobody asks any more once it is gone.
+            let _ = thread.queue(move |notifications| notifications.refused(is_refused));
+        });
+    }
+
+    fn refused(mut self: Pin<&mut Self>, is_refused: bool) {
+        if self.is_refused != is_refused {
+            self.as_mut().rust_mut().is_refused = is_refused;
+            self.is_refused_changed();
+        }
+    }
+
+    fn open_system_settings(&self) {
+        // It waits for the system.
+        std::thread::spawn(notice_rights::open_settings);
     }
 
     fn set_show_notifications(&self, show: bool) {

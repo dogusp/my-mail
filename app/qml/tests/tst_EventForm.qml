@@ -113,6 +113,22 @@ TestCase {
         compare(host.people.count, 4)
     }
 
+    // Each of a group answers on their own, so it becomes its people at once.
+    function test_a_group_of_the_contacts_becomes_its_people() {
+        const host = make(1040)
+        host.view.suggestions.into = host.people
+        host.view.suggestions.answer = [
+            { name: "Platform team", address: "Group · 11 people · Work", kind: "group" },
+            { name: "Search Example Ltd for “p”", kind: "ask-directory" }]
+        part(host, "peopleInput").forceActiveFocus(Qt.TabFocusReason)
+        keyClick("p")
+        tryCompare(part(host, "completion"), "opened", true)
+        verify(host.view.suggestions.calls.includes("search people p"))
+        keyClick(Qt.Key_Return)
+        compare(host.people.count, 3 + 11)
+        verify(!part(host, "peopleChip3").isGroup)
+    }
+
     function test_the_act_is_send_only_with_people() {
         const host = make(1040)
         compare(part(host, "formSend").text, "Send")
@@ -344,7 +360,8 @@ TestCase {
         const host = make(1040, host => { host.form.ownPart = true; host.form.calendarNote = "Priya Raman organises it" })
         verify(part(host, "formTitle").readOnly)
         verify(part(host, "formPlace").readOnly)
-        for (const name of ["formCalendar", "formDay", "formFrom", "formUntil", "formAllDay", "formRepeat", "formZone", "formOnline"])
+        verify(part(host, "formCalendar").resting)
+        for (const name of ["formDay", "formFrom", "formUntil", "formAllDay", "formRepeat", "formZone", "formOnline"])
             verify(!part(host, name).enabled, name)
         for (const name of ["formShowsAs", "formReminder", "formCategory", "formPrivate", "formSend"])
             verify(part(host, name).enabled, name)
@@ -392,11 +409,68 @@ TestCase {
         compare(host.form.calls, ["send"])
     }
 
+    // An event that is saved goes there at once, but not away from what else was changed (§3.29).
+    function test_other_changes_are_saved_before_it_goes_to_another_calendar() {
+        const host = make(1040, host => { host.form.saved = true; host.form.calendarNote = "Save your other changes first." })
+        const choice = part(host, "formCalendar")
+        verify(choice.resting)
+        const note = part(host, "formCalendarNote")
+        verify(note.visible)
+        compare(note.text, "Save your other changes first.")
+        // Nor to a third one while it is on its way.
+        host.form.calendarNote = "Still being moved."
+        verify(choice.resting && note.visible)
+        compare(note.text, "Still being moved.")
+        host.form.calendarNote = ""
+        verify(!choice.resting && !note.visible)
+        // Somebody else's meeting, at a server that moves it as it is.
+        host.form.ownPart = true
+        verify(!choice.resting)
+        host.form.held = true
+        verify(choice.resting)
+        host.form.held = false
+        host.form.chooseCalendar(1)
+        compare(host.form.calls, ["chooseCalendar 1"])
+        compare(choice.text, "Work · Calendar")
+    }
+
+    // The button that was just used rests until the move is over, and the keyboard stays on it.
+    function test_the_keyboard_stays_while_the_event_goes_to_another_calendar() {
+        const host = make(1040, host => host.form.saved = true)
+        const choice = part(host, "formCalendar")
+        choice.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => choice.open)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => !choice.open)
+        const calls = host.form.calls.slice()
+        compare(calls.length, 1)
+        verify(calls[0].startsWith("chooseCalendar"))
+        // It is sent, and then on its way with nowhere else to go.
+        host.form.held = true
+        host.form.calendars = host.form.calendars.slice(0, 1)
+        host.form.held = false
+        host.form.calendarNote = "Still being moved."
+        tryVerify(() => choice.activeFocus)
+        verify(choice.visualFocus && choice.resting)
+        compare(choice.Accessible.description, "Still being moved.")
+        for (const key of [Qt.Key_Return, Qt.Key_Space, Qt.Key_Down]) {
+            keyClick(key)
+            verify(!choice.open)
+        }
+        mouseClick(choice)
+        verify(!choice.open)
+        compare(host.form.calls, calls)
+        keyClick(Qt.Key_Tab)
+        verify(!choice.activeFocus)
+    }
+
     function test_with_one_calendar_there_is_nothing_to_choose() {
         const host = make(1040)
-        verify(part(host, "formCalendar").enabled)
+        verify(!part(host, "formCalendar").resting)
         host.form.calendars = host.form.calendars.slice(0, 1)
-        verify(!part(host, "formCalendar").enabled)
+        verify(part(host, "formCalendar").resting)
         compare(part(host, "formCalendar").text, "Work · Calendar")
     }
 
@@ -496,6 +570,33 @@ TestCase {
         compare(frame.y, 11 * Theme.freeTimesHour)
         compare(frame.height, Theme.freeTimesHour)
         compare(frame.width, part(panel, "freeGrid").width)
+    }
+
+    // The names over the columns are there without a pointer.
+    function test_whose_column_is_whose_by_keyboard() {
+        const host = make(1040)
+        const panel = part(host, "formFreeTimes")
+        const faces = part(panel, "freeFaces")
+        verify(faces.visible)
+        faces.forceActiveFocus(Qt.TabFocusReason)
+        const tip = (at) => part(part(faces, "freeFace" + at), "freeFaceName")
+        tryCompare(tip(0), "opened", true)
+        compare(tip(0).text, "You")
+        keyClick(Qt.Key_Left)
+        compare(faces.cursor, 0)
+        keyClick(Qt.Key_Right)
+        compare(faces.Accessible.description, "Jonas Weber")
+        tryCompare(tip(1), "opened", true)
+        tryCompare(tip(0), "visible", false)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_Right)
+        compare(faces.cursor, 4)
+        keyClick(Qt.Key_Home)
+        compare(faces.cursor, 0)
+        // Fewer people: it stands on one of them.
+        keyClick(Qt.Key_End)
+        host.times.columns = host.times.columns.slice(0, 2)
+        compare(faces.cursor, 1)
     }
 
     function test_the_chosen_time_is_on_screen() {

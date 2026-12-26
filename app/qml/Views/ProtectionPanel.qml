@@ -39,8 +39,12 @@ PickerPopup {
         Accessible.name: panel.name
         Accessible.description: [panel.said, panel.foot].filter(part => part.length > 0).join(" ")
         Accessible.focusable: true
+        Keys.onPressed: (event) => event.accepted = page.scrollWith(event)
 
         ScrollPage {
+            id: page
+
+            objectName: "protectionPage"
             anchors.fill: parent
             followed: column
             contentHeight: column.height
@@ -108,7 +112,7 @@ PickerPopup {
                             onClicked: panel.chosen(line.actions[0].action)
 
                             ToolTip {
-                                visible: text.length > 0 && button.hovered
+                                visible: text.length > 0 && (button.hovered || button.visualFocus)
                                 text: line.actions[0]?.tip ?? ""
                             }
                         }

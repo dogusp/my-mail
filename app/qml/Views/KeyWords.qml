@@ -51,7 +51,6 @@ KeyStep {
             label: step.backup ? "Passphrase for the backup" : "Passphrase of your key"
             problem: step.keys.passphraseProblem
             onTyped: step.keys.passphraseChanges(text)
-            onProblemChanged: if (problem.length > 0) Accessible.announce(problem)
             onAccepted: again.input.forceActiveFocus(Qt.TabFocusReason)
 
             Connections {

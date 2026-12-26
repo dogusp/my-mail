@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // "Are these the same person?" (DESIGN §3.38): two contacts of one account side by side, and what one of them would be. The core (`twins`)
@@ -145,19 +144,19 @@ Dialog {
 
     contentItem: FocusScope {
         implicitHeight: column.height + buttons.height + Theme.space18
+        // From the buttons, which stand under what scrolls.
+        Keys.onPressed: (event) => event.accepted = middle.scrollWith(event)
 
-        Flickable {
+        ScrollPage {
             id: middle
 
+            objectName: "twinsMiddle"
             width: parent.width
             height: Math.max(0, parent.height - buttons.height - Theme.space18)
-            contentWidth: width
+            followed: column
+            barLasts: true
             contentHeight: column.height
-            boundsBehavior: Flickable.StopAtBounds
-            interactive: contentHeight > height
             clip: interactive
-
-            T.ScrollBar.vertical: ScrollBar {}
 
             Column {
                 id: column

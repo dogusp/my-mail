@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::{StreamExt as _, stream};
 use my_mail_graph::CalendarAbilities;
-use my_mail_model::{Account, AccountId, MessageId, MessageProtection, ServerId, Subject};
+use my_mail_model::{Account, AccountId, MessageId, MessageProtection, ServerId};
 use my_mail_pictures::{MAX_PICTURE_BYTES, Picture, PictureRoom};
 use my_mail_provider::{Body, Client, DownloadError, ErrorKind, ProviderError};
 use my_mail_sanitize::{Policy, RemoteContent, Sanitized, draws, sanitize};
@@ -31,7 +31,9 @@ use super::view::{
     ProblemReason, RemotePictures,
 };
 use crate::mail::{self, Mailbox};
-use crate::protection::{self, Asked, Opened, Opens, ProtectionView, ToKeep, Trying};
+use crate::protection::{
+    self, Asked, Opened, Opens, ProtectionView, SubjectInside, ToKeep, Trying,
+};
 
 /// The most bytes of inline pictures one message shows.
 pub(super) const MAX_PARTS_BYTES: usize = 64 * 1024 * 1024;
@@ -47,8 +49,9 @@ pub(super) enum Told {
     Protection(ProtectionView),
     /// Something changed that may open what is closed: it is to be read again.
     Reopen,
-    /// What a message that is a file is about, as it says inside. That of any other the store tells.
-    Subject(Subject),
+    /// What a message is about, as it says inside, before anything is said of its signature: the one outside may never stand beside a
+    /// good one. The lists hear it from the store.
+    Subject(SubjectInside),
     Body(BodyState),
     Attachments(Attachments),
     /// The body that is shown, to use again without reading it again.
@@ -475,6 +478,9 @@ impl<M: Mailbox> Reader<M> {
         let (opened, keep) = opens.open(asked).await?;
         let opened = Arc::new(opened);
         let key = keep.key.clone();
+        if let Some(subject) = &keep.subject {
+            self.tell(id, Told::Subject(subject.clone()));
+        }
         self.note(id, message.account, keep).await;
         self.keep_words(id, key, &opened, &**opens).await;
         Some(opened)
@@ -530,25 +536,8 @@ impl<M: Mailbox> Reader<M> {
                 tracing::warn!(%error, "which key opens a message could not be kept");
             }
         }
-        let note = OpenedNote {
-            protection: keep.protection,
-            subject: keep.subject,
-            key: keep.key,
-        };
-        match self.store.note_opened(id, note).await {
-            Ok(true) => {
-                if let Some(lists) = &self.lists {
-                    // It stops before the lists do only when the core does.
-                    let _ = lists.send(mail::Input::Touched(Touched {
-                        messages: [id].into(),
-                        accounts: [account].into(),
-                        ..Touched::default()
-                    }));
-                }
-            }
-            Ok(false) => {}
-            Err(error) => tracing::warn!(%error, "what a message hid could not be kept"),
-        }
+        let note = noted(keep.protection, keep.subject, keep.key);
+        keep_note(&self.store, self.lists.as_ref(), (id, account), note).await;
     }
 
     /// A picture that lies in the message, if it is on this computer. What was decrypted never touches the store.
@@ -887,6 +876,43 @@ pub(super) fn tell_opened(known: Known, is_new: bool, tell: impl Fn(Told)) -> bo
         tell(Told::Body(BodyState::Closed));
     }
     is_closed
+}
+
+/// What is kept of a message that is open.
+pub(super) fn noted(
+    protection: MessageProtection,
+    subject: Option<SubjectInside>,
+    key: Option<Vec<u8>>,
+) -> OpenedNote {
+    OpenedNote {
+        protection,
+        hides_subject: subject.as_ref().is_some_and(|inside| inside.is_hidden),
+        subject: subject.map(|inside| inside.subject),
+        key,
+    }
+}
+
+/// Keeps what is known of a message now that it is open, and tells the lists if they have to show something else.
+pub(super) async fn keep_note(
+    store: &Store,
+    lists: Option<&mpsc::UnboundedSender<mail::Input>>,
+    (id, account): (MessageId, AccountId),
+    note: OpenedNote,
+) {
+    match store.note_opened(id, note).await {
+        Ok(true) => {
+            if let Some(lists) = lists {
+                // It stops before the lists do only when the core does.
+                let _ = lists.send(mail::Input::Touched(Touched {
+                    messages: [id].into(),
+                    accounts: [account].into(),
+                    ..Touched::default()
+                }));
+            }
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "what a message hid could not be kept"),
+    }
 }
 
 /// What [`Reader::parts_here`] found.

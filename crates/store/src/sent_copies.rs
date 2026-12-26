@@ -1,10 +1,11 @@
-//! Who puts the copy of a mail into Sent, at a server that doesn't say (`account_sending`, in the migration of [`crate::parcels`]).
+//! What is known of an account's outgoing server (`account_sending`, in the migration of [`crate::parcels`]): what it takes, as it said when
+//! the last mail went there ([`PostTakes`]), and who puts the copy of a mail into Sent, which it doesn't say.
 //!
 //! A mail server announces nothing about it. It is found out from the first mail that goes out there, by a look for its `Message-ID`
 //! before a copy of ours is put there, and kept; the user's own choice comes before what was found out.
 //! [`Capabilities::sent_copy`](my_mail_model::Capabilities) is what counts in the end, and says so once either is known.
 
-use my_mail_model::{AccountId, SentCopy};
+use my_mail_model::{AccountId, SentCopy, Timestamp};
 
 use crate::db::Db;
 use crate::{Store, StoreError};
@@ -29,6 +30,18 @@ impl SentCopies {
     pub fn who(self) -> Option<SentCopy> {
         self.chosen.or(self.seen)
     }
+}
+
+/// What an outgoing server takes, as it said itself. It tells the user what doesn't fit while they still write; at the sending the server
+/// is asked anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostTakes {
+    /// The largest message in bytes, when it names one.
+    pub max_size: Option<u64>,
+    /// Text outside ASCII may stay as it is.
+    pub eight_bit: bool,
+    /// Addresses may have letters outside ASCII before the `@`.
+    pub international: bool,
 }
 
 /// How often a copy was seen (above 0) or not (below 0), after one more look: the first decides, and what two agreed on takes two to change.
@@ -111,6 +124,55 @@ fn choose(db: Db<'_>, account: AccountId, choice: SentCopy) -> Result<(), StoreE
     Ok(())
 }
 
+/// What the outgoing server of `account` takes; `None` until it was asked once.
+fn takes(db: Db<'_>, account: AccountId) -> Result<Option<PostTakes>, StoreError> {
+    let found = db.first(
+        "SELECT max_size, takes_8bit, takes_international FROM account_sending WHERE account_id = ?1 AND asked_at > 0",
+        [account.to_string()],
+        |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        },
+    )?;
+    let Some((max_size, eight_bit, international)) = found else {
+        return Ok(None);
+    };
+    let max_size = max_size.map(u64::try_from).transpose();
+    Ok(Some(PostTakes {
+        max_size: max_size.map_err(|_| db.invalid(TABLE, "max_size"))?,
+        eight_bit,
+        international,
+    }))
+}
+
+fn note_takes(
+    db: Db<'_>,
+    account: AccountId,
+    said: PostTakes,
+    at: Timestamp,
+) -> Result<bool, StoreError> {
+    if takes(db, account)? == Some(said) {
+        return Ok(false);
+    }
+    make_row(db, account)?;
+    // One that names none has none, and one beyond what a number here can hold is none either.
+    let max_size = said.max_size.and_then(|size| i64::try_from(size).ok());
+    db.run(
+        "UPDATE account_sending SET max_size = ?2, takes_8bit = ?3, takes_international = ?4, asked_at = ?5 WHERE account_id = ?1",
+        rusqlite::params![
+            account.to_string(),
+            max_size.filter(|size| *size > 0),
+            said.eight_bit,
+            said.international,
+            at.unix_millis().max(1)
+        ],
+    )?;
+    Ok(true)
+}
+
 /// What was learned of a server the account no longer has.
 pub(crate) fn forget(db: Db<'_>, account: AccountId) -> Result<(), StoreError> {
     db.run(
@@ -144,6 +206,31 @@ impl Store {
         found: SentCopy,
     ) -> Result<bool, StoreError> {
         self.durable_step(move |db| note(db, account, found)).await
+    }
+
+    /// What the outgoing server of `account` takes, as it said the last time; `None` until it was asked once.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`Store::accounts`].
+    pub async fn post_takes(&self, account: AccountId) -> Result<Option<PostTakes>, StoreError> {
+        self.call(move |connection, path| takes(Db::new(connection, path), account))
+            .await
+    }
+
+    /// Notes what the outgoing server of `account` said that it takes. Whether that is news.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] when there is no such account, and the write errors of [`Store::add_account`].
+    pub async fn note_post_takes(
+        &self,
+        account: AccountId,
+        said: PostTakes,
+        at: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.durable_step(move |db| note_takes(db, account, said, at))
+            .await
     }
 
     /// Keeps who is to put the copy into Sent as the user chose it. What is found out later doesn't change it.
@@ -221,6 +308,54 @@ mod tests {
         );
         choose(db, account, SentCopy::Ours).unwrap();
         assert_eq!(capabilities(db, account).unwrap().sent_copy, SentCopy::Ours);
+    }
+
+    #[test]
+    fn what_a_server_takes_is_known_once_it_said_so() {
+        let connection = database();
+        let account = mailbox(&connection, 1, "mail_server", "imap");
+        let db = Db::new(&connection, path());
+        let at = Timestamp::from_unix_millis(7);
+        assert_eq!(takes(db, account).unwrap(), None);
+        // A row that is there for another reason says nothing of it.
+        note(db, account, SentCopy::Server).unwrap();
+        assert_eq!(takes(db, account).unwrap(), None);
+        let said = PostTakes {
+            max_size: Some(30_000_000),
+            eight_bit: true,
+            international: false,
+        };
+        assert!(note_takes(db, account, said, at).unwrap());
+        assert!(!note_takes(db, account, said, at).unwrap());
+        assert_eq!(takes(db, account).unwrap(), Some(said));
+        assert_eq!(
+            sent_copies(db, account).unwrap().seen,
+            Some(SentCopy::Server)
+        );
+        let now = PostTakes {
+            max_size: None,
+            international: true,
+            ..said
+        };
+        assert!(note_takes(db, account, now, at).unwrap());
+        assert_eq!(takes(db, account).unwrap(), Some(now));
+        // What no number here can hold is no limit anybody meets.
+        let endless = PostTakes {
+            max_size: Some(u64::MAX),
+            ..now
+        };
+        note_takes(db, account, endless, at).unwrap();
+        assert_eq!(takes(db, account).unwrap(), Some(now));
+        // Another server is not known yet.
+        forget(db, account).unwrap();
+        assert_eq!(takes(db, account).unwrap(), None);
+        connection
+            .execute("DELETE FROM accounts WHERE id = ?1", [account.to_string()])
+            .unwrap();
+        assert!(matches!(
+            note_takes(db, account, now, at),
+            Err(StoreError::NotFound { id }) if id == account
+        ));
     }
 
     #[test]

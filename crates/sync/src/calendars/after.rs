@@ -212,11 +212,14 @@ impl Afterwards {
                 EventOutcome::ChangedElsewhere(_)
                 | EventOutcome::WouldLose(_)
                 | EventOutcome::Gone
-                | EventOutcome::WouldComeBack(_),
+                | EventOutcome::WouldComeBack(_)
+                // It ended with a question or a failure, too.
+                | EventOutcome::TakenBack(_),
             )
             | ItemOutcome::Move(
                 MoveOutcome::GoesOn(_)
                 | MoveOutcome::ChangedElsewhere(_)
+                | MoveOutcome::BothStay(_)
                 | MoveOutcome::Gone
                 | MoveOutcome::WouldComeBack(_),
             )

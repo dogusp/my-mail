@@ -105,26 +105,31 @@ fn what_stops_a_message_names_it() {
         index: 0,
     };
     assert_eq!(
-        stop(&invalid, |_, _| Some("a\u{202e}b".to_owned()), &[]),
+        stop(
+            &invalid,
+            |_, _| Some("a\u{202e}b".to_owned()),
+            &[],
+            "Google"
+        ),
         Stop::Field(
             Field::Cc,
             "Fix or remove “ab”. It isn't a full address.".to_owned()
         )
     );
     assert!(matches!(
-        stop(&invalid, nothing, &[]),
+        stop(&invalid, nothing, &[], "Google"),
         Stop::Field(Field::Cc, _)
     ));
     let many = SendBlocker::TooManyRecipients { count: 501 };
     assert_eq!(
-        stop(&many, nothing, &[]),
+        stop(&many, nothing, &[], "Google"),
         Stop::Field(
             Field::To,
             "501 people are too many for one message. Send it in parts.".to_owned()
         )
     );
     assert_eq!(
-        stop(&SendBlocker::File { file: 4 }, nothing, &[]),
+        stop(&SendBlocker::File { file: 4 }, nothing, &[], "Google"),
         Stop::File(
             4,
             "A file isn't in the message. Try it again, or send without it.".to_owned()
@@ -134,7 +139,10 @@ fn what_stops_a_message_names_it() {
         reason: ProblemReason::Storage,
         details: String::new(),
     });
-    assert!(matches!(stop(&not_kept, nothing, &[]), Stop::Said(_)));
+    assert!(matches!(
+        stop(&not_kept, nothing, &[], "Google"),
+        Stop::Said(_)
+    ));
 }
 
 #[test]
@@ -275,6 +283,7 @@ fn every_reason_has_words_on_all_three_places() {
         FailureReason::TooLarge,
         FailureReason::SendingNotAllowed,
         FailureReason::FromRefused,
+        FailureReason::InternationalAddress,
         FailureReason::AttachmentFailed,
         FailureReason::Refused,
         FailureReason::TriedTooOften,
@@ -285,6 +294,7 @@ fn every_reason_has_words_on_all_three_places() {
             account: AccountId::random(),
             reason,
             files: Vec::new(),
+            missed: Vec::new(),
         };
         assert!(notice(&failed, "Work", MICROSOFT).starts_with("Couldn't send your message: "));
         let state = OutboxState::Failed {
@@ -304,6 +314,59 @@ fn every_reason_has_words_on_all_three_places() {
     assert_eq!(
         explained(&file, "Work", &calendar(NOW)).text,
         "2 files couldn't be uploaded. Nobody has received it yet. Try again, or remove the files."
+    );
+}
+
+/// Those that a mail about a meeting, or an account at another provider, can end with, too.
+#[test]
+fn no_reason_is_called_something_unexpected() {
+    for reason in [
+        FailureReason::RecipientRefused,
+        FailureReason::TooLarge,
+        FailureReason::SendingNotAllowed,
+        FailureReason::FromRefused,
+        FailureReason::InternationalAddress,
+        FailureReason::AttachmentFailed,
+        FailureReason::FileDamaged,
+        FailureReason::Refused,
+        FailureReason::TriedTooOften,
+        FailureReason::SentElsewhere,
+        FailureReason::DeletedElsewhere,
+        FailureReason::GoneFromServer,
+        FailureReason::KeyringLocked,
+        FailureReason::NoKeyring,
+        FailureReason::KeyLocked,
+        FailureReason::KeyUnusable,
+        FailureReason::KeyOver,
+        FailureReason::RecipientKey,
+        FailureReason::NoEncryption,
+    ] {
+        let words = why(reason, "Work", "iCloud");
+        assert!(!words.contains("unexpected"), "{reason:?}: {words}");
+    }
+    // A fault of ours is called one.
+    let ours = why(FailureReason::NotAsAgreed, "Work", "iCloud");
+    assert_eq!(ours, "something unexpected went wrong");
+    assert_eq!(
+        why(FailureReason::InternationalAddress, "Work", "iCloud"),
+        "iCloud doesn't take one of its addresses"
+    );
+}
+
+#[test]
+fn a_toast_says_who_did_not_get_it() {
+    let paul = Recipient::new("Paul Novak", "paul@example.com".parse().expect("one"));
+    let failed = |missed| Notice::Failed {
+        draft: draft(),
+        subject: "Plan".to_owned(),
+        account: AccountId::random(),
+        reason: FailureReason::Refused,
+        files: Vec::new(),
+        missed,
+    };
+    assert_eq!(
+        notice(&failed(vec![paul]), "Club", "the mail server"),
+        "Paul didn't get “Plan”: the mail server refused it."
     );
 }
 
@@ -335,6 +398,7 @@ fn a_damaged_copy_is_named_and_has_to_be_attached_again() {
             account: AccountId::random(),
             reason,
             files: files.clone(),
+            missed: Vec::new(),
         };
         assert_eq!(notice(&failed, "Work", MICROSOFT), toast);
         let state = OutboxState::Failed { reason, files };
@@ -373,10 +437,10 @@ fn what_was_not_done_is_named() {
             "Couldn't delete the other version: the disk may be full. Both are in Drafts.",
         ),
     ] {
-        assert_eq!(not_answered(to, storage, false), text);
+        assert_eq!(not_answered(to, storage, false, "Google"), text);
     }
     assert_eq!(
-        not_answered(OutboxTask::Look, ProblemReason::NotFound, false),
+        not_answered(OutboxTask::Look, ProblemReason::NotFound, false, "Google"),
         "Couldn't look in Sent Items again. The message has changed meanwhile."
     );
     for (task, text) in [
@@ -397,10 +461,10 @@ fn what_was_not_done_is_named() {
             "Couldn't upload the file again: the disk may be full.",
         ),
     ] {
-        assert_eq!(not_done(task, storage), text);
+        assert_eq!(not_done(task, storage, "Google"), text);
     }
     assert_eq!(
-        not_done(MailTask::PictureAsFile, ProblemReason::NotFound),
+        not_done(MailTask::PictureAsFile, ProblemReason::NotFound, "Google"),
         "Couldn't attach the picture as a file."
     );
 }
@@ -476,6 +540,7 @@ fn refused_when_it_was_sent_again_it_can_be_taken_as_sent() {
             let server = AtServer {
                 place: "example.net".to_owned(),
                 needs: String::new(),
+                has_password: true,
                 keeps_copy,
             };
             let there = explained_at(Some(&server), &state, "Work", &calendar(NOW));
@@ -494,6 +559,7 @@ fn a_refusal_names_the_server_it_came_from() {
     let server = AtServer {
         place: "the mail server".to_owned(),
         needs: String::new(),
+        has_password: true,
         keeps_copy: false,
     };
     for (reason, words) in [
@@ -514,6 +580,7 @@ fn a_refusal_names_the_server_it_came_from() {
             account: AccountId::random(),
             reason,
             files: Vec::new(),
+            missed: Vec::new(),
         };
         assert_eq!(
             notice(&failed, "Club", &server.place),
@@ -538,6 +605,7 @@ fn a_copy_that_is_missing_can_be_tried_again() {
     let server = AtServer {
         place: "mail.example.org".to_owned(),
         needs: String::new(),
+        has_password: true,
         keeps_copy: false,
     };
     let card = explained_at(Some(&server), &state, "Work", &calendar(NOW));
@@ -608,6 +676,7 @@ fn a_message_that_could_not_be_encrypted_says_why() {
             account: AccountId::random(),
             reason,
             files: Vec::new(),
+            missed: Vec::new(),
         };
         assert!(
             !notice(&failed, "Work", MICROSOFT).contains("unexpected"),
@@ -769,15 +838,57 @@ fn what_became_of_bcc_is_said() {
         "Took Bcc out of the copies you send. The files on your computer are unchanged."
     );
     assert_eq!(
-        not_done(MailTask::TakeHiddenOut, ProblemReason::Storage),
+        not_done(MailTask::TakeHiddenOut, ProblemReason::Storage, "Google"),
         "Couldn't take Bcc out: the disk may be full. The people are still in it."
     );
     assert_eq!(
-        not_done(MailTask::LeaveHiddenIn, ProblemReason::Storage),
+        not_done(MailTask::LeaveHiddenIn, ProblemReason::Storage, "Google"),
         "Couldn't keep your answer: the disk may be full. Please choose again."
     );
     assert_eq!(
-        not_done(MailTask::ShowHidden, ProblemReason::Storage),
+        not_done(MailTask::ShowHidden, ProblemReason::Storage, "Google"),
         "Couldn't show who is in Bcc: the disk may be full."
+    );
+}
+
+/// Every sentence that can say so names the server of the account it is about.
+#[test]
+fn whoever_does_not_answer_is_named() {
+    let silent = ProblemReason::NoAnswer;
+    let because = "Google didn't answer as expected. Trying again usually helps.";
+    assert_eq!(
+        not_discarded(silent, false, "Google"),
+        format!("Couldn't discard the draft. {because}")
+    );
+    assert_eq!(
+        not_answered(OutboxTask::Text, silent, false, "Google"),
+        format!("Couldn't show the text of the message. {because}")
+    );
+    let problem = |reason| Problem {
+        reason,
+        details: String::new(),
+    };
+    let not_kept = SendBlocker::NotKept(problem(silent));
+    assert_eq!(
+        stop(&not_kept, |_, _| None, &[], "Google"),
+        Stop::Said(format!(
+            "my-mail couldn't put this message in the Outbox. {because}"
+        ))
+    );
+    for (whose, said) in [
+        ("Microsoft", "Microsoft"),
+        ("mail.example.org", "mail.example.org"),
+        ("The server", "the server"),
+    ] {
+        assert_eq!(
+            lost(&problem(ProblemReason::Storage), whose),
+            format!(
+                "This computer can't store it and {said} can't be reached, so closing now loses the text."
+            )
+        );
+    }
+    assert_eq!(
+        lost(&problem(silent), "Google"),
+        "It can be kept neither on this computer nor online, so closing now loses the text."
     );
 }

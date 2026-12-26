@@ -54,6 +54,8 @@ pub(crate) enum Does {
     Go(Spot),
     /// The contacts are shown, with this one chosen.
     Person(ContactId),
+    /// The same with a group, from the window of a mail.
+    Group(ContactGroupId),
     /// The page at the right.
     Open(Opened),
     Nobody,
@@ -133,6 +135,13 @@ pub(crate) fn carry_out(does: Does) {
             in_main(CommandId::ShowContacts);
             hub::contacts_pane(super::contacts_pane::qobject::ContactsPane::show_all);
             hub::contacts(move |contacts| contacts.go_to_person(contact));
+        }
+        Does::Group(group) => {
+            // The window of a mail is no window of a message: the main one comes to the front from there too.
+            raise_window("");
+            hub::run_in_main(CommandId::ShowContacts);
+            hub::contacts_pane(move |pane| pane.show_group(group));
+            hub::contacts(move |contacts| contacts.go_to(Spot::Group(group)));
         }
         Does::Open(opened) => hub::contact_details(move |details| details.open(opened)),
         Does::Nobody => {

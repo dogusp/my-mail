@@ -91,7 +91,8 @@ pub const MAX_KEY: usize = 5_000_000;
 /// - `own_key_uses` says with which key mail from an address is written. It may name a key that is gone; then it is none.
 /// - `certificate` is the SHA-256 of an S/MIME certificate, and empty for OpenPGP. A renewed certificate can have the same
 ///   key, and old mail names the old one.
-/// - `withdrawn_keys` is only ever added to, or made worse. `recursive_triggers` has to be on, or `REPLACE` would go round its
+/// - `withdrawn_keys` is only ever added to, or made worse: from 'retired' to 'other', which is said of that certificate alone, to 'unsafe'
+///   ([`WhyWithdrawn`]). `recursive_triggers` has to be on, or `REPLACE` would go round its
 ///   triggers.
 /// - `peer_records.said` is 0 as long as the user said nothing. Of a key that was removed the row stays if the user had said something, with
 ///   `source` 'unknown', so that no older file brings that back.
@@ -278,6 +279,38 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         check_sum BLOB NOT NULL CHECK (length(check_sum) = 32)
     ) STRICT;
     UPDATE key_steps SET version = 3;",
+    // The reason 'other'. A row of which the key can still be told is never left behind, whatever else of it is wrong: its check sum
+    // doesn't fit then, and it is in doubt.
+    "
+    CREATE TABLE withdrawn_again (
+        kind TEXT NOT NULL CHECK (kind IN ('openpgp', 'smime')),
+        name BLOB NOT NULL CHECK (length(name) BETWEEN 16 AND 64),
+        certificate BLOB NOT NULL CHECK (length(certificate) = iif(kind = 'smime', 32, 0)),
+        why TEXT NOT NULL CHECK (why IN ('unsafe', 'other', 'retired')),
+        withdrawn_at INTEGER,
+        source TEXT NOT NULL,
+        learnt_at INTEGER NOT NULL,
+        check_sum BLOB NOT NULL CHECK (length(check_sum) = 32),
+        PRIMARY KEY (kind, name, certificate)
+    ) STRICT, WITHOUT ROWID;
+    INSERT OR IGNORE INTO withdrawn_again
+        SELECT kind, name,
+            iif(length(certificate) = iif(kind = 'smime', 32, 0), certificate, zeroblob(iif(kind = 'smime', 32, 0))),
+            iif(why IN ('unsafe', 'other', 'retired'), why, 'unsafe'),
+            withdrawn_at, source, learnt_at,
+            iif(length(check_sum) = 32, check_sum, zeroblob(32))
+        FROM withdrawn_keys;
+    DROP TABLE withdrawn_keys;
+    ALTER TABLE withdrawn_again RENAME TO withdrawn_keys;
+    CREATE TRIGGER withdrawn_keys_stay BEFORE DELETE ON withdrawn_keys BEGIN
+        SELECT raise(ABORT, 'a withdrawal is never forgotten');
+    END;
+    CREATE TRIGGER withdrawn_keys_get_no_better BEFORE UPDATE ON withdrawn_keys
+        WHEN new.kind <> old.kind OR new.name <> old.name OR new.certificate <> old.certificate
+            OR (old.why = 'unsafe' AND new.why <> 'unsafe') OR (old.why = 'other' AND new.why = 'retired') BEGIN
+        SELECT raise(ABORT, 'a withdrawal is never forgotten');
+    END;
+    UPDATE key_steps SET version = 4;",
 ];
 
 /// Which of the two ways to encrypt a key is for.

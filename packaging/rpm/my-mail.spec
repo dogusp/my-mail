@@ -13,7 +13,7 @@
 Name:           my-mail
 Version:        %{app_version}
 Release:        1%{?dist}
-Summary:        Mail client for Microsoft 365 and Outlook.com
+Summary:        Mail, calendar and contacts
 
 # my-mail itself, and the Ubuntu Sans fonts. The licences of what is linked in are listed by the program:
 # Settings, About.
@@ -46,7 +46,9 @@ Recommends:     hunspell-en
 
 %description
 A native mail client for Linux, written in Rust with a Qt Quick interface. It
-looks and works the same on every desktop, on Wayland and on X11.
+looks and works the same on every desktop, on Wayland and on X11. It works with
+Microsoft 365 and Outlook.com, Gmail and Google Workspace, Yahoo, iCloud,
+Fastmail, and any other server with IMAP and SMTP.
 
 my-mail talks to your mail provider directly: no server of ours, no telemetry,
 no ads. Your sign-in stays in your system's keyring. Formatted mail is cleaned

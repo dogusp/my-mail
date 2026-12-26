@@ -52,6 +52,21 @@ TestCase {
     }
 
     // At Gmail: the other word, and a question before a label goes there too.
+    // Outlook has nothing to do with the keywords of another server.
+    function test_outlook_is_named_only_at_microsoft_data() {
+        return [{ tag: "Microsoft", outlook: true }, { tag: "another server", outlook: false }]
+    }
+    function test_outlook_is_named_only_at_microsoft(data: var) {
+        const w = open()
+        w.category.picker.outlook = data.outlook
+        w.manage.show(true)
+        tryVerify(() => w.manage.opened)
+        compare(part(w.manage, "manageHint").visible, data.outlook)
+        part(w.manage, "manageCreate").clicked()
+        tryCompare(findChild(w.manage, "manageNew"), "opened", true)
+        compare(findChild(w.manage, "newCategoryHint").visible, data.outlook)
+    }
+
     function test_labels() {
         const w = open()
         w.category.picker.labels = true
@@ -109,6 +124,19 @@ TestCase {
         picker.fill()
         question.finish(true, true)
         compare(picker.calls, ["deleteCategory 0"])
+        // It opens as it was asked for.
+        const list = part(w.manage, "manageList")
+        tryVerify(() => !question.visible && list.itemAtIndex(0))
+        list.deleteRow(0, false)
+        tryVerify(() => question.opened)
+        const cancel = part(question, "confirmCancel")
+        verify(cancel.activeFocus && !cancel.visualFocus)
+        question.finish(false, false)
+        tryVerify(() => !question.visible)
+        list.deleteRow(0, true)
+        tryVerify(() => question.opened)
+        verify(cancel.visualFocus)
+        question.finish(false, true)
     }
 
     function openNewLabel(w: var): Item {
@@ -745,6 +773,22 @@ TestCase {
         mouseClick(part(panel, "nextMonth"))
         compare(part(panel, "monthTitle").text, "January 2027")
         verify(part(panel, "previousMonth").enabled)
+    }
+
+    function test_the_month_buttons_say_their_month() {
+        const w = open()
+        const panel = openDate(w, "snooze")
+        const next = part(panel, "nextMonth")
+        let picker = next
+        while (picker && picker.dates === undefined)
+            picker = picker.parent
+        const said = []
+        picker.announced.connect(text => said.push(text))
+        next.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => said.length === 1)
+        compare(said, ["January 2027"])
+        verify(next.activeFocus)
     }
 
     function test_time() {

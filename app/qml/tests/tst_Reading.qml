@@ -652,6 +652,72 @@ TestCase {
         tryCompare(host.reading, "calls", [...before, "answerInvitation 0 accepted"])
     }
 
+    // Said at once and taken back again, as it can't go out by itself: all of that before the question comes.
+    function test_an_answer_that_is_taken_back_leaves_the_keyboard_at_the_answers() {
+        const host = make("invitation")
+        const invitation = host.reading.get(0).invitation
+        const accept = find(host, "acceptButton")
+        accept.forceActiveFocus(Qt.TabFocusReason)
+        rest(accept)
+        keyClick(Qt.Key_Space)
+        invitation.setProperty(0, "answer", "accepted")
+        invitation.setProperty(0, "answerText", "You accepted")
+        tryVerify(() => find(host, "changeAnswer").activeFocus)
+        invitation.setProperty(0, "answer", "")
+        invitation.setProperty(0, "answerText", "")
+        tryVerify(() => accept.activeFocus)
+        wait(0)
+        verify(accept.activeFocus)
+        const question = findChild(host.pane, "answerQuestion")
+        host.reading.answerAsked(readableWords)
+        tryVerify(() => question.opened && question.settled)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !question.visible)
+        tryVerify(() => accept.activeFocus)
+        // Moved on by the user: an answer that is taken back later moves nothing.
+        rest(accept)
+        keyClick(Qt.Key_Space)
+        invitation.setProperty(0, "answer", "accepted")
+        invitation.setProperty(0, "answerText", "You accepted")
+        tryVerify(() => find(host, "changeAnswer").activeFocus)
+        host.before.forceActiveFocus(Qt.TabFocusReason)
+        invitation.setProperty(0, "answer", "")
+        invitation.setProperty(0, "answerText", "")
+        wait(0)
+        verify(host.before.activeFocus)
+    }
+
+    // Change goes a moment before the answers come back, and the keyboard rests on the message until then: on its text while a screen reader
+    // runs.
+    function test_dont_send_gives_the_keyboard_back_from_the_message_data() {
+        return [
+            { tag: "without a screen reader", aloud: false },
+            { tag: "with a screen reader", aloud: true }
+        ]
+    }
+
+    function test_dont_send_gives_the_keyboard_back_from_the_message(data) {
+        const host = make("invitation")
+        host.reading.readAloud = data.aloud
+        const invitation = host.reading.get(0).invitation
+        find(host, "acceptButton").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        invitation.setProperty(0, "answer", "accepted")
+        invitation.setProperty(0, "answerText", "You accepted")
+        tryVerify(() => find(host, "changeAnswer").activeFocus)
+        invitation.setProperty(0, "canAnswer", false)
+        invitation.setProperty(0, "answer", "")
+        invitation.setProperty(0, "answerText", "")
+        tryVerify(() => find(host, data.aloud ? "readingAloud" : "readingScroller").activeFocus)
+        host.reading.answerAsked(readableWords)
+        const question = findChild(host.pane, "answerQuestion")
+        tryVerify(() => question.opened && question.settled)
+        invitation.setProperty(0, "canAnswer", true)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !question.visible)
+        tryVerify(() => find(host, "acceptButton").activeFocus)
+    }
+
     function test_send_anyway_gives_the_keyboard_to_change() {
         const host = make("invitation")
         const invitation = host.reading.get(0).invitation

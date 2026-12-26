@@ -40,6 +40,9 @@ Flickable {
     boundsBehavior: Flickable.StopAtBounds
     clip: true
 
+    // "Flag" becomes "Clear flag", and all the buttons are made anew.
+    KeyboardKeeper { place: column }
+
     FontMetrics {
         id: measure
 

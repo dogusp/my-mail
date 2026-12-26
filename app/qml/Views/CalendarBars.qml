@@ -28,12 +28,14 @@ Column {
     visible: calendar.bars.length > 0
 
     Repeater {
-        model: bars.calendar.bars
+        // By their number: the list is a new one with each change, and a button with the keyboard would go with its bar.
+        model: bars.calendar.bars.length
 
         Rectangle {
             id: bar
 
-            required property var modelData
+            required property int index
+            readonly property var modelData: bars.calendar.bars[index] ?? ({ id: "", icon: "", text: "", actions: [] })
             readonly property real wordsLeft: icon.x + icon.width + Theme.space10
             readonly property real wordsBeside: width - wordsLeft - Theme.space12 - buttons.implicitWidth - Theme.space12
             readonly property bool stacked: wordsBeside < Math.min(words.implicitWidth, 2 * Theme.noticeWordsLeast)
@@ -45,6 +47,7 @@ Column {
             color: Theme.pane
 
             Component.onCompleted: bars.say(modelData)
+            onModelDataChanged: if (modelData.text.length > 0) bars.say(modelData)
 
             Icon {
                 id: icon

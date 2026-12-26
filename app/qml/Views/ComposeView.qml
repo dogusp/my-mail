@@ -16,8 +16,6 @@ FocusScope {
 
     required property ComposeParts parts
     property bool inline: false
-    // The core's `GroupPeople` of this draft: who is in a group's chip. None while there are no groups to write to.
-    property var groupPeople: null
     // The keys that are not the text's own; in the reading pane only while the focus is in here.
     property bool listening: !inline || activeFocus
     readonly property var draft: parts.draft
@@ -130,7 +128,7 @@ FocusScope {
     RecipientGroupMenu {
         id: groupMenu
 
-        people: view.groupPeople
+        people: view.parts.chipPeople
     }
 
     component Field: RecipientField {
@@ -188,7 +186,13 @@ FocusScope {
                 notice.takeKeys(Qt.TabFocusReason)
             else if (view.draft.askKind === "" && view.visible && notice.used && !view.isWriting())
                 textPart.focusText(Qt.OtherFocusReason)
-            notice.used = view.draft.askKind !== "" && view.draft.askKind !== "people"
+            // An address the server can't take is told while one writes, and takes no focus before Send stops there.
+            if (view.draft.askKind !== "address")
+                notice.used = view.draft.askKind !== "" && view.draft.askKind !== "people"
+        }
+
+        function onAskWanted() {
+            Qt.callLater(notice.stopHere)
         }
     }
 
@@ -375,6 +379,7 @@ FocusScope {
         anchors.rightMargin: Theme.space16
         sourceComponent: ComposeRecovery {
             notes: view.parts.notes
+            onFocusLeft: textPart.focusText(Qt.OtherFocusReason)
         }
     }
 
@@ -403,6 +408,14 @@ FocusScope {
         property bool used: false
         readonly property real space: visible ? height + Theme.space12 : 0
 
+        // Send stopped at what stands here already.
+        function stopHere() {
+            if (!visible)
+                return
+            notice.used = true
+            notice.takeKeys(Qt.TabFocusReason)
+        }
+
         objectName: "askBar"
         visible: view.draft.askKind.length > 0
         anchors.top: formatBar.bottom
@@ -420,8 +433,10 @@ FocusScope {
         onActed: {
             if (view.draft.askKind === "subject")
                 view.focusSubject()
-            else
+            else {
+                notice.used = true
                 view.draft.answerAsk(false)
+            }
         }
         onOtherActed: {
             view.settle()

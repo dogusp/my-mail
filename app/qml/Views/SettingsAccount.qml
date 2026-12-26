@@ -151,7 +151,7 @@ SettingsPage {
                 id: row
 
                 required property int index
-                readonly property var modelData: page.account.rows[index] ?? ({ action: "", title: "", line: "", button: "", warning: false, control: "button", value: "", checked: false })
+                readonly property var modelData: page.account.rows[index] ?? ({ action: "", title: "", line: "", button: "", warning: false, control: "button", value: "", checked: false, choices: [] })
 
                 objectName: "accountSetting" + index
                 width: parent?.width ?? 0
@@ -164,6 +164,7 @@ SettingsPage {
                 Loader {
                     sourceComponent: row.modelData.control === "text" ? nameField
                                      : row.modelData.control === "check" ? checkBox
+                                     : row.modelData.control === "choice" ? choiceButton
                                      : row.modelData.button.length > 0 ? changeButton : null
                 }
 
@@ -197,6 +198,33 @@ SettingsPage {
                         value: row.modelData.checked ? CheckMark.On : CheckMark.Off
                         Accessible.description: row.modelData.title
                         onToggleRequested: page.account.check(row.modelData.action, !row.modelData.checked)
+                    }
+                }
+
+                Component {
+                    id: choiceButton
+
+                    SelectButton {
+                        id: chooser
+
+                        objectName: "choose-" + row.modelData.action
+                        focus: true
+                        small: true
+                        implicitWidth: Theme.scaled(Theme.settingChoiceWidth)
+                        text: row.modelData.value
+                        spokenName: row.modelData.title + ": " + text
+                        open: choices.visible
+                        onClicked: choices.show(row.modelData.choices.map((one, at) => ({
+                            command: String(at), text: one, keys: "", destructive: false, group: "", marked: one === row.modelData.value
+                        })), chooser, null, visualFocus, false)
+
+                        ActionsMenu {
+                            id: choices
+
+                            objectName: "rowChoices"
+                            name: row.modelData.title
+                            onChosen: (at) => page.account.choose(row.modelData.action, Number(at))
+                        }
                     }
                 }
 

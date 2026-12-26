@@ -2,7 +2,7 @@
 
 use my_mail_provider::AutomaticRepliesChange;
 
-use super::super::view::{RepliesForm, RepliesMode};
+use super::super::view::{Narrowed, RepliesForm, RepliesMode};
 use super::*;
 
 /// Only a part of it can be read: whether the last line is seen depends on the screen.
@@ -21,6 +21,7 @@ fn stored(inside: &str, outside: &str) -> Known {
         period: Period::Off,
         zone: None,
         outside: Outside::Anyone,
+        narrowed: None,
         inside_reply: inside.to_owned(),
         outside_reply: outside.to_owned(),
     }
@@ -51,6 +52,21 @@ fn edit(course: &mut Course, change: impl FnOnce(&mut RepliesForm)) {
 /// What pressing the button sends.
 fn sent(course: &mut Course) -> Option<AutomaticRepliesChange> {
     course.save(&here()).send.map(|(_, change)| change)
+}
+
+#[test]
+fn the_page_says_whom_google_narrows_them_to_offline_too() {
+    let mut course = Course::new(true, Kept::default(), &here());
+    assert_eq!(page(&course).narrowed, None);
+    let narrow = Known {
+        narrowed: Some(Narrowed::ContactsInOrganisation),
+        ..stored("<p>Away</p>", "<p>Away</p>")
+    };
+    read(&mut course, narrow);
+    for offline in [false, true] {
+        let page = course.page(AccountId::random(), here().now, offline);
+        assert_eq!(page.narrowed, Some(Narrowed::ContactsInOrganisation));
+    }
 }
 
 #[test]

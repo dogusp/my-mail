@@ -166,6 +166,16 @@ pub(crate) fn before(db: Db<'_>, change: &ChangeRow) -> Result<Option<Timestamp>
     Ok(last.map(Timestamp::from_unix_millis))
 }
 
+/// When a change was handed out first, as it is planned now.
+pub(super) fn first(db: Db<'_>, change: &ChangeRow) -> Result<Option<Timestamp>, StoreError> {
+    let at: Option<Option<i64>> = db.first(
+        "SELECT min(first_at) FROM handed_out WHERE change_id = ?1 AND plan = ?2",
+        params![change.id, change.plan],
+        |row| row.get(0),
+    )?;
+    Ok(at.flatten().map(Timestamp::from_unix_millis))
+}
+
 /// What mail to guests was handed out with a change, in any plan and stage of it.
 pub(super) fn with(db: Db<'_>, change: &ChangeRow) -> Result<ToldGuests, StoreError> {
     let was = |kind: &str| {
@@ -207,7 +217,7 @@ pub(crate) fn note(db: Db<'_>, change: &ChangeRow, now: Timestamp) -> Result<(),
     }
     for one in sent {
         db.run(
-            "INSERT INTO handed_out (account_id, name, kind, key, change_id, plan, stage, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+            "INSERT INTO handed_out (account_id, name, kind, key, change_id, plan, stage, at, first_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) \
              ON CONFLICT (change_id, plan, stage, name, kind, key) DO UPDATE SET at = excluded.at",
             params![
                 change.account.to_string(),

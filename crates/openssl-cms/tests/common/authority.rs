@@ -175,6 +175,45 @@ fn serial(of: &Authority) -> Vec<u8> {
     )
 }
 
+/// An extension of a list that everybody has to know who reads it, by the last number of its name.
+fn extension(name: u8, value: &[u8]) -> Vec<u8> {
+    let inner = [&[6, 3, 0x55, 0x1d, name, 1, 1, 0xff][..], &write(4, value)];
+    write(0x30, &inner.concat())
+}
+
+/// Of a list for some certificates alone (its "issuing distribution point").
+fn scope(what: &[u8]) -> Vec<u8> {
+    extension(28, &write(0x30, what))
+}
+
+/// For those that name this place.
+pub fn only_at(place: &str) -> Vec<u8> {
+    let name = write(0xa0, &write(0x86, place.as_bytes()));
+    scope(&write(0xa0, &name))
+}
+
+/// For those of people.
+pub fn only_people() -> Vec<u8> {
+    scope(&[0x81, 1, 0xff])
+}
+
+/// For those of authorities.
+pub fn only_authorities() -> Vec<u8> {
+    scope(&[0x82, 1, 0xff])
+}
+
+/// For those whose key somebody else may have.
+pub fn only_lost_keys() -> Vec<u8> {
+    // The second bit of the reasons.
+    scope(&[0x83, 2, 6, 0x40])
+}
+
+/// Of a list that has only what is new since the one with this number.
+pub fn since(whole: u8, own: u8) -> Vec<u8> {
+    let number = [&[6, 3, 0x55, 0x1d, 20][..], &write(4, &[2, 1, own])].concat();
+    [write(0x30, &number), extension(27, &[2, 1, whole])].concat()
+}
+
 impl Authority {
     pub fn der(&self) -> Vec<u8> {
         self.certificate.to_der().unwrap()
@@ -189,6 +228,17 @@ impl Authority {
 
     /// A list of those it has taken back, made then and good until then.
     pub fn list(&self, made: i64, until: Option<i64>, entries: &[Entry<'_>]) -> Vec<u8> {
+        self.list_with(made, until, entries, &[])
+    }
+
+    /// The same with extensions, such as [`only_at`].
+    pub fn list_with(
+        &self,
+        made: i64,
+        until: Option<i64>,
+        entries: &[Entry<'_>],
+        extensions: &[u8],
+    ) -> Vec<u8> {
         let entries = entries.iter().map(|(who, when, reason)| {
             let reason = reason.map(|reason| {
                 let value = write(4, &[0x0a, 1, reason]);
@@ -211,6 +261,11 @@ impl Authority {
             moment(made),
             until.map(moment).unwrap_or_default(),
             entries,
+            if extensions.is_empty() {
+                Vec::new()
+            } else {
+                write(0xa0, &write(0x30, extensions))
+            },
         ];
         self.signed(&write(0x30, &inner.concat()), &[])
     }

@@ -967,6 +967,10 @@ impl Course {
                 _ => None,
             },
             one_text: self.one_text,
+            narrowed: self
+                .known()
+                .filter(|_| shows)
+                .and_then(|known| known.narrowed),
             outside_refused: self.outside_refused,
             missing: self.missing(),
         }

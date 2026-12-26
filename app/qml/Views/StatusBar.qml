@@ -14,6 +14,13 @@ Item {
     signal outboxRequested()
     signal ageRequested()
     signal importRequested()
+    // A link that had the keyboard is gone, and there is no other.
+    signal focusLeft(int reason)
+
+    KeyboardKeeper {
+        place: bar
+        onLeft: (reason) => bar.focusLeft(reason)
+    }
 
     readonly property color dotColor: {
         switch (status.state) {
@@ -39,6 +46,20 @@ Item {
     }
 
     Item {
+        id: line
+
+        // The links are never pushed out: the counts give way first, then the words of the state, which keep a third; only then the links
+        // are cut, each to the same part.
+        readonly property var links: [outboxLink, importLink, ageLink].filter(link => link.visible)
+        readonly property real besideState: (signInLink.visible ? signInLink.width + Theme.space12 : 0)
+                                            + (waitingText.visible ? Theme.space16 : 0)
+        readonly property real linksMost: Math.max(0, width - stateText.x - besideState
+                                                      - Math.min(stateText.implicitWidth, width / 3))
+        readonly property real linksWanted: links.reduce((sum, link) => sum + link.implicitWidth + Theme.space16, 0)
+        readonly property real linkMost: linksWanted <= linksMost ? width
+                                                                  : Math.max(0, linksMost / links.length - Theme.space16)
+        readonly property real linksRoom: links.reduce((sum, link) => sum + Math.min(link.implicitWidth, linkMost) + Theme.space16, 0)
+
         anchors.fill: parent
         anchors.topMargin: Theme.borderWidth
         anchors.leftMargin: Theme.space12
@@ -64,12 +85,27 @@ Item {
             anchors.leftMargin: Theme.space6
             anchors.verticalCenter: parent.verticalCenter
             // What the state says comes first; the counts and the hint give way to it.
-            width: Math.min(implicitWidth, parent.width - x
-                            - (signInLink.visible ? signInLink.width + Theme.space12 : 0))
+            width: Math.max(0, Math.min(implicitWidth, line.width - x - line.besideState - line.linksRoom))
             textStyle: Label.Sm
             tone: Label.Muted
             text: bar.status.text
             elide: Text.ElideRight
+            // Cut, it can be read whole under the pointer, and with the keyboard.
+            // While it has the keyboard it stays reachable: Qt takes that from nobody who holds it.
+            activeFocusOnTab: truncated || activeFocus
+
+            HoverHandler {
+                id: stateHover
+            }
+            ToolTip {
+                objectName: "statusToolTip"
+                visible: stateText.truncated && (stateHover.hovered || stateText.activeFocus)
+                text: stateText.text
+            }
+            FocusRing {
+                shown: stateText.activeFocus
+                targetRadius: Theme.radiusSmall
+            }
         }
 
         LinkButton {
@@ -95,12 +131,30 @@ Item {
             readonly property Item before: signInLink.visible ? signInLink : stateText
             visible: text.length > 0
             x: before.x + before.width + Theme.space16
-            width: Math.max(0, Math.min(implicitWidth, parent.width - x))
+            width: Math.max(0, Math.min(implicitWidth, line.width - x - line.linksRoom))
             anchors.verticalCenter: parent.verticalCenter
             textStyle: Label.Sm
             tone: Label.Muted
             text: bar.status.waitingText
             elide: Text.ElideRight
+            // Since when, under the pointer and with the keyboard.
+            activeFocusOnTab: hint.length > 0 || activeFocus
+            Accessible.description: bar.status.waitingTip
+
+            readonly property string hint: [truncated ? text : "", bar.status.waitingTip].filter(words => words.length > 0).join("\n")
+
+            HoverHandler {
+                id: waitingHover
+            }
+            ToolTip {
+                objectName: "statusWaitingToolTip"
+                visible: waitingText.hint.length > 0 && (waitingHover.hovered || waitingText.activeFocus)
+                text: waitingText.hint
+            }
+            FocusRing {
+                shown: waitingText.activeFocus
+                targetRadius: Theme.radiusSmall
+            }
         }
 
         LinkButton {
@@ -111,6 +165,7 @@ Item {
             visible: bar.status.outboxText.length > 0
             x: before.x + before.width + Theme.space16
             anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, line.linkMost)
             small: true
             text: bar.status.outboxText
             onClicked: bar.outboxRequested()
@@ -124,6 +179,7 @@ Item {
             visible: bar.status.importText.length > 0
             x: before.x + before.width + Theme.space16
             anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, line.linkMost)
             small: true
             text: bar.status.importText
             onClicked: bar.importRequested()
@@ -137,6 +193,7 @@ Item {
             visible: bar.status.ageText.length > 0
             x: before.x + before.width + Theme.space16
             anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, line.linkMost)
             small: true
             text: bar.status.ageText
             onClicked: {

@@ -27,7 +27,7 @@ pub(crate) use marked::{marked_among, not_agreed};
 pub(crate) use open::{
     Again, Asked, Coming, Opening, Opens, ToKeep, Trying, has_written, is_inside, too_large,
 };
-pub(crate) use opened::Opened;
+pub(crate) use opened::{Opened, People, SubjectInside};
 pub use sealing::key_name;
 pub(crate) use sealing::{
     NotProtected, OwnState, Protecting, Protects, Reading, Standing, Wish, WithoutKeys,

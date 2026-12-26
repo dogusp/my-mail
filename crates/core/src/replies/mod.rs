@@ -21,8 +21,8 @@ use my_mail_sync::Connectivity;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use view::{
-    LocalMinute, Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm, RepliesMistake,
-    RepliesMode, RepliesOn, RepliesPage, RepliesState, Zone,
+    LocalMinute, Narrowed, Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm,
+    RepliesMistake, RepliesMode, RepliesOn, RepliesPage, RepliesState, Zone,
 };
 
 use crate::Event;
@@ -110,6 +110,7 @@ impl RepliesPage {
             in_doubt: false,
             mistake: None,
             one_text: false,
+            narrowed: None,
             outside_refused: false,
             missing: [false; 2],
         }

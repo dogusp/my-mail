@@ -45,6 +45,7 @@ mod steps;
 mod stories;
 mod support;
 mod upgraded;
+mod whom;
 mod windows;
 mod wire;
 mod world;

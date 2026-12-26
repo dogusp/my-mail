@@ -7,10 +7,11 @@ use std::time::Instant;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use my_mail_core::calendar::CalendarCommand;
-use my_mail_core::{AppCommand, AppEvent, Command, Event, MailCommand, Timestamp};
+use my_mail_core::{AppCommand, AppEvent, Command, Event, LongWait, MailCommand, Timestamp};
 
 use super::mail_status_view::{Face, News, StatusView};
 use super::sign_in::send;
+use super::when::Calendar;
 use super::{clock, hub};
 use crate::context;
 use crate::dispatch::Delivery;
@@ -32,6 +33,7 @@ pub mod qobject {
         #[qproperty(QString, text, READ, NOTIFY)]
         #[qproperty(QString, folder_text, READ, NOTIFY)]
         #[qproperty(QString, waiting_text, READ, NOTIFY)]
+        #[qproperty(QString, waiting_tip, READ, NOTIFY)]
         #[qproperty(QString, outbox_text, READ, NOTIFY)]
         #[qproperty(QString, hint, READ, NOTIFY)]
         #[qproperty(QString, sign_in_account, READ, NOTIFY)]
@@ -59,6 +61,7 @@ pub struct MailStatusRust {
     text: QString,
     folder_text: QString,
     waiting_text: QString,
+    waiting_tip: QString,
     outbox_text: QString,
     /// "Esc goes back to Inbox" while a search is shown, else empty.
     hint: QString,
@@ -152,6 +155,12 @@ impl qobject::MailStatus {
         self.show();
     }
 
+    /// What has waited for more than a day.
+    pub(crate) fn show_long_waits(mut self: Pin<&mut Self>, waits: Vec<LongWait>) {
+        self.as_mut().rust_mut().view.set_long_waits(waits);
+        self.show();
+    }
+
     /// How many messages wait to go out, and how many of them need the user.
     pub(crate) fn set_outbox(mut self: Pin<&mut Self>, all: usize, needing: usize) {
         self.as_mut().rust_mut().view.set_outbox(all, needing);
@@ -217,11 +226,14 @@ impl qobject::MailStatus {
     }
 
     fn show(mut self: Pin<&mut Self>) {
-        let (next, said) = self
-            .as_mut()
-            .rust_mut()
-            .view
-            .face(Timestamp::now(), Instant::now());
+        let now = Timestamp::now();
+        let (next, said) = self.as_mut().rust_mut().view.face(now, Instant::now());
+        let tip = self.rust().view.waiting_tip(&Calendar::system(now));
+        let tip = QString::from(&tip);
+        if self.rust().waiting_tip != tip {
+            self.as_mut().rust_mut().waiting_tip = tip;
+            self.as_mut().waiting_tip_changed();
+        }
         let before = std::mem::replace(&mut self.as_mut().rust_mut().shown, next.clone());
         if before.text != next.text {
             self.as_mut().rust_mut().text = QString::from(&next.text);

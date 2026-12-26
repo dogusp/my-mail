@@ -2,11 +2,11 @@
 
 use my_mail_model::{
     CalendarCall, CalendarOutcome, CalendarWork, EventDraft, EventNews, EventOutcome, EventSeen,
-    EventWish, EventWork, FolderName, Kept, RemoteId,
+    EventWish, EventWork, FolderName, Kept, MoveCall, RemoteId, Timestamp,
 };
 
 use super::super::*;
-use super::cases::{ask, change, delete, end};
+use super::cases::{ask, calendar_work, change, delete, end, only, shown, to_other};
 use super::world::{Fate, Item, Kind, World, calendar_record, id, key, moment, rule, saved, time};
 use crate::{
     FileText, ImportId, ImportKind, ImportPlan, ImportResult, ImportShelf, ImportState, ImportSums,
@@ -165,6 +165,9 @@ async fn an_event_is_in_once_its_server_has_it() {
             assert_eq!(send(&world, import, first).await, ThingSent::NotNow);
             assert_eq!(waiting(&world, import).await.len(), 1);
             assert!(world.store.waiting_items().await.unwrap()[0].is_import);
+            // The import says itself how far it is.
+            let waits = world.store.waiting_since(Timestamp::now()).await;
+            assert_eq!(waits.unwrap(), []);
             world.ask(0, fate).await;
             while world.ask(0, Fate::Fine).await {}
             world.store.settle_import_things(import).await.unwrap();
@@ -678,6 +681,207 @@ async fn the_calendar_is_made_for_the_import() {
         let target = store.import_targets(import).await.unwrap().remove(0);
         assert_eq!(target.state, TargetState::Removed);
     }
+}
+
+/// An import that is being taken out again, of which nothing is left but the calendar made for it: number 3 of the world.
+async fn with_its_calendar() -> (World, ImportId) {
+    let mut world = World::new(Kind::Files).await;
+    let import = begun(&world, 1).await;
+    let work = CalendarWork::Create {
+        key: world.key(),
+        name: "Imported".to_owned(),
+        colour: None,
+        known: vec![id("main"), id("other")],
+    };
+    let at = world.tick();
+    let call = change_of(&world, ItemCall::Calendar(CalendarCall { work, at }), None);
+    let sent = world
+        .store
+        .make_import_target(import, ImportKind::Calendar, text("Imported"), call);
+    assert_eq!(sent.await.unwrap(), ThingSent::Go);
+    let change = only(&world).await.id;
+    ask(&world, change).await;
+    let saved = CalendarOutcome::Saved {
+        calendar: Box::new(calendar_record("new", false)),
+        is_as_wished: true,
+    };
+    end(&world, change, ItemOutcome::Calendar(saved)).await;
+    world.server.calendars.push("new".to_owned());
+    finish_without_things(&world, import).await;
+    (world, import)
+}
+
+/// The server said that nothing is in it.
+async fn remove_calendar(world: &mut World, import: ImportId) -> bool {
+    let work = CalendarWork::Delete {
+        calendar: id("new"),
+    };
+    let at = world.tick();
+    let call = change_of(world, ItemCall::Calendar(CalendarCall { work, at }), None);
+    let removed = world
+        .store
+        .remove_import_target(import, ImportKind::Calendar, call);
+    removed.await.unwrap()
+}
+
+/// What the user has on its way into the calendar of an import.
+#[derive(Debug, Clone, Copy)]
+enum Own {
+    /// A new event that can still be undone.
+    Held,
+    /// One that goes to the server next.
+    Ready,
+    /// One the server was asked for.
+    Asked,
+    /// One the server refused.
+    Failed,
+    /// One the user is asked about.
+    Question,
+    /// An event out of their main calendar.
+    Moving,
+    /// The same, which did not work.
+    FailedMove,
+    /// Another name for the calendar.
+    Renamed,
+}
+
+/// The server knows nothing of it yet, and nobody asked the user: the calendar stays, and the import doesn't count it as gone.
+#[tokio::test]
+async fn a_calendar_the_user_has_something_on_its_way_to_stays() {
+    for own in [
+        Own::Held,
+        Own::Ready,
+        Own::Asked,
+        Own::Failed,
+        Own::Question,
+        Own::Moving,
+        Own::FailedMove,
+        Own::Renamed,
+    ] {
+        let (mut world, import) = with_its_calendar().await;
+        let store = world.store.clone();
+        let added = match own {
+            Own::Held => world.create_held(3, "Mine", 5, moment(9)).await,
+            Own::Ready | Own::Asked | Own::Failed | Own::Question => {
+                world.create(3, "Mine", 5, None).await
+            }
+            Own::Moving | Own::FailedMove => {
+                let name = world.server.create(Item::new(0, "Mine", 5, None));
+                world.sync().await;
+                world.count().await;
+                let event = shown(&world, "Mine").await.event;
+                let call = match to_other(&mut world, &name) {
+                    ItemCall::Move(call) => ItemCall::Move(MoveCall {
+                        to: id("new"),
+                        ..call
+                    }),
+                    other => panic!("{other:?}"),
+                };
+                world.add(call, Some(event), None).await
+            }
+            Own::Renamed => {
+                let work = CalendarWork::Change {
+                    calendar: id("new"),
+                    name: Some("Rowing".to_owned()),
+                    colour: None,
+                };
+                let call = calendar_work(&mut world, work);
+                world.add(call, None, None).await
+            }
+        };
+        assert!(matches!(added, ItemsAdded::Step(_)), "{own:?}");
+        let change = only(&world).await.id;
+        match own {
+            Own::Asked => {
+                ask(&world, change).await;
+            }
+            Own::Failed | Own::FailedMove => {
+                let failed = store.item_change_failed(change, "no".to_owned());
+                failed.await.unwrap();
+            }
+            Own::Question => {
+                let asks = store.item_change_question(change, "really".to_owned());
+                asks.await.unwrap();
+            }
+            Own::Held | Own::Ready | Own::Moving | Own::Renamed => {}
+        }
+        let before = only(&world).await;
+        assert!(!remove_calendar(&mut world, import).await, "{own:?}");
+        // Nothing was stored, and what waited is as it was.
+        assert_eq!(only(&world).await, before, "{own:?}");
+        assert_eq!(store.import_calls(import).await.unwrap(), 0, "{own:?}");
+        let target = store.import_targets(import).await.unwrap().remove(0);
+        assert_eq!(target.state, TargetState::There, "{own:?}");
+        assert!(target.is_in_use, "{own:?}");
+        let calendars = store.calendars().await.unwrap();
+        assert!(calendars.iter().all(|own| !own.is_going), "{own:?}");
+    }
+}
+
+/// The server got it after it was asked whether anything is there, and before the deletion was stored.
+#[tokio::test]
+async fn a_calendar_that_was_empty_a_moment_ago_stays() {
+    let (mut world, import) = with_its_calendar().await;
+    world.create(3, "Mine", 5, None).await;
+    assert!(world.ask(0, Fate::Fine).await);
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+    assert!(!remove_calendar(&mut world, import).await);
+    assert_eq!(world.store.waiting_items().await.unwrap(), []);
+    let titles = world.server.items.values().map(|own| own.title.as_str());
+    assert_eq!(titles.collect::<Vec<_>>(), ["Mine"]);
+}
+
+/// The server said that something is in it, or that it is gone: nothing has to be deleted, and why is kept.
+#[tokio::test]
+async fn why_a_calendar_needs_no_deletion_is_noted() {
+    for (is_in_use, state) in [(true, TargetState::There), (false, TargetState::Removed)] {
+        let (world, import) = with_its_calendar().await;
+        let store = world.store.clone();
+        // Only while the import is taken out, and only of what it made.
+        let other = store.note_import_target(import, ImportKind::Contacts, is_in_use);
+        other.await.unwrap();
+        let target = store.import_targets(import).await.unwrap().remove(0);
+        assert_eq!(
+            (target.state, target.is_in_use),
+            (TargetState::There, false)
+        );
+        let noted = store.note_import_target(import, ImportKind::Calendar, is_in_use);
+        noted.await.unwrap();
+        let target = store.import_targets(import).await.unwrap().remove(0);
+        assert_eq!((target.state, target.is_in_use), (state, is_in_use));
+        assert_eq!(store.waiting_items().await.unwrap(), []);
+    }
+}
+
+/// What was taken back leaves nothing behind, and nothing comes into a calendar that is being deleted.
+#[tokio::test]
+async fn a_calendar_goes_once_nothing_of_the_users_is_left_in_it() {
+    let (mut world, import) = with_its_calendar().await;
+    let ItemsAdded::Step(step) = world.create_held(3, "Mine", 5, moment(9)).await else {
+        panic!("not stored");
+    };
+    assert!(!remove_calendar(&mut world, import).await);
+    assert!(world.store.undo_item_step(step).await.unwrap());
+    assert!(remove_calendar(&mut world, import).await);
+    let late = world.create(3, "Late", 6, None).await;
+    assert_eq!(late, ItemsAdded::Gone);
+    // It is stored once, and what waits there now is that alone.
+    assert!(!remove_calendar(&mut world, import).await);
+    let store = world.store.clone();
+    for is_in_use in [true, false] {
+        let noted = store.note_import_target(import, ImportKind::Calendar, is_in_use);
+        noted.await.unwrap();
+    }
+    let target = store.import_targets(import).await.unwrap().remove(0);
+    assert_eq!(
+        (target.state, target.is_in_use),
+        (TargetState::There, false)
+    );
+    let change = only(&world).await.id;
+    ask(&world, change).await;
+    end(&world, change, ItemOutcome::Calendar(CalendarOutcome::Gone)).await;
+    let target = world.store.import_targets(import).await.unwrap().remove(0);
+    assert_eq!(target.state, TargetState::Removed);
 }
 
 async fn finish_without_things(world: &World, import: ImportId) {

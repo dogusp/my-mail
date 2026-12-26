@@ -18,6 +18,8 @@ FocusScope {
     signal cancelled()
 
     focus: true
+    // From the buttons too, which stand under what scrolls.
+    Keys.onPressed: (event) => event.accepted = page.scrollWith(event)
 
     ScrollPage {
         id: page

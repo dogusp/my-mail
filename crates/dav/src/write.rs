@@ -19,7 +19,7 @@ use crate::answer::{Reasons, problem};
 use crate::client::Dav;
 use crate::collections::Collection;
 use crate::error::{BadAnswer, DavError, Result};
-use crate::file::{CALENDAR, File, Item, card_form, has_all, is_done, is_same, uid};
+use crate::file::{CALENDAR, File, Item, card_form, has_all, is_done, is_same, is_version, uid};
 use crate::homes::Homes;
 use crate::href::Href;
 use crate::http::{Answer, Call};
@@ -41,8 +41,8 @@ pub struct Saved<F> {
     pub told: Told,
     /// Everything that was wished is there. A server that keeps less than it was given makes it `false`.
     pub is_as_wished: bool,
-    /// The server took what was sent in place of exactly the version it was made from, so nobody else wrote any of [`Self::item`]. Only
-    /// who writes in the instant until it is read again is not told apart.
+    /// The server took what was sent in place of exactly the version it was made from, or where nothing was, and said so to this very call.
+    /// So nobody else wrote any of [`Self::item`]. Only who writes in the instant until it is read again is not told apart.
     pub is_only_ours: bool,
 }
 
@@ -132,9 +132,16 @@ impl Dav {
         }
     }
 
-    /// Makes sure that a `404` was no proxy's, whose server was away for a moment.
+    /// Makes sure that a `404` was no proxy's, whose server was away for a moment. With a calendar or an address book that somebody deleted,
+    /// all in it went: then the list of those has to say so, or whoever asks about an event would hear for ever that nobody knows.
     async fn nothing(&self, href: &Href) -> Result<()> {
-        if self.is_absent(href).await? {
+        let at = href.parent();
+        let is_absent = match self.list(&at).await {
+            Ok(list) => !list.contains(href),
+            Err(DavError::NotFound) => self.is_absent(&at).await?,
+            Err(_) => return Err(DavError::OutcomeUnknown),
+        };
+        if is_absent {
             Ok(())
         } else {
             Err(DavError::OutcomeUnknown)
@@ -165,6 +172,14 @@ impl Dav {
             is_only_ours: false,
             item,
         }))
+    }
+
+    /// Marks what the server said to have taken just now.
+    fn only_ours<F>(mut outcome: Outcome<F>) -> Outcome<F> {
+        if let Outcome::Saved(saved) = &mut outcome {
+            saved.is_only_ours = true;
+        }
+        outcome
     }
 
     fn check_size(at: Option<&Collection>, text: &str) -> Result<()> {
@@ -243,9 +258,8 @@ impl Dav {
                         // It could have another name now.
                         None => self.with_uid(at, wished).await?,
                     };
-                    return item
-                        .map(|item| Self::found(item, &plan, None, wished))
-                        .ok_or(DavError::OutcomeUnknown);
+                    let item = item.ok_or(DavError::OutcomeUnknown)?;
+                    return Ok(Self::only_ours(Self::found(item, &plan, None, wished)));
                 }
                 // The calendar is not there.
                 Sent::Gone => return Err(DavError::NotFound),
@@ -420,6 +434,21 @@ impl Dav {
         file: &F,
         telling: Telling,
     ) -> Result<Outcome<F>> {
+        self.try_change(homes, at, item, file, telling, &mut false)
+            .await
+    }
+
+    /// As [`change`](Self::change). `is_unsure` becomes true once a request went out of which nobody knows what came: then even an error
+    /// that is a refusal says nothing of that one.
+    async fn try_change<F: File>(
+        &self,
+        homes: &Homes,
+        at: &Collection,
+        item: &Item<F>,
+        file: &F,
+        telling: Telling,
+        is_unsure: &mut bool,
+    ) -> Result<Outcome<F>> {
         if !item.is_whole {
             return Err(DavError::NotReadWhole);
         }
@@ -441,23 +470,34 @@ impl Dav {
                 .as_deref()
                 .and_then(|version| call.if_match(version))
             {
-                last = match self.send(call).await? {
+                let sent = match self.send(call).await {
+                    Ok(sent) => sent,
+                    // Where the calendar went too, servers say this to a `PUT` and not `404` (RFC 4918 §9.7.1).
+                    Err(error @ DavError::Refused { status: 409, .. }) => {
+                        return match self.nothing(&item.href).await {
+                            Ok(()) => Ok(Outcome::Gone),
+                            Err(_) => Err(error),
+                        };
+                    }
+                    Err(error) => return Err(error),
+                };
+                last = match sent {
                     Sent::Done(receipt) => {
                         let now = self
                             .saved(item.href.clone(), &receipt, wished)
                             .await
                             .ok_or(DavError::OutcomeUnknown)?;
-                        let mut outcome = Self::found(now, &plan, base, wished);
-                        if let Outcome::Saved(saved) = &mut outcome {
-                            saved.is_only_ours = true;
-                        }
-                        return Ok(outcome);
+                        return Ok(Self::only_ours(Self::found(now, &plan, base, wished)));
                     }
                     Sent::Gone => {
                         self.nothing(&item.href).await?;
                         return Ok(Outcome::Gone);
                     }
-                    Sent::Mismatch(error) | Sent::Unknown(error) => error,
+                    Sent::Mismatch(error) => error,
+                    Sent::Unknown(error) => {
+                        *is_unsure = true;
+                        error
+                    }
                 };
             }
             let Some(now) = self.now(&item.href, wished).await? else {
@@ -709,16 +749,53 @@ pub enum Split {
         /// The new one.
         after: Box<Saved<Calendar>>,
     },
-    /// Somebody else changed the series since; this is what is there. There is no second one, unless the series was ended before that or
-    /// somebody changed the second one too.
-    ChangedElsewhere(Box<Item<Calendar>>),
+    /// Somebody else changed the series since. There is no second one, unless the series was ended before that or somebody changed the
+    /// second one too.
+    ChangedElsewhere {
+        /// What is there.
+        now: Box<Item<Calendar>>,
+        /// A second one was made, by this call or an earlier one, and is deleted again.
+        is_taken_back: bool,
+    },
     /// The series is not there any more. A second one an earlier call made stays: it may be the only one that has these meetings.
     Gone,
+    /// The server refused a part of it for good, and the old series goes on: as it was, or as somebody else has it since.
+    Refused {
+        /// Why.
+        error: DavError,
+        /// What became of the new one.
+        second: Second,
+    },
+}
+
+/// What became of the new series when a cut was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Second {
+    /// There is none, and there was none.
+    Missing,
+    /// It was made, by this call or an earlier one, and is deleted again. This is who heard of it, and then of its end.
+    TakenBack(Told),
+    /// It stays, as somebody changed it since or it can't be deleted, or nobody can say whether it is there. All later meetings can be there
+    /// twice.
+    Unsure,
+}
+
+/// What a cut works on.
+struct Cut<'a> {
+    homes: &'a Homes,
+    at: &'a Collection,
+    /// The old series, as the user saw it.
+    item: &'a Item<Calendar>,
+    /// Where the new one goes.
+    second: &'a Href,
+    /// The new one as it is sent, with the marks for whoever tells the people.
+    wished: &'a Calendar,
 }
 
 impl Dav {
     /// Writes a series that was cut in two (`Series::split_at` of `crates/ical`): first the new one, then the end of the
-    /// old one. In that order a failure leaves meetings twice, never missing.
+    /// old one. In that order a failure leaves meetings twice, never missing. When a part is refused for good the new one is deleted again
+    /// ([`Split::Refused`]), but never after a request nobody knows the outcome of: the old one may have ended by it.
     ///
     /// `before` and `after` are the two parts, `name` is that of the new one ([`name_for`]). All of them and `item` are
     /// stored before the first call.
@@ -755,6 +832,13 @@ impl Dav {
             }
             Err(error) => return Err(error),
         };
+        let cut = Cut {
+            homes,
+            at,
+            item,
+            second: &second,
+            wished: later.file.as_ref().unwrap_or(after),
+        };
         let is_ended = now
             .as_ref()
             .is_some_and(|now| is_done(Some(&item.file), before, &now.file));
@@ -767,31 +851,46 @@ impl Dav {
             let goes_on = now
                 .as_ref()
                 .is_some_and(|now| rules(&now.file) == rules(&item.file));
-            if goes_on
-                && let Some(made) = self.now(&second, after).await?
+            if goes_on && let Some(now) = now {
+                let made = match self.look(&second).await {
+                    Ok(made) => made,
+                    Err(error) => return stays_unseen(error),
+                };
+                let changed = |is_taken_back| Split::ChangedElsewhere {
+                    now: Box::new(now),
+                    is_taken_back,
+                };
                 // With the marks for whoever tells the people, as it was written.
-                && is_same(later.file.as_ref().unwrap_or(after), &made.file)
-            {
-                self.take_back(homes, &made).await?;
+                return match made.filter(|made| is_same(cut.wished, &made.file)) {
+                    Some(made) => self.end_without(homes, &made, changed).await,
+                    None => Ok(changed(false)),
+                };
             }
-            return Ok(now.map_or(Split::Gone, |now| Split::ChangedElsewhere(Box::new(now))));
+            return Ok(now.map_or(Split::Gone, changed_elsewhere));
         }
         if is_ended
             && !is_untouched
             && let Some(now) = now
-            && self.now(&second, after).await?.is_none()
         {
-            // The new one is made before the old one ends, so it was there, and somebody deleted it. Nobody is invited to it again.
-            return Ok(Split::ChangedElsewhere(Box::new(now)));
+            match self.look(&second).await {
+                Ok(Some(_)) => {}
+                // The new one is made before the old one ends, so it was there, and somebody deleted it. Nobody is invited to it again.
+                Ok(None) => return Ok(changed_elsewhere(now)),
+                Err(error) => return stays_unseen(error),
+            }
         }
-        let made = match self.create(homes, at, name, after, telling).await? {
+        let made = match self.create(homes, at, name, after, telling).await {
+            Ok(made) => made,
+            Err(error) => return self.give_up(&cut, None, error).await,
+        };
+        let made = match made {
             Outcome::Saved(made) => made,
             Outcome::ChangedElsewhere(other) if other.uid() != uid(after) => {
                 return Err(DavError::NameTaken);
             }
             // It was made by an earlier call, and somebody changed it since. It is there.
             Outcome::ChangedElsewhere(item) => Box::new(Saved {
-                told: later.told(Some(&item.file), Some(later.file.as_ref().unwrap_or(after))),
+                told: later.told(Some(&item.file), Some(cut.wished)),
                 item: *item,
                 is_as_wished: false,
                 is_only_ours: false,
@@ -800,25 +899,171 @@ impl Dav {
         };
         // This call saw the whole series as it was, so the cut never ended, and what is still as it was made is no more than its first half.
         let is_ours = is_untouched && made.is_as_wished;
-        match self.change(homes, at, item, before, telling).await? {
+        let mut is_unsure = false;
+        let changed = self.try_change(homes, at, item, before, telling, &mut is_unsure);
+        let changed = match changed.await {
+            Ok(changed) => changed,
+            Err(error) if is_unsure && error.is_final() => return Err(DavError::OutcomeUnknown),
+            Err(error) => return self.give_up(&cut, Some(&made), error).await,
+        };
+        match changed {
             Outcome::Saved(before) => Ok(Split::Done {
                 before,
                 after: made,
             }),
-            Outcome::ChangedElsewhere(now) => {
-                if is_ours {
-                    self.take_back(homes, &made.item).await?;
-                }
-                Ok(Split::ChangedElsewhere(now))
+            Outcome::ChangedElsewhere(now) if is_ours => {
+                let changed = |is_taken_back| Split::ChangedElsewhere { now, is_taken_back };
+                self.end_without(homes, &made.item, changed).await
             }
-            Outcome::Gone => {
-                if is_ours {
-                    self.take_back(homes, &made.item).await?;
-                }
-                Ok(Split::Gone)
-            }
+            Outcome::ChangedElsewhere(now) => Ok(changed_elsewhere(*now)),
+            Outcome::Gone if is_ours => self.end_without(homes, &made.item, |_| Split::Gone).await,
+            Outcome::Gone => Ok(Split::Gone),
         }
     }
+
+    /// Which version of the new series a cut that was handed out before is made with. An earlier call may have made it and deleted it again,
+    /// and its guests heard of both: to their programs the same version once more is an old message (RFC 5546 2.1.5). So when it is not
+    /// there `later` is sent, which says the same with a higher `SEQUENCE`; and what is there is asked for as it was sent.
+    ///
+    /// # Errors
+    /// While the server is only away or busy. What it refuses to show for good is left to [`Dav::split`].
+    pub async fn version_to_split<'a>(
+        &self,
+        at: &Collection,
+        name: &str,
+        after: &'a Calendar,
+        later: &'a Calendar,
+    ) -> Result<&'a Calendar> {
+        let second = place(at, name).ok_or(DavError::Unsupported)?;
+        match self.look(&second).await {
+            Ok(None) => Ok(later),
+            Ok(Some(there)) => Ok(if is_version(later, &there.file) {
+                later
+            } else {
+                after
+            }),
+            Err(error) if error.is_final() => Ok(after),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Deletes the new series again, as the old one is another one by now or gone, and somebody has to be told so: `outcome`, by whether the
+    /// new one went. When that is refused for good both are there.
+    async fn end_without(
+        &self,
+        homes: &Homes,
+        made: &Item<Calendar>,
+        outcome: impl FnOnce(bool) -> Split,
+    ) -> Result<Split> {
+        // Whoever was told that it is there has to hear that it is not.
+        let telling = Telling::Chosen(Choice::ByMail);
+        match self.delete(homes, made, telling).await {
+            Ok(Deleted::Done(_)) => Ok(outcome(true)),
+            // Somebody works with it.
+            Ok(Deleted::ChangedElsewhere(_)) => Ok(outcome(false)),
+            Err(error) => stays_unseen(error),
+        }
+    }
+
+    /// What is at the address of a series. A lasting refusal to show it is told as one, and never becomes an outcome that is looked into for ever.
+    async fn look(&self, href: &Href) -> Result<Option<Item<Calendar>>> {
+        match self.get(href, CALENDAR).await {
+            Ok(Ok(item)) => Ok(Some(item)),
+            Ok(Err(_)) => Err(BadAnswer::Malformed.into()),
+            Err(DavError::NotFound) => self.nothing(href).await.map(|()| None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `error` stopped a cut, and no request went out that could have ended the old series unheard. When it was refused for good the new one
+    /// is deleted again, or the user would have all later meetings twice. `made` is the new one, where this call got as far as that.
+    async fn give_up(
+        &self,
+        cut: &Cut<'_>,
+        made: Option<&Saved<Calendar>>,
+        error: DavError,
+    ) -> Result<Split> {
+        if !error.is_final() {
+            return Err(error);
+        }
+        let second = self.take_second_back(cut, made).await?;
+        Ok(Split::Refused { error, second })
+    }
+
+    /// Deletes the new series again, when it is as it was made and the old one still has the meetings from the cut on.
+    async fn take_second_back(
+        &self,
+        cut: &Cut<'_>,
+        made: Option<&Saved<Calendar>>,
+    ) -> Result<Second> {
+        let there = match self.second_now(cut, made).await {
+            Ok(Some(there)) if there.uid() == uid(cut.wished) => there,
+            Ok(_) => return Ok(Second::Missing),
+            Err(error) if error.is_final() => return Ok(Second::Unsure),
+            Err(_) => return Err(DavError::OutcomeUnknown),
+        };
+        // A server may write what it is given in its own way. Only of what this very call was told to be saved is it known what that is.
+        let as_made = match made {
+            Some(made) if made.is_only_ours => &made.item.file,
+            _ => cut.wished,
+        };
+        if !is_same(as_made, &there.file) {
+            return Ok(Second::Unsure);
+        }
+        // Right before the new one goes: whoever ended or deleted the old one since would lose these meetings.
+        let old = match self.look(&cut.item.href).await {
+            Ok(old) => old,
+            Err(error) if error.is_final() => return Ok(Second::Unsure),
+            Err(_) => return Err(DavError::OutcomeUnknown),
+        };
+        if !old.is_some_and(|old| is_same(&cut.item.file, &old.file)) {
+            return Ok(Second::Unsure);
+        }
+        // Whoever was told that it is there has to hear that it is not.
+        let telling = Telling::Chosen(Choice::ByMail);
+        match self.delete(cut.homes, &there, telling).await {
+            Ok(Deleted::Done(told)) => Ok(Second::TakenBack(match made {
+                Some(made) if made.told == Told::Unknown => Told::Unknown,
+                _ => told,
+            })),
+            Ok(Deleted::ChangedElsewhere(_)) => Ok(Second::Unsure),
+            Err(error) if error.is_final() => Ok(Second::Unsure),
+            Err(_) => Err(DavError::OutcomeUnknown),
+        }
+    }
+
+    /// The new series as it is now, wherever the server put it.
+    async fn second_now(
+        &self,
+        cut: &Cut<'_>,
+        made: Option<&Saved<Calendar>>,
+    ) -> Result<Option<Item<Calendar>>> {
+        let href = made.map_or(cut.second, |made| &made.item.href);
+        match self.look(href).await? {
+            Some(item) => Ok(Some(item)),
+            // An earlier call may have made it, and the server have given it another name.
+            None => self.with_uid(cut.at, cut.wished).await,
+        }
+    }
+}
+
+fn changed_elsewhere(now: Item<Calendar>) -> Split {
+    Split::ChangedElsewhere {
+        now: Box::new(now),
+        is_taken_back: false,
+    }
+}
+
+/// The new series could not be looked at or deleted while the old one goes on: for good, so that all later meetings can be there twice, or
+/// only for now.
+fn stays_unseen(error: DavError) -> Result<Split> {
+    if error.is_final() {
+        return Ok(Split::Refused {
+            error,
+            second: Second::Unsure,
+        });
+    }
+    Err(DavError::OutcomeUnknown)
 }
 
 /// What a series repeats by.

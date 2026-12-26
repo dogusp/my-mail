@@ -367,7 +367,9 @@ impl<M> Parcel<M> {
             None | Some(OutboxState::CopyMissing) => OrderState::Over,
             Some(OutboxState::Sending | OutboxState::Checking) => OrderState::Sending,
             Some(OutboxState::Unsure | OutboxState::NotSentAgain { .. }) => OrderState::Unsure,
-            Some(OutboxState::Failed { reason, .. }) => OrderState::Failed(reason),
+            Some(OutboxState::Failed { reason, .. } | OutboxState::PartlySent { reason, .. }) => {
+                OrderState::Failed(reason)
+            }
             Some(OutboxState::AlreadySent) => OrderState::Failed(FailureReason::SentElsewhere),
             Some(OutboxState::DeletedElsewhere) => {
                 OrderState::Failed(FailureReason::DeletedElsewhere)

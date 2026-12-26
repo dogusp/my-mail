@@ -18,7 +18,7 @@ use super::support::Gate;
 use crate::keys::{ForDrafts, NoPassphrase};
 use crate::protection::{
     Again, Asked, Coming, NotProtected, Opened, Opens, OwnSealed, OwnState, Protects, Reading,
-    Ready, Standing, ToKeep, Unsure, Wish,
+    Ready, Standing, SubjectInside, ToKeep, Unsure, Wish,
 };
 
 /// How something goes wrong, made anew each time.
@@ -48,6 +48,8 @@ pub(super) struct State {
     pub(super) closing_waits: Option<Arc<Gate>>,
     /// What is in an encrypted message that is answered.
     pub(super) inside: Option<Inside>,
+    /// Whether nothing is there that could look into a message, from the next start on.
+    pub(super) is_missing: bool,
     /// Its subject, when that stands only inside.
     pub(super) subject: Option<&'static str>,
     pub(super) is_needed: bool,
@@ -105,6 +107,7 @@ impl Default for Locks {
                 making_waits: None,
                 closing_waits: None,
                 inside: None,
+                is_missing: false,
                 subject: None,
                 is_needed: false,
                 keys: BTreeMap::new(),
@@ -581,13 +584,18 @@ impl Opens for Locks {
                 let state = self.state();
                 (state.inside.clone()?, state.subject)
             };
+            let inside = inside();
+            let hidden = subject.map(|subject| SubjectInside {
+                subject: my_mail_model::Subject::new(subject),
+                is_hidden: true,
+            });
             let kept = ToKeep {
                 protection: my_mail_model::MessageProtection::Encrypted,
-                subject: subject.map(my_mail_model::Subject::new),
+                subject: hidden.or_else(|| inside.subject_beside(&inside.view).cloned()),
                 key: None,
                 chosen: Vec::new(),
             };
-            Some((inside(), kept))
+            Some((inside, kept))
         })
     }
 

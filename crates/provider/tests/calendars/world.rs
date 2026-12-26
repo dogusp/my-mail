@@ -761,14 +761,18 @@ impl World {
                 outcome => break outcome?,
             }
         };
-        match &outcome {
+        let mut came = &outcome;
+        while let EventOutcome::TakenBack(inner) = came {
+            came = inner;
+        }
+        match came {
             EventOutcome::Done(saved) | EventOutcome::Cut { saved, .. } => {
                 self.shelf.apply(&saved.news);
             }
             EventOutcome::ChangedElsewhere(news) | EventOutcome::WouldLose(news) => {
                 self.shelf.apply(news);
             }
-            EventOutcome::Gone | EventOutcome::WouldComeBack(_) => {}
+            EventOutcome::Gone | EventOutcome::WouldComeBack(_) | EventOutcome::TakenBack(_) => {}
         }
         Ok(outcome)
     }

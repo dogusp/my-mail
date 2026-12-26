@@ -344,7 +344,7 @@ fn objects(connection: &Connection) -> BTreeMap<String, String> {
 }
 
 /// What the migrations after the accounts' change of what was there. Everything else they only add beside it.
-const CHANGED_SINCE: [&str; 28] = [
+const CHANGED_SINCE: [&str; 30] = [
     "account_dav_servers",
     "account_servers",
     "accounts",
@@ -358,6 +358,7 @@ const CHANGED_SINCE: [&str; 28] = [
     "folder_changes",
     "folder_numberings",
     "folders",
+    "import_targets",
     "item_changes",
     "message_arrivals",
     "message_categories",
@@ -367,6 +368,7 @@ const CHANGED_SINCE: [&str; 28] = [
     "messages",
     // Another hidden subject from the server is no other body (migration 40).
     "messages_body_changed",
+    "opened_messages",
     "outbox",
     "reminder_marks",
     "search_index",
@@ -629,7 +631,7 @@ const CONTACTS: usize = 30;
 /// The version before the drafts of events that were sent: a column, an index and two triggers.
 const SENT_DRAFTS: usize = 35;
 /// The versions before the migrations of one statement.
-const OF_ONE: [usize; 5] = [23, 37, 44, 46, 47];
+const OF_ONE: [usize; 9] = [23, 37, 44, 46, 47, 51, 52, 53, 55];
 
 /// Of the migration that brings `before` to the next version.
 fn cut_off_after_every_statement(before: usize) {
@@ -979,4 +981,24 @@ fn a_database_of_version_50_with_files_of_drafts_opens() {
         .unwrap();
     assert_eq!(count(&connection, FILES), before + 1);
     assert_sound(&connection, "50");
+}
+
+/// Whatever was noted of a subject before was hidden, and stays so.
+#[test]
+fn a_database_of_version_52_keeps_its_subjects_hidden() {
+    let root = tempfile::tempdir().unwrap();
+    let source = directory(root.path(), 52);
+    let hidden = |connection: &Connection, more: &str| -> i64 {
+        let sql = format!("SELECT count(*) FROM opened_messages WHERE subject IS NOT NULL{more}");
+        connection.query_row(&sql, [], |row| row.get(0)).unwrap()
+    };
+    let before = {
+        let (connection, _) = database::open(&source, &MIGRATIONS[..52]).unwrap();
+        hidden(&connection, "")
+    };
+    assert!(before > 0, "or this proves nothing");
+    let (connection, _) = database::open(&source, MIGRATIONS).unwrap();
+    assert_eq!(version(&connection), MIGRATIONS.len());
+    assert_eq!(hidden(&connection, " AND is_hidden = 1"), before);
+    assert_sound(&connection, "52");
 }

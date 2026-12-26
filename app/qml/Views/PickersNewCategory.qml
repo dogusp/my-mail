@@ -125,8 +125,9 @@ Column {
         }
 
         Label {
-            // At Gmail they are no categories of Outlook.
-            visible: !page.picker.labels
+            objectName: "newCategoryHint"
+            // Gmail's labels and the keywords of a mail server are no categories of Outlook.
+            visible: page.picker.outlook
             width: parent.width
             topPadding: Theme.space8
             textStyle: Label.Sm

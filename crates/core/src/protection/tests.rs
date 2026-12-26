@@ -48,6 +48,21 @@ fn by(how: HowKnown, looked_up: LookedUp) -> Mark {
     }
 }
 
+/// Only what the issuer says of the key itself is written down as said of the key: a wrong word there would take good certificates away for
+/// good.
+#[test]
+fn what_is_written_down_is_what_the_issuer_said() {
+    use my_mail_store::WhyWithdrawn as Reason;
+    for (said, written) in [
+        (WhyWithdrawn::Unsafe, Some(Reason::Unsafe)),
+        (WhyWithdrawn::Other, Some(Reason::Other)),
+        (WhyWithdrawn::Retired, Some(Reason::Retired)),
+        (WhyWithdrawn::Unchecked, None),
+    ] {
+        assert_eq!(super::open::for_good(said), written);
+    }
+}
+
 #[test]
 fn only_a_signature_in_order_gets_the_good_mark() {
     use HowKnown::{Certified, Compared};
@@ -128,6 +143,15 @@ fn every_other_verdict_has_its_mark_and_its_notice() {
         ),
         (
             back(WhyWithdrawn::Unsafe),
+            Mark::Doubtful(Doubt::WithdrawnUnsafe(since)),
+            Some(Notice::Withdrawn {
+                since,
+                is_retired: false,
+            }),
+        ),
+        // Its issuer didn't say that somebody else has the key, and nobody can say that it isn't so.
+        (
+            back(WhyWithdrawn::Other),
             Mark::Doubtful(Doubt::WithdrawnUnsafe(since)),
             Some(Notice::Withdrawn {
                 since,

@@ -62,6 +62,10 @@ pub enum Refusal {
     /// The server does not take one of the files.
     #[error("the server does not take one of the files")]
     FileRefused,
+    /// What was made for a cut was deleted again by an earlier try, or by somebody else, and its id can't be used once more. Only within
+    /// [`CalendarError::TakenBack`].
+    #[error("what an earlier try made is deleted again, and its id is used up")]
+    UsedUp,
     /// Whose calendar it is does not share this, or not any more.
     #[error("this is not shared")]
     NotShared,
@@ -88,10 +92,13 @@ pub enum CalendarError {
     /// Something was refused in the middle, and what is there since could not be looked at or taken back.
     #[error("what became of it could not be looked at")]
     NotSeen,
-    /// Microsoft refused the last step after people had been invited, and what was made for it is deleted again: they got an invitation and a
-    /// cancellation. Making the same call again would send them both once more.
+    /// The server refused a step, and what was made for it is **certainly deleted again**. People who were invited by then got an invitation and a
+    /// cancellation, and would get both once more, so this ends it: only the user has it tried again. Then it is made under another
+    /// [`NewItemKey`](my_mail_model::NewItemKey), as this one is used up: Google takes no id twice, whether anybody was invited or not, and what
+    /// Exchange does with the `transactionId` of a deleted event is documented nowhere. At a server of one's own this is said only where it told
+    /// people itself; otherwise the refusal stands alone, and the same call can be made again. Within is why it was refused.
     #[error(transparent)]
-    TakenBack(GraphError),
+    TakenBack(Box<Self>),
     /// The calendar is not there.
     #[error("the calendar is not there")]
     NoCalendar,
@@ -119,7 +126,8 @@ impl CalendarError {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Graph(error) | Self::TakenBack(error) => error.kind().into(),
+            Self::Graph(error) => error.kind().into(),
+            Self::TakenBack(why) => why.kind(),
             Self::Google(error) => error.kind().into(),
             Self::Dav(error) => of_dav(error),
             Self::Unsettled | Self::NotSeen => ErrorKind::OutcomeUnknown,
@@ -151,7 +159,8 @@ impl CalendarError {
     #[must_use]
     pub fn underlying_kind(&self) -> ErrorKind {
         match (self, self.google()) {
-            (Self::Graph(error) | Self::TakenBack(error), _) => error.underlying().kind().into(),
+            (Self::Graph(error), _) => error.underlying().kind().into(),
+            (Self::TakenBack(why), _) => why.underlying_kind(),
             (_, Some(error)) => error.kind().into(),
             _ => self.kind(),
         }
@@ -190,7 +199,17 @@ impl CalendarError {
         }
     }
 
-    /// Why nothing was sent, when that is so.
+    /// `error` about something else, once it is certain that what an earlier try made is deleted: whatever is refused then, the next try needs
+    /// another key.
+    pub(super) fn after_taking_back(self) -> Self {
+        if ends_it(&self) {
+            Self::TakenBack(Box::new(self))
+        } else {
+            self
+        }
+    }
+
+    /// Why nothing was sent, when that is so. It never is after [`Self::TakenBack`].
     #[must_use]
     pub const fn refusal(&self) -> Option<Refusal> {
         match self {
@@ -203,7 +222,8 @@ impl CalendarError {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Graph(error) | Self::TakenBack(error) => error.retry_after(),
+            Self::Graph(error) => error.retry_after(),
+            Self::TakenBack(why) => why.retry_after(),
             Self::Google(error) => error.retry_after(),
             Self::Dav(DavError::Busy { retry_after }) => *retry_after,
             Self::Dav(_)
@@ -221,6 +241,22 @@ impl CalendarError {
             Self::Graph(error) => error.underlying().claims(),
             _ => None,
         }
+    }
+}
+
+/// Whether the server refused this very step, so that what was done for it is taken back. A step nobody knows the outcome of is none: it is
+/// looked at again.
+pub(super) fn ends_it(error: &CalendarError) -> bool {
+    error.is_about_the_call() && error.kind() != ErrorKind::OutcomeUnknown
+}
+
+/// What refusing to look at something, or to take it back, comes to: it is still there, so that must not be told as if nothing had been made.
+pub(super) fn in_doubt(error: impl Into<CalendarError>) -> CalendarError {
+    let error = error.into();
+    if ends_it(&error) {
+        CalendarError::NotSeen
+    } else {
+        error
     }
 }
 
@@ -332,13 +368,80 @@ mod tests {
 
     #[test]
     fn what_was_taken_back_says_why() {
-        let error = CalendarError::TakenBack(GraphError::InvalidInput("no such thing"));
-        let plain = CalendarError::from(GraphError::InvalidInput("no such thing"));
-        assert_eq!(error.kind(), plain.kind());
-        assert_eq!(error.underlying_kind(), plain.underlying_kind());
-        assert_eq!(error.to_string(), plain.to_string());
-        assert!(error.is_about_the_call());
-        assert_eq!((error.refusal(), error.retry_after()), (None, None));
+        let whys: [fn() -> CalendarError; 4] = [
+            || GraphError::InvalidInput("no such thing").into(),
+            || GoogleError::InvalidInput("no such thing").into(),
+            || DavError::Full.into(),
+            || Refusal::FileGone.into(),
+        ];
+        for why in whys {
+            let (error, plain) = (CalendarError::TakenBack(Box::new(why())), why());
+            assert_eq!(error.kind(), plain.kind());
+            assert_eq!(error.underlying_kind(), plain.underlying_kind());
+            assert_eq!(error.to_string(), plain.to_string());
+            assert!(error.is_about_the_call() && ends_it(&error));
+            // Something was sent, whatever refused it.
+            assert_eq!((error.refusal(), error.retry_after()), (None, None));
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_looked_at_is_no_refusal() {
+        for refused in [
+            in_doubt(GraphError::InvalidInput("no such thing")),
+            in_doubt(DavError::Full),
+        ] {
+            assert!(matches!(refused, CalendarError::NotSeen));
+        }
+        // What passes is asked again as it is.
+        let busy = in_doubt(GraphError::CheckAgain);
+        assert!(matches!(busy, CalendarError::Graph(GraphError::CheckAgain)));
+        let busy = in_doubt(DavError::Server(500));
+        assert!(matches!(busy, CalendarError::Dav(DavError::Server(500))));
+    }
+
+    #[test]
+    fn only_an_answer_about_the_step_itself_takes_it_back() {
+        assert!(ends_it(&Refusal::FileRefused.into()));
+        for error in [GraphError::CheckAgain, GraphError::Cancelled] {
+            assert!(!ends_it(&error.into()));
+        }
+        // Looking again may show that it was done.
+        assert!(!ends_it(&CalendarError::Unsettled));
+        assert!(!ends_it(&CalendarError::NotSeen));
+    }
+
+    /// The client of `CalDAV` servers takes a second series back by itself, and has to mean the same by "refused for good".
+    #[test]
+    fn a_server_of_ones_own_refuses_for_good_what_ends_a_call() {
+        for error in [
+            DavError::Offline(Network::Timeout),
+            DavError::NotPublic,
+            DavError::SignInRefused,
+            DavError::NoWayToSignIn,
+            DavError::NoHome,
+            DavError::NotFound,
+            DavError::Busy { retry_after: None },
+            DavError::Full,
+            DavError::TooLarge { limit: None },
+            DavError::Server(500),
+            DavError::BadAnswer(BadAnswer::SomethingElse),
+            DavError::BadAnswer(BadAnswer::Incomplete),
+            DavError::OutcomeUnknown,
+            DavError::WouldTell,
+            DavError::InvitationsUnknown,
+            DavError::InvitationsUndecided {
+                server_may_tell: true,
+            },
+            DavError::NotReadWhole,
+            DavError::NoVersion,
+            DavError::NameTaken,
+            DavError::Unsupported,
+            DavError::NoClient,
+        ] {
+            let (is_final, what) = (error.is_final(), format!("{error:?}"));
+            assert_eq!(is_final, ends_it(&error.into()), "{what}");
+        }
     }
 
     #[test]

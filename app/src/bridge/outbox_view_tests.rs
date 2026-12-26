@@ -1,5 +1,5 @@
-use my_mail_core::writing::{FailureReason, OutboxState, RecipientList};
-use my_mail_core::{AccountKind, AccountSummary, Timestamp};
+use my_mail_core::writing::{FailureReason, OutboxState, RecipientEntry, RecipientList};
+use my_mail_core::{AccountKind, AccountSummary, Recipient, Timestamp};
 
 use super::super::mail_data::{MailData, tests::account};
 use super::super::when::tests::calendar;
@@ -189,7 +189,7 @@ fn a_mail_about_a_meeting_is_never_edited() {
     assert!(!face.can_edit && face.has_primary);
     assert_eq!(
         (face.actions, face.action_texts),
-        (vec!["again"], vec!["Try again"])
+        (vec!["again"], vec!["Try again".to_owned()])
     );
     bench.view.take_effects();
     for action in ["edit", "again", "delete"] {
@@ -200,6 +200,95 @@ fn a_mail_about_a_meeting_is_never_edited() {
     bench.show(vec![unsure]);
     let face = bench.view.face(&calendar(NOW));
     assert_eq!(face.actions, ["look", "again", "sent"]);
+}
+
+fn person(name: &str, address: &str) -> Recipient {
+    Recipient::new(name, address.parse().expect("an address"))
+}
+
+#[test]
+fn who_did_not_get_it_is_named_and_gets_it_alone() {
+    let mut bench = Bench::new();
+    let club = AccountSummary {
+        server: Some("mail.example.org".to_owned()),
+        ..account(AccountKind::MailServer, "club@example.org")
+    };
+    bench
+        .view
+        .apply(&Event::Accounts(vec![bench.work.clone(), club.clone()]));
+    let got = vec![
+        person("Priya Raman", "priya@example.com"),
+        person("Lena Vogt", "lena@example.com"),
+    ];
+    let paul = person("Paul Novak", "paul.novak@example.com");
+    let partly = |missed: Vec<Recipient>, is_bcc| OutboxState::PartlySent {
+        reason: FailureReason::RecipientRefused,
+        got: got.clone(),
+        missed,
+        is_bcc,
+    };
+    let mut message = bench.message(1, partly(vec![paul.clone()], true));
+    message.account = club.id;
+    let one = message.draft;
+    bench.show(vec![message.clone()]);
+    let row = bench.view.rows(&calendar(NOW)).remove(0);
+    assert_eq!(
+        (row.section, row.kind, &*row.state_text),
+        ("Needs you", "failed", "Paul didn't get it")
+    );
+    bench.view.select(0);
+    let face = bench.view.face(&calendar(NOW));
+    assert_eq!(face.problem_title, "Paul didn't get it");
+    assert_eq!(
+        face.problem_text,
+        "Sent to Priya and Lena. Paul (Bcc) did not get it: the mail server refused paul.novak@example.com."
+    );
+    assert_eq!(
+        (face.actions, face.action_texts),
+        (vec!["again"], vec!["Send to Paul again".to_owned()])
+    );
+    // Somebody has it, so it is no draft any more.
+    assert!(!face.can_edit);
+    bench.view.take_effects();
+    bench.view.act("edit");
+    bench.view.act("again");
+    let again = Effect::Send(WritingCommand::SendAgain { draft: one });
+    assert_eq!(bench.view.take_effects(), [again]);
+
+    let ray = person("Ray", "ray@example.com");
+    message.state = partly(vec![paul, ray], false);
+    bench.show(vec![message]);
+    let face = bench.view.face(&calendar(NOW));
+    assert_eq!(face.problem_title, "2 people didn't get it");
+    assert!(face.problem_text.contains(" Paul and Ray did not get it: "));
+    assert_eq!(face.action_texts, ["Send to them again"]);
+}
+
+#[test]
+fn an_address_the_server_cannot_take_is_named_with_its_letter() {
+    let mut bench = Bench::new();
+    let state = OutboxState::Failed {
+        reason: FailureReason::InternationalAddress,
+        files: Vec::new(),
+    };
+    let mut message = bench.message(1, state);
+    message.people = vec![
+        RecipientEntry::Valid(person("Mara", "mara@example.com")),
+        RecipientEntry::Valid(person("", "jo\u{308}rg@example.net")),
+    ];
+    bench.show(vec![message]);
+    bench.view.select(0);
+    let face = bench.view.face(&calendar(NOW));
+    assert_eq!(face.problem_title, "Couldn't send this message");
+    assert!(
+        face.problem_text.ends_with(
+            ": it doesn't take the letter “ö” in an address. Nobody received the message."
+        ),
+        "{}",
+        face.problem_text
+    );
+    // Another try ends the same way.
+    assert_eq!(face.actions, ["edit"]);
 }
 
 #[test]
@@ -328,6 +417,16 @@ fn a_mail_server_proves_less_and_the_words_say_so() {
          deliver it twice."
     ));
     assert!(kept.has_primary);
+    // So it is where Gmail is reached without a password: then it signs in again in the browser.
+    let browser = account(AccountKind::GoogleWorkspace, "sam@example.net");
+    data.apply(&Event::Accounts(vec![browser.clone()]));
+    let server = data.at_server(browser.id).expect("it has words of its own");
+    assert_eq!(
+        (&*server.place, server.keeps_copy, server.has_password),
+        ("Gmail", true, false)
+    );
+    let signs_in = words::explained_at(Some(&server), &OutboxState::SignIn, "Work", &calendar(NOW));
+    assert_eq!(signs_in.actions, [("sign-in", "Sign in again")]);
     let signs_in = card(&OutboxState::SignIn, bench.work.id);
     assert_eq!(signs_in.title, needs);
     assert_eq!(signs_in.actions, [("sign-in", "Enter password")]);

@@ -16,6 +16,8 @@ QtObject {
     property int damagedFiles: 0
     property bool canWork: true
     property var inside: outside("")
+    property bool signs: false
+    property bool offers: true
     property string failure
     property string failureDetails
     property string step
@@ -105,6 +107,16 @@ QtObject {
         step = next
     }
 
+    // The core has counted the messages that need the key (`needed_by_messages`): the question says it from then on.
+    function counted(count: int) {
+        if (step !== "remove")
+            return
+        message = count === 0
+            ? "my-mail found no message that needs this key, but there may be some that you haven't opened here."
+            : "At least " + count + " encrypted messages can be read only with this key. There may be more that you haven't opened here. "
+              + "Without it they stay closed, on this computer and everywhere else."
+    }
+
     function outside(problem: string): var {
         return { on: false, ready: true, problem: problem,
                  text: "Off: search finds encrypted messages by sender, date and subject." }
@@ -136,6 +148,14 @@ QtObject {
     function setAskWhen(index: int) {
         record("setAskWhen " + index)
         askWhen = index
+    }
+    function setSignsAll(on: bool) {
+        record("setSignsAll " + on)
+        signs = on
+    }
+    function setOffersEncryption(on: bool) {
+        record("setOffersEncryption " + on)
+        offers = on
     }
     function copyDetails() {
         record("copyDetails")

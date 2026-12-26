@@ -32,7 +32,7 @@ mod key_file;
 mod open;
 mod raw;
 
-pub use chain::{Chain, End, Link, Question, Taken, Use, judge};
+pub use chain::{Back, Chain, End, Link, Question, Taken, Use, Why, judge};
 pub use check::{Checked, Content, KeyKind, Signer, State, check};
 pub use encrypt::{Recipient, encrypt};
 pub use key::{Certificate, Memory, PrivateKey, protect_memory};

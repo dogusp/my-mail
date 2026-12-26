@@ -154,6 +154,9 @@ FocusScope {
         }
     }
 
+    // The notice over the form goes once it is answered.
+    KeyboardKeeper { place: rows }
+
     component Line: Rectangle {
         width: parent?.width ?? 0
         height: Theme.borderWidth
@@ -291,8 +294,9 @@ FocusScope {
                     inset: 0
                     width: Math.min(implicitWidth, parent.width)
                     source: view.form
-                    // With one there is nothing to choose.
-                    enabled: !view.fixed && view.form.calendarNote.length === 0 && view.form.calendars.length > 1
+                    // With one there is nothing to choose. Somebody else's meeting can go to another calendar where its server moves it as it is.
+                    // It has the keyboard when it was just used, so it rests and stays where Tab finds it.
+                    resting: view.form.held || view.form.calendarNote.length > 0 || view.form.calendars.length < 2
                     invalid: view.form.problemField === "calendar"
                     problem: view.form.calendarNote
                 }

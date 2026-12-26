@@ -197,8 +197,13 @@ async fn numbers_and_groups_are_found_too() {
             .into_iter()
             .map(|one| match one {
                 SuggestedContact::Person { name, .. } => name,
-                SuggestedContact::Group { name, people, .. } => {
-                    assert_eq!(people, 2);
+                SuggestedContact::Group {
+                    name,
+                    people,
+                    account,
+                    ..
+                } => {
+                    assert_eq!((people, account), (2, world.accounts[0]));
                     name
                 }
             })

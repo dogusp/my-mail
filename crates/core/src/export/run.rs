@@ -405,6 +405,11 @@ impl<S: Source> Run<S> {
         };
         let result = match result {
             Err(Stop::Left(leave)) => {
+                if leave == Leave::Stop {
+                    // Nobody asks for these again, so they are named. After a pause they are asked for once more.
+                    let refused = std::mem::take(&mut self.refusals);
+                    self.outcomes.extend(refused);
+                }
                 // What is written is safe before anything else is said of it.
                 self.make_safe().await?;
                 if leave == Leave::Stop {

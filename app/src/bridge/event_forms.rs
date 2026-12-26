@@ -6,10 +6,12 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use my_mail_core::calendar::{CalendarCommand, CalendarEvent, Wall};
+use my_mail_core::contacts::ContactsEvent;
 use my_mail_core::writing::{WritingCommand, WritingEvent};
 use my_mail_core::{Command, Event, FileChoice, Timestamp, category_colour_id};
 
 use super::acting;
+use super::compose::ask_directory;
 use super::event_desk::{self as desk, Around, Effect, EventDesk, FormId, Opening};
 use super::hub;
 use super::row_steps::{FIRST_ROLE, qt_index, replay, role_names, steps};
@@ -166,6 +168,9 @@ pub(crate) fn run<R>(call: impl FnOnce(&mut EventDesk) -> R) -> R {
             Effect::Ask(form, about) => {
                 hub::calendar_question(move |question| question.send_form(form, about));
             }
+            Effect::Do(form, act, about) => {
+                hub::calendar_question(move |question| question.act_of_form(form, act, about));
+            }
             Effect::Raise(form) => {
                 hub::event_forms(move |forms| forms.raise_requested(name(form)));
             }
@@ -193,6 +198,8 @@ pub(crate) fn run<R>(call: impl FnOnce(&mut EventDesk) -> R) -> R {
                 text,
                 there,
             })),
+            Effect::Core(command) => send(command),
+            Effect::Allow(attempt, account) => ask_directory(attempt, account),
             Effect::Tell(notice) => hub::tell(notice),
         }
     }
@@ -215,6 +222,10 @@ impl cxx_qt::Initialize for qobject::EventForms {
                 Event::Accounts(_)
                     | Event::Writing(WritingEvent::PeopleFound { .. })
                     | Event::FileChosen { .. }
+                    // Whether an organisation's directory may be searched, and whom it has.
+                    | Event::Permissions(_)
+                    | Event::SignIn { .. }
+                    | Event::Contacts(ContactsEvent::Directory { .. })
                     | Event::Calendar(
                         CalendarEvent::Calendars(_)
                             | CalendarEvent::Preferences(_)

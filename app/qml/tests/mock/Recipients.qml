@@ -9,6 +9,9 @@ ListModel {
     property string field: "to"
 
     property var calls: []
+    property var menu: []
+
+    signal peopleRequested()
 
     function record(call: string) {
         calls = calls.concat([call])
@@ -22,9 +25,27 @@ ListModel {
         const address = named ? named[2] : words
         const name = named ? named[1].trim() : words
         const invalid = !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)
-        append({ name: name, address: address, invalid: invalid, readable: "",
+        append({ name: name, address: address, invalid: invalid, readable: "", isGroup: false,
                  spokenName: name + (name === address ? "" : ", " + address)
                              + (invalid ? ". This isn't a valid address" : "") })
+    }
+
+    function putGroup(name: string, people: int) {
+        append({ name: name + " · " + people, address: "", invalid: false, readable: "", isGroup: true,
+                 spokenName: name + ", group of " + people + ", chip " + (count + 1) + " of " + (count + 1) })
+    }
+
+    function openMenu(row: int) {
+        record("openMenu " + row)
+        const line = (command, text, group, keys) => ({ command: command, text: text, keys: keys, icon: "", destructive: false, group: group, available: true })
+        menu = [line("show-people", "Show the 11 people", "1", ""), line("leave-out", "Leave somebody out…", "1", ""),
+                line("open-group", "Open the group", "1", ""), line("remove", "Remove", "2", "Delete")]
+    }
+
+    function runMenu(command: string) {
+        record("runMenu " + command)
+        if (command === "show-people" || command === "leave-out")
+            peopleRequested()
     }
 
     function typed(text: string): string {

@@ -26,6 +26,19 @@ Item {
         return open || (loss.more ?? "").length === 0 ? all : all.slice(0, 3)
     }
 
+    // The rows stay when what they say changes, and the keyboard with them.
+    readonly property var shownDays: part(days)
+    readonly property var shownPeople: part(people)
+
+    // "Show all 14" goes when it was pressed: the first of the rest has the keyboard then, where a day leads anywhere.
+    function showAll(reason: int) {
+        const next = shownDays.length
+        const goesOn = more.activeFocus && (loss.opens ?? false)
+        open = true
+        if (goesOn)
+            (dayRows.itemAt(next) as Day)?.link.forceActiveFocus(reason)
+    }
+
     readonly property real begins: heading.visible ? heading.y + heading.height + Theme.space10 : 0
 
     implicitHeight: begins + column.height + 2 * Theme.space10
@@ -98,98 +111,25 @@ Item {
         }
 
         Repeater {
-            model: line.part(line.days)
+            id: dayRows
 
-            Item {
-                id: day
-
-                required property int index
-                required property var modelData
-
-                objectName: "lossDay" + index
-                width: column.width
-                implicitHeight: Math.max(name.height, what.height)
-
-                Label {
-                    id: name
-
-                    visible: !link.visible
-                    width: Theme.scaled(Theme.questionDayWidth)
-                    textStyle: Label.Md
-                    tone: day.modelData.muted ? Label.Muted : Label.Normal
-                    text: day.modelData.day
-                    wrapMode: Text.Wrap
-                    Accessible.ignored: true
-                }
-                LinkButton {
-                    id: link
-
-                    objectName: "lossDayLink" + day.index
-                    visible: line.loss.opens ?? false
-                    small: true
-                    text: day.modelData.day
-                    Accessible.description: day.modelData.words
-                    onClicked: line.opened(day.index)
-                }
-                AnyScriptLabel {
-                    id: what
-
-                    x: name.width + Theme.space8
-                    width: parent.width - x
-                    horizontalAlignment: Text.AlignLeft
-                    textStyle: Label.Md
-                    tone: Label.Muted
-                    text: day.modelData.words
-                    wrapMode: Text.Wrap
-                    Accessible.ignored: true
-                }
-            }
+            model: line.shownDays.length
+            delegate: Day {}
         }
 
         Repeater {
-            model: line.part(line.people)
-
-            Item {
-                id: person
-
-                required property int index
-                required property var modelData
-
-                objectName: "lossPerson" + index
-                width: column.width
-                implicitHeight: Math.max(face.height, words.height) + Theme.space4
-
-                Avatar {
-                    id: face
-
-                    size: Theme.avatarQuestion
-                    textSize: Theme.textXs
-                    textColor: Theme.muted
-                    initials: person.modelData.initials
-                }
-                AnyScriptLabel {
-                    id: words
-
-                    x: face.width + Theme.space8
-                    width: parent.width - x
-                    anchors.verticalCenter: face.verticalCenter
-                    horizontalAlignment: Text.AlignLeft
-                    textStyle: Label.Md
-                    tone: Label.Soft
-                    text: [person.modelData.name, person.modelData.answer, person.modelData.words ?? ""]
-                          .filter(part => part.length > 0).join(" · ")
-                    wrapMode: Text.Wrap
-                    Accessible.ignored: true
-                }
-            }
+            model: line.shownPeople.length
+            delegate: Person {}
         }
 
         LinkButton {
+            id: more
+
             objectName: "lossMore"
             visible: text.length > 0 && !line.open
             small: true
             text: line.loss.more ?? ""
-            onClicked: line.open = true
+            onClicked: line.showAll(focusReason)
         }
         Button {
             objectName: "lossAct"
@@ -197,6 +137,86 @@ Item {
             size: Button.Compact
             text: line.loss.act ?? ""
             onClicked: line.acted()
+        }
+    }
+
+    component Day: Item {
+        id: day
+
+        required property int index
+        readonly property var modelData: line.shownDays[index] ?? ({ day: "", words: "", muted: false })
+        readonly property alias link: dayLink
+
+        objectName: "lossDay" + index
+        width: column.width
+        implicitHeight: Math.max(name.height, what.height)
+
+        Label {
+            id: name
+
+            visible: !dayLink.visible
+            width: Theme.scaled(Theme.questionDayWidth)
+            textStyle: Label.Md
+            tone: day.modelData.muted ? Label.Muted : Label.Normal
+            text: day.modelData.day
+            wrapMode: Text.Wrap
+            Accessible.ignored: true
+        }
+        LinkButton {
+            id: dayLink
+
+            objectName: "lossDayLink" + day.index
+            visible: line.loss.opens ?? false
+            small: true
+            text: day.modelData.day
+            Accessible.description: day.modelData.words
+            onClicked: line.opened(day.index)
+        }
+        AnyScriptLabel {
+            id: what
+
+            x: name.width + Theme.space8
+            width: parent.width - x
+            horizontalAlignment: Text.AlignLeft
+            textStyle: Label.Md
+            tone: Label.Muted
+            text: day.modelData.words
+            wrapMode: Text.Wrap
+            Accessible.ignored: true
+        }
+    }
+
+    component Person: Item {
+        id: person
+
+        required property int index
+        readonly property var modelData: line.shownPeople[index] ?? ({ initials: "", name: "", answer: "" })
+
+        objectName: "lossPerson" + index
+        width: column.width
+        implicitHeight: Math.max(face.height, words.height) + Theme.space4
+
+        Avatar {
+            id: face
+
+            size: Theme.avatarQuestion
+            textSize: Theme.textXs
+            textColor: Theme.muted
+            initials: person.modelData.initials
+        }
+        AnyScriptLabel {
+            id: words
+
+            x: face.width + Theme.space8
+            width: parent.width - x
+            anchors.verticalCenter: face.verticalCenter
+            horizontalAlignment: Text.AlignLeft
+            textStyle: Label.Md
+            tone: Label.Soft
+            text: [person.modelData.name, person.modelData.answer, person.modelData.words ?? ""]
+                  .filter(part => part.length > 0).join(" · ")
+            wrapMode: Text.Wrap
+            Accessible.ignored: true
         }
     }
 }

@@ -55,7 +55,7 @@ pub(crate) struct Face {
     /// -1 for none.
     pub(crate) progress: f64,
     pub(crate) actions: Vec<&'static str>,
-    pub(crate) action_texts: Vec<&'static str>,
+    pub(crate) action_texts: Vec<String>,
     /// The passphrase of our key is asked for; whether it is being tried, and why the last one didn't open it.
     pub(crate) asks_passphrase: bool,
     pub(crate) unlocking: bool,
@@ -353,12 +353,12 @@ impl OutboxView {
             address: address.to_owned(),
             recipients: words::sent_to(message, calendar),
             body_text: self.texts.get(&message.draft).cloned().unwrap_or_default(),
+            action_texts: card.action_texts(),
             problem_title: card.title,
             problem_text: card.text,
             has_primary: card.has_primary,
             progress: card.progress,
             actions: card.actions.iter().map(|(action, _)| *action).collect(),
-            action_texts: card.actions.iter().map(|(_, text)| *text).collect(),
             asks_passphrase,
             unlocking: unlocking == Unlocking::Waits,
             passphrase_piece: format!("{}-{}", message.draft, self.attempts),
@@ -372,9 +372,9 @@ impl OutboxView {
 }
 
 /// Whether it can become a draft again. my-mail wrote a mail about a meeting by itself: what it says is what was done in the
-/// calendar, and an answer that says something else is given at the invitation.
+/// calendar, and an answer that says something else is given at the invitation. One that some people have can't be taken back.
 const fn can_edit(message: &OutboxMessage) -> bool {
-    !message.is_about_meeting
+    !message.is_about_meeting && !matches!(message.state, OutboxState::PartlySent { .. })
 }
 
 /// What is said above a message, and what can be done about it.
@@ -385,6 +385,18 @@ fn card(
     calendar: &Calendar,
 ) -> Explained {
     let mut card = words::explained_at(server, &message.state, account, calendar);
+    if let OutboxState::Failed {
+        reason: FailureReason::InternationalAddress,
+        ..
+    } = message.state
+    {
+        // Which address it is stands in the message alone. Another try ends the same way.
+        let place = server.map_or(words::MICROSOFT, |server| &*server.place);
+        if let Some(text) = words::not_taken(&message.people, place) {
+            card.text = text;
+        }
+        card.actions.retain(|(action, _)| *action != "again");
+    }
     if !can_edit(message) {
         card.actions.retain(|(action, _)| *action != "edit");
         card.has_primary &= !card.actions.is_empty();

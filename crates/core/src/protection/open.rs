@@ -1,7 +1,8 @@
 //! From the bytes of a message to what is shown of it ([`Opened`]).
 //!
 //! **Opening asks nobody but the helper and the credential store**, and the store only as long as it is open: no server, no window. A
-//! certificate is looked up only when the user presses for it ([`Opens::look_up`]).
+//! certificate is looked up only when the user presses for it ([`Opens::look_up`]). That one was taken back for good is written down:
+//! then nobody has to press again, and no list that comes later takes it away.
 //!
 //! What a signature brings along is kept for the next message: the sender's key, if it bears their address, as "seen in their mail".
 
@@ -24,22 +25,25 @@ use my_mail_provider::Readable;
 use my_mail_sanitize::{Limits, plain_text};
 use my_mail_seal::facts::{Address, WhyWithdrawn, Withdrawn};
 use my_mail_seal::pgp::{Fingerprint, PublicKeys};
-use my_mail_seal::verdict::{Found, Record, Verdict};
+use my_mail_seal::verdict::{Found, Record, Verdict, made_at};
 use my_mail_store::{
-    AttachmentRecord, BodyKind, KeptBody, KeyAddress, KeyKind, KeyName, KeyRef, KeyWord, OwnKey,
-    OwnKeyId, PeerKey, StoreError, WhyWithdrawn as Reason,
+    AttachmentRecord, BodyKind, CompanyId, KeptBody, KeyAddress, KeyKind, KeyName, KeyRef,
+    KeySource, KeyWithdrawal, KeyWord, OwnKey, OwnKeyId, PeerKey, StoreError,
+    WhyWithdrawn as Reason,
 };
-use my_mail_trust::{Kept, Lookup, Roots};
+use my_mail_trust::{Certified, Field, Kept, Lookup, Roots};
 use tokio::sync::OnceCell;
 
-use super::opened::{Inside, Opened};
+use super::opened::{Inside, JudgedBy, Opened, People, SubjectInside};
 use super::say::{self, Around};
 use super::view::{
     CannotOpen, EncryptionMark, FrameState, KeyChoice, LookedUp, NotKnown, ProtectedFrame,
     ProtectionDetails, ProtectionNotice as Notice, ProtectionView, SignatureMark, Signer,
 };
 use crate::accounts::ports::Vault;
-use crate::keys::{For, Helper, Keys, Opener, fingerprint, groups_of, key_address};
+use crate::keys::{
+    For, Helper, Keys, Opener, certificate_ref, fingerprint, groups_of, key_address,
+};
 use crate::reading::{TextBody, attached_file, plain_text_body};
 
 /// The most protected parts of one message that get a frame. The rest are files.
@@ -97,7 +101,8 @@ pub(crate) struct Asked {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToKeep {
     pub(crate) protection: MessageProtection,
-    pub(crate) subject: Option<Subject>,
+    /// Its subject, if the one inside is to be shown ([`Opened::subject_beside`]).
+    pub(crate) subject: Option<SubjectInside>,
     /// The name of one's own key that opened it.
     pub(crate) key: Option<Vec<u8>>,
     /// The keys the user chose and that opened it, each with its part.
@@ -118,10 +123,12 @@ pub(crate) trait Opens: Send + Sync {
     /// Looks at a message. `None` when nothing in it is signed as a whole or encrypted.
     fn open(&self, asked: Asked) -> Coming<'_, Option<(Opened, ToKeep)>>;
 
-    /// What is said of it now, with what the user has said of keys since. It needs no helper and changes nothing.
+    /// What is said of it now, with what the user has said of keys and companies since, and what was looked up. Nothing is opened for
+    /// it.
     fn say_again<'a>(&'a self, opened: &'a Opened) -> Coming<'a, Again>;
 
-    /// Asks whether the certificates of its signatures were withdrawn: **only when the user pressed for it**. Whether anything came.
+    /// Asks whether the certificates of its signatures were withdrawn: **only when the user pressed for it**. Whether that is known now of
+    /// each: a file that is none, that somebody else made or that is older than what was here is no answer.
     fn look_up<'a>(&'a self, opened: &'a Opened) -> Coming<'a, bool>;
 
     /// Whether the user still has the key of this name. Not when nobody can say so.
@@ -133,12 +140,14 @@ pub(crate) struct Opening<V> {
     /// `None` where the keys can't be opened. Then signatures are checked and nothing is decrypted.
     keys: Option<Keys<V, Helper>>,
     helper: Helper,
-    roots: OnceCell<Roots>,
     news: Mutex<News>,
+    /// Held while what came is held against what is here, so that nothing newer is lost.
+    taking: tokio::sync::Mutex<()>,
     lookup: OnceCell<Option<Lookup>>,
 }
 
-/// What was looked up in this run. It isn't written down: it can be asked for again, and tells whose certificates were looked at.
+/// What was looked up in this run, and is by whoever may say it. The files aren't written down: they can be asked for again, and tell
+/// whose certificates were looked at. **What they took back for good is** ([`KeyStore::withdraw_key`](my_mail_store::KeyStore)).
 #[derive(Default)]
 struct News {
     kept: Arc<Kept>,
@@ -164,6 +173,8 @@ struct Known {
     is_whole: bool,
     certificates: Vec<Vec<u8>>,
     peers: Vec<PeerKey>,
+    /// The keys that signed and don't count any more, as my-mail heard elsewhere: they, or a certificate above them, were taken back.
+    back: Vec<(KeyRef, Withdrawn)>,
     /// Whether the message is shown as being from somebody else than it says itself.
     is_shown_as_another: bool,
     /// When a key of theirs that the user had compared was seen last.
@@ -187,8 +198,8 @@ impl<V: Vault> Opening<V> {
         Self {
             keys,
             helper,
-            roots: OnceCell::new(),
             news: Mutex::default(),
+            taking: tokio::sync::Mutex::default(),
             lookup: OnceCell::new(),
         }
     }
@@ -228,6 +239,7 @@ impl<V: Vault> Opening<V> {
         };
         if let Some(layers) = &layers {
             known.meet(layers);
+            known.hear(self.keys.as_ref(), layers).await;
         }
         let mut opened = if let Some(layers) = layers {
             self.whole(&work, &known, &asked, layers, &mut keep).await
@@ -241,9 +253,12 @@ impl<V: Vault> Opening<V> {
                 rules: source.rules(),
                 files: files_of(&source, &body.files, WHOLE),
                 body: Some(Arc::new(kept(&asked.outer, body, WHOLE))),
+                people: None,
+                subject: None,
                 layers: None,
                 keys: known.listed.clone(),
                 is_shown_as_another: known.is_shown_as_another,
+                judged_by: work.judged_by.clone(),
             }
         };
         let inside = match &opened.layers {
@@ -265,7 +280,13 @@ impl<V: Vault> Opening<V> {
 
     /// The helper and the way to the keys, for one message.
     async fn work(&self, known: &Known, asked: &Asked) -> Work<'_, V> {
-        let roots = self.roots.get_or_init(|| Roots::load(Vec::new())).await;
+        let (companies, roots) = match self.trusted().await {
+            Ok(trusted) => trusted,
+            Err(error) => {
+                tracing::warn!(%error, "whom the user trusts could not be read");
+                (Vec::new(), self.helper.roots(Vec::new()).await)
+            }
+        };
         let bench = match &self.keys {
             Some(keys) => Some(keys.smith.bench(For::Eyes).await),
             None => None,
@@ -287,10 +308,125 @@ impl<V: Vault> Opening<V> {
             helper: &self.helper,
             bench,
             roots,
-            news: Arc::clone(&self.news().kept),
+            judged_by: JudgedBy {
+                kept: Arc::clone(&self.news().kept),
+                companies,
+            },
             now: now(),
             door,
             tries,
+        }
+    }
+
+    /// The companies the user trusts to vouch for others, and everybody who is trusted with them.
+    async fn trusted(&self) -> Result<(Vec<CompanyId>, Arc<Roots>), StoreError> {
+        let companies = match &self.keys {
+            Some(keys) => keys.store.trusted_companies().await?,
+            None => Vec::new(),
+        };
+        let ids = companies.iter().map(|one| one.id).collect();
+        let certificates = companies.into_iter().map(|one| one.certificate).collect();
+        Ok((ids, self.helper.roots(certificates).await))
+    }
+
+    /// The layers of an open message with their certificates judged by what counts now: the user may trust another company since, and
+    /// something may have been looked up. `None` if nobody can judge them now.
+    async fn up_to_date(&self, opened: &Opened, layers: &Arc<Layers>) -> Option<Arc<Layers>> {
+        if certified_of(layers).next().is_none() {
+            return Some(Arc::clone(layers));
+        }
+        let (companies, roots) = match self.trusted().await {
+            Ok(trusted) => trusted,
+            Err(error) => {
+                tracing::warn!(%error, "whom the user trusts could not be read");
+                return None;
+            }
+        };
+        let kept = Arc::clone(&self.news().kept);
+        let by = JudgedBy { kept, companies };
+        if by == opened.judged_by {
+            return Some(Arc::clone(layers));
+        }
+        let judge = self.helper.judge(&roots, &by.kept, now());
+        match layers.judged_again(&judge).await {
+            Ok(layers) => Some(Arc::new(layers)),
+            Err(error) => {
+                tracing::warn!(%error, "the certificates of a message could not be judged again");
+                None
+            }
+        }
+    }
+
+    /// Takes what was looked up for an open message, as far as it is by whoever may say it and isn't older than what is here. Whether it
+    /// is known now of every certificate that signed.
+    pub(crate) async fn take(&self, opened: &Opened, news: &Kept) -> bool {
+        let Some(layers) = &opened.layers else {
+            return false;
+        };
+        let _one = self.taking.lock().await;
+        let Some(layers) = self.up_to_date(opened, layers).await else {
+            return false;
+        };
+        match self.take_for(&layers, news).await {
+            Ok(is_known) => is_known,
+            Err(error) => {
+                tracing::warn!(%error, "what was looked up could not be checked");
+                false
+            }
+        }
+    }
+
+    async fn take_for(&self, layers: &Layers, news: &Kept) -> Result<bool, NotTaken> {
+        let (_, roots) = self.trusted().await?;
+        let before = Arc::clone(&self.news().kept);
+        let judge = self.helper.judge(&roots, &before, now());
+        let mut kept = Kept::clone(&before);
+        let all: Vec<_> = certified_of(layers).collect();
+        for certified in all {
+            kept.add(judge.sift(certified, news).await?);
+        }
+        let judge = self.helper.judge(&roots, &kept, now());
+        let judged = layers.judged_again(&judge).await?;
+        if kept != *before {
+            self.news().kept = Arc::new(kept);
+        }
+        self.remember(&judged).await;
+        let is_known = certified_of(&judged).all(|certified| !certified.is_unknown());
+        if is_known {
+            let at = Timestamp::now();
+            let all = certificates_of(&judged).map(|one| (one.clone(), at));
+            self.news().at.extend(all);
+        }
+        Ok(is_known)
+    }
+
+    /// Writes down which certificates were taken back for good, those above the signer's too: a list is only here until my-mail ends, and
+    /// whoever sits on the way could keep the next one from coming.
+    async fn remember(&self, layers: &Layers) {
+        let Some(keys) = &self.keys else {
+            return;
+        };
+        let mut all = Vec::new();
+        for certified in certified_of(layers) {
+            for (certificate, back) in certified.chain() {
+                let Some(why) = back.and_then(|back| for_good(back.why)) else {
+                    continue;
+                };
+                let since = back.and_then(|back| back.when);
+                all.extend(certificate_ref(certificate).map(|key| KeyWithdrawal {
+                    key,
+                    why,
+                    since:
+                        since.map(|since| Timestamp::from_unix_millis(since.saturating_mul(1000))),
+                    source: KeySource::Authority,
+                    learnt_at: Timestamp::now(),
+                }));
+            }
+        }
+        for one in all {
+            if let Err(error) = keys.store.withdraw_key(one).await {
+                tracing::warn!(%error, "that a certificate was taken back could not be written");
+            }
         }
     }
 
@@ -331,15 +467,29 @@ impl<V: Vault> Opening<V> {
         keep: &mut ToKeep,
     ) -> Opened {
         let layers = Arc::new(layers);
-        let mark = known.mark(&layers);
+        let (mark, signer) = known.mark(&layers);
         let mut rules = layers.rules(&mark);
-        let mut view = self.view_of(&layers, known, &mark);
+        // Whoever the server names would get the answer, and with it a text he may only have sent on. Signed or not.
+        rules.is_never_quoted |= known.is_shown_as_another;
+        let mut view = self.view_of(&layers, known, &mark, signer.clone());
         keep.protection = match (layers.encryption(), layers.place()) {
             (Some(_), _) => MessageProtection::Encrypted,
             (None, _) => MessageProtection::Signed,
         };
         view.is_closed = layers.inside().is_err();
         let (mut body, mut files) = (None, HashMap::new());
+        let people = if known.is_shown_as_another {
+            Some(People::default())
+        } else {
+            People::of(&layers.headers())
+        };
+        let subject = match layers.headers().field("subject") {
+            Some(Field::Protected { text, is_hidden }) => Some(SubjectInside {
+                subject: Subject::new(&text),
+                is_hidden,
+            }),
+            Some(Field::Outside(_)) | None => None,
+        };
         match layers.inside() {
             Err(why) => {
                 view.notice = Some(self.closed(work, known, asked, why, WHOLE).await);
@@ -349,11 +499,6 @@ impl<V: Vault> Opening<V> {
                     keep.key = work.key_that_opened();
                     keep.chosen
                         .extend(chosen(&layers).map(|key| (WHOLE.to_owned(), key)));
-                }
-                if layers.headers().is_hidden("subject")
-                    && let Some(subject) = layers.headers().field("subject")
-                {
-                    keep.subject = Some(Subject::new(subject.text()));
                 }
                 let read = {
                     let (layers, is_plain) = (Arc::clone(&layers), rules.is_plain);
@@ -369,35 +514,40 @@ impl<V: Vault> Opening<V> {
                         // An invitation inside is a file: no calendar is asked about it.
                         one.meeting = None;
                     }
-                    if let Some(message) = layers.headers().inside()
-                        && layers.headers().other_sender().is_none()
-                    {
-                        let answers = message.reply_to().mailboxes;
-                        if !answers.is_empty() {
-                            one.reply_to = answers;
-                        }
+                    if let Some(people) = &people {
+                        // Also where they name none: then an answer goes to the sender, and not where a server wrote.
+                        one.reply_to.clone_from(&people.reply_to);
                     }
                     body = Some(Arc::new(one));
                 } else {
                     view.is_closed = true;
                     view.notice = Some(Notice::Damaged);
                 }
-                self.learn(known, &layers, &mark).await;
+                self.remember(&layers).await;
+                self.learn(known, &layers, &mark, signer).await;
             }
         }
         if layers.encryption().is_some() && layers.inside().is_err() {
             // Nothing in it says more than "closed", and it loads nothing.
             rules.is_offline = true;
         }
-        Opened {
+        let is_open = layers.inside().is_ok();
+        let opened = Opened {
             view,
             body,
+            people,
+            subject,
             rules,
             files,
             layers: Some(layers),
             keys: known.listed.clone(),
             is_shown_as_another: known.is_shown_as_another,
+            judged_by: work.judged_by.clone(),
+        };
+        if is_open {
+            keep.subject = opened.subject_beside(&opened.view).cloned();
         }
+        opened
     }
 
     /// The encrypted parts of a message, each a document of its own.
@@ -515,11 +665,14 @@ impl<V: Vault> Opening<V> {
                 ..ProtectionView::default()
             },
             body: Some(Arc::new(around)),
+            people: None,
+            subject: None,
             rules: AS_ANY,
             files: HashMap::new(),
             layers: None,
             keys: known.listed.clone(),
             is_shown_as_another: known.is_shown_as_another,
+            judged_by: work.judged_by.clone(),
         };
         Some((opened, keep))
     }
@@ -599,13 +752,15 @@ impl<V: Vault> Opening<V> {
         wanted.into_iter().map(choice).collect()
     }
 
-    /// What is said of a message that is protected as a whole, but for why it is closed.
-    fn view_of(&self, layers: &Layers, known: &Known, mark: &Mark) -> ProtectionView {
+    /// What is said of a message that is protected as a whole, but for why it is closed. `signer` is the one of the mark.
+    fn view_of(
+        &self,
+        layers: &Layers,
+        known: &Known,
+        mark: &Mark,
+        signer: Option<Signer>,
+    ) -> ProtectionView {
         let encryption = layers.encryption().map(|_| EncryptionMark::Whole);
-        let signer = mark
-            .verdict
-            .as_ref()
-            .and_then(|verdict| known.signer_of(layers, verdict));
         let (mut signature, mut notice) = (None, None);
         let is_by_sender = known
             .from
@@ -613,12 +768,6 @@ impl<V: Vault> Opening<V> {
             .zip(signer.as_ref())
             .is_some_and(|(from, signer)| bears(&signer.addresses, from));
         if let Some(verdict) = &mark.verdict {
-            let withdrawn = signer.as_ref().and_then(|signer| known.withdrawn(signer));
-            let verdict = match withdrawn {
-                // The key says nothing of it, and my-mail heard it elsewhere.
-                Some(one) if counts_still(verdict) => &Verdict::Withdrawn(one),
-                _ => verdict,
-            };
             let (one, over) = say::signature(verdict, is_by_sender);
             let over = over.map(|over| match over {
                 Notice::KeyChanged { .. } => Notice::KeyChanged {
@@ -667,7 +816,12 @@ impl<V: Vault> Opening<V> {
             other_sender: layers
                 .inside()
                 .ok()
-                .and_then(|_| layers.headers().other_sender())
+                .and_then(|_| {
+                    layers
+                        .headers()
+                        .other_sender()
+                        .or_else(|| known.other_name())
+                })
                 // Whoever wrote the message wrote it: one line, and nothing that turns text around.
                 .map(|named| DisplayName::new(&named).as_str().to_owned()),
             details: ProtectionDetails {
@@ -685,7 +839,7 @@ impl<V: Vault> Opening<V> {
 
     /// Keeps the key of a signature that fits and bears the sender's address: what the next message is judged by, and what one can write
     /// to them with. A failure loses nothing: it comes again with the next mail.
-    async fn learn(&self, known: &Known, layers: &Layers, mark: &Mark) {
+    async fn learn(&self, known: &Known, layers: &Layers, mark: &Mark, signer: Option<Signer>) {
         let (Some(keys), Some(from)) = (&self.keys, &known.from) else {
             return;
         };
@@ -703,10 +857,6 @@ impl<V: Vault> Opening<V> {
                     | Verdict::KeyChanged
             )
         );
-        let signer = mark
-            .verdict
-            .as_ref()
-            .and_then(|verdict| known.signer_of(layers, verdict));
         let Some(signer) = signer else {
             return;
         };
@@ -769,15 +919,21 @@ impl<V: Vault> Opens for Opening<V> {
             if opened.view.is_closed {
                 return same();
             }
+            let Some(layers) = self.up_to_date(opened, layers).await else {
+                // What was said before may be wrong now, so it is looked at from the start.
+                return Again::Reopen;
+            };
+            let layers = &*layers;
             let mut known = self.known(Some(layers.outside())).await;
             known.is_shown_as_another = opened.is_shown_as_another;
             known.meet(layers);
-            let mark = known.mark(layers);
+            known.hear(self.keys.as_ref(), layers).await;
+            let (mark, signer) = known.mark(layers);
             Again::Said(Box::new(ProtectionView {
                 frames: opened.view.frames.clone(),
                 is_closed: opened.view.is_closed,
                 encryption: opened.view.encryption,
-                ..self.view_of(layers, &known, &mark)
+                ..self.view_of(layers, &known, &mark, signer)
             }))
         })
     }
@@ -787,15 +943,15 @@ impl<V: Vault> Opens for Opening<V> {
             let Some(layers) = &opened.layers else {
                 return false;
             };
-            let places: Vec<_> = layers
-                .signatures()
-                .iter()
-                .filter_map(|signature| match signature {
-                    Signed::Smime { certified, .. } => Some(certified.places().to_vec()),
-                    _ => None,
-                })
-                .flatten()
+            let Some(layers) = self.up_to_date(opened, layers).await else {
+                return false;
+            };
+            let places: Vec<_> = certified_of(&layers)
+                .flat_map(|certified| certified.places().to_vec())
                 .collect();
+            if places.is_empty() {
+                return false;
+            }
             let make = async || {
                 let made = tokio::task::spawn_blocking(Lookup::new).await;
                 made.ok().and_then(Result::ok)
@@ -803,22 +959,8 @@ impl<V: Vault> Opens for Opening<V> {
             let Some(lookup) = self.lookup.get_or_init(make).await else {
                 return false;
             };
-            if places.is_empty() {
-                return false;
-            }
             let news = lookup.ask(&places).await;
-            if news.missing > 0 && news.kept.is_empty() {
-                return false;
-            }
-            let mut known = self.news();
-            let mut kept = Kept::clone(&known.kept);
-            kept.add(news.kept);
-            known.kept = Arc::new(kept);
-            let at = Timestamp::now();
-            known
-                .at
-                .extend(certificates_of(layers).map(|one| (one.clone(), at)));
-            true
+            self.take(opened, &news.kept).await
         })
     }
 
@@ -838,12 +980,21 @@ impl<V: Vault> Opens for Opening<V> {
     }
 }
 
+/// Why what was looked up isn't taken.
+#[derive(Debug, thiserror::Error)]
+enum NotTaken {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Helper(#[from] my_mail_seal::Error),
+}
+
 /// The helper, the way to the keys and what else one message is read with.
 struct Work<'a, V> {
     helper: &'a Helper,
     bench: Option<crate::keys::Bench<'a, Helper>>,
-    roots: &'a Roots,
-    news: Arc<Kept>,
+    roots: Arc<Roots>,
+    judged_by: JudgedBy,
     now: i64,
     door: Door<'a, V>,
     /// The key to be tried for a part; the first one counts.
@@ -859,7 +1010,7 @@ impl<V: Vault> Work<'_, V> {
     ) -> Reader<'r, Door<'r, V>> {
         let helper = self.bench.as_deref().unwrap_or(self.helper);
         Reader {
-            judge: helper.judge(self.roots, &self.news, self.now),
+            judge: helper.judge(&self.roots, &self.judged_by.kept, self.now),
             own: &known.own,
             unlock: &self.door,
             signers: &known.signers,
@@ -965,6 +1116,12 @@ impl Known {
         shown.is_some() && shown != self.from
     }
 
+    /// Whom the message names itself, where it is shown as being from somebody else.
+    fn other_name(&self) -> Option<String> {
+        let from = self.from.as_ref().filter(|_| self.is_shown_as_another)?;
+        Some(from.as_str().to_owned())
+    }
+
     /// Puts what the user said of certificates that were removed since to those that come with this message.
     fn meet(&mut self, layers: &Layers) {
         for certificate in certificates_of(layers) {
@@ -978,9 +1135,53 @@ impl Known {
         }
     }
 
-    /// What is said of the message as a whole.
-    fn mark(&self, layers: &Layers) -> Mark {
+    /// Asks what my-mail wrote down of the keys that signed and of the certificates above them: that they were taken back was looked up
+    /// once, or a server or an earlier mail said so. The message itself says nothing of it.
+    async fn hear<V: Vault>(&mut self, keys: Option<&Keys<V, Helper>>, layers: &Layers) {
+        let Some(keys) = keys else {
+            return;
+        };
+        for signature in layers.signatures() {
+            let Some((signer, claimed)) = key_of(signature) else {
+                continue;
+            };
+            let made = made_at(claimed, layers.arrived());
+            let mut wanted = vec![signer.clone()];
+            if let Signed::Smime { certified, .. } = signature {
+                let above = certified.chain().skip(1);
+                wanted.extend(above.filter_map(|(one, _)| certificate_ref(one)));
+            }
+            for key in wanted {
+                let back = match keys.store.key_withdrawal(key.clone()).await {
+                    Ok(Some(back)) => back,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, "whether a key was taken back could not be read");
+                        self.is_whole = false;
+                        continue;
+                    }
+                };
+                let when = back.since.map(|since| since.unix_millis().div_euclid(1000));
+                let (why, counts) = match back.why {
+                    Reason::Unsafe => (WhyWithdrawn::Unsafe, true),
+                    Reason::Other => (WhyWithdrawn::Other, true),
+                    // What was signed before still counts.
+                    Reason::Retired => {
+                        (WhyWithdrawn::Retired, when.is_none_or(|when| when <= made))
+                    }
+                };
+                if counts {
+                    self.back.push((signer.clone(), Withdrawn { why, when }));
+                }
+            }
+        }
+    }
+
+    /// What is said of the message as a whole, and the key or certificate that is about.
+    fn mark(&self, layers: &Layers) -> (Mark, Option<Signer>) {
         let mut mark = layers.mark(self.records());
+        let signer_of = |mark: &Mark| self.signer_of(layers, mark.verdict.as_ref()?);
+        let signer = signer_of(&mark);
         let is_good = matches!(
             mark.verdict,
             Some(
@@ -991,14 +1192,29 @@ impl Known {
                     | Verdict::ForOthers { .. }
             )
         );
-        if is_good && self.is_shown_as_another {
+        if !is_good {
+            return (mark, signer);
+        }
+        if self.is_shown_as_another {
             let its = self.from.iter().map(|from| from.as_str().to_owned());
             mark.verdict = Some(Verdict::OtherSender(its.collect()));
-        } else if is_good && !self.is_whole {
+            return (mark, None);
+        }
+        // The key says nothing of it, and my-mail heard it elsewhere.
+        let back = signer.as_ref().and_then(|signer| self.withdrawn(signer));
+        if let Some(back) = back
+            && mark.verdict.as_ref().is_some_and(counts_still)
+        {
+            mark.verdict = Some(Verdict::Withdrawn(back));
+            return (mark, signer);
+        }
+        if !self.is_whole {
             // The user may have said that it isn't theirs.
             mark.verdict = Some(Verdict::NotCompared { is_first: false });
+            let signer = signer_of(&mark);
+            return (mark, signer);
         }
-        mark
+        (mark, signer)
     }
 
     fn records(&self) -> Records<'_> {
@@ -1023,21 +1239,12 @@ impl Known {
         found.unwrap_or(Found::Nothing)
     }
 
-    /// Whether my-mail heard elsewhere that the key was taken back.
+    /// Whether my-mail heard elsewhere that the key was taken back, and the worst of it.
     fn withdrawn(&self, signer: &Signer) -> Option<Withdrawn> {
-        let peers = self.peers.iter().map(|peer| (&peer.key, &peer.withdrawal));
-        let own = self.listed.iter().map(|own| (&own.key, &own.withdrawal));
-        let mut its = peers.chain(own).filter(|(key, _)| **key == signer.key);
-        let withdrawal = its.find_map(|(_, withdrawal)| withdrawal.as_ref())?;
-        Some(Withdrawn {
-            why: match withdrawal.why {
-                Reason::Unsafe => WhyWithdrawn::Unsafe,
-                Reason::Retired => WhyWithdrawn::Retired,
-            },
-            when: withdrawal
-                .since
-                .map(|since| since.unix_millis().div_euclid(1000)),
-        })
+        let all = self.back.iter().filter(|(key, _)| *key == signer.key);
+        let all: Vec<_> = all.map(|(_, back)| *back).collect();
+        let worst = all.iter().find(|back| back.why != WhyWithdrawn::Retired);
+        worst.or(all.first()).copied()
     }
 
     fn listed_as(&self, own: &Own) -> Option<&OwnKey> {
@@ -1115,6 +1322,17 @@ fn now() -> i64 {
     i64::try_from(now.unwrap_or_default().as_secs()).unwrap_or(i64::MAX)
 }
 
+/// What is written down of a certificate that was taken back. Only the first is said of every other certificate with its key too.
+pub(super) fn for_good(why: WhyWithdrawn) -> Option<Reason> {
+    match why {
+        WhyWithdrawn::Unsafe => Some(Reason::Unsafe),
+        WhyWithdrawn::Other => Some(Reason::Other),
+        WhyWithdrawn::Retired => Some(Reason::Retired),
+        // Only keys of OpenPGP have such a one, and it isn't sure.
+        WhyWithdrawn::Unchecked => None,
+    }
+}
+
 /// Whether what my-mail heard elsewhere can still make this verdict worse.
 fn counts_still(verdict: &Verdict) -> bool {
     matches!(
@@ -1137,8 +1355,30 @@ fn key_in(certificate: &[u8]) -> Option<Vec<u8>> {
     Some(Identity::of_certificate(certificate).ok()?.key)
 }
 
-fn certificate_ref(certificate: &[u8]) -> Option<KeyRef> {
-    Some(KeyRef::smime(&key_in(certificate)?, certificate))
+/// The key that made a signature, and when it says that was. `None` where nobody knows which it is.
+fn key_of(signature: &Signed) -> Option<(KeyRef, Option<i64>)> {
+    match signature {
+        Signed::Smime { signature, .. } => {
+            let key = certificate_ref(signature.certificate.as_deref()?)?;
+            Some((key, signature.claimed_time))
+        }
+        Signed::Pgp(signature) => {
+            let key = KeyRef::openpgp(KeyName::new(signature.key?.bytes())?);
+            Some((key, signature.claimed_time))
+        }
+        _ => None,
+    }
+}
+
+/// What is known of the certificates that signed it.
+fn certified_of(layers: &Layers) -> impl Iterator<Item = &Certified> {
+    layers
+        .signatures()
+        .iter()
+        .filter_map(|signature| match signature {
+            Signed::Smime { certified, .. } => Some(&**certified),
+            _ => None,
+        })
 }
 
 /// The certificates that signed it.
@@ -1250,11 +1490,14 @@ pub(crate) fn too_large(protection: Option<MessageProtection>) -> Opened {
     Opened {
         view,
         body: None,
+        people: None,
+        subject: None,
         rules: AS_ANY,
         files: HashMap::new(),
         layers: None,
         keys: Vec::new(),
         is_shown_as_another: false,
+        judged_by: JudgedBy::default(),
     }
 }
 

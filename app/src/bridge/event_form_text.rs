@@ -53,7 +53,11 @@ pub(crate) struct Wrong {
     pub(crate) text: &'static str,
 }
 
+/// The same while the event is on its way to another calendar.
+pub(crate) const STILL_MOVING: &str = "Still being moved.";
 pub(crate) const NO_TIME: &str = "Type a time like 08:00.";
+/// Under the calendar of an event that is saved already.
+pub(crate) const SAVE_FIRST: &str = "Save your other changes first.";
 pub(crate) const NO_ADDRESS: &str = "This isn't a valid address";
 const GONE: &str = "This event is gone. Somebody deleted it meanwhile.";
 const PUBLIC: &str =

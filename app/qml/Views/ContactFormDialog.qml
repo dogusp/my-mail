@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Templates as T
 import MyMail
 
 // A new contact, or one that is changed (DESIGN §3.37). The core (`form`) reads what is typed, says what is wrong and what each account
@@ -108,6 +107,8 @@ Dialog {
         readonly property real noticeRoom: meanwhile.visible ? meanwhile.implicitHeight + Theme.space10 : 0
 
         implicitHeight: heading.height + Theme.space14 + middle.contentHeight + noticeRoom + buttons.height + Theme.space22
+        // From the buttons too, which stand under what scrolls.
+        Keys.onPressed: (event) => event.accepted = middle.scrollWith(event)
 
         Shortcut {
             sequence: "Ctrl+S"
@@ -162,7 +163,7 @@ Dialog {
             }
         }
 
-        Flickable {
+        ScrollPage {
             id: middle
 
             objectName: "formMiddle"
@@ -171,30 +172,14 @@ Dialog {
             x: -Theme.space4
             width: parent.width + 2 * Theme.space4
             height: Math.max(0, parent.height - y - parent.noticeRoom - buttons.height - Theme.space22)
-            contentWidth: width
+            followed: column
+            barLasts: true
+            // With the name over the field.
+            lead: Theme.space24
             contentHeight: column.height + 2 * column.y
-            boundsBehavior: Flickable.StopAtBounds
-            interactive: contentHeight > height
             clip: interactive
-
-            T.ScrollBar.vertical: ScrollBar {}
-
-            // What has the keyboard is on screen.
-            readonly property Item used: Window.activeFocusItem
-            onUsedChanged: Qt.callLater(middle.showUsed)
-            onContentHeightChanged: Qt.callLater(middle.showUsed)
-            function showUsed() {
-                let item = used
-                while (item && item !== column)
-                    item = item.parent
-                if (!item)
-                    return
-                const top = used.mapToItem(middle.contentItem, 0, 0).y
-                if (top - Theme.space24 < contentY)
-                    contentY = Math.max(0, top - Theme.space24)
-                else if (top + used.height + Theme.space12 > contentY + height)
-                    contentY = Math.min(contentHeight - height, top + used.height + Theme.space12 - height)
-            }
+            // A line more or less moves what has the keyboard.
+            onContentHeightChanged: Qt.callLater(middle.follow)
 
             Column {
                 id: column
@@ -221,9 +206,10 @@ Dialog {
                 }
 
                 // A long contact is read whole first.
-                Spinner {
+                WaitingLine {
                     objectName: "formLoading"
-                    visible: dialog.form.state === "loading"
+                    waiting: dialog.form.state === "loading"
+                    words: "Reading the contact…"
                     anchors.horizontalCenter: parent.horizontalCenter
                 }
 

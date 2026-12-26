@@ -104,6 +104,10 @@ pub mod qobject {
         #[qsignal]
         fn picture_ready(self: Pin<&mut Draft>, name: QString, bytes: QByteArray, place: bool);
 
+        /// Send stopped at what the bar above the text says already: it gets the keyboard.
+        #[qsignal]
+        fn ask_wanted(self: Pin<&mut Draft>);
+
         /// Send stopped: the bar about people in the Bcc of a file has to be answered first.
         #[qsignal]
         fn hidden_wanted(self: Pin<&mut Draft>);
@@ -400,6 +404,7 @@ impl qobject::Draft {
             Signal::Wanted => self.content_wanted(),
             // For `DraftProtection`.
             Signal::Bar => {}
+            Signal::Address => self.ask_wanted(),
             Signal::Hidden => self.hidden_wanted(),
             Signal::HiddenPeople => {
                 // The signal may come before what it speaks of was shown.

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use my_mail_core::{
     FileText, ImportKind, ImportLeftOut, ImportLossKind, ImportNotNow, ImportRefusal, ImportResult,
-    ImportTrouble, ImportUnsure, LabelMeans, Permission, Timestamp,
+    ImportStays, ImportTrouble, ImportUnsure, LabelMeans, Permission, Timestamp,
 };
 
 use super::reading_text::{clean, size};
@@ -443,6 +443,8 @@ pub(crate) struct Part<'a> {
     pub(crate) place: Option<&'a str>,
     /// Why some of them are not certain, as far as the core says it.
     pub(crate) unsure: ImportUnsure,
+    /// Why the calendar or the group in `place` is still there after everything was taken out.
+    pub(crate) stays: Option<ImportStays>,
 }
 
 // What became of a message is one of three things, and each is said as what it is: it is in, it is not, or nobody can say. Together
@@ -792,53 +794,82 @@ pub(crate) fn removal(parts: &[Part<'_>], file: &str, account: &str, bin: Option
 
 /// "Removed on 24 December · 12 messages stay: you moved 7, and my-mail isn't sure that 5 came from this file".
 pub(crate) fn removed(day: &str, parts: &[Part<'_>]) -> String {
-    let mut words = format!("Removed on {day}");
+    let mut words = vec![format!("Removed on {day}")];
     for part in parts {
-        let result = part.result;
-        let stay = result.there.saturating_sub(result.removed);
-        if stay == 0 {
-            continue;
-        }
-        let stays = if stay == 1 { "stays" } else { "stay" };
-        words = format!("{words} · {} {stays}", counted((part.kind, stay)));
-        let unsure = result.unnamed.min(stay);
-        let changed = result.changed.min(stay - unsure);
-        let moved = stay - unsure - changed;
-        // An event is not moved: why this one stays, nobody can say.
-        if moved > 0 && part.kind != ImportKind::Mail {
-            continue;
-        }
-        let did = match part.kind {
-            ImportKind::Mail => "changed or answered",
-            ImportKind::Calendar | ImportKind::Contacts => "changed",
-        };
-        let changed = match changed {
-            0 => None,
-            1 if stay == 1 => Some(format!("you {did} it")),
-            all if all == stay => Some(format!("you {did} them")),
-            some => Some(format!("you {did} {}", number(some))),
-        };
-        let reasons: Vec<String> = [
-            (moved > 0).then(|| format!("you moved {}", number(moved))),
-            changed,
-            (unsure > 0).then(|| {
-                format!(
-                    "my-mail isn't sure that {} came from this file",
-                    number(unsure)
-                )
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if let Some((last, before)) = reasons.split_last() {
-            let before = before.iter().map(|reason| format!("{reason}, "));
-            let before: String = before.collect();
-            let and = if before.is_empty() { "" } else { "and " };
-            words = format!("{words}: {before}{and}{last}");
-        }
+        words.extend(left_in(part));
+        words.extend(left_over(part));
     }
-    words
+    words.join(" · ")
+}
+
+/// "12 messages stay: you moved 7, and my-mail isn't sure that 5 came from this file"; nothing when none does.
+fn left_in(part: &Part<'_>) -> Option<String> {
+    let result = part.result;
+    let stay = result.there.saturating_sub(result.removed);
+    if stay == 0 {
+        return None;
+    }
+    let stays = if stay == 1 { "stays" } else { "stay" };
+    let words = format!("{} {stays}", counted((part.kind, stay)));
+    let unsure = result.unnamed.min(stay);
+    let changed = result.changed.min(stay - unsure);
+    let moved = stay - unsure - changed;
+    // An event is not moved: why this one stays, nobody can say.
+    if moved > 0 && part.kind != ImportKind::Mail {
+        return Some(words);
+    }
+    let did = match part.kind {
+        ImportKind::Mail => "changed or answered",
+        ImportKind::Calendar | ImportKind::Contacts => "changed",
+    };
+    let changed = match changed {
+        0 => None,
+        1 if stay == 1 => Some(format!("you {did} it")),
+        all if all == stay => Some(format!("you {did} them")),
+        some => Some(format!("you {did} {}", number(some))),
+    };
+    let reasons: Vec<String> = [
+        (moved > 0).then(|| format!("you moved {}", number(moved))),
+        changed,
+        (unsure > 0).then(|| {
+            format!(
+                "my-mail isn't sure that {} came from this file",
+                number(unsure)
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let Some((last, before)) = reasons.split_last() else {
+        return Some(words);
+    };
+    let before = before.iter().map(|reason| format!("{reason}, "));
+    let before: String = before.collect();
+    let and = if before.is_empty() { "" } else { "and " };
+    Some(format!("{words}: {before}{and}{last}"))
+}
+
+/// "the calendar “Imported from old-mail” stays: something of yours is in it"; nothing when it is gone, as it should be.
+fn left_over(part: &Part<'_>) -> Option<String> {
+    let (what, yours) = match part.kind {
+        ImportKind::Mail => return None,
+        ImportKind::Calendar => ("calendar", "something"),
+        ImportKind::Contacts => ("group", "somebody"),
+    };
+    let name = shown(part.place.unwrap_or_default());
+    let stay = part.result.there.saturating_sub(part.result.removed);
+    Some(match (part.stays?, stay) {
+        (ImportStays::InUse, 0) => {
+            format!("the {what} “{name}” stays: {yours} of yours is in it")
+        }
+        // What is in it was named just before.
+        (ImportStays::InUse, 1) => format!("the {what} “{name}” stays with it"),
+        (ImportStays::InUse, _) => format!("the {what} “{name}” stays with them"),
+        (ImportStays::NotDeleted, _) => {
+            format!("the {what} “{name}” may still be there: my-mail couldn't delete it")
+        }
+    })
 }
 
 // ----- An account goes -----
@@ -1024,6 +1055,7 @@ mod tests {
             result,
             place: Some(place),
             unsure: ImportUnsure::default(),
+            stays: None,
         }
     }
 
@@ -1137,6 +1169,61 @@ mod tests {
                 ]
             ),
             "Removed on 24 December · 2 events stay · 1 contact stays: my-mail isn't sure that 1 came from this file"
+        );
+    }
+
+    #[test]
+    fn a_calendar_or_a_group_that_stays_is_named_with_its_reason() {
+        let of = |left: u64, changed| ImportResult {
+            there: 20,
+            removed: 20 - left,
+            changed,
+            ..ImportResult::default()
+        };
+        let words = |kind, result: &ImportResult, stays| {
+            let part = Part {
+                stays,
+                ..part(kind, result, "Imported from club")
+            };
+            super::removed("24 December", &[part])
+        };
+        let (events, people) = (ImportKind::Calendar, ImportKind::Contacts);
+        let (in_use, not_deleted) = (Some(ImportStays::InUse), Some(ImportStays::NotDeleted));
+        assert_eq!(words(events, &of(0, 0), None), "Removed on 24 December");
+        assert_eq!(
+            words(events, &of(0, 0), in_use),
+            "Removed on 24 December · the calendar “Imported from club” stays: something of yours is in it"
+        );
+        assert_eq!(
+            words(people, &of(0, 0), in_use),
+            "Removed on 24 December · the group “Imported from club” stays: somebody of yours is in it"
+        );
+        // What came in and stays is reason enough.
+        assert_eq!(
+            words(events, &of(2, 2), in_use),
+            "Removed on 24 December · 2 events stay: you changed them · the calendar “Imported from club” stays with them"
+        );
+        assert_eq!(
+            words(people, &of(1, 1), in_use),
+            "Removed on 24 December · 1 contact stays: you changed it · the group “Imported from club” stays with it"
+        );
+        for left in [0, 2] {
+            assert!(words(events, &of(left, left), not_deleted).ends_with(
+                " · the calendar “Imported from club” may still be there: my-mail couldn't delete it"
+            ));
+        }
+        // The name is made of the file's, which can be a stranger's.
+        let result = of(0, 0);
+        let part = Part {
+            stays: in_use,
+            ..part(events, &result, "Im\u{202e}ported\nhere")
+        };
+        let said = super::removed("24 December", &[part]);
+        assert!(!said.contains(['\u{202e}', '\n']), "{said:?}");
+        // Mail has a folder of its own to open.
+        assert_eq!(
+            words(ImportKind::Mail, &of(0, 0), in_use),
+            "Removed on 24 December"
         );
     }
 

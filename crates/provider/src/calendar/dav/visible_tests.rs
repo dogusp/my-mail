@@ -157,10 +157,18 @@ fn what_nobody_sees_is_as_wished() {
 fn what_is_seen_to_be_otherwise_is_not() {
     let call = change(None, to_room_9());
     let there = with(&daily(), "Room 7", "Room 9");
-    // The one that has a place of its own keeps it.
-    let (whole, own) = there.split_at(there.find("RECURRENCE-ID").unwrap());
-    let there = format!("{whole}{}", with(own, "Room 9", "Room 7"));
     assert!(is_right(&call, &daily(), &there));
+    // The one that is different has the new place as well, but where it had a place of its own.
+    let own_place = |text: &str, from: &str, to: &str| {
+        let (whole, own) = text.split_at(text.find("RECURRENCE-ID").unwrap());
+        format!("{whole}{}", with(own, from, to))
+    };
+    let half = own_place(&there, "Room 9", "Room 7");
+    assert!(!is_right(&call, &daily(), &half));
+    let elsewhere = own_place(&daily(), "Room 7", "Room 3");
+    let kept = own_place(&there, "Room 9", "Room 3");
+    assert!(is_right(&call, &elsewhere, &kept));
+    assert!(!is_right(&call, &elsewhere, &there));
     for (from, to) in [
         ("SUMMARY:Design review", "SUMMARY:Design rev"),
         ("SUMMARY:Longer review", "SUMMARY:Longer rev"),
@@ -191,7 +199,7 @@ fn what_is_seen_to_be_otherwise_is_not() {
     }
     // What was wished is not there, and a meeting that was different is gone.
     assert!(!is_right(&call, &daily(), &daily()));
-    let alone = there.replace(&apart(17, "Longer review"), "");
+    let alone = there.replace(&with(&apart(17, "Longer review"), "Room 7", "Room 9"), "");
     assert_ne!(alone, there);
     assert!(!is_right(&call, &daily(), &alone));
 }

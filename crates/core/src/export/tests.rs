@@ -46,6 +46,8 @@ enum Plan {
     Half(ErrorKind),
     TooLarge,
     Full,
+    /// It never answers.
+    Silent,
 }
 
 #[derive(Default)]
@@ -115,6 +117,10 @@ impl Source for Server {
                 Err(kind.into())
             }
             Some(Plan::TooLarge) => Err(Unfetched::TooLarge),
+            Some(Plan::Silent) => {
+                self.silent.notify_one();
+                std::future::pending().await
+            }
             Some(Plan::Full) => Err(Unfetched::Write(std::io::ErrorKind::StorageFull.into())),
         }
     }
@@ -618,6 +624,7 @@ async fn a_subject_that_is_hidden_inside_names_no_file() {
     let note = my_mail_store::OpenedNote {
         protection: my_mail_model::MessageProtection::Encrypted,
         subject: Some(Subject::new("Board minutes")),
+        hides_subject: true,
         key: None,
     };
     assert!(bench.store.note_opened(id, note).await.unwrap());
@@ -911,6 +918,58 @@ async fn stopping_one_that_runs_leaves_whole_files() {
         );
         let all: usize = files.values().map(Vec::len).sum();
         assert_eq!(all as u64, stopped.written, "{kind:?}");
+    }
+}
+
+/// Refused one after the other, up to the moment of "Stop here": nobody asks for them again, so they are named.
+#[tokio::test]
+async fn what_was_refused_last_is_named_when_it_is_stopped() {
+    for kind in [ExportKind::Mbox, ExportKind::Eml] {
+        for pauses in [false, true] {
+            let mut bench = Bench::new().await;
+            bench.usual(6).await;
+            for at in 1..6 {
+                bench.plan(&format!("i{at}"), &[Plan::Fail(ErrorKind::Other); 3]);
+            }
+            bench.plan("h", &[Plan::Silent]);
+            bench.save(kind).await;
+            let row = bench
+                .row(|row| row.state == ExportState::Running && row.failed == 5)
+                .await;
+            let export = row.export;
+            bench.server.silent.notified().await;
+            if pauses {
+                // A pause gives up on nothing: they are asked for again.
+                bench.send(ExportCommand::Pause(export));
+                let is_paused = |row: &ExportRow| {
+                    row.state == ExportState::Paused && (row.written, row.failed) == (1, 0)
+                };
+                bench.row(is_paused).await;
+                bench.send(ExportCommand::GoOn(export));
+                let done = bench.ended().await;
+                let found = (done.state, done.written, done.failed);
+                assert_eq!(found, (ExportState::Done, 7, 0), "{kind:?}");
+                continue;
+            }
+            bench.send(ExportCommand::Stop(export));
+            let stopped = bench.ended().await;
+            let found = (stopped.state, stopped.written, stopped.failed);
+            assert_eq!(found, (ExportState::Stopped, 1, 5), "{kind:?}");
+            bench.send(ExportCommand::ShowResult(export));
+            bench.send(ExportCommand::Losses { export, after: 0 });
+            let losses = loop {
+                if let ExportEvent::Losses { rows, is_all, .. } = bench.event().await {
+                    assert!(is_all);
+                    break rows;
+                }
+            };
+            let found: Vec<_> = losses
+                .iter()
+                .map(|row| (row.subject.as_deref().unwrap(), row.why))
+                .collect();
+            let named = ["i1", "i2", "i3", "i4", "i5"];
+            assert_eq!(found, named.map(|id| (id, ExportLoss::Refused)), "{kind:?}");
+        }
     }
 }
 

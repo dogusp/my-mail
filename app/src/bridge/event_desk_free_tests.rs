@@ -1,10 +1,10 @@
 //! "When everybody can", the places and whom to invite. Now is Thursday 17 December 2026, 10:00; the meeting is on Wednesday the 16th, 11:00 to
 //! 12:00 in Berlin, which is 10:00 to 11:00 on the wall here.
 
-use my_mail_core::Event;
-use my_mail_core::Recipient;
-use my_mail_core::calendar::{CalendarEvent, PlaceName, WorkHours};
-use my_mail_core::writing::WritingEvent;
+use my_mail_core::calendar::{CalendarEvent, FormEnd, PlaceName, WorkHours};
+use my_mail_core::contacts::{ContactGroupId, SuggestedDirectory};
+use my_mail_core::writing::{Candidate, RecipientGroup, SuggestedGroup, Suggestion, WritingEvent};
+use my_mail_core::{Command, Recipient, SignInAttempt, SignInState};
 
 use super::super::super::calendar_rows::tests::{day, timed, wall};
 use super::super::super::event_form_text::tests::{at, guest};
@@ -689,20 +689,34 @@ fn a_room_is_said_to_be_free_when_it_is() {
 
 fn found(run: &mut Run, request: u64, name: &str, address: &str) {
     let person = Recipient::new(name, address.parse().expect("an address"));
-    let people = vec![Suggestion {
+    let one = Candidate::Person(Suggestion {
         person,
         name_marks: vec![(0, 3)],
         address_marks: Vec::new(),
-    }];
-    assert!(run.desk.apply(&Event::Writing(WritingEvent::PeopleFound {
-        request,
-        people
-    })));
+    });
+    whom(run, request, vec![one], Vec::new());
+}
+
+fn whom(
+    run: &mut Run,
+    request: u64,
+    candidates: Vec<Candidate>,
+    directories: Vec<SuggestedDirectory>,
+) {
+    let whom = Whom {
+        candidates,
+        directories,
+    };
+    assert!(
+        run.desk
+            .apply(&Event::Writing(WritingEvent::PeopleFound { request, whom }))
+    );
 }
 
 fn names(run: &Run, form: FormId) -> Vec<String> {
     let people = run.desk.people_found(form);
-    people.iter().map(|one| one.person.to_string()).collect()
+    let line = |one: Line| format!("{} <{}>", one.name, one.address);
+    people.into_iter().map(line).collect()
 }
 
 #[test]
@@ -760,6 +774,123 @@ fn people_are_found_for_what_is_typed() {
     run.desk.find_people(form, Row::People, " ");
     assert_eq!(run.effects(), [], "nothing is typed");
     assert_eq!(names(&run, form), [] as [String; 0]);
+}
+
+#[test]
+fn a_group_is_invited_as_its_people() {
+    let (mut run, form) = Run::open();
+    run.desk.find_people(form, Row::People, "pl");
+    let person = |address: &str| Recipient::new("", address.parse().expect("an address"));
+    let group = RecipientGroup::new(
+        ContactGroupId::from_raw(4).expect("a number"),
+        "Platform team",
+        vec![person("ann@example.com"), person("ben@example.com")],
+        Vec::new(),
+    );
+    let team = Candidate::Group(SuggestedGroup {
+        group,
+        account: run.account(),
+        name_marks: Vec::new(),
+    });
+    whom(&mut run, 1, vec![team], Vec::new());
+    run.effects();
+    run.desk.invite(form, 0);
+    let values = run.values();
+    let [FormValue::People(people)] = values.as_slice() else {
+        panic!("{values:?}");
+    };
+    let invited: Vec<&str> = people.iter().map(|one| one.address.as_str()).collect();
+    assert_eq!(invited, ["ann@example.com", "ben@example.com"]);
+    assert!(!run.desk.is_inviting(form));
+}
+
+#[test]
+fn a_group_moves_nobody_who_is_invited() {
+    let (mut run, form) = Run::open();
+    run.desk.add(form, Row::People, "Ann@example.com");
+    run.desk.add(form, Row::Optional, "ben@example.com");
+    let person = |address: &str| Recipient::new("", address.parse().expect("an address"));
+    let team = |people: &[&str]| {
+        let people: Vec<Recipient> = people.iter().map(|one| person(one)).collect();
+        let id = ContactGroupId::from_raw(4).expect("a number");
+        RecipientGroup::new(id, "Platform team", people, Vec::new())
+    };
+    let shown = |run: &Run| -> Vec<(String, AttendeeKind)> {
+        let sheet = run.desk.sheets.get(&form).expect("a form");
+        let rows = [
+            (Row::People, AttendeeKind::Required),
+            (Row::Optional, AttendeeKind::Optional),
+        ];
+        rows.into_iter()
+            .flat_map(|(row, kind)| {
+                let people = sheet.rows[row as usize].recipients();
+                people.map(move |one| (one.address().as_str().to_lowercase(), kind))
+            })
+            .collect()
+    };
+    let ann = ("ann@example.com".to_owned(), AttendeeKind::Required);
+    let ben = ("ben@example.com".to_owned(), AttendeeKind::Optional);
+    let carl = ("carl@example.com".to_owned(), AttendeeKind::Optional);
+    let choose = |run: &mut Run, request, group| {
+        run.desk.find_people(form, Row::Optional, "pl");
+        let group = Candidate::Group(SuggestedGroup {
+            group,
+            account: run.account(),
+            name_marks: Vec::new(),
+        });
+        whom(run, request, vec![group], Vec::new());
+        run.desk.invite(form, 0);
+        assert!(!run.desk.is_inviting(form));
+    };
+    choose(
+        &mut run,
+        1,
+        team(&["ann@example.com", "ben@example.com", "carl@example.com"]),
+    );
+    assert_eq!(shown(&run), [ann.clone(), ben.clone(), carl.clone()]);
+    // Nobody of it is new.
+    run.effects();
+    choose(&mut run, 2, team(&["ann@example.com", "ben@example.com"]));
+    let effects = run.effects();
+    assert!(
+        !effects.iter().any(|one| matches!(one, Effect::Send(_))),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&run), [ann, ben, carl]);
+}
+
+#[test]
+fn a_directory_is_asked_for_a_guest_until_the_form_goes() {
+    let (mut run, form) = Run::open();
+    run.desk.find_people(form, Row::Optional, "pl");
+    let directory = SuggestedDirectory {
+        account: run.account(),
+        name: "Example Ltd".to_owned(),
+        needs_permission: true,
+    };
+    whom(&mut run, 1, Vec::new(), vec![directory]);
+    run.effects();
+    run.desk.invite(form, 0);
+    let effects = run.effects();
+    let [Effect::Allow(attempt, account)] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*account, run.account());
+    assert!(run.desk.is_inviting(form), "the list stays");
+    assert!(
+        !run.desk.apply(&Event::SignIn {
+            attempt: SignInAttempt::next(),
+            state: SignInState::Idle
+        }),
+        "somebody else's"
+    );
+    let ended = CalendarEvent::FormEnded {
+        form,
+        end: FormEnd::Discarded,
+    };
+    run.desk.apply(&Event::Calendar(ended));
+    let cancelled = Effect::Core(Command::CancelSignIn { attempt: *attempt });
+    assert!(run.effects().contains(&cancelled));
 }
 
 #[test]

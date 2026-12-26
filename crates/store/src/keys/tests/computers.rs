@@ -62,7 +62,7 @@ fn turn() -> impl Strategy<Value = Turn> {
             .prop_map(|(key, place, has_less)| What::Change(key, place, has_less)),
         1 => (0..KEYS).prop_map(What::Remove),
         1 => (0..KEYS).prop_map(What::Use),
-        1 => (0..KEYS, some(&[WhyWithdrawn::Unsafe, WhyWithdrawn::Retired]))
+        1 => (0..KEYS, some(&[WhyWithdrawn::Unsafe, WhyWithdrawn::Other, WhyWithdrawn::Retired]))
             .prop_map(|(key, why)| What::Withdraw(key, why)),
         1 => some(&[KeyWord::Nothing, KeyWord::Same, KeyWord::Other]).prop_map(What::Say),
         3 => Just(What::Start),

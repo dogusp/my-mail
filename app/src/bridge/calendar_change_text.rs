@@ -3,17 +3,20 @@
 //!
 //! Titles and names are what others wrote. They stand in quotes and in plain text.
 
+use std::fmt::Write as _;
+
 use my_mail_core::calendar::{
     After, Answer, Asks, Cannot, CutLosses, CutPart, Deed, EventField, EventWork, FormProblem,
     ItemCall, LinkLoss, LostAnswer, LostChange, Marked, MeetingService, MoveLosses, MoveMails,
-    NotNow, OccurrenceKey, RepeatDay, RepeatEnd, RepeatOn, RepeatRule, Repeats, Stands,
-    WaitingChange, WhichWeek, WholeLosses, WhyNot,
+    MovePlace, Moving, NotNow, OccurrenceKey, RepeatDay, RepeatEnd, RepeatOn, RepeatRule, Repeats,
+    Stands, WaitingChange, WhichWeek, WholeLosses, WhyNot,
 };
 use my_mail_core::{AccountKind, Day, MonthDay, RepeatPattern};
 
 use super::actions_text::STORAGE;
 use super::agenda_text;
 use super::draft_protection_view::some;
+use super::mail_data::MailData;
 use super::message_text::letters;
 use super::reading_text::clean;
 use super::when::Calendar;
@@ -67,7 +70,15 @@ pub(crate) enum Doing {
         to: String,
         series: bool,
     },
+    /// A copy, and the calendar it is in.
+    Copy(String),
 }
+
+/// The button that makes a copy of an event that can only be read.
+pub(crate) const COPY: &str = "Copy to my calendar";
+
+/// The button that writes to those who are told of another time.
+pub(crate) const ADD_MESSAGE: &str = "Add a message";
 
 /// The words of the toast. `tells` people hear of it, in so many `seconds`; `None` when it went at once. `silent`: the user chose that nobody
 /// is told.
@@ -118,6 +129,8 @@ pub(crate) fn done(
             format!("Moved {series}{title} to {to}")
         }
         Doing::Move { .. } => format!("Moving {title}: {who} {are} told{soon}"),
+        // Nobody is in a copy, so nobody hears of it.
+        Doing::Copy(to) => format!("Copied {title} to {to}"),
     }
 }
 
@@ -146,7 +159,11 @@ pub(crate) fn not_as_wished(after: &After) -> String {
             "Your contact is saved, but the server keeps something about it in another way."
                 .to_owned()
         }
-        ItemCall::Event(_) | ItemCall::Move(_) => format!(
+        ItemCall::Move(_) => format!(
+            "{} was moved, but something is different there. Look it over.",
+            quoted(&after.title)
+        ),
+        ItemCall::Event(_) => format!(
             "{} is saved, but the server keeps something about it in another way.",
             quoted(&after.title)
         ),
@@ -390,7 +407,7 @@ pub(crate) fn too_late(doing: &Doing, title: &str) -> String {
     let is_so = match doing {
         Doing::Delete => format!("{title} is cancelled"),
         Doing::Answer(..) | Doing::Propose(_) => format!("your answer to {title} is sent"),
-        Doing::Make(_) | Doing::Time(_) | Doing::Change | Doing::Move { .. } => {
+        Doing::Make(_) | Doing::Time(_) | Doing::Change | Doing::Move { .. } | Doing::Copy(_) => {
             format!("{title} is saved")
         }
     };
@@ -513,6 +530,7 @@ pub(crate) fn why_not(why: WhyNot, provider: &str) -> String {
         WhyNot::NotSupported => " This calendar can't keep that.",
         WhyNot::Unsettled => " Others keep changing it.",
         WhyNot::NotSeen => " my-mail couldn't check it, so it may be there all the same.",
+        WhyNot::BothStay => " It is in both calendars.",
         WhyNot::NotInvited => " You aren't invited by name.",
         WhyNot::Refused => " The server refused it.",
         WhyNot::ProposalPassed => " The time you proposed is over by now.",
@@ -536,7 +554,7 @@ pub(crate) fn not_cancelled(title: &str) -> String {
     )
 }
 
-/// The server gave no answer to a deletion.
+/// The server gave no answer to a deletion, or none about what came of it.
 pub(crate) fn unsure_cancelled(title: &str) -> String {
     format!("Nobody can say whether {} was cancelled.", quoted(title))
 }
@@ -574,7 +592,222 @@ pub(crate) const fn and_tell_them(deed: Deed) -> &'static str {
     match deed {
         Deed::Delete | Deed::DeleteLater => "Cancel and tell them",
         Deed::Answer => "Send my answer",
+        Deed::Move => "Move and tell them",
         _ => "Save and tell them",
+    }
+}
+
+// ----- A move that isn't done -----
+
+/// What the sentences about a move name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Route {
+    /// "Work · Calendar"; empty when it is not there any more, as the two after it.
+    pub(crate) from: String,
+    pub(crate) to: String,
+    /// "Personal", the account it goes to.
+    pub(crate) there: String,
+    /// Who refused it, as far as that can only be one.
+    pub(crate) server: &'static str,
+}
+
+impl Route {
+    pub(crate) fn of(moved: &Moving, data: &MailData) -> Self {
+        let name = |place: &MovePlace| format!("{} · {}", data.name(place.account), place.name);
+        let keeper = |place: &MovePlace| Some(provider(data.account(place.account)?.kind));
+        let (from, to) = (moved.from.as_ref(), moved.to.as_ref());
+        let servers = (from.and_then(keeper), to.and_then(keeper));
+        Self {
+            from: from.map_or_else(String::new, name),
+            to: to.map_or_else(String::new, name),
+            there: to.map_or_else(String::new, |to| data.name(to.account).to_owned()),
+            server: match servers {
+                (Some(one), Some(other)) if one == other => one,
+                _ => "The server",
+            },
+        }
+    }
+
+    /// "It is still in Work · Calendar", without its end.
+    fn still(&self) -> String {
+        if self.from.is_empty() {
+            "It is still where it was".to_owned()
+        } else {
+            format!("It is still in {}", self.from)
+        }
+    }
+}
+
+/// Whether a move that stopped left the event where it was, for certain.
+pub(crate) const fn stayed(moved: &Moving) -> bool {
+    moved.begins_anew || !moved.has_begun
+}
+
+/// The toast of a move that goes on for a day.
+pub(crate) fn late(title: &str) -> String {
+    format!(
+        "{} may be in both calendars. my-mail couldn't finish moving it yet.",
+        quoted(title)
+    )
+}
+
+/// The toast of a move that stopped.
+pub(crate) fn not_moved(title: &str, stands: Stands, moved: &Moving, route: &Route) -> String {
+    let title = quoted(title);
+    match stands {
+        Stands::Asks(Asks::WouldComeBack) => match moved.come_back.len() {
+            0 => format!("{title} wasn't moved: called-off meetings would come back."),
+            1 => format!("{title} wasn't moved: 1 called-off meeting would come back."),
+            count => format!("{title} wasn't moved: {count} called-off meetings would come back."),
+        },
+        Stands::Asks(Asks::ChangedElsewhere) => {
+            format!("{title} was changed by somebody else, so it wasn't moved.")
+        }
+        Stands::Failed(WhyNot::BothStay) => format!(
+            "{title} is in both calendars: somebody changed the new one while it was being moved."
+        ),
+        _ if stayed(moved) => format!("Couldn't move {title}. {}.", route.still()),
+        _ => format!(
+            "{title} may be in both calendars. my-mail couldn't find out how far the move came."
+        ),
+    }
+}
+
+/// It is gone: nothing is left of the move either.
+pub(crate) fn nothing_to_move(title: &str) -> String {
+    format!(
+        "{} was deleted by somebody else. There was nothing to move.",
+        quoted(title)
+    )
+}
+
+/// While it is on its way, in the quick look and over the event.
+pub(crate) fn on_its_way(moved: &Moving) -> (&'static str, String) {
+    if moved.is_late {
+        return (
+            NOT_COMPLETELY,
+            "my-mail keeps trying. To end it yourself, delete the one you don't want in the provider's own app."
+                .to_owned(),
+        );
+    }
+    let both = if moved.has_begun {
+        " Other devices may show it in both calendars."
+    } else {
+        ""
+    };
+    (
+        "",
+        format!("Still being moved.{both} my-mail goes on by itself."),
+    )
+}
+
+const NOT_COMPLETELY: &str = "Not moved completely";
+
+/// The notice over an event whose move stopped: its title and its words.
+pub(crate) fn why_not_moved(
+    change: &WaitingChange,
+    moved: &Moving,
+    route: &Route,
+    calendar: &Calendar,
+) -> (&'static str, String) {
+    if change.stands == Stands::Failed(WhyNot::BothStay) {
+        return (
+            NOT_COMPLETELY,
+            "Somebody changed the new one while it was being moved, so my-mail deleted neither, and it is in both calendars. Delete the one you \
+             don't want, then try again, and my-mail goes on from there."
+                .to_owned(),
+        );
+    }
+    if !stayed(moved) {
+        return (
+            NOT_COMPLETELY,
+            "my-mail couldn't find out how far the move came, so it may be in both calendars. Try again, and my-mail goes on from there. To end \
+             it yourself, delete the one you don't want in the provider's own app."
+                .to_owned(),
+        );
+    }
+    let (title, it) = if moved.is_series {
+        ("This series wasn't moved", "The series is")
+    } else {
+        ("This event wasn't moved", "It is")
+    };
+    let is_changed = change.stands == Stands::Asks(Asks::ChangedElsewhere);
+    let from = match (route.from.is_empty(), is_changed) {
+        (true, _) => "still where it was".to_owned(),
+        (false, true) => format!("still in {}", route.from),
+        (false, false) => format!("still in {}, as it was", route.from),
+    };
+    let mut said = match change.stands {
+        Stands::Asks(Asks::WouldComeBack) => would_come_back(&moved.come_back, route, calendar),
+        Stands::Asks(Asks::ChangedElsewhere) => {
+            "Somebody else changed it while it was being moved.".to_owned()
+        }
+        Stands::Asks(asks) => why_stopped(asks, change.deed).trim().to_owned(),
+        Stands::Failed(why) => refused(why, route),
+        Stands::OnItsWay { .. } => String::new(),
+    };
+    said = format!("{said} {it} {from}.");
+    let is_ended = is_changed || matches!(change.stands, Stands::Failed(_));
+    // Within one account the account says nothing: it is still in it.
+    let is_within =
+        matches!((&moved.from, &moved.to), (Some(from), Some(to)) if from.account == to.account);
+    let there = if is_within { &route.to } else { &route.there };
+    if is_ended && moved.has_begun && !there.is_empty() {
+        let _ = write!(said, " Nothing of it is left in {there}.");
+    }
+    if change.guests > 0 && (change.told.invited || change.told.called_off) {
+        said.push(' ');
+        said.push_str(&may_have_mail(change.guests));
+    }
+    (title, said.trim().to_owned())
+}
+
+/// The guests may have been told of a move that came to nothing.
+pub(crate) fn may_have_mail(guests: usize) -> String {
+    let who = if guests == 1 {
+        "The other person".to_owned()
+    } else {
+        format!("The {}", people(guests))
+    };
+    format!(
+        "{who} may have got an invitation and its cancellation. This meeting still takes place."
+    )
+}
+
+/// "Tue 12 January and Tue 26 January were called off, and Personal · Calendar would bring them back."
+fn would_come_back(keys: &[OccurrenceKey], route: &Route, calendar: &Calendar) -> String {
+    let to = if route.to.is_empty() {
+        "the other calendar"
+    } else {
+        &route.to
+    };
+    let rest = keys.len().saturating_sub(FEW);
+    let mut days: Vec<String> = keys
+        .iter()
+        .take(FEW)
+        .map(|key| short_day(day_of(*key), calendar))
+        .collect();
+    if rest > 0 {
+        days.push(format!("{rest} more"));
+    }
+    match days.len() {
+        0 => format!("Some of its meetings were called off, and {to} would bring them back."),
+        1 => format!("{} was called off, and {to} would bring it back.", days[0]),
+        _ => format!(
+            "{} were called off, and {to} would bring them back.",
+            names(&days)
+        ),
+    }
+}
+
+fn refused(why: WhyNot, route: &Route) -> String {
+    match why {
+        WhyNot::Refused => format!("{} refused it.", route.server),
+        WhyNot::NoRoom if !route.there.is_empty() => {
+            format!("There is no room left in {}.", route.there)
+        }
+        WhyNot::CalendarGone => "That calendar isn't there any more.".to_owned(),
+        why => why_not(why, route.server).trim().to_owned(),
     }
 }
 
@@ -876,6 +1109,18 @@ fn common(losses: &CutLosses, at: At, microsoft: bool) -> Vec<Line> {
     lines
 }
 
+/// What is private is to go where nothing can be.
+pub(crate) fn not_private() -> Line {
+    Line {
+        icon: "warning",
+        warning: true,
+        title: "It isn't private there".to_owned(),
+        words: "That calendar has no private events. Whoever can see it sees what this is."
+            .to_owned(),
+        ..Line::default()
+    }
+}
+
 /// The lines of "Change this one and all later ones?".
 pub(crate) fn cut_lines(losses: &CutLosses, kind: AccountKind, calendar: &Calendar) -> Vec<Line> {
     let mut lines: Vec<Line> = changed(&losses.changed, true, calendar)
@@ -933,15 +1178,31 @@ pub(crate) fn whole_lines(losses: &WholeLosses, calendar: &Calendar) -> Vec<Line
     lines
 }
 
-/// The lines of a move that makes the event anew, with who gets which `mails`.
+/// The lines of a move that makes the event anew, with who gets which `mails`, or would get them if it weren't `is_silent`.
 pub(crate) fn move_lines(
     mails: MoveMails,
+    is_silent: bool,
     losses: &MoveLosses,
     kind: AccountKind,
     calendar: &Calendar,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
-    let (two, only) = (mails.two, mails.only_cancelled);
+    let (mut two, mut only) = (mails.two, mails.only_cancelled);
+    if is_silent && two + only > 0 {
+        let count = two + only;
+        let (are, whose, they) = if count == 1 {
+            ("isn't", "that person's calendar", "that person doesn't")
+        } else {
+            ("aren't", "their calendars", "they don't")
+        };
+        lines.push(Line {
+            icon: "people",
+            title: format!("{} {are} told", people(count)),
+            words: format!("The old meeting stays in {whose}, and {they} know of the new one."),
+            ..Line::default()
+        });
+        (two, only) = (0, 0);
+    }
     if two > 0 {
         let answers = &losses.event.answers;
         let by_person = has_words(answers);
@@ -984,14 +1245,7 @@ pub(crate) fn move_lines(
         provider(kind) == "Microsoft",
     ));
     if losses.fields.contains(&EventField::Privacy) {
-        lines.push(Line {
-            icon: "warning",
-            warning: true,
-            title: "It isn't private there".to_owned(),
-            words: "That calendar has no private events. Whoever can see it sees what this is."
-                .to_owned(),
-            ..Line::default()
-        });
+        lines.push(not_private());
     }
     let rows: Vec<(String, String)> = losses
         .fields

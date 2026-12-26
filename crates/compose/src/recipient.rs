@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::fmt;
 
 use my_mail_model::{
-    DisplayName, EmailAddress, Mailbox, ParseAddressError, address_key, is_default_ignorable,
+    ContactGroupId, DisplayName, EmailAddress, Mailbox, ParseAddressError, address_key,
+    is_default_ignorable,
 };
 
 use crate::address_list;
@@ -151,15 +152,108 @@ pub enum RecipientProblem {
     Domain,
 }
 
-/// What stands in a recipient field: someone the message can go to, or a text that is no address
+/// What stands in a recipient field: someone the message can go to, a group of contacts, or a text that is no address
 /// and has to be corrected first.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RecipientEntry {
     /// A recipient.
     Valid(Recipient),
+    /// A group of contacts. It stays one entry while the message is written, and is its people for whoever sends it.
+    Group(RecipientGroup),
     /// Not an address. It stays as it was typed, so it can be corrected; it is never sent to and
     /// never dropped without a word.
     Invalid(InvalidRecipient),
+}
+
+/// A group of contacts in a recipient field: whom the message goes to, and who was left out of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecipientGroup {
+    id: ContactGroupId,
+    name: DisplayName,
+    people: Vec<Recipient>,
+    left_out: Vec<Recipient>,
+}
+
+impl RecipientGroup {
+    /// The group `id` with these people. Of those in `left_out` nobody gets the message, whether they are among `people` or not.
+    /// Everybody is in it once.
+    #[must_use]
+    pub fn new(
+        id: ContactGroupId,
+        name: &str,
+        people: impl IntoIterator<Item = Recipient>,
+        left_out: impl IntoIterator<Item = Recipient>,
+    ) -> Self {
+        let mut seen = HashSet::new();
+        let mut once = |all: &mut dyn Iterator<Item = Recipient>| -> Vec<Recipient> {
+            all.filter(|one| seen.insert(one.key())).collect()
+        };
+        let left_out = once(&mut left_out.into_iter());
+        let people = once(&mut people.into_iter());
+        Self {
+            id,
+            name: DisplayName::new(name),
+            people,
+            left_out,
+        }
+    }
+
+    /// Which group.
+    #[must_use]
+    pub const fn id(&self) -> ContactGroupId {
+        self.id
+    }
+
+    /// Its name.
+    #[must_use]
+    pub const fn name(&self) -> &DisplayName {
+        &self.name
+    }
+
+    /// Those the message goes to.
+    #[must_use]
+    pub fn people(&self) -> &[Recipient] {
+        &self.people
+    }
+
+    /// Those who are in the group and don't get it.
+    #[must_use]
+    pub fn left_out(&self) -> &[Recipient] {
+        &self.left_out
+    }
+
+    /// The same group with the people it has now. Whoever was left out stays so, also while they are not in it: a group that is just
+    /// being read again must not bring them back. One that has nobody any more stays as it was, for it may be gone.
+    #[must_use]
+    pub fn renewed(&self, name: &str, people: Vec<Recipient>) -> Self {
+        let renewed = Self::new(self.id, name, people, self.left_out.iter().cloned());
+        if renewed.people.is_empty() {
+            self.clone()
+        } else {
+            renewed
+        }
+    }
+
+    /// Only these get it, and the others are left out.
+    #[must_use]
+    pub fn without(&self, left_out: &[EmailAddress]) -> Self {
+        let keys: HashSet<AddressKey> = left_out.iter().map(AddressKey::of).collect();
+        let all = self.people.iter().chain(&self.left_out).cloned();
+        let (out, people): (Vec<_>, Vec<_>) = all.partition(|one| keys.contains(&one.key()));
+        Self::new(self.id, self.name.as_str(), people, out)
+    }
+}
+
+impl fmt::Debug for RecipientGroup {
+    /// How many: neither the name nor anybody in it.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RecipientGroup")
+            .field("id", &self.id)
+            .field("people", &self.people.len())
+            .field("left_out", &self.left_out.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A text that is no address.
@@ -217,7 +311,17 @@ impl RecipientEntry {
     pub const fn recipient(&self) -> Option<&Recipient> {
         match self {
             Self::Valid(recipient) => Some(recipient),
-            Self::Invalid(_) => None,
+            Self::Group(_) | Self::Invalid(_) => None,
+        }
+    }
+
+    /// Everybody the message goes to by it: one, those of a group, or nobody.
+    #[must_use]
+    pub fn people(&self) -> &[Recipient] {
+        match self {
+            Self::Valid(recipient) => std::slice::from_ref(recipient),
+            Self::Group(group) => group.people(),
+            Self::Invalid(_) => &[],
         }
     }
 
@@ -226,6 +330,7 @@ impl RecipientEntry {
     pub fn label(&self) -> &str {
         match self {
             Self::Valid(recipient) => recipient.label(),
+            Self::Group(group) => group.name.as_str(),
             Self::Invalid(invalid) => invalid.text(),
         }
     }
@@ -234,6 +339,12 @@ impl RecipientEntry {
 impl From<Recipient> for RecipientEntry {
     fn from(recipient: Recipient) -> Self {
         Self::Valid(recipient)
+    }
+}
+
+impl From<RecipientGroup> for RecipientEntry {
+    fn from(group: RecipientGroup) -> Self {
+        Self::Group(group)
     }
 }
 
@@ -252,10 +363,17 @@ impl From<&Mailbox> for RecipientEntry {
 }
 
 impl fmt::Display for RecipientEntry {
-    /// The text for editing the entry.
+    /// The text for editing the entry; of a group, its people.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Valid(recipient) => recipient.fmt(formatter),
+            Self::Group(group) => {
+                for (at, one) in group.people.iter().enumerate() {
+                    let gap = if at == 0 { "" } else { ", " };
+                    write!(formatter, "{gap}{one}")?;
+                }
+                Ok(())
+            }
             Self::Invalid(invalid) => formatter.write_str(invalid.text()),
         }
     }
@@ -266,6 +384,7 @@ impl fmt::Debug for RecipientEntry {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Valid(_) => formatter.write_str("Valid(<redacted>)"),
+            Self::Group(group) => group.fmt(formatter),
             Self::Invalid(invalid) => invalid.fmt(formatter),
         }
     }
@@ -311,16 +430,57 @@ impl RecipientList {
         &self.entries
     }
 
-    /// Those the message can go to.
+    /// Those the message can go to, the people of its groups among them. Somebody in two groups is there twice.
     pub fn recipients(&self) -> impl Iterator<Item = &Recipient> {
-        self.entries.iter().filter_map(RecipientEntry::recipient)
+        self.entries.iter().flat_map(RecipientEntry::people)
+    }
+
+    /// The groups in it, each with its place.
+    pub fn groups(&self) -> impl Iterator<Item = (usize, &RecipientGroup)> {
+        let entries = self.entries.iter().enumerate();
+        entries.filter_map(|(at, entry)| match entry {
+            RecipientEntry::Group(group) => Some((at, group)),
+            RecipientEntry::Valid(_) | RecipientEntry::Invalid(_) => None,
+        })
+    }
+
+    /// The first person to whom a server without international addresses (RFC 6531) can't send, with the place of the entry: a chip, or a
+    /// group they are in.
+    #[must_use]
+    pub fn international(&self) -> Option<(usize, &Recipient)> {
+        let mut entries = self.entries.iter().enumerate();
+        entries.find_map(|(at, entry)| {
+            let mut people = entry.people().iter();
+            let one = people.find(|one| one.address().letter_outside_ascii().is_some())?;
+            Some((at, one))
+        })
+    }
+
+    /// Puts what is known of a group now in its place, where it stands. Whether anything was different.
+    pub fn renew(&mut self, group: &RecipientGroup) -> bool {
+        let old = self.entries.iter_mut().find_map(|entry| match entry {
+            RecipientEntry::Group(old) if old.id == group.id => Some(old),
+            _ => None,
+        });
+        let Some(old) = old.filter(|old| *old != group) else {
+            return false;
+        };
+        *old = group.clone();
+        true
+    }
+
+    /// Leaves only these out of the group `id`. Whether anything changed: nothing does when nobody would be left.
+    pub fn leave_out(&mut self, id: ContactGroupId, left_out: &[EmailAddress]) -> bool {
+        let group = self.groups().find(|(_, group)| group.id == id);
+        let left = group.map(|(_, group)| group.without(left_out));
+        left.is_some_and(|left| !left.people.is_empty() && self.renew(&left))
     }
 
     /// Those that are no address.
     pub fn invalid(&self) -> impl Iterator<Item = &InvalidRecipient> {
         self.entries.iter().filter_map(|entry| match entry {
             RecipientEntry::Invalid(invalid) => Some(invalid),
-            RecipientEntry::Valid(_) => None,
+            RecipientEntry::Valid(_) | RecipientEntry::Group(_) => None,
         })
     }
 
@@ -416,11 +576,20 @@ impl FromIterator<RecipientEntry> for RecipientList {
     }
 }
 
-/// An address by its key, or the text of an entry that is none.
-fn entry_key(entry: &RecipientEntry) -> Result<AddressKey, String> {
+/// What tells two entries apart.
+#[derive(PartialEq, Eq, Hash)]
+enum EntryKey {
+    Address(AddressKey),
+    Group(ContactGroupId),
+    /// Of an entry that is no address.
+    Text(String),
+}
+
+fn entry_key(entry: &RecipientEntry) -> EntryKey {
     match entry {
-        RecipientEntry::Valid(recipient) => Ok(recipient.key()),
-        RecipientEntry::Invalid(invalid) => Err(invalid.text().to_owned()),
+        RecipientEntry::Valid(recipient) => EntryKey::Address(recipient.key()),
+        RecipientEntry::Group(group) => EntryKey::Group(group.id),
+        RecipientEntry::Invalid(invalid) => EntryKey::Text(invalid.text().to_owned()),
     }
 }
 
@@ -527,6 +696,88 @@ mod tests {
         assert!(to.contains(&recipient("", "x@EXAMPLE.com").key()));
     }
 
+    fn group(id: i64, people: &[&str], left_out: &[&str]) -> RecipientGroup {
+        let list = |all: &[&str]| -> Vec<Recipient> {
+            all.iter()
+                .map(|name| recipient(name, &format!("{name}@example.com")))
+                .collect()
+        };
+        let id = ContactGroupId::from_raw(id).unwrap();
+        RecipientGroup::new(id, "Platform team", list(people), list(left_out))
+    }
+
+    fn names(people: &[Recipient]) -> Vec<&str> {
+        people.iter().map(Recipient::label).collect()
+    }
+
+    #[test]
+    fn a_group_is_one_entry_and_all_of_its_people() {
+        let mut to = list("ann@example.com");
+        assert!(to.push(group(1, &["Ann", "Ben", "Cem"], &["Cem"])));
+        assert!(!to.push(group(1, &["Dora"], &[])), "it is there already");
+        assert!(to.push(group(2, &["Ben"], &[])));
+        assert_eq!(
+            labels(&to),
+            ["ann@example.com", "Platform team", "Platform team"]
+        );
+        // Ann is written to herself too, and Ben is in both: whoever sends it counts them once.
+        assert_eq!(to.recipients().count(), 4);
+        assert_eq!(to.not_in(&mut HashSet::new()).len(), 2);
+        assert_eq!(to.invalid().count(), 0);
+        assert!(to.contains(&recipient("", "ben@example.com").key()));
+        assert!(!to.contains(&recipient("", "cem@example.com").key()));
+        assert_eq!(
+            to.entries()[1].to_string(),
+            "Ann <Ann@example.com>, Ben <Ben@example.com>"
+        );
+        assert!(to.entries()[1].recipient().is_none());
+        assert_eq!(to.groups().map(|(at, _)| at).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn whoever_was_left_out_of_a_group_stays_out() {
+        let team = group(1, &["Ann", "Ben", "Ann"], &["Ben"]);
+        assert_eq!(names(team.people()), ["Ann"]);
+        let new = |all: &[&str]| group(1, all, &[]).people().to_vec();
+        // Cem joined, and Ben isn't read at the moment.
+        let now = team.renewed("Platform", new(&["Ann", "Cem"]));
+        assert_eq!(now.name().as_str(), "Platform");
+        assert_eq!(names(now.people()), ["Ann", "Cem"]);
+        let now = now.renewed("Platform", new(&["Ann", "Ben", "Cem"]));
+        assert_eq!(names(now.people()), ["Ann", "Cem"]);
+        assert_eq!(names(now.left_out()), ["Ben"]);
+        // Nobody is in it: it goes to those who were.
+        assert_eq!(now.renewed("Platform", Vec::new()), now);
+        assert_eq!(now.renewed("Platform", new(&["Ben"])), now);
+        let all = now.without(&[]);
+        assert_eq!(names(all.people()), ["Ann", "Cem", "Ben"]);
+        let one = all.without(&["ANN@example.com".parse().unwrap()]);
+        assert_eq!(
+            (names(one.people()), names(one.left_out())),
+            (vec!["Cem", "Ben"], vec!["Ann"])
+        );
+    }
+
+    #[test]
+    fn a_group_is_renewed_where_it_stands() {
+        let mut to = list("x@example.com");
+        to.push(group(1, &["Ann"], &[]));
+        assert!(!to.renew(&group(1, &["Ann"], &[])), "nothing is new");
+        assert!(!to.renew(&group(2, &["Ann"], &[])), "it isn't there");
+        assert!(to.renew(&group(1, &["Ann", "Ben"], &[])));
+        assert_eq!(to.recipients().count(), 3);
+        assert_eq!(labels(&to), ["x@example.com", "Platform team"]);
+        let of = |name: &str| format!("{name}@example.com").parse().unwrap();
+        let id = |id| ContactGroupId::from_raw(id).unwrap();
+        assert!(to.leave_out(id(1), &[of("ben")]));
+        assert!(!to.leave_out(id(1), &[of("ben")]), "he is already");
+        assert!(!to.leave_out(id(2), &[of("ann")]));
+        assert!(!to.leave_out(id(1), &[of("ann"), of("ben")]));
+        assert_eq!(to.recipients().count(), 2);
+        assert!(to.leave_out(id(1), &[]));
+        assert_eq!(to.recipients().count(), 3);
+    }
+
     #[test]
     fn entries_are_edited_in_their_place() {
         let mut to = list("a@example.com, mara@, c@example.com");
@@ -567,9 +818,26 @@ mod tests {
     fn debug_output_names_nobody() {
         let mut to = list("Mara <mara@example.com>, wrong-one");
         to.push(recipient("Mara", "m@example.com"));
+        to.push(group(1, &["Mara"], &["Mara2"]));
         let shown = format!("{to:?} {:?}", recipient("Mara", "mara@example.com").key())
             + &format!("{:?}", recipient("Mara", "mara@example.com"));
         assert!(!shown.to_lowercase().contains("mara"), "{shown}");
         assert!(!shown.contains("wrong-one"), "{shown}");
+        assert!(!shown.contains("Platform"), "{shown}");
+    }
+
+    #[test]
+    fn an_international_address_is_found_in_a_group_too() {
+        let mut list = RecipientList::new();
+        list.add_text("ann@example.com, nobody, ben@bücher.example");
+        assert!(list.international().is_none());
+        let jörg = Recipient::new("", "jörg@example.net".parse().unwrap());
+        let id = ContactGroupId::from_raw(3).unwrap();
+        let people = vec![
+            Recipient::new("", "cem@example.com".parse().unwrap()),
+            jörg.clone(),
+        ];
+        list.push(RecipientGroup::new(id, "Team", people, Vec::new()));
+        assert_eq!(list.international(), Some((3, &jörg)));
     }
 }

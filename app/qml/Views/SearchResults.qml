@@ -76,6 +76,24 @@ FocusScope {
         color: Theme.pane
     }
 
+    // The last result was deleted, or the server is asked: the keyboard goes to what is there now.
+    KeyboardKeeper {
+        id: keeper
+
+        place: pane
+        nearby: false
+        onLeft: (reason) => {
+            if (!pane.visible)
+                return
+            pane.focusResults(reason)
+            parked = listControl.visible ? null : pane.Window.activeFocusItem
+        }
+
+        // Where the keyboard waits while there is no result, until the user takes it elsewhere.
+        property Item parked: null
+        onFocusedChanged: if (focused !== parked) parked = null
+    }
+
     Item {
         id: titleRow
 
@@ -201,6 +219,11 @@ FocusScope {
         anchors.topMargin: Theme.space10
         anchors.bottom: parent.bottom
         visible: pane.search.state === "rows"
+        // They are back, as after Undo: so is the keyboard.
+        onVisibleChanged: {
+            if (visible && keeper.parked?.activeFocus)
+                listControl.forceActiveFocus(Qt.TabFocusReason)
+        }
         focusPolicy: Qt.StrongFocus
         focus: true
         padding: 0

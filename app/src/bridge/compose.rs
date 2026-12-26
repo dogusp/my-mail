@@ -6,9 +6,14 @@ use core::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
+use my_mail_core::contacts::ContactsEvent;
 use my_mail_core::writing::{ComposeId, WritingCommand};
-use my_mail_core::{AppEvent, Command, Event};
+use my_mail_core::{
+    AccountId, AppEvent, Command, Event, Permission, PermissionCommand, SignInAttempt,
+};
 
+use super::contacts_doing::{Does, carry_out};
+use super::desktop::parent_window;
 use super::hub;
 use super::row_steps::{qt_index, replay, role_names, steps};
 use super::sign_in::send;
@@ -172,10 +177,22 @@ pub(crate) fn run<R>(call: impl FnOnce(&mut Desk) -> R) -> R {
             Effect::Raise(id) => hub::compose(move |compose| compose.raise_requested(name(id))),
             Effect::Tell(told) => hub::tell_writing(told),
             Effect::SendingOver(draft) => hub::sending_over(draft),
+            Effect::Allow(attempt, account) => ask_directory(attempt, account),
+            Effect::Group(group) => carry_out(Does::Group(group)),
             Effect::Left => hub::compose(qobject::Compose::left),
         }
     }
     result
+}
+
+/// Asks in the browser whether the directory of this account's organisation may be searched.
+pub(crate) fn ask_directory(attempt: SignInAttempt, account: AccountId) {
+    send(Command::Permission(PermissionCommand::Allow {
+        attempt,
+        account,
+        permission: Permission::Directory,
+        window: parent_window(),
+    }));
 }
 
 impl cxx_qt::Initialize for qobject::Compose {
@@ -193,6 +210,10 @@ impl cxx_qt::Initialize for qobject::Compose {
                     | Event::Writing(_)
                     | Event::FileChosen { .. }
                     | Event::App(AppEvent::LinkFailed)
+                    // Whether an organisation's directory may be searched, and whom it has.
+                    | Event::Permissions(_)
+                    | Event::SignIn { .. }
+                    | Event::Contacts(ContactsEvent::Directory { .. })
             ) {
                 return Delivery::Delivered;
             }

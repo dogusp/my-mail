@@ -281,6 +281,19 @@ TestCase {
         compare(host.question.calls, ["openDay 1 0"])
     }
 
+    // "Show all" goes when it is pressed: the first day of the rest has the keyboard.
+    function test_all_days_by_keyboard() {
+        const host = make("losses")
+        const dialog = host.ask.dialog
+        const line = part(dialog, "questionLine0")
+        line.loss = Object.assign({}, line.loss, { opens: true })
+        const more = part(line, "lossMore")
+        more.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => findChild(line, "lossDayLink3")?.activeFocus ?? false)
+        verify(!more.visible)
+    }
+
     function test_the_button_of_a_line() {
         const host = make("since")
         const button = part(part(host.ask.dialog, "questionLine1"), "lossAct")
@@ -312,6 +325,10 @@ TestCase {
         verify(!part(cards, "card-nobody").Accessible.checked)
         verify(!part(dialog, "questionAct").enabled)
         compare(part(dialog, "questionAct").Accessible.description, "Choose one first")
+        const why = part(dialog, "questionWhyNot")
+        verify(why.visible && why.opacity === 1, "it stands there, for everybody")
+        compare(why.text, "Choose one first")
+        const height = dialog.height
         // The keys go without choosing.
         keyClick(Qt.Key_Down)
         compare(host.question.calls, [])
@@ -319,6 +336,9 @@ TestCase {
         compare(host.question.calls, [])
         keyClick(Qt.Key_Space)
         compare(host.question.card, "nobody")
+        compare(why.opacity, 0)
+        verify(why.Accessible.ignored)
+        compare(dialog.height, height, "nothing moves under the pointer")
         verify(part(cards, "card-nobody").Accessible.checked)
         mouseClick(part(cards, "card-mail"))
         compare(host.question.card, "mail")
@@ -327,6 +347,17 @@ TestCase {
         mouseClick(part(dialog, "questionAct"))
         tryCompare(dialog, "visible", false)
         compare(host.question.calls, ["setCard nobody", "setCard mail", "setRemembered true", "act "])
+    }
+
+    // What one question said of its button is nothing the next one says.
+    function test_a_reason_goes_with_its_question() {
+        const host = make("who")
+        const why = part(host.ask.dialog, "questionWhyNot")
+        compare(why.said, "Choose one first")
+        host.question.show("losses")
+        tryCompare(why, "said", "")
+        host.question.show("who")
+        tryCompare(why, "said", "Choose one first")
     }
 
     function test_the_main_key_acts_on_any_button() {

@@ -17,7 +17,9 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 use my_mail_compose::MailLink;
 use my_mail_graph::{EventId, GraphClient, TimeSpan};
-use my_mail_model::{AccountId, ClaimedAddress, DraftId, MessageId, ServerId, Timestamp};
+use my_mail_model::{
+    AccountId, ClaimedAddress, DraftId, MessageId, MessageProtection, ServerId, Timestamp,
+};
 use my_mail_provider::Client;
 use my_mail_sanitize::{ChosenLink, Link, RemoteContent};
 use my_mail_store::{
@@ -53,7 +55,9 @@ use crate::event::EventSink;
 use crate::export::names;
 use crate::mail::clients::Clients;
 use crate::mail::{self, Mailbox};
-use crate::protection::{self, Again, FrameState, Opened, Opens, ProtectionView, Trying};
+use crate::protection::{
+    self, Again, FrameState, Opened, Opens, ProtectionView, SubjectInside, Trying,
+};
 use crate::writing::{self, OrderState};
 use crate::{Event, MarkRead, Settings, StoreError};
 
@@ -91,6 +95,9 @@ pub(super) struct Entry {
     seen: bool,
     /// What was told of its signatures and its encryption.
     protection: ProtectionView,
+    /// What it is about, as it says inside, where that counts. It holds whatever is read of the message later, also when it couldn't be
+    /// kept.
+    subject: Option<SubjectInside>,
     /// The key the user chose for it.
     trying: Option<Trying>,
     /// The encrypted texts in it that the user wants to see.
@@ -111,6 +118,7 @@ impl Entry {
             shown_at: None,
             seen: false,
             protection: ProtectionView::default(),
+            subject: None,
             trying: None,
             wanted: Vec::new(),
         }
@@ -119,6 +127,25 @@ impl Entry {
     fn stop(&mut self) {
         if let Some(reading) = self.reading.take() {
             reading.abort();
+        }
+    }
+
+    /// It is about what stands inside. Whether that is news.
+    fn learns(&mut self, inside: SubjectInside) -> bool {
+        if self.subject.as_ref() == Some(&inside) {
+            return false;
+        }
+        self.subject = Some(inside);
+        self.has_its_subject();
+        true
+    }
+
+    /// The subject inside in place of the one outside, where it counts.
+    fn has_its_subject(&mut self) {
+        if let Some(inside) = &self.subject {
+            let message = &mut self.read.message;
+            message.subject = inside.subject.clone();
+            message.hides_subject |= inside.is_hidden;
         }
     }
 
@@ -981,6 +1008,7 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                     entry.known = None;
                 }
                 entry.read = read;
+                entry.has_its_subject();
                 entry
             } else {
                 let open = !read.message.read;
@@ -1116,20 +1144,10 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
             return;
         };
         match told {
-            Told::Protection(protection) => {
-                if entry.protection != protection {
-                    entry.protection = protection.clone();
-                    self.emit(ReadingEvent::Protection {
-                        pane,
-                        message,
-                        protection: Box::new(protection),
-                    });
-                }
-            }
+            Told::Protection(protection) => self.is_protected(pane, message, protection),
             Told::Reopen => self.start_reading(pane, message, false),
             Told::Subject(subject) => {
-                entry.read.message.subject = subject;
-                entry.read.message.hides_subject = true;
+                entry.learns(subject);
                 self.tell_shown(pane);
             }
             Told::Body(body) => {
@@ -1191,6 +1209,60 @@ impl<M: Mailbox, D: Desktop> Hub<M, D> {
                 self.fetch_ahead();
             }
         }
+    }
+
+    /// What is said of a message now. A signature that became good, as when its key was compared, covers the subject inside: that is shown
+    /// before the signature is called good, and the lists get it.
+    fn is_protected(&mut self, pane: PaneId, message: MessageId, protection: ProtectionView) {
+        let Some(entry) = self.entry(pane, message) else {
+            return;
+        };
+        let account = entry.read.message.account;
+        let opened = entry.known.as_ref().and_then(|known| known.opened.clone());
+        let inside = opened.as_ref().and_then(|opened| {
+            let inside = opened.subject_beside(&protection)?.clone();
+            Some((inside, opened.is_encrypted()))
+        });
+        let is_new = entry.protection != protection;
+        if is_new {
+            entry.protection = protection.clone();
+        }
+        if let Some((inside, is_encrypted)) = inside
+            && entry.learns(inside.clone())
+        {
+            self.tell_shown(pane);
+            self.keep_subject((message, account), inside, is_encrypted);
+        }
+        if is_new {
+            self.emit(ReadingEvent::Protection {
+                pane,
+                message,
+                protection: Box::new(protection),
+            });
+        }
+    }
+
+    /// Keeps what an open message is about, as it says inside: a file for as long as it is open, any other in the store.
+    fn keep_subject(
+        &mut self,
+        (message, account): (MessageId, AccountId),
+        inside: SubjectInside,
+        is_encrypted: bool,
+    ) {
+        if let Some(mail) = self.from_files.get(message) {
+            mail.is_about(inside);
+            return;
+        }
+        let protection = if is_encrypted {
+            MessageProtection::Encrypted
+        } else {
+            MessageProtection::Signed
+        };
+        let note = load::noted(protection, Some(inside), None);
+        let (store, lists) = (self.store.clone(), self.lists.clone());
+        self.tasks.spawn(async move {
+            load::keep_note(&store, lists.as_ref(), (message, account), note).await;
+        });
     }
 
     /// What a failure means beyond the message it is about.

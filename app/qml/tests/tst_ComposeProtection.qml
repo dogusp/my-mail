@@ -28,6 +28,7 @@ TestCase {
             cc: Core.Recipients { field: "cc" }
             bcc: Core.Recipients { field: "bcc" }
             suggestions: Core.Suggestions {}
+            chipPeople: Core.ChipPeople {}
             files: Core.DraftFiles {}
             protection: Core.DraftProtection { can: true }
         }
@@ -105,6 +106,25 @@ TestCase {
         view.parts.protection.mode = "signed"
         compare(button.text, "Sign only")
         verify(button.on)
+    }
+
+    // "Sign every message": the switch is for encrypting, and going back from that is not going unsigned.
+    function test_the_switch_of_somebody_who_signs_everything() {
+        const view = make()
+        const model = view.parts.protection
+        const button = part(view, "encryptButton")
+        model.signs = true
+        model.mode = "signed"
+        compare(button.text, "Encrypt")
+        verify(!button.on && !button.Accessible.checked)
+        verify(part(part(view, "encryptMenu"), "signOnly").marked, "the menu says how it goes")
+        mouseClick(button)
+        verify(button.on)
+        mouseClick(button)
+        verify(!button.on)
+        part(part(view, "encryptMenu"), "encryptNeither").triggered()
+        mouseClick(button)
+        compare(model.calls, ["setMode encrypted", "setMode signed", "setMode none", "setMode encrypted"])
     }
 
     function test_the_menu_with_the_keyboard() {

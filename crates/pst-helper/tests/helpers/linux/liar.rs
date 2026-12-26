@@ -85,6 +85,14 @@ impl Liar {
             },
             11 => return Ok(()),
             12 => return output.answer(&Answer::Ready),
+            // Two megabytes, whatever may come out in all.
+            17 => {
+                let piece = vec![b'x'; 65536];
+                for _ in 0..32 {
+                    output.write_all(&piece)?;
+                }
+                return output.answer(&written(false, 15 + 32 * 65536));
+            }
             13 => return output.answer(&Answer::NotWritten(NotWritten::TooLarge)),
             _ => return output.answer(&written(false, 15)),
         }

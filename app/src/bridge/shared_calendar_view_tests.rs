@@ -1,7 +1,10 @@
 //! Opening a colleague's calendar, step by step.
 
-use my_mail_core::AccountKind;
-use my_mail_core::contacts::{ContactCard, ContactEmail, ContactLabel, Pane};
+use my_mail_core::contacts::{
+    ContactCard, ContactEmail, ContactGroupId, ContactLabel, DirectoryPerson, Pane,
+};
+use my_mail_core::writing::{Candidate, RecipientGroup, SuggestedGroup, Whom};
+use my_mail_core::{AccountKind, Trouble};
 
 use super::super::contacts_view::tests::known;
 use super::super::mail_data::tests::account;
@@ -111,16 +114,27 @@ impl Run {
 
     fn suggests(&mut self, people: &[(&str, &str)]) {
         let request = self.view.people_asked.expect("people are looked for");
-        let people = people.iter().map(|(name, address)| Suggestion {
-            person: Recipient::new(name, address.parse().expect("an address")),
-            name_marks: vec![(0, 2)],
-            address_marks: Vec::new(),
+        let people = people.iter().map(|(name, address)| {
+            Candidate::Person(Suggestion {
+                person: Recipient::new(name, address.parse().expect("an address")),
+                name_marks: vec![(0, 2)],
+                address_marks: Vec::new(),
+            })
         });
-        let people = people.collect();
-        self.view.apply(&Event::Writing(WritingEvent::PeopleFound {
-            request,
-            people,
-        }));
+        // A group has no calendar.
+        let id = ContactGroupId::from_raw(1).expect("a number");
+        let max = Recipient::new("Max", "max@example.com".parse().expect("an address"));
+        let team = Candidate::Group(SuggestedGroup {
+            group: RecipientGroup::new(id, "Marketing", [max], []),
+            account: self.work.id,
+            name_marks: Vec::new(),
+        });
+        let whom = Whom {
+            candidates: [team].into_iter().chain(people).collect(),
+            directories: Vec::new(),
+        };
+        self.view
+            .apply(&Event::Writing(WritingEvent::PeopleFound { request, whom }));
     }
 
     fn signs(&mut self, attempt: SignInAttempt, state: SignInState) {
@@ -592,7 +606,7 @@ fn people_are_suggested_for_what_is_typed() {
     // An answer to other letters.
     run.view.apply(&Event::Writing(WritingEvent::PeopleFound {
         request: request + 1,
-        people: Vec::new(),
+        whom: Whom::default(),
     }));
     assert!(run.view.people_asked.is_some());
     run.suggests(&[("Mara Lindqvist", MARA), ("", "max@example.com")]);
@@ -725,7 +739,7 @@ fn the_directory_says_why_nobody_is_there() {
         run.found(found);
         let line = run.view.lines().pop().expect("a line");
         assert_eq!(
-            (line.kind, line.name.as_str(), line.trailing),
+            (line.kind, line.name.as_str(), line.trailing.as_str()),
             (kind, text, trailing)
         );
         assert_eq!(run.view.take_effects(), [Effect::Announce(text.to_owned())]);
@@ -745,10 +759,6 @@ fn the_directory_s_permission_is_asked_for_then_too() {
     let attempt = run.allows(Permission::Directory);
     assert_eq!((run.state(), run.rows()[0].0), ("form", "searching"));
     run.signs(attempt, in_browser());
-    // Whatever is typed meanwhile is what is looked for.
-    run.view.set_address("mar");
-    run.view.take_effects();
-    assert_eq!(run.rows()[0].0, "searching");
     let account = run.work.clone();
     run.signs(attempt, SignInState::SignedIn { account });
     let effects = run.view.take_effects();
@@ -757,7 +767,28 @@ fn the_directory_s_permission_is_asked_for_then_too() {
     else {
         panic!("{effects:?}");
     };
-    assert_eq!(words, "mar");
+    assert_eq!(words, "ma");
+}
+
+#[test]
+fn what_is_typed_while_the_permission_is_asked_goes_to_no_directory() {
+    let mut run = Run::open();
+    run.directory(true);
+    run.view.set_address("ma");
+    run.view.take_effects();
+    run.view.accept(0);
+    let attempt = run.allows(Permission::Directory);
+    run.signs(attempt, in_browser());
+    run.view.set_address("mar");
+    run.view.take_effects();
+    assert_eq!(run.rows()[0].0, "searching");
+    let account = run.work.clone();
+    run.signs(attempt, SignInState::SignedIn { account });
+    assert_eq!(run.view.take_effects(), []);
+    assert_eq!(
+        run.rows(),
+        [("ask-directory", "Search Example Ltd for “mar”".to_owned())]
+    );
 }
 
 #[test]

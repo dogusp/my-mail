@@ -58,7 +58,15 @@ TestCase {
         }
     }
 
+    SignalSpy {
+        id: said
+
+        signalName: "announced"
+    }
+
     function cleanup() {
+        said.target = null
+        said.clear()
         Session.reset()
     }
 
@@ -155,6 +163,26 @@ TestCase {
         keyClick(Qt.Key_Return)
         tryVerify(() => !choice.open)
         verify(last(h).startsWith("setAskWhen "))
+    }
+
+    function test_what_counts_for_every_mail_that_is_written() {
+        const h = make()
+        const sign = findChild(h.page, "signAll")
+        verify(h.page.show("sign-mail"))
+        verify(sign.activeFocus && !sign.on, "off at first")
+        verify(findChild(sign.parent.parent.parent, "settingNote").text.includes("signature.asc"))
+        keyClick(Qt.Key_Space)
+        compare(last(h), "setSignsAll true")
+        verify(sign.on)
+        const offer = findChild(h.page, "offerEncryption")
+        verify(h.page.show("offer-encryption"))
+        verify(offer.activeFocus && offer.on, "on at first")
+        keyClick(Qt.Key_Space)
+        compare(last(h), "setOffersEncryption false")
+        verify(!offer.on)
+        // They are only settings: whatever doesn't work here, they can be changed.
+        h.keys.canWork = false
+        verify(sign.enabled && offer.enabled)
     }
 
     function test_finding_encrypted_mail_by_its_text_shows_its_price() {
@@ -430,6 +458,41 @@ TestCase {
         const saves = at("remove", false)
         click(part(saves, "keySaveFirst"))
         compare(saves.keys.step, "backup")
+    }
+
+    // The question doesn't wait for the number. When it comes, nothing moves under the hand, and it is heard.
+    function test_how_many_messages_need_the_key_comes_after_the_question() {
+        const h = at("remove", true)
+        const keep = part(h, "keyKeep")
+        verify(keep.visualFocus)
+        const words = part(h, "keyMessage")
+        compare(words.text, "Without its backup, encrypted mail stays closed, for my-mail too.")
+        said.target = h.dialog.shown
+        verify(said.valid)
+        compare(said.count, 0)
+        h.keys.counted(214)
+        verify(words.text.startsWith("At least 214 encrypted messages can be read only with this key."))
+        compare(said.count, 1)
+        compare(said.signalArguments[0][0], words.text)
+        verify(keep.visualFocus)
+        compare(findAll(h.dialog.contentItem, "keyKeep").length, 1)
+        verify(part(h, "keyNotice").text.startsWith("A backup was saved on"))
+        waitForPolish(h)
+        // All of it can be read, and the buttons are still there.
+        verify(!words.truncated)
+        verify(part(h, "keyRemoveNow").visible)
+        // What the next step says is not a number.
+        click(part(h, "keySaveFirst"))
+        compare(h.keys.step, "backup")
+        compare(said.count, 1)
+    }
+
+    function test_no_message_that_needs_the_key_is_said_as_it_is() {
+        const h = at("remove", false)
+        said.target = h.dialog.shown
+        h.keys.counted(0)
+        verify(part(h, "keyMessage").text.startsWith("my-mail found no message that needs this key"))
+        compare(said.count, 1)
     }
 
     function test_a_key_that_drafts_need_is_asked_about_with_cancel_first() {

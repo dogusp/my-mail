@@ -945,6 +945,16 @@ impl<M> Parcel<M> {
             State::Failed(FailureReason::DeletedElsewhere) => OutboxState::DeletedElsewhere,
             State::Failed(FailureReason::GoneFromServer) => OutboxState::GoneFromServer,
             State::Failed(reason) if self.is_in_doubt() => OutboxState::NotSentAgain { reason },
+            State::Failed(reason) if self.is_partly_sent() => {
+                let (got, missed) = self.who_has_it();
+                let is_bcc = missed.iter().all(|one| self.fields.is_only_in_bcc(one));
+                OutboxState::PartlySent {
+                    reason,
+                    got,
+                    missed,
+                    is_bcc,
+                }
+            }
             State::Failed(reason) => OutboxState::Failed {
                 reason,
                 files: self.files_of(reason),
@@ -1731,8 +1741,13 @@ impl<M: Mailbox> Hub<M> {
                     .parcels
                     .get(&id)
                     .map(|parcel| parcel.fields.subject.clone());
+                let account = self.parcels.get(&id).map(|parcel| parcel.row.account);
                 if let Some(handing) = &job.handing {
                     self.handed(id, attempt, handing, laid.handed, now).await;
+                }
+                if let Some(account) = account {
+                    // The server may have said something new of itself.
+                    self.read_what_it_takes(account).await;
                 }
                 if let Some(went) = laid.went {
                     self.tasks.spawn(async move {
@@ -2534,6 +2549,11 @@ impl<M: Mailbox> Hub<M> {
                     account: parcel.row.account,
                     reason,
                     files: parcel.files_of(reason),
+                    missed: if parcel.is_partly_sent() {
+                        parcel.who_has_it().1
+                    } else {
+                        Vec::new()
+                    },
                 },
             }));
         }

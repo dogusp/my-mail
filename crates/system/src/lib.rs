@@ -9,6 +9,7 @@
 //! | `opener` | in my-mail-core, by the portal | `ShellExecuteExW` | `NSWorkspace` |
 //! | `chooser` | in my-mail-core, by the portal | the system's dialogs | the system's panels |
 //! | `notifications` | in my-mail-core, by D-Bus | toasts | `UNUserNotificationCenter` |
+//! | [`notice_rights`] | nobody is asked | nobody is asked | whether the user refused them |
 //! | `door` | in my-mail-core, by D-Bus | a named pipe | in my-mail-core, a socket |
 //! | `speller` | in my-mail-spell, Hunspell's files | `ISpellChecker` | `NSSpellChecker` |
 //! | `disk` | in my-mail-store, `statvfs` | `GetDiskFreeSpaceExW` | in my-mail-store, `statvfs` |
@@ -23,6 +24,7 @@
 
 pub mod folders;
 pub mod menu_bar;
+pub mod notice_rights;
 pub mod ours;
 pub mod private;
 pub mod replace;

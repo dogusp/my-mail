@@ -9,7 +9,6 @@ use my_mail_core::{
 
 use super::mail_data::MailData;
 use super::part_missing;
-use super::reading_text::reason;
 use super::reading_view::{Notice, Offer};
 use super::replies_text as words;
 use super::values::Switches;
@@ -41,6 +40,8 @@ pub(crate) struct Face {
     pub(crate) text: i32,
     pub(crate) audience: i32,
     pub(crate) unheard_text: &'static str,
+    /// Whom Google narrows them to; empty for nobody.
+    pub(crate) narrowed_text: &'static str,
     pub(crate) can_copy_other: bool,
     /// What stands above the text when a part of it is missing.
     pub(crate) text_missing: &'static str,
@@ -250,7 +251,11 @@ impl RepliesView {
             effects.push(Effect::DatesRefused);
         } else if let Some(problem) = &page.problem {
             self.asked = false;
-            effects.push(Effect::Announce(words::not_saved(problem, &page.on)));
+            effects.push(Effect::Announce(words::not_saved(
+                problem,
+                &page.on,
+                self.whose(),
+            )));
         } else if page.in_doubt {
             if !before.is_some_and(|before| before.in_doubt) {
                 effects.push(Effect::Announce(words::NOT_SURE.to_owned()));
@@ -311,7 +316,7 @@ impl RepliesView {
         };
         match page.state {
             RepliesState::NotAllowed => {
-                vec![send(RepliesCommand::OpenOutlook { account, window })]
+                vec![send(RepliesCommand::OpenOnTheWeb { account, window })]
             }
             RepliesState::Unavailable(_) => vec![send(RepliesCommand::TryAgain { account })],
             // It is looked for, not sent again.
@@ -547,15 +552,29 @@ impl RepliesView {
             Some(RepliesState::Unavailable(problem)) => {
                 face.state = "failed";
                 face.page_title = format!("Couldn't get the automatic replies of {name}");
-                reason(problem.reason).clone_into(&mut face.page_note);
+                face.page_note = words::not_read(problem, self.whose());
                 face.page_action = "Try again";
             }
             Some(RepliesState::NotAllowed) => {
                 face.state = "not-allowed";
                 face.page_title = format!("{name} doesn't let my-mail change this");
-                "Your organisation decides that. You can set automatic replies\nin Outlook on the web."
-                    .clone_into(&mut face.page_note);
-                face.page_action = "Open Outlook on the web";
+                let place = if self.is_at_google() {
+                    face.page_action = "Open Gmail on the web";
+                    "Gmail"
+                } else {
+                    face.page_action = "Open Outlook on the web";
+                    "Outlook"
+                };
+                // Google has no link that names the account, so its page is that of whoever is signed in there first.
+                let account = self.account.and_then(|id| self.mail.account(id));
+                let switch = account.filter(|_| self.is_at_google()).map(|account| {
+                    let address = &account.address;
+                    format!(" If another account\nopens, switch to {address} there.")
+                });
+                face.page_note = format!(
+                    "Your organisation decides that. You can set automatic replies\nin {place} on the web.{}",
+                    switch.unwrap_or_default()
+                );
             }
             Some(RepliesState::Current | RepliesState::AsOf { .. }) => {
                 if let (Some(page), Some(form)) = (&self.page, &self.form) {
@@ -564,6 +583,16 @@ impl RepliesView {
             }
         }
         face
+    }
+
+    /// Who has them, at the start of a sentence.
+    fn whose(&self) -> &'static str {
+        let account = self.account.as_slice();
+        self.mail.company(account)
+    }
+
+    fn is_at_google(&self) -> bool {
+        self.whose() == "Google"
     }
 
     fn form_face(
@@ -589,6 +618,7 @@ impl RepliesView {
         face.text = i32::from(self.everyone_else);
         face.audience = index(&AUDIENCES, &form.outside);
         let is_missing = self.is_missing(self.everyone_else);
+        face.narrowed_text = page.narrowed.map_or("", words::narrowed);
         face.text_missing = part_missing::words(is_missing || self.pasted_in_part);
         if let RepliesState::AsOf { read_at } = page.state {
             face.state = "fixed";
@@ -617,7 +647,7 @@ impl RepliesView {
             face.notice_kind = "warning";
             face.notice_action = "Look again";
         } else if let Some(problem) = &page.problem {
-            face.notice = words::not_saved(problem, &page.on);
+            face.notice = words::not_saved(problem, &page.on, self.whose());
             face.notice_kind = "error";
             face.notice_action = "Try again";
         } else if page.outside_refused {
@@ -637,9 +667,14 @@ impl RepliesView {
         (face.foot_text, face.foot_kind) = if page.problem.is_some() || page.in_doubt {
             ("Your text is kept.".to_owned(), "")
         } else if !speaks {
-            ("Changes here are the same in Outlook.".to_owned(), "")
+            let same = "Every app that uses this account shows the same.";
+            (same.to_owned(), "")
         } else if !on {
-            let once = "Each person gets it once, however often they write.";
+            let once = if self.is_at_google() {
+                "Each person gets it once, and again if they still write after four days."
+            } else {
+                "Each person gets it once, however often they write."
+            };
             (once.to_owned(), "")
         } else if page.changed {
             ("People still get the text from before.".to_owned(), "note")

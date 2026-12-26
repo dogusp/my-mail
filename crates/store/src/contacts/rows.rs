@@ -403,6 +403,14 @@ impl GroupRow {
     }
 }
 
+/// Whether the server has anybody in a group, as far as this computer knows: also somebody of an account whose contacts are not shown.
+pub(crate) fn has_people(db: Db<'_>, group: i64) -> Result<bool, StoreError> {
+    db.exists(
+        "SELECT 1 FROM group_members AS m JOIN contact_texts AS t ON t.contact_id = m.contact_id WHERE m.group_id = ?1",
+        [group],
+    )
+}
+
 /// How the first of its people writes a group that is only a name.
 pub(crate) fn said_name(db: Db<'_>, group: i64) -> Result<Option<String>, StoreError> {
     let Some(row) = GroupRow::of(db, group)? else {

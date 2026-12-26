@@ -17,9 +17,13 @@ SelectButton {
     spokenName: "Calendar: " + text
     leftPadding: inset + sign.width + Theme.space8
     open: menu.visible
-    onClicked: menu.show(source.calendars.map((one, index) => ({
-        command: String(index), text: one.text, keys: "", destructive: false, group: "", marked: one.chosen
-    })), choice, null, visualFocus, false)
+    onClicked: {
+        if (resting)
+            return
+        menu.show(source.calendars.map((one, index) => ({
+            command: String(index), text: one.text, keys: "", destructive: false, group: "", marked: one.chosen
+        })), choice, null, visualFocus, false)
+    }
 
     CalendarMark {
         id: sign

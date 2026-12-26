@@ -43,6 +43,11 @@ impl<T: Clone + PartialEq> Echo<T> {
         true
     }
 
+    /// The core has heard of everything that was changed here.
+    pub(crate) fn is_heard(&self) -> bool {
+        self.shown == self.told
+    }
+
     /// What was changed here counts no more: what the core said last does. True when that shows something else.
     pub(crate) fn settle(&mut self) -> bool {
         self.sent.clear();
@@ -61,10 +66,16 @@ mod tests {
         let mut value = Echo::new(1);
         value.change(2);
         value.change(3);
+        assert!(!value.is_heard());
         assert!(!value.hear(&2), "the answer to the first change");
+        assert!(!value.is_heard());
         assert_eq!(value.shown, 3);
         assert!(!value.hear(&3));
         assert!(!value.hear(&3), "nothing new");
+        assert!(value.is_heard());
+        // The same once more: the core has nothing to say to that.
+        value.change(3);
+        assert!(value.is_heard());
         assert!(value.hear(&4), "it changed there");
         assert_eq!(value.shown, 4);
     }

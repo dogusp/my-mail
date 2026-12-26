@@ -99,7 +99,7 @@ class Part:
                 continue
             for number, program in programs():
                 self.say(f"HANGS: {program} said nothing for {silence} seconds; it stands here:")
-                self.say(stacks(number))
+                self.say(stacks(number, program))
                 stop = ["taskkill", "/F", "/PID", number] if sys.platform == "win32" else ["kill", "-9", number]
                 subprocess.run(stop, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.heard = time.monotonic()
@@ -125,10 +125,12 @@ def programs():
     return [(number, path) for number, _, path in every if os.path.normcase(path).startswith(ours)]
 
 
-def stacks(number):
+def stacks(number, program):
     """Where each thread of a program stands."""
     if sys.platform == "win32":
-        command = [str(DEBUGGER), "-p", number, "-pv", "-lines", "-c", "~*kn 60; qd"]
+        # The program names only the file of its symbols, which lies beside it.
+        symbols = os.path.dirname(program)
+        command = [str(DEBUGGER), "-p", number, "-pv", "-lines", "-y", symbols, "-c", ".reload /f; ~*kn 60; qd"]
     elif sys.platform == "darwin":
         command = ["sample", number, "3"]
     else:

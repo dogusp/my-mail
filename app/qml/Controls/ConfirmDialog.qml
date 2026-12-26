@@ -42,24 +42,21 @@ Dialog {
     initialFocusItem: cancel
     header: null
 
-    contentItem: Column {
-        topPadding: Theme.space20
-        leftPadding: Theme.space24
-        rightPadding: Theme.space24
-        bottomPadding: Theme.space24
+    readonly property Timer beginning: Timer {
+        id: resting
+
+        interval: dialog.rest
+    }
+
+    // In a low window the words scroll and the buttons stay.
+    contentItem: DialogBody {
+        id: body
+
         spacing: Theme.space8
-
-        readonly property real room: width - leftPadding - rightPadding
-
-        Timer {
-            id: resting
-
-            interval: dialog.rest
-        }
 
         Label {
             objectName: "confirmTitle"
-            width: parent.room
+            width: body.room
             textStyle: Label.Xl
             text: dialog.title
             wrapMode: Text.Wrap
@@ -68,7 +65,7 @@ Dialog {
 
         Label {
             objectName: "confirmMessage"
-            width: parent.room
+            width: body.room
             textStyle: Label.Paragraph
             tone: Label.Soft
             text: dialog.message
@@ -78,7 +75,7 @@ Dialog {
         Label {
             objectName: "confirmDetails"
             visible: text.length > 0
-            width: parent.room
+            width: body.room
             textStyle: Label.Note
             tone: Label.Soft
             text: dialog.details
@@ -88,7 +85,7 @@ Dialog {
         Label {
             objectName: "confirmRemark"
             visible: text.length > 0
-            width: parent.room
+            width: body.room
             textStyle: Label.Note
             tone: Label.Muted
             text: dialog.remark
@@ -96,9 +93,8 @@ Dialog {
         }
 
         // The buttons wrap when large text leaves them no room beside each other.
-        Flow {
-            width: parent.room
-            topPadding: Theme.space12
+        foot: Flow {
+            width: body.room
             spacing: Theme.space8
             layoutDirection: Qt.RightToLeft
 

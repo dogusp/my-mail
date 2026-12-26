@@ -4,20 +4,21 @@ import MyMail
 
 // The one spinner of the application, for the sign-in wait (DESIGN §2.8): a 16 px ring in
 // `border` with an `accent` arc, one turn a second, linear. It turns only while `running` and
-// visible. With reduced motion it is not shown at all: the text next to it ("Waiting for
-// Microsoft…") already ends in an ellipsis.
+// visible. With reduced motion it is not shown at all, whatever its owner says of `visible`, and takes no
+// room: the text next to it ("Waiting for Microsoft…") already ends in an ellipsis.
 Item {
     id: spinner
 
     property bool running: true
     readonly property bool turning: turn.running
 
-    implicitWidth: Theme.spinnerSize
+    implicitWidth: Theme.reduceMotion ? 0 : Theme.spinnerSize
     implicitHeight: Theme.spinnerSize
     visible: !Theme.reduceMotion
 
     Rectangle {
         anchors.fill: parent
+        visible: !Theme.reduceMotion
         radius: width / 2
         color: Theme.none
         border.width: Theme.spinnerStroke
@@ -27,6 +28,7 @@ Item {
     Shape {
         id: arc
 
+        visible: !Theme.reduceMotion
         anchors.fill: parent
         preferredRendererType: Shape.CurveRenderer
 
@@ -54,7 +56,7 @@ Item {
             to: 360
             duration: Theme.spinnerTurn
             loops: Animation.Infinite
-            running: spinner.running && spinner.visible
+            running: spinner.running && spinner.visible && !Theme.reduceMotion
         }
     }
 

@@ -5,7 +5,7 @@
 mod authority;
 
 use authority::{Authority, DAY, Wish, now, time};
-use my_mail_openssl_cms::{Certificate, Chain, End, Question, Taken, Use, judge};
+use my_mail_openssl_cms::{Back, Certificate, Chain, End, Question, Taken, Use, Why, judge};
 use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
 use openssl::rsa::Rsa;
@@ -235,11 +235,19 @@ fn a_list_says_who_was_taken_back() {
     assert_eq!(new(&[]), Taken::No);
     assert_eq!(new(&[(&all.root, now, None)]), Taken::No);
     // Used 10 days ago. Whoever has the key can write any date.
-    for reason in [None, Some(0), Some(1), Some(2), Some(6), Some(9)] {
+    for (reason, why) in [
+        (None, Why::Other),
+        (Some(0), Why::Other),
+        (Some(1), Why::KeyLost),
+        // Of a person it says that the authority isn't to be trusted, and nothing of her key.
+        (Some(2), Why::Other),
+        (Some(6), Why::Other),
+        (Some(9), Why::Other),
+    ] {
         for when in [now - 20 * DAY, now - 5 * DAY] {
             let back = Taken::Back {
                 when: Some(when),
-                is_retired: false,
+                why,
             };
             assert_eq!(new(&[(&all.mara, when, reason)]), back, "{reason:?}");
         }
@@ -248,7 +256,7 @@ fn a_list_says_who_was_taken_back() {
         let when = now - 20 * DAY;
         let back = Taken::Back {
             when: Some(when),
-            is_retired: true,
+            why: Why::Retired,
         };
         assert_eq!(new(&[(&all.mara, when, Some(reason))]), back);
         let later = (&all.mara, now - 5 * DAY, Some(reason));
@@ -288,10 +296,199 @@ fn only_the_right_list_counts_and_only_while_it_is_new() {
         assert!(matches!(
             taken(&lists),
             Taken::Back {
-                is_retired: false,
+                why: Why::KeyLost,
                 ..
             }
         ));
+    }
+}
+
+/// Whoever sits on the way of plain HTTP can give an older list, or something that is none.
+#[test]
+fn it_says_which_lists_count_and_when_each_was_made() {
+    let all = three();
+    let now = now();
+    let own = all.below.list(now - DAY, Some(now + DAY), &[]);
+    let above = all.root.list(now - 2 * DAY, Some(now + DAY), &[]);
+    // It is over, and it is theirs all the same.
+    let back = [(&all.mara, now - 20 * DAY, Some(1))];
+    let old = all.below.list(now - 9 * DAY, Some(now - DAY), &back);
+    let forged = Wish::authority("Below").alone();
+    let forged = forged.list(now, Some(now + DAY), &[]);
+    let asked = Asked {
+        lists: vec![vec![0x30, 0], own, forged, above, old],
+        ..all.ask()
+    };
+    let days = |ago: &[Option<i64>]| -> Vec<_> {
+        let made = ago.iter().map(|ago| ago.map(|ago| now - ago * DAY));
+        made.collect()
+    };
+    let links = asked.judge().links;
+    // Each counts only for those its maker made: the list of the root says nothing of Mara.
+    assert_eq!(
+        links[0].by_lists,
+        days(&[None, Some(1), None, None, Some(9)])
+    );
+    assert_eq!(links[1].by_lists, days(&[None, None, None, Some(2), None]));
+    assert!(links[0].by_answers.is_empty() && links[1].by_answers.is_empty());
+
+    let new = (&all.mara, now - DAY, Some(now + DAY));
+    let asked = Asked {
+        answers: vec![
+            vec![0x30, 0],
+            all.below.answer(&all.below, new, None),
+            all.root.answer(&all.below, new, None),
+        ],
+        ..all.ask()
+    };
+    let links = asked.judge().links;
+    assert_eq!(links[0].by_answers, days(&[None, Some(1), None]));
+    assert_eq!(links[1].by_answers, [None; 3]);
+}
+
+/// A list with only what is new since another one. Who isn't in it may be in that one, so it says of nobody that all is well.
+#[test]
+fn a_list_of_what_is_new_says_nothing() {
+    let all = three();
+    let now = now();
+    let back = [(&all.mara, now - 20 * DAY, Some(1))];
+    for entries in [&[][..], &back] {
+        let whole = all.below.list(now - DAY, Some(now + DAY), entries);
+        let delta =
+            all.below
+                .list_with(now - DAY, Some(now + DAY), entries, &authority::since(1, 2));
+        let asked = Asked {
+            lists: vec![delta.clone()],
+            ..all.ask()
+        };
+        let link = &asked.judge().links[0];
+        assert_eq!((link.taken, link.back), (Taken::Unknown, None));
+        assert_eq!(link.by_lists, [None]);
+        // Beside a whole one that one counts.
+        let asked = Asked {
+            lists: vec![delta, whole],
+            ..all.ask()
+        };
+        let link = &asked.judge().links[0];
+        assert_eq!(link.by_lists, [None, Some(now - DAY)]);
+        assert_eq!(link.back.is_some(), !entries.is_empty());
+        assert_eq!(link.taken == Taken::No, entries.is_empty());
+    }
+}
+
+/// An authority may have a list for each part of its certificates. Each certificate names its own, and another says nothing of it.
+#[test]
+fn a_list_for_some_certificates_says_nothing_of_the_others() {
+    const HERS: &str = "http://example.org/1";
+    const OTHERS: &str = "http://example.org/2";
+    let mut all = three();
+    let place = format!("URI:{HERS}");
+    let mara = Wish::person("Mara").says("crlDistributionPoints", &place);
+    all.mara = mara.by(&all.below);
+    let now = now();
+    let judged = |by: &Authority, scope: Vec<u8>, entries: &[authority::Entry<'_>]| {
+        let list = by.list_with(now - DAY, Some(now + DAY), entries, &scope);
+        let asked = Asked {
+            lists: vec![list],
+            ..all.ask()
+        };
+        asked.judge().links
+    };
+    let back = [(&all.mara, now - 20 * DAY, Some(1))];
+    let (hers, others) = (|| authority::only_at(HERS), || authority::only_at(OTHERS));
+    let link = &judged(&all.below, hers(), &[])[0];
+    assert_eq!(
+        (link.taken, &link.by_lists[..]),
+        (Taken::No, &[Some(now - DAY)][..])
+    );
+    let link = &judged(&all.below, hers(), &back)[0];
+    assert_eq!(link.back.unwrap().why, Why::KeyLost);
+    for scope in [
+        others(),
+        authority::only_authorities(),
+        // Only for some reasons: that there is no other isn't said.
+        authority::only_lost_keys(),
+    ] {
+        for entries in [&[][..], &back] {
+            let link = &judged(&all.below, scope.clone(), entries)[0];
+            assert_eq!((link.taken, link.back), (Taken::Unknown, None));
+            assert_eq!(link.by_lists, [None]);
+        }
+    }
+    // The one above her names no place: only a list for all, or for all authorities, says something of it.
+    let of_below = |scope| judged(&all.root, scope, &[]).swap_remove(1);
+    assert_eq!(of_below(authority::only_authorities()).taken, Taken::No);
+    for scope in [authority::only_people(), hers()] {
+        assert_eq!(of_below(scope).taken, Taken::Unknown);
+    }
+}
+
+/// What is said of this use, and what of the certificate for good: that one is written down.
+#[test]
+fn what_is_for_good_is_told_beside_what_counts_now() {
+    let all = three();
+    let now = now();
+    let sha256 = |of: &Authority| openssl::sha::sha256(&of.der());
+    // Used 10 days ago.
+    for (reason, when, taken, back) in [
+        (Some(1), now - DAY, true, Some(Why::KeyLost)),
+        (Some(2), now - DAY, true, Some(Why::Other)),
+        (None, now - DAY, true, Some(Why::Other)),
+        (Some(4), now - 20 * DAY, true, Some(Why::Retired)),
+        // Only no longer used since.
+        (Some(4), now - DAY, false, Some(Why::Retired)),
+        // It is held back until its issuer knows more.
+        (Some(6), now - DAY, true, None),
+    ] {
+        let back = back.map(|why| Back {
+            when: Some(when),
+            why,
+        });
+        let list = [(&all.mara, when, reason)];
+        let list = all.below.list(now - DAY, Some(now + DAY), &list);
+        let status = Some((when, reason.unwrap_or(0)));
+        let new = (&all.mara, now - DAY, Some(now + DAY));
+        let answer = all.below.answer(&all.below, new, status);
+        for (lists, answers) in [(vec![list], vec![]), (vec![], vec![answer])] {
+            let asked = Asked {
+                lists,
+                answers,
+                ..all.ask()
+            };
+            let links = asked.judge().links;
+            assert_eq!(links[0].back, back, "{reason:?}");
+            let is_back = matches!(links[0].taken, Taken::Back { .. });
+            assert_eq!(is_back, taken, "{reason:?}");
+            assert_eq!((links[1].back, links[1].taken), (None, Taken::Unknown));
+            let names = [links[0].name, links[1].name];
+            assert_eq!(names, [sha256(&all.mara), sha256(&all.below)]);
+        }
+    }
+    // The worst of them stays, whichever comes first.
+    let list = |days: i64, reason| {
+        let entry = [(&all.mara, now - days * DAY, reason)];
+        all.below.list(now - DAY, Some(now + DAY), &entry)
+    };
+    let (retired, other, stolen) = (list(30, Some(4)), list(9, None), list(3, Some(1)));
+    for (lists, days, why) in [
+        (
+            vec![retired.clone(), other.clone(), stolen.clone()],
+            3,
+            Why::KeyLost,
+        ),
+        (
+            vec![stolen, other.clone(), retired.clone()],
+            3,
+            Why::KeyLost,
+        ),
+        (vec![retired.clone(), other.clone()], 9, Why::Other),
+        (vec![other, retired], 9, Why::Other),
+    ] {
+        let when = Some(now - days * DAY);
+        let asked = Asked { lists, ..all.ask() };
+        let link = asked.judge().links.swap_remove(0);
+        assert_eq!(link.back, Some(Back { when, why }));
+        assert_eq!(link.taken, Taken::Back { when, why });
     }
 }
 
@@ -322,23 +519,27 @@ fn for_one_that_ended_the_last_list_before_that_counts() {
 fn those_above_can_be_taken_back_too() {
     let all = three();
     let now = now();
-    let back = [(&all.below, now - 20 * DAY, Some(1))];
-    let asked = Asked {
-        lists: vec![
+    let when = now - 20 * DAY;
+    // For an authority there is a word of its own for a key that somebody else may have.
+    for (reason, why) in [(1, Why::KeyLost), (2, Why::KeyLost), (0, Why::Other)] {
+        let back = [(&all.below, when, Some(reason))];
+        let lists = vec![
             all.below.list(now - DAY, Some(now + DAY), &[]),
             all.root.list(now - DAY, Some(now + DAY), &back),
-        ],
-        ..all.ask()
-    };
-    let links = asked.judge().links;
-    assert_eq!(links[0].taken, Taken::No);
-    assert!(matches!(
-        links[1].taken,
-        Taken::Back {
-            is_retired: false,
-            ..
-        }
-    ));
+        ];
+        let new = (&all.below, now - DAY, Some(now + DAY));
+        let answer = all.root.answer(&all.root, new, Some((when, reason)));
+        let when = Some(when);
+        let asked = Asked { lists, ..all.ask() };
+        let links = asked.judge().links;
+        assert_eq!(links[0].taken, Taken::No);
+        assert_eq!(links[1].taken, Taken::Back { when, why }, "{reason}");
+        let asked = Asked {
+            answers: vec![answer],
+            ..all.ask()
+        };
+        assert_eq!(asked.judge().links[1].taken, Taken::Back { when, why });
+    }
 }
 
 #[test]
@@ -356,11 +557,16 @@ fn an_answer_about_one_certificate_counts_as_a_list_does() {
     let good = all.below.answer(&all.below, new, None);
     assert_eq!(taken(vec![b"no answer".to_vec(), good]), Taken::No);
     let when = now - 20 * DAY;
-    for (reason, is_retired) in [(1, false), (4, true)] {
+    for (reason, why) in [
+        (0, Why::Other),
+        (1, Why::KeyLost),
+        (2, Why::Other),
+        (4, Why::Retired),
+    ] {
         let back = all.below.answer(&all.below, new, Some((when, reason)));
         let expected = Taken::Back {
             when: Some(when),
-            is_retired,
+            why,
         };
         assert_eq!(taken(vec![back]), expected);
     }

@@ -13,21 +13,23 @@ use my_mail_core::calendar::{
     CalendarCommand, CalendarEvent, OpenedCalendar, SharedAct, SharedAnswer, SharedCannot,
     SharingAccount,
 };
-use my_mail_core::contacts::{ContactsCommand, ContactsEvent, Directory, DirectoryPerson, Found};
+use my_mail_core::contacts::{ContactsCommand, ContactsEvent, Directory, Found};
 use my_mail_core::writing::{
     RecipientEntry, RecipientList, Suggestion, WritingCommand, WritingEvent,
 };
 use my_mail_core::{
-    AccountId, AccountPermissions, AccountSummary, CalendarId, Command, EmailAddress, Event,
-    Permission, PermissionState, Recipient, SignInAttempt, SignInFailure, SignInState, Trouble,
-    address_key, utf16_marks,
+    AccountId, AccountPermissions, AccountSummary, CalendarId, Command, Event, Permission,
+    PermissionState, Recipient, SignInAttempt, SignInFailure, SignInState, address_key,
 };
 
 use super::mail_data::MailData;
 use super::message_text::letters;
 use super::reading_view::{Notice, Offer};
 use super::shared_calendar_text::{self as words, Letter, Person};
-use super::writing_text::{in_order, mailbox};
+use super::whom_view::{Looking, directory_line, heard};
+use super::writing_text::mailbox;
+
+pub(crate) use super::whom_view::Line;
 
 /// The questions of this object to those who answer others too: nobody else uses these numbers.
 const FIRST_REQUEST: u64 = 9 << 32;
@@ -97,18 +99,6 @@ pub(crate) struct Face {
     pub(crate) actions: Vec<Action>,
 }
 
-/// A row under the field: somebody it could be, or what the directory has to say.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct Line {
-    pub(crate) kind: &'static str,
-    pub(crate) name: String,
-    pub(crate) name_marks: String,
-    pub(crate) address: String,
-    pub(crate) address_marks: String,
-    pub(crate) initials: String,
-    pub(crate) trailing: &'static str,
-}
-
 /// Which card is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Step {
@@ -138,25 +128,6 @@ struct Asking {
     is_in_browser: bool,
 }
 
-/// Where a search in the company's directory stands.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-enum Looking {
-    #[default]
-    Not,
-    /// The permission is asked for in the browser first.
-    Permission,
-    Asked(u64),
-    Found {
-        people: Vec<Recipient>,
-        is_cut: bool,
-    },
-    /// The permission was not given.
-    NotAllowed,
-    Closed,
-    Offline,
-    NoAnswer,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct SharedCalendarView {
     data: MailData,
@@ -175,6 +146,8 @@ pub(crate) struct SharedCalendarView {
     /// The question to the server that is not answered yet.
     asked: Option<u64>,
     asking: Option<Asking>,
+    /// What stood in the field when the directory's line was chosen without the permission.
+    agreed: String,
     /// The people under the field are shown.
     suggests: bool,
     people: Vec<Suggestion>,
@@ -194,13 +167,6 @@ fn recipient(text: &str) -> Option<Recipient> {
         [RecipientEntry::Valid(one)] => Some(one.clone()),
         _ => None,
     }
-}
-
-/// Somebody of the directory, by the first address one can write to.
-fn of_directory(person: &DirectoryPerson) -> Option<Recipient> {
-    let mut emails = person.card.emails.iter();
-    let address = emails.find_map(|email| email.address.parse::<EmailAddress>().ok())?;
-    Some(Recipient::new(&person.name, address))
 }
 
 impl SharedCalendarView {
@@ -236,11 +202,12 @@ impl SharedCalendarView {
             Event::Calendar(CalendarEvent::Shared { request, answer }) => {
                 self.answered(*request, answer);
             }
-            Event::Writing(WritingEvent::PeopleFound { request, people })
+            Event::Writing(WritingEvent::PeopleFound { request, whom })
                 if self.people_asked == Some(*request) =>
             {
                 self.people_asked = None;
-                self.people.clone_from(people);
+                // A calendar is somebody's: no group has one.
+                self.people = whom.people().cloned().collect();
             }
             Event::Contacts(ContactsEvent::Pane(pane)) => {
                 let known = pane.accounts.iter();
@@ -414,23 +381,7 @@ impl SharedCalendarView {
         if !self.is_open || !self.suggests {
             return Vec::new();
         }
-        let person = |one: &Suggestion| {
-            let (name, address) = (one.person.label(), one.person.address().as_str());
-            Line {
-                kind: "person",
-                name: name.to_owned(),
-                name_marks: if name == address {
-                    String::new()
-                } else {
-                    utf16_marks(name, &in_order(&one.name_marks))
-                },
-                address: address.to_owned(),
-                address_marks: utf16_marks(address, &in_order(&one.address_marks)),
-                initials: letters(&mailbox(&one.person)),
-                trailing: "",
-            }
-        };
-        let mut lines: Vec<Line> = self.suggested().iter().map(person).collect();
+        let mut lines: Vec<Line> = self.suggested().iter().map(Line::person).collect();
         lines.extend(self.directory_line());
         lines
     }
@@ -448,49 +399,8 @@ impl SharedCalendarView {
 
     /// What it says, at the end of the people.
     fn directory_line(&self) -> Option<Line> {
-        const AGAIN: &str = "Try again";
         let (company, _) = self.directory()?;
-        let (kind, name, trailing) = match &self.looking {
-            Looking::Not => (
-                "ask-directory",
-                format!("Search {company} for “{}”", self.typed.trim()),
-                "",
-            ),
-            Looking::Permission | Looking::Asked(_) => {
-                ("searching", format!("Searching {company}…"), "")
-            }
-            Looking::Found { people, .. } if people.is_empty() => {
-                ("nobody", format!("Nobody at {company} matches"), "")
-            }
-            Looking::Found { is_cut: true, .. } => (
-                "nobody",
-                "There are more. Type more of the name.".to_owned(),
-                "",
-            ),
-            Looking::Found { .. } => return None,
-            Looking::NotAllowed => (
-                "ask-directory",
-                format!("my-mail may not search {company} yet."),
-                AGAIN,
-            ),
-            Looking::Closed => (
-                "nobody",
-                format!("{company} doesn't let its directory be searched."),
-                "",
-            ),
-            Looking::Offline => ("ask-directory", "You're offline".to_owned(), AGAIN),
-            Looking::NoAnswer => (
-                "ask-directory",
-                format!("{company}'s directory didn't answer."),
-                AGAIN,
-            ),
-        };
-        Some(Line {
-            kind,
-            name,
-            trailing,
-            ..Line::default()
-        })
+        directory_line(company, &self.looking, &self.typed)
     }
 
     /// A row was chosen: that person's address goes into the field, or the directory is asked.
@@ -521,6 +431,7 @@ impl SharedCalendarView {
         };
         if self.directory().is_some_and(|(_, needs)| needs) {
             self.looking = Looking::Permission;
+            self.agreed.clone_from(&self.typed);
             self.ask_permission(account, Permission::Directory);
         } else {
             self.look();
@@ -551,30 +462,14 @@ impl SharedCalendarView {
             // It was taken back: "Try again" asks for it.
             *needs_permission = true;
         }
-        self.looking = match found {
-            Found::People { people, is_cut } => Looking::Found {
-                people: people.iter().filter_map(of_directory).collect(),
-                is_cut: *is_cut,
-            },
-            Found::NotAllowed => Looking::NotAllowed,
-            Found::Closed => Looking::Closed,
-            Found::Trouble(Trouble::Offline) => Looking::Offline,
-            Found::Trouble(_) => Looking::NoAnswer,
-        };
+        self.looking = found.into();
         self.say_directory();
     }
 
     /// Whoever does not see the rows hears what came of it.
     fn say_directory(&mut self) {
-        let heard = match &self.looking {
-            Looking::Found { people, .. } if people.len() == 1 => "1 person found".to_owned(),
-            Looking::Found { people, .. } if !people.is_empty() => {
-                format!("{} people found", people.len())
-            }
-            _ => self
-                .directory_line()
-                .map_or_else(String::new, |line| line.name),
-        };
+        let company = self.directory().map_or("", |(company, _)| company);
+        let heard = heard(company, &self.looking, &self.typed);
         self.effects.push(Effect::Announce(heard));
     }
 
@@ -767,7 +662,12 @@ impl SharedCalendarView {
     fn allowed(&mut self, permission: Permission) {
         self.asking = None;
         if permission == Permission::Directory {
-            self.look();
+            if self.typed == self.agreed {
+                self.look();
+            } else {
+                // What was typed meanwhile was never meant for the directory: its line asks for that anew.
+                self.looking = Looking::Not;
+            }
         } else {
             // The browser is done with. What the server says comes in a moment.
             self.step = Step::Form;

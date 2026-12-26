@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use my_mail_auth::CredentialStoreError;
-use my_mail_model::{AccountId, AppRegistration, DisplayName, NewAccount};
-use my_mail_store::{Agreed, NewDraft, OutboxRow, Store, StoreError};
+use my_mail_model::{AccountId, AppRegistration, DisplayName, NewAccount, OccurrenceTime};
+use my_mail_store::{Agreed, EventDraftRow, NewDraft, OutboxRow, Store, StoreError};
 
 use super::changing::until;
 use super::support::{Bench, Call, FakeVault, FaultyRecords, Op, Person, Platform, failed};
@@ -504,6 +504,7 @@ async fn an_undo_while_the_removal_is_being_finished_is_too_late() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one scene after the other")]
 async fn what_a_removal_would_lose_is_told_before_it() {
     let (mut bench, accounts) = with_accounts(2).await;
     let store = bench.records.store.clone();
@@ -511,6 +512,7 @@ async fn what_a_removal_would_lose_is_told_before_it() {
         account: accounts[account].clone(),
         changes,
         unsent,
+        event_drafts: 0,
         snoozed: 0,
     };
     let ask = |account: usize| Command::DescribeRemoval {
@@ -570,6 +572,28 @@ async fn what_a_removal_would_lose_is_told_before_it() {
     let both = facts(0, 2, 1);
     bench.send(ask(0));
     assert_eq!(bench.next().await, Event::Removal(both.clone()));
+
+    // An event that is being written is nowhere else either.
+    let now = my_mail_model::Timestamp::now();
+    let event = EventDraftRow {
+        id: None,
+        account: accounts[1].id,
+        calendar: None,
+        event: None,
+        is_change: false,
+        fields: "{}".to_owned(),
+        time: OccurrenceTime::Timed(now, now),
+        files: Vec::new(),
+        changed_at: now,
+    };
+    store.keep_event_draft(event).await.unwrap();
+    bench.send(ask(1));
+    let written = RemovalFacts {
+        event_drafts: 1,
+        ..facts(1, 0, 0)
+    };
+    assert!(!written.loses_nothing());
+    assert_eq!(bench.next().await, Event::Removal(written));
 
     // Asking changed nothing. Removed, it is answered with the list; and back, nothing was lost.
     assert!(!bench.rows().await[0].removal_pending);

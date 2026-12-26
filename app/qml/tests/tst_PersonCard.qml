@@ -73,55 +73,6 @@ TestCase {
         }
     }
 
-    // What the writing window's objects have with contacts.
-    component Pool: ListModel {
-        property var calls: []
-        property var answer: []
-
-        function search(field: string, text: string) {
-            calls = calls.concat(["search " + text])
-            clear()
-            for (const one of answer)
-                append(Object.assign({ name: "", nameMarks: "", address: "", addressMarks: "", initials: "", kind: "person", trailing: "" }, one))
-        }
-        function accept(row: int) {
-            calls = calls.concat(["accept " + row])
-            if (get(row).kind === "ask-directory") {
-                remove(row)
-                append({ name: "Searching Example Ltd…", nameMarks: "", address: "", addressMarks: "", initials: "", kind: "searching", trailing: "" })
-            } else {
-                clear()
-            }
-        }
-    }
-    component Chosen: ListModel {
-        property var calls: []
-        property var menu: []
-
-        signal peopleRequested()
-
-        function typed(text: string): string { return text }
-        function commit(text: string) { calls = calls.concat(["commit " + text]) }
-        function removeRow(row: int) {
-            calls = calls.concat(["removeRow " + row])
-            remove(row)
-        }
-        function takeBack(row: int): string {
-            calls = calls.concat(["takeBack " + row])
-            return ""
-        }
-        function openMenu(row: int) {
-            calls = calls.concat(["openMenu " + row])
-            const line = (command, text, group, keys) => ({ command: command, text: text, keys: keys, icon: "", destructive: false, group: group, available: true })
-            menu = [line("show-people", "Show the 11 people", "1", ""), line("leave-out", "Leave somebody out…", "1", ""),
-                    line("open-group", "Open the group", "1", ""), line("remove", "Remove", "2", "Delete")]
-        }
-        function runMenu(command: string) {
-            calls = calls.concat(["runMenu " + command])
-            if (command === "show-people" || command === "leave-out")
-                peopleRequested()
-        }
-    }
     Component {
         id: writingComponent
 
@@ -135,9 +86,9 @@ TestCase {
             width: 620
             height: 420
 
-            Pool { id: pool }
-            Chosen { id: to }
-            Core.GroupPeople { id: people }
+            Core.Suggestions { id: pool; into: to }
+            Core.Recipients { id: to }
+            Core.ChipPeople { id: people }
             RecipientField {
                 id: field
 
@@ -344,7 +295,7 @@ TestCase {
 
     readonly property var found: [
         { name: "Priya Raman", nameMarks: "0+1", address: "priya.raman@example.com", initials: "PR" },
-        { name: "Platform team", nameMarks: "0+1", address: "Group · 11 people · Work", kind: "group", trailing: "11" },
+        { name: "Platform team", nameMarks: "0+1", address: "Group · 11 people · Work", kind: "group" },
         { name: "Paul Novak", nameMarks: "0+1", address: "paul.novak@example.com", initials: "PN", kind: "directory-person", trailing: "Example Ltd" },
         { name: "Search Example Ltd for “p”", kind: "ask-directory" }
     ]
@@ -362,7 +313,7 @@ TestCase {
         const host = write(found, "p")
         const popup = part(host.field, "completion").contentItem
         verify(part(part(popup, "suggestion1"), "suggestionGroup").visible)
-        compare(part(part(popup, "suggestion1"), "suggestionTrailing").text, "11")
+        verify(!part(part(popup, "suggestion1"), "suggestionTrailing").visible)
         compare(part(part(popup, "suggestion2"), "suggestionTrailing").text, "Example Ltd")
         const last = part(popup, "suggestion3")
         verify(part(last, "suggestionLine").visible)
@@ -372,6 +323,7 @@ TestCase {
         keyClick(Qt.Key_Return)
         said(host.pool, "accept 1")
         compare(host.field.input.text, "")
+        verify(part(host.field, "toChip0").isGroup)
     }
 
     function test_the_directory_is_asked_only_when_it_is_chosen() {
@@ -387,7 +339,7 @@ TestCase {
         verify(!part(popup.contentItem, "suggestion3").marked)
         keyClick(Qt.Key_Return)
         compare(host.pool.calls.filter(call => call.startsWith("accept")), ["accept 3"])
-        compare(host.to.calls, [])
+        compare(host.to.count, 0)
         keyClick(Qt.Key_Up)
         verify(part(popup.contentItem, "suggestion2").marked)
     }
@@ -396,7 +348,8 @@ TestCase {
         const host = write([{ name: "Search Example Ltd for “q@example.org”", kind: "ask-directory" }], "q@example.org")
         verify(!part(part(host.field, "completion").contentItem, "suggestion0").marked)
         keyClick(Qt.Key_Return)
-        compare(host.to.calls, ["commit q@example.org"])
+        compare(host.to.count, 1)
+        compare(host.to.get(0).address, "q@example.org")
         verify(!host.pool.calls.some(call => call.startsWith("accept")))
     }
 
@@ -413,14 +366,15 @@ TestCase {
         keyClick(Qt.Key_Down)
         verify(!part(part(host.field, "completion").contentItem, "suggestion0").marked)
         keyClick(Qt.Key_Return)
-        compare(host.to.calls, ["commit q"])
+        compare(host.to.count, 1)
+        verify(host.to.get(0).invalid)
     }
 
     function withGroup(): var {
         const host = createTemporaryObject(writingComponent, testCase)
-        host.people.fill()
-        host.to.append({ name: "Platform team · 11", address: "", invalid: false, readable: "", spokenName: "Platform team, group of 11, chip 1 of 2", isGroup: true })
-        host.to.append({ name: "Sam Lee", address: "sam.lee@example.org", invalid: false, readable: "", spokenName: "Sam Lee", isGroup: false })
+        host.people.fill(false)
+        host.to.putGroup("Platform team", 11)
+        host.to.put("Sam Lee <sam.lee@example.org>")
         waitForRendering(host)
         return host
     }
@@ -449,11 +403,126 @@ TestCase {
         tryVerify(() => host.to.calls.includes("runMenu show-people"))
         const panel = part(host.menu, "contactPeople")
         tryCompare(panel, "opened", true)
+        compare(part(panel, "peopleTitle").text, "The 2 people in Platform team")
+        verify(!part(panel, "personBox").visible)
         keyClick(Qt.Key_Escape)
         tryCompare(panel, "visible", false)
+        said(host.people, "close")
         tryCompare(chip, "activeFocus", true)
         keyClick(Qt.Key_Delete)
         said(host.to, "removeRow 0")
+    }
+
+    function test_somebody_of_a_group_is_left_out_with_the_keyboard() {
+        const host = withGroup()
+        host.people.fill(true)
+        const chip = part(host.field, "toChip0")
+        chip.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Menu)
+        const menu = part(host.menu, "groupChipMenu")
+        tryCompare(menu, "opened", true)
+        mouseClick(part(menu, "menu-leave-out"))
+        const panel = part(host.menu, "contactPeople")
+        tryCompare(panel, "opened", true)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Space)
+        said(host.people, "toggle 1")
+        const row = part(panel, "person-1")
+        compare(row.Accessible.checked, false)
+        compare(host.people.actText, "Leave 1 person out")
+        host.people.act()
+        tryCompare(panel, "visible", false)
+    }
+
+    // What comes late doesn't put somebody else under the mark.
+    function test_the_mark_stays_with_whom_it_is_on() {
+        const host = write(found, "p")
+        const popup = part(host.field, "completion")
+        keyClick(Qt.Key_Down)
+        compare(popup.marked, 1)
+        host.pool.insert(0, host.pool.line({ name: "Pia Holm", address: "pia@example.com", initials: "PH" }))
+        tryCompare(popup, "marked", 2)
+        compare(popup.current.name, "Platform team")
+        host.pool.remove(2)
+        tryCompare(popup, "marked", 0)
+        verify(!popup.chosen)
+    }
+
+    // The answer stands where the line was that asked.
+    function test_the_mark_goes_to_whom_the_directory_found() {
+        const host = write([found[0], found[3]], "p")
+        const popup = part(host.field, "completion")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(popup, "waits", true)
+        host.pool.remove(1)
+        host.pool.show(found[2])
+        tryCompare(popup, "takes", true)
+        compare(popup.current.name, "Paul Novak")
+        keyClick(Qt.Key_Return)
+        compare(host.to.get(0).address, "paul.novak@example.com")
+    }
+
+    // Two companies: "p" is asked of the second one only, whose people push the lines down.
+    function askSecond(): var {
+        const host = write([{ name: "Search Acme for “p”", kind: "ask-directory", company: "Acme" }, found[3]], "p")
+        const popup = part(host.field, "completion")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        compare(popup.current.company, "Example Ltd")
+        keyClick(Qt.Key_Return)
+        said(host.pool, "accept 1")
+        verify(popup.waits)
+        return host
+    }
+    function answers(host: var, people: var) {
+        host.pool.remove(1)
+        people.forEach((one, row) => host.pool.insert(row, host.pool.line(one)))
+    }
+    function asked(host: var): var {
+        return host.pool.calls.filter(call => call.startsWith("accept"))
+    }
+
+    function test_an_answer_never_marks_another_directory_data() {
+        const pia = { name: "Pia Holm", address: "pia@example.com", initials: "PH", kind: "directory-person", trailing: "Example Ltd" }
+        return [
+            { tag: "one person", people: [found[2]], more: false },
+            { tag: "two people", people: [found[2], pia], more: false },
+            { tag: "more than are shown", people: [found[2], pia], more: true }
+        ]
+    }
+    function test_an_answer_never_marks_another_directory(data: var) {
+        const host = askSecond()
+        const popup = part(host.field, "completion")
+        answers(host, data.people)
+        if (data.more)
+            host.pool.show({ name: "There are more. Type more of the name.", kind: "nobody" })
+        tryCompare(popup, "marked", 0)
+        verify(popup.takes)
+        compare(popup.current.name, "Paul Novak")
+        keyClick(Qt.Key_Return)
+        compare(asked(host), ["accept 1", "accept 0"])
+        compare(host.to.get(0).address, "paul.novak@example.com")
+    }
+
+    // Enter right behind the answer, before the mark had time to follow by itself.
+    function test_a_quick_enter_takes_whom_the_chosen_directory_found() {
+        const host = askSecond()
+        answers(host, [found[2]])
+        keyClick(Qt.Key_Return)
+        compare(asked(host), ["accept 1", "accept 0"])
+        compare(host.to.get(0).address, "paul.novak@example.com")
+    }
+
+    function test_a_directory_that_is_gone_leaves_the_other_unasked() {
+        const host = askSecond()
+        const popup = part(host.field, "completion")
+        answers(host, [])
+        tryCompare(popup, "chosen", false)
+        compare(popup.lineCount, 1)
+        verify(!popup.takes)
+        keyClick(Qt.Key_Return)
+        compare(asked(host), ["accept 1"])
     }
 
     // --- An account's contacts ---

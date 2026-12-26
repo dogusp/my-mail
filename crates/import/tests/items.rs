@@ -118,3 +118,31 @@ async fn files_that_are_only_calendars_and_contacts() {
     let error = Source::open(vec![nothing], options()).await;
     assert!(matches!(error, Err(OpenError::Unknown)));
 }
+
+/// More files than a program may have open are read, each when it is its turn, and only as it was.
+#[tokio::test]
+async fn many_files_of_contacts() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    for at in 0..1500 {
+        put(root, &format!("{at:04}.vcf"), card(&format!("Person {at}")));
+    }
+    let mut source = open(&[root]).await;
+    let seen = look(&mut source).await;
+    assert_eq!(seen.items.len(), 1500);
+    assert_eq!(seen.left_out(), []);
+    for at in [0, 1499, 3, 3] {
+        assert_eq!(
+            title(&mut source, seen.items[at]).await,
+            format!("Person {at}")
+        );
+    }
+    put(root, "0005.vcf", card("Somebody else"));
+    let (shelf, at) = seen.items[5];
+    let error = source.read_item(shelf, at, &now()).await;
+    assert!(matches!(error, Err(ReadError::Source(OpenError::Changed))));
+    fs::remove_file(root.join("0006.vcf")).unwrap();
+    let (shelf, at) = seen.items[6];
+    let error = source.read_item(shelf, at, &now()).await;
+    assert!(matches!(error, Err(ReadError::Source(OpenError::Missing))));
+}

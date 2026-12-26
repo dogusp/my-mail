@@ -1,5 +1,8 @@
 //! "This one and all later ones" at Google. Google's client cuts, and looks at both series before and after; here stand
 //! what the user agrees to, what is wished of the new series, and what is said of it afterwards.
+//!
+//! What Google refuses for good while the old series goes on as it was takes the new one back. Its id is used up by that: Google never takes
+//! one a second time. So the change ends there ([`CalendarError::TakenBack`]), with guests or without.
 
 use my_mail_gmail::AccessTokens;
 use my_mail_google::{
@@ -17,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Google, calendar_id, remote_id, stored as stored_event, tell, told};
 use crate::calendar::cut::{self, CUT, Standing, set};
-use crate::calendar::error::{CalendarError, Refusal};
+use crate::calendar::error::{CalendarError, Refusal, ends_it, in_doubt};
 use crate::calendar::occurrences::google_series;
 use crate::calendar::{Attempt, FORM, rules, times, words};
 
@@ -322,19 +325,18 @@ impl<G: AccessTokens> Google<G> {
         let later = self.later(&exceptions, at);
         let cut = SeriesCut::new(series.clone(), exceptions, first, id.clone());
         let cut = cut.ok_or(Refusal::Unsupported(EventField::Repeats))?;
-        let (mut cut, changes) = self.wished(calendar, cut, wish).await?;
+        let is_again = attempt == Attempt::Again;
+        // The new series of an earlier try may be there: what is refused before that was looked at is no plain refusal.
+        let doubted = |error: CalendarError| if is_again { in_doubt(error) } else { error };
+        let wished = self.wished(calendar, cut, wish).await;
+        let (mut cut, changes) = wished.map_err(doubted)?;
         let zone = series.start.zone().unwrap_or("UTC");
-        if attempt == Attempt::Again {
-            match self.client.settle_new_event(calendar, &id, zone).await? {
+        if is_again {
+            let there = self.client.settle_new_event(calendar, &id, zone).await;
+            match there.map_err(in_doubt)? {
                 Settled::Done(made) => cut.created = Some(*made),
                 Settled::NotDone => {}
-                // It was taken back by an earlier try, or somebody deleted it.
-                Settled::Gone => {
-                    let now = self.client.event(calendar, &series.id, zone).await?;
-                    return Ok(now.map_or(EventOutcome::Gone, |now| {
-                        EventOutcome::ChangedElsewhere(self.news(&now))
-                    }));
-                }
+                Settled::Gone => return self.after_it_went(calendar, &series, zone).await,
             }
         }
         let was_there = cut.created.is_some();
@@ -344,7 +346,14 @@ impl<G: AccessTokens> Google<G> {
         let made = self
             .client
             .split_series(calendar, &mut cut, &agreed, tell(telling));
-        let (first, since) = match made.await? {
+        let made = match made.await {
+            Ok(made) => made,
+            Err(error) => {
+                let refused = (&cut, was_there, zone);
+                return Err(self.give_up(calendar, refused, telling, error.into()).await);
+            }
+        };
+        let (first, since) = match made {
             CutOutcome::Cut { first, since } => (self.news(&first), self.since(&series, since)),
             CutOutcome::Outdated { series: now, .. } => {
                 // The old one was just seen, and still has the meetings from here on. Somebody may work with the new one already: then
@@ -352,7 +361,11 @@ impl<G: AccessTokens> Google<G> {
                 if let Some(made) = &cut.created
                     && (!was_there || is_ours(&cut.following, made))
                 {
-                    self.take_back(calendar, made, telling).await?;
+                    // Refused, both are there, and that is no plain refusal.
+                    let taken = self.take_back(calendar, made, telling).await;
+                    taken.map_err(in_doubt)?;
+                    let elsewhere = EventOutcome::ChangedElsewhere(self.news(&now));
+                    return Ok(elsewhere.after_taking_back());
                 }
                 return Ok(EventOutcome::ChangedElsewhere(self.news(&now)));
             }
@@ -362,7 +375,8 @@ impl<G: AccessTokens> Google<G> {
                     None => return Ok(EventOutcome::Gone),
                     // It was there a moment ago: whoever deleted it meant the later meetings too.
                     Some(made) if !was_there => {
-                        self.take_back(calendar, made, telling).await?;
+                        let taken = self.take_back(calendar, made, telling).await;
+                        taken.map_err(in_doubt)?;
                         return Ok(EventOutcome::Gone);
                     }
                     // Nobody knows whether it was ended before that, and too many meetings are better than too few.
@@ -370,8 +384,10 @@ impl<G: AccessTokens> Google<G> {
                 }
             }
         };
-        self.tidy(calendar, &series, at, telling).await?;
-        let second = cut.created.ok_or(Refusal::Kept)?;
+        // The cut is made: whatever is refused from here on, that is no refusal of it.
+        let tidied = self.tidy(calendar, &series, at, telling).await;
+        tidied.map_err(in_doubt)?;
+        let second = cut.created.ok_or_else(|| in_doubt(Refusal::Kept))?;
         let mut news = first;
         news.extend(later);
         news.extend(stored_event(&second, &self.own).map(|one| EventNews::Event(Box::new(one))));
@@ -383,6 +399,75 @@ impl<G: AccessTokens> Google<G> {
             },
             since,
         })
+    }
+
+    /// The new series was made and is deleted: by an earlier try, whose answer was lost, or by somebody. Google never takes its id again. Where the
+    /// old series is as it was seen, the cut was simply not made; the user has it tried again, under another key.
+    async fn after_it_went(
+        &self,
+        calendar: &CalendarId,
+        series: &Record,
+        zone: &str,
+    ) -> Result<EventOutcome, CalendarError> {
+        let now = self.client.event(calendar, &series.id, zone).await;
+        let now = now.map_err(|error| CalendarError::from(error).after_taking_back())?;
+        match now {
+            None => Ok(EventOutcome::Gone),
+            Some(now) if series.differs_from(&now) => {
+                Ok(EventOutcome::ChangedElsewhere(self.news(&now)).after_taking_back())
+            }
+            Some(_) => Err(CalendarError::from(Refusal::UsedUp).after_taking_back()),
+        }
+    }
+
+    /// `error` stopped a cut. When it was refused for good and the old series goes on as it was, the new one is taken back, or the user would
+    /// have all later meetings twice. Returns what they are told: that nobody knows what is there, when it can't be.
+    async fn give_up(
+        &self,
+        calendar: &CalendarId,
+        (cut, was_there, zone): (&SeriesCut, bool, &str),
+        telling: Telling,
+        error: CalendarError,
+    ) -> CalendarError {
+        let (true, Some(made)) = (ends_it(&error), &cut.created) else {
+            return error;
+        };
+        match self
+            .take_second_back(calendar, cut, made, was_there, zone, telling)
+            .await
+        {
+            Ok(true) => CalendarError::TakenBack(Box::new(error)),
+            Ok(false) => CalendarError::NotSeen,
+            Err(doubt) => in_doubt(doubt),
+        }
+    }
+
+    /// Deletes the new series again when it is as it was made, and the old one still has the meetings from the cut on. False when both stay.
+    async fn take_second_back(
+        &self,
+        calendar: &CalendarId,
+        cut: &SeriesCut,
+        made: &Record,
+        was_there: bool,
+        zone: &str,
+        telling: Telling,
+    ) -> Result<bool, CalendarError> {
+        let Some(second) = self.client.event(calendar, &made.id, zone).await? else {
+            // Somebody was quicker.
+            return Ok(true);
+        };
+        let is_as_made = if was_there {
+            is_ours(&cut.following, &second)
+        } else {
+            !made.differs_from(&second)
+        };
+        // Last, right before the other one goes: whoever ended or deleted it since would lose these meetings.
+        let old = self.client.event(calendar, &cut.series.id, zone).await?;
+        if !is_as_made || old.is_none_or(|old| cut.series.differs_from(&old)) {
+            return Ok(false);
+        }
+        self.take_back(calendar, &second, telling).await?;
+        Ok(true)
     }
 
     /// Deletes what differs from `key` on when it is still there after its series ended. Google says that such meetings are
@@ -426,6 +511,20 @@ impl<G: AccessTokens> Google<G> {
         .into())
     }
 
+    /// `error` refused to end a series that an earlier try may have ended. It is a plain refusal only where the series is seen to go on.
+    async fn not_ended(
+        &self,
+        calendar: &CalendarId,
+        series: &Record,
+        error: CalendarError,
+    ) -> CalendarError {
+        let zone = series.start.zone().unwrap_or("UTC");
+        match self.client.event(calendar, &series.id, zone).await {
+            Ok(Some(now)) if !series.differs_from(&now) => error,
+            _ => in_doubt(error),
+        }
+    }
+
     /// Deletes an occurrence and all later ones.
     pub(super) async fn end_series(
         &self,
@@ -433,6 +532,7 @@ impl<G: AccessTokens> Google<G> {
         kept: &Kept,
         seen: &EventSeen,
         telling: Telling,
+        attempt: Attempt,
     ) -> Result<EventOutcome, CalendarError> {
         let (series, exceptions, key) = Agreed::read(kept, seen).ok_or(Refusal::Kept)?;
         let at = time_of(key).ok_or(Refusal::Kept)?;
@@ -440,13 +540,22 @@ impl<G: AccessTokens> Google<G> {
         let ended = self
             .client
             .end_series(calendar, &series, &at, tell(telling));
-        Ok(match ended.await? {
+        let ended = match ended.await {
+            Ok(ended) => ended,
+            Err(error) if attempt == Attempt::Again => {
+                return Err(self.not_ended(calendar, &series, error.into()).await);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(match ended {
             // It has nothing by that name only because it was moved.
             ChangeOutcome::Changed(now) if now.start != series.start || now.end != series.end => {
                 EventOutcome::ChangedElsewhere(self.news(&now))
             }
             ChangeOutcome::Changed(now) => {
-                self.tidy(calendar, &series, key, telling).await?;
+                // It has ended: whatever is refused from here on, that is no refusal of it.
+                let tidied = self.tidy(calendar, &series, key, telling).await;
+                tidied.map_err(in_doubt)?;
                 let mut news = self.news(&now);
                 news.extend(self.later(&exceptions, key));
                 EventOutcome::Done(EventSaved {

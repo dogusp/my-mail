@@ -9,8 +9,16 @@ Column {
 
     required property var notes
 
+    // What had the keyboard is answered, and nothing here is left for it.
+    signal focusLeft()
+
     visible: notes.otherVersionText.length > 0 || notes.recoveredText.length > 0 || notes.linkText.length > 0
     spacing: Theme.space6
+
+    KeyboardKeeper {
+        place: bars
+        onLeft: bars.focusLeft()
+    }
 
     // The one that has to be answered comes first, and stays until it is.
     NoticeBar {

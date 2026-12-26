@@ -223,6 +223,7 @@ fn build_test_import_tree() -> io::Result<PathBuf> {
         "Draft",
         "Recipients",
         "Suggestions",
+        "ChipPeople",
         "DraftFiles",
         "DraftNotes",
         "DraftProtection",
@@ -806,6 +807,7 @@ fn the_stand_ins_match_the_real_objects() {
                 "gmail",
                 "allLabels",
                 "labelQuery",
+                "undecided",
             ],
             &[],
         ),
@@ -888,7 +890,11 @@ fn the_stand_ins_match_the_real_objects() {
                 parameters: Vec::new(),
             }],
         ),
-        ("Toasts", &["calls", "onAct", "record", "show"], &[]),
+        (
+            "Toasts",
+            &["calls", "countsOn", "onAct", "record", "show"],
+            &[],
+        ),
         ("Settings", &["calls"], &[]),
         ("Reading", &READING_HELPERS, &[]),
         ("MailBody", &[], &[]),
@@ -1303,7 +1309,7 @@ fn the_reading_pane_s_contract_is_kept() {
 
 /// Writing and sending, ARCHITECTURE §9.7: each object's stand-in, the test's own members in it, and
 /// the file and the part of it that takes its rows.
-const WRITING: [(&str, &[&str], &str, &str); 8] = [
+const WRITING: [(&str, &[&str], &str, &str); 9] = [
     (
         "Compose",
         &["calls", "empty"],
@@ -1312,19 +1318,33 @@ const WRITING: [(&str, &[&str], &str, &str); 8] = [
     ),
     (
         "Draft",
-        &["calls", "record", "closable", "askAboutHidden"],
+        &[
+            "calls",
+            "record",
+            "closable",
+            "askAboutHidden",
+            "askAboutAddress",
+        ],
         "",
         "",
     ),
     (
         "Recipients",
-        &["calls", "record", "put", "fill"],
+        &["calls", "record", "put", "putGroup", "fill"],
         "Controls/RecipientChip.qml",
         "T.Control {",
     ),
     (
+        "ChipPeople",
+        &["calls", "record", "fill"],
+        "Views/ContactPeoplePanel.qml",
+        "id: person\n",
+    ),
+    (
         "Suggestions",
-        &["calls", "record", "into", "people", "marks"],
+        &[
+            "calls", "record", "into", "people", "answer", "line", "show", "marks",
+        ],
         "Controls/Completion.qml",
         "id: person\n",
     ),
@@ -1558,6 +1578,10 @@ const CALENDAR: [(&str, &[&str], &str, &str); 14] = [
             "moreIcon",
             "windowIcon",
             "file",
+            "holiday",
+            "beingMoved",
+            "movedLate",
+            "notMoved",
         ],
         "",
         "",
@@ -1651,7 +1675,7 @@ const EVENT_FORM: [(&str, &[&str], &str, &str); 10] = [
     ),
     (
         "EventDraft",
-        &["calls", "record", "problem", "meeting", "warn"],
+        &["calls", "saved", "record", "problem", "meeting", "warn"],
         "",
         "",
     ),
@@ -1690,14 +1714,16 @@ const EVENT_FORM: [(&str, &[&str], &str, &str); 10] = [
     ),
     (
         "EventGuests",
-        &["calls", "record", "put", "fill"],
+        &["calls", "record", "put", "putGroup", "fill"],
         "Controls/RecipientChip.qml",
         "T.Control {",
     ),
     ("EventWords", &["calls", "record"], "", ""),
     (
         "EventSuggestions",
-        &["calls", "record", "into", "people", "marks"],
+        &[
+            "calls", "record", "into", "people", "answer", "line", "show", "marks",
+        ],
         "Controls/Completion.qml",
         "id: person\n",
     ),
@@ -1878,7 +1904,7 @@ const KEYS: [(&str, &[&str], &str, &str); 3] = [
     (
         "KeyPage",
         &[
-            "calls", "record", "groups", "line", "show", "found", "outside",
+            "calls", "record", "groups", "line", "show", "found", "outside", "counted",
         ],
         "",
         "",
@@ -1900,6 +1926,186 @@ fn the_contract_of_keys_is_kept() {
 #[test]
 fn the_m7_contract_is_kept() {
     check_contract("9.13", &SETTINGS);
+}
+
+/// What the views are handed under a name, and may be any of these objects. A `property var` has no type that `qmllint` could look into, so
+/// a call to something that only a stand-in has would pass every other test and do nothing in the application.
+const HANDED_ON: [(&str, &[&str]); 52] = [
+    ("about", &["About"]),
+    ("account", &["AccountPage"]),
+    ("actions", &["Actions"]),
+    ("adding", &["AddAccount"]),
+    ("agenda", &["Agenda"]),
+    ("beside", &["BesideCard"]),
+    ("calendar", &["CalendarView"]),
+    ("calendars", &["Calendars"]),
+    ("card", &["PersonCard"]),
+    ("commandPalette", &["CommandPalette"]),
+    ("commands", &["Commands"]),
+    ("compose", &["Compose"]),
+    ("contacts", &["Contacts"]),
+    ("date", &["CalendarDate"]),
+    ("dates", &["SearchDates"]),
+    (
+        "details",
+        &[
+            "ContactDetails",
+            "EventDetails",
+            "AgendaDetails",
+            "PersonCard",
+        ],
+    ),
+    ("draft", &["Draft"]),
+    ("editor", &["RuleEditor"]),
+    (
+        "files",
+        &[
+            "MailFiles",
+            "MailFilesList",
+            "DraftFiles",
+            "EventDraftFiles",
+        ],
+    ),
+    ("folders", &["Folders"]),
+    ("form", &["EventDraft", "ContactForm"]),
+    ("freeTimes", &["FreeTimes"]),
+    ("keys", &["KeyPage"]),
+    ("licences", &["Licences"]),
+    ("mainView", &["MainView"]),
+    ("messageWindows", &["OpenMessages"]),
+    ("month", &["SmallMonth"]),
+    ("nextMeeting", &["NextMeeting"]),
+    ("notices", &["Notices"]),
+    ("notifications", &["Notifications"]),
+    ("outbox", &["Outbox"]),
+    (
+        "people",
+        &[
+            "PeopleKeys",
+            "ChipPeople",
+            "EventGuests",
+            "Suggestions",
+            "EventSuggestions",
+        ],
+    ),
+    (
+        "picker",
+        &[
+            "CategoryPicker",
+            "FolderPicker",
+            "TimeChoices",
+            "ContactGroups",
+            "GroupPeople",
+            "MeetingProposal",
+            "CalendarTarget",
+            "ChipPeople",
+            "RepliesTimes",
+            "RepliesZones",
+            "CalendarZones",
+        ],
+    ),
+    ("places", &["ContactsPane"]),
+    ("preferences", &["Preferences"]),
+    ("question", &["CalendarQuestion"]),
+    ("quick", &["QuickEvent"]),
+    ("reading", &["Reading"]),
+    ("recipients", &["Recipients", "EventGuests"]),
+    ("reminders", &["Reminders"]),
+    ("repeat", &["EventRepeat"]),
+    ("replies", &["Replies"]),
+    ("roles", &["FolderRoles"]),
+    ("rules", &["Rules"]),
+    ("saving", &["MailSaving"]),
+    ("settings", &["CalendarSettings", "Settings"]),
+    ("signIn", &["SignIn"]),
+    ("status", &["MailStatus"]),
+    ("suggestions", &["Suggestions", "EventSuggestions"]),
+    ("toasts", &["Toasts"]),
+    ("twins", &["ContactTwins"]),
+    ("writing", &["Writing"]),
+];
+
+/// Every `<name>.member` and `<name>?.member` in a view.
+fn members_used(source: &str, name: &str) -> BTreeSet<String> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut used = BTreeSet::new();
+    for line in source.lines() {
+        // A comment may name anything.
+        let line = line.split("//").next().unwrap_or_default();
+        for (at, _) in line.match_indices(name) {
+            if line[..at].ends_with(is_word) {
+                continue;
+            }
+            let rest = &line[at + name.len()..];
+            let Some(rest) = rest.strip_prefix("?.").or_else(|| rest.strip_prefix('.')) else {
+                continue;
+            };
+            let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+            // Nothing follows the point at the end of a sentence.
+            if end > 0 {
+                used.insert(rest[..end].to_owned());
+            }
+        }
+    }
+    used
+}
+
+#[test]
+fn the_views_call_nothing_that_the_objects_lack() {
+    // What a list has by itself.
+    const LISTS: [&str; 7] = [
+        "length",
+        "map",
+        "some",
+        "find",
+        "findIndex",
+        "filter",
+        "includes",
+    ];
+
+    let line =
+        "a.recipients?.openMenu(row) || recipients.menu + ' of the recipients. ' // recipients.no";
+    let found: Vec<String> = members_used(line, "recipients").into_iter().collect();
+    assert_eq!(found, ["menu", "openMenu"]);
+    assert!(members_used("myRecipients.no", "Recipients").is_empty());
+
+    let qmltypes = fs::read_to_string(exported_modules().join(QML_URI).join("plugin.qmltypes"))
+        .expect("the built module has plugin.qmltypes");
+    let mut seen = BTreeSet::new();
+    let mut problems = Vec::new();
+    for (path, source) in qml_sources() {
+        if path.contains("/tests/") {
+            continue;
+        }
+        for (name, objects) in HANDED_ON {
+            // Only where it has no type of its own.
+            let end = [
+                format!("property var {name}\n"),
+                format!("property var {name}:"),
+            ];
+            if !end.iter().any(|declared| source.contains(declared)) {
+                continue;
+            }
+            seen.insert(name);
+            let real: BTreeSet<String> = objects
+                .iter()
+                .flat_map(|object| qmltypes_members(&qmltypes, object))
+                .map(|member| member.name)
+                .collect();
+            for member in members_used(&source, name) {
+                if !real.contains(&member) && !LISTS.contains(&member.as_str()) {
+                    problems.push(format!("{path}: {name}.{member} is in none of {objects:?}"));
+                }
+            }
+        }
+    }
+    let unused: Vec<&str> = HANDED_ON
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !seen.contains(name))
+        .collect();
+    assert!(unused.is_empty(), "no view is handed {unused:?} any more");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 /// Compares the tables of a section with the stand-ins and with the views that draw the rows.

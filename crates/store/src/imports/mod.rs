@@ -310,6 +310,9 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE imports (
     ) STRICT;
     CREATE INDEX import_calls_by_import ON import_calls (import_id);";
 
+/// Why the calendar or the group of an import stayed when everything was taken out again.
+pub(crate) const IN_USE: &str = "ALTER TABLE import_targets ADD COLUMN is_in_use INTEGER NOT NULL DEFAULT 0 CHECK (is_in_use IN (0, 1));";
+
 /// How many rows one transaction deletes.
 const CHUNK: i64 = 5000;
 

@@ -2779,14 +2779,23 @@ fn a_step_knows_when_it_was_taken() {
     let mut bench = Bench::new();
     let before = Timestamp::now();
     bench.act(&["b"], &MailAction::Read(true));
-    let since = bench.db(pace::waiting_since).unwrap();
-    assert!(before <= since && since <= Timestamp::now());
+    let waits = bench.db(|db| pace::waiting_since(db, Timestamp::now()));
+    let [wait] = waits[..] else {
+        panic!("one account has it: {waits:?}");
+    };
+    assert!(before <= wait.since && wait.since <= Timestamp::now());
+    assert_eq!(wait.changes, 1);
 }
 
 #[test]
-fn the_oldest_change_that_waits_is_known() {
+fn what_waits_for_long_is_known() {
     let mut bench = Bench::new();
-    assert_eq!(bench.db(pace::waiting_since), None);
+    let waits = |bench: &mut Bench, before| {
+        let waits = bench.db(|db| pace::waiting_since(db, before));
+        let waits = waits.into_iter().map(|wait| (wait.changes, wait.since));
+        waits.collect::<Vec<_>>()
+    };
+    assert_eq!(waits(&mut bench, later(9000)), []);
     let work = bench.work;
     bench.act(&["b"], &MailAction::MoveTo(work));
     bench.send_all(&Sent::Done);
@@ -2799,9 +2808,16 @@ fn the_oldest_change_that_waits_is_known() {
         )
     });
     // The first one is done, and waits no more.
-    assert_eq!(bench.db(pace::waiting_since), Some(later(1000)));
+    let one = (1, later(1000));
+    assert_eq!(waits(&mut bench, later(1000)), [one]);
+    assert!(
+        waits(&mut bench, later(999)).is_empty(),
+        "that is not long ago yet"
+    );
+    // Two messages moved together are one thing the user did.
+    assert_eq!(waits(&mut bench, later(2000)), [(2, later(1000))]);
     bench.db(|db| db.run("UPDATE accounts SET removal_pending = 1", []));
-    assert_eq!(bench.db(pace::waiting_since), None);
+    assert_eq!(waits(&mut bench, later(9000)), []);
 }
 
 /// Some of it was done after all: the server listens, and what is left has all its tries.

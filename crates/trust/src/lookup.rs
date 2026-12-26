@@ -34,7 +34,8 @@ pub struct LookupError;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct News {
-    /// What was found, to be [added](Kept::add) to what is kept.
+    /// What was found, **as it came**. [`Judge::sift`](crate::Judge::sift) says what of it counts, and only that is
+    /// [added](Kept::add) to what is kept.
     pub kept: Kept,
     /// For how many certificates there is a place, and nothing came from it: no connection, or no such file.
     pub missing: usize,
@@ -149,7 +150,7 @@ impl Lookup {
                 }
                 file.extend_from_slice(&piece);
             }
-            // Both are a sequence. The page of a hotel's network is not, and must not take the place of a good list.
+            // Both are a sequence, and the page of a hotel's network is not. Whether it is a good one is found out later.
             (file.first() == Some(&0x30)).then_some(file)
         };
         tokio::time::timeout(self.limit, read).await.ok()?
@@ -216,8 +217,12 @@ mod tests {
 
     fn place(lists: Vec<String>, ask: Option<String>) -> Place {
         Place {
+            certificate: [0; 32],
+            withdrawn: None,
             lists,
             ask: ask.map(|at| (at, vec![0x30, 9])),
+            by_lists: Vec::new(),
+            by_answers: Vec::new(),
         }
     }
 

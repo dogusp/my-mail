@@ -24,8 +24,8 @@ use my_mail_core::{
 use super::keys_piece::{Choosing, Doing, From, Piece, Step, Then, WordsFor};
 use super::keys_text::{
     Asked, BLOCKED, NO_DATA, NOT_HERE, PASSPHRASE_GONE, blocked, calendar_seconds, day, groups,
-    left_out, lost_with_key, near_day, not_backed_up, not_deleted, spoken_groups, trouble,
-    whose_made,
+    left_out, lost_with_key, near_day, needed_by_messages, not_backed_up, not_deleted,
+    spoken_groups, trouble, whose_made,
 };
 use super::mail_data::MailData;
 use super::reading_view::Notice;
@@ -178,6 +178,9 @@ pub(crate) struct KeysView {
     is_shown: bool,
     /// What is open, and all that belongs to it.
     piece: Piece,
+    /// What was asked when the question before a key is removed opened last, and how many messages were opened with the key, once that is
+    /// known.
+    counting: Option<(KeysTask, Option<u32>)>,
     /// The keys that are being made, whether their dialog is open or not: a key can't be half made, so closing the dialog doesn't call
     /// it off, and no second one is begun for the same account.
     making: Vec<(AccountId, KeysTask)>,
@@ -243,6 +246,13 @@ impl KeysView {
             Event::Keys(KeysEvent::Done { task, done }) => self.done(*task, done),
             Event::Keys(KeysEvent::NotDone { task, what, why }) => {
                 self.not_done(*task, *what, why);
+            }
+            Event::Keys(KeysEvent::Counted { task, messages }) => {
+                if let Some((asked, count)) = &mut self.counting
+                    && asked == task
+                {
+                    *count = Some(*messages);
+                }
             }
             Event::FileChosen { request, chosen } => self.chosen(*request, chosen),
             Event::Search(SearchEvent::InsideEncrypted(state)) => self.inside = Some(*state),
@@ -431,6 +441,7 @@ impl KeysView {
             From::Remove => Some(self.removal(key)),
             From::Reminder => None,
         });
+        self.count_messages();
     }
 
     /// The setting is changed; keys that couldn't follow are asked for, one after the other.
@@ -1006,7 +1017,19 @@ impl KeysView {
             && self.piece.work().is_none()
         {
             self.piece.turn(Some(self.removal(key)));
+            self.count_messages();
         }
+    }
+
+    /// Asks how many messages need the key, if it is the question before one is removed that has opened. That is there at once.
+    fn count_messages(&mut self) {
+        self.counting = match self.piece.step() {
+            Some(Step::Remove(key)) => {
+                let key = *key;
+                Some((self.send(KeysCommand::CountMessages { key }), None))
+            }
+            _ => None,
+        };
     }
 
     /// The question before a key is removed, or why it can't be yet.
@@ -1641,9 +1664,11 @@ impl KeysView {
         face.step = "remove";
         let name = self.name_of(key);
         face.title = format!("Remove the key for {name}?");
-        // How many messages need it isn't known before opened mail is kept (encryption-core.md, E5).
-        "Without its backup, encrypted mail stays closed, for my-mail too."
-            .clone_into(&mut face.message);
+        face.message = match self.counting {
+            Some((_, Some(count))) => needed_by_messages(count),
+            // Not known yet, or nobody can say.
+            _ => "Without its backup, encrypted mail stays closed, for my-mail too.".to_owned(),
+        };
         let backup = self.row(key).and_then(|row| row.backed_up_at);
         face.notice = match backup {
             Some(at) => format!(

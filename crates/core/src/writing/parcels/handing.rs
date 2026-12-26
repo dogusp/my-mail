@@ -13,8 +13,10 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use my_mail_compose::{AttemptId, FailureReason, OutboxItem, Outcome, State, Wait};
-use my_mail_model::{AccountId, DraftId, Timestamp};
+use my_mail_compose::{
+    AttemptId, FailureReason, OutboxItem, Outcome, Recipient, RecipientEntry, State, Wait,
+};
+use my_mail_model::{AccountId, DraftId, EmailAddress, Timestamp, address_key};
 use my_mail_provider::Client;
 use my_mail_provider::gmail_post::GmailPost;
 use my_mail_provider::post::{MarkError, MessageFacts, Post};
@@ -77,6 +79,25 @@ impl<M> Parcel<M> {
         parcels.iter().any(is_sent) && !parcels.iter().all(is_sent)
     }
 
+    /// Those who have it, and those who don't, by the names they were written with. As a mail stops at the first letter that is refused,
+    /// the first who doesn't have it is the one it was refused for.
+    pub(super) fn who_has_it(&self) -> (Vec<Recipient>, Vec<Recipient>) {
+        let people = self.fields.people();
+        let named = |address: &EmailAddress| {
+            let key = address_key(address.as_str());
+            let mut people = people.iter().flat_map(RecipientEntry::people);
+            let known = people.find(|one| address_key(one.address().as_str()) == key);
+            known.map_or_else(|| Recipient::new("", address.clone()), Clone::clone)
+        };
+        let of = |is_sent: bool| {
+            let parts = self.row.parcels.iter();
+            let parts = parts.filter(|one| (one.state == ParcelState::Sent) == is_sent);
+            let people = parts.flat_map(|one| one.recipients.iter().map(named));
+            people.collect::<Vec<_>>()
+        };
+        (of(true), of(false))
+    }
+
     /// Whether a part of it is certainly still to go, whatever became of the one that is in doubt.
     pub(super) fn has_more(&self) -> bool {
         let mut parcels = self.row.parcels.iter();
@@ -126,6 +147,7 @@ impl<M> Parcel<M> {
 impl Load {
     fn of(parcel: &ParcelRow) -> Self {
         Self {
+            account: parcel.made_of.account,
             file: parcel.bytes.file.clone(),
             look: Look {
                 facts: MessageFacts {

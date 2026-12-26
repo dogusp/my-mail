@@ -77,7 +77,11 @@ fn act() -> impl Strategy<Value = Act> {
         Just(KeyWord::Same),
         Just(KeyWord::Other)
     ];
-    let why = prop_oneof![Just(WhyWithdrawn::Unsafe), Just(WhyWithdrawn::Retired)];
+    let why = prop_oneof![
+        Just(WhyWithdrawn::Unsafe),
+        Just(WhyWithdrawn::Other),
+        Just(WhyWithdrawn::Retired)
+    ];
     prop_oneof![
         4 => (key.clone(), person.clone()).prop_map(|(key, person)| Act::Keep(key, person)),
         1 => key.clone().prop_map(Act::Outdated),
@@ -174,7 +178,12 @@ impl Model {
                 let new = withdrawal(key, why, second);
                 store.withdraw_key(new.clone()).await.unwrap();
                 let known = self.withdrawn.entry(key).or_insert_with(|| new.clone());
-                let is_worse = known.why == WhyWithdrawn::Retired && why == WhyWithdrawn::Unsafe;
+                let rank = |why| match why {
+                    WhyWithdrawn::Retired => 0,
+                    WhyWithdrawn::Other => 1,
+                    WhyWithdrawn::Unsafe => 2,
+                };
+                let is_worse = rank(why) > rank(known.why);
                 let is_earlier = known.why == why
                     && new
                         .since
@@ -353,6 +362,97 @@ async fn an_unsafe_key_is_unsafe_in_every_certificate() {
     assert_eq!(store.key_withdrawal(of(2)).await.unwrap(), Some(own));
     let other = KeyRef::smime(&[8; 300], &certified(&[1]));
     assert_eq!(store.key_withdrawal(other).await.unwrap(), None);
+}
+
+/// Somebody renews with the same key, and the old certificate is taken back without a word about the key: the new one is as good as before.
+#[tokio::test]
+async fn any_other_reason_counts_for_that_certificate_alone() {
+    let world = World::new().await;
+    let of = |certificate| KeyRef::smime(&[9; 300], &certified(&[certificate]));
+    let withdrawn = |certificate, why, second| KeyWithdrawal {
+        key: of(certificate),
+        source: KeySource::Authority,
+        ..withdrawal(1, why, second)
+    };
+    let store = &world.store;
+    let old = withdrawn(1, WhyWithdrawn::Other, 5);
+    store.withdraw_key(old.clone()).await.unwrap();
+    // A better reason doesn't take its place, whether it comes from us or in a statement.
+    let retired = withdrawn(1, WhyWithdrawn::Retired, 4);
+    store.withdraw_key(retired).await.unwrap();
+    let found = store.key_withdrawal(of(1)).await.unwrap();
+    assert_eq!(found, Some(old));
+    assert_eq!(store.key_withdrawal(of(2)).await.unwrap(), None);
+    let better = store.call(|connection, path| {
+        connection
+            .execute_batch("UPDATE withdrawn_keys SET why = 'retired'")
+            .map_err(|error| StoreError::from_sqlite(path, error))
+    });
+    better.await.unwrap_err();
+    // Its issuer finds out that somebody has the key. Now it is lost in both.
+    let stolen = withdrawn(1, WhyWithdrawn::Unsafe, 7);
+    store.withdraw_key(stolen.clone()).await.unwrap();
+    for certificate in [1, 2] {
+        let found = store.key_withdrawal(of(certificate)).await.unwrap();
+        assert_eq!(found.as_ref(), Some(&stolen), "{certificate}");
+    }
+}
+
+/// What can't be read of it may have been the worst, and a better reason that comes then is no error.
+#[tokio::test]
+async fn any_other_reason_that_can_not_be_read_is_the_worst() {
+    let world = World::new().await;
+    let store = &world.store;
+    let new = withdrawal(1, WhyWithdrawn::Other, 5);
+    store.withdraw_key(new).await.unwrap();
+    rows::spoil(store, "UPDATE withdrawn_keys SET learnt_at = 1").await;
+    let retired = withdrawal(1, WhyWithdrawn::Retired, 6);
+    store.withdraw_key(retired).await.unwrap();
+    let found = store.key_withdrawal(reference(1)).await.unwrap().unwrap();
+    assert_eq!(
+        (found.why, found.source),
+        (WhyWithdrawn::Unsafe, KeySource::Unknown)
+    );
+}
+
+/// By these it is seen that whoever vouched for a certificate may not do so any more.
+#[tokio::test]
+async fn the_certificates_that_were_taken_back_are_told() {
+    let world = World::new().await;
+    let store = &world.store;
+    assert_eq!(store.withdrawn_certificates().await.unwrap(), []);
+    let of = |certificate| KeyRef::smime(&[9; 300], &certified(&[certificate]));
+    let withdrawn = |key, why| KeyWithdrawal {
+        key,
+        source: KeySource::Authority,
+        ..withdrawal(1, why, 5)
+    };
+    // One of OpenPGP isn't among them.
+    let pgp = withdrawal(2, WhyWithdrawn::Unsafe, 5);
+    store.withdraw_key(pgp).await.unwrap();
+    let mut expected = vec![
+        (of(1), WhyWithdrawn::Retired),
+        (of(2), WhyWithdrawn::Unsafe),
+    ];
+    for (key, why) in &expected {
+        let new = withdrawn(key.clone(), *why);
+        store.withdraw_key(new).await.unwrap();
+    }
+    let told = store.withdrawn_certificates().await.unwrap();
+    expected.sort_by(|one, other| one.0.certificate().cmp(other.0.certificate()));
+    assert_eq!(told, expected);
+    let found = store.key_withdrawal(of(2)).await.unwrap().unwrap();
+    assert_eq!(found.source, KeySource::Authority);
+    // The same again changes nothing, so nobody is told.
+    let before = *store.written().borrow();
+    let again = withdrawn(of(2), WhyWithdrawn::Unsafe);
+    store.withdraw_key(again).await.unwrap();
+    assert_eq!(store.withdrawn_certificates().await.unwrap(), told);
+    assert_eq!(*store.written().borrow(), before);
+    // A worse reason is another list.
+    let worse = withdrawn(of(1), WhyWithdrawn::Unsafe);
+    store.withdraw_key(worse).await.unwrap();
+    assert_ne!(store.withdrawn_certificates().await.unwrap(), told);
 }
 
 /// Only the copy still has what it was: then it was that, and nothing is in doubt once the two were read together.

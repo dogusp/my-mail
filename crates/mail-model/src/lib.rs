@@ -150,6 +150,6 @@ pub use stored::StoredError;
 pub use taken::{ActsFor, CameByMail, MAX_CAME, TakenBy};
 pub use text::{is_bidi_control, is_default_ignorable};
 pub use time::Timestamp;
-pub use wished::{Counting, WaitingWork};
+pub use wished::{Counting, StillSays, WaitingWork, carried_kind};
 pub use work_times::WorkTimes;
 pub use zone_names::{IANA_OF_WINDOWS, WINDOWS_OF_IANA, iana_zone, windows_zone};

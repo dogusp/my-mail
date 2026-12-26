@@ -95,9 +95,10 @@ Dialog {
                     text: "Looks right"
                     onClicked: dialog.roles.confirm()
                 }
-                Spinner {
-                    visible: dialog.roles.busy
-                    running: visible
+                WaitingLine {
+                    objectName: "rolesSaving"
+                    waiting: dialog.roles.busy
+                    words: "Saving your choice…"
                 }
             }
         }

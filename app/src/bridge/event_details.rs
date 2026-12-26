@@ -12,6 +12,7 @@ use my_mail_core::{
 
 use super::acting;
 use super::calendar::menu_value;
+use super::calendar_change_text::Route;
 use super::calendar_view::editing::first_day;
 use super::compose;
 use super::desktop::ffi::copy_to_clipboard;
@@ -226,7 +227,15 @@ fn files_value(files: &[FileCard]) -> QVariant {
 
 fn notice_value(said: &Said) -> QVariant {
     object([
-        ("icon", text("warning")),
+        // Where there is nothing to decide it is only said.
+        (
+            "icon",
+            text(if said.actions.is_empty() {
+                "info"
+            } else {
+                "warning"
+            }),
+        ),
         ("title", text(said.title)),
         ("text", text(&said.text)),
         ("actions", buttons_value(&said.actions)),
@@ -336,6 +345,11 @@ impl qobject::EventDetails {
                         question.with(|logic| logic.act_in(act, *about, window));
                     });
                 }
+                Effect::CopyEvent(key, title) => {
+                    hub::calendar_question(move |question| {
+                        question.with(|logic| logic.copy(key, title));
+                    });
+                }
                 Effect::Propose(mut about) => {
                     let time = OccurrenceTime::Timed(about.start, about.end);
                     about.change.day = Some(first_day(time, &Wall::system()));
@@ -376,6 +390,7 @@ impl qobject::EventDetails {
         let (calendar, wall) = (Calendar::system(Timestamp::now()), Wall::system());
         let whose = self.logic.account().map_or_else(Whose::default, |account| {
             acting::with(|acting| {
+                let moved = self.logic.moved();
                 let known = acting.categories(account).iter();
                 let colours = known.map(|one| (one.name.clone(), category_colour_id(one.colour)));
                 let summary = acting.data.account(account);
@@ -383,6 +398,8 @@ impl qobject::EventDetails {
                     name: acting.data.name(account).to_owned(),
                     address: summary.map_or_else(String::new, |one| one.address.clone()),
                     colours: colours.collect(),
+                    route: moved
+                        .map_or_else(Route::default, |moved| Route::of(moved, &acting.data)),
                 }
             })
         });

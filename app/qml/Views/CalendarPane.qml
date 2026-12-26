@@ -262,9 +262,11 @@ FocusScope {
                     pane.press(row)
                 else if (event.key === Qt.Key_F2)
                     pane.calendars.rename(row)
-                else if (event.key === Qt.Key_Delete || OwnKeys.deletes(event))
+                else if (event.key === Qt.Key_Delete || OwnKeys.deletes(event)) {
+                    // What it may ask is asked of the keyboard.
+                    listControl.focusReason = Qt.TabFocusReason
                     pane.calendars.deleteRow(row)
-                else
+                } else
                     return
                 event.accepted = true
                 listControl.focusReason = Qt.TabFocusReason
@@ -325,7 +327,10 @@ FocusScope {
             Qt.callLater(pane.keepNaming)
         }
         function onQuestionAsked() {
-            question.open()
+            if (listControl.visualFocus)
+                question.openFromKeyboard()
+            else
+                question.openFromPointer()
         }
     }
 

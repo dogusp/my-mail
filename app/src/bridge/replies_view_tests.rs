@@ -1,4 +1,6 @@
-use my_mail_core::{AccountKind, Problem, ProblemReason, ReminderOf, RepliesMistake, Timestamp};
+use my_mail_core::{
+    AccountKind, Narrowed, Problem, ProblemReason, ReminderOf, RepliesMistake, Timestamp,
+};
 
 use super::super::mail_data::tests::account;
 use super::super::part_missing::SENTENCE;
@@ -43,6 +45,7 @@ fn page(account: AccountId, mode: RepliesMode) -> RepliesPage {
         in_doubt: false,
         mistake: None,
         one_text: false,
+        narrowed: None,
         outside_refused: false,
         missing: [false; 2],
     }
@@ -200,7 +203,10 @@ fn what_is_off_is_turned_on() {
         "Nobody gets an automatic reply. Your last text is kept for the next time."
     );
     assert_eq!((face.save_text, face.can_save), ("", false));
-    assert_eq!(face.foot_text, "Changes here are the same in Outlook.");
+    assert_eq!(
+        face.foot_text,
+        "Every app that uses this account shows the same."
+    );
     assert_eq!(face.text_names, ["Your organisation", "Everyone else"]);
     assert_eq!(bench.view.save(), [] as [Effect; 0]);
 
@@ -338,6 +344,67 @@ fn a_personal_account_has_one_text() {
     assert_eq!(bench.face().text_names, [] as [&str; 0]);
     assert_eq!(bench.view.select_text(1), [] as [Effect; 0]);
     assert_eq!(bench.view.html(), "for colleagues");
+}
+
+/// Google answers again after four days, has its own page, and can narrow who gets one.
+#[test]
+fn an_account_at_google_has_googles_words() {
+    let google = account(AccountKind::GoogleWorkspace, "alex@example.net");
+    let mut bench = Bench {
+        view: RepliesView::default(),
+        work: google.id,
+        own: google.id,
+    };
+    bench.event(&Event::Accounts(vec![google.clone()]));
+    bench.view.open();
+    let one = |mode| RepliesPage {
+        one_text: true,
+        narrowed: Some(Narrowed::Contacts),
+        on: RepliesOn::Off,
+        ..page(google.id, mode)
+    };
+    bench.told(one(RepliesMode::On));
+    let face = bench.face();
+    assert_eq!(
+        face.foot_text,
+        "Each person gets it once, and again if they still write after four days."
+    );
+    assert_eq!(
+        face.narrowed_text,
+        "At Google it is set that only your contacts get this."
+    );
+    bench.told(RepliesPage {
+        problem: Some(problem(ProblemReason::Busy)),
+        ..one(RepliesMode::On)
+    });
+    assert_eq!(
+        bench.face().notice,
+        "Couldn't turn on the automatic replies. Google is slow to answer; nobody gets a reply yet."
+    );
+    bench.told(RepliesPage {
+        state: RepliesState::Unavailable(problem(ProblemReason::NoAnswer)),
+        form: None,
+        ..one(RepliesMode::On)
+    });
+    assert_eq!(
+        bench.face().page_note,
+        "Google didn't answer as expected. Trying again usually helps."
+    );
+    bench.told(RepliesPage {
+        state: RepliesState::NotAllowed,
+        form: None,
+        ..one(RepliesMode::On)
+    });
+    let face = bench.face();
+    // Its link opens the page of whoever is signed in at Google first.
+    assert_eq!(
+        face.page_note,
+        format!(
+            "Your organisation decides that. You can set automatic replies\nin Gmail on the web. If another account\nopens, switch to {} there.",
+            google.address
+        )
+    );
+    assert_eq!(face.page_action, "Open Gmail on the web");
 }
 
 #[test]
@@ -482,7 +549,7 @@ fn what_cannot_be_read_is_never_a_form() {
     let window = ParentWindow::none();
     assert_eq!(
         bench.view.act(window.clone()),
-        [send(RepliesCommand::OpenOutlook { account, window })]
+        [send(RepliesCommand::OpenOnTheWeb { account, window })]
     );
     let url = "https://outlook.office.com/mail/".to_owned();
     let effects = bench.event(&Event::Replies(RepliesEvent::LinkFailed {

@@ -9,7 +9,7 @@ import MyMail
 PickerPopup {
     id: popup
 
-    // The core's `GroupPeople`.
+    // The core's `GroupPeople`, or the `ChipPeople` of a mail.
     required property var picker
 
     property bool browsing: true

@@ -22,7 +22,7 @@ QtObject {
 
     function row(action: string, title: string, line: string, more: var): var {
         return Object.assign({ action: action, title: title, line: line, button: "Change…", warning: false,
-                               control: "button", value: "", checked: false }, more ?? {})
+                               control: "button", value: "", checked: false, choices: [] }, more ?? {})
     }
 
     function record(call: string) {
@@ -58,6 +58,16 @@ QtObject {
         question = asks ? { title: "Your other calendars leave my-mail", act: "Set it up anyway…",
                             text: "This account's calendars and contacts come from dav.example.org. With your own Google client they come from Google. Nothing is deleted at dav.example.org, but my-mail doesn't show it in this account any more. 2 stars that are only on this computer go with them." }
                         : { title: "", text: "", act: "" }
+    }
+    // Its calendar server doesn't say who sends the invitations.
+    function undecided() {
+        rows = rows.concat([row("invitations", "Invitations", "This server doesn't say who sends them.",
+                                { control: "choice", button: "", value: "Ask each time",
+                                  choices: ["Ask each time", "By mail from my-mail", "Tell nobody"] })])
+    }
+    function choose(action: string, index: int) {
+        record("choose " + action + " " + index)
+        rows = rows.map(one => one.action === action ? Object.assign({}, one, { value: one.choices[index] }) : one)
     }
     function press(action: string) {
         record("press " + action)

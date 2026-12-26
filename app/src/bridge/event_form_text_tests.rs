@@ -37,6 +37,7 @@ pub(in crate::bridge) fn form() -> ShownForm {
         is_change: false,
         calendar: None,
         calendars: Vec::new(),
+        is_moving: false,
         says: FormFields {
             title: "Design review".to_owned(),
             place: "Room 4".to_owned(),

@@ -155,7 +155,8 @@ impl RulesView {
             }
             RulesEvent::Failed(problem) => {
                 self.take_back_move();
-                let text = phrases::failed(reason(problem.reason));
+                let text =
+                    phrases::failed(&reason(problem.reason, self.mail.server_name(self.account)));
                 vec![Effect::Tell(Notice::error(text))]
             }
             // The page shows it as it is now, and says so.
@@ -528,13 +529,15 @@ impl RulesView {
         };
         let failed = match &page.state {
             RulesState::Reading if page.rules.is_empty() => return face,
-            RulesState::Unavailable(problem) => Some(reason(problem.reason)),
+            RulesState::Unavailable(problem) => {
+                Some(reason(problem.reason, self.mail.server_name(self.account)))
+            }
             RulesState::Reading | RulesState::Ready => None,
         };
         face.can_add = !page.is_forbidden;
         if page.rules.is_empty() {
-            (face.state, face.page_title, face.page_note) = match failed {
-                Some(why) => ("failed", phrases::not_got(name), why.to_owned()),
+            (face.state, face.page_title, face.page_note) = match &failed {
+                Some(why) => ("failed", phrases::not_got(name), why.clone()),
                 None => (
                     "none",
                     format!("No rules for {name}"),

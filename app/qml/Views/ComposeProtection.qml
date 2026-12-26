@@ -16,7 +16,6 @@ FocusScope {
     readonly property bool asks: shown?.asks ?? false
     // Send stopped before the words were here.
     property bool wanted: false
-    property bool held: false
 
     // What had the keyboard here is gone, or all of the bar.
     signal focusLeft()
@@ -34,27 +33,13 @@ FocusScope {
     }
 
     onWordsChanged: {
-        if (words.length === 0)
-            return
-        Qt.callLater(notice.say)
-        if (wanted)
+        if (words.length > 0 && wanted)
             Qt.callLater(takeFocus)
     }
-    // The buttons of what is settled go, and the bar stays to say who can read it.
-    onShownChanged: Qt.callLater(leaveWhatWent)
-
-    function leaveWhatWent() {
-        const now = Window.activeFocusItem
-        if (visible && held && (!now || !now.visible || now === bar))
-            focusLeft()
-    }
-
-    onActiveFocusChanged: if (visible) held = activeFocus
-    onVisibleChanged: {
-        if (!visible && held) {
-            held = false
-            Qt.callLater(focusLeft)
-        }
+    // The buttons of what is settled go, and the bar stays to say who can read it; or it goes too.
+    KeyboardKeeper {
+        place: bar
+        onLeft: bar.focusLeft()
     }
 
     visible: words.length > 0

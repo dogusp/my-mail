@@ -30,6 +30,14 @@ TestCase {
         }
     }
     Component {
+        id: noticeComponent
+
+        CalendarNotice {
+            width: 280
+            notice: ({ icon: "warning", title: "Were the others told?", text: "my-mail isn't sure." })
+        }
+    }
+    Component {
         id: formComponent
 
         EventFormWindow {
@@ -282,6 +290,63 @@ TestCase {
         tryCompare(got, "activeFocus", true)
         keyClick(Qt.Key_Space)
         verify(window.details.calls.includes("act got-it"))
+    }
+
+    // A move to another calendar takes several steps, and the event says how far it is (§3.29).
+    function test_a_move_that_isnt_done_is_said_over_the_event() {
+        const window = open(eventComponent)
+        window.details.show("beingMoved", true)
+        const notice = part(window, "calendarNotice")
+        verify(notice.visible)
+        compare(notice.Accessible.name, "Still being moved. Other devices may show it in both calendars. my-mail goes on by itself.")
+        verify(!part(notice, "calendarNoticeActions").visible)
+        window.details.show("movedLate", true)
+        verify(notice.Accessible.name.startsWith("Not moved completely my-mail keeps trying."))
+        waitForRendering(window.page)
+        part(notice, "action-got-it").click()
+        verify(window.details.calls.includes("act got-it"))
+        window.details.show("notMoved", true)
+        verify(notice.Accessible.name.startsWith("This event wasn't moved Google refused it."))
+        waitForRendering(window.page)
+        const again = part(notice, "action-again")
+        again.forceActiveFocus(Qt.TabFocusReason)
+        for (const id of ["mail-everyone", "got-it"]) {
+            keyClick(Qt.Key_Tab)
+            tryCompare(part(notice, "action-" + id), "activeFocus", true)
+        }
+        again.click()
+        verify(window.details.calls.includes("act again"))
+    }
+
+    // Each step of a download is a new list: the card with the keyboard is the same one.
+    function test_a_download_leaves_the_keyboard_where_it_is() {
+        const window = open(eventComponent)
+        const details = window.details
+        details.show("review", true)
+        details.files = [details.file("photos.zip", "Downloading… 4.1 of 12 MB", "downloading", 0.34)]
+        waitForRendering(window.page)
+        const card = part(window, "eventFile0")
+        card.forceActiveFocus(Qt.TabFocusReason)
+        verify(card.activeFocus)
+        details.files = [details.file("photos.zip", "Downloading… 8 of 12 MB", "downloading", 0.66)]
+        wait(20)
+        verify(card.activeFocus)
+        verify(part(window, "eventFile0") === card)
+        compare(card.progress, 0.66)
+    }
+
+    // The words of the notice change while it stands: they are said, the same ones only once.
+    function test_a_notice_that_changes_is_said() {
+        const notice = createTemporaryObject(noticeComponent, testCase)
+        const said = []
+        notice.announced.connect(text => said.push(text))
+        tryVerify(() => said.length === 1)
+        notice.notice = { icon: "warning", title: "Were the others told?", text: "Nobody was told." }
+        tryVerify(() => said.length === 2)
+        verify(said[1].endsWith("Nobody was told."))
+        notice.visible = false
+        notice.visible = true
+        tryVerify(() => said.length === 3)
     }
 
     function test_the_files_of_an_event_are_opened_and_saved() {

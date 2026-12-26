@@ -3,8 +3,8 @@
 
 use my_mail_core::calendar::{
     CalendarRights, CutLosses, CutPart, CutSince, EventCall, EventDraft, EventSeen, EventTime,
-    EventWish, EventWork, FilesWish, ItemCall, ItemChangeId, Key, Look, NewEventFile, NewItemKey,
-    NotNow, Shape, Shift, SinceCut, Telling, Told, WholeLosses,
+    EventWish, EventWork, FilesWish, ItemCall, ItemChangeId, Key, Look, MoveCall, NewEventFile,
+    NewItemKey, NotNow, Shape, Shift, SinceCut, Telling, Told, WholeLosses,
 };
 use my_mail_core::{ClaimedAddress, DisplayName, Mailbox};
 
@@ -148,6 +148,7 @@ impl Run {
             step: 40,
             undo_until: for_millis.map(now),
             tells,
+            whom: Vec::new(),
         }));
     }
 
@@ -168,6 +169,7 @@ impl Run {
             needed_by: Vec::new(),
             told: ToldGuests::default(),
             told_before: ToldGuests::default(),
+            moved: None,
         }
     }
 }
@@ -176,7 +178,7 @@ fn told(effects: &[Effect]) -> Vec<(&str, bool)> {
     effects
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Tell(notice) | Effect::TellInTurn(notice, _) => {
+            Effect::Tell(notice) | Effect::TellInTurn(notice, _) | Effect::TellBoth(notice, _) => {
                 Some((notice.text.as_str(), notice.error))
             }
             _ => None,
@@ -196,6 +198,7 @@ fn a_change_is_done_and_counts_down_until_undo_is_over() {
                 step,
                 notice,
                 starts,
+                second: None,
             },
         ] => (*step, notice.text.clone(), *starts, notice.offer.clone()),
         other => panic!("{other:?}"),
@@ -281,6 +284,59 @@ fn a_key_that_is_held_down_deletes_once() {
     run.effects();
     run.is_done(1, 0, Some(5_000));
     assert!(matches!(run.effects().as_slice(), [Effect::Count { .. }]));
+}
+
+/// Beside Undo one can write to those who are told of another time, from the account the meeting is in.
+#[test]
+fn a_message_can_go_with_another_time() {
+    let mara = Mailbox {
+        name: DisplayName::new("Mara Lindqvist"),
+        address: ClaimedAddress::new("mara@example.org"),
+    };
+    let unread = Mailbox {
+        name: DisplayName::new("Somebody"),
+        address: ClaimedAddress::new("nowhere"),
+    };
+    let time = || Doing::Time("Fri 18 December, 09:00".to_owned());
+    let done = |request, for_millis: Option<i64>, whom: &[&Mailbox]| CalendarEvent::Done {
+        request,
+        step: 40,
+        undo_until: for_millis.map(now),
+        tells: 2,
+        whom: whom.iter().copied().cloned().collect(),
+    };
+    let mut run = Run::new();
+    let write = || Offer::WriteTo {
+        account: run.account,
+        to: vec![recipient(&mara).expect("an address")],
+        subject: Subject::new("Design review"),
+    };
+    let wanted = Some(("Add a message", write()));
+    run.logic.act(shift(), about(time()));
+    run.effects();
+    run.hear(done(1, Some(10_000), &[&mara, &unread]));
+    let seconds = |effects: Vec<Effect>| {
+        effects.into_iter().find_map(|effect| match effect {
+            Effect::Count { second, .. } => Some(second),
+            _ => None,
+        })
+    };
+    assert_eq!(seconds(run.effects()), Some(wanted.clone()));
+    // Nobody who can be written to, and a change of something else.
+    for (request, doing, whom) in [(2, time(), &unread), (3, Doing::Change, &mara)] {
+        run.logic.act(shift(), about(doing));
+        run.effects();
+        run.hear(done(request, Some(10_000), &[whom]));
+        assert_eq!(seconds(run.effects()), Some(None));
+    }
+    // Without time for Undo it is the toast's one button.
+    run.logic.act(shift(), about(time()));
+    run.effects();
+    run.hear(done(4, None, &[&mara]));
+    let told = notices(run.effects());
+    let last = told.last().expect("a toast");
+    assert_eq!(last.text, "Telling 2 people about the new time");
+    assert_eq!(last.offer, wanted);
 }
 
 #[test]
@@ -609,6 +665,108 @@ fn what_cant_be_done_is_said_and_goes_back() {
     assert!(effects.contains(&Effect::PutBack));
 }
 
+/// Makes this one the calendar for new events, and lets that one be read or not.
+fn listed(run: &mut Run, for_new: Option<i64>, sees: bool) {
+    let mut calendars = run.logic.calendars.clone();
+    for one in &mut calendars {
+        one.offers.is_for_new = Some(one.id) == for_new.map(id);
+        one.rights.see_details = sees;
+    }
+    run.hear(CalendarEvent::Calendars(calendars));
+}
+
+#[test]
+fn what_can_only_be_read_is_copied_to_the_users_calendar() {
+    let mut run = Run::new();
+    listed(&mut run, Some(2), true);
+    let read_only = |request| CalendarEvent::CannotBeDone {
+        request,
+        why: Cannot::NotNow(NotNow::ReadOnly),
+    };
+    run.logic.act(delete(), about(Doing::Delete));
+    run.effects();
+    run.hear(read_only(1));
+    let said = notices(run.effects());
+    let [notice] = said.as_slice() else {
+        panic!("{said:?}")
+    };
+    assert!(notice.error && notice.text.ends_with("can only be read."));
+    let title = "Design review".to_owned();
+    let offer = Offer::CopyEvent {
+        key: KEY,
+        title: title.clone(),
+    };
+    assert_eq!(notice.offer, Some(("Copy to my calendar", offer)));
+
+    run.logic.copy(KEY, title.clone());
+    let (request, act, agreed) = run.asked();
+    let copy = Act::Copy {
+        key: KEY,
+        to: id(2),
+    };
+    assert_eq!((act, agreed), (copy, Agreed::default()));
+    run.is_done(request, 0, Some(10_000));
+    let effects = run.effects();
+    let to = run.logic.name_of(Some(id(2)));
+    let counted = effects.iter().find_map(|effect| match effect {
+        Effect::Count { notice, .. } => Some(notice),
+        _ => None,
+    });
+    let counted = counted.expect("a toast with Undo");
+    assert_eq!(counted.text, format!("Copied “Design review” to {to}"));
+    assert_eq!(
+        counted.offer.as_ref().map(|(words, _)| *words),
+        Some("Undo")
+    );
+    // Nothing of it was held in the grid or written in the small panel.
+    assert!(!effects.contains(&Effect::Landed) && !effects.contains(&Effect::Made(true)));
+
+    // It can't go there either: that is said once, and not offered again.
+    run.logic.copy(KEY, title.clone());
+    // A double click makes one copy.
+    run.logic.copy(KEY, title.clone());
+    let (request, ..) = run.asked();
+    run.hear(read_only(request));
+    let effects = run.effects();
+    assert_eq!(
+        told(&effects),
+        [(format!("{to} can only be read.").as_str(), true)]
+    );
+    assert!(notices(effects).iter().all(|notice| notice.offer.is_none()));
+
+    assert_eq!(run.logic.queue.len(), 0);
+
+    // It is private, and nothing is there.
+    run.logic.copy(KEY, title.clone());
+    let (request, ..) = run.asked();
+    run.asks(request, Question::CopyNotPrivate);
+    let face = run.face();
+    assert_eq!(face.title, format!("Copy “Design review” to {to}?"));
+    assert_eq!(face.lines[0].title, "It isn't private there");
+    assert_eq!((face.act, face.focused), ("Copy anyway", "back"));
+    run.logic.act_on("");
+    let (request, _, agreed) = run.asked();
+    assert!(agreed.losses);
+    run.is_done(request, 0, Some(10_000));
+    run.effects();
+
+    // Nothing to copy it to, or nothing to be seen of it.
+    for (for_new, sees) in [(None, true), (Some(2), false)] {
+        listed(&mut run, for_new, sees);
+        run.logic.act(delete(), about(Doing::Delete));
+        let (request, ..) = run.asked();
+        run.hear(read_only(request));
+        assert!(
+            notices(run.effects())
+                .iter()
+                .all(|notice| notice.offer.is_none())
+        );
+    }
+    listed(&mut run, None, true);
+    run.logic.copy(KEY, title);
+    assert_eq!(run.effects(), []);
+}
+
 #[test]
 fn somebody_elses_meeting_says_whose_it_is() {
     let mut run = Run::new();
@@ -697,6 +855,7 @@ fn a_proposal_is_told_with_its_undo() {
         step: 4,
         undo_until: Some(now(10_000)),
         tells: 1,
+        whom: Vec::new(),
     });
     let effects = run.effects();
     let Some(Effect::Count {
@@ -790,6 +949,7 @@ fn a_move_that_makes_it_anew_is_asked_about() {
             two,
             only_cancelled,
         },
+        is_silent: false,
         losses: Box::default(),
     };
     run.asks(1, question(0, 0));
@@ -817,6 +977,16 @@ fn a_move_that_makes_it_anew_is_asked_about() {
     assert_eq!(run.face().act, "Move and tell them");
     let lines = run.face().lines;
     assert_eq!(lines[0].title, "1 person only gets a cancellation");
+    // The user wants nobody told, which was asked before.
+    run.logic.act_on("");
+    let (request, ..) = run.asked();
+    let mut silent = question(4, 0);
+    if let Question::Move { is_silent, .. } = &mut silent {
+        *is_silent = true;
+    }
+    run.asks(request, silent);
+    assert_eq!(run.face().act, "Move");
+    assert_eq!(run.face().lines[0].title, "4 people aren't told");
 }
 
 #[test]
@@ -930,14 +1100,6 @@ fn a_change_that_failed_can_be_tried_again() {
         "Couldn't save “Site visit”. This server didn't answer."
     );
     assert_eq!(
-        said(&mut run, Deed::Move, WhyNot::Gone),
-        "“Site visit” was deleted by somebody else. There was nothing to move."
-    );
-    assert_eq!(
-        said(&mut run, Deed::Move, WhyNot::NoAnswer),
-        "Couldn't move “Site visit”."
-    );
-    assert_eq!(
         said(&mut run, Deed::Delete, WhyNot::Refused),
         "Couldn't cancel “Site visit”. It is still in the calendar."
     );
@@ -945,10 +1107,292 @@ fn a_change_that_failed_can_be_tried_again() {
         said(&mut run, Deed::DeleteLater, WhyNot::Refused),
         "Couldn't cancel “Site visit”. It is still in the calendar."
     );
+    // It may be gone all the same.
+    assert_eq!(
+        said(&mut run, Deed::DeleteLater, WhyNot::NotSeen),
+        "Nobody can say whether “Site visit” was cancelled."
+    );
     assert_eq!(
         said(&mut run, Deed::ChangeLater, WhyNot::NotSupported),
         "Couldn't save “Site visit”. This calendar can't keep that."
     );
+}
+
+/// A series that goes from "Calendar" to "Team", and how it stands.
+fn moving(run: &Run, stands: Stands) -> WaitingChange {
+    let place = |raw, name: &str| MovePlace {
+        calendar: id(raw),
+        account: run.account,
+        name: name.to_owned(),
+    };
+    WaitingChange {
+        moved: Some(Moving {
+            events: Vec::new(),
+            is_series: true,
+            from: Some(place(1, "Calendar")),
+            to: Some(place(2, "Team")),
+            come_back: Vec::new(),
+            has_begun: true,
+            is_late: false,
+            is_said: false,
+            begins_anew: true,
+        }),
+        ..run.change(Deed::Move, stands)
+    }
+}
+
+#[test]
+fn a_move_that_stopped_says_where_the_event_is_and_begins_anew() {
+    let mut run = Run::new();
+    let home = run.logic.name_of(Some(id(1)));
+    let show = ("Show", Offer::EventWindow(KEY));
+    for (stands, words) in [
+        (
+            Stands::Failed(WhyNot::Refused),
+            format!("Couldn't move “Site visit”. It is still in {home}."),
+        ),
+        (
+            Stands::Asks(Asks::ChangedElsewhere),
+            "“Site visit” was changed by somebody else, so it wasn't moved.".to_owned(),
+        ),
+    ] {
+        let change = moving(&run, stands);
+        run.hear(CalendarEvent::Changes(vec![change.clone()]));
+        run.hear(CalendarEvent::Stopped(Box::new(change.clone())));
+        let again = Offer::GoOnWith(Box::new(change.clone()));
+        let notice = Notice {
+            offer: Some(("Try again", again)),
+            ..Notice::error(words)
+        };
+        assert_eq!(run.effects(), [Effect::TellBoth(notice, show.clone())]);
+        // Its button asks all of it again.
+        run.logic.resolve(&change, Resolve::GoOn, None);
+        let (request, act, agreed) = run.asked();
+        assert_eq!(
+            (act, agreed),
+            (Act::GoOn { id: change.id }, Agreed::default())
+        );
+        run.asks(
+            request,
+            Question::Move {
+                is_made_anew: true,
+                mails: MoveMails {
+                    two: 2,
+                    only_cancelled: 0,
+                },
+                is_silent: false,
+                losses: Box::default(),
+            },
+        );
+        let (face, team) = (run.face(), run.logic.name_of(Some(id(2))));
+        assert_eq!(
+            face.title,
+            format!("Move the series “Site visit” to {team}?")
+        );
+        assert_eq!(face.act, "Move and tell them");
+        run.logic.back();
+        run.effects();
+    }
+    // Where it can't be shown any more there is one button.
+    let change = WaitingChange {
+        key: None,
+        ..moving(&run, Stands::Failed(WhyNot::Refused))
+    };
+    run.hear(CalendarEvent::Stopped(Box::new(change)));
+    let effects = run.effects();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::TellInTurn(
+            Notice {
+                offer: Some(("Try again", _)),
+                ..
+            },
+            None
+        )]
+    ));
+}
+
+#[test]
+fn a_move_that_would_bring_meetings_back_is_only_shown() {
+    let mut run = Run::new();
+    let mut change = moving(&run, Stands::Asks(Asks::WouldComeBack));
+    for (count, words) in [
+        (
+            0,
+            "“Site visit” wasn't moved: called-off meetings would come back.",
+        ),
+        (
+            1,
+            "“Site visit” wasn't moved: 1 called-off meeting would come back.",
+        ),
+        (
+            2,
+            "“Site visit” wasn't moved: 2 called-off meetings would come back.",
+        ),
+    ] {
+        let day = my_mail_core::calendar::OccurrenceKey::Day(day(29));
+        if let Some(moved) = &mut change.moved {
+            moved.come_back = vec![day; count];
+        }
+        run.hear(CalendarEvent::Stopped(Box::new(change.clone())));
+        let notice = Notice {
+            offer: Some(("Show", Offer::EventWindow(KEY))),
+            ..Notice::error(words.to_owned())
+        };
+        assert_eq!(run.effects(), [Effect::TellInTurn(notice, None)]);
+    }
+}
+
+/// Nobody can say how far it came: the same move is asked for once more, by the name what it made has.
+#[test]
+fn a_move_nobody_can_say_the_end_of_goes_on_as_the_same_one() {
+    let mut run = Run::new();
+    for stands in [
+        Stands::Failed(WhyNot::NoAnswer),
+        Stands::Asks(Asks::WasItDone),
+    ] {
+        let mut change = moving(&run, stands);
+        if let Some(moved) = &mut change.moved {
+            moved.begins_anew = false;
+        }
+        run.hear(CalendarEvent::Stopped(Box::new(change.clone())));
+        let words = "“Site visit” may be in both calendars. my-mail couldn't find out how far the move came.";
+        assert_eq!(told(&run.effects()), [(words, true)]);
+        run.logic.resolve(&change, Resolve::GoOn, None);
+        let id = change.id;
+        let sent = match stands {
+            Stands::Failed(_) => CalendarCommand::TryAgain { id },
+            _ => CalendarCommand::Decide {
+                id,
+                decision: Decision::GoOn,
+                knows: ToldGuests::default(),
+            },
+        };
+        assert_eq!(run.effects(), [Effect::Send(sent)]);
+    }
+}
+
+#[test]
+fn a_move_of_what_somebody_deleted_is_over_once_it_is_said() {
+    let mut run = Run::new();
+    let mut change = moving(&run, Stands::Failed(WhyNot::Gone));
+    change.told.invited = true;
+    run.hear(CalendarEvent::Stopped(Box::new(change.clone())));
+    let words = "“Site visit” was deleted by somebody else. There was nothing to move.";
+    let notice = Notice {
+        error: false,
+        ..Notice::error(words.to_owned())
+    };
+    let over = CalendarCommand::LetGo {
+        id: change.id,
+        knows: change.told,
+        with: Vec::new(),
+    };
+    assert_eq!(run.effects(), [Effect::TellInTurn(notice, Some(over))]);
+}
+
+#[test]
+fn a_move_that_takes_a_day_is_said_once() {
+    let mut run = Run::new();
+    let mut change = moving(
+        &run,
+        Stands::OnItsWay {
+            undo_until: None,
+            retry_at: None,
+        },
+    );
+    run.hear(CalendarEvent::Changes(vec![change.clone()]));
+    assert_eq!(run.effects(), []);
+    if let Some(moved) = &mut change.moved {
+        moved.is_late = true;
+    }
+    run.hear(CalendarEvent::Changes(vec![change.clone()]));
+    let words =
+        "“Site visit” may be in both calendars. my-mail couldn't finish moving it yet.".to_owned();
+    let notice = Notice {
+        offer: Some(("Show", Offer::EventWindow(KEY))),
+        ..Notice::error(words)
+    };
+    let said = CalendarCommand::SaidLate { id: change.id };
+    assert_eq!(run.effects(), [Effect::TellInTurn(notice, Some(said))]);
+    run.hear(CalendarEvent::Changes(vec![change.clone()]));
+    assert_eq!(run.effects(), []);
+
+    // After a restart it is known that it was said.
+    let mut run = Run::new();
+    if let Some(moved) = &mut change.moved {
+        moved.is_said = true;
+    }
+    run.hear(CalendarEvent::Changes(vec![change]));
+    assert_eq!(run.effects(), []);
+}
+
+/// Nothing over the event says what mail the guests may have: the core has that asked.
+#[test]
+fn a_move_nobody_can_say_the_end_of_is_not_let_go_as_if_its_mails_were_known() {
+    let mut run = Run::new();
+    let mut change = moving(&run, Stands::Failed(WhyNot::NotSeen));
+    change.told.invited = true;
+    if let Some(moved) = &mut change.moved {
+        moved.begins_anew = false;
+    }
+    run.logic.resolve(&change, Resolve::LetGo, None);
+    let sent = CalendarCommand::LetGo {
+        id: change.id,
+        knows: ToldGuests::default(),
+        with: Vec::new(),
+    };
+    assert_eq!(run.effects(), [Effect::Send(sent)]);
+}
+
+/// The notice over the event said what mail the guests may have, so letting the move go asks nothing.
+#[test]
+fn a_move_is_let_go_by_somebody_who_knows_of_the_mails() {
+    let mut run = Run::new();
+    let mut change = moving(&run, Stands::Failed(WhyNot::Refused));
+    (change.told.invited, change.told_before.called_off) = (true, true);
+    run.logic.resolve(&change, Resolve::LetGo, Some(4));
+    let sent = CalendarCommand::LetGo {
+        id: change.id,
+        knows: ToldGuests {
+            invited: true,
+            called_off: true,
+        },
+        with: Vec::new(),
+    };
+    assert_eq!(run.effects(), [Effect::Send(sent)]);
+    // More was handed out in the same moment.
+    run.hear(CalendarEvent::MayHaveHeard(Box::new(change)));
+    assert_eq!(
+        run.face().title,
+        "The 2 people may have got an invitation and its cancellation. This meeting still takes place."
+    );
+}
+
+#[test]
+fn a_move_that_came_out_otherwise_leads_to_the_event() {
+    let mut run = Run::new();
+    let call = ItemCall::Move(MoveCall {
+        from: "calendar-1".parse().expect("an id"),
+        event: "event-1".parse().expect("an id"),
+        account: None,
+        to: "calendar-2".parse().expect("an id"),
+        key: NewItemKey::random(now(0)),
+        telling: Telling::Nobody,
+        called_off: None,
+        at: now(0),
+    });
+    let moved = After {
+        call,
+        is_as_wished: false,
+        ..files_changed(&run, 5, FilesWish::default(), Told::Nobody)
+    };
+    run.hear(CalendarEvent::After(vec![moved]));
+    let effects = run.effects();
+    let words = "“Offsite” was moved, but something is different there. Look it over.";
+    assert_eq!(told(&effects), [(words, false)]);
+    let open = Some(("Open", Offer::EventWindow(KEY)));
+    assert_eq!(notices(effects)[0].offer, open);
 }
 
 /// A calendar itself: nothing is asked about it but whether to go on, and nothing about guests.
@@ -1879,6 +2323,7 @@ fn a_question_that_comes_again_shows_the_new_number_and_begins_at_the_way_back()
             two,
             only_cancelled: 0,
         },
+        is_silent: false,
         losses: Box::default(),
     };
     let second = |guests| Question::SecondMail {
@@ -1967,6 +2412,92 @@ fn a_form_is_asked_about_in_its_own_window() {
         },
     );
     assert_eq!(run.face().owner, "");
+}
+
+/// A form stays open when its event goes to another calendar, and is asked about in its window.
+#[test]
+fn a_move_from_a_form_is_asked_in_its_window_and_leaves_it_open() {
+    let mut run = Run::new();
+    let act = || Act::Move {
+        key: KEY,
+        to: id(2),
+    };
+    let doing = || Doing::Move {
+        to: "Work · Team".to_owned(),
+        series: false,
+    };
+    run.logic.act_of_form(5, act(), about(doing()));
+    // Once at a time.
+    run.logic.act_of_form(5, act(), about(doing()));
+    assert_eq!(run.asked(), (1, act(), Agreed::default()));
+    let question = run.who_tells(2);
+    run.asks(1, question);
+    assert_eq!(run.face().owner, "5");
+    run.logic.back();
+    let effects = run.effects();
+    assert!(effects.contains(&Effect::FormStays(5, None)), "{effects:?}");
+    assert!(!effects.contains(&Effect::PutBack));
+
+    run.logic.act_of_form(5, act(), about(doing()));
+    run.effects();
+    run.is_done(2, 0, Some(5_000));
+    let effects = run.effects();
+    assert!(effects.contains(&Effect::FormStays(5, None)), "{effects:?}");
+    assert!(!effects.contains(&Effect::Landed));
+
+    // Closed while it is asked: nothing is moved.
+    run.logic.act_of_form(5, act(), about(doing()));
+    run.effects();
+    let question = run.who_tells(2);
+    run.asks(3, question);
+    run.hear(CalendarEvent::FormEnded {
+        form: 5,
+        end: FormEnd::Unchanged,
+    });
+    assert_eq!(run.face().owner, "");
+    let is_sent = |effect: &Effect| matches!(effect, Effect::Send(CalendarCommand::Act { .. }));
+    assert!(!run.effects().iter().any(is_sent));
+}
+
+/// The form is closed while it is still looked into what comes along: the core moves the event all the same.
+#[test]
+fn a_move_from_a_form_that_is_closed_keeps_its_undo_and_its_questions() {
+    for asks in [false, true] {
+        let mut run = Run::new();
+        let act = Act::Move {
+            key: KEY,
+            to: id(2),
+        };
+        let doing = Doing::Move {
+            to: "Work · Team".to_owned(),
+            series: false,
+        };
+        run.logic.act_of_form(5, act, about(doing));
+        let effects = run.effects();
+        assert!(effects.contains(&Effect::Checking(true)), "{effects:?}");
+        run.hear(CalendarEvent::FormEnded {
+            form: 5,
+            end: FormEnd::Unchanged,
+        });
+        let is_sent = |effect: &Effect| matches!(effect, Effect::Send(_));
+        assert!(!run.effects().iter().any(is_sent), "it is asked for once");
+        if asks {
+            let question = run.who_tells(2);
+            run.asks(1, question);
+            let face = run.face();
+            assert_ne!(face.kind, "");
+            assert_eq!(face.owner, "", "it is asked in the calendar");
+            continue;
+        }
+        run.is_done(1, 0, Some(5_000));
+        let effects = run.effects();
+        assert!(run.logic.is_counting());
+        let undo = |effect: &Effect| {
+            matches!(effect, Effect::Count { notice, .. }
+                if notice.offer.as_ref().is_some_and(|(words, _)| *words == "Undo"))
+        };
+        assert!(effects.iter().any(undo), "{effects:?}");
+    }
 }
 
 #[test]
@@ -2170,6 +2701,7 @@ fn every_event_it_takes_in_is_handed_to_it() {
             step: 1,
             undo_until: Some(now(1)),
             tells: 0,
+            whom: Vec::new(),
         },
         CalendarEvent::Asks {
             request: 1,
@@ -2536,8 +3068,19 @@ fn what_comes_along_with_a_move_is_being_checked() {
             two: 0,
             only_cancelled: 0,
         },
+        is_silent: false,
         losses: Box::default(),
     };
+    // One that stopped is looked into anew, and no other change that goes on.
+    let mut run = Run::new();
+    let stopped = moving(&run, Stands::Failed(WhyNot::Refused));
+    run.logic.resolve(&stopped, Resolve::GoOn, None);
+    assert_eq!(checks(&mut run), Some(true));
+    let mut run = Run::new();
+    let go_on = Act::GoOn { id: stopped.id };
+    run.logic.act(go_on, about(Doing::Change));
+    assert_eq!(checks(&mut run), None);
+
     let mut run = Run::new();
     run.logic.act(shift(), about(Doing::Change));
     assert_eq!(checks(&mut run), None, "nothing else is looked into");

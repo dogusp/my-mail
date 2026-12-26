@@ -3,12 +3,21 @@
 //!
 //! **What failed, or waits for the user, stays laid over**, so that no word the user wrote disappears. Only what would take
 //! something away (deleting, ending a series, moving) is not: then the event is there with its sign.
+//!
+//! **What is wished of a series, and the meetings in it that differ.** They are shown as the server will have them, and the servers do not agree:
+//! - In a file (`CalDAV`) a meeting that differs is written too. It takes what it had from the series
+//!   ([`EventRecord::with_series_wish`]), and comes along into the new series of a cut.
+//! - At Google and Microsoft it stays as it is, and what differs after a cut is lost, as the user was told.
+//! - Microsoft puts all of them back, and those that were called off, when the series takes place otherwise.
+//!
+//! The user's changes of a meeting and those of its series are laid in the order they were made: from its first change on a meeting differs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use my_mail_model::{
     Answer, CalendarRecord, Day, EventKind, EventRecord, EventTime, EventWish, EventWork,
-    OccurrenceKey, OccurrenceTime, RepeatEnd, Repeats, StoredEvent, Timestamp, WaitingWork,
+    OccurrenceKey, OccurrenceTime, Reminder, RepeatEnd, Repeats, StoredEvent, Timestamp,
+    WaitingWork,
 };
 use rusqlite::params;
 
@@ -74,6 +83,24 @@ const fn waits(state: ItemState) -> i64 {
     }
 }
 
+/// What is wished of a series.
+struct Wished {
+    /// The change that says so.
+    change: i64,
+    /// The series as it was before.
+    before: EventRecord,
+    wish: EventWish,
+}
+
+/// What a new series has from the one it is cut from, beside what that says itself: by the keys of its occurrences.
+#[derive(Default)]
+struct Along {
+    /// The meetings that differ, and whether their description is that of an older version.
+    apart: BTreeMap<String, (EventRecord, bool)>,
+    /// Those that were called off.
+    off: BTreeSet<String>,
+}
+
 /// A single event or a series as it is shown.
 #[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub(super) struct Root {
@@ -86,8 +113,11 @@ pub(super) struct Root {
     /// It ends before this occurrence.
     ends_before: Option<OccurrenceKey>,
     goes_to: Option<i64>,
-    /// What is wished of all of it.
-    wishes: Vec<EventWish>,
+    /// What is wished of all of it, in order.
+    wishes: Vec<Wished>,
+    /// The last change by which it takes place otherwise.
+    placed_by: Option<i64>,
+    along: Along,
     waits: i64,
     /// The server has said nothing of it yet.
     pub(super) is_new: bool,
@@ -98,23 +128,40 @@ pub(super) struct Root {
 impl Root {
     /// One occurrence as the series has it.
     pub(super) fn at(&self, key: OccurrenceKey) -> EventRecord {
+        self.at_when(&self.event, key)
+    }
+
+    /// The same when the series was `event`.
+    fn at_when(&self, event: &EventRecord, key: OccurrenceKey) -> EventRecord {
         let named = EventRecord {
             time: self.named.0.clone(),
             moments: self.named.1,
-            ..self.event.clone()
+            ..event.clone()
         };
         let there = named.occurrence(key);
-        if self.event.time == self.named.0 {
+        if event.time == self.named.0 {
             return there;
         }
         let days = i64::from(there.time.first_day().epoch_days())
             - i64::from(self.named.0.first_day().epoch_days());
-        let time = self.event.time.moved(days);
+        let time = event.time.moved(days);
         EventRecord {
-            time: time.unwrap_or_else(|| self.event.time.clone()),
+            time: time.unwrap_or_else(|| event.time.clone()),
             moments: None,
             ..there
         }
+    }
+
+    /// The meetings that come along into this new series, as they are with what is wished of it since.
+    pub(super) fn along(&self, usual: &[Reminder]) -> BTreeMap<String, EventRecord> {
+        let all = self.along.apart.iter();
+        all.map(|(key, (event, _))| {
+            let event = self.wishes.iter().fold(event.clone(), |event, wished| {
+                event.with_series_wish(&wished.before, &wished.wish, usual)
+            });
+            (key.clone(), event)
+        })
+        .collect()
     }
 
     fn lay(&mut self, change: &ChangeRow, record: &CalendarRecord) {
@@ -133,8 +180,16 @@ impl Root {
         self.moves |= work.moves();
         match work {
             EventWork::Change { wish, .. } => {
-                self.event = self.event.with(wish, &record.usual_reminders);
-                self.wishes.push((**wish).clone());
+                let after = self.event.with(wish, &record.usual_reminders);
+                let before = std::mem::replace(&mut self.event, after);
+                if (&before.time, &before.kind) != (&self.event.time, &self.event.kind) {
+                    self.placed_by = Some(change.id);
+                }
+                self.wishes.push(Wished {
+                    change: change.id,
+                    before,
+                    wish: (**wish).clone(),
+                });
             }
             EventWork::Answer { reply, .. } => self.event = self.event.answered(reply),
             EventWork::Delete { .. } => self.is_deleted = true,
@@ -177,6 +232,8 @@ pub(super) fn root(
         ends_before: None,
         goes_to: None,
         wishes: Vec::new(),
+        placed_by: None,
+        along: Along::default(),
         waits: 0,
         is_new: false,
         is_old: false,
@@ -219,7 +276,11 @@ pub(super) fn root(
                 let Some(series) = self::root(db, calendar, &from, before)? else {
                     return Ok(None);
                 };
-                later_part(&series, key, id, wish, calendar)
+                let along = comes_along(db, calendar, (&from, &series), (key, before), &id, wish)?;
+                Root {
+                    along,
+                    ..later_part(&series, key, id, wish, calendar)
+                }
             }
             _ => return Ok(None),
         };
@@ -272,18 +333,95 @@ fn later_part(
         ends_before: None,
         goes_to: None,
         wishes: Vec::new(),
+        placed_by: None,
+        along: Along::default(),
         waits: 0,
         is_new: true,
         is_old: series.is_old,
     }
 }
 
-/// The occurrences of a series the server says do not take place.
-pub(super) fn left_out(
+/// What the new series called `to` has from `from`, by a cut at a key, with the changes before that cut (`cut`).
+fn comes_along(
     db: Db<'_>,
-    calendar: i64,
-    series: &str,
+    calendar: &CalendarRow,
+    from: (&EventRow, &Root),
+    cut: (OccurrenceKey, i64),
+    to: &my_mail_model::RemoteId,
+    wish: &EventWish,
+) -> Result<Along, StoreError> {
+    let ((row, series), (first, upto)) = (from, cut);
+    let first = first.to_string();
+    let mut off = called_off(db, calendar, row.family(), Some(series))?;
+    let mut apart = BTreeMap::new();
+    for part in EventRow::parts(db, row.calendar, row.family())? {
+        if part.key < first {
+            continue;
+        }
+        let Some(shown) = part_before(db, calendar, &part, Some(series), upto)? else {
+            continue;
+        };
+        if shown.is_deleted {
+            off.insert(part.key);
+        } else if shown.speaks {
+            apart.insert(part.key, (shown.event, shown.is_old));
+        }
+    }
+    let usual = &calendar.record.usual_reminders;
+    // It waits itself, and may not have been worked out yet.
+    for (key, event) in series.along(usual) {
+        let is_old = series
+            .along
+            .apart
+            .get(&key)
+            .is_some_and(|(_, is_old)| *is_old);
+        apart.entry(key).or_insert((event, is_old));
+    }
+    off.retain(|key| *key >= first);
+    apart.retain(|key, _| calendar.is_in_files && *key >= first && !off.contains(key));
+    for (event, _) in apart.values_mut() {
+        *event = event.with_series_wish(&series.event, wish, usual);
+        event.id = to.clone();
+        event.version = None;
+        if let EventKind::Occurrence {
+            series, differs, ..
+        } = &mut event.kind
+        {
+            *series = to.clone();
+            *differs = true;
+        }
+    }
+    Ok(Along { apart, off })
+}
+
+/// The change of a series after which its server puts back what differs in it.
+fn put_back(calendar: &CalendarRow, series: Option<&Root>) -> Option<i64> {
+    series
+        .and_then(|series| series.placed_by)
+        .filter(|_| calendar.is_counted_there)
+}
+
+/// The occurrences of a series that do not take place, as it is shown.
+pub(super) fn called_off(
+    db: Db<'_>,
+    calendar: &CalendarRow,
+    name: &str,
+    series: Option<&Root>,
 ) -> Result<BTreeSet<String>, StoreError> {
+    if put_back(calendar, series).is_some() {
+        return Ok(BTreeSet::new());
+    }
+    let mut off = left_out(db, calendar.id, name)?;
+    off.extend(
+        series
+            .iter()
+            .flat_map(|series| series.along.off.iter().cloned()),
+    );
+    Ok(off)
+}
+
+/// The occurrences of a series the server says do not take place.
+fn left_out(db: Db<'_>, calendar: i64, series: &str) -> Result<BTreeSet<String>, StoreError> {
     let keys: Vec<String> = db.all(
         "SELECT key FROM event_left_out WHERE calendar_id = ?1 AND series = ?2",
         params![calendar, series],
@@ -321,38 +459,64 @@ pub(super) fn part_before(
     upto: i64,
 ) -> Result<Option<Part>, StoreError> {
     let usual = &calendar.record.usual_reminders;
+    let put_back = put_back(calendar, series);
     let mut changes = ChangeRow::of_event(db, row.id)?;
-    changes.retain(|change| change.id < upto);
-    let said = if row.is_set_aside() {
+    changes.retain(|change| change.id < upto && put_back.is_none_or(|by| change.id > by));
+    let said = if row.is_set_aside() || put_back.is_some() {
         None
     } else {
         rows::text(db, row.id)?
     };
-    let (mut event, differs, is_old) = if let Some(text) = said {
+    let wishes = series.map_or(&[][..], |series| series.wishes.as_slice());
+    let along = series.and_then(|series| series.along.apart.get(&row.key));
+    // `left` begins with the first wish that is not in `event`.
+    let (mut event, differs, is_old, left) = if let Some(text) = said {
         let is_old = text.is_old();
-        let mut event = text.event;
-        let differs = matches!(event.kind, EventKind::Occurrence { differs: true, .. });
-        if !differs {
-            // It says what its series says, so it will say what is wished of that.
-            for wish in series.iter().flat_map(|series| &series.wishes) {
-                let wish = EventWish {
-                    time: None,
-                    repeats: None,
-                    ..wish.clone()
-                };
-                event = event.with(&wish, usual);
-            }
-        }
-        (event, differs, is_old)
+        let differs = matches!(text.event.kind, EventKind::Occurrence { differs: true, .. });
+        (text.event, differs, is_old, wishes)
+    } else if let Some((event, is_old)) = along {
+        (event.clone(), true, *is_old, wishes)
     } else {
         let (Some(series), Some(key)) = (series, row.occurrence(db)?) else {
             return Ok(None);
         };
-        (series.at(key), false, series.is_old)
+        // It says what the series said when the user first made it differ.
+        let first = changes.iter().find(|change| speaks_for_one(change));
+        let has = first.map_or(wishes.len(), |first| {
+            wishes.partition_point(|wished| wished.change < first.id)
+        });
+        let left = wishes.get(has..).unwrap_or_default();
+        let when = left.first().map_or(&series.event, |next| &next.before);
+        let event = EventRecord {
+            answer: series.event.answer,
+            ..series.at_when(when, key)
+        };
+        (event, false, series.is_old, left)
+    };
+    let mut left = left.iter().peekable();
+    let mut is_apart = differs;
+    let under = |event: EventRecord, wished: &Wished, is_apart: bool| {
+        if !is_apart {
+            // It says what its series says, so it will say what is wished of that.
+            let wish = EventWish {
+                time: None,
+                repeats: None,
+                ..wished.wish.clone()
+            };
+            event.with(&wish, usual)
+        } else if calendar.is_in_files {
+            event.with_series_wish(&wished.before, &wished.wish, usual)
+        } else {
+            event
+        }
     };
     let mut part_waits = series.map_or(0, |series| series.waits);
     let mut is_deleted = false;
     for change in &changes {
+        while let Some(wished) = left.next_if(|wished| wished.change < change.id) {
+            event = under(event, wished, is_apart);
+        }
+        is_apart |= speaks_for_one(change);
         part_waits = part_waits.max(waits(change.state));
         if !is_laid(change) {
             continue;
@@ -371,6 +535,9 @@ pub(super) fn part_before(
             _ => {}
         }
     }
+    for wished in left {
+        event = under(event, wished, is_apart);
+    }
     Ok(Some(Part {
         event,
         is_deleted,
@@ -378,6 +545,23 @@ pub(super) fn part_before(
         speaks: differs || !changes.is_empty(),
         is_old,
     }))
+}
+
+/// Whether a change of one occurrence is laid over it and says something of it: from then on it differs from its series.
+fn speaks_for_one(change: &ChangeRow) -> bool {
+    let ItemCall::Event(call) = &change.call else {
+        return false;
+    };
+    let says = matches!(
+        call.work,
+        EventWork::Change { .. }
+            | EventWork::Answer { .. }
+            | EventWork::Take {
+                answer: Some(_),
+                ..
+            }
+    );
+    says && is_laid(change)
 }
 
 /// What the table says of a row.
@@ -678,13 +862,17 @@ fn counts(db: Db<'_>, row: &EventRow) -> Result<String, StoreError> {
     Ok(hex(&rows::print_of(&texts)))
 }
 
-/// Works out again what is shown of everything that was touched, and of the series that come of it by a cut. Rows nothing
-/// speaks for go first.
+/// Works out again what is shown of everything that was touched, and of the series that come of it by a cut, each after the one it comes of.
+/// Rows nothing speaks for go first.
 pub(super) fn work_out(db: Db<'_>, touched: Touched) -> Result<(), StoreError> {
     let mut to_do = touched.0;
     let mut calendar: Option<CalendarRow> = None;
     let mut done = BTreeSet::new();
-    while let Some(((id, name), extent)) = to_do.pop_first() {
+    while let Some(next) = next(db, &to_do)? {
+        let Some(extent) = to_do.remove(&next) else {
+            break;
+        };
+        let (id, name) = next;
         if calendar.as_ref().is_none_or(|calendar| calendar.id != id) {
             calendar = rows::calendar(db, id)?;
         }
@@ -701,19 +889,79 @@ pub(super) fn work_out(db: Db<'_>, touched: Touched) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Takes away the rows of a family that neither the server nor the user speaks for any more.
-fn tidy(db: Db<'_>, calendar: i64, family: &str) -> Result<(), StoreError> {
-    for condition in ["remote_id = ?2 AND key = ''", "series = ?2"] {
-        db.run(
-            &format!(
-                "DELETE FROM events WHERE calendar_id = ?1 AND {condition} \
-                 AND NOT EXISTS (SELECT 1 FROM event_texts AS t WHERE t.event_id = events.id) \
-                 AND NOT EXISTS (SELECT 1 FROM item_changes AS c WHERE c.event_id = events.id OR c.makes_id = events.id)"
-            ),
-            params![calendar, family],
+/// Which is worked out next: none before the series it is cut from, however far back, when that is to be worked out too.
+fn next(
+    db: Db<'_>,
+    to_do: &BTreeMap<(i64, String), Extent>,
+) -> Result<Option<(i64, String)>, StoreError> {
+    let Some(mut found) = to_do.keys().next().cloned() else {
+        return Ok(None);
+    };
+    let mut passed = BTreeSet::from([found.clone()]);
+    let mut at = found.clone();
+    loop {
+        let from = db.first(
+            "SELECT s.calendar_id, s.remote_id FROM events AS m JOIN item_changes AS c ON c.makes_id = m.id \
+             JOIN events AS s ON s.id = c.event_id \
+             WHERE m.calendar_id = ?1 AND m.remote_id = ?2 AND m.key = '' AND s.id <> m.id",
+            params![at.0, at.1],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let Some(from) = from.filter(|from| passed.insert(from.clone())) else {
+            return Ok(Some(found));
+        };
+        if to_do.contains_key(&from) {
+            found = from.clone();
+        }
+        at = from;
     }
+}
+
+/// Neither the server nor the user speaks for such a row.
+const UNSPOKEN: &str = "NOT EXISTS (SELECT 1 FROM event_texts AS t WHERE t.event_id = events.id) \
+     AND NOT EXISTS (SELECT 1 FROM item_changes AS c WHERE c.event_id = events.id OR c.makes_id = events.id)";
+
+/// Takes away the row of a single event or a series that nobody speaks for any more. Those of its occurrences go by [`settle_parts`].
+fn tidy(db: Db<'_>, calendar: i64, family: &str) -> Result<(), StoreError> {
+    db.run(
+        &format!(
+            "DELETE FROM events WHERE calendar_id = ?1 AND remote_id = ?2 AND key = '' AND {UNSPOKEN}"
+        ),
+        params![calendar, family],
+    )?;
     Ok(())
+}
+
+/// The rows of the occurrences of a series that have one: those nobody speaks for go, and what comes along into a new series gets one each. The
+/// ones that are new now.
+fn settle_parts(
+    db: Db<'_>,
+    calendar: i64,
+    family: &str,
+    series: Option<&Root>,
+) -> Result<BTreeSet<i64>, StoreError> {
+    let is_along = |key: &str| series.is_some_and(|series| series.along.apart.contains_key(key));
+    let unspoken: Vec<(i64, String)> = db.all(
+        &format!(
+            "SELECT id, key FROM events WHERE calendar_id = ?1 AND series = ?2 AND {UNSPOKEN}"
+        ),
+        params![calendar, family],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    for (id, _) in unspoken.iter().filter(|(_, key)| !is_along(key)) {
+        db.run("DELETE FROM events WHERE id = ?1", [id])?;
+    }
+    let mut new = BTreeSet::new();
+    for key in series.iter().flat_map(|series| series.along.apart.keys()) {
+        if EventRow::part(db, calendar, family, key)?.is_none() {
+            db.run(
+                "INSERT INTO events (calendar_id, remote_id, series, key, kind) VALUES (?1, ?2, ?2, ?3, 2)",
+                params![calendar, family, key],
+            )?;
+            new.insert(db.connection.last_insert_rowid());
+        }
+    }
+    Ok(new)
 }
 
 /// Works out one family. Says which others were made of it by a cut and have to follow.
@@ -728,6 +976,7 @@ fn family(
         Some(row) => root(db, calendar, row, i64::MAX)?,
         None => None,
     };
+    let new = settle_parts(db, calendar.id, name, series.as_ref())?;
     let is_series = series
         .as_ref()
         .is_some_and(|series| matches!(series.event.kind, EventKind::Series(_)));
@@ -745,7 +994,7 @@ fn family(
     let is_said = |time| heard.iter().any(|window| window.has(time));
     // The occurrences the server counts out give way to those counted here.
     let gives_way = is_counted && calendar.is_counted_there;
-    let mut speaking = left_out(db, calendar.id, name)?;
+    let mut speaking = called_off(db, calendar, name, series.as_ref())?;
     let left_out = speaking.clone();
     let ends = series
         .as_ref()
@@ -755,7 +1004,7 @@ fn family(
     for member in EventRow::parts(db, calendar.id, name)? {
         let is_asked = match extent {
             Extent::Whole => true,
-            Extent::Some(rows) => rows.contains(&member.id),
+            Extent::Some(rows) => rows.contains(&member.id) || new.contains(&member.id),
         };
         if !is_asked && !gives_way {
             // As it was: it speaks for itself wherever we count.

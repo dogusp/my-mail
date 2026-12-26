@@ -10,7 +10,7 @@ use my_mail_model::{
 };
 use my_mail_store::{EventDraftRow, OpenEvent, ShownCalendar};
 
-use super::super::allowed::{Allowed, Edits, Facts, allowed};
+use super::super::allowed::{Allowed, Edits, Facts, Moves, allowed};
 use super::super::days::Wall;
 use super::super::details::{Details, Overlap, beside, not_asked};
 use super::super::drag::on_own_clock;
@@ -22,8 +22,9 @@ use super::super::form::{
 use super::super::pane::{self, takes_events};
 use super::files;
 use super::{
-    AccountId, Act, Acting, Agreed, Answered, BTreeMap, CalendarEvent, CalendarId, Cannot, Clock,
-    Duration, EventSight, Here, Hub, Instant, Key, Mailbox, RETRY, StoreError, Timestamp,
+    AccountId, Act, Acting, Agreed, Answered, BTreeMap, CalendarEvent, CalendarId, Calendars,
+    Cannot, Clock, Duration, EventSight, Here, Hub, Instant, Key, Mailbox, RETRY, Saving,
+    StoreError, Timestamp,
 };
 use crate::mail::At;
 use crate::reading::Desktop;
@@ -65,6 +66,8 @@ pub(super) struct Form {
     /// Its files. What was done to them is in `writing` too.
     pub(super) tray: Tray,
     pub(super) edits: Edits,
+    /// Where the event can be moved to.
+    moves: Moves,
     unread_people: usize,
     /// When the event is at its server, and what everybody in it said to it: that is why they are not free then.
     pub(super) at_server: Option<(EventTime, Vec<(EmailAddress, Answer)>)>,
@@ -102,6 +105,7 @@ impl Form {
             tray: Tray::of(&writing.files),
             writing,
             edits: Edits::All,
+            moves: Moves::Nowhere,
             unread_people: 0,
             at_server: None,
             is_too_long: false,
@@ -352,7 +356,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     }
 
     /// The calendar a new event is in where nobody chose one for it.
-    fn first_calendar(&self) -> Option<CalendarId> {
+    pub(super) fn first_calendar(&self) -> Option<CalendarId> {
         pane::for_new_events(&self.records, &self.order, None)
     }
 
@@ -431,7 +435,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         let writing = Writing::of(&fresh, occurrence);
         let mut form = Form::new(account, Some(now.open.calendar), writing);
         form.event = Some(event);
-        form.edits = may.edits;
+        (form.edits, form.moves) = (may.edits, may.moves);
         form.unread_people = fresh.unread_people;
         form.at_server = Some((fresh.fields.time, fresh.answers));
         form.sight = Some(now.sight.clone());
@@ -597,7 +601,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             (form.event, form.sight, form.looked) = (None, None, None);
             form.said = None;
             (form.is_gone, form.theirs) = (false, None);
-            (form.edits, form.unread_people) = (Edits::All, 0);
+            (form.edits, form.moves, form.unread_people) = (Edits::All, Moves::Nowhere, 0);
             form.at_server = None;
             form.tells_words = true;
             form.touched();
@@ -1016,14 +1020,23 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     }
 
     fn may(&self, open: &OpenEvent) -> Allowed {
-        let rights = self.record(Some(open.calendar));
-        let rights = rights.map(|one| one.record.calendar.rights);
-        allowed(
+        let record = self.record(Some(open.calendar));
+        let rights = record.map(|one| one.record.calendar.rights);
+        let client = record.and_then(|one| self.client_of(one.account));
+        let may = allowed(
             &Facts::of(&open.event, false),
             &rights.unwrap_or_default(),
             &not_asked(),
-            false,
-        )
+            matches!(client, Some(Calendars::Dav(_))),
+        );
+        // What is on its way stays on it.
+        if self.moves().contains(&(open.id, Saving::Moving)) {
+            return Allowed {
+                moves: Moves::Nowhere,
+                ..may
+            };
+        }
+        may
     }
 
     /// Looks at every event that is written to, as something may have changed. `by_user`: they did it themselves in another place.
@@ -1071,7 +1084,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             return Ok(());
         };
         let words_are_new = !form.writing.words_are_open() && now.open.event.description.is_some();
-        (form.is_gone, form.edits) = (false, may.edits);
+        (form.is_gone, form.edits, form.moves) = (false, may.edits, may.moves);
         form.calendar = Some(now.open.calendar);
         // Between two looks somebody else can have written to it as well.
         let is_own = by_user && form.said.as_ref() == Some(&now.said);
@@ -1238,12 +1251,20 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     fn shown_form(&self, form: &Form, here: &Here) -> ShownForm {
         let offers = self.offers(form);
         let is_new = form.writing.of.is_none();
+        // On its way it stands in the new one already, though the server has it in the other still.
+        let goes_to = form.event.and_then(|event| self.on_its_way_to(event));
+        let calendar = goes_to.or(form.calendar);
         let can_be_in = |one: &&super::super::view::ListedCalendar| {
+            let takes = || self.record(Some(one.id)).is_some_and(takes_events);
             if is_new {
-                self.record(Some(one.id)).is_some_and(takes_events)
-            } else {
-                Some(one.id) == form.calendar
+                return takes();
             }
+            Some(one.id) == calendar
+                || match form.moves {
+                    Moves::Anywhere => takes(),
+                    Moves::WithinAccount => one.account == form.account && takes(),
+                    Moves::Nowhere => false,
+                }
         };
         let reading = form
             .event
@@ -1258,8 +1279,11 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         ShownForm {
             key: form.key(),
             is_change: !is_new,
-            calendar: form.calendar,
+            calendar,
             calendars: self.listed.all.iter().filter(can_be_in).cloned().collect(),
+            is_moving: form
+                .event
+                .is_some_and(|event| self.moves().contains(&(event, Saving::Moving))),
             says: says.clone(),
             words: words_stand(&form.writing.words, reading),
             files: form.tray.shown(),

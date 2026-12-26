@@ -106,14 +106,24 @@ impl BringsTexts for CalendarPage {
     }
 }
 
+impl BringsTexts for EventOutcome {
+    fn texts(&mut self) -> Vec<&mut Kept> {
+        match self {
+            Self::Done(saved) | Self::Cut { saved, .. } => of_news(&mut saved.news).collect(),
+            Self::ChangedElsewhere(news) | Self::WouldLose(news) => of_news(news).collect(),
+            Self::TakenBack(outcome) => outcome.texts(),
+            Self::Gone | Self::WouldComeBack(_) => Vec::new(),
+        }
+    }
+}
+
 impl BringsTexts for ItemOutcome {
     fn texts(&mut self) -> Vec<&mut Kept> {
         match self {
-            Self::Event(EventOutcome::Done(saved) | EventOutcome::Cut { saved, .. }) => {
-                of_news(&mut saved.news).collect()
+            Self::Event(outcome) => outcome.texts(),
+            Self::Move(MoveOutcome::ChangedElsewhere(news) | MoveOutcome::BothStay(news)) => {
+                of_news(news).collect()
             }
-            Self::Event(EventOutcome::ChangedElsewhere(news) | EventOutcome::WouldLose(news))
-            | Self::Move(MoveOutcome::ChangedElsewhere(news)) => of_news(news).collect(),
             Self::Move(MoveOutcome::GoesOn(kept)) => vec![kept],
             Self::Move(MoveOutcome::Done(moved)) => {
                 let moved = &mut **moved;
@@ -121,8 +131,7 @@ impl BringsTexts for ItemOutcome {
                     .chain(of_news(&mut moved.there))
                     .collect()
             }
-            Self::Event(EventOutcome::Gone | EventOutcome::WouldComeBack(_))
-            | Self::Move(MoveOutcome::Gone | MoveOutcome::WouldComeBack(_))
+            Self::Move(MoveOutcome::Gone | MoveOutcome::WouldComeBack(_))
             | Self::Calendar(_)
             | Self::Contact(ContactOutcome::Gone) => Vec::new(),
             Self::Contact(ContactOutcome::Done(saved)) => of_contacts(&mut saved.news).collect(),

@@ -149,6 +149,8 @@ pub(super) struct Stored {
     pub(super) is_cut_off: bool,
     first_day_only: Vec<EventId>,
     untold: Vec<EventId>,
+    /// These are on their way to another calendar, or didn't get there.
+    pub(super) moves: Vec<(EventId, Saving)>,
     /// What was written and not sent, which only this computer has.
     pub(super) written: Vec<WrittenEvent>,
 }
@@ -162,6 +164,7 @@ impl From<CalendarView> for Stored {
             is_cut_off: view.is_cut_off,
             first_day_only: view.first_day_only,
             untold: view.untold,
+            moves: Vec::new(),
             written: Vec::new(),
         }
     }
@@ -180,6 +183,7 @@ impl From<CalendarMonth> for Stored {
             is_cut_off: month.is_cut_off,
             first_day_only: month.first_day_only,
             untold: month.untold,
+            moves: Vec::new(),
             written: Vec::new(),
         }
     }
@@ -397,8 +401,10 @@ fn gather(
         if is_shown(row.time)
             && let Some(shown) = stored_row(row, &stored.first_day_only, listed, here)
         {
+            let moved = stored.moves.iter().find(|(event, _)| *event == row.event);
             let shown = Row {
                 is_untold: stored.untold.contains(&row.event),
+                saving: moved.map_or(shown.saving, |(_, saving)| *saving),
                 ..shown
             };
             found.push((Some(place), shown));

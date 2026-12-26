@@ -1,6 +1,7 @@
+use my_mail_core::contacts::SuggestedDirectory;
 use my_mail_core::writing::{
-    AboutMeeting, AccountSignatures, FailureReason, FileFault, FileProgress, HiddenFate,
-    HiddenPeople, MailTask, MeetingMailKind, SignatureRow,
+    AboutMeeting, AccountSignatures, Candidate, FailureReason, FileFault, FileProgress, HiddenFate,
+    HiddenPeople, MailTask, MeetingMailKind, SignatureRow, SuggestedGroup, Suggestion, Whom,
 };
 use my_mail_core::{
     AccountKind, AccountSummary, ClaimedAddress, DisplayName, InvitationAnswer, Mailbox, Picture,
@@ -143,6 +144,7 @@ impl Bench {
             copying: Vec::new(),
             save: SaveState::Nothing,
             audience: None,
+            is_ascii_only: false,
             protection: WritingProtection::default(),
         }
     }
@@ -457,7 +459,7 @@ fn recipients_are_taken_as_they_end_and_come_back_as_text() {
 fn suggestions_are_for_what_is_typed_now() {
     let mut bench = Bench::new();
     let id = bench.new_mail();
-    let person = Suggestion {
+    let person = Candidate::Person(Suggestion {
         person: list("Priya Nair <priya@example.com>")
             .recipients()
             .next()
@@ -465,22 +467,25 @@ fn suggestions_are_for_what_is_typed_now() {
             .expect("a person"),
         name_marks: vec![(0, 2)],
         address_marks: Vec::new(),
-    };
+    });
     let answer = |text: &str| WritingEvent::Suggestions {
         compose: id,
         field: Field::Cc,
         text: text.to_owned(),
-        people: vec![person.clone(); 9],
+        whom: Whom {
+            candidates: vec![person.clone()],
+            directories: Vec::new(),
+        },
     };
+    let count = |bench: &Bench| bench.desk.suggestions(id).map(|all| all.len());
+    assert!(!bench.desk.is_asked(id));
     bench.desk.suggest(id, Field::Cc, "p");
     bench.desk.suggest(id, Field::Cc, "pr");
+    assert!(bench.desk.is_asked(id));
     bench.hear(answer("p"));
-    assert_eq!(bench.desk.suggestions(id).map(<[_]>::len), Some(0));
+    assert_eq!(count(&bench), Some(0));
     bench.hear(answer("pr"));
-    assert_eq!(
-        bench.desk.suggestions(id).map(<[_]>::len),
-        Some(SUGGESTIONS)
-    );
+    assert_eq!(count(&bench), Some(1));
     bench.sent();
     bench.desk.accept(id, 99);
     assert_eq!(bench.sent(), []);
@@ -490,9 +495,130 @@ fn suggestions_are_for_what_is_typed_now() {
         bench.desk.entries(id, Field::Cc).map(|all| all.len()),
         Some(1)
     );
-    assert_eq!(bench.desk.suggestions(id).map(<[_]>::len), Some(0));
+    assert_eq!(count(&bench), Some(0));
     bench.desk.suggest(id, Field::Cc, " ");
     assert_eq!(bench.sent(), []);
+    // Nobody is left for another field.
+    bench.desk.suggest(id, Field::Cc, "pr");
+    bench.hear(answer("pr"));
+    bench.desk.suggest(id, Field::Bcc, "pr");
+    assert_eq!(count(&bench), Some(0));
+}
+
+/// A group of the contacts with these in it.
+fn team(people: &str) -> RecipientGroup {
+    let id = ContactGroupId::from_raw(4).expect("a number");
+    let people: Vec<Recipient> = list(people).recipients().cloned().collect();
+    RecipientGroup::new(id, "Platform team", people, Vec::new())
+}
+
+/// What is suggested for "pl": the group, and the directory of "Work".
+fn suggest_team(bench: &mut Bench, id: ComposeId, group: &RecipientGroup) {
+    bench.desk.suggest(id, Field::To, "pl");
+    let account = bench.work.id;
+    bench.hear(WritingEvent::Suggestions {
+        compose: id,
+        field: Field::To,
+        text: "pl".to_owned(),
+        whom: Whom {
+            candidates: vec![Candidate::Group(SuggestedGroup {
+                group: group.clone(),
+                account,
+                name_marks: Vec::new(),
+            })],
+            directories: vec![SuggestedDirectory {
+                account,
+                name: "Example Ltd".to_owned(),
+                needs_permission: true,
+            }],
+        },
+    });
+    bench.desk.take_effects();
+}
+
+#[test]
+fn a_group_is_one_entry_that_somebody_can_be_left_out_of() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let group = team("ann@example.com, ben@example.com");
+    suggest_team(&mut bench, id, &group);
+    bench.desk.accept(id, 0);
+    let entries = |bench: &Bench| {
+        let entries = bench.desk.entries(id, Field::To).expect("an open mail");
+        entries
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bench.sent(),
+        [WritingCommand::AddGroup {
+            compose: id,
+            field: Field::To,
+            group: group.clone(),
+        }]
+    );
+    assert_eq!(entries(&bench), [RecipientEntry::Group(group.clone())]);
+    // The same one again is no second chip.
+    suggest_team(&mut bench, id, &group);
+    bench.desk.accept(id, 0);
+    assert_eq!(bench.sent(), []);
+
+    let (chosen, menu) = bench.desk.group_menu(id, Field::To, 0).expect("a menu");
+    assert_eq!((chosen, menu.len()), (group.id(), 4));
+    assert!(bench.desk.group_menu(id, Field::To, 1).is_none());
+    assert!(!bench.desk.run_group(id, Field::Cc, chosen, "show-people"));
+    assert!(!bench.desk.run_group(id, Field::To, chosen, "archive"));
+    assert!(bench.desk.run_group(id, Field::To, chosen, "show-people"));
+    assert!(!bench.desk.leave_out(id), "they are only shown");
+    assert!(bench.desk.run_group(id, Field::To, chosen, "leave-out"));
+    bench.desk.change_chip_people(id, |view| view.toggle(1));
+    assert!(bench.desk.leave_out(id));
+    assert!(bench.desk.chip_people(id).is_none());
+    assert_eq!(
+        bench.sent(),
+        [WritingCommand::LeaveOut {
+            compose: id,
+            field: Field::To,
+            group: chosen,
+            left_out: vec!["ben@example.com".parse().expect("an address")],
+        }]
+    );
+    let left = entries(&bench);
+    let [RecipientEntry::Group(left)] = left.as_slice() else {
+        panic!("{left:?}");
+    };
+    assert_eq!((left.people().len(), left.left_out().len()), (1, 1));
+
+    assert!(!bench.desk.run_group(id, Field::To, chosen, "open-group"));
+    assert_eq!(bench.desk.take_effects(), [Effect::Group(chosen)]);
+    bench.desk.run_group(id, Field::To, chosen, "show-people");
+    bench.desk.close_chip_people(id);
+    assert!(bench.desk.chip_people(id).is_none());
+    assert!(!bench.desk.run_group(id, Field::To, chosen, "remove"));
+    assert_eq!(entries(&bench), []);
+    assert_eq!(bench.sent().len(), 1);
+    // Its chip has gone since the menu opened.
+    assert!(!bench.desk.run_group(id, Field::To, chosen, "show-people"));
+}
+
+#[test]
+fn a_directory_is_asked_from_the_mail_and_not_after_it() {
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    suggest_team(&mut bench, id, &team("ann@example.com"));
+    bench.desk.accept(id, 1);
+    let effects = bench.desk.take_effects();
+    let [Effect::Allow(attempt, account)] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*account, bench.work.id);
+    let lines = bench.desk.suggestions(id).expect("an open mail");
+    assert_eq!(lines[1].kind, "searching", "the list stays");
+    let cancelled = Effect::Send(Command::CancelSignIn { attempt: *attempt });
+    // The browser is not waited for once the mail is closed.
+    bench.closed(id, Closed::Nothing);
+    assert!(bench.desk.take_effects().contains(&cancelled));
 }
 
 #[test]
@@ -637,6 +763,105 @@ fn people_in_the_bcc_of_a_file_are_asked_about_at_once() {
     }
     assert_eq!(bench.sent(), []);
     assert_eq!(HiddenAct::of("send"), None);
+}
+
+/// A mail to these at a server that is known not to take letters outside ASCII before the `@`.
+fn at_an_old_server(bench: &mut Bench, to: RecipientList) -> ComposeId {
+    let id = bench.new_mail();
+    let mut state = bench.state(id, DraftKind::New);
+    (state.to, state.is_ascii_only) = (to, true);
+    bench.hear(WritingEvent::State(Box::new(state)));
+    bench.desk.take_effects();
+    id
+}
+
+#[test]
+fn an_address_the_server_cannot_take_is_said_while_writing_and_send_stops_there() {
+    let mut bench = Bench::new();
+    let mut to = RecipientList::new();
+    to.add_text("ann@example.com, jörg@example.net, zoë@example.org");
+    let id = at_an_old_server(&mut bench, to);
+    let face = bench.face(id);
+    assert_eq!(
+        (face.ask_kind, &*face.ask_action),
+        ("address", "Remove the address")
+    );
+    assert!(
+        face.ask_text.ends_with(
+            " can't send to jörg@example.net: it doesn't take the letter “ö” in an address."
+        ),
+        "{}",
+        face.ask_text
+    );
+    let marks = |bench: &Bench| {
+        let entries = bench.desk.entries(id, Field::To).expect("the field");
+        entries
+            .iter()
+            .map(|(_, mark)| mark.icon())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(marks(&bench), ["", "warning", "warning"]);
+    // Send stops there, and the bar gets the keyboard.
+    bench.desk.send_mail(id, false);
+    bench.desk.take_effects();
+    bench.hear(WritingEvent::Blocked {
+        compose: id,
+        blocker: SendBlocker::International,
+    });
+    assert_eq!(
+        bench.desk.take_effects(),
+        [Effect::Signal(id, Signal::Address)]
+    );
+    let face = bench.face(id);
+    assert_eq!((face.ask_kind, face.held), ("address", false));
+    // There is no way round it; its button takes the chip out, and the next one is told of.
+    assert!(!bench.desk.answer_ask(id, true));
+    assert_eq!(bench.sent(), []);
+    for (gone, next) in [("jörg", "address"), ("zoë", "")] {
+        assert!(!bench.desk.answer_ask(id, false));
+        let removed = WritingCommand::RemoveRecipient {
+            compose: id,
+            field: Field::To,
+            index: 1,
+        };
+        assert_eq!(bench.sent(), [removed], "{gone}");
+        assert_eq!(bench.face(id).ask_kind, next, "{gone}");
+    }
+    assert_eq!(marks(&bench), [""]);
+}
+
+#[test]
+fn of_a_group_only_whom_the_server_cannot_reach_is_left_out() {
+    let person = |address: &str| Recipient::new("", address.parse().expect("an address"));
+    let group = |people: &[&str]| {
+        let id = ContactGroupId::from_raw(3).expect("a group's id");
+        let people: Vec<_> = people.iter().map(|one| person(one)).collect();
+        let mut to = RecipientList::new();
+        to.push(RecipientGroup::new(id, "Team", people, Vec::new()));
+        (id, to)
+    };
+    let mut bench = Bench::new();
+    let (team, to) = group(&["ann@example.com", "jörg@example.net"]);
+    let id = at_an_old_server(&mut bench, to);
+    assert!(!bench.desk.answer_ask(id, false));
+    let left = WritingCommand::LeaveOut {
+        compose: id,
+        field: Field::To,
+        group: team,
+        left_out: vec!["jörg@example.net".parse().expect("an address")],
+    };
+    assert_eq!(bench.sent(), [left]);
+    assert_eq!(bench.face(id).ask_kind, "");
+    // With nobody else in it the group goes.
+    let (_, to) = group(&["jörg@example.net"]);
+    let id = at_an_old_server(&mut bench, to);
+    assert!(!bench.desk.answer_ask(id, false));
+    let removed = WritingCommand::RemoveRecipient {
+        compose: id,
+        field: Field::To,
+        index: 0,
+    };
+    assert_eq!(bench.sent(), [removed]);
 }
 
 #[test]
@@ -1032,6 +1257,48 @@ fn a_mail_that_can_be_kept_nowhere_asks_in_a_window() {
     assert_eq!(bench.sent(), [close]);
 }
 
+/// Of a mail that is open its own account's server is named; without one, what all accounts have in common.
+#[test]
+fn whoever_does_not_answer_is_named() {
+    let mut bench = Bench::new();
+    let club = AccountSummary {
+        id: bench.work.id,
+        server: Some("mail.example.org".to_owned()),
+        ..account(AccountKind::MailServer, "club@example.org")
+    };
+    let google = account(AccountKind::Gmail, "alex@example.net");
+    let not_opened = |bench: &mut Bench| {
+        bench.desk.go_on(message(3));
+        let (compose, _) = bench.opening();
+        bench.hear(WritingEvent::NotOpened {
+            compose,
+            problem: problem(ProblemReason::NoAnswer),
+        });
+        bench.told().text
+    };
+    let because = |whose| {
+        format!(
+            "Couldn't open the draft. {whose} didn't answer as expected. Trying again usually helps."
+        )
+    };
+    assert_eq!(not_opened(&mut bench), because("Microsoft"));
+    bench.desk.apply(&Event::Accounts(vec![club, google]));
+    bench.desk.take_effects();
+    assert_eq!(not_opened(&mut bench), because("The server"));
+
+    let id = bench.reply(7);
+    bench.desk.close(id, false);
+    bench.desk.take_effects();
+    bench.hear(WritingEvent::CannotKeep {
+        compose: id,
+        problem: problem(ProblemReason::Offline),
+    });
+    assert_eq!(
+        bench.face(id).close_question,
+        "This computer can't store it and mail.example.org can't be reached, so closing now loses the text."
+    );
+}
+
 #[test]
 fn closing_while_a_save_runs_waits_for_the_core() {
     let mut bench = Bench::new();
@@ -1188,6 +1455,28 @@ fn a_message_that_was_held_back_when_my_mail_ended_opens_from_its_toast() {
 }
 
 #[test]
+fn who_did_not_get_it_is_said_and_the_outbox_has_the_rest() {
+    let mut bench = Bench::new();
+    let paul = "paul@example.com".parse().expect("an address");
+    bench.hear(WritingEvent::Notice(Notice::Failed {
+        draft: draft(5),
+        subject: "Plan".to_owned(),
+        account: bench.work.id,
+        reason: FailureReason::RecipientRefused,
+        files: Vec::new(),
+        missed: vec![Recipient::new("Paul Novak", paul)],
+    }));
+    let told = bench.told();
+    assert_eq!(
+        told.text,
+        "Paul didn't get “Plan”: Microsoft refused the address."
+    );
+    // Somebody has it, so it can't be opened as a draft.
+    assert_eq!(told.offer, Some(("Show", Offered::Outbox(draft(5)))));
+    assert!(told.error);
+}
+
+#[test]
 fn trouble_with_a_message_is_said_with_what_can_be_done() {
     let mut bench = Bench::new();
     bench.hear(WritingEvent::Notice(Notice::Failed {
@@ -1196,6 +1485,7 @@ fn trouble_with_a_message_is_said_with_what_can_be_done() {
         account: bench.work.id,
         reason: FailureReason::TooLarge,
         files: Vec::new(),
+        missed: Vec::new(),
     }));
     let told = bench.told();
     assert_eq!(told.text, "Couldn't send “Plan”: it is too large for Work.");
@@ -2436,6 +2726,31 @@ fn every_button_of_the_bar_does_its_work() {
     bench.desk.always_encrypt(id, true);
     assert_eq!(bench.sent(), []);
     assert_eq!(bench.desk.protection(id, &calendar(NOW)), None);
+}
+
+/// "Sign every message": "Send without encryption" leaves the signature, and the switch says so at once.
+#[test]
+fn without_encryption_it_is_still_signed() {
+    use my_mail_core::writing::ProtectionBar;
+    let mut bench = Bench::new();
+    let id = bench.new_mail();
+    let signs = WritingProtection {
+        signs: true,
+        ..encrypted(ProtectionBar::Missing(vec![paul()]))
+    };
+    protects(&mut bench, id, signs.clone());
+    bench.desk.act(id, Act::Readable);
+    assert_eq!(protection(&bench, id).mode, "signed");
+    assert_eq!(bench.sent(), [WritingCommand::SendReadable { compose: id }]);
+    // Without signing is without anything.
+    let signed = WritingProtection {
+        wanted: MailProtection::Signed,
+        bar: ProtectionBar::KeysSilent,
+        ..signs
+    };
+    protects(&mut bench, id, signed);
+    bench.desk.act(id, Act::Readable);
+    assert_eq!(protection(&bench, id).mode, "none");
 }
 
 #[test]

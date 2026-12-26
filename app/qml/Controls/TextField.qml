@@ -20,14 +20,30 @@ FocusScope {
     property bool mono: false
     property bool secret: false
     readonly property bool revealed: secret && eye.checked
-    property alias text: input.text
-    readonly property alias input: input
+    property alias text: line.text
+    readonly property alias input: line
     // Something is wrong with it that is said elsewhere, and what screen readers hear of it.
     property bool wrong: false
     property string spokenProblem: problem
     readonly property bool invalid: wrong || problem.length > 0
 
     signal accepted()
+    signal announced(string text)
+
+    // What is wrong with it is said when it comes and when it is another; not where the owner says it itself.
+    property bool saysProblem: true
+    onProblemChanged: {
+        if (problem.length === 0)
+            return
+        conceal()
+        Qt.callLater(field.say)
+    }
+    function say() {
+        if (!saysProblem || !visible || problem.length === 0)
+            return
+        line.Accessible.announce(problem)
+        announced(problem)
+    }
 
     // Nobody who comes back to the window finds a password standing there.
     readonly property bool windowActive: Window.active
@@ -36,7 +52,6 @@ FocusScope {
     // Every new password starts hidden: after another card, for another account, and after one that was wrong.
     onVisibleChanged: conceal()
     onLabelChanged: conceal()
-    onProblemChanged: if (problem.length > 0) conceal()
 
     function conceal() {
         eye.checked = false
@@ -64,7 +79,7 @@ FocusScope {
         }
 
         T.TextField {
-            id: input
+            id: line
 
             objectName: "fieldInput"
             width: parent.width
@@ -98,7 +113,7 @@ FocusScope {
                 // A field shows its focus however it got it, as text fields do everywhere
                 // (`:focus-visible` matches text fields on click too): typing goes there next.
                 FocusRing {
-                    shown: input.activeFocus
+                    shown: line.activeFocus
                     targetRadius: Theme.radiusControl
                 }
             }
@@ -108,14 +123,14 @@ FocusScope {
                 objectName: "fieldPlaceholder"
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.leftMargin: input.leftPadding
-                anchors.rightMargin: input.rightPadding
+                anchors.leftMargin: line.leftPadding
+                anchors.rightMargin: line.rightPadding
                 anchors.verticalCenter: parent.verticalCenter
-                visible: input.length === 0 && input.preeditText.length === 0
-                text: input.placeholderText
+                visible: line.length === 0 && line.preeditText.length === 0
+                text: line.placeholderText
                 textFormat: Text.PlainText
-                font: input.font
-                color: input.placeholderTextColor
+                font: line.font
+                color: line.placeholderTextColor
                 elide: Text.ElideRight
                 Accessible.ignored: true
             }
@@ -123,7 +138,7 @@ FocusScope {
             FieldMenu {
                 id: fieldMenu
 
-                target: input
+                target: line
             }
 
             IconButton {

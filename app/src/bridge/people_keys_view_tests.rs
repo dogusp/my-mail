@@ -963,6 +963,44 @@ fn a_file_for_a_message_says_everything_in_the_toast() {
     assert_eq!(sent(&mut view).1, KeysCommand::ClosePeople);
 }
 
+/// "Trust your company's certificate…" in a signature's details: the question of the page, without the page.
+#[test]
+fn a_company_is_trusted_from_a_signature() {
+    let mut view = PeopleKeysView::default();
+    view.help(KeyHelp::TrustCompany, ParentWindow::default());
+    choose(&mut view);
+    let (asked, command) = sent(&mut view);
+    assert!(matches!(command, KeysCommand::AddPeople { .. }));
+    let found = KeysDone::CompanyFound(vec![offered(7, "Example Ltd")]);
+    done(&mut view, asked, found);
+    assert_eq!(sent(&mut view).1, KeysCommand::OpenPeople);
+    let shown = face(&view);
+    assert_eq!(
+        (shown.step, &*shown.title),
+        ("trust", "Trust Example Ltd's certificate?")
+    );
+    view.trust();
+    let (task, command) = sent(&mut view);
+    let company = [7; 32];
+    assert_eq!(command, KeysCommand::TrustCompany { asked, company });
+    done(&mut view, task, KeysDone::CompanyTrusted(company));
+    assert_eq!(face(&view).step, "");
+    assert_eq!(sent(&mut view).1, KeysCommand::ClosePeople);
+
+    // Somebody's own certificate vouches for nobody else, and that is said.
+    view.help(KeyHelp::TrustCompany, ParentWindow::default());
+    choose(&mut view);
+    let (task, _) = sent(&mut view);
+    not_done(&mut view, task, KeyTrouble::NoAuthority);
+    let notice = told(&mut view);
+    assert!(
+        notice.error
+            && notice
+                .text
+                .starts_with("This certificate can't vouch for others.")
+    );
+}
+
 #[test]
 fn a_question_that_comes_after_the_page_was_closed_is_not_asked() {
     let mut view = opened();

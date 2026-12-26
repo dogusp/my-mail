@@ -8,13 +8,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use my_mail_core::calendar::{
     Act, After, Agreed, Answer, Asks, CalendarCommand, CalendarEvent, Cannot, Decision, Deed,
-    EventRecord, FormAct, FormEnd, ItemChangeId, Key, ListedCalendar, Marked, MoveLosses,
-    MoveMails, Question, Reply, Stands, TellingChoice, ToldGuests, WaitingChange, Which, WhyNot,
+    EventRecord, FormAct, FormEnd, ItemCall, ItemChangeId, Key, ListedCalendar, Marked, MoveLosses,
+    MoveMails, MovePlace, Moving, NotNow, Question, Reply, Stands, TellingChoice, ToldGuests,
+    WaitingChange, Which, WhyNot,
 };
-use my_mail_core::{AccountId, AccountKind, CalendarId, Command, Day, Event, Mailbox, Timestamp};
+use my_mail_core::{
+    AccountId, AccountKind, CalendarId, Command, Day, Event, Mailbox, Subject, Timestamp,
+};
 
-use super::calendar_change_text::{self as words, Doing, FEW, Line, What};
+use super::calendar_change_text::{self as words, Doing, FEW, Line, Route, What};
 use super::event_desk::FormId;
+use super::event_details_view::recipient;
 use super::event_windows_view::name as name_of_window;
 use super::mail_data::MailData;
 use super::meeting_proposal_view::OfCalendar;
@@ -43,12 +47,14 @@ enum Wish {
     Act(Act),
     /// What stands in this form is to be sent.
     Form(FormId),
+    /// This is to be done with the event of this form, in whose window it is asked about.
+    Of(FormId, Act),
 }
 
 impl Wish {
     const fn act(&self) -> Option<&Act> {
         match self {
-            Self::Act(act) => Some(act),
+            Self::Act(act) | Self::Of(_, act) => Some(act),
             Self::Form(_) => None,
         }
     }
@@ -56,7 +62,7 @@ impl Wish {
     const fn form(&self) -> Option<FormId> {
         match self {
             Self::Act(_) => None,
-            Self::Form(form) => Some(*form),
+            Self::Form(form) | Self::Of(form, _) => Some(*form),
         }
     }
 }
@@ -238,11 +244,15 @@ pub(crate) enum Effect {
     Tell(Notice),
     /// The same for one of several: they are said one after the other, and once the user is done with it this is sent.
     TellInTurn(Notice, Option<CalendarCommand>),
+    /// The same with a second button, which stands before the notice's own.
+    TellBoth(Notice, (&'static str, Offer)),
     /// The toast of a change that can be taken back until its time is over: which step and its words. `starts`
     /// for its first words.
     Count {
         step: i64,
         notice: Notice,
+        /// The button before Undo.
+        second: Option<(&'static str, Offer)>,
         starts: bool,
     },
     /// That time is over, or it was taken back.
@@ -279,6 +289,8 @@ struct Counting {
     about: About,
     tells: usize,
     silent: bool,
+    /// Writes to those who are told.
+    message: Option<Offer>,
     /// The seconds that were said last.
     said: u64,
 }
@@ -306,6 +318,8 @@ pub(crate) struct ChangeLogic {
     /// The same for what the server keeps in another way than it was wished, and for series that were cut while nobody could tell.
     kept_otherwise: BTreeSet<i64>,
     looked_over: BTreeSet<i64>,
+    /// The moves that go on for a day of which it was said.
+    late: BTreeSet<ItemChangeId>,
     /// "Checking what comes along…" is in the status bar.
     checks: bool,
     /// When it began.
@@ -346,7 +360,10 @@ impl ChangeLogic {
     fn is_checking(&self) -> bool {
         let mut questions = self.open.iter().chain(&self.later);
         self.queue.front().is_some_and(|first| {
-            matches!(first.wish.act(), Some(Act::Move { .. }))
+            // One that stopped is worked out anew.
+            let is_anew = matches!(first.wish.act(), Some(Act::GoOn { .. }))
+                && matches!(first.about.doing, Doing::Move { .. });
+            (is_anew || matches!(first.wish.act(), Some(Act::Move { .. })))
                 && !first.agreed.losses
                 && !questions.any(|open| {
                     matches!(open, Open::Act { asked, .. } if asked.request == first.request)
@@ -370,20 +387,46 @@ impl ChangeLogic {
     pub(crate) fn act_in(&mut self, act: Act, about: About, window: Option<u64>) {
         // A key that is held down asks for the same again before the first is answered.
         let is_there = |asked: &Asked| asked.wish.act() == Some(&act);
-        if self.queue.iter().any(is_there) && matches!(act, Act::Delete { .. }) {
+        let is_once = matches!(act, Act::Delete { .. } | Act::Copy { .. });
+        if is_once && self.queue.iter().any(is_there) {
             return;
         }
         self.wish(Wish::Act(act), about, window);
     }
 
+    /// Makes a copy of this meeting in the calendar for new events, and says where it is.
+    pub(crate) fn copy(&mut self, key: Key, title: String) {
+        let Some(to) = self.for_new_events() else {
+            return;
+        };
+        let about = About {
+            title,
+            calendar: Some(to),
+            doing: Doing::Copy(self.name_of(Some(to))),
+            day: None,
+            dropped: None,
+            row: -1,
+        };
+        self.act(Act::Copy { key, to }, about);
+    }
+
     /// Sends what stands in a form; once at a time.
     pub(crate) fn send_form(&mut self, form: FormId, about: About) {
+        self.wish_in(form, Wish::Form(form), about);
+    }
+
+    /// Does this with the event of a form, whose other values are as they were.
+    pub(crate) fn act_of_form(&mut self, form: FormId, act: Act, about: About) {
+        self.wish_in(form, Wish::Of(form, act), about);
+    }
+
+    fn wish_in(&mut self, form: FormId, wish: Wish, about: About) {
         if self
             .queue
             .iter()
             .all(|asked| asked.wish.form() != Some(form))
         {
-            self.wish(Wish::Form(form), about, None);
+            self.wish(wish, about, None);
         }
     }
 
@@ -406,7 +449,7 @@ impl ChangeLogic {
         if let Some(first) = self.queue.front() {
             let (request, agreed) = (first.request, first.agreed);
             self.effects.push(Effect::Send(match &first.wish {
-                Wish::Act(act) => CalendarCommand::Act {
+                Wish::Act(act) | Wish::Of(_, act) => CalendarCommand::Act {
                     request,
                     act: act.clone(),
                     agreed,
@@ -492,7 +535,17 @@ impl ChangeLogic {
     /// What the user says about a change that stopped, in this window of the event or in the calendar.
     pub(crate) fn resolve(&mut self, change: &WaitingChange, how: Resolve, window: Option<u64>) {
         let (id, knows) = (change.id, ToldGuests::default());
+        let begins_anew = change.moved.as_ref().is_some_and(|moved| moved.begins_anew);
+        // The notice of a move that left nothing behind says what mail the guests may have. Of any other it says nothing of them.
+        let knows = if begins_anew && how == Resolve::LetGo {
+            both(change)
+        } else {
+            knows
+        };
         match (how, change.stands) {
+            (Resolve::GoOn, Stands::Failed(_) | Stands::Asks(_)) if begins_anew => {
+                self.go_on_with(change, window);
+            }
             (Resolve::LetGo, _) if !change.needed_by.is_empty() => {
                 self.show(Open::GoesWith(Box::new(change.clone()), knows, window));
             }
@@ -527,10 +580,15 @@ impl ChangeLogic {
 
     /// What the change comes to is asked first.
     fn go_on_with(&mut self, change: &WaitingChange, window: Option<u64>) {
+        let place = |place: Option<&MovePlace>| place.map(|place| place.calendar);
+        let moved = change.moved.as_ref();
         let about = About {
             title: change.title.clone(),
-            calendar: None,
-            doing: Doing::Change,
+            calendar: moved.and_then(|moved| place(moved.from.as_ref())),
+            doing: moved.map_or(Doing::Change, |moved| Doing::Move {
+                to: self.name_of(place(moved.to.as_ref())),
+                series: moved.is_series,
+            }),
             day: None,
             dropped: None,
             row: -1,
@@ -653,7 +711,10 @@ impl ChangeLogic {
                     Question::WhoTells { .. } => {
                         asked.agreed.tells = card.map(|choice| (choice, remembered));
                     }
-                    Question::LaterLose(_) | Question::SeriesLoses(_) | Question::Move { .. } => {
+                    Question::LaterLose(_)
+                    | Question::SeriesLoses(_)
+                    | Question::Move { .. }
+                    | Question::CopyNotPrivate => {
                         asked.agreed.losses = true;
                     }
                     Question::WholeSeries => asked.agreed.which = Some(Which::All),
@@ -848,11 +909,14 @@ impl ChangeLogic {
                 step,
                 undo_until,
                 tells,
+                whom,
             } => {
                 let Some(asked) = self.answered(*request) else {
                     return false;
                 };
-                self.done(&asked, *step, *undo_until, *tells, now);
+                let message = self.message(&asked.about, whom);
+                let told = (*tells, message);
+                self.done(&asked, *step, *undo_until, told, now);
                 self.over();
             }
             CalendarEvent::Asks {
@@ -937,6 +1001,7 @@ impl ChangeLogic {
                 }
                 self.decided
                     .retain(|id, _| waiting.iter().any(|one| one.id == *id));
+                self.tell_late(waiting);
             }
             CalendarEvent::After(after) => self.left_after(after),
             CalendarEvent::NotMailed { id } => self.not_mailed(*id),
@@ -981,6 +1046,72 @@ impl ChangeLogic {
             }
             _ => return false,
         }
+        true
+    }
+
+    /// A move that goes on for a day is said once, and goes on.
+    fn tell_late(&mut self, waiting: &[WaitingChange]) {
+        self.late
+            .retain(|id| waiting.iter().any(|one| one.id == *id));
+        for change in waiting {
+            let moved = change.moved.as_ref();
+            let is_late = moved.is_some_and(|moved| moved.is_late && !moved.is_said);
+            if !is_late || !self.late.insert(change.id) {
+                continue;
+            }
+            let notice = Notice {
+                offer: shows(change),
+                ..Notice::error(words::late(&change.title))
+            };
+            // Not said again at the next start, once the user is done with it.
+            let said = CalendarCommand::SaidLate { id: change.id };
+            self.effects.push(Effect::TellInTurn(notice, Some(said)));
+        }
+    }
+
+    /// A move stopped; false when something is asked about it that has a question of its own.
+    fn move_stopped(&mut self, change: &WaitingChange, moved: &Moving) -> bool {
+        if change.stands == Stands::Failed(WhyNot::Gone) {
+            let notice = Notice {
+                error: false,
+                ..Notice::error(words::nothing_to_move(&change.title))
+            };
+            // There is nothing left to decide about.
+            let over = CalendarCommand::LetGo {
+                id: change.id,
+                knows: both(change),
+                with: change.needed_by.clone(),
+            };
+            self.effects.push(Effect::TellInTurn(notice, Some(over)));
+            return true;
+        }
+        let again = match change.stands {
+            Stands::Failed(_) | Stands::Asks(Asks::ChangedElsewhere | Asks::WasItDone) => {
+                Some(("Try again", Offer::GoOnWith(Box::new(change.clone()))))
+            }
+            // Nothing the user could do would make it another answer.
+            Stands::Asks(Asks::WouldComeBack) => None,
+            Stands::Asks(_) | Stands::OnItsWay { .. } => return false,
+        };
+        let route = Route::of(moved, &self.data);
+        let text = words::not_moved(&change.title, change.stands, moved, &route);
+        let effect = match (again, shows(change)) {
+            (Some(again), Some(show)) => {
+                let notice = Notice {
+                    offer: Some(again),
+                    ..Notice::error(text)
+                };
+                Effect::TellBoth(notice, show)
+            }
+            (again, show) => {
+                let notice = Notice {
+                    offer: again.or(show),
+                    ..Notice::error(text)
+                };
+                Effect::TellInTurn(notice, None)
+            }
+        };
+        self.effects.push(effect);
         true
     }
 
@@ -1092,7 +1223,7 @@ impl ChangeLogic {
                 let there = one.key.as_ref().filter(|_| !one.is_as_wished);
                 let notice = Notice {
                     text: said.join(" "),
-                    offer: there.map(|(key, day)| ("Show", Offer::ShowEvent(key.clone(), *day))),
+                    offer: there.map(|there| leads_there(one, there)),
                     error: false,
                     undoable: false,
                 };
@@ -1127,10 +1258,9 @@ impl ChangeLogic {
         {
             return;
         }
-        let show = |(key, day): &(Key, Day)| ("Show", Offer::ShowEvent(key.clone(), *day));
         let notice = Notice {
             text: words::not_as_wished(one),
-            offer: one.key.as_ref().map(show),
+            offer: one.key.as_ref().map(|there| leads_there(one, there)),
             error: false,
             undoable: false,
         };
@@ -1160,7 +1290,8 @@ impl ChangeLogic {
             self.over();
             return true;
         }
-        let is_move = matches!(asked.wish.act(), Some(Act::Move { .. }));
+        let is_move = matches!(asked.wish.act(), Some(Act::Move { .. }))
+            || matches!(asked.about.doing, Doing::Move { .. });
         let calendar = self.name_of(asked.about.calendar);
         let kind = if is_move {
             What::Move
@@ -1187,11 +1318,26 @@ impl ChangeLogic {
         if matches!(asked.wish.act(), Some(Act::Make { .. })) && asked.window.is_none() {
             self.effects.push(Effect::NotMade(text));
         } else {
-            self.tell_error(text);
+            self.effects.push(Effect::Tell(Notice {
+                offer: self.copy_instead(&asked, why),
+                ..Notice::error(text)
+            }));
             self.nothing_came(&asked);
         }
         self.over();
         true
+    }
+
+    /// What can only be read can be copied, where all of it can be read.
+    fn copy_instead(&self, asked: &Asked, why: Cannot) -> Option<(&'static str, Offer)> {
+        let act = asked.wish.act().filter(|act| {
+            why == Cannot::NotNow(NotNow::ReadOnly) && !matches!(act, Act::Copy { .. })
+        })?;
+        let key = act.key()?.clone();
+        let from = self.calendar(asked.about.calendar)?;
+        self.for_new_events().filter(|_| from.rights.see_details)?;
+        let title = asked.about.title.clone();
+        Some((words::COPY, Offer::CopyEvent { key, title }))
     }
 
     /// Another time is the organiser's to say, and they take proposals: it goes back to its place, and the panel opens with that time.
@@ -1247,13 +1393,31 @@ impl ChangeLogic {
         match &asked.wish {
             Wish::Act(Act::Shift { .. } | Act::Move { .. }) => self.effects.push(Effect::PutBack),
             Wish::Act(Act::Make { .. }) => self.effects.push(Effect::Made(false)),
-            Wish::Form(form) => self.effects.push(Effect::FormStays(*form, None)),
+            Wish::Form(form) | Wish::Of(form, _) => {
+                self.effects.push(Effect::FormStays(*form, None));
+            }
             Wish::Act(_) => {}
         }
     }
 
-    /// The form was closed or thrown away: nothing is sent of it any more, and nothing asked about it.
+    /// The form was closed or thrown away: nothing is sent of it any more, and nothing asked about it. What was asked for its event without
+    /// a question goes on all the same, with its toast and Undo, and what is asked about that from now on is asked in the calendar.
     fn form_ended(&mut self, form: FormId) {
+        let questions = self.open.iter().chain(&self.later);
+        let asked_about: Vec<u64> = questions
+            .filter_map(|open| match open {
+                Open::Act { asked, .. } => Some(asked.request),
+                _ => None,
+            })
+            .collect();
+        for asked in &mut self.queue {
+            if let Wish::Of(of, act) = &asked.wish
+                && *of == form
+                && !asked_about.contains(&asked.request)
+            {
+                asked.wish = Wish::Act(act.clone());
+            }
+        }
         let is_first = self
             .queue
             .front()
@@ -1275,15 +1439,17 @@ impl ChangeLogic {
         asked: &Asked,
         step: i64,
         until: Option<Timestamp>,
-        tells: usize,
+        (tells, message): (usize, Option<Offer>),
         now: Timestamp,
     ) {
-        match asked.wish.act() {
-            Some(Act::Shift { .. } | Act::Move { .. }) if asked.window.is_none() => {
+        match &asked.wish {
+            Wish::Act(Act::Shift { .. } | Act::Move { .. }) if asked.window.is_none() => {
                 self.effects.push(Effect::Landed);
             }
-            Some(Act::Make { .. }) => self.effects.push(Effect::Made(true)),
-            _ => {}
+            Wish::Act(Act::Make { .. }) => self.effects.push(Effect::Made(true)),
+            // It stays open, and can be written on.
+            Wish::Of(form, _) => self.effects.push(Effect::FormStays(*form, None)),
+            Wish::Act(_) | Wish::Form(_) => {}
         }
         let silent = matches!(asked.agreed.tells, Some((TellingChoice::Nobody, _)));
         let mut about = asked.about.clone();
@@ -1298,7 +1464,7 @@ impl ChangeLogic {
             let text = words::done(&about.doing, &about.title, tells, silent, None);
             self.effects.push(Effect::Tell(Notice {
                 text,
-                offer: None,
+                offer: message.map(|message| (words::ADD_MESSAGE, message)),
                 error: false,
                 undoable: false,
             }));
@@ -1310,6 +1476,7 @@ impl ChangeLogic {
             about,
             tells,
             silent,
+            message,
             said: u64::MAX,
         });
         self.count(now, true);
@@ -1352,8 +1519,25 @@ impl ChangeLogic {
                 error: false,
                 undoable: true,
             },
+            second: counting
+                .message
+                .clone()
+                .map(|message| (words::ADD_MESSAGE, message)),
             starts,
         });
+    }
+
+    /// A mail to those who are told of another time, from the account the meeting is in.
+    fn message(&self, about: &About, whom: &[Mailbox]) -> Option<Offer> {
+        let to: Vec<_> = whom.iter().filter_map(recipient).collect();
+        if to.is_empty() || !matches!(about.doing, Doing::Time(_)) {
+            return None;
+        }
+        Some(Offer::WriteTo {
+            account: self.calendar(about.calendar)?.account,
+            to,
+            subject: Subject::new(&about.title),
+        })
     }
 
     fn tell_error(&mut self, text: String) {
@@ -1373,17 +1557,19 @@ impl ChangeLogic {
             ));
             return;
         }
-        let title = words::quoted(&change.title);
+        if let Some(moved) = &change.moved
+            && self.move_stopped(change, moved)
+        {
+            return;
+        }
         match change.stands {
             Stands::Failed(why) => {
-                let is_move = change.deed == Deed::Move;
-                let text = match (change.deed, why) {
-                    (Deed::Move, WhyNot::Gone) => {
-                        format!("{title} was deleted by somebody else. There was nothing to move.")
+                let text = match change.deed {
+                    Deed::Delete | Deed::DeleteLater if why == WhyNot::NotSeen => {
+                        words::unsure_cancelled(&change.title)
                     }
-                    (Deed::Delete | Deed::DeleteLater, _) => words::not_cancelled(&change.title),
-                    _ if is_move => format!("Couldn't move {title}."),
-                    (_, why) => words::not_saved(&change.title, why, words::provider(kind)),
+                    Deed::Delete | Deed::DeleteLater => words::not_cancelled(&change.title),
+                    _ => words::not_saved(&change.title, why, words::provider(kind)),
                 };
                 self.effects.push(Effect::TellInTurn(
                     Notice {
@@ -1421,6 +1607,12 @@ impl ChangeLogic {
     fn calendar(&self, id: Option<CalendarId>) -> Option<&ListedCalendar> {
         let id = id?;
         self.calendars.iter().find(|calendar| calendar.id == id)
+    }
+
+    /// The calendar a new event goes to by itself.
+    fn for_new_events(&self) -> Option<CalendarId> {
+        let one = self.calendars.iter().find(|one| one.offers.is_for_new);
+        one.map(|one| one.id)
     }
 
     /// "Work · Calendar".
@@ -1475,7 +1667,7 @@ impl ChangeLogic {
                 }
                 face
             }
-            Some(Open::Heard(change, CalendarCommand::LetGo { .. }, _)) => let_go(change.guests),
+            Some(Open::Heard(change, CalendarCommand::LetGo { .. }, _)) => let_go(change),
             Some(Open::Heard(change, ..)) => second_mail(change.guests),
             Some(Open::GoesWith(change, ..)) => goes_with(change),
             Some(Open::Since(after)) => {
@@ -1511,6 +1703,7 @@ impl ChangeLogic {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = "one question after the other")]
     fn question(&self, asked: &Asked, question: &Question, calendar: &Calendar) -> Face {
         let about = &asked.about;
         let title = words::quoted(&about.title);
@@ -1587,8 +1780,24 @@ impl ChangeLogic {
             Question::Move {
                 is_made_anew,
                 mails,
+                is_silent,
                 losses,
-            } => self.moves(asked, *is_made_anew, *mails, losses, calendar),
+            } => {
+                let mails = (*mails, *is_silent);
+                self.moves(asked, *is_made_anew, mails, losses, calendar)
+            }
+            Question::CopyNotPrivate => Face {
+                kind: "dialog",
+                size: "small",
+                title: match &about.doing {
+                    Doing::Copy(to) => format!("Copy {title} to {to}?"),
+                    _ => format!("Copy {title}?"),
+                },
+                lines: vec![words::not_private()],
+                act: "Copy anyway",
+                focused: "back",
+                ..Face::default()
+            },
             Question::SecondMail { guests, .. } => second_mail(*guests),
             // Nothing brings them back, so the way back has the keyboard.
             Question::GoesWith { others } => Face {
@@ -1608,15 +1817,25 @@ impl ChangeLogic {
         &self,
         asked: &Asked,
         anew: bool,
-        mails: MoveMails,
+        (mails, is_silent): (MoveMails, bool),
         losses: &MoveLosses,
         calendar: &Calendar,
     ) -> Face {
         let about = &asked.about;
-        let Some(Act::Move { to, .. }) = asked.wish.act() else {
+        let to = match asked.wish.act() {
+            Some(Act::Move { to, .. }) => Some(*to),
+            // One that stopped, and goes on.
+            Some(Act::GoOn { id }) => {
+                let change = self.waiting.iter().find(|one| one.id == *id);
+                let moved = change.and_then(|change| change.moved.as_ref());
+                moved.and_then(|moved| Some(moved.to.as_ref()?.calendar))
+            }
+            _ => None,
+        };
+        let Some(to) = to else {
             return Face::default();
         };
-        let (from, target) = (self.calendar(about.calendar), self.calendar(Some(*to)));
+        let (from, target) = (self.calendar(about.calendar), self.calendar(Some(to)));
         let kind = self.kind_at(about.calendar);
         let series = matches!(about.doing, Doing::Move { series: true, .. });
         let mut said = Vec::new();
@@ -1645,11 +1864,11 @@ impl ChangeLogic {
                 "Move {}{} to {}?",
                 if series { "the series " } else { "" },
                 words::quoted(&about.title),
-                self.name_of(Some(*to))
+                self.name_of(Some(to))
             ),
             words: said,
-            lines: words::move_lines(mails, losses, kind, calendar),
-            act: if mails.two + mails.only_cancelled > 0 {
+            lines: words::move_lines(mails, is_silent, losses, kind, calendar),
+            act: if !is_silent && mails.two + mails.only_cancelled > 0 {
                 "Move and tell them"
             } else {
                 "Move"
@@ -1791,7 +2010,10 @@ fn was_answered(question: &Question, agreed: Agreed) -> bool {
         Question::WholeSeries => agreed.which == Some(Which::All),
         Question::Cancel { .. } => agreed.cancels,
         Question::WhoTells { .. } => agreed.tells.is_some(),
-        Question::LaterLose(_) | Question::SeriesLoses(_) | Question::Move { .. } => agreed.losses,
+        Question::LaterLose(_)
+        | Question::SeriesLoses(_)
+        | Question::Move { .. }
+        | Question::CopyNotPrivate => agreed.losses,
         Question::SecondMail { .. } => agreed.knows != ToldGuests::default(),
         Question::GoesWith { .. } => agreed.goes_with,
     }
@@ -1802,6 +2024,20 @@ const fn both(change: &WaitingChange) -> ToldGuests {
     ToldGuests {
         invited: change.told.invited || change.told_before.invited,
         called_off: change.told.called_off || change.told_before.called_off,
+    }
+}
+
+/// The way to the event of a change, with all that is said over it.
+fn shows(change: &WaitingChange) -> Option<(&'static str, Offer)> {
+    let key = change.key.clone()?;
+    Some(("Show", Offer::EventWindow(key)))
+}
+
+/// The way to an event after a change of it.
+fn leads_there(after: &After, (key, day): &(Key, Day)) -> (&'static str, Offer) {
+    match after.call {
+        ItemCall::Move(_) => ("Open", Offer::EventWindow(key.clone())),
+        _ => ("Show", Offer::ShowEvent(key.clone(), *day)),
     }
 }
 
@@ -1868,13 +2104,17 @@ fn would_tell(deed: Deed) -> Face {
 }
 
 /// The later meetings are let go, and the guests may know of them.
-fn let_go(guests: usize) -> Face {
+fn let_go(change: &WaitingChange) -> Face {
     Face {
         kind: "dialog",
-        title: format!(
-            "The {} may have got an invitation for the later meetings, and the old ones may have been called off. Nothing has changed in your calendar.",
-            words::people(guests)
-        ),
+        title: if change.moved.is_some() {
+            words::may_have_mail(change.guests)
+        } else {
+            format!(
+                "The {} may have got an invitation for the later meetings, and the old ones may have been called off. Nothing has changed in your calendar.",
+                words::people(change.guests)
+            )
+        },
         act: "Got it",
         ..Face::default()
     }

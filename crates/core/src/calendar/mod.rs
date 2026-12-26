@@ -116,11 +116,11 @@ pub use my_mail_model::{
     Answer, AttendeeKind, CalendarRights, Changeable, ClaimedAddress, Clock as EventClock,
     CutLosses, CutPart, CutSince, DisplayName, EventCall, EventDraft, EventField, EventFile,
     EventId, EventKind, EventRecord, EventSeen, EventTime, EventWish, EventWork, FileAt, FilesWish,
-    Invited, Invitee, ItemChangeId, LinkLoss, LocalTime, LostAnswer, LostChange, MeetingService,
-    MoveLosses, MoveMails, NewEventFile, NewItemKey, OccurrenceKey, Online, PlaceName, Privacy,
-    Reminder as EventReminder, ReminderAt, Reminders, RemoteId, RepeatEnd, RepeatOn, RepeatProblem,
-    RepeatRule, Repeats, Reply, ShowAs, SinceCut, Telling, TellingChoice, Told,
-    Weekday as RepeatDay, Weekdays, WhichWeek, WholeLosses,
+    Invitations, Invited, Invitee, ItemChangeId, LinkLoss, LocalTime, LostAnswer, LostChange,
+    MeetingService, MoveCall, MoveLosses, MoveMails, NewEventFile, NewItemKey, OccurrenceKey,
+    Online, PlaceName, Privacy, Reminder as EventReminder, ReminderAt, Reminders, RemoteId,
+    RepeatEnd, RepeatOn, RepeatProblem, RepeatRule, Repeats, Reply, ShowAs, SinceCut, Telling,
+    TellingChoice, Told, Weekday as RepeatDay, Weekdays, WhichWeek, WholeLosses,
 };
 pub use my_mail_provider::calendar::Colleague;
 pub use my_mail_store::{
@@ -138,7 +138,7 @@ pub use view::{
     Goal, Key, ListedCalendar, ListedDay, Meaning, NowLine, Pointed, Row, Saving, SecondClock,
     ShownDay, ShownView, Title, ViewBody,
 };
-pub use waiting::{Asks, Decision, Deed, Stands, WaitingChange};
+pub use waiting::{Asks, Decision, Deed, MovePlace, Moving, Stands, WaitingChange};
 
 /// What the hub is told.
 #[derive(Debug)]

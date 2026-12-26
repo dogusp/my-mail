@@ -12,6 +12,7 @@ use crate::mail::{
     FolderProblem, NamedFolder, Question, QuestionId, QuestionKind, Selection, SelectionFacts,
     WaitingChanges,
 };
+use my_mail_store::LongWait;
 
 impl Bench {
     /// Four messages in the Inbox, one in Deleted Items, a folder Work; all of it told, and the interface is there.
@@ -798,6 +799,46 @@ async fn senders_can_go_to_other_for_good() {
         bench.event().await;
     }
     assert_eq!(bench.fake.mailbox().overrides.len(), 1);
+    bench.stop().await;
+}
+
+/// The server is too busy for a change, day after day, which is no problem of the account.
+#[tokio::test]
+async fn what_waits_for_more_than_a_day_is_told() {
+    let (mut bench, account) = Bench::ready().await;
+    let inbox = bench.folder(account, "f-inbox").await;
+    let ids = bench.in_folder(inbox).await;
+    let busy = Trouble::Refused(503, "ErrorServerBusy");
+    bench.fake.mailbox().write_fails("", 1000, busy);
+    bench.act_on(ids[..2].to_vec(), MailAction::Archive);
+    bench.done().await;
+    let database = rusqlite::Connection::open(bench.dir.path().join("mail.db")).unwrap();
+    let began = |at: i64| {
+        let change = "UPDATE action_steps SET begun_at = ?1";
+        database.execute(change, [at]).unwrap();
+    };
+    // The same can be told twice.
+    let long = |count: usize| {
+        move |event: &ActionEvent| match event {
+            ActionEvent::WaitsLong(waits) if waits.len() == count => Some(waits.clone()),
+            _ => None,
+        }
+    };
+    let now = Timestamp::now().unix_millis();
+    let day = 24 * 60 * 60 * 1000;
+    let yesterday = now - day - 60_000;
+    began(yesterday);
+    bench.send(MailCommand::Query);
+    let wait = LongWait {
+        account,
+        changes: 1,
+        since: Timestamp::from_unix_millis(yesterday),
+    };
+    assert_eq!(bench.did(long(1)).await, [wait]);
+    // Not a day yet: it goes with the next thing that happens.
+    began(now - day + 600_000);
+    bench.act_on(vec![ids[2]], MailAction::Archive);
+    bench.did(long(0)).await;
     bench.stop().await;
 }
 

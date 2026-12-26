@@ -35,9 +35,10 @@ Dialog {
             const reason = dialog.keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason
             if (dialog.source.state === "shown")
                 box.area.forceActiveFocus(reason)
-            else if (dialog.source.state === "failed")
+            else if (dialog.source.state === "failed") {
                 failed.button.forceActiveFocus(reason)
-            else
+                failed.Accessible.announce(failed.title + ". " + dialog.source.problem)
+            } else
                 dialog.closeButton.forceActiveFocus(reason)
         }
     }
@@ -80,7 +81,7 @@ Dialog {
             topPadding: Theme.space14
             spacing: Theme.space14
             Accessible.role: Accessible.StaticText
-            Accessible.name: "Loading"
+            Accessible.name: "Getting the source"
 
             Repeater {
                 model: [0.48, 0.70, 0.62]

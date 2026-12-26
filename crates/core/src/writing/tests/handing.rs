@@ -513,6 +513,51 @@ async fn refused_for_good_on_a_full_disk_it_does_not_go_after_a_restart() {
     hand.bench.stop().await;
 }
 
+/// What the server said with the last mail is known while the next one is written, also after a restart.
+#[tokio::test]
+async fn an_address_the_server_cannot_take_stops_the_next_mail_before_it_goes() {
+    const JÖRG: &str = "jörg@example.net";
+    let mut hand = Hand::new().await;
+    hand.office.post(1).takes(10_000_000, true, false);
+    let draft = hand.sends(WORDS).await;
+    hand.is_over(draft, WORDS).await;
+    for is_restarted in [false, true] {
+        if is_restarted {
+            hand.bench.stop().await;
+            hand.bench.start();
+        }
+        let bench = &mut hand.bench;
+        let compose = bench.written(WORDS).await;
+        bench.state(compose, |state| state.is_ascii_only).await;
+        bench.address(compose, JÖRG);
+        bench.send(WritingCommand::Send {
+            compose,
+            anyway: true,
+        });
+        let blocker = bench
+            .find(|event| match event {
+                WritingEvent::Blocked { blocker, .. } => Some(blocker.clone()),
+                WritingEvent::Closed { how, .. } => panic!("{how:?}"),
+                _ => None,
+            })
+            .await;
+        assert_eq!(blocker, SendBlocker::International);
+        // Without it, nothing stops the mail.
+        bench.send(WritingCommand::RemoveRecipient {
+            compose,
+            field: Field::To,
+            index: 1,
+        });
+        bench
+            .state(compose, |state| state.to.entries().len() == 1)
+            .await;
+        let draft = bench.sends(compose).await;
+        hand.is_gone(draft).await;
+    }
+    assert_eq!(hand.taken().len(), 3);
+    hand.bench.stop().await;
+}
+
 // ----- my-mail ends -----
 
 #[tokio::test]

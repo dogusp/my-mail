@@ -118,6 +118,12 @@ T.Dialog {
         reason: control.closedFromKeyboard && control.keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason
     }
 
+    // A button of it that goes hands the keyboard on to what is next to it.
+    readonly property KeyboardKeeper keyboardKeeper: KeyboardKeeper {
+        // Not while it fades away: the keyboard is elsewhere by then.
+        place: focusKeeper.leaving ? null : control.contentItem?.parent ?? null
+    }
+
     Shortcut {
         sequence: "Alt+Left"
         enabled: control.engaged && control.backText.length > 0

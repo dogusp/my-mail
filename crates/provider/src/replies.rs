@@ -24,6 +24,17 @@ pub enum ReplyPeriod {
     },
 }
 
+/// Whom the replies are narrowed to at Google, where everybody gets the same text. my-mail doesn't change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Narrowed {
+    /// Those in the contacts.
+    Contacts,
+    /// Those in the organisation.
+    Organisation,
+    /// Those who are in both.
+    ContactsInOrganisation,
+}
+
 /// The mailbox's automatic replies.
 ///
 /// The texts are HTML from the server: untrusted like a message's body, to be sanitised before anything shows them. `Debug`
@@ -34,6 +45,8 @@ pub struct AutomaticReplies {
     pub period: ReplyPeriod,
     /// Who outside the organisation.
     pub outside: OutsideAudience,
+    /// Whom they are narrowed to, where that is no question of inside and outside.
+    pub narrowed: Option<Narrowed>,
     /// The answer to colleagues, as HTML.
     pub inside_reply: String,
     /// The answer to everybody else, as HTML. The same as the other where there is only one
@@ -46,6 +59,7 @@ impl fmt::Debug for AutomaticReplies {
         f.debug_struct("AutomaticReplies")
             .field("period", &self.period)
             .field("outside", &self.outside)
+            .field("narrowed", &self.narrowed)
             .field("inside_reply_bytes", &self.inside_reply.len())
             .field("outside_reply_bytes", &self.outside_reply.len())
             .finish()
@@ -104,6 +118,7 @@ impl From<my_mail_graph::AutomaticReplies> for AutomaticReplies {
         Self {
             period: replies.period.into(),
             outside: replies.outside,
+            narrowed: None,
             inside_reply: replies.inside_reply,
             outside_reply: replies.outside_reply,
         }

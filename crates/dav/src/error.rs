@@ -229,6 +229,21 @@ impl DavError {
                 | Self::InvitationsUnknown
         )
     }
+
+    /// Whether the server, or this crate, refused this very request, so that sending it again brings the same answer. What is about the
+    /// server, the way to it or the account is none, and neither is an outcome nobody knows.
+    #[must_use]
+    pub const fn is_final(&self) -> bool {
+        !self.is_temporary()
+            && !matches!(
+                self,
+                Self::Certificate(_)
+                    | Self::SignInRefused
+                    | Self::NoWayToSignIn
+                    | Self::NoHome
+                    | Self::BadAnswer(BadAnswer::Incomplete)
+            )
+    }
 }
 
 /// A result of this crate.

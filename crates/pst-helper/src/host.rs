@@ -165,6 +165,8 @@ enum Failure {
     Ended(Cause),
     /// What came could not be written where it goes. The process is gone too.
     Output(io::Error),
+    /// More came out of the file than may in all ([`my_mail_pst::Limits::total`]). The process should have said so itself, and is gone.
+    Total,
 }
 
 impl<E: Into<Cause>> From<E> for Failure {
@@ -292,6 +294,9 @@ impl PstFile {
 
     /// Writes a message to `out`, from where that is. When it is done, `out` is behind the message.
     ///
+    /// The total of [`Options::reading`] is counted here too, whatever the process says: beyond it nothing is asked for any more, and
+    /// everything is [`MessageError::TotalReached`].
+    ///
     /// After any error, what was written is of no use. `out` may then also hold more bytes behind where the next
     /// message ends.
     ///
@@ -340,6 +345,9 @@ impl PstFile {
             .await
             .map_err(|error| Error::Message(MessageError::Output(error)))?;
         loop {
+            if self.left == 0 {
+                return Err(MessageError::TotalReached.into());
+            }
             let is_used = self.ready().await?;
             let mut into = Place { out, start };
             let result = self.ask_into(request, task(), &mut into).await;
@@ -376,6 +384,7 @@ impl PstFile {
                 Ok(done)
             }
             Err(Failure::Output(error)) => Err(MessageError::Output(error).into()),
+            Err(Failure::Total) => Err(MessageError::TotalReached.into()),
             Err(Failure::Ended(cause)) => {
                 self.ends += 1;
                 if self.ends >= MOST_ENDS {
@@ -505,7 +514,9 @@ impl PstFile {
         let mut running = self.helper.take().ok_or(my_mail_confine::Error::Gone)?;
         let mut bytes = 0;
         // Taken out: a call that is dropped here takes the process with it.
-        let result = running.ask(request, task, into, &mut bytes).await;
+        let result = running
+            .ask(request, task, into, self.left, &mut bytes)
+            .await;
         self.left = self.left.saturating_sub(bytes);
         running.is_used = true;
         match result {
@@ -516,6 +527,9 @@ impl PstFile {
             Err(failure) => {
                 if let Failure::Ended(cause) = &failure {
                     tracing::warn!(%cause, ?request, "the process that reads the file ended");
+                }
+                if matches!(failure, Failure::Total) {
+                    tracing::warn!("more came out of the file than may in all");
                 }
                 running.helper.end().await;
                 Err(failure)
@@ -530,6 +544,7 @@ impl Running {
         request: &Request,
         mut task: T,
         into: &mut Place<'_, O>,
+        most: u64,
         bytes: &mut u64,
     ) -> Result<T::Done, Failure> {
         let mut job = self
@@ -547,6 +562,9 @@ impl Running {
                 Some(Event::Content(piece)) => {
                     task.content(piece.len())?;
                     *bytes += piece.len() as u64;
+                    if *bytes > most {
+                        return Err(Failure::Total);
+                    }
                     into.out.write_all(&piece).await.map_err(Failure::Output)?;
                 }
                 Some(Event::Answer(answer)) => {
@@ -615,6 +633,7 @@ fn stopped(failure: Failure) -> Error {
         Failure::Ended(cause) => Error::Stopped(cause),
         // Nothing is written then.
         Failure::Output(error) => MessageError::Output(error).into(),
+        Failure::Total => MessageError::TotalReached.into(),
     }
 }
 

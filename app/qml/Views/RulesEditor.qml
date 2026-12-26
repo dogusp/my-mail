@@ -60,6 +60,8 @@ Dialog {
 
     contentItem: Item {
         implicitHeight: page.contentHeight + foot.height
+        // From the buttons too, which stand under what scrolls.
+        Keys.onPressed: (event) => event.accepted = page.scrollWith(event)
 
         ScrollPage {
             id: page

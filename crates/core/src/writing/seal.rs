@@ -334,7 +334,7 @@ fn make(
 pub(super) fn only_what_goes(draft: &mut Draft) {
     for list in [&mut draft.to, &mut draft.cc, &mut draft.bcc] {
         let entries = list.entries().iter();
-        let people = entries.filter(|entry| matches!(entry, RecipientEntry::Valid(_)));
+        let people = entries.filter(|entry| !matches!(entry, RecipientEntry::Invalid(_)));
         *list = people.cloned().collect();
     }
     let shown: Vec<_> = {

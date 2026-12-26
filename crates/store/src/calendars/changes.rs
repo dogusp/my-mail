@@ -15,6 +15,7 @@ use my_mail_model::{
 };
 use rusqlite::params;
 
+use super::again;
 use super::files;
 use super::handed::{self, ToldGuests};
 use super::large::{Safe, columns};
@@ -235,6 +236,21 @@ pub struct WaitingItem {
     /// The calendar refused the user's answer to a meeting, and it went out by mail instead. It can't be tried again: the server would tell the
     /// organiser a second time.
     pub is_mailed_instead: bool,
+    /// Since when something of it may be done, as it is planned now; `None` when nothing of it was ever asked for.
+    pub begun_at: Option<Timestamp>,
+    /// What the user knows of it going on for long ([`Store::note_late`]); `None`: nothing.
+    pub late_told: Option<LateTold>,
+    /// For a move: the event, and the meetings of its series that have a row of their own. What is shown of any of them is about it.
+    pub moves: Vec<my_mail_model::EventId>,
+}
+
+/// What the user knows of a move that goes on for long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LateTold {
+    /// It was said once, in passing.
+    Said,
+    /// They read what stands over the event, and said so.
+    Known,
 }
 
 /// What came of [`Store::let_item_change_go_with`].
@@ -665,12 +681,25 @@ impl Store {
         id: ItemChangeId,
         problem: String,
     ) -> Result<(), StoreError> {
+        self.durable_step(move |db| failed(db, id.raw(), &problem))
+            .await
+    }
+
+    /// The same for a cut whose new series was made and **is certainly deleted again**. Nothing may be made under its key once more, so the next
+    /// try gets another ([`Store::retry_item_change`], [`Store::replace_item_change`]). Never after an outcome nobody knows: what may be there
+    /// is only found by its key.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn item_change_taken_back(
+        &self,
+        id: ItemChangeId,
+        problem: String,
+    ) -> Result<(), StoreError> {
         self.durable_step(move |db| {
-            stop(db, id.raw(), ItemState::Failed, &problem)?;
-            if !takes::refused(db, id.raw())? {
-                stop(db, id.raw(), ItemState::Question, super::FATE_UNKNOWN)?;
-            }
-            Ok(())
+            again::taken_back(db, id.raw())?;
+            failed(db, id.raw(), &problem)
         })
         .await
     }
@@ -710,7 +739,27 @@ impl Store {
         .await
     }
 
-    /// Tries a failed change again, as the same call. One that may have been done and can't be asked in the same words any more
+    /// Notes what the user knows of a change that goes on for long. Who said that they know it isn't told as less. Nothing happens when it is
+    /// over.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn note_late(&self, id: ItemChangeId, told: LateTold) -> Result<(), StoreError> {
+        let sql = match told {
+            LateTold::Said => {
+                "UPDATE item_changes SET late_told = 'said' WHERE id = ?1 AND late_told IS NULL"
+            }
+            LateTold::Known => "UPDATE item_changes SET late_told = 'known' WHERE id = ?1",
+        };
+        self.durable_step(move |db| {
+            db.run(sql, [id.raw()])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Tries a failed change again, as the same call; a cut whose new series was taken back makes it under another key. One that may have been done and can't be asked in the same words any more
     /// ([`KEPT_LOST`]) is looked for instead. Nothing happens to an answer that went out by mail in its place, when its server would tell
     /// the organiser once more ([`WaitingItem::is_mailed_instead`]).
     ///
@@ -727,6 +776,13 @@ impl Store {
             }
             if takes::is_final(db, &change)? {
                 return Ok(());
+            }
+            if change.state == ItemState::Failed && again::under_a_new_key(db, &change)? {
+                // What was handed out under the old key stays written: whoever heard of it did.
+                db.run(
+                    "UPDATE item_changes SET began = 0, plan = plan + 1, stage = 0 WHERE id = ?1",
+                    [id.raw()],
+                )?;
             }
             db.run(
                 "UPDATE item_changes SET state = 'ready', tries = 0, retry_at = NULL, problem = NULL \
@@ -881,6 +937,19 @@ fn waiting(db: Db<'_>, one: &Placed<'_>, all: &[Placed<'_>]) -> Result<WaitingIt
     } else {
         (ToldGuests::default(), ToldGuests::default())
     };
+    let begun_at = handed::first(db, &change)?;
+    let late_told: Option<Option<String>> = db.first(
+        "SELECT late_told FROM item_changes WHERE id = ?1",
+        [change.id],
+        |row| row.get(0),
+    )?;
+    let late_told = match late_told.flatten().as_deref() {
+        None => None,
+        Some("said") => Some(LateTold::Said),
+        Some("known") => Some(LateTold::Known),
+        Some(_) => return Err(db.invalid("item_changes", "late_told")),
+    };
+    let moves = moved_rows(db, &change)?;
     Ok(WaitingItem {
         id: rows::change_id(db, change.id)?,
         step: change.step,
@@ -908,7 +977,26 @@ fn waiting(db: Db<'_>, one: &Placed<'_>, all: &[Placed<'_>]) -> Result<WaitingIt
         told,
         told_before,
         is_mailed_instead,
+        begun_at,
+        late_told,
+        moves,
     })
+}
+
+/// The rows of the event a move is about.
+fn moved_rows(db: Db<'_>, change: &ChangeRow) -> Result<Vec<my_mail_model::EventId>, StoreError> {
+    let Some(event) = change
+        .event
+        .filter(|_| matches!(change.call, ItemCall::Move(_)))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(root) = EventRow::of(db, event)? else {
+        return Ok(Vec::new());
+    };
+    let parts = EventRow::parts(db, root.calendar, root.family())?;
+    let all = std::iter::once(root.id).chain(parts.iter().map(|part| part.id));
+    all.map(|id| rows::event_id(db, id)).collect()
 }
 
 /// What [`Store::item_change_again`] does.
@@ -1013,8 +1101,8 @@ pub(crate) fn add(
         };
         db.run(
             "INSERT INTO item_changes (step, account_id, calendar_id, other_calendar_id, event_id, makes_id, kind, call, \
-             new_key, state, due_at, place_id, contact_id, group_id) \
-             VALUES (coalesce(?1, 0), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             new_key, state, due_at, place_id, contact_id, group_id, made_at) \
+             VALUES (coalesce(?1, 0), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 step,
                 change.account.to_string(),
@@ -1029,7 +1117,8 @@ pub(crate) fn add(
                 due_at.map(Timestamp::unix_millis),
                 place.contacts.place,
                 place.contacts.contact,
-                place.contacts.group
+                place.contacts.group,
+                Timestamp::now().unix_millis()
             ],
         )?;
         let id = db.connection.last_insert_rowid();
@@ -1136,9 +1225,11 @@ fn check(
     let Some(event) = event else {
         return Ok(Some(ItemsAdded::Gone));
     };
-    let is_moving = family_changes(db, &event)?
-        .iter()
-        .any(|other| matches!(other.call, ItemCall::Move(_)) && other.state != ItemState::Failed);
+    let is_moving = family_changes(db, &event)?.iter().any(|other| {
+        // One that stopped leaves it where it is: what is done with it since waits until the user has decided about the move.
+        let is_at_rest = matches!(other.state, ItemState::Question | ItemState::Failed);
+        matches!(other.call, ItemCall::Move(_)) && !is_at_rest
+    });
     Ok(is_moving.then_some(ItemsAdded::StillMoving))
 }
 
@@ -1306,6 +1397,14 @@ fn touch(db: Db<'_>, id: i64) -> Result<(), StoreError> {
     }
     shown::work_out(db, touched)?;
     contacts::work_out(db, people)
+}
+
+fn failed(db: Db<'_>, id: i64, problem: &str) -> Result<(), StoreError> {
+    stop(db, id, ItemState::Failed, problem)?;
+    if !takes::refused(db, id)? {
+        stop(db, id, ItemState::Question, super::FATE_UNKNOWN)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn stop(db: Db<'_>, id: i64, state: ItemState, problem: &str) -> Result<(), StoreError> {
@@ -2069,6 +2168,9 @@ fn replace(db: Db<'_>, id: i64, call: &ItemCall, kept: Option<&Kept>) -> Result<
         params![id, text],
     )?;
     files::go_with(db, id, call)?;
+    if let Some(change) = ChangeRow::of(db, id)? {
+        again::under_a_new_key(db, &change)?;
+    }
     if asked != Asked::Nothing {
         take_as_seen(
             db,

@@ -46,10 +46,12 @@ pub(crate) enum Act {
     ShowPerson,
     /// "Add a key from a file…": somebody else's.
     AddKey,
+    /// "Trust your company's certificate…": out of the same files, and asked about over the main window.
+    TrustCompany,
 }
 
 impl Act {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Later,
         Self::UnlockKeyring,
         Self::TryAgain,
@@ -66,6 +68,7 @@ impl Act {
         Self::ShowKey,
         Self::ShowPerson,
         Self::AddKey,
+        Self::TrustCompany,
     ];
 
     pub(crate) const fn id(self) -> &'static str {
@@ -86,6 +89,7 @@ impl Act {
             Self::ShowKey => "show-key",
             Self::ShowPerson => "show-person",
             Self::AddKey => "add-key",
+            Self::TrustCompany => "trust-company",
         }
     }
 }
@@ -582,10 +586,13 @@ impl Words<'_> {
             SignatureMark::PerhapsWithdrawn => lines.push(warning(
                 "Withdrawn in somebody else's name, not checked.".to_owned(),
             )),
-            SignatureMark::Doubtful(Doubt::Untrusted) => lines.push(line(
-                "info",
-                "Nobody known vouches for this certificate.",
-            )),
+            SignatureMark::Doubtful(Doubt::Untrusted) => lines.push(Line {
+                button: Some(button(
+                    Act::TrustCompany,
+                    "Trust your company's certificate…",
+                )),
+                ..line("info", "Nobody known vouches for this certificate.")
+            }),
             SignatureMark::Doubtful(Doubt::Ended) => {
                 let until = details.signer.as_ref().and_then(|signer| signer.until);
                 let ended = until.map_or_else(

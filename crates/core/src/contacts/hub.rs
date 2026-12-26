@@ -6,7 +6,7 @@
 //! **A search in a directory runs beside it.** It is asked for by the user alone; the next one ends the one before, and its answer is told
 //! and forgotten.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -125,7 +125,8 @@ struct Hub<M, C> {
     /// What was done, the latest last.
     done: VecDeque<(u64, Undo)>,
     next: u64,
-    directory: Option<JoinHandle<()>>,
+    /// The searches that are under way, by who asked.
+    directory: HashMap<u64, JoinHandle<()>>,
     answers: mpsc::UnboundedSender<Answered>,
     seen: Now,
 }
@@ -169,7 +170,7 @@ pub(super) async fn run<M: Mailbox, C: Clock>(
         rests_until: Instant::now(),
         done: VecDeque::new(),
         next: 1,
-        directory: None,
+        directory: HashMap::new(),
         answers,
     };
     hub.follow_accounts();
@@ -213,7 +214,7 @@ pub(super) async fn run<M: Mailbox, C: Clock>(
             () = hub.clock.until(wake) => {}
         }
     };
-    if let Some(search) = hub.directory.take() {
+    for search in hub.directory.values() {
         search.abort();
     }
     hub.engines.stop().await;
@@ -661,9 +662,11 @@ impl<M: Mailbox, C: Clock> Hub<M, C> {
     // ----- The directory -----
 
     async fn asks(&mut self, request: u64, account: AccountId, words: String) {
-        if let Some(before) = self.directory.take() {
+        let asker = request >> 32;
+        if let Some(before) = self.directory.remove(&asker) {
             before.abort();
         }
+        self.directory.retain(|_, search| !search.is_finished());
         if let Err(error) = self.fresh_accounts().await {
             return self.failed(&error);
         }
@@ -683,9 +686,9 @@ impl<M: Mailbox, C: Clock> Hub<M, C> {
             Some(Directory::Here { .. }) => {
                 if let Some(client) = self.engines.client(account) {
                     let answers = self.answers.clone();
-                    self.directory = Some(tokio::spawn(async move {
-                        let asked = client.search_directory(&words);
-                        let found = match tokio::time::timeout(DIRECTORY_WAITS, asked).await {
+                    let search = tokio::spawn(async move {
+                        let people = client.search_directory(&words);
+                        let found = match tokio::time::timeout(DIRECTORY_WAITS, people).await {
                             Ok(answer) => found(answer),
                             Err(_) => Found::Trouble(Trouble::NoAnswer),
                         };
@@ -694,7 +697,8 @@ impl<M: Mailbox, C: Clock> Hub<M, C> {
                             account,
                             found,
                         });
-                    }));
+                    });
+                    self.directory.insert(asker, search);
                     return;
                 }
                 Found::Trouble(trouble.unwrap_or(Trouble::NoAnswer))

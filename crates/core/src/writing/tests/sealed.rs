@@ -637,6 +637,7 @@ impl Counter {
         let file = row.parcels[0].bytes.file.clone();
         let mut counter = Self {
             load: Load {
+                account,
                 file,
                 look,
                 sender,
@@ -775,6 +776,13 @@ async fn what_the_server_cannot_take_is_said_by_its_reason() {
     let expected = reason(FailureReason::InternationalAddress);
     assert_eq!(outcome(&handed, 0), expected);
     assert_eq!(counter.marks(), 0);
+    // From now on it is known while a mail is written.
+    let known = counter.bench.store.post_takes(counter.load.account).await;
+    let said = known.unwrap().expect("it said so");
+    assert_eq!(
+        (said.max_size, said.eight_bit, said.international),
+        (Some(1_000_000), true, false)
+    );
     counter.post().takes(1_000_000, true, true);
     assert!(matches!(counter.hand().await, Handed::Accepted));
     assert_eq!(counter.post().taken()[0].to, ["jörg@example.org"]);

@@ -215,7 +215,9 @@ impl Bench {
         let left = tempfile::tempdir().unwrap();
         for file in std::fs::read_dir(self.dir.path()).unwrap() {
             let file = file.unwrap();
-            if file.file_type().unwrap().is_file() {
+            // The index of the log lives in memory only and is made anew from the log. Windows lets nobody read it while it is locked.
+            let is_index = file.file_name().to_string_lossy().ends_with("-shm");
+            if file.file_type().unwrap().is_file() && !is_index {
                 std::fs::copy(file.path(), left.path().join(file.file_name())).unwrap();
             }
         }

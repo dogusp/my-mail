@@ -13,6 +13,7 @@ use my_mail_core::writing::DraftId;
 use my_mail_core::{AccountId, Command, Event, Timestamp};
 
 use super::acting;
+use super::calendar_change::Resolve;
 use super::contacts_doing::{Does, carry_out};
 use super::contacts_told::Told as ContactsTold;
 use super::desktop::ffi::copy_to_clipboard;
@@ -205,6 +206,17 @@ impl qobject::Toasts {
         self.told(command);
     }
 
+    /// The same, with a second button before its first.
+    pub(crate) fn tell_both_in_turn(
+        mut self: Pin<&mut Self>,
+        notice: Notice,
+        second: (&'static str, Offer),
+    ) {
+        let mut object = self.as_mut().rust_mut();
+        let command = object.toasts.tell_both_in_turn(notice, second);
+        self.told(command);
+    }
+
     /// The same, with a second button.
     pub(crate) fn tell_with(
         mut self: Pin<&mut Self>,
@@ -239,12 +251,18 @@ impl qobject::Toasts {
     }
 
     /// A change in the calendar that can be taken back.
-    pub(crate) fn tell_step(mut self: Pin<&mut Self>, step: i64, notice: Notice, starts: bool) {
+    pub(crate) fn tell_step(
+        mut self: Pin<&mut Self>,
+        step: i64,
+        notice: Notice,
+        second: Option<(&'static str, Offer)>,
+        starts: bool,
+    ) {
         let command = self
             .as_mut()
             .rust_mut()
             .toasts
-            .tell_step(step, notice, starts);
+            .tell_step(step, notice, second, starts);
         self.told(command);
     }
 
@@ -324,6 +342,18 @@ impl qobject::Toasts {
             Some(Offer::ShowContact(contact)) => carry_out(Does::Person(contact)),
             Some(Offer::Outbox(draft)) => hub::open_outbox(Some(draft)),
             Some(Offer::ShowEvent(key, day)) => super::calendar::show_event(key, Some(day)),
+            Some(Offer::WriteTo {
+                account,
+                to,
+                subject,
+            }) => super::compose::run(|desk| desk.write_to_people(account, to, &subject)),
+            Some(Offer::EventWindow(key)) => super::event_windows::open(key),
+            Some(Offer::GoOnWith(change)) => hub::calendar_question(move |question| {
+                question.with(|logic| logic.resolve(&change, Resolve::GoOn, None));
+            }),
+            Some(Offer::CopyEvent { key, title }) => hub::calendar_question(move |question| {
+                question.with(|logic| logic.copy(key, title));
+            }),
             Some(Offer::EventForm(how)) => super::event_forms::open(how),
             Some(Offer::QuickEvent(thrown)) => super::quick_event::bring_back(thrown),
             None => {}

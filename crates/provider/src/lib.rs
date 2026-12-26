@@ -38,7 +38,7 @@ pub use reading::{
     Body, CalendarText, DownloadError, DownloadProgress, Found, MailInvitation, Names, Readable,
     Search, SearchOn,
 };
-pub use replies::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
+pub use replies::{AutomaticReplies, AutomaticRepliesChange, Narrowed, ReplyPeriod};
 pub use rules::{RuleObstacle, RuleOutcome, RulesAt, ServerRules, rule_obstacles};
 pub use sync::{
     FolderChanges, FolderRound, Heard, MessageNews, NewsError, NewsPage, PageOf, Placed,

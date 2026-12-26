@@ -99,4 +99,4 @@ pub use http::Limits;
 pub use net::TestNetwork;
 pub use service::{Kind, Origin, Service, Unconfirmed};
 pub use tell::{Choice, Telling, Told};
-pub use write::{Deleted, Outcome, Saved, Split, name_for};
+pub use write::{Deleted, Outcome, Saved, Second, Split, name_for};

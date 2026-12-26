@@ -65,7 +65,7 @@ pub enum Refused {
     /// Something is signed that is no mail, a timestamp for example.
     #[error("what is signed there is no mail")]
     NotMail,
-    /// More readers or signatures, or longer parts, than any mail has.
+    /// More readers, signatures or pieces of its content, or longer parts, than any mail has.
     #[error("the message has parts of a size no mail has")]
     TooLarge,
     /// It is encrypted in a way that my-mail does not read, because it is weak or because no mail program uses it.

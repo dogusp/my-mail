@@ -10,6 +10,7 @@ use my_mail_model::{
 };
 use rusqlite::params;
 
+use super::again;
 use super::changes::{self, ItemCall, ItemState};
 use super::handed;
 use super::large::Safe;
@@ -27,8 +28,30 @@ pub const CHANGED_ELSEWHERE: &str = "changed_elsewhere";
 pub const GONE: &str = "gone";
 /// Its calendar is not there any more.
 pub const CALENDAR_GONE: &str = "calendar_gone";
-/// Occurrences that were called off would come back.
+/// A move ended with the event in both calendars, as somebody changed the new one meanwhile. It is never begun anew: the same call, tried
+/// again, goes on once one of the two is gone.
+pub const BOTH_STAY: &str = "both_stay";
+/// Occurrences that were called off would come back. Which ones stands behind it ([`would_come_back`]).
 pub const WOULD_COME_BACK: &str = "would_come_back";
+
+/// The occurrences that would come back, when that is why a change stopped. None are named where an older my-mail wrote it.
+#[must_use]
+pub fn would_come_back(problem: &str) -> Option<Vec<OccurrenceKey>> {
+    let rest = problem.strip_prefix(WOULD_COME_BACK)?;
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    Some(rest.split(' ').filter_map(|key| key.parse().ok()).collect())
+}
+
+fn would_bring_back(keys: &[OccurrenceKey]) -> String {
+    let mut problem = WOULD_COME_BACK.to_owned();
+    for key in keys {
+        problem.push(' ');
+        problem.push_str(&key.to_string());
+    }
+    problem
+}
 /// Something would be lost the user was not shown.
 pub const LOSES_SOMETHING: &str = "loses_something";
 /// The series was moved, and which occurrence was meant is not certain any more.
@@ -287,13 +310,23 @@ fn found(db: Db<'_>, change: &ChangeRow) -> Result<Found, StoreError> {
     Ok(if is_so { as_wished } else { Found::NotCertain })
 }
 
+fn news_of_event(outcome: &mut EventOutcome) -> Vec<&mut Vec<EventNews>> {
+    match outcome {
+        EventOutcome::Done(saved) | EventOutcome::Cut { saved, .. } => vec![&mut saved.news],
+        EventOutcome::ChangedElsewhere(news) => vec![news],
+        EventOutcome::TakenBack(outcome) => news_of_event(outcome),
+        EventOutcome::Gone | EventOutcome::WouldComeBack(_) | EventOutcome::WouldLose(_) => {
+            Vec::new()
+        }
+    }
+}
+
 fn all_news(outcome: &mut ItemOutcome) -> Vec<&mut Vec<EventNews>> {
     match outcome {
-        ItemOutcome::Event(EventOutcome::Done(saved) | EventOutcome::Cut { saved, .. }) => {
-            vec![&mut saved.news]
+        ItemOutcome::Event(outcome) => news_of_event(outcome),
+        ItemOutcome::Move(MoveOutcome::ChangedElsewhere(news) | MoveOutcome::BothStay(news)) => {
+            vec![news]
         }
-        ItemOutcome::Event(EventOutcome::ChangedElsewhere(news))
-        | ItemOutcome::Move(MoveOutcome::ChangedElsewhere(news)) => vec![news],
         ItemOutcome::Move(MoveOutcome::Done(moved)) => {
             let moved = &mut **moved;
             vec![&mut moved.here, &mut moved.there]
@@ -391,9 +424,15 @@ fn event_done(
         EventOutcome::ChangedElsewhere(news) => {
             return ask_the_user(db, change, news, CHANGED_ELSEWHERE);
         }
-        EventOutcome::WouldComeBack(_) => return ask_the_user(db, change, &[], WOULD_COME_BACK),
+        EventOutcome::WouldComeBack(keys) => {
+            return ask_the_user(db, change, &[], &would_bring_back(keys));
+        }
         EventOutcome::WouldLose(news) => return ask_the_user(db, change, news, LOSES_SOMETHING),
         EventOutcome::Gone => return event_gone(db, change, work),
+        EventOutcome::TakenBack(outcome) => {
+            again::taken_back(db, change.id)?;
+            return event_done(db, change, work, outcome);
+        }
     };
     saved_event(db, change, work, saved)?;
     Ok(ItemEnd::Over)
@@ -559,7 +598,7 @@ fn follow_names(db: Db<'_>, names: &Names) -> Result<(), StoreError> {
 
 /// Gives a row the id the server has for it now, and its calendar. The row stays the same one, so everything that hangs on it
 /// does; one a round brought under that id meanwhile is taken in.
-fn rename(
+pub(super) fn rename(
     db: Db<'_>,
     change: &ChangeRow,
     event: i64,
@@ -754,7 +793,15 @@ fn move_done(db: Db<'_>, change: &ChangeRow, outcome: &MoveOutcome) -> Result<It
             Ok(ItemEnd::GoesOn)
         }
         MoveOutcome::ChangedElsewhere(news) => ask_the_user(db, change, news, CHANGED_ELSEWHERE),
-        MoveOutcome::WouldComeBack(_) => ask_the_user(db, change, &[], WOULD_COME_BACK),
+        MoveOutcome::BothStay(news) => {
+            // How far it came stays with it, for the next try.
+            let mut touched = Touched::default();
+            take(db, change.calendar, news, &mut touched)?;
+            shown::work_out(db, touched)?;
+            changes::stop(db, change.id, ItemState::Failed, BOTH_STAY)?;
+            Ok(ItemEnd::Failed)
+        }
+        MoveOutcome::WouldComeBack(keys) => ask_the_user(db, change, &[], &would_bring_back(keys)),
         MoveOutcome::Gone => {
             let mut touched = Touched::default();
             if let ItemCall::Move(call) = &change.call {

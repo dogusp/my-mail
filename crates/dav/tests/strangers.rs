@@ -738,7 +738,13 @@ async fn an_event_changed_while_it_is_cut_in_two_is_left_whole() {
             assert!(matches!(split, my_mail_dav::Split::Gone));
             &[]
         } else {
-            assert!(matches!(split, my_mail_dav::Split::ChangedElsewhere(_)));
+            assert!(matches!(
+                split,
+                my_mail_dav::Split::ChangedElsewhere {
+                    is_taken_back: true,
+                    ..
+                }
+            ));
             &["a.ics"]
         };
         assert_eq!(account.fake.names("work"), expected);

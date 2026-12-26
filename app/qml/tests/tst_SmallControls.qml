@@ -42,6 +42,21 @@ TestCase {
     }
 
     Component {
+        id: ownedSpinnerComponent
+
+        Spinner { visible: true }
+    }
+
+    Component {
+        id: waitingComponent
+
+        WaitingLine {
+            waiting: false
+            words: "Reading the file…"
+        }
+    }
+
+    Component {
         id: surfaceComponent
 
         FloatingSurface {
@@ -117,6 +132,42 @@ TestCase {
         verify(!spinner.visible)
         verify(!spinner.turning)
         verify(spinner.Accessible.ignored)
+        compare(spinner.implicitWidth, 0)
+        // Whatever its owner says of `visible`, nothing turns and nothing is drawn.
+        const owned = createTemporaryObject(ownedSpinnerComponent, testCase)
+        verify(!owned.turning)
+        for (const part of owned.children)
+            verify(!part.visible)
+        Session.reduceMotion = false
+        tryVerify(() => owned.turning)
+        Session.reduceMotion = true
+        verify(!owned.turning)
+    }
+
+    function test_what_is_waited_for_is_said_in_words() {
+        const line = createTemporaryObject(waitingComponent, testCase)
+        const said = []
+        line.announced.connect(text => said.push(text))
+        verify(!line.visible)
+        wait(20)
+        compare(said, [])
+        line.waiting = true
+        verify(line.visible)
+        tryCompare(said, "length", 1)
+        compare(said, ["Reading the file…"])
+        compare(findChild(line, "waitingWords").text, "Reading the file…")
+        line.words = "Reading the next file…"
+        tryCompare(said, "length", 2)
+        Session.reduceMotion = true
+        verify(findChild(line, "waitingWords").visible, "the words stand alone")
+        tryCompare(findChild(line, "waitingWords"), "x", 0)
+        verify(line.width > 0)
+        line.waiting = false
+        verify(!line.visible)
+        compare(line.width, 0, "nothing is kept free for it")
+        compare(line.height, 0)
+        wait(20)
+        compare(said.length, 2)
     }
 
     function test_surfaces_data() {

@@ -115,6 +115,71 @@ async fn an_older_file_goes_on() {
     assert!(world.is_copy_right().await && always(&world.store).await.is_empty());
 }
 
+/// The table of the withdrawals is written anew for a reason more. None is lost by that, not even one that is damaged.
+#[tokio::test]
+async fn an_older_file_keeps_every_withdrawal() {
+    const OLDER: &str = "
+        PRAGMA ignore_check_constraints = ON;
+        ALTER TABLE withdrawn_keys RENAME TO newer;
+        CREATE TABLE withdrawn_keys (
+            kind TEXT NOT NULL CHECK (kind IN ('openpgp', 'smime')),
+            name BLOB NOT NULL CHECK (length(name) BETWEEN 16 AND 64),
+            certificate BLOB NOT NULL CHECK (length(certificate) = iif(kind = 'smime', 32, 0)),
+            why TEXT NOT NULL CHECK (why IN ('unsafe', 'retired')),
+            withdrawn_at INTEGER,
+            source TEXT NOT NULL,
+            learnt_at INTEGER NOT NULL,
+            check_sum BLOB NOT NULL CHECK (length(check_sum) = 32),
+            PRIMARY KEY (kind, name, certificate)
+        ) STRICT, WITHOUT ROWID;
+        INSERT INTO withdrawn_keys SELECT * FROM newer;
+        DROP TABLE newer;
+        UPDATE withdrawn_keys SET why = 'whatever' WHERE learnt_at = 3000;
+        UPDATE withdrawn_keys SET check_sum = x'07' WHERE learnt_at = 4000;
+        UPDATE withdrawn_keys SET certificate = x'07' WHERE learnt_at = 5000;
+        UPDATE key_steps SET version = 3;
+        PRAGMA user_version = 3;";
+    let mut world = World::new().await;
+    let withdrawal = |key: u8, why| KeyWithdrawal {
+        key: reference(key),
+        why,
+        since: None,
+        source: KeySource::PublicList,
+        learnt_at: Timestamp::from_unix_millis(i64::from(key) * 1000),
+    };
+    let all = [
+        withdrawal(1, WhyWithdrawn::Retired),
+        withdrawal(2, WhyWithdrawn::Unsafe),
+        withdrawal(3, WhyWithdrawn::Retired),
+        withdrawal(4, WhyWithdrawn::Retired),
+        withdrawal(5, WhyWithdrawn::Retired),
+    ];
+    for one in all.clone() {
+        world.store.withdraw_key(one).await.unwrap();
+    }
+    in_both(&mut world, OLDER).await;
+    for one in all {
+        let found = world.store.key_withdrawal(one.key.clone()).await;
+        let found = found.unwrap().expect("it is never forgotten");
+        if one.learnt_at.unix_millis() < 3000 {
+            assert_eq!(found, one);
+        } else {
+            assert_eq!(
+                (found.why, found.source),
+                (WhyWithdrawn::Unsafe, KeySource::Unknown)
+            );
+        }
+    }
+    // The new reason can be written there.
+    let new = KeyWithdrawal {
+        key: KeyRef::smime(&[9; 300], &certified(b"new")),
+        ..withdrawal(6, WhyWithdrawn::Other)
+    };
+    world.store.withdraw_key(new.clone()).await.unwrap();
+    let found = world.store.key_withdrawal(new.key.clone()).await.unwrap();
+    assert_eq!(found, Some(new));
+}
+
 /// Only that something was said of an address can still be seen: then its mail doesn't go out readable, until the user says it again.
 #[tokio::test]
 async fn what_nobody_can_read_any_more_is_always() {

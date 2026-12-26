@@ -164,6 +164,43 @@ SettingsPage {
     }
 
     SettingsHeading {
+        text: "When writing"
+    }
+
+    // Both can be chosen whatever doesn't work here now.
+    SettingRow {
+        width: parent.width
+        settingId: "sign-mail"
+        name: "Sign every message"
+        note: signAll.note
+
+        Switch {
+            id: signAll
+
+            objectName: "signAll"
+            text: "Sign every message"
+            note: "Others see that it comes from you. Some programs show a file “signature.asc”. Until it is sent, a signed draft "
+                  + "stays on this computer."
+            on: page.keys.signs
+            onToggleRequested: (on) => page.keys.setSignsAll(on)
+        }
+    }
+
+    SettingRow {
+        width: parent.width
+        settingId: "offer-encryption"
+        name: "Offer to encrypt when everybody can read it"
+        last: true
+
+        Switch {
+            objectName: "offerEncryption"
+            text: "Offer to encrypt when everybody can read it"
+            on: page.keys.offers
+            onToggleRequested: (on) => page.keys.setOffersEncryption(on)
+        }
+    }
+
+    SettingsHeading {
         text: "On this computer"
     }
 

@@ -169,13 +169,31 @@ impl Toasts {
         notice: Notice,
         seen: Option<Command>,
     ) -> Option<Command> {
+        self.wait_for_turn(notice, None, seen)
+    }
+
+    /// The same, with a second button.
+    pub(crate) fn tell_both_in_turn(
+        &mut self,
+        notice: Notice,
+        second: (&'static str, Offer),
+    ) -> Option<Command> {
+        self.wait_for_turn(notice, Some(second), None)
+    }
+
+    fn wait_for_turn(
+        &mut self,
+        notice: Notice,
+        second: Option<(&'static str, Offer)>,
+        seen: Option<Command>,
+    ) -> Option<Command> {
         let is_kept = self.this_turn.is_some()
             || self.view.error
             || self.view.undoable
             || self.view.held && !self.is_progress && self.follows.is_none();
         let waits = !self.turns.is_empty() || self.view.showing && is_kept;
         self.turns.push_back(InTurn {
-            words: Words::Notice(notice, None),
+            words: Words::Notice(notice, second),
             comes_back: true,
             seen,
         });
@@ -377,9 +395,15 @@ impl Toasts {
 
     /// A change in the calendar that can be taken back until its time is over. `starts` for its first words; the seconds after them
     /// are no news, and once the toast has gone they do not come back.
-    pub(crate) fn tell_step(&mut self, step: i64, notice: Notice, starts: bool) -> Option<Command> {
+    pub(crate) fn tell_step(
+        &mut self,
+        step: i64,
+        notice: Notice,
+        second: Option<(&'static str, Offer)>,
+        starts: bool,
+    ) -> Option<Command> {
         if starts {
-            let replaced = self.say(notice);
+            let replaced = self.say_with(notice, second);
             self.view.held = true;
             self.step = Some(step);
             return replaced;
@@ -416,6 +440,11 @@ impl Toasts {
     pub(crate) fn outcome(&mut self, outcome: Outcome) -> Option<Offer> {
         if !self.view.showing {
             return None;
+        }
+        // Writing to those who are told takes nothing back: the change can be, as long as its toast counts.
+        if outcome == Outcome::ActSecond && self.step.is_some() {
+            self.view.second_action_text.clear();
+            return self.second.take();
         }
         self.view.showing = false;
         self.follows = None;
@@ -529,28 +558,28 @@ mod tests {
             undoable: true,
         };
         let mut toasts = Toasts::default();
-        assert_eq!(toasts.tell_step(7, notice(10), true), None);
+        assert_eq!(toasts.tell_step(7, notice(10), None, true), None);
         let first = toasts.view.clone();
         assert!(first.showing && first.held && first.undoable);
         assert!(toasts.offers_own_undo(), "Ctrl+Z takes it back");
-        toasts.tell_step(7, notice(9), false);
+        toasts.tell_step(7, notice(9), None, false);
         assert_eq!(toasts.view.message, "Deleted, 9 s");
         assert_eq!(toasts.view.serial, first.serial, "no news");
         assert_eq!(toasts.outcome(Outcome::Act), Some(undo()));
         // The user is done with it: the next second doesn't bring it back.
-        toasts.tell_step(7, notice(8), false);
+        toasts.tell_step(7, notice(8), None, false);
         assert!(!toasts.view.showing);
 
-        toasts.tell_step(8, notice(10), true);
+        toasts.tell_step(8, notice(10), None, true);
         assert!(!toasts.step_over(7), "another one's");
         assert!(toasts.step_over(8));
         assert!(!toasts.view.showing);
         assert_eq!(toasts.outcome(Outcome::Act), None);
 
         // Something else is said meanwhile: that stays.
-        toasts.tell_step(9, notice(10), true);
+        toasts.tell_step(9, notice(10), None, true);
         toasts.tell(Notice::error("Something else".to_owned()));
-        toasts.tell_step(9, notice(9), false);
+        toasts.tell_step(9, notice(9), None, false);
         assert!(!toasts.step_over(9));
         assert_eq!(toasts.view.message, "Something else");
     }
@@ -592,6 +621,61 @@ mod tests {
         assert!(!toasts.view.showing);
         assert_eq!(toasts.go_on(), None, "only once");
         assert!(!toasts.view.showing);
+    }
+
+    #[test]
+    fn a_message_beside_a_change_leaves_its_undo() {
+        let undo = || Offer::Copy("undo".to_owned());
+        let notice = |seconds: u64| Notice {
+            text: format!("Telling 5 people about the new time in {seconds} s"),
+            offer: Some(("Undo", undo())),
+            error: false,
+            undoable: true,
+        };
+        let write = || Some(("Add a message", Offer::Copy("write".to_owned())));
+        let mut toasts = Toasts::default();
+        toasts.tell_step(7, notice(10), write(), true);
+        assert_eq!(toasts.view.second_action_text, "Add a message");
+        assert_eq!(
+            toasts.outcome(Outcome::ActSecond),
+            Some(Offer::Copy("write".to_owned()))
+        );
+        assert!(toasts.view.showing && toasts.view.undoable && toasts.offers_own_undo());
+        // Once is enough, and the next second doesn't bring it back.
+        toasts.tell_step(7, notice(9), write(), false);
+        assert_eq!(
+            toasts.view.message,
+            "Telling 5 people about the new time in 9 s"
+        );
+        assert_eq!(toasts.view.second_action_text, "");
+        assert_eq!(toasts.outcome(Outcome::ActSecond), None);
+        assert_eq!(toasts.outcome(Outcome::Act), Some(undo()));
+        assert!(!toasts.view.showing);
+    }
+
+    #[test]
+    fn both_buttons_of_what_nobody_may_miss_come_with_its_turn() {
+        let send = |text: &str| Offer::Copy(text.to_owned());
+        let mut toasts = Toasts::default();
+        toasts.tell(Notice::error("The disk is full.".to_owned()));
+        let notice = Notice {
+            offer: Some(("Try again", send("again"))),
+            ..Notice::error("Couldn't move “Lunch”.".to_owned())
+        };
+        assert_eq!(
+            toasts.tell_both_in_turn(notice, ("Show", send("show"))),
+            None
+        );
+        assert_eq!(toasts.view.second_action_text, "");
+        for (outcome, offer) in [(Outcome::ActSecond, "show"), (Outcome::Act, "again")] {
+            let mut toasts = toasts.clone();
+            toasts.outcome(Outcome::Dismiss);
+            toasts.go_on();
+            assert_eq!(toasts.view.message, "Couldn't move “Lunch”.");
+            let (first, second) = (&toasts.view.action_text, &toasts.view.second_action_text);
+            assert_eq!((first.as_str(), second.as_str()), ("Try again", "Show"));
+            assert_eq!(toasts.outcome(outcome), Some(send(offer)));
+        }
     }
 
     #[test]
@@ -642,7 +726,7 @@ mod tests {
         let mut all = [(); 4].map(|()| Toasts::default());
         all[0].removed(AccountId::random(), "a@example.com", "");
         all[1].tell(undoable());
-        all[2].tell_step(7, undoable(), true);
+        all[2].tell_step(7, undoable(), None, true);
         all[3].tell_writing(first(sending(1, "Sending in 10 s")));
         all.into()
     }

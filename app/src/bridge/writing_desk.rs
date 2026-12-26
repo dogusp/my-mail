@@ -20,15 +20,18 @@ use my_mail_compose::PictureSource;
 use my_mail_core::writing::{
     AnswerKind, Closed, ComposeId, Content, DraftId, DraftKind, DraftState, Field, FileRow,
     HiddenIn, MailProtection, MailTask, Missing, Notice, OutboxTask, Question, RecipientEntry,
-    RecipientList, SaveState, SendBlocker, ShownSignature, SignatureId, Signatures, Start,
-    Suggestion, TypedPassphrase, WritingCommand, WritingEvent, WritingProtection, picture_name,
+    RecipientGroup, RecipientList, SaveState, SendBlocker, ShownSignature, SignatureId, Signatures,
+    Start, TypedPassphrase, WritingCommand, WritingEvent, WritingProtection, picture_name,
     split_recipients,
 };
 use my_mail_core::{
     AccountId, AppEvent, Chosen, Command, Event, FileChoice, MailLink, MessageId, ParentWindow,
-    Problem, ProblemReason, ReadingTarget, Recipient, SafeFileName, Subject, Timestamp,
+    Problem, ProblemReason, ReadingTarget, Recipient, SafeFileName, SignInAttempt, Subject,
+    Timestamp, contacts::ContactGroupId,
 };
 
+use super::chip_people_view::{ChipPeopleView, Command as ChipCommand, menu_of};
+use super::contacts_text::MenuLine;
 use super::draft_notes_view::{Changed, Notes};
 use super::draft_protection_view::{self as protecting, Act, Around, Mark, Unlocking};
 use super::echo::Echo;
@@ -37,10 +40,8 @@ use super::part_missing;
 use super::paste;
 use super::reading_text::{clean, reason};
 use super::when::Calendar;
+use super::whom_view::{Act as SearchAct, Line, Picked, Search};
 use super::writing_text::{self as words, HiddenBar, Saved, Stop};
-
-/// The most suggestions shown.
-const SUGGESTIONS: usize = 6;
 
 /// Requests to the file chooser are numbered from here: the answers go to every object that asks for
 /// files (`Reading` counts from 1).
@@ -156,6 +157,8 @@ struct Mail {
     pasted_in_part: [bool; 2],
     files: Vec<FileRow>,
     save: SaveState,
+    /// Its server takes no letters outside ASCII before the `@`.
+    is_ascii_only: bool,
     protection: WritingProtection,
     /// How it is to go out, as the user left the switch.
     wish: Echo<MailProtection>,
@@ -176,7 +179,9 @@ struct Mail {
     lost: Option<String>,
     pictures: Vec<OwnPicture>,
     asked_for: Option<(Field, String)>,
-    suggestions: Vec<Suggestion>,
+    search: Search,
+    /// The panel with the people of a group's chip, while it is open.
+    chip_people: Option<ChipPeopleView>,
 }
 
 /// What was asked for that ends the writing.
@@ -228,6 +233,7 @@ impl Mail {
             pasted_in_part: [false; 2],
             files: state.files.clone(),
             save: state.save.clone(),
+            is_ascii_only: state.is_ascii_only,
             protection: state.protection.clone(),
             wish: Echo::new(state.protection.wanted),
             unlocking: Unlocking::Nothing,
@@ -243,7 +249,8 @@ impl Mail {
             lost: None,
             pictures: Vec::new(),
             asked_for: None,
-            suggestions: Vec::new(),
+            search: Search::default(),
+            chip_people: None,
         }
     }
 
@@ -281,6 +288,7 @@ impl Mail {
             self.unlocking = Unlocking::Nothing;
         }
         self.protection.clone_from(&state.protection);
+        self.is_ascii_only = state.is_ascii_only;
         if matches!(self.save, SaveState::Error(_) | SaveState::TooLong) {
             // It is not over in a moment, and the core hears what is typed meanwhile.
             self.going = None;
@@ -296,6 +304,15 @@ impl Mail {
             Some(Going::Discarded) => true,
             Some(Going::Sent | Going::Closed) => self.copying.is_empty(),
         }
+    }
+
+    /// The first person to whom its server can't send, where that is known, and the field and the place of their chip.
+    fn out_of_reach(&self) -> Option<(Field, usize, &Recipient)> {
+        let fields = [Field::To, Field::Cc, Field::Bcc].into_iter();
+        fields.filter(|_| self.is_ascii_only).find_map(|field| {
+            let (index, who) = self.lists[at(field)].shown.international()?;
+            Some((field, index, who))
+        })
     }
 
     /// What stopped the sending may be put right now.
@@ -318,6 +335,8 @@ pub(crate) enum Signal {
     Mention(String),
     /// The bar about encryption has to be answered first: it gets the keyboard.
     Bar,
+    /// The same for the one above the text, about an address its server doesn't take.
+    Address,
     /// The same for the one about people in the Bcc of a file.
     Hidden,
     /// Who they are is there to be shown.
@@ -408,6 +427,10 @@ pub(crate) enum Effect {
     Tell(Told),
     /// This message is not being sent any more; its toast goes.
     SendingOver(DraftId),
+    /// Asks in the browser whether the directory of this account's organisation may be searched.
+    Allow(SignInAttempt, AccountId),
+    /// The contacts are shown, with this group.
+    Group(ContactGroupId),
     /// Nothing is written in the reading pane any more, as the main window asked before it closes.
     Left,
 }
@@ -1004,6 +1027,7 @@ impl Desk {
             said.push(words::not_discarded(
                 why,
                 thrown.gone.len() + thrown.lost > 0,
+                self.data.server_name(None),
             ));
         }
         if said.is_empty() {
@@ -1082,7 +1106,9 @@ impl Desk {
             (_, Ok(())) => {}
             (to, Err(problem)) => {
                 let is_draft = !self.deleted.contains(&draft);
-                self.fail(words::not_answered(to, problem.reason, is_draft));
+                let whose = self.data.server_name(None);
+                let text = words::not_answered(to, problem.reason, is_draft, whose);
+                self.fail(text);
             }
         }
     }
@@ -1112,6 +1138,9 @@ impl Desk {
             }
             Event::Writing(event) => self.hear(event),
             Event::FileChosen { request, chosen } => self.chosen(*request, chosen),
+            Event::Contacts(_) | Event::Permissions(_) | Event::SignIn { .. } => {
+                self.searched(|search| search.apply(event));
+            }
             // A link in the text of a mail, the only ones that are asked for this way.
             Event::App(AppEvent::LinkFailed) => self.fail("Couldn't open the link.".to_owned()),
             _ => {}
@@ -1160,7 +1189,7 @@ impl Desk {
                     // It was to go after that, perhaps.
                     self.stays(*compose);
                 }
-                let text = words::not_done(*task, problem.reason);
+                let text = words::not_done(*task, problem.reason, self.server_of(*compose));
                 // Over its text, where it was asked for.
                 match self.mail_mut(*compose) {
                     Some(mail) => mail.stop = Some(Stop::Said(text)),
@@ -1210,10 +1239,11 @@ impl Desk {
         let coming = self.came(compose);
         if let Some(Coming { failed, .. }) = coming.filter(|coming| coming.place.is_some()) {
             tracing::debug!("writing not opened");
-            let why = reason(problem.reason);
+            // Which account it was to be from is known once it is open.
+            let why = reason(problem.reason, self.data.server_name(None));
             self.fail(match problem.reason {
                 // That says already what isn't opened.
-                ProblemReason::EncryptedElsewhere => why.to_owned(),
+                ProblemReason::EncryptedElsewhere => why,
                 _ => format!("{failed} {why}"),
             });
         }
@@ -1290,6 +1320,14 @@ impl Desk {
                         tracing::debug!("sending stopped until the encryption is settled");
                         self.effects.push(Effect::Signal(*compose, Signal::Bar));
                     }
+                    SendBlocker::International => {
+                        if let Some(mail) = self.mail_mut(*compose) {
+                            // What stopped it before may still be so, and is said after this.
+                            (mail.stop, mail.question) = (None, None);
+                            tracing::debug!("sending stopped at an address the server can't take");
+                            self.effects.push(Effect::Signal(*compose, Signal::Address));
+                        }
+                    }
                     SendBlocker::Hidden => {
                         if let Some(mail) = self.mail_mut(*compose) {
                             mail.hidden_stopped = true;
@@ -1337,8 +1375,9 @@ impl Desk {
                     // The question needs a window that stays.
                     self.effects.push(Effect::Settle(*compose));
                 }
+                let lost = words::lost(problem, self.server_of(*compose));
                 if let Some(mail) = self.mail_mut(*compose) {
-                    mail.lost = Some(words::lost(problem));
+                    mail.lost = Some(lost);
                     mail.place = Place::Window;
                 }
                 self.left();
@@ -1348,22 +1387,28 @@ impl Desk {
                 compose,
                 field,
                 text,
-                people,
+                whom,
             } => {
-                if let Some(mail) = self.mail_mut(*compose)
-                    && mail
-                        .asked_for
-                        .as_ref()
-                        .is_some_and(|(at, of)| at == field && of == text)
-                {
-                    mail.suggestions = people.iter().take(SUGGESTIONS).cloned().collect();
+                let is_asked = self.mail(*compose).is_some_and(|mail| {
+                    let asked = mail.asked_for.as_ref();
+                    asked.is_some_and(|(at, of)| at == field && of == text)
+                });
+                if is_asked {
+                    self.in_search(*compose, |search| search.found(whom));
                 }
             }
             _ => {}
         }
     }
 
+    /// The server of a mail's account, as in [`reason`].
+    fn server_of(&self, id: ComposeId) -> &str {
+        self.data
+            .server_name(self.mail(id).map(|mail| mail.account))
+    }
+
     fn blocked(&mut self, compose: ComposeId, blocker: &SendBlocker) {
+        let whose = self.server_of(compose).to_owned();
         let Some(mail) = self.mail_mut(compose) else {
             return;
         };
@@ -1371,7 +1416,7 @@ impl Desk {
             let entry = mail.lists[at(field)].shown.entries().get(index);
             entry.map(|entry| entry.label().to_owned())
         };
-        let stop = words::stop(blocker, entry, &mail.files);
+        let stop = words::stop(blocker, entry, &mail.files, &whose);
         if let Stop::Field(field, _) = &stop {
             mail.shown_fields[at(*field)] = true;
         }
@@ -1391,7 +1436,11 @@ impl Desk {
         let Some(place) = self.mails.iter().position(|mail| mail.id == compose) else {
             return;
         };
-        let mail = self.mails.remove(place);
+        let mut mail = self.mails.remove(place);
+        // Nobody waits for the browser any more.
+        mail.search.clear();
+        let acts = mail.search.take_acts();
+        self.act_on(acts);
         tracing::debug!(open = self.mails.len(), "writing closed");
         let was_leaving = self.leaving;
         self.left();
@@ -1591,6 +1640,13 @@ impl Desk {
                 *draft,
             ),
             Notice::Sent { draft } => self.sent(*draft, told),
+            // Somebody has it, so it can't be opened as a draft.
+            Notice::Failed { draft, missed, .. } if !missed.is_empty() => Told {
+                offer: Some(("Show", Offered::Outbox(*draft))),
+                error: true,
+                in_turn: Some(*draft),
+                ..told
+            },
             Notice::Failed { draft, .. } => Told {
                 offer: Some(("Open draft", self.taking_back(*draft))),
                 error: true,
@@ -1747,7 +1803,7 @@ impl Desk {
         match act {
             Act::Encrypt => self.protect(id, MailProtection::Encrypted),
             Act::Readable => self.change(id, |mail| {
-                mail.wish.change(MailProtection::None);
+                mail.wish.change(mail.protection.without());
                 Some(WritingCommand::SendReadable { compose })
             }),
             Act::RemoveQuote => self.change(id, |_| Some(WritingCommand::RemoveQuote { compose })),
@@ -1967,7 +2023,16 @@ impl Desk {
         if text.trim().is_empty() {
             return self.no_suggestions(id);
         }
+        if mail.asked_for.as_ref().is_some_and(|(at, _)| *at != field) {
+            // Another field: nobody was asked for there.
+            mail.search.clear();
+        }
         mail.asked_for = Some((field, text.to_owned()));
+        let there = mail.lists.iter().flat_map(|list| list.shown.recipients());
+        let there = there.map(|one| one.address().as_str());
+        mail.search.look_for(text, there);
+        let acts = mail.search.take_acts();
+        self.act_on(acts);
         self.send(WritingCommand::Suggest {
             compose: id,
             field,
@@ -1975,23 +2040,174 @@ impl Desk {
         });
     }
 
+    /// Whether whom to write to is being looked for.
+    pub(crate) fn is_asked(&self, id: ComposeId) -> bool {
+        self.mail(id).is_some_and(|mail| mail.asked_for.is_some())
+    }
+
     pub(crate) fn no_suggestions(&mut self, id: ComposeId) {
         if let Some(mail) = self.mail_mut(id) {
             mail.asked_for = None;
-            mail.suggestions.clear();
+        }
+        self.in_search(id, Search::clear);
+    }
+
+    /// Does something with what is looked for in a mail, and what follows from it.
+    fn in_search<R>(&mut self, id: ComposeId, call: impl FnOnce(&mut Search) -> R) -> Option<R> {
+        let mail = self.mail_mut(id)?;
+        let result = call(&mut mail.search);
+        let acts = mail.search.take_acts();
+        self.act_on(acts);
+        Some(result)
+    }
+
+    /// The same with every mail: each knows its own questions.
+    fn searched(&mut self, mut call: impl FnMut(&mut Search) -> bool) {
+        let all: Vec<ComposeId> = self.mails.iter().map(|mail| mail.id).collect();
+        for id in all {
+            self.in_search(id, &mut call);
         }
     }
 
+    fn act_on(&mut self, acts: Vec<SearchAct>) {
+        self.effects.extend(acts.into_iter().map(|act| match act {
+            SearchAct::Send(command) => Effect::Send(command),
+            SearchAct::Allow(attempt, account) => Effect::Allow(attempt, account),
+        }));
+    }
+
     pub(crate) fn accept(&mut self, id: ComposeId, row: usize) {
-        let Some(mail) = self.mail(id) else {
+        let mail = self.mail(id);
+        let asked = mail.and_then(|mail| mail.asked_for.as_ref());
+        let Some(field) = asked.map(|(field, _)| *field) else {
             return;
         };
-        let person = mail.suggestions.get(row).map(|row| row.person.to_string());
-        let field = mail.asked_for.as_ref().map(|(field, _)| *field);
-        if let (Some(person), Some(field)) = (person, field) {
-            self.add(id, field, &person);
-            self.no_suggestions(id);
+        match self.in_search(id, |search| search.choose(row)).flatten() {
+            Some(Picked::Person(person)) => self.add(id, field, &person.to_string()),
+            Some(Picked::Group(group)) => self.add_group(id, field, group),
+            // A directory was asked, or it is a line that is only read.
+            None => return,
         }
+        self.no_suggestions(id);
+    }
+
+    // ----- Groups -----
+
+    fn add_group(&mut self, id: ComposeId, field: Field, group: RecipientGroup) {
+        self.change(id, |mail| {
+            mail.half[at(field)] = false;
+            let mut list = mail.lists[at(field)].shown.clone();
+            if !list.push(group.clone()) {
+                return None;
+            }
+            mail.lists[at(field)].change(list);
+            Some(WritingCommand::AddGroup {
+                compose: id,
+                field,
+                group,
+            })
+        });
+    }
+
+    fn group(&self, id: ComposeId, field: Field, index: usize) -> Option<&RecipientGroup> {
+        match self.mail(id)?.lists[at(field)].shown.entries().get(index)? {
+            RecipientEntry::Group(group) => Some(group),
+            RecipientEntry::Valid(_) | RecipientEntry::Invalid(_) => None,
+        }
+    }
+
+    /// What can be done with the chip of a group, and which group that is.
+    pub(crate) fn group_menu(
+        &self,
+        id: ComposeId,
+        field: Field,
+        index: usize,
+    ) -> Option<(ContactGroupId, Vec<MenuLine>)> {
+        let group = self.group(id, field, index)?;
+        Some((group.id(), menu_of(group)))
+    }
+
+    /// One of these. Whether the people of the group are to be shown under the chip.
+    pub(crate) fn run_group(
+        &mut self,
+        id: ComposeId,
+        field: Field,
+        group: ContactGroupId,
+        command: &str,
+    ) -> bool {
+        let Some(mail) = self.mail_mut(id) else {
+            return false;
+        };
+        // It may stand elsewhere since the menu came up, or be gone.
+        let list = &mail.lists[at(field)].shown;
+        let found = list.groups().find(|(_, one)| one.id() == group);
+        let Some((index, group)) = found.map(|(index, group)| (index, group.clone())) else {
+            return false;
+        };
+        match ChipCommand::of(command) {
+            Some(ChipCommand::Show) => {
+                mail.chip_people = Some(ChipPeopleView::new(field, group, false));
+                true
+            }
+            Some(ChipCommand::LeaveOut) => {
+                mail.chip_people = Some(ChipPeopleView::new(field, group, true));
+                true
+            }
+            Some(ChipCommand::Open) => {
+                self.effects.push(Effect::Group(group.id()));
+                false
+            }
+            Some(ChipCommand::Remove) => {
+                self.remove(id, field, index);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn chip_people(&self, id: ComposeId) -> Option<&ChipPeopleView> {
+        self.mail(id)?.chip_people.as_ref()
+    }
+
+    pub(crate) fn change_chip_people(
+        &mut self,
+        id: ComposeId,
+        call: impl FnOnce(&mut ChipPeopleView),
+    ) {
+        let mail = self.mail_mut(id);
+        if let Some(view) = mail.and_then(|mail| mail.chip_people.as_mut()) {
+            call(view);
+        }
+    }
+
+    pub(crate) fn close_chip_people(&mut self, id: ComposeId) {
+        if let Some(mail) = self.mail_mut(id) {
+            mail.chip_people = None;
+        }
+    }
+
+    /// Those without a tick are left out. Whether there was anything to do.
+    pub(crate) fn leave_out(&mut self, id: ComposeId) -> bool {
+        let chosen = self.chip_people(id).and_then(ChipPeopleView::chosen);
+        let Some((field, group, left_out)) = chosen else {
+            return false;
+        };
+        self.close_chip_people(id);
+        self.change(id, |mail| {
+            // The core does the same.
+            let mut list = mail.lists[at(field)].shown.clone();
+            if !list.leave_out(group, &left_out) {
+                return None;
+            }
+            mail.lists[at(field)].change(list);
+            Some(WritingCommand::LeaveOut {
+                compose: id,
+                field,
+                group,
+                left_out,
+            })
+        });
+        true
     }
 
     /// Lets the user choose files, or pictures for the text.
@@ -2203,6 +2419,12 @@ impl Desk {
             }
             return false;
         }
+        if mail.out_of_reach().is_some() {
+            if !anyway {
+                self.remove_out_of_reach(id);
+            }
+            return false;
+        }
         if mail.audience.is_some() && !mail.audience_seen {
             mail.audience_seen = true;
             if !anyway {
@@ -2212,6 +2434,39 @@ impl Desk {
             }
         }
         false
+    }
+
+    /// "Remove the address": the chip goes. Of a group only that person is left out, as long as somebody stays in it.
+    fn remove_out_of_reach(&mut self, id: ComposeId) {
+        let Some((field, index, who)) = self.mail(id).and_then(Mail::out_of_reach) else {
+            return;
+        };
+        let who = who.address().clone();
+        let mut is_out = false;
+        self.change(id, |mail| {
+            let mut list = mail.lists[at(field)].shown.clone();
+            let RecipientEntry::Group(group) = list.entries().get(index)? else {
+                return None;
+            };
+            let group = group.clone();
+            let before = group.left_out().iter().map(|one| one.address().clone());
+            let left_out: Vec<_> = before.chain([who]).collect();
+            // The core does the same.
+            if !list.leave_out(group.id(), &left_out) {
+                return None;
+            }
+            mail.lists[at(field)].change(list);
+            is_out = true;
+            Some(WritingCommand::LeaveOut {
+                compose: id,
+                field,
+                group: group.id(),
+                left_out,
+            })
+        });
+        if !is_out {
+            self.remove(id, field, index);
+        }
     }
 
     // ----- What the objects show -----
@@ -2313,11 +2568,11 @@ impl Desk {
             face.problem_field = words::field_name(*field);
             face.problem_text.clone_from(text);
         }
-        (face.ask_kind, face.ask_text, face.ask_action) = Self::ask(mail);
+        (face.ask_kind, face.ask_text, face.ask_action) = self.ask(mail);
         Some(face)
     }
 
-    fn ask(mail: &Mail) -> (&'static str, String, String) {
+    fn ask(&self, mail: &Mail) -> (&'static str, String, String) {
         if let Some(question) = mail.question {
             let (kind, text, action) = words::question(question);
             return (kind, text.to_owned(), action.to_owned());
@@ -2328,6 +2583,17 @@ impl Desk {
             }
             Some(Stop::Said(text)) => return ("stopped", text.clone(), String::new()),
             _ => {}
+        }
+        if let Some((.., who)) = mail.out_of_reach() {
+            let server = self.data.at_server(mail.account);
+            let place = server.map_or_else(|| "The mail server".to_owned(), |server| server.place);
+            if let Some(text) = words::doesnt_take(who.address(), &words::upper(&place)) {
+                return (
+                    "address",
+                    format!("{text}."),
+                    "Remove the address".to_owned(),
+                );
+            }
         }
         match mail.audience {
             Some(count) if !mail.audience_seen => (
@@ -2367,7 +2633,14 @@ impl Desk {
     ) -> Option<Vec<(RecipientEntry, Mark)>> {
         let mail = self.mail(id)?;
         let marked = |entry: &RecipientEntry| {
-            let mark = Mark::of(&mail.protection, entry.recipient());
+            let mut people = entry.people().iter();
+            let mark = if mail.is_ascii_only
+                && people.any(|one| one.address().letter_outside_ascii().is_some())
+            {
+                Mark::NoServer
+            } else {
+                Mark::of_all(&mail.protection, entry.people())
+            };
             (entry.clone(), mark)
         };
         let entries = mail.lists[at(field)].shown.entries();
@@ -2378,8 +2651,10 @@ impl Desk {
         self.mail(id).map(|mail| &*mail.files)
     }
 
-    pub(crate) fn suggestions(&self, id: ComposeId) -> Option<&[Suggestion]> {
-        self.mail(id).map(|mail| &*mail.suggestions)
+    /// The rows under the field in which one types.
+    pub(crate) fn suggestions(&self, id: ComposeId) -> Option<Vec<Line>> {
+        let name = |account| self.data.name(account).to_owned();
+        self.mail(id).map(|mail| mail.search.lines(&name))
     }
 }
 

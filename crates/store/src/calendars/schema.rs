@@ -12,6 +12,17 @@ pub(crate) const SENT_DRAFTS: &str = "ALTER TABLE event_drafts ADD COLUMN sent_s
             DELETE FROM event_drafts WHERE sent_step = old.step;
         END;";
 
+/// When the user did a change, for those that wait for long. Of those from before nobody noted it, and they count from the update.
+pub(crate) const MADE_AT: &str = "ALTER TABLE item_changes ADD COLUMN made_at INTEGER;
+    UPDATE item_changes SET made_at = unixepoch() * 1000;";
+
+/// What the user knows of a move that goes on for a day ([`LateTold`](super::LateTold)), and when a change was handed out first: `at` is the last
+/// time. Of those from before, nobody knows better than that.
+pub(crate) const LATE_TOLD: &str =
+    "ALTER TABLE item_changes ADD COLUMN late_told TEXT CHECK (late_told IN ('said', 'known'));
+    ALTER TABLE handed_out ADD COLUMN first_at INTEGER;
+    UPDATE handed_out SET first_at = at;";
+
 /// Calendars, their events and occurrences, what the user wants of them, and what only this computer keeps about them.
 ///
 /// What the server said is in `event_texts` and `event_left_out`, what the user wants in `item_changes`. The columns of

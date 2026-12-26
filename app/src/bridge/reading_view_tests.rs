@@ -1,15 +1,16 @@
 use my_mail_core::writing::DraftId;
 use my_mail_core::{
-    AnswerByMail, AttachedFile, Availability, BusyTime, CalendarOffer, CalendarProgress,
-    CalendarTrouble, ConversationId, ConversationKey, Day, EventThere, FileProblem, FlagStatus,
-    GuestAnswer, HtmlBody, InvitationCalendar, InvitationNote, InvitationTime, Link, Problem,
-    ProblemReason, Quote, RemoteContent, ServerId, TextBody, TextLink, Timestamp,
+    AccountKind, AccountSummary, AnswerByMail, AttachedFile, Availability, BusyTime, CalendarOffer,
+    CalendarProgress, CalendarTrouble, ConversationId, ConversationKey, Day, Event, EventThere,
+    FileProblem, FlagStatus, GuestAnswer, HtmlBody, InvitationCalendar, InvitationNote,
+    InvitationTime, Link, Problem, ProblemReason, Quote, RemoteContent, ServerId, TextBody,
+    TextLink, Timestamp,
 };
 use my_mail_model::{ClaimedAddress, DisplayName, SafeFileName, Subject};
 use my_mail_sanitize::{Policy, sanitize};
 use std::sync::Arc;
 
-use super::super::mail_data::tests::folder_id;
+use super::super::mail_data::tests::{account as summary_of, folder_id};
 use super::super::message_text::tests::{message, who};
 use super::super::when::tests::{NOW, calendar};
 use super::*;
@@ -84,6 +85,17 @@ fn problem(reason: ProblemReason) -> Problem {
     }
 }
 
+/// The account of every message here, at one server or another.
+fn all_at(kind: AccountKind, server: Option<&str>) -> MailData {
+    let mut data = MailData::default();
+    data.apply(&Event::Accounts(vec![AccountSummary {
+        id: account(),
+        server: server.map(str::to_owned),
+        ..summary_of(kind, "alex@example.com")
+    }]));
+    data
+}
+
 /// The view with what Qt would hold, kept by the edits alone.
 struct Run {
     view: ReadingView,
@@ -93,8 +105,10 @@ struct Run {
 
 impl Run {
     fn new() -> Self {
+        let mut view = ReadingView::default();
+        view.set_data(all_at(AccountKind::WorkOrSchool, None));
         Self {
-            view: ReadingView::default(),
+            view,
             held: Vec::new(),
             edits: Vec::new(),
         }
@@ -646,6 +660,54 @@ fn every_body_has_its_state() {
     assert_eq!(run.edits, Vec::new());
 }
 
+/// Whoever has the account is named, not Microsoft everywhere.
+#[test]
+fn the_server_that_did_not_answer_is_the_accounts_own() {
+    let silent = || problem(ProblemReason::NoAnswer);
+    // The mail, and the calendar, which need not be at the server of the mail.
+    for (data, mail, calendar) in [
+        (
+            all_at(AccountKind::WorkOrSchool, None),
+            "Microsoft",
+            "Microsoft",
+        ),
+        (
+            all_at(AccountKind::GoogleWorkspace, None),
+            "Google",
+            "Google",
+        ),
+        (
+            all_at(AccountKind::MailServer, Some("mail.example.org")),
+            "mail.example.org",
+            "The server",
+        ),
+        // The account left meanwhile.
+        (MailData::default(), "The server", "The server"),
+    ] {
+        let mut run = Run::reading(read(1));
+        run.view.set_data(data);
+        run.body(1, BodyState::Error(silent()));
+        let because =
+            |whose| format!("{whose} didn't answer as expected. Trying again usually helps.");
+        assert_eq!(run.held[0].error_reason, because(mail));
+        let effects = run.tell(ReadingEvent::SaveAllFailed {
+            message: id(1),
+            problem: FileProblem::Fetch(silent()),
+        });
+        let text = format!("Couldn't save the files. {}", because(mail));
+        assert_eq!(notices(&effects), [&Notice::error(text)]);
+        let effects = run.tell(ReadingEvent::RemoveFromCalendarFailed {
+            message: id(1),
+            problem: silent(),
+        });
+        let text = format!(
+            "Couldn't remove the meeting from your calendar. {}",
+            because(calendar)
+        );
+        assert_eq!(notices(&effects), [&Notice::error(text)]);
+    }
+}
+
 #[test]
 fn every_reason_has_words() {
     use std::collections::HashSet;
@@ -666,7 +728,10 @@ fn every_reason_has_words() {
         ProblemReason::EncryptedElsewhere,
         ProblemReason::Unexpected,
     ];
-    let words: HashSet<&str> = reasons.into_iter().map(words::reason).collect();
+    let words: HashSet<String> = reasons
+        .into_iter()
+        .map(|one| words::reason(one, "Microsoft"))
+        .collect();
     assert_eq!(words.len(), reasons.len());
 }
 
@@ -3480,6 +3545,10 @@ fn the_buttons_about_a_key() {
     assert_eq!(
         run.act("", Act::AddKey),
         [Effect::Key(KeyHelp::AddFromFile)]
+    );
+    assert_eq!(
+        run.act("", Act::TrustCompany),
+        [Effect::Key(KeyHelp::TrustCompany)]
     );
     let address = read(1).message.from.expect("a sender").address;
     assert_eq!(

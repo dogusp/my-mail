@@ -7,7 +7,8 @@
 //! The other way, [`Saving`] writes a calendar or contacts into a file.
 //!
 //! A file is gone through piece by piece and only the places of its items are kept, so its size does not matter; one item has the limits
-//! of `crates/ical`.
+//! of `crates/ical`, also while it is put together from its pieces. A folder can have more files in it than a program may have open: a
+//! shelf of [`find`] opens its file when it is read, and only if nobody wrote into it since.
 //!
 //! **Every event goes through [`Item::event`]**, also those that `crates/pst` writes. After it
 //! - it is a meeting of the user's own only when its organiser has one of the user's addresses. Whoever can't be proven to be the user is
@@ -26,18 +27,21 @@ mod save;
 mod spans;
 mod words;
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::PathBuf;
 
 use my_mail_ical::{Calendar, Contact, ReadError as SyntaxError};
 
 pub use self::find::{Finds, find};
 pub use self::gate::{Now, Whose};
-use self::index::{Group, Index, Span};
+use self::index::{Group, Index, MOST_PIECES, Span};
 pub use self::save::{SaveError, Saved, Saving};
 use crate::found::What;
 use crate::record::Stamp;
+use crate::system;
 
 /// What a shelf holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,6 +142,51 @@ enum Bytes {
     File(File),
     /// A text in UTF-16, which is written anew.
     Memory(io::Cursor<Vec<u8>>),
+    /// Nowhere now: they are in the file at the [`Place`] of the shelf.
+    Away,
+}
+
+impl Bytes {
+    /// The bytes of a file, and how it is now. `None` for a text in UTF-16 that is too large to be written anew.
+    fn of(mut file: File) -> io::Result<Option<(Self, Stamp)>> {
+        let mut start = [0; 2];
+        file.rewind()?;
+        let metadata = file.metadata()?;
+        let (length, stamp) = (metadata.len(), Stamp::of(&metadata));
+        let is_utf16 = length >= 2 && {
+            file.read_exact(&mut start)?;
+            matches!(start, [0xff, 0xfe] | [0xfe, 0xff])
+        };
+        file.rewind()?;
+        if !is_utf16 {
+            return Ok(Some((Self::File(file), stamp)));
+        }
+        if length > my_mail_ical::MAX_BYTES as u64 {
+            return Ok(None);
+        }
+        let mut all = Vec::new();
+        file.take(length).read_to_end(&mut all)?;
+        let text = io::Cursor::new(from_utf16(&all));
+        Ok(Some((Self::Memory(text), stamp)))
+    }
+}
+
+/// Where a file is, among what a person chose.
+struct Place {
+    root: PathBuf,
+    /// The way to it in a folder; empty when it was chosen itself.
+    inside: PathBuf,
+}
+
+impl Place {
+    fn open(&self) -> io::Result<File> {
+        let opened = if self.inside.as_os_str().is_empty() {
+            system::open_chosen(&self.root)
+        } else {
+            system::open_inside(&self.root, &self.inside)
+        };
+        opened.map(|(file, _)| file)
+    }
 }
 
 impl Read for Bytes {
@@ -145,6 +194,7 @@ impl Read for Bytes {
         match self {
             Self::File(file) => file.read(out),
             Self::Memory(bytes) => bytes.read(out),
+            Self::Away => Err(io::ErrorKind::NotFound.into()),
         }
     }
 }
@@ -154,6 +204,7 @@ impl Seek for Bytes {
         match self {
             Self::File(file) => file.seek(to),
             Self::Memory(bytes) => bytes.seek(to),
+            Self::Away => Err(io::ErrorKind::NotFound.into()),
         }
     }
 }
@@ -162,6 +213,8 @@ impl Seek for Bytes {
 pub struct Shelf {
     name: String,
     bytes: Bytes,
+    /// Where its file can be opened again; `None` for one that nobody can find.
+    place: Option<Place>,
     index: Index,
     /// The frame that was read last: most items of a file are in the same one.
     frame: Option<(u32, Frame)>,
@@ -185,8 +238,77 @@ impl fmt::Debug for Shelf {
 /// What is around the events of a calendar.
 struct Frame {
     properties: Vec<u8>,
-    /// Each with the name it is called by.
-    zones: Vec<(Vec<u8>, Vec<u8>)>,
+    zones: Vec<Vec<u8>>,
+    /// Which of them are called so. More than one can be.
+    by_name: HashMap<Vec<u8>, Vec<usize>>,
+    /// Those whose names can be written in more than one way.
+    doubtful: Vec<usize>,
+}
+
+/// What stands around the events of one item as it is put together: a calendar for each that they are in.
+#[derive(Default)]
+struct Around {
+    text: Vec<u8>,
+    /// The zones that this calendar has already, and the names that were looked for.
+    zones: HashSet<usize>,
+    names: HashSet<Vec<u8>>,
+    has_all: bool,
+}
+
+impl Around {
+    /// Puts something behind the rest, as long as `crates/ical` would still read it.
+    fn add(&mut self, bytes: &[u8]) -> Result<(), ItemError> {
+        if self.text.len() + bytes.len() > my_mail_ical::MAX_BYTES {
+            return Err(ItemError::TooLarge);
+        }
+        self.text.extend(bytes);
+        Ok(())
+    }
+
+    fn begin(&mut self, frame: &Frame) -> Result<(), ItemError> {
+        (self.zones, self.names, self.has_all) = (HashSet::new(), HashSet::new(), false);
+        self.add(b"BEGIN:VCALENDAR\r\n")?;
+        self.add(&frame.properties)?;
+        self.add(b"\r\n")?;
+        self.add_zones(frame, frame.doubtful.iter().copied())
+    }
+
+    /// Each once, however many events of the item name it.
+    fn add_zones(
+        &mut self,
+        frame: &Frame,
+        zones: impl IntoIterator<Item = usize>,
+    ) -> Result<(), ItemError> {
+        for zone in zones {
+            if self.zones.insert(zone) {
+                self.add(&frame.zones[zone])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the zones that an event names. The others are of no use to it, and there can be hundreds.
+    fn add_named(&mut self, frame: &Frame, event: &[u8]) -> Result<(), ItemError> {
+        let event = unfolded(event);
+        let (mut is_one_named, mut is_one_there) = (false, false);
+        for name in zone_names(&event) {
+            is_one_named = true;
+            let Some(zones) = frame.by_name.get(name) else {
+                continue;
+            };
+            is_one_there = true;
+            if !self.names.contains(name) {
+                self.names.insert(name.to_vec());
+                self.add_zones(frame, zones.iter().copied())?;
+            }
+        }
+        // Where none is found though one is named, it is written in another way here than there.
+        if is_one_named && !is_one_there && !self.has_all {
+            self.has_all = true;
+            self.add_zones(frame, 0..frame.zones.len())?;
+        }
+        Ok(())
+    }
 }
 
 /// What all zones of a calendar may take together. All that there are take less than 1 MB.
@@ -197,35 +319,27 @@ impl Shelf {
     ///
     /// # Errors
     /// When the file cannot be read.
-    pub fn open(name: &str, mut file: File) -> io::Result<Option<Self>> {
-        let mut start = [0; 2];
-        file.rewind()?;
-        let metadata = file.metadata()?;
-        let (length, stamp) = (metadata.len(), Stamp::of(&metadata));
-        let is_utf16 = length >= 2 && {
-            file.read_exact(&mut start)?;
-            matches!(start, [0xff, 0xfe] | [0xfe, 0xff])
-        };
-        file.rewind()?;
-        let bytes = if is_utf16 {
-            if length > my_mail_ical::MAX_BYTES as u64 {
-                return Ok(None);
-            }
-            let mut all = Vec::new();
-            file.read_to_end(&mut all)?;
-            Bytes::Memory(io::Cursor::new(from_utf16(&all)))
-        } else {
-            Bytes::File(file)
+    pub fn open(name: &str, file: File) -> io::Result<Option<Self>> {
+        Self::open_among(name, file, &mut { MOST_PIECES })
+    }
+
+    /// The same for one of several: `pieces` is how many events and contacts all of them together may still have, and what this one has is
+    /// taken off.
+    fn open_among(name: &str, file: File, pieces: &mut usize) -> io::Result<Option<Self>> {
+        let Some((bytes, stamp)) = Bytes::of(file)? else {
+            return Ok(None);
         };
         let mut shelf = Self {
             name: name.to_owned(),
             bytes,
+            place: None,
             index: Index::default(),
             frame: None,
             known: 0,
             stamp,
         };
-        shelf.index = Index::of(&mut shelf.bytes)?;
+        let mut left = *pieces;
+        shelf.index = Index::of(&mut shelf.bytes, &mut left)?;
         if shelf.index.kind.is_none() {
             return Ok(None);
         }
@@ -234,7 +348,30 @@ impl Shelf {
         {
             shelf.name = own;
         }
+        *pieces = left;
         Ok(Some(shelf))
+    }
+
+    /// Closes its file, if it can be opened again.
+    pub(crate) fn put_away(&mut self) {
+        if self.place.is_some() {
+            (self.bytes, self.frame) = (Bytes::Away, None);
+        }
+    }
+
+    /// Opens its file again, if it is still the same.
+    fn wake(&mut self) -> io::Result<()> {
+        if !matches!(self.bytes, Bytes::Away) {
+            return Ok(());
+        }
+        let place = self.place.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        match Bytes::of(place.open()?)? {
+            Some((bytes, stamp)) if stamp == self.stamp => {
+                self.bytes = bytes;
+                Ok(())
+            }
+            _ => Err(io::Error::other("the file has changed")),
+        }
     }
 
     /// The name that a calendar has in its file (`X-WR-CALNAME`).
@@ -315,6 +452,7 @@ impl Shelf {
         if size > my_mail_ical::MAX_BYTES as u64 {
             return Err(ItemError::TooLarge);
         }
+        self.wake().map_err(ItemError::Read)?;
         match self.kind() {
             ItemKind::Contacts => self.contact(&group),
             ItemKind::Calendar => self.event(&group, now),
@@ -327,6 +465,10 @@ impl Shelf {
             Bytes::File(file) => Ok(Stamp::of(&file.metadata()?) == self.stamp),
             // It is read out of the memory.
             Bytes::Memory(_) => Ok(true),
+            Bytes::Away => {
+                let place = self.place.as_ref().ok_or(io::ErrorKind::NotFound)?;
+                Ok(Stamp::of(&place.open()?.metadata()?) == self.stamp)
+            }
         }
     }
 
@@ -342,45 +484,34 @@ impl Shelf {
     }
 
     fn event(&mut self, group: &Group, now: &Now<'_>) -> Result<Item, ItemError> {
-        let mut text = Vec::new();
+        let mut around = Around::default();
         let mut last = None;
         let mut is_unknown_zone = false;
         for span in &group.spans {
             let mut event = Vec::new();
             self.take(*span, &mut event).map_err(ItemError::Read)?;
-            if last != Some(span.frame) {
+            let is_next = last != Some(span.frame);
+            if is_next {
                 if last.is_some() {
-                    text.extend(b"END:VCALENDAR\r\n");
+                    around.add(b"END:VCALENDAR\r\n")?;
                 }
                 last = Some(span.frame);
                 is_unknown_zone |= self.index.frames[span.frame as usize].has_lost_zones;
-                text.extend(b"BEGIN:VCALENDAR\r\n");
-                let frame = self.frame(span.frame).map_err(ItemError::Read)?;
-                text.extend(&frame.properties);
-                text.extend(b"\r\n");
             }
             let frame = self.frame(span.frame).map_err(ItemError::Read)?;
-            // One that the event does not name is of no use to it, and there can be hundreds.
-            let unfolded = unfolded(&event);
-            let is_named = |name: &[u8]| memchr::memmem::find(&unfolded, name).is_some();
-            // Where none is found though one is named, it is written in another way here than there. A name with one of these letters
-            // may always be: `Mine, here` is also `Mine\, here`, and a quote is `^'`.
-            let are_all = !frame.zones.iter().any(|(name, _)| is_named(name)) && is_named(b"TZID");
-            let is_doubtful = |name: &[u8]| name.iter().any(|byte| b"\\,;^\"\n".contains(byte));
-            for (name, zone) in &frame.zones {
-                if are_all || is_doubtful(name) || is_named(name) {
-                    text.extend(zone);
-                }
+            if is_next {
+                around.begin(frame)?;
             }
-            text.extend(event);
+            around.add_named(frame, &event)?;
+            around.add(&event)?;
             // One that ends in the middle.
-            text.extend(b"\r\n");
+            around.add(b"\r\n")?;
             if group.is_cut {
-                text.extend(b"END:VEVENT\r\n");
+                around.add(b"END:VEVENT\r\n")?;
             }
         }
-        text.extend(b"END:VCALENDAR\r\n");
-        let mut item = Item::event(&text, now)?;
+        around.add(b"END:VCALENDAR\r\n")?;
+        let mut item = Item::event(&around.text, now)?;
         if let Item::Event { losses, .. } = &mut item {
             if group.is_cut {
                 // The line that ends what does not end is one of mine.
@@ -417,7 +548,12 @@ impl Shelf {
                 self.take(*span, &mut properties)?;
                 properties.extend(b"\r\n");
             }
-            let mut zones = Vec::new();
+            let mut frame = Frame {
+                properties,
+                zones: Vec::new(),
+                by_name: HashMap::new(),
+                doubtful: Vec::new(),
+            };
             for span in place.zones.iter() {
                 let mut zone = Vec::new();
                 self.take(*span, &mut zone)?;
@@ -427,15 +563,45 @@ impl Shelf {
                     let name = document.components.first()?.property("TZID")?;
                     Some(name.as_text().trim().as_bytes().to_vec())
                 });
-                zones.push((named.unwrap_or_default(), zone));
+                let at = frame.zones.len();
+                frame.zones.push(zone);
+                let Some(name) = named else {
+                    continue;
+                };
+                // `Mine, here` is also `Mine\, here`, and a quote is `^'`.
+                if name.iter().any(|byte| b"\\,;^\"\n".contains(byte)) {
+                    frame.doubtful.push(at);
+                }
+                frame.by_name.entry(name).or_default().push(at);
             }
-            self.frame = Some((number, Frame { properties, zones }));
+            self.frame = Some((number, frame));
         }
         self.frame
             .as_ref()
             .map(|(_, frame)| frame)
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
+}
+
+/// The time zones that an event names, as they stand there (`TZID=…`). `text` has its lines put together.
+fn zone_names(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    memchr::memchr_iter(b'=', text).filter_map(move |at| {
+        let before = text[..at].trim_ascii_end();
+        let (before, name) = before.split_at_checked(before.len().checked_sub(4)?)?;
+        // Not `X-LIC-TZID`, for example.
+        let is_longer = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'-';
+        if !name.eq_ignore_ascii_case(b"TZID") || before.last().is_some_and(is_longer) {
+            return None;
+        }
+        let value = text[at + 1..].trim_ascii_start();
+        let (value, ends) = match value.strip_prefix(b"\"") {
+            Some(quoted) => (quoted, &b"\"\n"[..]),
+            // The last one is in no name: it begins the next one.
+            None => (value, &b";:,\n="[..]),
+        };
+        let end = value.iter().position(|byte| ends.contains(byte));
+        Some(value[..end.unwrap_or(value.len())].trim_ascii())
+    })
 }
 
 /// The text with its lines put together, to look for a name in it.

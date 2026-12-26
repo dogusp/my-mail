@@ -171,9 +171,11 @@ pub enum MoveOutcome {
     /// It is there, and not here any more. When somebody deleted it here before all of it was there, what was made stays, as the last
     /// there is; [`Moved::is_as_wished`] says whether something is missing in it.
     Done(Box<Moved>),
-    /// It is here as before: somebody changed it since the user agreed, and this is what it is now. Nothing of it is there, unless somebody
-    /// changed what was made there: that stays too.
+    /// It is here as before: somebody changed it since the user agreed, and this is what it is now. Nothing of it is there.
     ChangedElsewhere(Vec<EventNews>),
+    /// It is in both: somebody changed what was made there before the move was over, so neither is deleted. This is what it is here. The same
+    /// call, made again, says so once more and writes nothing, until one of the two is gone.
+    BothStay(Vec<EventNews>),
     /// It is in neither: somebody deleted it.
     Gone,
     /// It is here as before, and nothing of it is there: these occurrences were called off, and the other server would not

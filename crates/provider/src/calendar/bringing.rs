@@ -3,6 +3,12 @@
 //! **Nobody hears of it.** Guests stay guests only where the server tells nobody when it is asked not to; everywhere else, and in meetings
 //! that somebody else holds, their names stand in the description. The calls are made with
 //! [`Telling::Nobody`](my_mail_model::Telling::Nobody) in any case.
+//!
+//! **An event of a file can say anything, and as much of it as a file may hold**: a million guests, or a million files. What the description
+//! ends with has a size ([`Ending`]), so many files are named and the others counted, and nothing here is gone through once for each of
+//! something else.
+
+use std::collections::HashSet;
 
 use jiff::tz::TimeZone;
 use my_mail_ical::{Address, Event, Series};
@@ -21,6 +27,25 @@ use super::{cut, remote_id, times};
 
 /// What has no word here and means nothing to the user: how programs find an event again.
 const TECHNICAL: [&str; 4] = ["PRIORITY", "RELATED-TO", "REQUEST-STATUS", "URL"];
+
+/// So many people of an event are named in the description, and then how many more there are; and so many links.
+const MOST_PEOPLE: usize = 300;
+const MOST_LINKS: usize = 100;
+
+/// The most bytes of what a description ends with, before anything is written as HTML.
+const MOST_ENDING: usize = 64 * 1024;
+
+/// The same for all descriptions of an event together: each changed time can have one of its own.
+const MOST_ENDINGS: usize = 4 * 1024 * 1024;
+
+/// So much of what an event says is looked through to see whether it names somebody already, and so often.
+const MOST_SAID: usize = 256 * 1024;
+/// Of the places alone, which come first: a long description hides none of what stands there.
+const MOST_SAID_OF_PLACES: usize = 64 * 1024;
+const MOST_LOOKS: usize = 2000;
+
+/// So many files that are missing are named. The others are counted.
+const MOST_FILES: usize = 100;
 
 /// The calendar it goes into, and who brings it.
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +67,8 @@ pub enum EventLoss {
     Zone,
     /// A file in it, with its name when it has one.
     File(Option<String>),
+    /// So many more files, when there are too many to name them all.
+    MoreFiles(u64),
     /// How the description looks.
     Look,
     /// It repeats in a way that has no word here: the first time comes in, and those that differ.
@@ -99,7 +126,112 @@ pub fn bring_event(
     for look in looks {
         brought.push(bringing.make(&look)?);
     }
+    if bringing.more_files > 0 {
+        bringing.lose(EventLoss::MoreFiles(bringing.more_files));
+    }
     Ok((brought, bringing.losses))
+}
+
+/// What the description of an event ends with, a line for each: links, and people who are no guests.
+struct Ending {
+    lines: Vec<String>,
+    /// How long they are together.
+    bytes: usize,
+    /// Every line there was, also those that found no room.
+    known: HashSet<String>,
+    /// The beginning of what the event says itself.
+    said: String,
+    looks: usize,
+    people: usize,
+    links: usize,
+    /// People who are not named any more.
+    more: u64,
+}
+
+impl Ending {
+    fn new(series: &Series) -> Self {
+        let mut said = String::new();
+        let mut say = |text: &str, most: usize| {
+            let room = most.saturating_sub(said.len());
+            if room > 0 {
+                said.push_str(&text[..text.floor_char_boundary(room)]);
+                said.push('\n');
+            }
+            room > 0
+        };
+        for event in series.events() {
+            if !say(&event.location(), MOST_SAID_OF_PLACES) {
+                break;
+            }
+        }
+        for event in series.events() {
+            if !say(&event.description(), MOST_SAID) {
+                break;
+            }
+        }
+        Self {
+            lines: Vec::new(),
+            bytes: 0,
+            known: HashSet::new(),
+            said,
+            looks: 0,
+            people: 0,
+            links: 0,
+            more: 0,
+        }
+    }
+
+    /// Whether there is something to say, and nothing says it yet.
+    fn is_new(&mut self, line: &str) -> bool {
+        if line.is_empty() || self.known.contains(line) {
+            return false;
+        }
+        self.known.insert(line.to_owned());
+        self.looks += 1;
+        self.looks > MOST_LOOKS || !self.said.contains(line)
+    }
+
+    fn push(&mut self, line: String) -> bool {
+        let has_room = self.bytes + line.len() < MOST_ENDING;
+        if has_room {
+            self.bytes += line.len() + 1;
+            self.lines.push(line);
+        }
+        has_room
+    }
+
+    /// A link on a line of its own. `false` when there is no room for it.
+    fn link(&mut self, link: &str) -> bool {
+        if !self.is_new(link) {
+            return true;
+        }
+        self.links += 1;
+        self.links <= MOST_LINKS && self.push(link.to_owned())
+    }
+
+    /// Somebody on a line of their own. `false` when there is no room for them: then they are counted.
+    fn person(&mut self, line: String) -> bool {
+        if !self.is_new(&line) {
+            return true;
+        }
+        let is_named = self.people < MOST_PEOPLE && self.push(line);
+        if is_named {
+            self.people += 1;
+        } else {
+            self.more += 1;
+        }
+        is_named
+    }
+
+    /// All lines, with how many people are not named at the end.
+    fn lines(&self) -> Vec<String> {
+        let more = match self.more {
+            0 => None,
+            1 => Some("and 1 more person".to_owned()),
+            more => Some(format!("and {} more people", grouped(more))),
+        };
+        self.lines.iter().cloned().chain(more).collect()
+    }
 }
 
 struct Bringing<'a> {
@@ -107,8 +239,13 @@ struct Bringing<'a> {
     into: &'a BroughtInto<'a>,
     id: &'a RemoteId,
     target: Target,
-    /// What the description ends with, a line for each.
-    tail: Vec<String>,
+    keeps_guests: bool,
+    ending: Ending,
+    /// How long what all descriptions end with may still be.
+    room: usize,
+    /// Files that are missing, by their names, and how many are not among the losses by name.
+    files: HashSet<String>,
+    more_files: u64,
     losses: Vec<EventLoss>,
 }
 
@@ -123,66 +260,77 @@ impl<'a> Bringing<'a> {
                 habits: into.habits,
                 calendar: None,
             },
-            tail: Vec::new(),
+            keeps_guests: keeps_guests(series, into),
+            ending: Ending::new(series),
+            room: MOST_ENDINGS,
+            files: HashSet::new(),
+            more_files: 0,
             losses: Vec::new(),
         }
     }
 
+    /// Notes a loss once. Files with a name go through [`lose_file`](Self::lose_file), so there are never many to look through.
     fn lose(&mut self, loss: EventLoss) {
         if !self.losses.contains(&loss) {
             self.losses.push(loss);
         }
     }
 
-    fn is_user(&self, address: &Address) -> bool {
-        address.email().is_some() && self.into.addresses.iter().any(|own| own.is_same(address))
-    }
-
-    /// Whether the guests can stay guests without anybody hearing of it.
-    fn keeps_guests(&self) -> bool {
-        let is_quiet = can_be_quiet(self.into.can);
-        let is_held = |event: &Event| {
-            let holder = event.organizer();
-            holder.is_some_and(|holder| self.is_user(&holder.address))
+    fn lose_file(&mut self, name: Option<String>) {
+        let Some(name) = name else {
+            self.lose(EventLoss::File(None));
+            return;
         };
-        is_quiet && self.series.events().all(is_held)
+        if self.files.contains(&name) {
+            return;
+        }
+        if self.files.len() < MOST_FILES {
+            self.losses.push(EventLoss::File(Some(name.clone())));
+        } else {
+            self.more_files += 1;
+        }
+        self.files.insert(name);
     }
 
     /// A line for the end of the description, unless it says that already.
-    fn add_line(&mut self, line: String) {
-        let is_said = self.tail.contains(&line)
-            || self.series.events().any(|event| {
-                event.description().contains(&line) || event.location().contains(&line)
-            });
-        if !line.is_empty() && !is_said {
-            self.tail.push(line);
+    fn add_link(&mut self, link: &str) {
+        if !self.ending.link(link) {
+            self.lose(EventLoss::Details);
         }
     }
 
-    fn lines(&mut self, keeps_guests: bool) {
+    /// The same for somebody.
+    fn add_person(&mut self, name: &str, address: Option<&str>) {
+        if !self.ending.person(person(name, address)) {
+            self.lose(EventLoss::Details);
+        }
+    }
+
+    fn lines(&mut self) {
         let series = self.series;
         for event in series.events() {
             let links = event.meeting_links().into_iter();
             for link in links.filter(|link| link.url.scheme() == "https") {
-                self.add_line(link.url.to_string());
+                self.add_link(link.url.as_str());
             }
             for url in event.url().into_iter().filter(|url| is_page(url)) {
-                self.add_line(url.trim().to_owned());
+                self.add_link(url.trim());
             }
             for file in event.attachments() {
                 match file.link().filter(|link| is_page(link)) {
-                    Some(link) => self.add_line(link.to_owned()),
-                    None => self.lose(EventLoss::File(file.name())),
+                    Some(link) => self.add_link(link),
+                    None => self.lose_file(file.name()),
                 }
             }
             let holder = event.organizer().map(|who| (who.name, who.address));
+            let keeps_guests = self.keeps_guests;
             let guests = event.attendees().into_iter();
             let guests = guests
                 .map(|who| (who.name, who.address))
                 .filter(|(_, address)| !keeps_guests || address.email().is_none());
             for (name, address) in holder.into_iter().chain(guests) {
-                if !self.is_user(&address) {
-                    self.add_line(person(&name, address.email().as_deref()));
+                if !is_user(self.into, &address) {
+                    self.add_person(&name, address.email().as_deref());
                 }
             }
         }
@@ -190,8 +338,7 @@ impl<'a> Bringing<'a> {
 
     /// What is to be made: the series as a whole, or one by one what of it can be said.
     fn looks(&mut self) -> Result<Vec<Look>, Refusal> {
-        let keeps_guests = self.keeps_guests();
-        self.lines(keeps_guests);
+        self.lines();
         let reader = Reader {
             id: self.id,
             series: self.series,
@@ -236,7 +383,7 @@ impl<'a> Bringing<'a> {
             return Ok(Vec::new());
         }
         if can_repeat(&main) {
-            if keeps_guests && changed.iter().any(|one| has_others(&main, one)) {
+            if self.keeps_guests && has_others(&main, &changed) {
                 self.lose(EventLoss::Details);
             }
             return Ok(vec![look(main, changed, off)]);
@@ -262,7 +409,7 @@ impl<'a> Bringing<'a> {
     }
 
     fn make(&mut self, look: &Look) -> Result<BroughtEvent, Refusal> {
-        let guests = if self.keeps_guests() {
+        let guests = if self.keeps_guests {
             self.guests(look)
         } else {
             Vec::new()
@@ -294,15 +441,17 @@ impl<'a> Bringing<'a> {
             self.lose(EventLoss::Details);
         }
         let (mut draft, mut apart) = (copy.draft, copy.apart);
-        let tail = self.tail.as_slice();
+        let lines = if self.room > 0 {
+            self.ending.lines()
+        } else {
+            Vec::new()
+        };
         let said = draft.says.description.take();
-        draft.says.description = Some(with_lines(
-            said.unwrap_or_else(|| Description::Plain(String::new())),
-            tail,
-        ));
+        let said = said.unwrap_or_else(|| Description::Plain(String::new()));
+        draft.says.description = Some(self.ended(said, &lines));
         for (_, wish) in &mut apart {
             if let Some(said) = wish.description.take() {
-                wish.description = Some(with_lines(said, tail));
+                wish.description = Some(self.ended(said, &lines));
             }
         }
         if !guests.is_empty() {
@@ -315,9 +464,21 @@ impl<'a> Bringing<'a> {
         })
     }
 
+    /// A description with the lines behind it, as long as there is room for them in all of them together.
+    fn ended(&mut self, said: Description, lines: &[String]) -> Description {
+        let bytes = lines.iter().map(|line| line.len() + 1).sum();
+        let Some(room) = self.room.checked_sub(bytes) else {
+            // From here on none has them: there can be a hundred thousand more.
+            self.room = 0;
+            self.lose(EventLoss::Details);
+            return said;
+        };
+        self.room = room;
+        with_lines(said, lines)
+    }
+
     fn guests(&mut self, look: &Look) -> Vec<Invitee> {
         let mut guests: Vec<Invitee> = Vec::new();
-        let mut lines = Vec::new();
         for guest in cut::guests(&look.event) {
             let (name, address) = (guest.who.name.as_str(), guest.who.address.as_str());
             match address.parse() {
@@ -326,14 +487,24 @@ impl<'a> Bringing<'a> {
                     name: name.to_owned(),
                     kind: guest.kind,
                 }),
-                Err(_) => lines.push(person(name, Some(address))),
+                Err(_) => self.add_person(name, Some(address)),
             }
-        }
-        for line in lines {
-            self.add_line(line);
         }
         guests
     }
+}
+
+fn is_user(into: &BroughtInto<'_>, address: &Address) -> bool {
+    address.email().is_some() && into.addresses.iter().any(|own| own.is_same(address))
+}
+
+/// Whether the guests can stay guests without anybody hearing of it.
+fn keeps_guests(series: &Series, into: &BroughtInto<'_>) -> bool {
+    let is_held = |event: &Event| {
+        let holder = event.organizer();
+        holder.is_some_and(|holder| is_user(into, &holder.address))
+    };
+    can_be_quiet(into.can) && series.events().all(is_held)
 }
 
 const fn loss_of(field: EventField) -> EventLoss {
@@ -364,13 +535,25 @@ fn person(name: &str, address: Option<&str>) -> String {
     }
 }
 
+/// 1204 as "1,204".
+fn grouped(number: u64) -> String {
+    let (thousands, rest) = (number / 1000, number % 1000);
+    if thousands == 0 {
+        rest.to_string()
+    } else {
+        format!("{},{rest:03}", grouped(thousands))
+    }
+}
+
 /// Whether somebody is at one time of a series who is not at the others.
-fn has_others(main: &EventRecord, one: &EventRecord) -> bool {
-    let is_there = |who: &my_mail_model::Invited| {
-        let mut all = main.people.iter();
-        all.any(|known| known.who.address.key() == who.who.address.key())
-    };
-    !one.people.iter().all(is_there)
+fn has_others(main: &EventRecord, changed: &[EventRecord]) -> bool {
+    let known: HashSet<_> = main
+        .people
+        .iter()
+        .map(|who| who.who.address.key())
+        .collect();
+    let mut people = changed.iter().flat_map(|one| &one.people);
+    people.any(|who| !known.contains(&who.who.address.key()))
 }
 
 fn look(event: EventRecord, changed: Vec<EventRecord>, off: Vec<OccurrenceKey>) -> Look {

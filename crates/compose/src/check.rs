@@ -6,6 +6,7 @@ use my_mail_model::MAX_RECIPIENTS;
 
 use crate::draft::Draft;
 use crate::original::AnswerKind;
+use crate::recipient::RecipientEntry;
 
 /// A recipient field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -166,7 +167,7 @@ pub fn check(draft: &Draft, words: &AttachmentWords) -> Checked {
         let index = list
             .entries()
             .iter()
-            .position(|entry| entry.recipient().is_none())?;
+            .position(|entry| matches!(entry, RecipientEntry::Invalid(_)))?;
         Some(Blocker::InvalidRecipient {
             field: *field,
             index,

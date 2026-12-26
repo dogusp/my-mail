@@ -332,8 +332,13 @@ impl AgendaView {
             // Trying again changes nothing; the bar at the bottom signs in.
             return (format!("{}.", self.data.needs_words(account.account)), "");
         }
+        // Several of them can be silent.
+        let silent = agenda.troubles.iter();
+        let silent = silent.filter(|one| one.trouble == Trouble::NoAnswer);
+        let silent: Vec<_> = silent.map(|one| one.account).collect();
+        let whose = self.data.company(&silent);
         (
-            "Microsoft didn't answer. my-mail keeps trying.".to_owned(),
+            format!("{whose} didn't answer. my-mail keeps trying."),
             "Try again",
         )
     }

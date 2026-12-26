@@ -38,6 +38,7 @@ use super::calendar_settings::qobject::CalendarSettings;
 use super::calendar_target::qobject::CalendarTarget;
 use super::calendars::qobject::Calendars;
 use super::category_picker::qobject::CategoryPicker;
+use super::chip_people::qobject::ChipPeople;
 use super::command_palette::qobject::CommandPalette;
 use super::commands::{perform, qobject::Commands};
 use super::commands_view::{Naming, ready};
@@ -297,6 +298,7 @@ struct Hub {
     drafts: Vec<CxxQtThread<Draft>>,
     recipients: Vec<CxxQtThread<Recipients>>,
     suggestions: Vec<CxxQtThread<Suggestions>>,
+    chip_people: Vec<CxxQtThread<ChipPeople>>,
     draft_files: Vec<CxxQtThread<DraftFiles>>,
     outboxes: Vec<CxxQtThread<Outbox>>,
     writings: Vec<CxxQtThread<Writing>>,
@@ -699,6 +701,10 @@ pub(crate) fn attach_suggestions(thread: CxxQtThread<Suggestions>) {
     with(|hub| hub.suggestions.push(thread));
 }
 
+pub(crate) fn attach_chip_people(thread: CxxQtThread<ChipPeople>) {
+    with(|hub| hub.chip_people.push(thread));
+}
+
 pub(crate) fn attach_draft_files(thread: CxxQtThread<DraftFiles>) {
     with(|hub| hub.draft_files.push(thread));
 }
@@ -770,6 +776,7 @@ pub(crate) fn writing_changed() {
     draft_protections(DraftProtection::refresh);
     post(|hub| &mut hub.recipients, Recipients::refresh);
     post(|hub| &mut hub.suggestions, Suggestions::refresh);
+    post(|hub| &mut hub.chip_people, ChipPeople::refresh);
     post(|hub| &mut hub.draft_files, DraftFiles::refresh);
 }
 
@@ -1037,6 +1044,14 @@ pub(crate) fn tell_in_turn(notice: Notice, seen: Option<Command>) {
     );
 }
 
+/// The same, with a second button before its first.
+pub(crate) fn tell_both_in_turn(notice: Notice, second: (&'static str, Offer)) {
+    post(
+        |hub| &mut hub.toasts,
+        move |toasts| toasts.tell_both_in_turn(notice, second),
+    );
+}
+
 /// The toast says something, and has a second button before its first.
 pub(crate) fn tell_with(notice: Notice, second: Option<(&'static str, Offer)>) {
     post(
@@ -1141,10 +1156,15 @@ pub(crate) fn event_written() {
 }
 
 /// The toast of a change in the calendar that can be taken back; `starts` for its first words.
-pub(crate) fn tell_step(step: i64, notice: Notice, starts: bool) {
+pub(crate) fn tell_step(
+    step: i64,
+    notice: Notice,
+    second: Option<(&'static str, Offer)>,
+    starts: bool,
+) {
     post(
         |hub| &mut hub.toasts,
-        move |toasts| toasts.tell_step(step, notice, starts),
+        move |toasts| toasts.tell_step(step, notice, second, starts),
     );
 }
 
@@ -1597,6 +1617,7 @@ fn tell_settings() {
     );
     post(|hub| &mut hub.writings, Writing::refresh_settings);
     post(|hub| &mut hub.spellings, Spelling::refresh_settings);
+    post(|hub| &mut hub.keys, KeyPage::refresh_settings);
 }
 
 /// Reads the shared state.

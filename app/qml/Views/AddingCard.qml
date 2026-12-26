@@ -228,6 +228,8 @@ FocusScope {
                     placeholder: "name@example.com"
                     input.inputMethodHints: Qt.ImhEmailCharactersOnly
                     problem: card.adding.addressProblem
+                    // The core has it said.
+                    saysProblem: false
                     onAccepted: card.adding.start(text)
                 }
 

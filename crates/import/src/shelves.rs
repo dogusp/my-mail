@@ -54,6 +54,8 @@ impl ItemNow {
 pub(crate) struct Shelves {
     files: Vec<FileRecord>,
     open: Vec<Shelf>,
+    /// The one that was read last. Only its file is open: there can be more of them than may be.
+    last: Option<usize>,
 }
 
 impl Shelves {
@@ -62,6 +64,7 @@ impl Shelves {
         Self {
             files,
             open: Vec::new(),
+            last: None,
         }
     }
 
@@ -85,7 +88,7 @@ impl Shelves {
         tell: Tell<'_>,
     ) -> Result<(), End> {
         let finds = find(places)?;
-        (self.files, self.open) = (finds.files, finds.shelves);
+        (self.files, self.open, self.last) = (finds.files, finds.shelves, None);
         for (number, shelf) in self.open.iter().enumerate() {
             let number = u32::try_from(number).unwrap_or(u32::MAX);
             let count = shelf.len() as u64;
@@ -118,7 +121,7 @@ impl Shelves {
     /// Opens them again when that was not done yet.
     pub(crate) fn open_again(&mut self, places: &[PathBuf]) -> Result<(), OpenError> {
         if self.open.is_empty() && !self.files.is_empty() {
-            self.open = find_again(places, &self.files)?;
+            (self.open, self.last) = (find_again(places, &self.files)?, None);
         }
         Ok(())
     }
@@ -132,9 +135,14 @@ impl Shelves {
         now: &ItemNow,
     ) -> Result<GivenItem, ReadError> {
         self.open_again(places)?;
-        let number = usize::try_from(number).ok();
-        let own = number.and_then(|number| self.open.get_mut(number));
-        let own = own.ok_or(OpenError::Changed)?;
+        let number = usize::try_from(number).map_err(|_| OpenError::Changed)?;
+        if self.last != Some(number) {
+            let last = self.last.replace(number);
+            if let Some(last) = last.and_then(|last| self.open.get_mut(last)) {
+                last.put_away();
+            }
+        }
+        let own = self.open.get_mut(number).ok_or(OpenError::Changed)?;
         let at = usize::try_from(at).map_err(|_| ReadError::Damaged)?;
         let item = own.read(at, &now.as_now());
         // What came out of a file that somebody wrote into is of no use, and neither is its failure.

@@ -209,7 +209,10 @@ impl WritingView {
             }
             SignatureChange::Other => false,
         };
-        let text = format!("Couldn't save the signatures. {}", reason(problem.reason));
+        let text = format!(
+            "Couldn't save the signatures. {}",
+            reason(problem.reason, self.data.server_name(None))
+        );
         self.effects.push(Effect::Tell(Notice {
             offer: again.then_some(("Try again", Offer::SaveSignatures)),
             ..Notice::error(text)

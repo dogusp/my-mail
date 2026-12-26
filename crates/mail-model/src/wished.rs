@@ -104,7 +104,129 @@ fn reminded(now: &Reminders, usual: &[Reminder], wished: Option<u32>) -> Reminde
     Reminders::Own(own)
 }
 
+/// Where a meeting of a series that differs from it still says what the series said. Whatever it says there it has from the series.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a field of its own")]
+pub struct StillSays {
+    /// The title.
+    pub title: bool,
+    /// The words about it.
+    pub description: bool,
+    /// Where it is.
+    pub place: bool,
+    /// How the time is shown.
+    pub show_as: bool,
+    /// Who sees what it is.
+    pub privacy: bool,
+    /// The categories.
+    pub categories: bool,
+    /// When it comes up on the screen.
+    pub reminder: bool,
+    /// The link to join.
+    pub online: bool,
+}
+
+impl EventWish {
+    /// What of a wish for a whole series is a wish for a meeting of it that differs, where a server keeps everything of such a meeting apart
+    /// (a file does): **what the meeting has of its own stays**. Its time and its files are its own, and of the people only the difference goes
+    /// in, which [`carried_kind`] says of each.
+    #[must_use]
+    pub fn carried(&self, still: StillSays) -> Self {
+        Self {
+            title: self.title.clone().filter(|_| still.title),
+            description: self.description.clone().filter(|_| still.description),
+            place: self.place.clone().filter(|_| still.place),
+            show_as: self.show_as.filter(|_| still.show_as),
+            privacy: self.privacy.filter(|_| still.privacy),
+            categories: self.categories.clone().filter(|_| still.categories),
+            reminder: self.reminder.filter(|_| still.reminder),
+            // That there is a link is no wish for one: this meeting has none, or its own.
+            online: self.online.filter(|online| !online && still.online),
+            ..Self::default()
+        }
+    }
+}
+
+/// As what somebody is invited to a meeting that differs, once the people of its series are others: `was` and `will` are what they are in the
+/// series before and after, `is` what they are in the meeting. `None`: not at all. Whoever was invited to the series and not to this meeting
+/// stays out of it, and whoever is only invited to this one stays.
+#[must_use]
+pub fn carried_kind(
+    was: Option<AttendeeKind>,
+    is: Option<AttendeeKind>,
+    will: Option<AttendeeKind>,
+) -> Option<AttendeeKind> {
+    match (was, is) {
+        (None, Some(is)) => Some(is),
+        (None, None) => will,
+        (Some(_), None) => None,
+        (Some(was), Some(is)) => will.map(|will| if was == is { will } else { is }),
+    }
+}
+
 impl EventRecord {
+    /// This meeting of a series, which differs from it, as it will be when `wish` is granted for the series, which was `before` until then. By
+    /// the same rule as it is written ([`EventWish::carried`], [`carried_kind`]).
+    #[must_use]
+    pub fn with_series_wish(&self, before: &Self, wish: &EventWish, usual: &[Reminder]) -> Self {
+        let on_screen = |event: &Self| -> Vec<Reminder> {
+            let all = event.reminders.all(usual).iter();
+            all.filter(|one| !one.by_mail).copied().collect()
+        };
+        let still = StillSays {
+            title: self.title == before.title,
+            // Words nobody read are not known to be the same.
+            description: self.description.is_some() && self.description == before.description,
+            place: self.place == before.place,
+            show_as: self.show_as == before.show_as,
+            privacy: self.privacy == before.privacy,
+            categories: self.categories == before.categories,
+            reminder: on_screen(self) == on_screen(before),
+            online: self.online == before.online,
+        };
+        let mut event = self.with(&wish.carried(still), usual);
+        let Some(people) = &wish.people else {
+            return event;
+        };
+        let holder = self.organizer.as_ref().map(|who| who.address.key());
+        let kind_in = |all: &[Invited], key: &str| {
+            let mut all = all.iter();
+            all.find(|one| one.who.address.key() == key)
+                .map(|one| one.kind)
+        };
+        let wished: Vec<_> = people
+            .iter()
+            .map(|who| (ClaimedAddress::new(who.address.as_str()).key(), who))
+            .collect();
+        let mut now = Vec::new();
+        for person in &self.people {
+            let key = person.who.address.key();
+            let will = wished.iter().find(|(one, _)| *one == key);
+            let kind = if holder.as_ref() == Some(&key) {
+                Some(person.kind)
+            } else {
+                let was = kind_in(&before.people, &key);
+                carried_kind(was, Some(person.kind), will.map(|(_, who)| who.kind))
+            };
+            now.extend(kind.map(|kind| Invited {
+                kind,
+                ..person.clone()
+            }));
+        }
+        for (key, who) in &wished {
+            let is_there = holder.as_ref() == Some(key) || kind_in(&self.people, key).is_some();
+            let was = kind_in(&before.people, key);
+            if !is_there
+                && carried_kind(was, None, Some(who.kind)).is_some()
+                && kind_in(&now, key).is_none()
+            {
+                now.push(invited(who, &[]));
+            }
+        }
+        event.people = now;
+        event
+    }
+
     /// This event as it will be when `wish` is granted, to be shown until the server has said so. `usual` are the usual
     /// reminders of its calendar. Its moments are only known where they need no zone.
     #[must_use]
@@ -309,6 +431,18 @@ impl EventCall {
             change(&mut seen.id, from, to);
         }
         call
+    }
+
+    /// The same cut, whose new series is made under another key. `None` for everything else. **Only when what was made under the old one is
+    /// certainly deleted again**: otherwise the series would be there twice.
+    #[must_use]
+    pub fn cut_under(&self, new: NewItemKey) -> Option<Self> {
+        let mut call = self.clone();
+        let EventWork::Cut { key, .. } = &mut call.work else {
+            return None;
+        };
+        *key = new;
+        Some(call)
     }
 
     /// The same for an event that is in another calendar by now. **Only for a call that was never made.**

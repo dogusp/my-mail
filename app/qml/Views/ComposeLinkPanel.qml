@@ -47,10 +47,10 @@ PickerPopup {
             return
         }
         if (!Editor.setLink(area.textDocument, start, end, words.text, address.text)) {
+            // Refused again, it says so again.
+            refused = false
             refused = true
             address.input.forceActiveFocus(Qt.TabFocusReason)
-            // The keyboard was there already, so nothing else says it.
-            address.input.Accessible.announce(address.problem, Accessible.Assertive)
             return
         }
         area.refresh()

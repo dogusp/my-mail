@@ -17,7 +17,7 @@ use std::io::{self, BufWriter, Read, Seek as _, Write};
 use my_mail_ical::{Calendar, Contact, Gathering};
 use sha2::{Digest as _, Sha256};
 
-use super::index::Index;
+use super::index::{Index, MOST_PIECES};
 
 /// Why a file is not whole. It is of no use then.
 #[derive(Debug, thiserror::Error)]
@@ -211,7 +211,7 @@ fn check(file: &mut File, bytes: u64, sum: [u8; 32], pieces: usize) -> Result<()
         return Err(SaveError::Different);
     }
     file.rewind()?;
-    let index = Index::of(file)?;
+    let index = Index::of(file, &mut { MOST_PIECES })?;
     let found: usize = index.groups.iter().map(|group| group.spans.len()).sum();
     // More than are ever counted are there all the same.
     let rest = usize::try_from(index.rest).unwrap_or(usize::MAX);

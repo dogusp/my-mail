@@ -57,9 +57,11 @@ Recommends: hunspell-en-us | hunspell-dictionary, gnome-keyring | org.freedeskto
 Section: mail
 Priority: optional
 Homepage: https://github.com/dogusp/my-mail
-Description: mail client for Microsoft 365 and Outlook.com
+Description: mail, calendar and contacts
  A native mail client written in Rust with a Qt Quick interface. It looks and
- works the same on every desktop, on Wayland and on X11.
+ works the same on every desktop, on Wayland and on X11. It works with Microsoft
+ 365 and Outlook.com, Gmail and Google Workspace, Yahoo, iCloud, Fastmail, and
+ any other server with IMAP and SMTP.
  .
  my-mail talks to your mail provider directly: no server of ours, no telemetry,
  no ads. Your sign-in stays in your system's keyring. Formatted mail is cleaned

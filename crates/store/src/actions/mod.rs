@@ -51,6 +51,7 @@ pub use organise::{
     CategoryResult, CategoryTask, CategoryWork, FolderProblem, FolderResult, FolderTask,
     FolderWork, ListedCategory, NewParent, RemoteCategory, SenderResult, SenderWork,
 };
+pub use pace::LongWait;
 pub use queue::{Answer, DeletionResult, MessageWork, MessagesReport, Send, Sent, Stopped, Work};
 pub use steps::{HISTORY, HistoryStep, StepFailure};
 

@@ -4,10 +4,12 @@ use jiff::tz::TimeZone;
 use my_mail_compose::Fragment;
 use my_mail_graph::{OutsideAudience, WallTime};
 use my_mail_model::Timestamp;
-use my_mail_provider::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
+use my_mail_provider::{
+    AutomaticReplies, AutomaticRepliesChange, Narrowed as NarrowedThere, ReplyPeriod,
+};
 use serde::{Deserialize, Serialize};
 
-use super::view::{Outside, RepliesForm, RepliesMistake, RepliesMode, RepliesOn};
+use super::view::{Narrowed, Outside, RepliesForm, RepliesMistake, RepliesMode, RepliesOn};
 use super::zones;
 
 /// How long an absence is suggested.
@@ -129,6 +131,9 @@ pub(super) struct Known {
     /// The IANA name of the zone the user chose for the times.
     pub(super) zone: Option<String>,
     pub(super) outside: Outside,
+    /// An earlier version did not write it down.
+    #[serde(default)]
+    pub(super) narrowed: Option<Narrowed>,
     /// The texts as the server has them: HTML that is not to be trusted.
     pub(super) inside_reply: String,
     pub(super) outside_reply: String,
@@ -155,6 +160,11 @@ impl Known {
                 OutsideAudience::Contacts => Outside::Contacts,
                 OutsideAudience::Nobody => Outside::Nobody,
             },
+            narrowed: replies.narrowed.map(|narrowed| match narrowed {
+                NarrowedThere::Contacts => Narrowed::Contacts,
+                NarrowedThere::Organisation => Narrowed::Organisation,
+                NarrowedThere::ContactsInOrganisation => Narrowed::ContactsInOrganisation,
+            }),
             inside_reply: replies.inside_reply,
             outside_reply: replies.outside_reply,
         })
@@ -624,6 +634,7 @@ pub(super) fn read(
         period,
         zone: Some(form.zone.clone()),
         outside: form.outside,
+        narrowed: saved.and_then(|(known, _)| known.narrowed),
         inside_reply,
         outside_reply,
     })
@@ -643,6 +654,7 @@ mod tests {
             period,
             zone: None,
             outside: Outside::Anyone,
+            narrowed: None,
             inside_reply: "<html><body><div>Back <b>Monday</b></div></body></html>".to_owned(),
             outside_reply: "<p onclick='x()'>Away<script>x()</script></p>".to_owned(),
         }
@@ -857,7 +869,13 @@ mod tests {
             organisation: "<p>One</p>".to_owned(),
             ..shown.clone()
         };
-        let sent = read(&form, Parts::ALL, Some((&before, &shown)), now(), true).unwrap();
+        let narrow = Known {
+            narrowed: Some(Narrowed::Contacts),
+            ..before.clone()
+        };
+        let sent = read(&form, Parts::ALL, Some((&narrow, &shown)), now(), true).unwrap();
+        // It is said while the change is on its way, too.
+        assert_eq!(sent.narrowed, Some(Narrowed::Contacts));
         assert_eq!(sent.inside_reply, sent.outside_reply);
         assert!(sent.inside_reply.contains("One"));
         // Both places of it are written, or none.
@@ -944,10 +962,13 @@ mod tests {
                 end: WallTime::new((2026, 12, 25), (18, 0, 0), zone).unwrap(),
             },
             outside: OutsideAudience::Everybody,
+            narrowed: Some(NarrowedThere::ContactsInOrganisation),
             inside_reply: String::new(),
             outside_reply: String::new(),
         });
-        assert_eq!(of.unwrap().zone.as_deref(), Some("Europe/Istanbul"));
+        let of = of.unwrap();
+        assert_eq!(of.zone.as_deref(), Some("Europe/Istanbul"));
+        assert_eq!(of.narrowed, Some(Narrowed::ContactsInOrganisation));
     }
 
     #[test]

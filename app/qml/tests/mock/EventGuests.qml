@@ -22,9 +22,15 @@ ListModel {
         const address = named ? named[2] : words
         const name = named ? named[1].trim() : words
         const invalid = !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)
-        append({ name: name, address: address, invalid: invalid, readable: "",
+        append({ name: name, address: address, invalid: invalid, readable: "", isGroup: false,
                  spokenName: name + (name === address ? "" : ", " + address)
                              + (invalid ? ". This isn't a valid address" : "") })
+    }
+
+    // A group is its people here, each a chip.
+    function putGroup(name: string, people: int) {
+        for (let at = 1; at <= people; ++at)
+            put(name + " " + at + " <person" + at + "@example.com>")
     }
 
     function typed(text: string): string {

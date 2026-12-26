@@ -1,6 +1,6 @@
 //! What the user does with the calendars themselves: which are shown, their colours, where new events go, and deleting one.
 
-use my_mail_model::{CalendarCall, CalendarId, CalendarWork, Rgb, Timestamp};
+use my_mail_model::{AccountId, CalendarCall, CalendarId, CalendarWork, RemoteId, Rgb, Timestamp};
 use rusqlite::params;
 
 use super::changes::{self, ItemCall, ItemState, ItemsAdded, NewItemChange};
@@ -131,6 +131,24 @@ fn is_there(db: Db<'_>, calendar: CalendarId) -> Result<bool, StoreError> {
 /// Whether an event is on its way into or out of the calendar this change is one of.
 pub(super) fn is_moving(change: &ChangeRow) -> bool {
     matches!(change.call, ItemCall::Move(_)) && change.state != ItemState::Failed
+}
+
+/// Whether something is in a calendar, or on its way into or out of it, as far as this computer knows. What waits counts wherever it stands:
+/// an event that can still be undone, one whose move did not work, a name the user gave the calendar. Nobody who deletes the calendar by
+/// themselves, as an import that is taken out again does, was told of any of it.
+///
+/// The server says what other devices put in it; here is what it may not have yet, and what it got since it was asked.
+pub(crate) fn is_in_use(
+    db: Db<'_>,
+    account: AccountId,
+    calendar: &RemoteId,
+) -> Result<bool, StoreError> {
+    db.exists(
+        "SELECT 1 FROM calendars AS c WHERE c.account_id = ?1 AND c.remote_id = ?2 AND c.gone_since IS NULL \
+         AND (EXISTS (SELECT 1 FROM item_changes AS w WHERE w.calendar_id = c.id OR w.other_calendar_id = c.id) \
+           OR EXISTS (SELECT 1 FROM events AS e JOIN event_texts AS t ON t.event_id = e.id WHERE e.calendar_id = c.id))",
+        params![account.to_string(), calendar.as_str()],
+    )
 }
 
 fn delete(

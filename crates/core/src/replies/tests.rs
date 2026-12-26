@@ -540,7 +540,7 @@ async fn zones_are_found_and_outlook_opens() {
         ("Europe/Istanbul", "Istanbul")
     );
     let (account, window) = (bench.account, ParentWindow::none());
-    let outlook = RepliesCommand::OpenOutlook { account, window };
+    let outlook = RepliesCommand::OpenOnTheWeb { account, window };
     bench.send(outlook.clone());
     *bench.desk.refuses.lock().unwrap() = Some(2);
     bench.send(outlook);
@@ -550,6 +550,19 @@ async fn zones_are_found_and_outlook_opens() {
     };
     let url = bench.find(failed).await;
     assert!(url.starts_with("https://outlook.office.com/"));
+}
+
+#[test]
+fn each_provider_has_a_page_of_its_own() {
+    use my_mail_model::AccountKind;
+    for (kind, host) in [
+        (AccountKind::WorkOrSchool, "https://outlook.office.com/"),
+        (AccountKind::Personal, "https://outlook.live.com/"),
+        (AccountKind::Gmail, "https://mail.google.com/"),
+        (AccountKind::GoogleWorkspace, "https://mail.google.com/"),
+    ] {
+        assert!(hub::page_on_the_web(kind).starts_with(host), "{kind:?}");
+    }
 }
 
 #[tokio::test]

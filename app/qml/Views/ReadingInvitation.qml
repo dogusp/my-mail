@@ -89,10 +89,11 @@ Rectangle {
             keyboardDue = true
     }
 
-    // Whether the keyboard is at nothing but a scope round this card, or at something hidden in it.
+    // Whether the keyboard is at nothing but a scope round this card, or at something hidden in it. The text for a screen reader stands for
+    // the whole message.
     function isKeyboardIdle(): bool {
         const now = Window.activeFocusItem
-        if (!now || !now.visible)
+        if (!now || !now.visible || now instanceof ReadingAloud)
             return true
         for (let at = card.parent; at; at = at.parent) {
             if (at === now)
@@ -101,7 +102,11 @@ Rectangle {
         return false
     }
 
-    onAsksChanged: if (keyboardDue) Qt.callLater(takeKeyboardBack)
+    // An answer that is taken back brings the buttons again and hides Change: the keyboard stays at the card.
+    onAsksChanged: {
+        if (keyboardDue || asks && changeButton.activeFocus)
+            Qt.callLater(takeKeyboardBack)
+    }
 
     // Answered with another time, from its panel: the button the keyboard was at goes with the answers.
     property bool actionsHeldFocus: false

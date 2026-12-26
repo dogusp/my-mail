@@ -130,6 +130,8 @@ kinds! {
     Address = "address", ["only the name is left, the address is missing"];
     /// A file.
     File = "file", ["this attached file is missing"];
+    /// More files of an event than are named one by one.
+    MoreFiles = "more_files", ["1 more attached file is missing", "{n} more attached files are missing", "more attached files are missing"];
     /// The end of a file.
     FileEnd = "file_end", ["the end of this attached file is missing"];
     /// A file that never was in the message.
@@ -342,6 +344,7 @@ pub(super) fn of_event(loss: EventLoss) -> (ImportLossKind, u64, Option<String>)
     match loss {
         EventLoss::Zone => (ImportLossKind::Zone, 1, None),
         EventLoss::File(name) => (ImportLossKind::File, 1, name),
+        EventLoss::MoreFiles(count) => (ImportLossKind::MoreFiles, count, None),
         EventLoss::Look => (ImportLossKind::Look, 1, None),
         EventLoss::Repeats => (ImportLossKind::Something, 1, None),
         EventLoss::Details => (ImportLossKind::Meeting, 1, None),
@@ -724,7 +727,9 @@ mod tests {
         tasks.count = Some(1);
         assert_eq!(tasks.text(&zone), "a b · 1 task wasn't brought in");
     }
+
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one sentence after the other")]
     fn a_sentence_fits_what_is_known() {
         use ImportLossKind as Is;
         let text = |kind, count, name: Option<&str>, server| {
@@ -749,6 +754,20 @@ mod tests {
             (Is::Files, Some(1), None, None, "A file isn't mail"),
             (Is::Files, Some(1204), None, None, "1,204 files aren't mail"),
             (Is::File, Some(1), None, None, "An attached file is missing"),
+            (
+                Is::MoreFiles,
+                Some(1),
+                None,
+                None,
+                "1 more attached file is missing",
+            ),
+            (
+                Is::MoreFiles,
+                Some(1204),
+                None,
+                None,
+                "1,204 more attached files are missing",
+            ),
             (
                 Is::FileEnd,
                 Some(1),

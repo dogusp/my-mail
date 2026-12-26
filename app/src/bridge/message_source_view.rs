@@ -29,7 +29,7 @@ pub(crate) struct Face {
     pub(crate) state: &'static str,
     pub(crate) text: String,
     pub(crate) note: &'static str,
-    pub(crate) problem: &'static str,
+    pub(crate) problem: String,
 }
 
 #[derive(Debug, Default)]
@@ -100,7 +100,8 @@ impl SourceView {
         }))
     }
 
-    pub(crate) fn apply(&mut self, event: &Event) -> Option<Effect> {
+    /// `whose` is the server the message is at, as in [`reason`].
+    pub(crate) fn apply(&mut self, event: &Event, whose: &str) -> Option<Effect> {
         match event {
             Event::FileChosen { request, chosen } => {
                 let message = self.choosing.remove(request)?;
@@ -127,7 +128,7 @@ impl SourceView {
                     },
                     Err(problem) => Notice::error(format!(
                         "Couldn't save the message. {}",
-                        file_reason(problem)
+                        file_reason(problem, whose)
                     )),
                 }))
             }
@@ -143,11 +144,11 @@ impl SourceView {
                         } else {
                             "This is the beginning of a long message. “Save as file…” has all of it."
                         },
-                        problem: "",
+                        problem: String::new(),
                     },
                     Err(problem) => Face {
                         state: "failed",
-                        problem: reason(problem.reason),
+                        problem: reason(problem.reason, whose),
                         ..Face::default()
                     },
                 };
@@ -221,14 +222,14 @@ mod tests {
         let first = asked(Some(view.open(message(1))));
         assert_eq!(view.face().state, "loading");
         let second = asked(Some(view.open(message(2))));
-        assert_eq!(view.apply(&source(first, true)), None);
+        assert_eq!(view.apply(&source(first, true), "Google"), None);
         assert_eq!(view.face().state, "loading", "that was the one before");
         // Saving meanwhile does not disturb it.
         assert!(
             view.save(message(2), "Plans", ParentWindow::none())
                 .is_some()
         );
-        view.apply(&source(second, true));
+        view.apply(&source(second, true), "Google");
         assert_eq!(view.face().state, "shown");
         assert_eq!(
             (view.face().text.as_str(), view.face().note),
@@ -239,7 +240,7 @@ mod tests {
             Some(Effect::Send(Command::Reading(ReadingCommand::CloseSource)))
         ));
         assert_eq!(*view.face(), Face::default());
-        view.apply(&source(second, true));
+        view.apply(&source(second, true), "Google");
         assert_eq!(*view.face(), Face::default(), "it is closed");
     }
 
@@ -248,15 +249,33 @@ mod tests {
         let mut view = SourceView::default();
         let request = asked(Some(view.open(message(1))));
         assert_eq!(view.try_again(), None);
-        view.apply(&Event::Reading(ReadingEvent::Source {
-            request,
-            result: Err(problem(ProblemReason::Offline)),
-        }));
+        view.apply(
+            &Event::Reading(ReadingEvent::Source {
+                request,
+                result: Err(problem(ProblemReason::Offline)),
+            }),
+            "Google",
+        );
         assert_eq!(view.face().state, "failed");
         assert!(view.face().problem.starts_with("You're offline."));
         let request = asked(view.try_again());
-        assert_eq!((view.face().state, view.face().problem), ("loading", ""));
-        view.apply(&source(request, false));
+        view.apply(
+            &Event::Reading(ReadingEvent::Source {
+                request,
+                result: Err(problem(ProblemReason::Busy)),
+            }),
+            "mail.example.org",
+        );
+        assert_eq!(
+            view.face().problem,
+            "mail.example.org is slow to answer. Try again in a moment."
+        );
+        let request = asked(view.try_again());
+        assert_eq!(
+            (view.face().state, view.face().problem.as_str()),
+            ("loading", "")
+        );
+        view.apply(&source(request, false), "Google");
         assert!(view.face().note.contains("Save as file…"));
     }
 
@@ -272,9 +291,12 @@ mod tests {
         let chosen = |request, chosen| Event::FileChosen { request, chosen };
         let to = PathBuf::from("/home/alex/Plans.eml");
         // An answer that is somebody else's.
-        assert_eq!(view.apply(&chosen(1, Chosen::Path(to.clone()))), None);
         assert_eq!(
-            view.apply(&chosen(request, Chosen::Path(to.clone()))),
+            view.apply(&chosen(1, Chosen::Path(to.clone())), "Google"),
+            None
+        );
+        assert_eq!(
+            view.apply(&chosen(request, Chosen::Path(to.clone())), "Google"),
             Some(Effect::Send(Command::Reading(
                 ReadingCommand::SaveMessage {
                     message: message(1),
@@ -284,17 +306,29 @@ mod tests {
         );
         let (request, name) = chooser(save(&mut view, "  "));
         assert_eq!(name, "Message.eml");
-        assert_eq!(view.apply(&chosen(request, Chosen::Cancelled)), None);
+        assert_eq!(
+            view.apply(&chosen(request, Chosen::Cancelled), "Google"),
+            None
+        );
         let (request, _) = chooser(save(&mut view, "Plans"));
-        assert!(said(view.apply(&chosen(request, Chosen::Failed))).1);
+        assert!(said(view.apply(&chosen(request, Chosen::Failed), "Google")).1);
         let mut told = |result| {
-            said(view.apply(&Event::Reading(ReadingEvent::MessageSaved {
-                message: message(1),
-                result,
-            })))
+            said(view.apply(
+                &Event::Reading(ReadingEvent::MessageSaved {
+                    message: message(1),
+                    result,
+                }),
+                "Google",
+            ))
         };
         assert_eq!(told(Ok(to)), ("The message is saved.".to_owned(), false));
         let full = "Couldn't save the message. The disk is full.".to_owned();
         assert_eq!(told(Err(FileProblem::DiskFull)), (full, true));
+        let silent = FileProblem::Fetch(problem(ProblemReason::NoAnswer));
+        let (text, _) = told(Err(silent));
+        assert_eq!(
+            text,
+            "Couldn't save the message. Google didn't answer as expected. Trying again usually helps."
+        );
     }
 }

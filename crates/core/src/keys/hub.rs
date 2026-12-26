@@ -256,6 +256,7 @@ impl<V: Vault, W: Workshop, H: Holders> Hub<V, W, H> {
         });
     }
 
+    #[allow(clippy::too_many_lines, reason = "one command after the other")]
     fn command(&mut self, task: KeysTask, command: KeysCommand) {
         let (keys, holders) = (self.keys.clone(), Arc::clone(&self.holders));
         match command {
@@ -322,6 +323,20 @@ impl<V: Vault, W: Workshop, H: Holders> Hub<V, W, H> {
                 keys.renew(key, Ask::User).await?;
                 Ok(KeysDone::Renewed(key))
             }),
+            KeysCommand::CountMessages { key } => {
+                let events = self.events.clone();
+                self.work.spawn(async move {
+                    match count(&keys, &*holders, key).await {
+                        Ok(messages) => {
+                            events.emit(Event::Keys(KeysEvent::Counted { task, messages }));
+                        }
+                        // The question is asked without it.
+                        Err(error) => {
+                            tracing::warn!(%error, "how many messages need a key could not be read");
+                        }
+                    }
+                });
+            }
             KeysCommand::Remove { key, with_drafts } => {
                 let (drafts, holders) = (self.drafts.clone(), Arc::clone(&self.holders));
                 self.start((task, KeysWork::Remove(key)), async move {
@@ -508,6 +523,17 @@ impl<V: Vault, W: Workshop, H: Holders> Hub<V, W, H> {
             news.tell();
         });
     }
+}
+
+/// How many messages were opened with a key: by the name that opening one notes (`OpenedNote::key`).
+async fn count<V: Vault, W: Workshop>(
+    keys: &Keys<V, W>,
+    holders: &impl Holders,
+    key: OwnKeyId,
+) -> Result<u32, StoreError> {
+    let name = keys.store.own_key_ref(key).await?;
+    let name = name.name().as_bytes().to_vec();
+    holders.count_opened_with(name).await
 }
 
 /// Removes a key, and with it the words of the messages it opened: those can't be opened any more. When they can't be forgotten the key stays.
@@ -822,7 +848,10 @@ pub(super) async fn without_keys(
                 })));
                 continue;
             }
-            KeysCommand::Close | KeysCommand::AskReminder | KeysCommand::ClosePeople => continue,
+            KeysCommand::Close
+            | KeysCommand::AskReminder
+            | KeysCommand::ClosePeople
+            | KeysCommand::CountMessages { .. } => continue,
             KeysCommand::Make { account, .. } => KeysWork::Make(account),
             KeysCommand::BringIn { .. } => KeysWork::BringIn,
             KeysCommand::BackUp { key, .. } => KeysWork::BackUp(key),

@@ -1623,6 +1623,51 @@ async fn the_directory_is_asked_only_when_the_user_presses_for_it() {
     bench.stop().await;
 }
 
+/// Two who ask at the same time both hear; the same one is sure to hear of what it asked last.
+#[tokio::test]
+async fn searches_of_a_directory_go_on_beside_each_other() {
+    let place = google().await;
+    let Where::Google(fake) = &place else {
+        unreachable!();
+    };
+    let mut bench = Bench::new(vec![place.clone()]).await;
+    let account = bench.account(0);
+    bench.show(Listing::Everybody);
+    bench.pane(|pane| !pane.accounts[0].is_loading).await;
+    let both = format!("{CONTACTS} {DIRECTORY}");
+    let permitted = bench
+        .store
+        .set_permissions(account, Permissions::new(&both));
+    permitted.await.unwrap();
+    bench.inputs.send(Input::Looked).unwrap();
+    bench.settle().await;
+    fake.fail(
+        "searchDirectoryPeople",
+        100,
+        GoogleFault::status(503, "backendError"),
+    );
+    // The first is asked over by the third, of the same asker; the second is somebody else's.
+    let (one, other) = (300 << 32, 301 << 32);
+    for request in [one + 1, other + 1, one + 2] {
+        bench.send(ContactsCommand::AskDirectory {
+            request,
+            account,
+            words: "lena".to_owned(),
+        });
+    }
+    // What was asked over may just have been answered; it is the others that may not be missing.
+    let mut missing = vec![one + 2, other + 1];
+    while !missing.is_empty() {
+        let request = bench.until(|event| match event {
+            ContactsEvent::Directory { request, .. } => Some(request),
+            _ => None,
+        });
+        let request = request.await;
+        missing.retain(|one| *one != request);
+    }
+    bench.stop().await;
+}
+
 #[tokio::test]
 async fn googles_directory_and_one_that_does_not_answer() {
     let place = google().await;

@@ -388,6 +388,20 @@ ListModel {
                 })
             }])
             break
+        case "untrusted":
+            show("Minutes", [{
+                sender: "Mateo Ortiz", address: "mateo.ortiz@example.com", initials: "MO", picturesFrom: "Mateo",
+                bodyText: "The minutes are final.",
+                protection: guarded({
+                    marks: [mark("key", "Signed, certificate not checked", "", "")],
+                    title: "Signed, certificate not checked",
+                    lines: [line("info", "Nobody known vouches for this certificate.", "",
+                                 [{ action: "trust-company", text: "Trust your company's certificate…", tip: "" }])],
+                    foot: "Certificate from Example Ltd, until 4 March 2028 · S/MIME",
+                    links: [act("show-key", "Mateo's certificate")]
+                })
+            }])
+            break
         case "somebody-else":
             show("Invoice 2041", [{
                 sender: "Priya Raman", address: "priya.raman@example.com", initials: "PR", picturesFrom: "Priya",

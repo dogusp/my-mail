@@ -7,11 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use my_mail_compose::{
-    AnswerKind, FailureReason, Field, Recipient, RecipientEntry, RecipientList, SignatureId,
+    AnswerKind, FailureReason, Field, Recipient, RecipientEntry, RecipientGroup, RecipientList,
+    SignatureId,
 };
 use my_mail_confine::Secret;
 use my_mail_model::{
-    AccountId, DraftId, EmailAddress, Mailbox, MessageId, SafeFileName, Timestamp,
+    AccountId, ContactGroupId, DraftId, EmailAddress, Mailbox, MessageId, SafeFileName, Timestamp,
 };
 use my_mail_pictures::Picture;
 
@@ -19,6 +20,7 @@ use my_mail_store::{HiddenPeople, InvitationAnswer};
 use secrecy::ExposeSecret as _;
 
 use crate::accounts::TypedPassword;
+use crate::contacts::SuggestedDirectory;
 use crate::keys::{KeyOver, OwnKeyId};
 use crate::reading::Problem;
 
@@ -217,6 +219,27 @@ pub enum WritingCommand {
         /// Its place.
         index: usize,
     },
+    /// Adds a group that was suggested, as one entry.
+    AddGroup {
+        /// The mail.
+        compose: ComposeId,
+        /// The field.
+        field: Field,
+        /// The group, as it was suggested.
+        group: RecipientGroup,
+    },
+    /// "Leave somebody out…" of a group in a field: these don't get the mail, and everybody else of the group does. Leaving out everybody
+    /// changes nothing.
+    LeaveOut {
+        /// The mail.
+        compose: ComposeId,
+        /// The field.
+        field: Field,
+        /// The group.
+        group: ContactGroupId,
+        /// Who.
+        left_out: Vec<EmailAddress>,
+    },
     /// "Reply only to Priya": the recipients of a plain reply.
     ReplyToSenderOnly {
         /// The mail.
@@ -314,7 +337,7 @@ pub enum WritingCommand {
         /// Close it whatever is lost: the answer to [`WritingEvent::CannotKeep`].
         lose: bool,
     },
-    /// Whom to write to: people whose name or address matches. Answered with
+    /// Whom to write to: contacts, groups, and people of the user's mail. Answered with
     /// [`WritingEvent::Suggestions`].
     Suggest {
         /// The mail.
@@ -487,6 +510,8 @@ impl WritingCommand {
             Self::TryProtectionAgain { .. } => "TryProtectionAgain",
             Self::AddRecipients { .. } => "AddRecipients",
             Self::RemoveRecipient { .. } => "RemoveRecipient",
+            Self::AddGroup { .. } => "AddGroup",
+            Self::LeaveOut { .. } => "LeaveOut",
             Self::ReplyToSenderOnly { .. } => "ReplyToSenderOnly",
             Self::AttachFiles { .. } => "AttachFiles",
             Self::AttachPicture { .. } => "AttachPicture",
@@ -656,15 +681,15 @@ pub enum WritingEvent {
         field: Field,
         /// What was typed.
         text: String,
-        /// The people.
-        people: Vec<Suggestion>,
+        /// Whom it may mean.
+        whom: Whom,
     },
     /// Answers [`WritingCommand::FindPeople`]: at most six, the best first.
     PeopleFound {
         /// The number it was asked with.
         request: u64,
-        /// The people.
-        people: Vec<Suggestion>,
+        /// Whom it may mean.
+        whom: Whom,
     },
     /// What waits to go out, those that need the user first; whenever it changed.
     Outbox(Vec<OutboxMessage>),
@@ -978,6 +1003,8 @@ pub struct DraftState {
     pub save: SaveState,
     /// An answer to everybody that goes to so many people that it is said: how many.
     pub audience: Option<usize>,
+    /// The server of its account is known not to take letters outside ASCII before the `@`.
+    pub is_ascii_only: bool,
     /// Whether it is signed and encrypted, and what there is to say of that.
     pub protection: WritingProtection,
 }
@@ -1037,6 +1064,8 @@ pub struct WritingProtection {
     pub can: bool,
     /// How it is to go out.
     pub wanted: MailProtection,
+    /// Whether it is signed though nobody chose that for it: "Sign every message" is on, and the account can.
+    pub signs: bool,
     /// What is said under the tools.
     pub bar: ProtectionBar,
     /// Each address it goes to, and whether whoever has it can read it encrypted. Empty while that isn't known, or it isn't encrypted.
@@ -1045,6 +1074,18 @@ pub struct WritingProtection {
     pub always: bool,
     /// What stands above the quote of an encrypted message.
     pub quote: QuoteNotice,
+}
+
+impl WritingProtection {
+    /// How it goes after "Send without encryption" or "Send without signing". Whoever signs every message still does without the first.
+    #[must_use]
+    pub fn without(&self) -> MailProtection {
+        if self.signs && self.wanted == MailProtection::Encrypted {
+            MailProtection::Signed
+        } else {
+            MailProtection::None
+        }
+    }
 }
 
 /// What is said of the quote in an answer to an encrypted message.
@@ -1069,6 +1110,7 @@ impl fmt::Debug for WritingProtection {
         f.debug_struct("WritingProtection")
             .field("can", &self.can)
             .field("wanted", &self.wanted)
+            .field("signs", &self.signs)
             .field("people", &self.people.len())
             .finish_non_exhaustive()
     }
@@ -1108,6 +1150,8 @@ pub enum ProtectionBar {
     OwnKey(OwnKeyTrouble),
     /// Encryption doesn't work on this computer. Send stops.
     NotHere,
+    /// It is to be signed, and our keys can't be asked now. Its text is kept as any other. Send stops.
+    KeysSilent,
     /// It is larger than what is encrypted. Send stops.
     TooLarge,
     /// The newest changes could not be saved encrypted, and are not saved readable. Send stops.
@@ -1307,6 +1351,9 @@ pub enum SendBlocker {
         /// How many.
         count: usize,
     },
+    /// The account's server is known not to take letters outside ASCII before the `@`, and somebody has one there
+    /// ([`RecipientList::international`], in To, Cc and Bcc in turn).
+    International,
     /// A file is refused or could not be uploaded: take it out or try again.
     File {
         /// The file.
@@ -1360,12 +1407,57 @@ pub enum Closed {
     NoAccount,
 }
 
+/// Whom what was typed may mean.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Whom {
+    /// People and groups, the best first: contacts and groups, then people who are only known from mail.
+    pub candidates: Vec<Candidate>,
+    /// The directories that can be searched for it when the user wants it, in the order of the accounts.
+    pub directories: Vec<SuggestedDirectory>,
+}
+
+impl Whom {
+    /// The people among them, without the groups.
+    pub fn people(&self) -> impl Iterator<Item = &Suggestion> {
+        self.candidates.iter().filter_map(|one| match one {
+            Candidate::Person(person) => Some(person),
+            Candidate::Group(_) => None,
+        })
+    }
+}
+
+/// Somebody, or a group, to write to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Candidate {
+    /// One address.
+    Person(Suggestion),
+    /// A group of contacts.
+    Group(SuggestedGroup),
+}
+
+/// A group to write to.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SuggestedGroup {
+    /// The group with everybody in it whom mail reaches; at least one.
+    pub group: RecipientGroup,
+    /// The account it belongs to.
+    pub account: AccountId,
+    /// What of the name matched: starts and lengths, in bytes.
+    pub name_marks: Vec<(usize, usize)>,
+}
+
+impl fmt::Debug for SuggestedGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.group.fmt(f)
+    }
+}
+
 /// Somebody to write to.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Suggestion {
     /// The recipient.
     pub person: Recipient,
-    /// What of the name matched: byte ranges.
+    /// What of the name matched: starts and lengths, in bytes.
     pub name_marks: Vec<(usize, usize)>,
     /// What of the address matched.
     pub address_marks: Vec<(usize, usize)>,
@@ -1416,6 +1508,7 @@ impl OutboxMessage {
             self.state,
             OutboxState::Unsure
                 | OutboxState::Failed { .. }
+                | OutboxState::PartlySent { .. }
                 | OutboxState::NotSentAgain { .. }
                 | OutboxState::SignIn
                 | OutboxState::AlreadySent
@@ -1480,6 +1573,18 @@ pub enum OutboxState {
         /// With [`FailureReason::FileDamaged`] the damaged ones, as far as they are known. Else those that are not with Microsoft, or that the user did not want to go along any more: what
         /// [`WritingCommand::SendWithoutFiles`] leaves out.
         files: Vec<SafeFileName>,
+    },
+    /// Some have it, and the others don't get it: who is in Bcc of an encrypted mail gets a letter of their own, and a server can refuse one of
+    /// them. Needs the user: [`WritingCommand::SendAgain`] sends to those who didn't get it, and to nobody else.
+    PartlySent {
+        /// Why the others don't get it.
+        reason: FailureReason,
+        /// Who has it.
+        got: Vec<Recipient>,
+        /// Who doesn't; the first is the one the server refused, and the others were not tried after that.
+        missed: Vec<Recipient>,
+        /// Those who don't are all in Bcc.
+        is_bcc: bool,
     },
     /// It was refused when it was sent again, and nobody knows whether an earlier attempt came through. Needs the user:
     /// [`WritingCommand::SendAgain`] tries it once more, unless what was sealed is damaged ([`FailureReason::NotAsAgreed`]), and
@@ -1585,6 +1690,8 @@ pub enum Notice {
         reason: FailureReason,
         /// The same as in [`OutboxState::Failed`].
         files: Vec<SafeFileName>,
+        /// Who didn't get it, while others have it ([`OutboxState::PartlySent`]). Nobody has it when this is empty.
+        missed: Vec<Recipient>,
     },
     /// "my-mail isn't sure “…” was sent."
     Unsure {

@@ -12,4 +12,6 @@ QtObject {
     property var notes: null
     // Whether it is encrypted, and what is said about that (§9.13); null where nothing is.
     property var protection: null
+    // Who is in the chip of a group (§9.7).
+    required property var chipPeople
 }

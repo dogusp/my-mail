@@ -97,7 +97,7 @@ fn looks(
                 .try_split_at(first, &key.id(), writer.moment(), own)
                 .ok()?;
             writer.change_times(&mut after, wish).ok()?;
-            writer.say(after.master_mut()?, wish).ok()?;
+            writer.say_to_all(&mut after, wish, true).ok()?;
             let new = files.iter().find(|file| !is_of(seen, file))?;
             let is_same = is_seen_same(&after, new.file.series.first()?, own)?;
             Some(is_same && is_seen_same(&before, the_same(seen)?, own)?)
@@ -128,18 +128,17 @@ impl Writer<'_> {
         if wish.files.is_some() {
             return None;
         }
-        let event = if let Some(key) = occurrence {
+        if let Some(key) = occurrence {
             let event = series.change(times::instance(key)?, self.own)?;
             if let Some(time) = &wish.time {
                 let (start, end) = times::calendar_times(time).ok()?;
                 event.set_time(&start, &end);
             }
-            event
+            self.say(event, wish).ok()?;
         } else {
             self.change_times(&mut series, wish).ok()?;
-            series.master_mut()?
-        };
-        self.say(event, wish).ok()?;
+            self.say_to_all(&mut series, wish, true).ok()?;
+        }
         Some(series)
     }
 }

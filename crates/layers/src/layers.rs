@@ -4,7 +4,7 @@ use my_mail_mime::{MessageView, Scheme};
 use my_mail_seal::facts::{PgpSignature, SmimeSignature};
 use my_mail_seal::pgp::Fingerprint;
 use my_mail_seal::verdict::{Known, PgpAnswers, Record, Sender, Verdict, pgp};
-use my_mail_trust::{Certified, Headers};
+use my_mail_trust::{Certified, Headers, Judge};
 
 use crate::{Own, Source};
 
@@ -186,6 +186,26 @@ impl Layers {
     pub fn verdict_of(&self, signature: &Signed, records: Records<'_>) -> Option<Verdict> {
         let sender = self.headers().sender()?;
         Some(signature.verdict(records, &sender, self.arrived))
+    }
+
+    /// The same with the certificates judged once more, by who is trusted and what is kept now. Nothing is opened for it.
+    ///
+    /// # Errors
+    /// Any [`Error`](my_mail_seal::Error) of the helper.
+    pub async fn judged_again(&self, judge: &Judge<'_>) -> Result<Self, my_mail_seal::Error> {
+        let mut layers = self.clone();
+        for signature in &mut layers.signatures {
+            if let Signed::Smime { certified, .. } = signature {
+                **certified = judge.again(certified).await?;
+            }
+        }
+        Ok(layers)
+    }
+
+    /// When the message arrived, in seconds since 1970, as it was said when it was opened.
+    #[must_use]
+    pub fn arrived(&self) -> i64 {
+        self.arrived
     }
 
     /// What they lie around.

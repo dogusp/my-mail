@@ -62,6 +62,7 @@ pub use outbox::{
 pub use picture::{EmbeddedPicture, PictureSource, new_content_id};
 pub use quote::Quote;
 pub use recipient::{
-    Added, AddressKey, InvalidRecipient, Recipient, RecipientEntry, RecipientList, RecipientProblem,
+    Added, AddressKey, InvalidRecipient, Recipient, RecipientEntry, RecipientGroup, RecipientList,
+    RecipientProblem,
 };
 pub use thread::{MessageIdHeader, ParseMessageIdError, ThreadHeaders};

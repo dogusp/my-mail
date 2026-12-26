@@ -67,7 +67,8 @@ fn taken_back(withdrawn: Withdrawn) -> (Mark, Notice) {
     let since = withdrawn.when;
     match withdrawn.why {
         WhyWithdrawn::Unchecked => (Mark::PerhapsWithdrawn, Notice::PerhapsWithdrawn),
-        WhyWithdrawn::Unsafe => (
+        // Nobody can say that it isn't so, where its issuer gave no such reason.
+        WhyWithdrawn::Unsafe | WhyWithdrawn::Other => (
             Mark::Doubtful(Doubt::WithdrawnUnsafe(since)),
             Notice::Withdrawn {
                 since,

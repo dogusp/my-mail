@@ -1352,6 +1352,32 @@ fn what_cannot_be_opened_says_why() {
 }
 
 #[test]
+fn the_server_that_did_not_answer_is_the_accounts_own() {
+    for (kind, name) in [
+        (AccountKind::Gmail, "Google"),
+        (AccountKind::MailServer, "the server"),
+    ] {
+        let mut run = Run::new();
+        run.view.set_room(Room::new(false));
+        let result = one_on_the_server(&mut run);
+        let accounts = [&run.work, &run.home].map(|one| AccountSummary {
+            kind,
+            ..one.clone()
+        });
+        run.tell(&Event::Accounts(accounts.to_vec()));
+        run.effects();
+        not_opened(&mut run, &result, ProblemReason::NoAnswer);
+        let effects = run.effects();
+        let notice = effects.iter().find_map(|effect| match effect {
+            Effect::Tell(notice) => Some(notice.text.as_str()),
+            _ => None,
+        });
+        let words = format!("Couldn't get this message: {name} didn't answer.");
+        assert_eq!(notice, Some(words.as_str()));
+    }
+}
+
+#[test]
 fn a_message_that_cannot_be_fetched_says_why_in_its_place() {
     let mut opened = Room::new(false);
     opened.set_results(true);

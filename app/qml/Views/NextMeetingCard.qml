@@ -33,6 +33,8 @@ FocusScope {
         if (reminderButtons.activeFocus || snoozeMenu.visible || [joinNow, snooze, done].some(part => part.activeFocus))
             button.forceActiveFocus(Qt.TabFocusReason)
     }
+    // "Join" goes once the meeting can't be joined any more.
+    KeyboardKeeper { place: card }
     // Another number is another ringing.
     readonly property int ring: reminds ? nextMeeting.ring : 0
     onRingChanged: Qt.callLater(card.sayReminder)

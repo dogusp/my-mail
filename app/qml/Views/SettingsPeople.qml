@@ -23,10 +23,10 @@ SettingsPage {
     backText: "Encryption"
 
     // The button stays as it is, or the keyboard would lose its place; a second press does nothing.
-    titleSide: Spinner {
+    titleSide: WaitingLine {
         objectName: "peopleAdding"
-        visible: page.people.adding
-        running: visible
+        waiting: page.people.adding
+        words: "Reading the file…"
     }
 
     // Back from a person: to his row, to what took its place, or to what can be done without any.
@@ -96,6 +96,8 @@ SettingsPage {
         glyph: "warning"
         inkColor: Theme.warning
         text: page.people.failure
+        onTextChanged: if (text.length > 0) page.Accessible.announce(text)
+        Component.onCompleted: if (text.length > 0) page.Accessible.announce(text)
     }
 
     Button {
@@ -123,6 +125,7 @@ SettingsPage {
         tone: Label.Muted
         wrapMode: Text.Wrap
         text: page.people.emptyText
+        onVisibleChanged: if (visible) page.Accessible.announce(text)
     }
 
     Button {

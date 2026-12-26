@@ -27,13 +27,13 @@ use std::time::Duration;
 
 use my_mail_compose::{
     AttachmentWords, Blocker, Draft, DraftSignature, EmbeddedPicture, Field, Fragment,
-    PictureSource, Quote, Recipient, RecipientList, SavedBody, Sender, SignatureId, Warning, check,
-    large_audience, new_content_id,
+    PictureSource, Quote, Recipient, RecipientGroup, RecipientList, SavedBody, Sender, SignatureId,
+    Warning, check, large_audience, new_content_id,
 };
 use my_mail_graph::{GraphClient, GraphError, MAX_ATTACHMENT_BYTES};
 use my_mail_model::{
-    AccountId, ClaimedAddress, DraftId, EmailAddress, FolderRole, MessageId, SafeFileName,
-    ServerId, Subject, Timestamp,
+    AccountId, ClaimedAddress, ContactGroupId, DraftId, EmailAddress, FolderRole, MessageId,
+    SafeFileName, ServerId, Subject, Timestamp,
 };
 use my_mail_pictures::{MAX_PICTURE_BYTES, Picture};
 use my_mail_provider::{Client, ProviderError};
@@ -57,7 +57,7 @@ use super::open::{self, Extra, Fetched, Found, Fresh, Opening, PictureAt};
 use super::parcels::{GivenBack, GivingBack, Parcel};
 use super::people::People as Known;
 use super::record::{
-    Fields, SignatureMark, importance_number, kind_of, mark, picture_name, picture_source,
+    Fields, SignatureMark, importance_number, kind_of, mark, marked, picture_name, picture_source,
     read_list, sender, written,
 };
 use super::server_draft::{
@@ -70,6 +70,7 @@ use super::view::{
     MailTask, Missing, Notice, OutboxMessage, OutboxTask, PictureFrom, Question, SaveState,
     SendBlocker, ShownSignature, SignatureChange, Start, WritingCommand, WritingEvent,
 };
+use super::whom;
 use super::{Input, OrderState, Parts, WritingConfig};
 use crate::accounts::manager;
 use crate::accounts::tokens::Mailboxes;
@@ -214,6 +215,8 @@ pub(super) struct Window {
     news: Option<(Instant, SendBlocker)>,
     /// Whether what can be asked or refused before sending was.
     is_checked: bool,
+    /// Whether it was looked up, since Send was pressed, who is in its groups now.
+    has_groups_read: bool,
     /// Until when the text that was asked for is waited for.
     text_by: Option<Instant>,
     /// It is being saved past the store, to be closed then.
@@ -265,6 +268,7 @@ impl Window {
             to: written(&self.draft.to),
             cc: written(&self.draft.cc),
             bcc: written(&self.draft.bcc),
+            groups: marked(&self.draft),
             sender_only: self.extra.sender_only.clone(),
             signature: mark(&self.draft.signature),
             importance: importance_number(self.draft.importance),
@@ -447,7 +451,7 @@ pub(super) struct Hub<M> {
     pub(super) clients: Clients<M>,
     mailboxes: watch::Receiver<Mailboxes<M>>,
     pub(super) network: watch::Receiver<Connectivity>,
-    settings: watch::Receiver<Settings>,
+    pub(super) settings: watch::Receiver<Settings>,
     notify: Option<mpsc::UnboundedSender<notify::Input>>,
     mail: mpsc::UnboundedSender<mail::Input>,
     pub(super) reading: Option<mpsc::UnboundedSender<reading::Input>>,
@@ -491,6 +495,8 @@ pub(super) struct Hub<M> {
     all_heard_at: Instant,
     /// The accounts whose outgoing server refused what they sign in with: it is not shown there again.
     pub(super) refused_outlets: BTreeSet<AccountId>,
+    /// The accounts whose outgoing server said that it takes no letters outside ASCII before the `@`.
+    ascii_only: BTreeSet<AccountId>,
     /// The orders that are noted beside the database as ones that count no more.
     pub(super) withheld: Withheld,
     /// The copies made past the store that are a draft too many and could not be thrown away yet.
@@ -528,6 +534,8 @@ impl Queued {
             | WritingCommand::SendReadable { compose }
             | WritingCommand::AddRecipients { compose, .. }
             | WritingCommand::RemoveRecipient { compose, .. }
+            | WritingCommand::AddGroup { compose, .. }
+            | WritingCommand::LeaveOut { compose, .. }
             | WritingCommand::ReplyToSenderOnly { compose }
             | WritingCommand::AttachFiles { compose, .. }
             | WritingCommand::AttachPicture { compose, .. }
@@ -660,6 +668,7 @@ impl<M: Mailbox> Hub<M> {
             stop_at: None,
             all_heard_at: Instant::now(),
             refused_outlets: BTreeSet::new(),
+            ascii_only: BTreeSet::new(),
             withheld: Withheld::default(),
             leftovers: Vec::new(),
             giving_back: GivingBack::default(),
@@ -754,6 +763,7 @@ impl<M: Mailbox> Hub<M> {
         self.restore().await;
         let mut stopped: Vec<oneshot::Sender<()>> = Vec::new();
         let (mut accounts_change, mut network_changes, mut inputs_come) = (true, true, true);
+        let mut settings_change = true;
         let mut key_news = self.key_news.clone();
         let mut keys_say = self.keys_say.take();
         loop {
@@ -798,6 +808,10 @@ impl<M: Mailbox> Hub<M> {
                     if *self.network.borrow_and_update() == Connectivity::Online {
                         self.connected();
                     }
+                }
+                // Whether every mail is signed, and encrypting offered: the next round asks.
+                changed = self.settings.changed(), if settings_change => {
+                    settings_change = changed.is_ok();
                 }
                 changed = async {
                     match &mut key_news {
@@ -1097,12 +1111,29 @@ impl<M: Mailbox> Hub<M> {
                 self.account_left(account).await;
             }
         }
+        for account in self.accounts.iter().map(|own| own.id).collect::<Vec<_>>() {
+            self.read_what_it_takes(account).await;
+        }
         self.people = None;
         if let Err(error) = self.shelf.reload_choices(&self.store).await {
             tracing::error!(%error, "the signatures' choices cannot be read");
         }
         if self.signatures_asked {
             self.tell_signatures();
+        }
+    }
+
+    /// Reads what the outgoing server of `account` said the last time that it takes.
+    pub(super) async fn read_what_it_takes(&mut self, account: AccountId) {
+        match self.store.post_takes(account).await {
+            Ok(Some(takes)) if !takes.international => {
+                self.ascii_only.insert(account);
+            }
+            Ok(_) => {
+                self.ascii_only.remove(&account);
+            }
+            // The server says it again when a mail goes there.
+            Err(error) => tracing::warn!(%error, "what a server takes could not be read"),
         }
     }
 
@@ -1181,6 +1212,7 @@ impl<M: Mailbox> Hub<M> {
 
     // ----- Commands -----
 
+    #[allow(clippy::too_many_lines, reason = "one command after the other")]
     async fn command(&mut self, command: WritingCommand) {
         match command {
             WritingCommand::Open { compose, start } => self.open(compose, start).await,
@@ -1245,6 +1277,17 @@ impl<M: Mailbox> Hub<M> {
                     self.touch(compose);
                 }
             }
+            WritingCommand::AddGroup {
+                compose,
+                field,
+                group,
+            } => self.add_group(compose, field, group),
+            WritingCommand::LeaveOut {
+                compose,
+                field,
+                group,
+                left_out,
+            } => self.leave_out(compose, field, group, &left_out),
             WritingCommand::ReplyToSenderOnly { compose } => self.reply_to_sender_only(compose),
             WritingCommand::Send { compose, anyway } => {
                 self.wants(compose, After::Send { anyway });
@@ -1297,6 +1340,45 @@ impl<M: Mailbox> Hub<M> {
                 self.touch(compose);
             }
         }
+    }
+
+    fn add_group(&mut self, compose: ComposeId, field: Field, group: RecipientGroup) {
+        if let Some(window) = self.windows.get_mut(&compose)
+            && !group.people().is_empty()
+            && window.field(field).push(group)
+        {
+            self.touch(compose);
+        }
+    }
+
+    fn leave_out(
+        &mut self,
+        compose: ComposeId,
+        field: Field,
+        group: ContactGroupId,
+        left_out: &[EmailAddress],
+    ) {
+        if let Some(window) = self.windows.get_mut(&compose)
+            && window.field(field).leave_out(group, left_out)
+        {
+            self.touch(compose);
+        }
+    }
+
+    /// Reads who is in the groups of a mail that is to go: they may have changed while it was written. Whether anything was new.
+    async fn read_groups(&mut self, compose: ComposeId) -> bool {
+        let Some(window) = self.windows.get_mut(&compose) else {
+            return false;
+        };
+        window.has_groups_read = true;
+        let mut is_new = false;
+        for field in [Field::To, Field::Cc, Field::Bcc] {
+            is_new |= whom::renew(&self.store, window.field(field)).await;
+        }
+        if is_new {
+            self.touch(compose);
+        }
+        is_new
     }
 
     /// The commands about files, and what is none of those.
@@ -1836,6 +1918,11 @@ impl<M: Mailbox> Hub<M> {
                 return self.take_back(row.id, compose).await;
             }
         }
+        // Who is in its groups may have changed since it was written.
+        let draft = &mut opening.draft;
+        for list in [&mut draft.to, &mut draft.cc, &mut draft.bcc] {
+            whom::renew(&self.store, list).await;
+        }
         self.opened(compose, opening);
     }
 
@@ -1959,6 +2046,7 @@ impl<M: Mailbox> Hub<M> {
             loose: Vec::new(),
             after: None,
             is_checked: false,
+            has_groups_read: false,
             text_by: None,
             leaving: false,
             went_on: false,
@@ -3514,6 +3602,7 @@ impl<M: Mailbox> Hub<M> {
         }
         window.after = Some(after);
         window.is_checked = false;
+        window.has_groups_read = false;
         window.not_closed = None;
     }
 
@@ -3666,6 +3755,11 @@ impl<M: Mailbox> Hub<M> {
     /// One step of sending: what can be refused or asked is so at once, then the files are waited for, then it
     /// is written down, and when nothing came in between it goes to the outbox.
     async fn send_on(&mut self, compose: ComposeId, anyway: bool) -> Option<Queued> {
+        let window = self.windows.get(&compose)?;
+        if !window.has_groups_read && self.read_groups(compose).await {
+            // Whether it can go to them as it is to go is looked at first.
+            return None;
+        }
         if !self.is_standing_known(compose) {
             // Whether it can go as it is to go is known in a moment.
             return None;
@@ -3769,6 +3863,14 @@ impl<M: Mailbox> Hub<M> {
                 }
                 Blocker::TooManyRecipients { count } => SendBlocker::TooManyRecipients { count },
             });
+        }
+        let draft = &window.draft;
+        if self.ascii_only.contains(&draft.from.account)
+            && [&draft.to, &draft.cc, &draft.bcc]
+                .iter()
+                .any(|list| list.international().is_some())
+        {
+            return Some(SendBlocker::International);
         }
         // A file that is not in the mail is never left out without a word, and nobody in the Bcc of one is named without one.
         let parcel = window.id.and_then(|id| self.parcels.get(&id));
@@ -3989,18 +4091,16 @@ impl<M: Mailbox> Hub<M> {
 
     async fn find_people(&mut self, request: u64, text: &str, there: Vec<EmailAddress>) {
         self.read_people().await;
+        let order: Vec<AccountId> = self.accounts.iter().map(|own| own.id).collect();
         let mut known = RecipientList::default();
         known.extend(
             there
                 .into_iter()
                 .map(|address| Recipient::new("", address).into()),
         );
-        let people = self.people.as_ref();
-        let people = people.map(|(_, people)| people.find(text, &[&known]));
-        self.emit(WritingEvent::PeopleFound {
-            request,
-            people: people.unwrap_or_default(),
-        });
+        let people = self.people.as_ref().map(|(_, people)| people);
+        let whom = whom::look(&self.store, people, &order, text, &[&known]).await;
+        self.emit(WritingEvent::PeopleFound { request, whom });
     }
 
     async fn suggest(&mut self, compose: ComposeId, field: Field, text: String) {
@@ -4009,16 +4109,15 @@ impl<M: Mailbox> Hub<M> {
             return;
         };
         let draft = &window.draft;
-        let people = self.people.as_ref().map(|(_, people)| {
-            let known = [&draft.to, &draft.cc, &draft.bcc];
-            people.find(&text, &known)
-        });
-        let people = people.unwrap_or_default();
+        let there = [&draft.to, &draft.cc, &draft.bcc];
+        let order: Vec<AccountId> = self.accounts.iter().map(|own| own.id).collect();
+        let people = self.people.as_ref().map(|(_, people)| people);
+        let whom = whom::look(&self.store, people, &order, &text, &there).await;
         self.emit(WritingEvent::Suggestions {
             compose,
             field,
             text,
-            people,
+            whom,
         });
     }
 
@@ -4273,6 +4372,7 @@ impl<M: Mailbox> Hub<M> {
             copying,
             save: self.save_state(window, parcel, (uploading, held)),
             audience: large_audience(draft).filter(|_| kind == DraftKind::ReplyAll),
+            is_ascii_only: self.ascii_only.contains(&draft.from.account),
             protection: window.guard.view(
                 &People::of(draft, self.has_secret(compose)),
                 self.is_readable_there(compose),

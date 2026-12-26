@@ -149,9 +149,12 @@ pub(crate) enum Unlocking {
 
 /// Everything `DraftProtection` shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub(crate) struct Face {
     pub(crate) can: bool,
     pub(crate) mode: &'static str,
+    /// It is signed without anybody having chosen that.
+    pub(crate) signs: bool,
     pub(crate) always: bool,
     pub(crate) can_always: bool,
     pub(crate) bar: Said,
@@ -191,7 +194,7 @@ fn fewer<'a>(certificate: &'a [Recipient], key: &'a [Recipient]) -> &'a [Recipie
 }
 
 /// First names, where they tell these people apart.
-fn first_names(who: &[Recipient]) -> Vec<String> {
+pub(crate) fn first_names(who: &[Recipient]) -> Vec<String> {
     let first: Vec<String> = who
         .iter()
         .map(|one| clean(first_name(&mailbox(one))))
@@ -278,6 +281,7 @@ fn offer(who: &[Recipient]) -> Said {
 
 const FIND: (Act, &str) = (Act::Find, "Find a key…");
 const READABLE: (Act, &str) = (Act::Readable, "Send without encryption");
+const UNSIGNED: (Act, &str) = (Act::Readable, "Send without signing");
 const SETTINGS: (Act, &str) = (Act::Settings, "Encryption settings…");
 const AGAIN: (Act, &str) = (Act::Again, "Try again");
 
@@ -356,7 +360,7 @@ fn own_key(
     calendar: &Calendar,
 ) -> Said {
     let (to, done, without) = if is_signed_only {
-        ("sign", "signed", (Act::Readable, "Send without signing"))
+        ("sign", "signed", UNSIGNED)
     } else {
         ("encrypt", "encrypted", READABLE)
     };
@@ -422,6 +426,7 @@ fn own_key(
 }
 
 fn bar(shown: &WritingProtection, around: &Around<'_>, calendar: &Calendar) -> Said {
+    let is_signed_only = shown.wanted == MailProtection::Signed;
     match &shown.bar {
         ProtectionBar::Nothing => Said::default(),
         ProtectionBar::Everybody {
@@ -441,11 +446,11 @@ fn bar(shown: &WritingProtection, around: &Around<'_>, calendar: &Calendar) -> S
         ProtectionBar::Missing(who) => missing(who),
         ProtectionBar::AskFirst(who) => ask_first(who),
         ProtectionBar::NoCommonWay { certificate, key } => no_common_way(certificate, key),
-        ProtectionBar::OwnKey(why) => own_key(
-            *why,
-            shown.wanted == MailProtection::Signed,
-            around,
-            calendar,
+        ProtectionBar::OwnKey(why) => own_key(*why, is_signed_only, around, calendar),
+        ProtectionBar::NotHere if is_signed_only => said(
+            "warning",
+            format!("{NOT_HERE}, so this can't be signed."),
+            &[SETTINGS, UNSIGNED],
         ),
         ProtectionBar::NotHere => said(
             "warning",
@@ -460,6 +465,11 @@ fn bar(shown: &WritingProtection, around: &Around<'_>, calendar: &Calendar) -> S
             };
             said("warning", text, &[(Act::Files, "Remove a file"), READABLE])
         }
+        ProtectionBar::KeysSilent => said(
+            "warning",
+            "my-mail can't look at your keys now, so this can't be signed.",
+            &[AGAIN, UNSIGNED],
+        ),
         ProtectionBar::NotSaved => said(
             "warning",
             "Your latest changes aren't saved: my-mail can't encrypt this draft now, and doesn't save it readable. They are only in \
@@ -525,6 +535,7 @@ pub(crate) fn face(
     Face {
         can: shown.can,
         mode: mode(wanted),
+        signs: shown.signs,
         always: shown.always,
         // It belongs to people who can read it.
         can_always: shown.always
@@ -546,6 +557,8 @@ pub(crate) enum Mark {
     None,
     CanRead,
     CanNot,
+    /// The account's server doesn't send to such an address.
+    NoServer,
 }
 
 impl Mark {
@@ -565,20 +578,46 @@ impl Mark {
         }
     }
 
+    /// Of a chip that is several people: that one of them can't read it is what matters, and that all of them can.
+    pub(crate) fn of_all(shown: &WritingProtection, people: &[Recipient]) -> Self {
+        let marks: Vec<Self> = people
+            .iter()
+            .map(|who| Self::of(shown, Some(who)))
+            .collect();
+        if marks.contains(&Self::CanNot) {
+            Self::CanNot
+        } else if marks.is_empty() || marks.contains(&Self::None) {
+            Self::None
+        } else {
+            Self::CanRead
+        }
+    }
+
     pub(crate) const fn icon(self) -> &'static str {
         match self {
             Self::None => "",
             Self::CanRead => "lock",
-            Self::CanNot => "warning",
+            Self::CanNot | Self::NoServer => "warning",
         }
     }
 
     /// What is said after the name.
+    pub(crate) const fn spoken_of_all(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::CanRead => ", everybody can read this encrypted",
+            Self::CanNot => ", somebody has no key and can't read this encrypted",
+            Self::NoServer => ", your mail server can't send to somebody in it",
+        }
+    }
+
+    /// The same of one person.
     pub(crate) const fn spoken(self) -> &'static str {
         match self {
             Self::None => "",
             Self::CanRead => ", can read this encrypted",
             Self::CanNot => ", no key, can't read this encrypted",
+            Self::NoServer => ", your mail server can't send to this address",
         }
     }
 }

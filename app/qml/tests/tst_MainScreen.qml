@@ -198,6 +198,7 @@ TestCase {
             cc: Core.Recipients { field: "cc" }
             bcc: Core.Recipients { field: "bcc" }
             suggestions: Core.Suggestions {}
+            chipPeople: Core.ChipPeople {}
             files: Core.DraftFiles {}
         }
     }
@@ -1651,6 +1652,26 @@ TestCase {
         host.commands.requested("add-account")
         compare(signIn.count, 2)
         compare(signIn.signalArguments[1][0], true)
+    }
+
+    // "Clear flag" goes with its line: another Space reads on and doesn't set the flag again.
+    function test_a_line_that_goes_leaves_the_keyboard_to_the_message() {
+        const host = make()
+        host.reading.fill("plain")
+        const notes = { labels: false, junk: false, flag: "Flagged · due Friday 18 December", snooze: "", categories: [] }
+        host.actions.notes = notes
+        waitForRendering(host)
+        const clear = findChild(find(host, "flagNote"), "noteEnd")
+        clear.forceActiveFocus(Qt.TabFocusReason)
+        host.commands.calls = []
+        keyClick(Qt.Key_Space)
+        tryVerify(() => host.commands.calls.length === 1)
+        host.actions.notes = Object.assign({}, notes, { flag: "" })
+        tryVerify(() => !clear.activeFocus)
+        const now = host.Window.activeFocusItem
+        verify(now && now.visible)
+        keyClick(Qt.Key_Space)
+        compare(host.commands.calls, ["toggle-flag"])
     }
 
     function test_what_was_done_with_the_message_is_over_it() {

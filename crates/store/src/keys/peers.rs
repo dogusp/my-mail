@@ -66,6 +66,8 @@ pub enum KeySource {
     File,
     /// It is our own.
     Own,
+    /// From whoever issued the certificate: only of a withdrawal, which the user had looked up.
+    Authority,
     /// It can't be said any more: only of a withdrawal that is in doubt, as its record is damaged.
     Unknown,
 }
@@ -81,7 +83,8 @@ impl KeySource {
             Self::PublicList => 3,
             Self::Domain => 4,
             Self::File => 5,
-            Self::Own => 6,
+            Self::Authority => 6,
+            Self::Own => 7,
         }
     }
 
@@ -102,6 +105,7 @@ words!(KeySource {
     MailOfAnother = "mail_of_another",
     File = "file",
     Own = "own",
+    Authority = "authority",
     Unknown = "unknown",
 });
 
@@ -125,14 +129,18 @@ words!(KeyWord {
 /// Why a key was taken back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WhyWithdrawn {
-    /// Somebody else may have it, or nobody said why. No signature of it counts.
+    /// Somebody else may have it, or it is a key of OpenPGP and nobody said why. No signature of it counts, in whatever certificate.
     Unsafe,
+    /// Of a certificate alone: whoever issued it gave another reason, or none. No signature counts, but it says nothing of another
+    /// certificate with the same key, such as the one it was renewed with.
+    Other,
     /// It was replaced, or is no longer used. What was signed before still counts.
     Retired,
 }
 
 words!(WhyWithdrawn {
     Unsafe = "unsafe",
+    Other = "other",
     Retired = "retired",
 });
 
@@ -344,9 +352,11 @@ pub(super) fn withdraw(db: Db<'_>, new: &KeyWithdrawal) -> Result<bool, StoreErr
         Some(Err((doubt, why))) => {
             doubt.write(db)?;
             // The schema keeps a reason from being replaced by a better one, also where the rest of it is damaged.
-            if why.as_deref() == Some(WhyWithdrawn::Unsafe.word())
-                && new.why != WhyWithdrawn::Unsafe
-            {
+            let reasons = [WhyWithdrawn::Unsafe, WhyWithdrawn::Other];
+            let known = reasons
+                .into_iter()
+                .find(|one| why.as_deref() == Some(one.word()));
+            if known.is_some_and(|known| known < new.why) {
                 return Ok(true);
             }
             None
@@ -395,8 +405,9 @@ fn withdrawals(db: Db<'_>, key: &KeyRef) -> Result<Vec<Option<KeyWithdrawal>>, S
     )
 }
 
-/// Whether this key was taken back. A certificate that is only no longer used says nothing of another with the same key. But a
-/// key that somebody else may have is lost in every certificate; the withdrawal then names the one it was said of.
+/// Whether this key was taken back. A certificate that is only no longer used, or was taken back for whatever its issuer didn't say,
+/// says nothing of another with the same key. But a key that somebody else may have is lost in every certificate; the withdrawal then
+/// names the one it was said of.
 pub(super) fn withdrawal(db: Db<'_>, key: &KeyRef) -> Result<Option<KeyWithdrawal>, StoreError> {
     let all = withdrawals(db, key)?;
     let is_any_damaged = all.iter().any(Option::is_none);
@@ -1003,12 +1014,35 @@ impl KeyStore {
         .await
     }
 
-    /// Whether a key was taken back. A key that is unsafe is so in every certificate: then this may name another one.
+    /// Whether a key was taken back. A key that is [unsafe](WhyWithdrawn::Unsafe) is so in every certificate: then this may name another
+    /// one.
     ///
     /// # Errors
     ///
     /// The read errors of [`KeyStore::own_keys`].
     pub async fn key_withdrawal(&self, key: KeyRef) -> Result<Option<KeyWithdrawal>, StoreError> {
         self.step(move |db| withdrawal(db, &key)).await
+    }
+
+    /// Every certificate that was taken back, with why, in an order that stays: what was found out about others with the help of these
+    /// has to be found out again when it is another list. Those of which nobody can say which they are aren't in it.
+    ///
+    /// # Errors
+    ///
+    /// The read errors of [`KeyStore::own_keys`].
+    pub async fn withdrawn_certificates(&self) -> Result<Vec<(KeyRef, WhyWithdrawn)>, StoreError> {
+        self.step(|db| {
+            let read = db.all(
+                "SELECT kind, name, certificate, why FROM withdrawn_keys WHERE kind = ?1 ORDER BY name, certificate",
+                params![KeyKind::Smime],
+                // One whose reason can't be read may have the worst.
+                |row| {
+                    let why = row.get(3).unwrap_or(WhyWithdrawn::Unsafe);
+                    Ok(KeyRef::read(row, 0).ok().map(|key| (key, why)))
+                },
+            )?;
+            Ok(read.into_iter().flatten().collect())
+        })
+        .await
     }
 }

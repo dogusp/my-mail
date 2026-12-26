@@ -154,6 +154,27 @@ fn the_page_says_what_there_is() {
     });
     let face = shown.view.face();
     assert_eq!((face.state, face.notice_kind), ("rules", "failed"));
+    // Whoever has the account is named.
+    change(&mut shown, |page| {
+        page.state = RulesState::Unavailable(Problem {
+            reason: ProblemReason::NoAnswer,
+            details: String::new(),
+        });
+    });
+    for (kind, name) in [
+        (AccountKind::WorkOrSchool, "Microsoft"),
+        (AccountKind::GoogleWorkspace, "Google"),
+        (AccountKind::MailServer, "The server"),
+    ] {
+        let account = AccountSummary {
+            kind,
+            ..shown.work.clone()
+        };
+        shown.view.apply(&Event::Accounts(vec![account]));
+        let notice = shown.view.face().notice;
+        let words = format!(". {name} didn't answer as expected. Trying again usually helps.");
+        assert!(notice.ends_with(&words), "{notice}");
+    }
     change(&mut shown, |page| {
         page.state = RulesState::Ready;
         page.is_offline = true;

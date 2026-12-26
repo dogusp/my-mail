@@ -45,14 +45,29 @@ Rectangle {
     color: Theme.selectionInactive
 
     // Said when it comes, without taking the focus, once its words are this one's: they may follow a
-    // moment after it shows.
-    onVisibleChanged: if (visible) Qt.callLater(say)
+    // moment after it shows. While it stands it is said again only with other words.
+    onVisibleChanged: {
+        if (visible)
+            Qt.callLater(bar.sayNew)
+        else
+            said = ""
+    }
+    onMessageChanged: Qt.callLater(bar.sayNew)
 
     signal announced(string text)
 
+    property string said
+
+    function sayNew() {
+        // It can come when the bar is going with its window: then it is not seen any more.
+        if (visible && message !== said)
+            say()
+    }
+    // Also with the same words: Send was pressed again.
     function say() {
-        if (!visible)
+        if (!visible || message.length === 0)
             return
+        said = message
         Accessible.announce(message)
         announced(message)
     }

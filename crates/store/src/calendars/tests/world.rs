@@ -405,13 +405,19 @@ impl World {
         let [account, far] = store
             .call(move |connection, _| {
                 let accounts = [1, 2].map(|number| add_account(connection, number).id);
-                if kind != Kind::There {
-                    // As an account of another provider would be: my-mail counts.
+                // As an account of another provider would be: my-mail counts.
+                let is_at = match kind {
+                    Kind::There => None,
+                    Kind::Apart => Some("provider = 'google', access = 'gmail', identity = id"),
+                    Kind::Files => {
+                        Some("provider = 'mail_server', access = 'imap', identity = 'imap.example.com/' || id")
+                    },
+                };
+                if let Some(is_at) = is_at {
                     connection
-                        .execute_batch(
-                            "UPDATE accounts SET provider = 'google', identity = id, access = 'gmail', kind = NULL, \
-                             tenant_id = NULL, object_id = NULL",
-                        )
+                        .execute_batch(&format!(
+                            "UPDATE accounts SET {is_at}, kind = NULL, tenant_id = NULL, object_id = NULL"
+                        ))
                         .unwrap();
                 }
                 Ok(accounts)
@@ -1386,6 +1392,14 @@ impl Server {
         match (&call.work, planned) {
             (EventWork::Change { wish, .. }, None) => {
                 if let Some(title) = &wish.title {
+                    if self.kind == Kind::Files {
+                        // In a file one that differs says everything itself, and is written with the series.
+                        for (own, _) in item.own.values_mut().flatten() {
+                            if *own == item.title {
+                                own.clone_from(title);
+                            }
+                        }
+                    }
                     item.title.clone_from(title);
                 }
                 if let Some(time) = &wish.time {
@@ -1424,9 +1438,17 @@ impl Server {
                 let mut later = Item::new(calendar, &title, start, Some((every, times - before)));
                 later.about.clone_from(&item.about);
                 for (planned_then, own) in &item.own {
-                    if own.is_none() && *planned_then >= planned {
-                        later.own.insert(planned_then + start - planned, None);
+                    if *planned_then < planned {
+                        continue;
                     }
+                    // What differs comes along in a file alone.
+                    let own = match own {
+                        None => None,
+                        Some(_) if self.kind != Kind::Files => continue,
+                        Some((own, at)) if *own == item.title => Some((title.clone(), *at)),
+                        Some(own) => Some(own.clone()),
+                    };
+                    later.own.insert(planned_then + start - planned, own);
                 }
                 Self::end(&mut item, planned);
                 let new = format!("n{}", key.id());

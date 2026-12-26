@@ -166,6 +166,8 @@ TestCase {
         compare(host.shared.calls, ["setAccount 1"])
     }
 
+    Component { id: fieldSpy; SignalSpy { signalName: "announced" } }
+
     function test_an_address_without_its_end() {
         const host = make("form")
         host.shared.setAddress("paul.novak")
@@ -174,6 +176,12 @@ TestCase {
         compare(field.problem, "The end is missing: it looks like name@example.com.")
         compare(host.dialog.input.Accessible.description, field.problem)
         verify(host.dialog.visible)
+        // The core says it, so the field doesn't.
+        const said = createTemporaryObject(fieldSpy, testCase, { target: field })
+        host.shared.problem = ""
+        host.shared.problem = "The end is missing."
+        wait(20)
+        compare(said.count, 0)
     }
 
     function test_the_steps_after_it() {

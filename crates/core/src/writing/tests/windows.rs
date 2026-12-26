@@ -1150,7 +1150,9 @@ async fn people_of_the_users_mail_are_suggested() {
         });
         bench
             .find(|event| match event {
-                WritingEvent::Suggestions { people, .. } => Some(people.clone()),
+                WritingEvent::Suggestions { whom, .. } => {
+                    Some(whom.people().cloned().collect::<Vec<_>>())
+                }
                 _ => None,
             })
             .await
@@ -1185,8 +1187,8 @@ async fn people_are_found_without_a_mail() {
         });
         bench
             .find(|event| match event {
-                WritingEvent::PeopleFound { request, people } if *request == asked => {
-                    Some(people.clone())
+                WritingEvent::PeopleFound { request, whom } if *request == asked => {
+                    Some(whom.people().cloned().collect::<Vec<_>>())
                 }
                 _ => None,
             })

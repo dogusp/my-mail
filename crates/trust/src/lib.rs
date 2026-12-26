@@ -17,6 +17,7 @@
 //!
 //! **Opening a message asks nobody anything.** [`Judge`] has no way to: the addresses in a certificate are its maker's, and
 //! a request there would tell him that, when and where a message was opened. [`Lookup`] is another thing, for a button.
+//! **What it brings is believed only as far as [`Judge::sift`] lets it through.**
 
 #![allow(clippy::doc_markdown)] // OpenPGP is the name of a thing, not code.
 

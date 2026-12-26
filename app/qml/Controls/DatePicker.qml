@@ -20,6 +20,7 @@ FocusScope {
     required property var dates
 
     signal confirmed()
+    signal announced(string text)
 
     implicitWidth: column.implicitWidth
     implicitHeight: column.implicitHeight
@@ -224,6 +225,13 @@ FocusScope {
         function onDateChanged() {
             if (grid.activeFocus && picker.dates.dateSpoken.length > 0)
                 grid.Accessible.announce(picker.dates.dateSpoken)
+        }
+        // The buttons turn to a month and stay where they are.
+        function onMonthTitleChanged() {
+            if (!previous.activeFocus && !next.activeFocus)
+                return
+            grid.Accessible.announce(picker.dates.monthTitle)
+            picker.announced(picker.dates.monthTitle)
         }
     }
 }

@@ -20,6 +20,8 @@ T.TextField {
     onInvalidChanged: if (!invalid && !activeFocus) text = value
     Component.onCompleted: text = value
     onTextEdited: typed(text)
+    // What is wrong with it is said where it is typed, once for as long as it stays the same.
+    onProblemChanged: if (problem.length > 0 && activeFocus) Accessible.announce(problem)
 
     implicitWidth: Math.max(Theme.timeFieldWidth, widest.advanceWidth + leftPadding + rightPadding)
     implicitHeight: Theme.control

@@ -120,8 +120,8 @@ pub use facts::{Reach, SystemFacts, SystemNetwork, SystemTeller, system_facts};
 pub use import::{
     ImportCommand, ImportDialog, ImportEvent, ImportFolderRow, ImportLabelRow, ImportLeftOut,
     ImportLossKind, ImportLossRow, ImportNotNow, ImportPlace, ImportReason, ImportRefusal,
-    ImportRow, ImportShelfRow, ImportTarget, ImportThings, ImportTick, ImportTrouble, ImportUnsure,
-    ImportWhere, TakesImports, TakesThings,
+    ImportRow, ImportShelfRow, ImportStays, ImportTarget, ImportThings, ImportTick, ImportTrouble,
+    ImportUnsure, ImportWhere, TakesImports, TakesThings,
 };
 pub use licences::{Licence, licences};
 pub use mail::{
@@ -152,8 +152,8 @@ pub use reading::{
 pub use removal::Alone;
 pub use removal::{HELD_WHILE_IT_RUNS, made_in_the_folder};
 pub use replies::{
-    LocalMinute, Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm, RepliesMistake,
-    RepliesMode, RepliesOn, RepliesPage, RepliesState, Zone,
+    LocalMinute, Narrowed, Outside, ReminderOf, RepliesCommand, RepliesEvent, RepliesForm,
+    RepliesMistake, RepliesMode, RepliesOn, RepliesPage, RepliesState, Zone,
 };
 pub use rules::{
     RuleChecked, RuleFound, RuleHome, RuleLike, RuleMistake, RuleRow, RulesCommand, RulesEvent,
@@ -208,8 +208,9 @@ pub use my_mail_store::SentCopies;
 pub use my_mail_store::{
     CalendarAnswer, CalendarTime, ConversationRow, ConversationWindow, ExportId, ExportKind,
     ExportShelfState, ExportState, FavouriteCounts, FileText, HistoryStep, ImportId, ImportKind,
-    ImportResult, ImportState, InvitationAnswer, ListRow, Losses, MAX_WINDOW, PaneRow, RowKey,
-    StoreError, Window, WindowStart, default_data_directory, has_our_database, mark_our_database,
+    ImportResult, ImportState, InvitationAnswer, ListRow, LongWait, Losses, MAX_WINDOW, PaneRow,
+    RowKey, StoreError, Window, WindowStart, default_data_directory, has_our_database,
+    mark_our_database,
 };
 pub use my_mail_store::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, SearchOrder,

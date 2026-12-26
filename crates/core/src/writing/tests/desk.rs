@@ -1054,6 +1054,7 @@ impl<W: World> Desk<W> {
                 self.bench
                     .mailboxes
                     .send_modify(|all| all.retain(|(id, _)| *id != first));
+                self.world.account_left();
                 for open in [&mut self.window, &mut self.aside].into_iter().flatten() {
                     open.may_stay = true;
                 }

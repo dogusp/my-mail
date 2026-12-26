@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use my_mail_import::items::{SaveError, Saving};
-use my_mail_model::{CalendarId, RemoteId, Timestamp};
+use my_mail_model::{AccountId, CalendarId, RemoteId, Timestamp};
 use my_mail_provider::ErrorKind;
 use my_mail_provider::calendar::SaveLoss;
 use my_mail_provider::contacts::ContactLoss;
 use my_mail_store::{
     ExportShelf, ExportShelfState, FileText, ItemCall, MAX_SHELF_LOSSES, SavedShelf, ShelfLoss,
+    WaitingItem,
 };
 
 use super::disk::{self, blocking};
@@ -304,7 +305,6 @@ impl<S: Source> Run<S> {
     async fn contents(&self, wanted: &ExportShelf) -> Result<Option<Contents>, Miss> {
         let (store, account) = (&self.job.store, self.job.export.account);
         let waiting = store.waiting_items().await?;
-        let waiting = waiting.iter().filter(|own| own.account == account);
         let mut losses = Vec::new();
         let mut unsent = |count: usize| {
             if count > 0 {
@@ -321,12 +321,18 @@ impl<S: Source> Run<S> {
             if id.as_str().starts_with("new:") {
                 return Err(Miss::Lost(ExportLoss::NotSent));
             }
-            let is_here = |call: &ItemCall| match call {
-                ItemCall::Event(call) => call.calendar == id,
-                ItemCall::Move(call) => call.from == id || call.to == id,
+            // Two servers can call their calendars the same.
+            let is_it = |of: AccountId, calendar: &RemoteId| of == account && *calendar == id;
+            let is_here = |own: &&WaitingItem| match &own.call {
+                ItemCall::Event(call) => is_it(own.account, &call.calendar),
+                // It can come from another account, where it waits, or go to one.
+                ItemCall::Move(call) => {
+                    is_it(own.account, &call.from)
+                        || is_it(call.account.unwrap_or(own.account), &call.to)
+                }
                 ItemCall::Calendar(_) | ItemCall::Contact(_) => false,
             };
-            unsent(waiting.filter(|own| is_here(&own.call)).count());
+            unsent(waiting.iter().filter(is_here).count());
             vec![Thing::Calendar { id, is_own }]
         } else {
             let places = store.contact_places().await?.into_iter();
@@ -335,11 +341,10 @@ impl<S: Source> Run<S> {
             if places.is_empty() {
                 return Ok(None);
             }
-            unsent(
-                waiting
-                    .filter(|own| matches!(own.call, ItemCall::Contact(_)))
-                    .count(),
-            );
+            let is_here = |own: &&WaitingItem| {
+                own.account == account && matches!(own.call, ItemCall::Contact(_))
+            };
+            unsent(waiting.iter().filter(is_here).count());
             if places.len() > 1 {
                 // Nothing in a card says in which address book it was.
                 losses.push(ShelfLoss {

@@ -105,7 +105,9 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         else {
             return;
         };
-        let found = search::found(*request, &search.text, stored, &self.listed, here);
+        let moves = self.moves();
+        let beside = (&self.listed, &moves[..]);
+        let found = search::found(*request, &search.text, stored, beside, here);
         if self.finding.told.as_ref() != Some(&found) {
             self.emit(CalendarEvent::Found(Box::new(found.clone())));
             self.finding.told = Some(found);

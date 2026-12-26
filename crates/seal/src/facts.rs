@@ -5,6 +5,7 @@
 
 use my_mail_cms_envelope::{Capabilities, Digest};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::pgp::{Fingerprint, KeyName, Subkey};
 
@@ -113,8 +114,12 @@ pub enum KeyKind {
 /// Why a key was taken back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WhyWithdrawn {
-    /// Somebody else may have it, or nobody said why. Then no signature of it counts, however old it says it is.
+    /// Somebody else may have it. Then no signature of it counts, however old it says it is. Of a key of OpenPGP also where nobody said
+    /// why, and of a certificate only where its issuer says so: then its key is lost in every other certificate with it too.
     Unsafe,
+    /// Of a certificate alone: its issuer gave another reason, or none. No signature counts, as with [`Unsafe`](Self::Unsafe), but that
+    /// says nothing of another certificate with the same key.
+    Other,
     /// Its owner named somebody who may take it back too, and something in his name does so, but his own key is not here
     /// to check it: it may be true or made up by anybody. Until it is checked no signature counts, as with
     /// [`Unsafe`](Self::Unsafe).
@@ -166,18 +171,28 @@ pub struct ChainFacts {
     pub validity: Validity,
     /// Whether something in it was taken back.
     pub withdrawal: Withdrawal,
-    /// Where that can be looked up, for each certificate in it. Empty if nobody is trusted: the addresses would be a
-    /// stranger's then, and asking there would tell him that his message was opened.
+    /// Where that can be looked up, for each certificate in it, **the one that was judged first**. Empty if nobody is
+    /// trusted: the addresses would be a stranger's then, and asking there would tell him that his message was opened.
     pub places: Vec<Place>,
 }
 
-/// Where to look up whether one certificate was taken back.
+/// One certificate of a chain, and where to look up whether it was taken back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
+    /// Which it is: the SHA-256 of the certificate.
+    pub certificate: [u8; 32],
+    /// That it was taken back **for good**, by what was given, also if that was only after it was used here. One that is only held
+    /// back, which its issuer can allow again, counts in [`ChainFacts::withdrawal`] alone.
+    pub withdrawn: Option<Withdrawn>,
     /// Where the issuer has a list. Whoever fetches it says nothing about whom he looks for.
     pub lists: Vec<String>,
     /// Where one can ask about this one certificate, and the bytes to send.
     pub ask: Option<(String, Vec<u8>)>,
+    /// When each of the lists that were given was made, in seconds since 1970. `None` for one that says nothing of this
+    /// certificate: it isn't by whoever may say it, or is none at all.
+    pub by_lists: Vec<Option<i64>>,
+    /// The same for the answers that were given.
+    pub by_answers: Vec<Option<i64>>,
 }
 
 /// A signature of OpenPGP. What is still to be found out are the fields of
@@ -269,6 +284,17 @@ impl Checked for ChainFacts {
             let address = url::Url::parse(address).ok();
             address.is_some_and(|one| matches!(one.scheme(), "http" | "https"))
         };
+        // Who says that one was taken back shows who said it, and when: it is written down for good.
+        let is_said = |place: &Place| {
+            place
+                .by_lists
+                .iter()
+                .chain(&place.by_answers)
+                .any(Option::is_some)
+        };
+        if !(self.places.iter()).all(|place| place.withdrawn.is_none() || is_said(place)) {
+            return None;
+        }
         for place in &mut self.places {
             place.lists.retain(|one| is_web(one));
             place.lists.truncate(ADDRESSES);
@@ -279,6 +305,12 @@ impl Checked for ChainFacts {
         }
         (self.places.len() <= CHAIN).then_some(self)
     }
+}
+
+/// What a certificate (DER) is called in [`Place::certificate`].
+#[must_use]
+pub fn name_of_certificate(der: &[u8]) -> [u8; 32] {
+    Sha256::digest(der).into()
 }
 
 /// Whether these can be the certificates of one message.

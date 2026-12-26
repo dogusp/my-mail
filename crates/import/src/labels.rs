@@ -558,7 +558,7 @@ impl Doubts {
                 Some((means, is_certain)) => is_certain && Some(means) == guess,
             })
         };
-        let mut labels = Vec::new();
+        let mut labels: Vec<AskedLabel> = Vec::new();
         for (label, sets) in self.labels {
             let open = sets
                 .into_iter()
@@ -576,6 +576,8 @@ impl Doubts {
                 });
             }
         }
+        // Every message can have a label of its own, so nobody goes through the list for each of them.
+        let asked: HashSet<String> = labels.iter().map(|own| own.label.clone()).collect();
         // One that is deleted mail in some messages and not in others, or only in a language the file is not in:
         // `Papierkorb` where everything else is English.
         for (label, kinds) in self.folders {
@@ -587,8 +589,7 @@ impl Doubts {
             });
             let is_mixed = roles.collect::<HashSet<_>>().len() > 1;
             let is_foreign = main.is_some_and(|main| kinds.keys().all(|(set, _)| set & main == 0));
-            let is_asked = labels.iter().any(|asked: &AskedLabel| asked.label == label);
-            if guess.is_some() && (is_mixed || is_foreign) && !is_asked {
+            if guess.is_some() && (is_mixed || is_foreign) && !asked.contains(&label) {
                 labels.push(AskedLabel {
                     label,
                     count: kinds.values().sum(),
@@ -834,6 +835,22 @@ mod tests {
         let counts = question.labels.iter().map(|asked| asked.count);
         assert_eq!(counts.collect::<Vec<_>>(), [2, 2]);
         assert!(!format!("{question:?}").contains('ä'));
+    }
+
+    /// Each message has a label of its own, and all of them are both asked about and folders.
+    #[test]
+    fn many_labels_are_not_gone_through_for_each_other() {
+        let count = 120_000;
+        let since = std::time::Instant::now();
+        let mut doubts = Doubts::default();
+        for at in 0..count {
+            let labels = [format!("{at:06}")];
+            let answers = Labels::default();
+            doubts.add(&labels, &understand(&labels, &answers), &answers);
+        }
+        let question = doubts.question().unwrap();
+        assert!(question.are_all && question.labels.len() == count);
+        assert!(since.elapsed().as_secs() < 30, "{:?}", since.elapsed());
     }
 
     #[test]

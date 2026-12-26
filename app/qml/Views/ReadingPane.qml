@@ -527,6 +527,17 @@ FocusScope {
             objectName: "readingScrollBar"
         }
 
+        // A button that went ("Clear flag", "Show once") leaves the keyboard to the message, where `Space` reads on. The reply looks
+        // after its own.
+        KeyboardKeeper {
+            place: content
+            nearby: false
+            onLeft: (reason) => {
+                if (!replyPlace.activeFocus)
+                    pane.focusReading(reason)
+            }
+        }
+
         Column {
             id: content
 

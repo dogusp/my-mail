@@ -227,7 +227,7 @@ pub struct ProtectionView {
     pub notice: Option<ProtectionNotice>,
     /// Whether the text stayed closed, so that the notice stands in its place.
     pub is_closed: bool,
-    /// Whom the message names as its sender inside, if that isn't the one outside.
+    /// Whom the message names as its sender inside, if that isn't the one outside, or the one the server shows.
     pub other_sender: Option<String>,
     /// What the panel of the marks says.
     pub details: ProtectionDetails,

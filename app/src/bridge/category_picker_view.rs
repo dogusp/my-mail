@@ -35,6 +35,8 @@ pub(crate) struct Face {
     pub(crate) page: &'static str,
     /// The account has labels (Gmail): the same, with the other word.
     pub(crate) labels: bool,
+    /// They are Outlook's categories, which it shows as well.
+    pub(crate) outlook: bool,
     pub(crate) manage_title: String,
     pub(crate) marked_row: i32,
     pub(crate) marked_text: String,
@@ -339,6 +341,9 @@ impl CategoryPickerView {
                 "categories"
             },
             labels,
+            outlook: self
+                .account
+                .is_some_and(|account| acting.data.has_outlook_categories(account)),
             manage_title: self.account.map_or_else(
                 || "Categories".to_owned(),
                 |account| {
@@ -475,9 +480,10 @@ mod tests {
     fn gmail_has_labels_in_place_of_categories() {
         let (mut acting, mut view) = with_categories();
         assert_eq!(view.delete_question(1), None);
+        assert!(view.face(&acting).outlook);
         become_labels(&mut acting);
         view.open(true, &acting);
-        assert!(view.face(&acting).labels);
+        assert!(view.face(&acting).labels && !view.face(&acting).outlook);
         assert!(view.face(&acting).manage_title.starts_with("Labels in "));
         assert_eq!(view.face(&acting).create_text, "New label…");
         let asked = |row| view.delete_question(row).expect("a label is asked about");

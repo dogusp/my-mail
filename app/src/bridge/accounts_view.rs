@@ -4,6 +4,7 @@
 
 use my_mail_core::{AccountId, AccountSummary, Provider, RemovalFacts, ServerSignIn as SignIn};
 
+use crate::bridge::contacts_text::listed;
 use crate::bridge::mail_data;
 
 /// One row of Settings → Accounts.
@@ -259,6 +260,11 @@ pub(crate) fn removal_question(facts: &RemovalFacts, stops: &str) -> [String; 2]
         1 => lost.push("1 unsent message".to_owned()),
         unsent => lost.push(format!("{unsent} unsent messages")),
     }
+    match facts.event_drafts {
+        0 => {}
+        1 => lost.push("1 draft of an event".to_owned()),
+        drafts => lost.push(format!("{drafts} drafts of events")),
+    }
     match facts.changes {
         0 => {}
         1 => lost.push("1 change that hasn't reached the server".to_owned()),
@@ -267,7 +273,7 @@ pub(crate) fn removal_question(facts: &RemovalFacts, stops: &str) -> [String; 2]
     let mut text = if lost.is_empty() {
         "Your mail stays on the server".to_owned()
     } else {
-        let lost = lost.join(" and ");
+        let lost = listed(&lost);
         format!("{lost} would be lost. Everything else stays on the server")
     };
     match facts.snoozed {
@@ -465,6 +471,7 @@ mod tests {
             account: account.clone(),
             changes,
             unsent,
+            event_drafts: 0,
             snoozed: 0,
         }
     }
@@ -507,6 +514,32 @@ mod tests {
             assert_eq!(
                 removal_question(&facts, ""),
                 ["Remove sam.lee@example.org?".to_owned(), text]
+            );
+        }
+    }
+
+    #[test]
+    fn events_being_written_stand_after_the_unsent_mail() {
+        let sam = account("Sam Lee", "sam.lee@example.org", AccountKind::Personal);
+        for (drafts, unsent, changes, lost) in [
+            (1, 0, 0, "1 draft of an event"),
+            (3, 0, 0, "3 drafts of events"),
+            (1, 1, 0, "1 unsent message and 1 draft of an event"),
+            (
+                1,
+                2,
+                1,
+                "2 unsent messages, 1 draft of an event and 1 change that hasn't reached the server",
+            ),
+        ] {
+            let facts = RemovalFacts {
+                event_drafts: drafts,
+                ..facts(&sam, changes, unsent)
+            };
+            assert!(!facts.loses_nothing());
+            assert_eq!(
+                removal_question(&facts, "")[1],
+                format!("{lost} would be lost. Everything else stays on the server.")
             );
         }
     }

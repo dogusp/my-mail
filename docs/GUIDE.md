@@ -369,7 +369,7 @@ notifications while it is closed. On a Mac it stays in the Dock, as other apps d
 
 - **Conversations:** a message and its answers are one row. Press `Right` to open it, `Left` to close it.
 - **Focused and Other** (Microsoft): what looks important is in Focused. The rest is one press away, in Other. You can turn this off
-  for each account in Settings → Mail.
+  for each account in Settings → Mail. In **All inboxes**, the mail of your other accounts stands under Focused.
 - **Filters** over the list: All, Unread, Flagged, To me, Has files.
 - **Sort and view:** sort by date, sender or subject. Turn conversations and previews on or off. Choose between Comfortable and
   Compact rows.
@@ -441,6 +441,8 @@ What you do shows at once and goes to the server right after. Without a connecti
 - **Archive** takes a message out of the Inbox. You find it in All Mail.
 - **Move to…** a label adds the label and takes the message out of the Inbox. Its other labels stay.
 - Deleting a label keeps its messages in All Mail.
+- The account's page (Settings → Accounts → the account's menu → **Account settings…**) has **Labels in the folder list**: choose there which labels
+  you see at the left.
 - Gmail's tabs (Social, Promotions and so on) are not shown.
 
 ### Snooze
@@ -500,11 +502,13 @@ In the calendar the same box looks for [events](#finding-an-event), and in the c
 
 <!-- screenshot: writing-window -->
 
-**People.** Type a name or an address. my-mail suggests your contacts and groups first, then people from the mail on this computer. In a
-work account the last line searches the company's directory; it is asked only when you choose that line.
+**People.** Type a name or an address. my-mail suggests your contacts and groups first, then people from the mail on this computer. The last line
+searches your company's directory, but only when you choose it: what you type goes nowhere by itself. The first time, the browser asks for the permission.
+
+A group stays one name in the field, and everybody in it gets the mail. Click it, or press `Enter` on it, to see who that is or to leave somebody out.
 
 **Text.** You can use bold, italic, underline, lists, quotes, links, pictures and ten colours. Pasted text keeps its form but loses its
-fonts and colours. `Ctrl+Shift+V` pastes only the words.
+fonts and colours. `Ctrl+Shift+V` pastes only the words. `Ctrl+K` makes a link of the words you have selected.
 
 **Files.** Press **Attach**, or drop files on the window. One file can be at most 150 MB. Your mailbox may allow less.
 
@@ -523,7 +527,10 @@ Your text is not sent anywhere for this.
 window keeps the draft. **Discard draft** throws it away, and has Undo. A draft marked **On this computer**, in Drafts or among search
 results, has not reached the server yet, for example because you are offline. You can open it and delete it like the others.
 
-If the draft was changed on another device too, a bar says so. You choose which one to keep.
+If the draft was changed on another device too, a bar says so. You choose which one to keep. my-mail also tells you when a draft was sent or deleted
+on another device meanwhile.
+
+At Gmail an old copy of a draft can stay in Drafts when the connection breaks just before you press Send. It is never sent. Delete it.
 
 **Signatures** are in Settings → Writing. For each account you choose one for new messages and one for replies and forwards. In a new mail
 you can change it beside your address. Signatures stay on this computer; those you made in Outlook are not taken over.
@@ -558,7 +565,8 @@ need a Microsoft account, or Gmail with your own Google client.
 4. Press **Turn on**.
 
 This page has a button to save, because other people read what you write there. A bar over the message list reminds you while the replies
-are on. You need a connection to change them.
+are on. You need a connection to change them. Gmail can be set to answer only your contacts or your organisation. my-mail says when it is, and
+you change that at Google.
 
 ## Rules
 
@@ -620,7 +628,7 @@ deletes it, or makes it the one for new events. An account's menu has **New cale
 
 An account's main calendar can't be deleted, because invitations arrive there. You can hide it. Deleting another one asks first and says what goes
 with it; it can't be undone. A calendar that somebody shares with you can be taken out of your list; its owner still has it. Calendars you can only
-read have a lock. **Copy to my calendar** takes an event out of them.
+read have a lock.
 
 ### A new event
 
@@ -669,6 +677,8 @@ meetings that were called off can sometimes not be changed from one day on; my-m
 **Cancelling a meeting** with people asks once, because you may want to add a message: **Cancel the meeting** or **Keep it**. `Delete` on somebody
 else's meeting declines it.
 
+**Another time for a meeting?** Beside **Undo** there is **Add a message**: it opens a mail to everybody who is told.
+
 ### To another calendar
 
 Drag the event onto the calendar at the left, or press `Ctrl+Shift+V`. An event that repeats goes as a whole.
@@ -678,6 +688,11 @@ here. With people in it they then get two mails, an invitation and a cancellatio
 along, such as files or the link.
 
 If the connection breaks half-way, the event can be in both calendars for a while on your other devices, but never in none. my-mail goes on by itself.
+If the move can't be made, the event says why, with **Try again** where that can help. After a day my-mail also tells you that a move isn't over.
+
+You can also choose another calendar in the event's form. Save your other changes first: the move happens at once.
+
+**Copy to my calendar** is offered for an event you can only read. The copy is yours alone: its people and files don't come along.
 
 ### Invitations
 
@@ -743,10 +758,10 @@ you. At Google, a calendar that somebody shares with you comes into the list by 
 - **New contact** (`Ctrl+N`) adds somebody. "Keep in" says in which account.
 - **Edit** is `F2`, **Write mail** is `Ctrl+R`. `Delete` asks nothing, and `Ctrl+Z` brings the person back.
 - **Find somebody:** type the first letter in the list, or search with `Ctrl+E`.
-- **Favourites** are the people with a star. They come first when you write.
+- **Favourites** are the people with a star.
 - **Written to, not saved** has people you wrote to who are not in your contacts. my-mail never saves anybody without being asked.
-- **Groups…** puts somebody into groups or takes them out, and makes new ones. You can write to a group all at once. Everybody sees the others'
-  addresses, unless you put the group in Bcc.
+- **Groups…** puts somebody into groups or takes them out, and makes new ones. You can write to a group all at once, from its page. Everybody sees the
+  others' addresses, unless you put the people in Bcc.
 - **Somebody who is in two accounts** is shown as one. **Separate** shows them as two again.
 - **Find duplicates…**, in a person's More menu, looks for the same person twice in one account. **Make them one** joins them.
 
@@ -780,7 +795,8 @@ Settings → Encryption → **Set up…** beside the account.
    company before you make a key.
 2. **Save the backup.** Choose a passphrase of at least 12 characters and write it down on paper. Four or five words that don't belong together
    are good. Press **Save the backup…** and save the file somewhere other than on this computer, such as a USB stick.
-3. Leave **Send it along with my messages** ticked, so that others can write to you encrypted. **Put it on the public list** (keys.openpgp.org) is
+3. Leave **Send it along with my messages** ticked, so that others can write to you encrypted. The key then goes with each message that you sign or
+   encrypt, and with no other. **Put it on the public list** (keys.openpgp.org) is
    off: with it, anybody who knows your address finds your key.
 
 <!-- screenshot: encryption-backup (step 2) -->
@@ -799,7 +815,11 @@ week, and then once a month until there is a backup. To use the key on another c
 has a key. The bar under it says who will be able to read the message.
 
 - my-mail encrypts by itself only in two cases: when you answer an encrypted message, and for people you chose under "Always encrypt to these people".
+- When everybody can read it, the bar offers **Encrypt**. Settings → Encryption → "Offer to encrypt when everybody can read it" switches that off.
+- **Settings → Encryption → "Sign every message"** signs what you write from every account with a key, without encrypting it. A signed draft stays on
+  this computer until it is sent. "Neither" beside Encrypt leaves the signature out of one message, and mails about meetings are never signed.
 - The other side needs a key of the same kind. One message can't be encrypted for a key and a certificate at once: write to them separately.
+- When a key you had compared is replaced by a new one, my-mail asks before it encrypts to it: **Compare the key…** or **Encrypt with it anyway**.
 - When a key is missing, nothing is sent. **Find a key…** looks for it. **Send without encryption** is your own decision each time.
 - **Find a key…** asks nobody until you press **Look**. Then the other side's mail server and keys.openpgp.org learn which address you look for.
 - The draft is saved encrypted too. If you switch Encrypt on later, my-mail removes the readable draft from the server; your provider may still have it
@@ -815,18 +835,27 @@ more.
 | "Encrypted" | Only those it was written for can read it. |
 | "Signed by …" | It comes from this person and wasn't changed. |
 | "Signed, key not checked" | It is signed, but nobody has compared the key yet. Press **Compare the key…**. |
+| "Signed, certificate not checked" | Nobody you trust vouches for the certificate. If your company gives them out, press the mark, then **Trust your company's certificate…**. |
 | "Signed with a new key" | The person used another key before. Ask them, by phone and not by answering, before you trust it. |
 | "Signature doesn't match" | The message was changed after it was signed. A mailing list that adds a footer does that, and so does a forger. |
 | "Signed by somebody else" | The signature is not the sender's. Don't answer, pay or open files before you have asked. |
+| "Signature can't be checked" | my-mail can't say whether it is right. Treat the message like one that isn't signed. |
 
 **Comparing a key.** Call the person and read the groups of letters and digits to each other. If they are the same, press **They match**. Don't ask by
 mail: whoever sent a wrong key would answer that too.
+
+**The keys of others** are in Settings → Encryption → People's keys → **Show**. There you compare a key, remove it, or switch on that you always encrypt
+to this person. **Add from a file…** brings in a key that somebody gave you.
+
+**Your company's certificate.** When your company vouches for its people itself, the same **Add from a file…** takes the company's certificate. my-mail
+then trusts everything the company has issued. Do this only if your company gave you the file, and compare the groups with those it tells you.
 
 Pictures from the internet are never shown in encrypted mail.
 
 ### What it can't do
 
 - **Hide who wrote to whom, when, and how much.** Mail servers need that.
+- **Hide blind copies from your own mail server.** The copy in your Sent folder can name them too.
 - **Always hide the subject.** With a key it is hidden, with a certificate it isn't.
 - **Protect what the others do with it.** They can pass it on.
 - **Help when a key is lost** and there is no backup.
@@ -871,7 +900,8 @@ Press **Choose files…** or **Choose a folder…**.
 You can also drop `.eml` and `.mbox` files on a folder.
 
 **From Outlook.** In classic Outlook: File → Open & Export → Import/Export → Export to a file → Outlook Data File (.pst). Close Outlook before you bring
-the file in. A file that ends in `.ost` is Outlook's working copy and can't be used: export a `.pst` instead.
+the file in. If the file has a password, my-mail asks for it. It doesn't keep it, so after a restart it asks again. A file that ends in `.ost` is
+Outlook's working copy and can't be used: export a `.pst` instead.
 
 1. Choose what comes in. Deleted mail and junk are left out at first. **Compare the numbers with your old program.**
 2. Choose the account. The mail goes into a new folder, such as "Imported from old-mail", events into a new calendar and contacts into a new
@@ -947,7 +977,7 @@ Open them with `Ctrl+,`. Changes apply at once.
 | Appearance | Light or dark, accent colour, density, text size (90 to 150 %), motion, the desktop's title bar (Linux) |
 | Mail | Conversations, previews, when a message is read, what opens next, Focused and Other, allowed senders, how long text and files are kept, free up space, mail links |
 | Rules | [See above](#rules) |
-| Calendar | Working days and hours, first day of the week, second time zone, reminder and calendar for new events |
+| Calendar | Working days and hours, first day of the week, week numbers, second time zone, and for new events their calendar, reminder and online meeting |
 | Writing | Signatures, undo send, spelling |
 | Encryption | [Your keys](#signed-and-encrypted-mail), and those of others |
 | Automatic replies | [See above](#automatic-replies) |
@@ -1237,7 +1267,8 @@ On Windows and macOS:
 | Your sign-ins and passwords | Credential Manager | your login keychain |
 
 The mail on this computer is **not encrypted** by my-mail. Other users of the computer cannot read it, but an administrator can, and so can somebody who
-takes the disk. If that matters to you, encrypt your disk. The text of encrypted messages is not kept readable.
+takes the disk. If that matters to you, encrypt your disk. The text of encrypted messages is not kept readable, unless you switched on
+[finding them by their text](#on-this-computer).
 
 **What a message can do.** Very little. my-mail cleans every message before it shows it. Scripts never run. Nothing is loaded and no file is opened by
 itself.

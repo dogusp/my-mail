@@ -8,6 +8,7 @@
 //!   the server lists, as many servers have no other way to say what changed.
 
 mod asking;
+mod carrying;
 mod cut;
 mod managing;
 pub(super) mod moving;
@@ -25,8 +26,8 @@ use my_mail_dav::{
     Known, Mark, Outcome, Problem, Waiting, name_for,
 };
 use my_mail_ical::{
-    Address, AlarmAction, Calendar, CalendarTime, Component, Differences, Event, Organizer,
-    Property, Series, Status, Trigger,
+    Address, AlarmAction, Attendee, Calendar, CalendarTime, Component, Differences, Event,
+    Organizer, Property, Series, Status, Trigger,
 };
 use my_mail_model::{
     Answer, CalendarAbilities, CalendarHabits, CalendarRecord, CalendarRights, CategoryName,
@@ -215,6 +216,16 @@ const fn telling(asked: Telling) -> my_mail_dav::Telling {
         Telling::Chosen(TellingChoice::ByMail) => Dav::Chosen(Choice::ByMail),
         Telling::Chosen(TellingChoice::Nobody) => Dav::Chosen(Choice::Nobody),
     }
+}
+
+/// The whole file went.
+fn removed(item: &Item<Calendar>, told: Told) -> EventOutcome {
+    let id = remote_id(item.href.as_str());
+    EventOutcome::Done(EventSaved {
+        news: id.map(EventNews::Removed).into_iter().collect(),
+        told,
+        is_as_wished: true,
+    })
 }
 
 fn told(said: my_mail_dav::Told) -> Told {
@@ -578,12 +589,17 @@ impl CalDav {
             return Err(Refusal::Kept.into());
         }
         if let EventWork::Cut { wish, key, .. } = &call.work {
-            let (before, after) = writer.split(&item, seen, wish, key)?;
+            let (before, mut after) = writer.split(&item, seen, wish, key)?;
             let name = name_for::<Calendar>(&key.id());
+            if attempt == Attempt::Again {
+                let later = writer.later_version(&after);
+                let version = self.client.version_to_split(&at, &name, &after, &later);
+                after = version.await?.clone();
+            }
             let split = self
                 .client
                 .split(homes, &at, &item, &before, &after, &name, asked);
-            return Ok(self.after_split(split.await?, &me));
+            return self.after_split(split.await, attempt, &me);
         }
         // What is only the user's own is no news for the people.
         let is_own_part =
@@ -617,12 +633,7 @@ impl CalDav {
                 },
                 Made::Emptied => match self.client.delete(homes, &item, asked).await? {
                     Deleted::Done(said) => {
-                        let id = remote_id(item.href.as_str());
-                        return Ok(EventOutcome::Done(EventSaved {
-                            news: id.map(EventNews::Removed).into_iter().collect(),
-                            told: told(said),
-                            is_as_wished: true,
-                        }));
+                        return Ok(removed(&item, told(said)));
                     }
                     Deleted::ChangedElsewhere(there) => there,
                 },
@@ -915,7 +926,7 @@ impl Writer<'_> {
             return Err(Refusal::NotYours);
         }
         let before = series.clone();
-        let event = if let Some(key) = seen.occurrence {
+        if let Some(key) = seen.occurrence {
             let id = times::instance(key).ok_or(Refusal::Kept)?;
             let Some(event) = series.change(id, self.own) else {
                 return Ok(Made::NoSuch);
@@ -924,12 +935,11 @@ impl Writer<'_> {
                 let (start, end) = times::calendar_times(time)?;
                 event.set_time(&start, &end);
             }
-            event
+            self.say(event, wish)?;
         } else {
             self.change_times(series, wish)?;
-            series.master_mut().ok_or(Refusal::Kept)?
-        };
-        self.say(event, wish)?;
+            self.say_to_all(series, wish, false)?;
+        }
         if *series == before {
             return Ok(Made::Nothing);
         }
@@ -992,7 +1002,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Everything but the times.
+    /// Everything but the times, of one event. For a whole series there is [`say_to_all`](Self::say_to_all).
     fn say(&self, event: &mut Event, wish: &EventWish) -> Result<(), Refusal> {
         if let Some(title) = &wish.title {
             event.set_summary(title.trim());
@@ -1052,7 +1062,6 @@ impl Writer<'_> {
             .filter(|person| person.address.email().is_none() || is_organizer(&person.address))
             .cloned()
             .collect();
-        let mut has_guests = invited.iter().any(|person| !is_organizer(&person.address));
         for who in people {
             let mut person = words::attendee(who);
             if let Some(known) = there
@@ -1062,7 +1071,6 @@ impl Writer<'_> {
                 person = known.clone();
                 words::set_kind(&mut person, who.kind);
             }
-            has_guests |= !is_organizer(&person.address);
             if !invited
                 .iter()
                 .any(|known| known.address.is_same(&person.address))
@@ -1070,6 +1078,16 @@ impl Writer<'_> {
                 invited.push(person);
             }
         }
+        self.seat(event, &invited);
+    }
+
+    /// Writes down who is in a meeting. Without guests there is nobody who holds it either.
+    fn seat(&self, event: &mut Event, people: &[Attendee]) {
+        let organizer = event.organizer();
+        let has_guests = people.iter().any(|person| {
+            let organizer = organizer.as_ref();
+            organizer.is_none_or(|organizer| !organizer.address.is_same(&person.address))
+        });
         if !has_guests {
             event.set_attendees(&[]);
             event.set_organizer(None);
@@ -1080,7 +1098,7 @@ impl Writer<'_> {
         {
             event.set_organizer(Some(&Organizer::new(me.clone(), "")));
         }
-        event.set_attendees(&invited);
+        event.set_attendees(people);
     }
 
     fn answer(

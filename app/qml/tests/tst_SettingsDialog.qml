@@ -1545,6 +1545,34 @@ TestCase {
         return null
     }
 
+    // Its calendar server leaves open who sends the invitations (DESIGN §3.35).
+    function test_who_sends_the_invitations_is_chosen_by_keyboard() {
+        const h = make()
+        openFromKeyboard(h)
+        h.dialog.openAccount("a2", true)
+        compare(h.dialog.subPage, "account")
+        verify(!findChild(h.dialog.page, "choose-invitations"))
+        h.accountPage.undecided()
+        const button = () => findChild(h.dialog.page, "choose-invitations")
+        tryVerify(() => button() !== null && button().visible)
+        compare(button().text, "Ask each time")
+        compare(button().Accessible.name, "Invitations: Ask each time")
+        h.accountPage.calls = []
+        button().forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        const menu = findChild(button(), "rowChoices")
+        tryCompare(menu, "opened", true)
+        tryVerify(() => findChild(menu.contentItem, "menu-0").activeFocus)
+        verify(findChild(menu.contentItem, "menu-0").marked)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryCompare(button(), "open", false)
+        compare(h.accountPage.calls, ["choose invitations 1"])
+        // The page says what the core has by now, and the keyboard is where it was.
+        tryCompare(button(), "text", "By mail from my-mail")
+        tryVerify(() => button().activeFocus)
+    }
+
     // --- Labels in the folder list (DESIGN §3.35) -------------------------------------------------------
 
     function openLabels(): var {

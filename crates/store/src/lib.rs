@@ -89,9 +89,9 @@ mod writing;
 pub use actions::{
     Acted, Answer, CategoryProblem, CategoryResult, CategoryTask, CategoryWork, Chosen,
     ChosenFacts, Deletion, DeletionResult, DeletionWork, FolderProblem, FolderResult, FolderTask,
-    FolderWork, HISTORY, HistoryStep, ListedCategory, MessageWork, MessagesReport, NewParent,
-    RemoteCategory, SeenIn, Send, SenderResult, SenderWork, Sent, StepDone, StepFailure, Stopped,
-    Touched, Undone, Work, can_try_again,
+    FolderWork, HISTORY, HistoryStep, ListedCategory, LongWait, MessageWork, MessagesReport,
+    NewParent, RemoteCategory, SeenIn, Send, SenderResult, SenderWork, Sent, StepDone, StepFailure,
+    Stopped, Touched, Undone, Work, can_try_again,
 };
 pub use agenda::{
     CalendarAnswer, CalendarEntry, CalendarFacts, CalendarPerson, CalendarTime, KeptAgenda,
@@ -103,15 +103,16 @@ pub use bodies::{
     Keeping, KeptBody, MessageToRead, PictureSender,
 };
 pub use calendars::{
-    AskedItem, CALENDAR_GONE, CHANGED_ELSEWHERE, CalendarContents, CalendarDeletion, CalendarLook,
-    CalendarMonth, CalendarPage, CalendarView, CalendarWindow, Counted, EventDraftRow, EventName,
-    EventOfUid, EventSearch, EventSight, EventSigns, EventsAhead, EventsFound, EventsOfUid,
-    Exchanged, FATE_UNKNOWN, FoundBy, FoundEvent, FoundEvents, GONE, ItemCall, ItemEnd, ItemNotice,
-    ItemOutcome, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST, LOSES_SOMETHING, LetGone, MAX_LOOKS,
-    MAX_REMEMBERED, MOST_PARTS, MOST_REMEMBERED, MOST_TRIES, MeetingByMail, MissingMeetings,
-    MonthDay, MonthSpan, NewItemChange, NextEvent, OpenEvent, ReminderMark, SeriesInPart,
-    ShownCalendar, ToCount, ToRead, ToldGuests, UsedPlace, ViewRow, ViewSpan, WHICH_OCCURRENCE,
-    WOULD_COME_BACK, WaitingItem, Waits, WindowId, WindowWish,
+    AskedItem, BOTH_STAY, CALENDAR_GONE, CHANGED_ELSEWHERE, CalendarContents, CalendarDeletion,
+    CalendarLook, CalendarMonth, CalendarPage, CalendarView, CalendarWindow, Counted,
+    EventDraftRow, EventName, EventOfUid, EventSearch, EventSight, EventSigns, EventsAhead,
+    EventsFound, EventsOfUid, Exchanged, FATE_UNKNOWN, FoundBy, FoundEvent, FoundEvents, GONE,
+    ItemCall, ItemEnd, ItemNotice, ItemOutcome, ItemState, ItemToAsk, ItemsAdded, KEPT_LOST,
+    LOSES_SOMETHING, LateTold, LetGone, MAX_LOOKS, MAX_REMEMBERED, MOST_PARTS, MOST_REMEMBERED,
+    MOST_TRIES, MeetingByMail, MissingMeetings, MonthDay, MonthSpan, NewItemChange, NextEvent,
+    OpenEvent, ReminderMark, SeriesInPart, ShownCalendar, ToCount, ToRead, ToldGuests, UsedPlace,
+    ViewRow, ViewSpan, WHICH_OCCURRENCE, WOULD_COME_BACK, WaitingItem, Waits, WindowId, WindowWish,
+    would_come_back,
 };
 pub use contacts::{
     ContactAccount, ContactCounts, ContactOrder, ContactPage, ContactPlace, ContactRow,
@@ -185,7 +186,7 @@ pub use search::{
     FolderOfResults, FoundMessage, FoundPerson, MAX_FOUND, MAX_RECENT, MailQuery, SNIPPET_CHARS,
     SearchOrder, Searched,
 };
-pub use sent_copies::SentCopies;
+pub use sent_copies::{PostTakes, SentCopies};
 pub use space::ToFetch;
 pub use store::{PURGE_CHUNK, Store};
 pub use sync::SyncState;

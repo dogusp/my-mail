@@ -332,6 +332,19 @@ TestCase {
         compare(w.actions.calls.length, 3)
     }
 
+    // "Select all" goes when it was pressed: the box, which says that all are, has the keyboard.
+    function test_select_all_by_keyboard() {
+        const w = open()
+        w.actions.select(12)
+        const bar = createTemporaryObject(selectionBar, w, { y: 100, actions: w.actions })
+        const all = findChild(bar, "selectionAll")
+        all.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => findChild(bar, "selectionBox").activeFocus)
+        verify(!all.visible)
+        compare(w.actions.calls, ["selectAll"], "and only that")
+    }
+
     function test_selection_bar_in_a_narrow_list_data() {
         return [{ tag: "at the usual size", scale: 1, all: true }, { tag: "at the largest", scale: 1.5, all: false }]
     }
@@ -691,6 +704,21 @@ TestCase {
         compare(findChild(flow, "chipRemove").background.width, Theme.controlXs)
         mouseClick(findChild(flow, "chipRemove"), 12, 1)
         compare(flow.removed, ["Travel"])
+    }
+
+    // One that is taken off leaves the keyboard to the one in its place, the last one to the one before.
+    function test_category_chips_by_keyboard() {
+        const w = open()
+        const flow = createTemporaryObject(chips, w, { y: 100, width: 600, categories: [
+            { name: "Travel", colour: "orange" }, { name: "Family", colour: "" }, { name: "Work", colour: "" }] })
+        waitForPolish(flow)
+        const crosses = () => flow.children.filter(child => child.objectName === "categoryChip").map(child => findChild(child, "chipRemove"))
+        crosses()[1].forceActiveFocus(Qt.TabFocusReason)
+        flow.categories = [flow.categories[0], flow.categories[2]]
+        tryVerify(() => crosses().length === 2 && crosses()[1].activeFocus)
+        compare(crosses()[1].text, "Remove Work")
+        flow.categories = [flow.categories[0]]
+        tryVerify(() => crosses().length === 1 && crosses()[0].activeFocus)
     }
 
     // Gmail's are labels: their own word, and a chip that adds one.

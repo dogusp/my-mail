@@ -243,7 +243,7 @@ SettingsPage {
         width: parent.width
         height: (several && !beside ? names.ownHeight : 0)
                 + (page.fixed ? Math.min(replyText.implicitHeight, Theme.scaled(Theme.replyEditorHeight)) + 2 * Theme.borderWidth
-                              : Math.max(least, Math.min(wanted, page.room - y - foot.least - Theme.space6)))
+                              : Math.max(least, Math.min(wanted, page.room - y - narrowed.space - foot.least - Theme.space6)))
         readonly property real wanted: Theme.scaled(outside ? Theme.replyEditorTall : Theme.replyEditorHeight)
                                        + (audience.tight ? Theme.control : 0)
         // Smaller when that keeps the button in sight, but always with room for a few lines.
@@ -387,7 +387,7 @@ SettingsPage {
                     menuLeft: true
                     name: "Who gets it"
                     choices: ["Anyone", "My contacts", "Nobody"]
-                    notes: ["Also newsletters' addresses and strangers", "Only people in your Outlook contacts",
+                    notes: ["Also newsletters' addresses and strangers", "Only people in this account's contacts",
                             "Only your organisation gets a reply"]
                     currentIndex: page.replies.audience
                     onChosen: (index) => {
@@ -526,6 +526,21 @@ SettingsPage {
         ComposeLinkPanel {
             id: linkPanel
         }
+    }
+
+    // Fewer than all get it, by a setting at Google that my-mail leaves as it is.
+    Label {
+        id: narrowed
+
+        readonly property real space: visible ? height + Theme.space6 : 0
+
+        objectName: "replyNarrowed"
+        visible: page.speaking && text.length > 0
+        width: parent.width
+        textStyle: Label.Note
+        tone: Label.Muted
+        wrapMode: Text.Wrap
+        text: page.replies.narrowedText
     }
 
     // --- The foot --------------------------------------------------------------------------------------

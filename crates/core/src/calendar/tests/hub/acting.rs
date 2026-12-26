@@ -7,8 +7,8 @@ use my_mail_store::{ItemCall, ItemsAdded, NewItemChange};
 
 use super::*;
 use crate::calendar::{
-    Act, Agreed, Asks, Cannot, Decision, Nudge, Pull, Question, Shift, Stands, Step, ToldGuests,
-    WaitingChange, WallTime, Which,
+    Act, Agreed, Asks, Cannot, Decision, NotNow, Nudge, Pull, Question, Shift, Stands, Step,
+    ToldGuests, WaitingChange, WallTime, Which,
 };
 
 /// How the hub answered what the user did.
@@ -44,7 +44,9 @@ impl Bench {
                     step,
                     undo_until,
                     tells,
+                    whom,
                 } => {
+                    self.whom = whom;
                     let undoes = undo_until.is_some();
                     (
                         request,
@@ -472,6 +474,12 @@ async fn what_people_hear_of_waits_as_long_as_a_mail() {
     else {
         panic!("{answer:?}")
     };
+    // One can write to them beside it: the room and the user are not among them.
+    let addresses = |bench: &Bench| -> Vec<String> {
+        let all = bench.whom.iter();
+        all.map(|one| one.address.as_str().to_owned()).collect()
+    };
+    assert_eq!(addresses(&bench), ["mara@example.org", "sam@example.org"]);
     assert!(bench.undoes(step).await);
     bench
         .settings
@@ -489,6 +497,38 @@ async fn what_people_hear_of_waits_as_long_as_a_mail() {
         "{answer:?}"
     );
     text_has(&fake, "review.ics", "DTSTART:20261222T123000Z").await;
+    // Of anything but another time there is nothing to write about, and who is invited with it hears of it too.
+    let review = || key(&view, "review");
+    let change = |wish| Act::Change {
+        key: review(),
+        wish: Box::new(wish),
+    };
+    let renamed = change(EventWish {
+        title: Some("Offsite".to_owned()),
+        ..EventWish::default()
+    });
+    bench.does(&renamed, Agreed::default()).await;
+    assert_eq!(addresses(&bench), [] as [&str; 0]);
+    let jonas = Invitee {
+        address: "jonas@example.org".parse::<EmailAddress>().unwrap(),
+        name: "Jonas".to_owned(),
+        kind: AttendeeKind::Required,
+    };
+    let room = Invitee {
+        address: "room@example.org".parse::<EmailAddress>().unwrap(),
+        name: String::new(),
+        kind: AttendeeKind::Resource,
+    };
+    let moved = change(EventWish {
+        time: Some(EventTime::AllDay {
+            first: tuesday(),
+            until: tuesday().plus(1),
+        }),
+        people: Some(vec![jonas, room]),
+        ..EventWish::default()
+    });
+    bench.does(&moved, Agreed::default()).await;
+    assert_eq!(addresses(&bench), ["jonas@example.org"]);
     bench.stop().await;
 }
 
@@ -543,6 +583,77 @@ async fn an_event_goes_to_another_calendar() {
     bench.waits_out();
     holds(&fake, "work", 0).await;
     holds(&fake, "home", 1).await;
+    bench.stop().await;
+}
+
+/// Whoever can only read a calendar writes down for themselves what is in it.
+#[tokio::test]
+async fn an_event_that_can_only_be_read_is_copied() {
+    let fake = dav().await;
+    fake.remove("work", "stand-up.ics");
+    fake.add_collection(Kind::Calendars, "club", "Club");
+    let hike = "DTSTART:20261222T103000Z\r\nDTEND:20261222T110000Z\r\nDESCRIPTION:Bring a coat.\r\n\
+         ORGANIZER:mailto:mara@example.org\r\nATTENDEE:mailto:mara@example.org\r\nATTENDEE:mailto:sam@example.org\r\n\
+         TRANSP:TRANSPARENT\r\nCLASS:PRIVATE\r\nLOCATION:Old mill";
+    fake.put("club", "hike.ics", event("hike", hike));
+    fake.set_privileges("club", &["read"]);
+    let mut bench = Bench::new(vec![at_dav(&fake).await]).await;
+    bench.show(View::Day, Goal::Today);
+    let view = bench.has(&["hike"]).await;
+    let (hike, club) = (key(&view, "hike"), view.rows[0].calendar.unwrap());
+    let calendars = bench.store.calendars().await.unwrap();
+    let work = calendars.iter().find(|one| one.id != club).unwrap().id;
+    bench.looks_at(1, Some(hike.clone()));
+    let details = bench.details(1, |details| details.words.is_some()).await;
+    assert!(details.allowed.copies);
+    let deleted = bench.acts(&delete(hike.clone()), Agreed::default()).await;
+    let read_only = Answer::Cannot(Cannot::NotNow(NotNow::ReadOnly));
+    assert_eq!(deleted, read_only);
+
+    let act = |to| Act::Copy {
+        key: hike.clone(),
+        to,
+    };
+    // It can't go where nothing can be added.
+    assert_eq!(bench.acts(&act(club), Agreed::default()).await, read_only);
+    let copied = bench.acts(&act(work), Agreed::default()).await;
+    let Answer::Done {
+        step,
+        undoes: true,
+        tells: 0,
+    } = copied
+    else {
+        panic!("{copied:?}")
+    };
+    let view = bench.has(&["hike", "hike"]).await;
+    assert!(view.rows.iter().any(|row| row.calendar == Some(work)));
+    assert!(bench.undoes(step).await);
+    bench.has(&["hike"]).await;
+
+    bench.does(&act(work), Agreed::default()).await;
+    bench.waits_out();
+    holds(&fake, "work", 1).await;
+    let text = fake.text("work", &fake.names("work")[0]).unwrap();
+    for word in [
+        "SUMMARY:hike",
+        "Bring a coat.",
+        "Old mill",
+        "TRANSP:TRANSPARENT",
+        "CLASS:PRIVATE",
+        "20261222T",
+    ] {
+        assert!(text.contains(word), "{word}: {text}");
+    }
+    assert!(
+        !text.contains("ATTENDEE") && !text.contains("ORGANIZER"),
+        "{text}"
+    );
+    assert_eq!(fake.names("club").len(), 1);
+
+    // Without a calendar of one's own there is none to copy it to.
+    fake.set_privileges("work", &["read"]);
+    bench.send(CalendarCommand::Refresh);
+    bench.details(1, |details| !details.allowed.copies).await;
     bench.stop().await;
 }
 
@@ -1147,6 +1258,44 @@ async fn what_is_said_once_holds_for_every_server_that_leaves_it_open() {
     assert_eq!(asked.len(), 1);
     let by_mail = Telling::Chosen(TellingChoice::ByMail);
     assert_eq!([call.telling_here(), call.telling], [by_mail, by_mail]);
+    bench.stop().await;
+}
+
+/// What a move comes to depends on whether anybody hears of it, so that is asked first.
+#[tokio::test]
+async fn who_tells_is_asked_before_what_the_move_comes_to() {
+    let (first, second) = (dav().await, FakeDav::start(Manner::default()).await);
+    for fake in [&first, &second] {
+        fake.fail("OPTIONS", "", Fault::status(403), usize::MAX);
+    }
+    let (mut bench, key, to) = between(&first, &second).await;
+    let act = Act::Move { key, to };
+    let asked = bench.acts(&act, Agreed::default()).await;
+    assert!(
+        matches!(asked, Answer::Asks(Question::WhoTells { .. }, _)),
+        "{asked:?}"
+    );
+    for (choice, stays_silent) in [
+        (TellingChoice::Nobody, true),
+        (TellingChoice::ByMail, false),
+    ] {
+        let agreed = Agreed {
+            tells: Some((choice, false)),
+            ..Agreed::default()
+        };
+        match bench.acts(&act, agreed).await {
+            Answer::Asks(
+                Question::Move {
+                    mails, is_silent, ..
+                },
+                _,
+            ) => {
+                assert_eq!(is_silent, stays_silent, "{choice:?}");
+                assert!(mails.two + mails.only_cancelled > 0, "{mails:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
     bench.stop().await;
 }
 

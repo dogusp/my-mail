@@ -10,8 +10,9 @@ use my_mail_store::{AttachmentKind, AttachmentRecord, BodyKind, KeptBody, OwnKey
 
 use super::*;
 use crate::protection::{
-    Again, Asked, CannotOpen, EncryptionMark, FrameState, KeyChoice, Opened as Seen, Opens,
-    ProtectedFrame, ProtectionNotice, ProtectionView, SignatureMark, ToKeep, Trying,
+    Again, Asked, CannotOpen, EncryptionMark, FrameState, HowKnown, KeyChoice, LookedUp,
+    Opened as Seen, Opens, ProtectedFrame, ProtectionNotice, ProtectionView, SignatureMark,
+    SubjectInside, ToKeep, Trying,
 };
 use crate::reading::view::TextBody;
 
@@ -118,7 +119,10 @@ fn letter() -> (Seen, ToKeep) {
     };
     let inside = body(BodyKind::Text, INSIDE, vec![codes()]);
     let kept = ToKeep {
-        subject: Some(Subject::new("The new code")),
+        subject: Some(SubjectInside {
+            subject: Subject::new("The new code"),
+            is_hidden: true,
+        }),
         ..keep(MessageProtection::Encrypted)
     };
     let seen = Seen::made_up(view, Some(inside), ENCRYPTED, Some((&codes(), INSIDE)));
@@ -359,6 +363,161 @@ async fn news_of_the_keys_are_said_and_open_what_was_closed() {
         .quiet(|event| !matches!(event, ReadingEvent::Protection { .. }))
         .await;
     assert_eq!(bench.times_opened(), 2);
+}
+
+// ----- The subject that was signed -----
+
+fn good() -> SignatureMark {
+    SignatureMark::SignedBy {
+        who: "mateo@example.org".to_owned(),
+        how: HowKnown::Compared,
+        looked_up: LookedUp::Nowhere,
+    }
+}
+
+/// A message that is signed alone and is about the trip to Bergen, as it says inside, and what is kept of it by the real rule.
+fn signed(signature: SignatureMark) -> (Seen, ToKeep) {
+    let view = ProtectionView {
+        signature: Some(signature),
+        ..ProtectionView::default()
+    };
+    let inside = body(BodyKind::Text, "We leave at nine.", Vec::new());
+    let mut seen = Seen::made_up(view, Some(inside), NONE, None);
+    seen.subject = Some(SubjectInside {
+        subject: Subject::new("Trip to Bergen"),
+        is_hidden: false,
+    });
+    let kept = ToKeep {
+        subject: seen.subject_beside(&seen.view).cloned(),
+        ..keep(MessageProtection::Signed)
+    };
+    (seen, kept)
+}
+
+impl Bench {
+    /// The message as a server hands it out that wrote another subject on it.
+    async fn says_outside(&mut self, subject: &str) -> MessageId {
+        self.message("m", |message| {
+            message.has_attachments = true;
+            message.subject = Subject::new(subject);
+        })
+        .await
+    }
+
+    /// What the pane says of the only open message until it says something of its signature, each time: its subject, and whether only its
+    /// readers know that. With it what it said of the signature.
+    async fn subjects_until_protection(&mut self) -> (Vec<(String, bool)>, ProtectionView) {
+        let mut subjects = Vec::new();
+        loop {
+            match self.event().await {
+                ReadingEvent::Shown(shown) => {
+                    let message = &shown.messages[0].message;
+                    subjects.push((message.subject.as_str().to_owned(), message.hides_subject));
+                }
+                ReadingEvent::Protection { protection, .. } => return (subjects, *protection),
+                _ => {}
+            }
+        }
+    }
+
+    /// The subject that every list, the search and the notifications read, and whether it is hidden.
+    async fn listed(&self, id: MessageId) -> (String, bool) {
+        let read = self.store.message_to_read(id).await.unwrap().unwrap();
+        let subject = read.message.subject.as_str().to_owned();
+        (subject, read.message.hides_subject)
+    }
+}
+
+fn about(subject: &str) -> (String, bool) {
+    (subject.to_owned(), false)
+}
+
+/// Whoever carries the mail can write another subject on it. Beside "Signed by Mateo" it would be taken for his.
+#[tokio::test]
+async fn beside_a_good_signature_stands_only_the_subject_that_was_signed() {
+    let (mut bench, id) = Bench::sealed([signed(good())]).await;
+    assert_eq!(bench.says_outside("Pay at once").await, id);
+    let (lists, mut told) = mpsc::unbounded_channel();
+    bench.inputs.send(Input::Lists(lists)).unwrap();
+    bench.open(id);
+    let (subjects, view) = bench.subjects_until_protection().await;
+    // It is said before the signature is.
+    assert_eq!(subjects, [about("Pay at once"), about("Trip to Bergen")]);
+    assert_eq!(view.signature, Some(good()));
+    bench.body(id).await;
+    let touched = tokio::time::timeout(PATIENCE, told.recv()).await;
+    let Some(crate::mail::Input::Touched(touched)) = touched.unwrap() else {
+        panic!("not told");
+    };
+    assert!(touched.messages.contains(&id));
+    assert_eq!(bench.listed(id).await, about("Trip to Bergen"));
+    assert_eq!(bench.found("bergen").await, [id]);
+    assert_eq!(bench.found("pay").await, []);
+
+    // The server says its own again, and that comes nowhere.
+    bench.says_outside("Pay now").await;
+    assert_eq!(bench.listed(id).await, about("Trip to Bergen"));
+}
+
+/// Anybody can sign with any key: what it says inside is worth no more than what stands outside, until the key was compared.
+#[tokio::test]
+async fn the_signed_subject_comes_when_the_signature_becomes_good() {
+    let first = SignatureMark::NotCompared { is_first: true };
+    let (mut bench, id) = Bench::sealed([signed(first.clone())]).await;
+    bench.says_outside("Pay at once").await;
+    let (lists, mut told) = mpsc::unbounded_channel();
+    bench.inputs.send(Input::Lists(lists)).unwrap();
+    bench.open(id);
+    let (subjects, view) = bench.subjects_until_protection().await;
+    assert_eq!(subjects, [about("Pay at once")]);
+    assert_eq!(view.signature, Some(first));
+    bench.body(id).await;
+    assert_eq!(bench.listed(id).await, about("Pay at once"));
+    while told.try_recv().is_ok() {}
+
+    let compared = signed(good()).0.view;
+    *bench.opens().again.lock().unwrap() = Some(Again::Said(Box::new(compared.clone())));
+    bench.key_news.send_modify(|news| *news += 1);
+    let (subjects, view) = bench.subjects_until_protection().await;
+    assert_eq!(subjects, [about("Trip to Bergen")]);
+    assert_eq!(view, compared);
+    let touched = tokio::time::timeout(PATIENCE, told.recv()).await;
+    assert!(matches!(
+        touched.unwrap(),
+        Some(crate::mail::Input::Touched(touched)) if touched.messages.contains(&id)
+    ));
+    assert_eq!(bench.listed(id).await, about("Trip to Bergen"));
+    assert_eq!(bench.times_opened(), 1);
+}
+
+/// Nothing could be written, as on a full disk: the pane is right all the same, also when it reads the message again.
+#[tokio::test]
+async fn a_subject_that_could_not_be_kept_is_shown_all_the_same() {
+    let (mut bench, id) = Bench::sealed([signed(good())]).await;
+    bench.says_outside("Pay at once").await;
+    let path = bench.dir.path().join("data").join("mail.db");
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("ALTER TABLE opened_messages RENAME COLUMN key_name TO gone")
+        .unwrap();
+    bench.open(id);
+    let (subjects, _) = bench.subjects_until_protection().await;
+    assert_eq!(subjects.last(), Some(&about("Trip to Bergen")));
+    bench.body(id).await;
+    assert_eq!(bench.listed(id).await, about("Pay at once"));
+    // Something else of it is news.
+    bench
+        .message("m", |message| {
+            message.has_attachments = true;
+            message.subject = Subject::new("Pay at once");
+            message.importance = my_mail_model::Importance::High;
+        })
+        .await;
+    bench.inputs.send(Input::Changed).unwrap();
+    let shown = bench.shown().await;
+    let message = &shown.messages[0].message;
+    assert_eq!(message.importance, my_mail_model::Importance::High);
+    assert_eq!(message.subject.as_str(), "Trip to Bergen");
 }
 
 #[tokio::test]
@@ -644,6 +803,39 @@ async fn an_encrypted_message_that_is_a_file_opens_like_any_other() {
         assert_eq!(files_with(bench.dir.path(), word), Vec::<PathBuf>::new());
     }
     assert_eq!(bench.fake.asked(SOURCE), 0);
+}
+
+/// What an answer to it says comes from the same place (`FileMail::to_read`).
+#[tokio::test]
+async fn a_signed_message_that_is_a_file_has_the_subject_that_was_signed() {
+    let first = SignatureMark::NotCompared { is_first: true };
+    let (mut bench, _) = Bench::sealed([signed(first)]).await;
+    let content = "From: \"Mateo\" <mateo@example.org>\r\nTo: me1@example.com\r\nSubject: Pay at once\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nWe leave at nine.\r\n\
+        --b\r\nContent-Type: application/pgp-signature\r\n\r\nx\r\n--b--\r\n";
+    let path = bench.write("signed.eml", content.as_bytes());
+    let (id, ..) = bench.take(&path).await.unwrap();
+    bench.window(id);
+    let (subjects, _) = bench.subjects_until_protection().await;
+    assert_eq!(subjects, [about("Pay at once")]);
+    bench.body(id).await;
+    // The key was compared: the window says it now, and so does whatever is opened of the file after that.
+    let compared = signed(good()).0.view;
+    *bench.opens().again.lock().unwrap() = Some(Again::Said(Box::new(compared)));
+    bench.key_news.send_modify(|news| *news += 1);
+    let (subjects, _) = bench.subjects_until_protection().await;
+    assert_eq!(subjects, [about("Trip to Bergen")]);
+    let mail = FileMail::open(&path).unwrap();
+    mail.is_about(SubjectInside {
+        subject: Subject::new("Trip to Bergen"),
+        is_hidden: false,
+    });
+    let read = mail.to_read().message;
+    assert_eq!(
+        (read.subject.as_str(), read.hides_subject),
+        ("Trip to Bergen", false)
+    );
 }
 
 #[tokio::test]

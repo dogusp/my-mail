@@ -2,11 +2,13 @@ use my_mail_model::{
     AttendeeKind, EmailAddress, EventCall, EventDraft, EventId, EventSeen, EventTime, EventWish,
     EventWork, Invitee, MoveCall, NewItemKey, OccurrenceTime, Telling, TellingChoice, Timestamp,
 };
-use my_mail_store::{ItemCall, ItemsAdded, NewItemChange};
+use my_mail_store::{ItemCall, ItemsAdded, LateTold, NewItemChange};
 
-use super::acting::{between, key, later, moved};
+use super::acting::{Answer, between, key, later, moved};
 use super::*;
-use crate::calendar::{Act, Agreed};
+use crate::calendar::{
+    Act, Agreed, EventDates, EventsFound, Invitations, Moving, Question, Saving,
+};
 
 const NOBODY: ToldGuests = ToldGuests {
     invited: false,
@@ -562,6 +564,215 @@ async fn nobody_said_later_of_a_move_silences_both_accounts() {
     }
     assert_eq!(bench.store.waiting_items().await.unwrap(), []);
     assert_eq!(bench.sent().await, []);
+    assert_eq!(first.names("work"), [] as [String; 0]);
+    assert_eq!(second.names("work").len(), 1);
+    bench.stop().await;
+}
+
+impl Bench {
+    async fn telling(
+        &mut self,
+        wanted: impl Fn(Option<Invitations>, Option<TellingChoice>) -> bool,
+    ) -> AccountId {
+        self.hears(|event| match event {
+            CalendarEvent::Telling {
+                account,
+                server,
+                choice,
+            } if wanted(server, choice) => Some(account),
+            _ => None,
+        })
+        .await
+    }
+}
+
+/// An account's page shows who sends its invitations, and changes what the user said of it once and for all.
+#[tokio::test]
+async fn who_sends_the_invitations_is_told_as_long_as_the_page_is_open() {
+    let fake = dav().await;
+    fake.fail("OPTIONS", "", Fault::status(403), usize::MAX);
+    let mut bench = Bench::new(vec![at_dav(&fake).await]).await;
+    let account = bench.account(0);
+    bench.send(CalendarCommand::Telling {
+        account: Some(account),
+    });
+    let undecided = Some(Invitations::Undecided);
+    let of = bench.telling(|server, choice| server == undecided && choice.is_none());
+    assert_eq!(of.await, account);
+    for wanted in [
+        Some(TellingChoice::ByMail),
+        Some(TellingChoice::Nobody),
+        None,
+    ] {
+        bench.send(CalendarCommand::SetTelling {
+            account,
+            choice: wanted,
+        });
+        bench
+            .telling(|server, choice| server == undecided && choice == wanted)
+            .await;
+        let kept = bench.store.telling_choices().await.unwrap();
+        let expected: Vec<_> = wanted.map(|choice| (account, choice)).into_iter().collect();
+        assert_eq!(kept, expected);
+    }
+    // Closed, nothing more is said of it.
+    bench.send(CalendarCommand::Telling { account: None });
+    bench.send(CalendarCommand::SetTelling {
+        account,
+        choice: Some(TellingChoice::ByMail),
+    });
+    let quiet = bench.settle().await;
+    let is_telling = |event: &CalendarEvent| matches!(event, CalendarEvent::Telling { .. });
+    assert!(!quiet.iter().any(is_telling), "{quiet:?}");
+    // An account that is not there any more has nothing.
+    let gone = AccountId::random();
+    bench.send(CalendarCommand::SetTelling {
+        account: gone,
+        choice: Some(TellingChoice::ByMail),
+    });
+    bench.send(CalendarCommand::Telling {
+        account: Some(gone),
+    });
+    let of = bench.telling(|server, choice| server.is_none() && choice.is_none());
+    assert_eq!(of.await, gone);
+    bench.stop().await;
+}
+
+/// The server says by now that it sends them itself: what was chosen is remembered, and its page can say so.
+#[tokio::test]
+async fn a_choice_is_told_though_the_server_sends_them_itself_by_now() {
+    let fake = FakeDav::start(Manner {
+        schedules: true,
+        ..Manner::default()
+    })
+    .await;
+    let mut bench = Bench::new(vec![at_dav(&fake).await]).await;
+    let account = bench.account(0);
+    let kept = Some(TellingChoice::Nobody);
+    bench.store.set_telling_choice(account, kept).await.unwrap();
+    bench.send(CalendarCommand::Telling {
+        account: Some(account),
+    });
+    let by_server = Some(Invitations::ByServer);
+    bench
+        .telling(|server, choice| server == by_server && choice == kept)
+        .await;
+    bench.stop().await;
+}
+
+/// What a search found stands so.
+fn is_found(found: &EventsFound, saving: Saving) -> bool {
+    let mut all = found.coming.iter().chain(&found.earlier);
+    all.any(|one| one.row.saving == saving)
+}
+
+/// The one move that waits, as it is told.
+fn only_move(all: &[WaitingChange]) -> Option<&Moving> {
+    match all {
+        [change] => change.moved.as_ref(),
+        _ => None,
+    }
+}
+
+/// The other server doesn't answer: the event is in one calendar at least, and nobody can say whether it is in both.
+#[tokio::test]
+async fn a_move_that_takes_a_day_is_said_until_the_user_knows() {
+    let (first, second) = (dav().await, FakeDav::start(Manner::default()).await);
+    let (mut bench, key, to) = between(&first, &second).await;
+    second.fail("PUT", "", Fault::status(503), usize::MAX);
+    moved(&mut bench, key, to).await;
+    bench.waits_out();
+    let begun = |all: &[WaitingChange]| only_move(all).is_some_and(|moved| moved.has_begun);
+    let all = bench.changes(begun).await;
+    let id = all[0].id;
+    let going = only_move(&all).unwrap();
+    assert!(matches!(all[0].stands, Stands::OnItsWay { .. }));
+    assert!(!going.is_late && !going.is_series && !going.begins_anew);
+    let accounts = [&going.from, &going.to].map(|place| place.as_ref().unwrap().account);
+    assert_eq!(accounts, [bench.account(0), bench.account(1)]);
+    assert_eq!(going.to.as_ref().unwrap().calendar, to);
+    bench.show(View::Day, Goal::Today);
+    bench
+        .view(|view| view.rows.iter().any(|row| row.saving == Saving::Moving))
+        .await;
+    bench.finds("review", EventDates::Any);
+    bench.found(|found| is_found(found, Saving::Moving)).await;
+
+    bench.clock.pass(24 * 60 * 60 * 1000, false);
+    bench.send(CalendarCommand::Refresh);
+    let is_late = |all: &[WaitingChange]| only_move(all).is_some_and(|moved| moved.is_late);
+    let all = bench.changes(is_late).await;
+    assert!(matches!(all[0].stands, Stands::OnItsWay { .. }));
+    assert!(!only_move(&all).unwrap().is_said);
+    // Said in passing, the event says it still. Both are kept in the store, for the next start.
+    let is_said = |all: &[WaitingChange]| only_move(all).is_some_and(|moved| moved.is_said);
+    bench.send(CalendarCommand::SaidLate { id });
+    bench.changes(|all| is_said(all) && is_late(all)).await;
+    bench.send(CalendarCommand::SeenLate { id });
+    bench.changes(|all| begun(all) && !is_late(all)).await;
+    let kept = bench.store.waiting_items().await.unwrap();
+    assert_eq!(kept[0].late_told, Some(LateTold::Known));
+
+    // It goes on by itself, and is said no more once it is there.
+    second.recover();
+    for _ in 0..200 {
+        if bench.store.waiting_items().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        bench.clock.pass(20_000, false);
+        bench.send(CalendarCommand::Refresh);
+    }
+    assert_eq!(bench.store.waiting_items().await.unwrap(), []);
+    assert_eq!(first.names("work"), [] as [String; 0]);
+    assert_eq!(second.names("work").len(), 1);
+    bench.stop().await;
+}
+
+/// The other server refuses it. Trying again is a new move, under a new name, and all of it is asked again.
+#[tokio::test]
+async fn a_move_that_was_refused_begins_anew() {
+    let (first, second) = (dav().await, FakeDav::start(Manner::default()).await);
+    let (mut bench, key, to) = between(&first, &second).await;
+    second.fail("PUT", "", Fault::status(403), usize::MAX);
+    let (_, call) = moved(&mut bench, key, to).await;
+    let change = bench.stopped().await;
+    assert!(matches!(change.stands, Stands::Failed(_)), "{change:?}");
+    assert!(change.moved.as_ref().unwrap().begins_anew);
+    assert_eq!(first.names("work").len(), 1);
+    assert_eq!(second.names("work"), [] as [String; 0]);
+    bench.show(View::Day, Goal::Today);
+    bench
+        .view(|view| view.rows.iter().any(|row| row.saving == Saving::NotMoved))
+        .await;
+    bench.finds("review", EventDates::Any);
+    bench.found(|found| is_found(found, Saving::NotMoved)).await;
+
+    second.recover();
+    let act = Act::GoOn { id: change.id };
+    let (mut agreed, mut was_shown) = (Agreed::default(), false);
+    loop {
+        match bench.acts(&act, agreed).await {
+            Answer::Asks(Question::SecondMail { told, .. }, _) if agreed.knows == NOBODY => {
+                agreed.knows = told;
+            }
+            Answer::Asks(Question::Move { .. }, _) if !was_shown => {
+                (was_shown, agreed.losses) = (true, true);
+            }
+            Answer::Done { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(was_shown);
+    let waiting = bench.store.waiting_items().await.unwrap();
+    match &waiting[..] {
+        [one] => match &one.call {
+            ItemCall::Move(anew) => assert_ne!(anew.key, call.key),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+    bench.goes().await;
     assert_eq!(first.names("work"), [] as [String; 0]);
     assert_eq!(second.names("work").len(), 1);
     bench.stop().await;

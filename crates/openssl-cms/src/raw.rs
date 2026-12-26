@@ -821,6 +821,13 @@ pub(crate) fn general_seconds(time: &Asn1GeneralizedTimeRef) -> Option<i64> {
     seconds(unsafe { Asn1TimeRef::from_ptr(time.as_ptr().cast()) })
 }
 
+/// Whether a list has only what is new since another one (RFC 5280, 5.2.4).
+pub(crate) fn is_only_new(list: &X509CrlRef) -> bool {
+    // SAFETY: the list is ours, and is only looked through.
+    let at = unsafe { ffi::X509_CRL_get_ext_by_NID(list.as_ptr(), ffi::NID_delta_crl, -1) };
+    at >= 0
+}
+
 /// Gives a store a list of certificates that were taken back.
 pub(crate) fn add_list(store: &mut X509StoreBuilderRef, list: &X509CrlRef) -> Option<()> {
     // SAFETY: two structures of ours. The store keeps the list by counting it once more.

@@ -9,7 +9,7 @@ the same program on every system and every Linux desktop, and it is free and ope
 
 ## What it does
 
-All of this is written with its tests, but the newest parts have not been tried together yet, and none of it has run against real accounts.
+All of this is written, built and tested together on Linux. None of it has run against real accounts.
 
 - **Accounts:** Microsoft 365 and Outlook.com, Gmail and Google Workspace, Yahoo, iCloud, Fastmail, and any other server with IMAP and SMTP.
   Several at once. Not every account can do everything; the [user guide](docs/GUIDE.md#what-works-with-which-account) says which can do what.
@@ -26,8 +26,8 @@ All of this is written with its tests, but the newest parts have not been tried 
 - **Its own interface:** GNOME, KDE Plasma, Xfce or a bare Wayland compositor show the same window; Wayland first, X11 too.
 - **Safe with what strangers send:** HTML is sanitised, scripts never run, and remote pictures load only when you ask.
 
-What is left before the first release: the tests of the whole, a run against real accounts of every kind, and the owner's own trial. The
-[user guide](docs/GUIDE.md) describes that release.
+What is left before the first release: a run against real accounts of every kind, the end of the security review, Windows and macOS on real
+computers, and the owner's own trial. The [user guide](docs/GUIDE.md) describes that release.
 
 ## Principles
 
@@ -44,7 +44,7 @@ Rust (core: accounts, sync, storage, search) · Qt 6 Qt Quick (interface, drawn 
 HTML mail, sandboxed).
 
 The first release will be on the project's GitHub release page: a Flatpak, an AppImage, a `.deb` and an `.rpm` for Linux, an
-`.exe` for Windows and a `.dmg` for macOS, with their checksums.
+`.exe` for Windows and a `.dmg` for macOS, with their checksums and GitHub's proof that they were built from this source.
 
 How it is made is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), how it looks and behaves in
 [docs/DESIGN.md](docs/DESIGN.md).

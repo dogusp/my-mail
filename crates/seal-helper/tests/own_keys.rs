@@ -927,6 +927,7 @@ fn a_passphrase_that_anybody_tries_first_is_refused() {
             ("password1234", Easy::Common),
             ("mara@example.org", Easy::Own),
             ("MaraMaraMara12", Easy::Repeated),
+            ("+90 532 748 19 62", Easy::Number),
         ] {
             let new = words(weak);
             let backup = seals.back_up_pgp(key, &new, now()).await;

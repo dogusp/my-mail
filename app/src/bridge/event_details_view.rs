@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use my_mail_core::calendar::{
     Act, After, Answer, Asks, AttendeeKind, CalendarCommand, CalendarEvent, ClaimedAddress, Deed,
     Deletes, Details, Edits, EventKind, FileAct, Invited, Key, Looked, Marked, Meaning, Moves,
-    Privacy, Reminders, Reply, Stands, WaitingChange, Wall, WhyNot,
+    Moving, Privacy, Reminders, Reply, Stands, WaitingChange, Wall, WhyNot,
 };
 use my_mail_core::commands::{KeyPlace, place_key};
 use my_mail_core::{
@@ -20,7 +20,7 @@ use my_mail_core::{
 use super::agenda_text;
 use super::calendar_change::{About, Resolve};
 use super::calendar_change_text::{
-    self, Doing, Told, and_tell_them, not_cancelled, people, quoted, repeats_until,
+    self, Doing, Route, Told, and_tell_them, not_cancelled, people, quoted, repeats_until,
     unsure_cancelled, why_not, why_stopped,
 };
 use super::calendar_text::{self, shape};
@@ -98,6 +98,8 @@ pub(crate) struct Whose {
     /// The user's own address there.
     pub(crate) address: String,
     pub(crate) colours: HashMap<CategoryName, &'static str>,
+    /// What a move of the event names.
+    pub(crate) route: Route,
 }
 
 /// The properties.
@@ -144,6 +146,8 @@ pub(crate) enum Effect {
     /// The same from its own window or its page, where the question about it stands too: the calendar may show other days. The time is the
     /// event's, for its day.
     Ask(Act, Box<About>, OccurrenceTime),
+    /// A copy of it, by its title, goes into the calendar for new events.
+    CopyEvent(Key, String),
     /// The panel for proposing another time for it.
     Propose(Box<OfCalendar>),
     /// About a change of it that stopped.
@@ -354,9 +358,35 @@ impl EventLogic {
 
     /// The change of this event that waits for a decision.
     fn stopped(&self) -> Option<&WaitingChange> {
-        let key = self.key.as_ref()?;
-        self.waiting.iter().find(|change| {
-            change.key.as_ref() == Some(key) && !matches!(change.stands, Stands::OnItsWay { .. })
+        self.of_this()
+            .find(|change| !matches!(change.stands, Stands::OnItsWay { .. }))
+    }
+
+    /// The move this event is on.
+    fn on_its_way(&self) -> Option<(&WaitingChange, &Moving)> {
+        self.of_this()
+            .filter(|change| matches!(change.stands, Stands::OnItsWay { .. }))
+            .find_map(|change| Some((change, change.moved.as_ref()?)))
+    }
+
+    /// The move the notice over the event is about.
+    pub(crate) fn moved(&self) -> Option<&Moving> {
+        match self.stopped() {
+            Some(change) => change.moved.as_ref(),
+            None => self.on_its_way().map(|(_, moved)| moved),
+        }
+    }
+
+    /// The changes of this event. A series is moved with all its meetings.
+    fn of_this(&self) -> impl Iterator<Item = &WaitingChange> {
+        self.waiting.iter().filter(|change| {
+            let Some(key) = &self.key else {
+                return false;
+            };
+            match (&change.moved, key) {
+                (Some(moved), Key::Stored { event, .. }) => moved.events.contains(event),
+                _ => change.key.as_ref() == Some(key),
+            }
         })
     }
 
@@ -400,9 +430,12 @@ impl EventLogic {
             facts,
             preview: words.chars().take(PREVIEW).collect(),
             notice: match self.stopped() {
-                Some(change) => notice(change),
+                Some(change) => {
+                    not_moved(change, details, whose, calendar).unwrap_or_else(|| notice(change))
+                }
                 None => were_they_told(details)
                     .or_else(|| was_held_back(details))
+                    .or_else(|| self.on_its_way().map(|(_, moved)| being_moved(moved)))
                     .unwrap_or_default(),
             },
             actions: actions(details, !self.is_whole()),
@@ -456,6 +489,7 @@ impl EventLogic {
         let resolves = match id {
             "keep" | "again" => Some(Resolve::GoOn),
             "let-go" => Some(Resolve::LetGo),
+            "got-it" if self.stopped().is_some() => Some(Resolve::LetGo),
             _ => None,
         };
         if let Some(how) = resolves {
@@ -463,6 +497,12 @@ impl EventLogic {
                 self.effects.push(Effect::Resolve(Box::new(change), how));
                 self.is_done();
             }
+            return;
+        }
+        if id == "got-it" {
+            let late = self.on_its_way().filter(|(_, moved)| moved.is_late);
+            let seen = late.map(|(change, _)| CalendarCommand::SeenLate { id: change.id });
+            self.effects.extend(seen.map(Effect::Send));
             return;
         }
         let Some(details) = self.details.clone() else {
@@ -499,6 +539,11 @@ impl EventLogic {
                 };
                 self.leaves = self.has_window();
                 self.perform(&details, act, Doing::Delete);
+            }
+            "copy" if details.allowed.copies => {
+                self.is_done();
+                let title = details.event.title.as_str().to_owned();
+                self.effects.push(Effect::CopyEvent(key, title));
             }
             "window" if !self.has_window() && !details.is_only_busy => {
                 self.is_done();
@@ -740,7 +785,7 @@ fn recipients(details: &Details, organiser_only: bool) -> Vec<Recipient> {
 }
 
 /// None where nothing can be sent.
-fn recipient(who: &Mailbox) -> Option<Recipient> {
+pub(crate) fn recipient(who: &Mailbox) -> Option<Recipient> {
     let address = who.address.as_str().parse().ok()?;
     Some(Recipient::new(who.name.as_str(), address))
 }
@@ -1060,8 +1105,7 @@ fn who(details: &Details) -> String {
     }
 }
 
-/// The likeliest first. `proposes`: another time stands beside the answers, as it does in the quick look; elsewhere it is in the bar. "Copy
-/// to my calendar" is the core's to come, and isn't offered until then.
+/// The likeliest first. `proposes`: another time stands beside the answers, as it does in the quick look; elsewhere it is in the bar.
 fn actions(details: &Details, proposes: bool) -> Vec<Button> {
     if details.allowed.deletes == Deletes::Remove && details.meaning == Meaning::Cancelled {
         return vec![button("remove", "Remove from calendar", "", "secondary")];
@@ -1101,6 +1145,12 @@ fn foot(details: &Details, is_whole: bool, has_window: bool, opens: bool) -> Vec
         }
     } else if !recipients(details, false).is_empty() {
         foot.push(button("mail-everyone", "Mail everyone", "mail", "words"));
+    }
+    if details.allowed.copies {
+        foot.push(Button {
+            note: "Only for you: its people and files don't come along.",
+            ..button("copy", calendar_change_text::COPY, "calendar", "words")
+        });
     }
     if is_whole && proposable(details).is_some() {
         foot.push(button("propose", "Propose a new time", "calendar", "words"));
@@ -1201,6 +1251,54 @@ fn was_held_back(details: &Details) -> Option<Said> {
     })
 }
 
+/// It is on its way to another calendar.
+fn being_moved(moved: &Moving) -> Said {
+    let (title, text) = calendar_change_text::on_its_way(moved);
+    Said {
+        title,
+        text,
+        actions: if moved.is_late {
+            vec![button("got-it", "Got it", "", "secondary")]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// It didn't get to the other calendar, and why. `None` where something else is asked about the move.
+fn not_moved(
+    change: &WaitingChange,
+    details: &Details,
+    whose: &Whose,
+    calendar: &Calendar,
+) -> Option<Said> {
+    let moved = change.moved.as_ref()?;
+    let is_over = matches!(
+        change.stands,
+        Stands::Failed(_)
+            | Stands::Asks(Asks::ChangedElsewhere | Asks::WouldComeBack | Asks::WasItDone)
+    );
+    if !is_over {
+        return None;
+    }
+    let (title, text) = calendar_change_text::why_not_moved(change, moved, &whose.route, calendar);
+    let secondary = |id, text| button(id, text, "", "secondary");
+    let mut actions = Vec::new();
+    if change.stands != Stands::Asks(Asks::WouldComeBack) {
+        actions.push(secondary("again", "Try again"));
+    }
+    let may_have_mail = change.told.invited || change.told.called_off;
+    if may_have_mail && !recipients(details, false).is_empty() {
+        actions.push(secondary("mail-everyone", "Mail everyone"));
+    }
+    actions.push(secondary("got-it", "Got it"));
+    Some(Said {
+        title,
+        text,
+        actions,
+    })
+}
+
 /// What stopped and why, and what can be done about it.
 fn notice(change: &WaitingChange) -> Said {
     let secondary = |id, text| button(id, text, "", "secondary");
@@ -1228,7 +1326,12 @@ fn notice(change: &WaitingChange) -> Said {
     };
     let title = quoted(&change.title);
     let what = match change.deed {
-        Deed::Delete | Deed::DeleteLater if change.stands == Stands::Asks(Asks::WasItDone) => {
+        Deed::Delete | Deed::DeleteLater
+            if matches!(
+                change.stands,
+                Stands::Asks(Asks::WasItDone) | Stands::Failed(WhyNot::NotSeen)
+            ) =>
+        {
             unsure_cancelled(&change.title)
         }
         Deed::Delete | Deed::DeleteLater => not_cancelled(&change.title),

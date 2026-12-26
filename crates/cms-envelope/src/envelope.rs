@@ -19,6 +19,9 @@ pub(crate) const AUTHENTICATED: &[u8] = &[
 
 /// The most readers of one message.
 const READERS: usize = 1000;
+/// The most pieces of a content. Programs write a thousand bytes and more into each, so the largest message has a fifth of this.
+/// Without a limit, millions of empty ones would keep the reader busy for nothing.
+const PIECES: usize = 1_000_000;
 
 /// An encrypted message that was read and not opened.
 pub struct Envelope<'a> {
@@ -193,7 +196,7 @@ impl<'a> Envelope<'a> {
         entries.sort_unstable();
         entries.dedup();
 
-        let content = self.content().collect::<Vec<_>>().concat();
+        let content = self.content().joined();
         let seal = self.header.seal.as_ref();
         let expected = if cipher.is_authenticated() {
             length
@@ -348,16 +351,31 @@ impl<'a> Pieces<'a> {
         }
         // Pieces in pieces are allowed by the letter; no program writes them.
         let pieces = content.inside();
-        let mut all = pieces;
+        let (mut all, mut count) = (pieces, 0);
         while let Some(piece) = all.next()? {
             if !piece.is(OCTETS) {
                 return Err(Refused::Damaged);
+            }
+            count += 1;
+            if count > PIECES {
+                return Err(Refused::TooLarge);
             }
         }
         Ok(Self {
             rest: pieces,
             whole: None,
         })
+    }
+
+    /// The whole content, copied once. No list of the pieces is made, which could be far larger than they are.
+    #[must_use]
+    pub fn joined(self) -> Vec<u8> {
+        let length = self.clone().map(<[u8]>::len).sum();
+        let mut all = Vec::with_capacity(length);
+        for piece in self {
+            all.extend_from_slice(piece);
+        }
+        all
     }
 }
 

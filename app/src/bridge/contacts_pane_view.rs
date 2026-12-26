@@ -286,6 +286,11 @@ impl PaneView {
         self.current = Spot::Everybody;
     }
 
+    /// From another place: this group.
+    pub(crate) fn show_group(&mut self, group: ContactGroupId) {
+        self.current = Spot::Group(group);
+    }
+
     pub(crate) fn set_expanded(&mut self, row: i32, open: bool) {
         if let Some(At::Account(account)) = self.at(row) {
             self.fold(account, !open);

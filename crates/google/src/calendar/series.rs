@@ -39,7 +39,7 @@ pub enum CutOutcome {
     ///
     /// When [`SeriesCut::created`] is there, the second series was made before that and the later meetings stand
     /// twice: delete it first ([`CalendarClient::delete_event`]). That is right only as the direct answer to
-    /// this outcome, never after an error.
+    /// this outcome; for an error see [`CalendarClient::split_series`].
     Outdated {
         /// The series as it is now.
         series: Box<EventRecord>,
@@ -181,8 +181,9 @@ impl<T: AccessTokens> CalendarClient<T> {
     ///
     /// **When this fails**, whatever the error, call it again with the same `cut`: it finds out first what is
     /// there. A second series that is there is not made again, and a first one that ends before the cut is left as
-    /// it is. Do not delete the second one after an error: the first may have been ended, and all later meetings
-    /// would be gone.
+    /// it is. After an error the first may have been ended, and the second be the only one that has the later meetings.
+    /// So it may be deleted only when the error is not [`ErrorKind::OutcomeUnknown`](my_mail_gmail::ErrorKind::OutcomeUnknown)
+    /// **and** the first was read again since and is as it was.
     ///
     /// # Errors
     ///

@@ -306,13 +306,6 @@ async fn nothing_a_stranger_sends_changes_the_calendar_by_itself() {
             },
         ),
         (
-            "it says that the user has accepted",
-            Mail {
-                more: format!("ATTENDEE;PARTSTAT=ACCEPTED:mailto:{ME}\r\n"),
-                ..moved.clone()
-            },
-        ),
-        (
             "a cancellation by somebody else",
             Mail {
                 method: "CANCEL",
@@ -351,6 +344,28 @@ async fn nothing_a_stranger_sends_changes_the_calendar_by_itself() {
             assert_eq!(file(&world), before, "{row}");
         }
         assert_eq!(fake(&world).count("PUT"), 0);
+        assert_eq!(world.told(), 0);
+    }
+}
+
+/// The organiser's list can be behind what the user answered since, or ahead of it: the news is theirs, the answer is the user's.
+#[tokio::test]
+async fn news_of_the_organiser_never_answers_for_the_user() {
+    for mut world in worlds().await {
+        let seen = hold(&mut world, &invitation(), BY_MAIL).await;
+        let moved = Mail {
+            sequence: 1,
+            hour: 14,
+            more: format!("ATTENDEE;PARTSTAT=ACCEPTED:mailto:{ME}\r\n"),
+            ..invitation()
+        };
+        let work = moved.work(Some(seen), TakenBy::Itself, None);
+        let saved = done(world.act(work, Telling::Nobody).await.unwrap());
+        assert_eq!(saved.told, Told::Nobody);
+        let text = file(&world);
+        assert!(text.contains("20270317T140000"), "{text}");
+        assert!(my_line(&text).contains("NEEDS-ACTION"), "{text}");
+        assert!(!text.contains("PARTSTAT=ACCEPTED"), "{text}");
         assert_eq!(world.told(), 0);
     }
 }

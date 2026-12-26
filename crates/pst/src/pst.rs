@@ -28,6 +28,10 @@ const OPEN_TABLES: usize = 16;
 /// What one message can become when the file is much smaller, and what all of them together can be more than the
 /// file.
 const SMALL_MESSAGE: u64 = 64 * 1024 * 1024;
+
+/// The most bytes of an appointment or a contact, whatever a message may have: no more of it is read by `crates/ical`, and whoever reads it
+/// has all of it in memory.
+pub const MAX_ITEM_BYTES: u64 = my_mail_ical::MAX_BYTES as u64;
 const SMALL_TOTAL: u64 = 1024 * 1024 * 1024;
 
 /// How much may come out of a file.
@@ -267,7 +271,8 @@ impl<R: Read + Seek> Pst<R> {
         message: MessageId,
         out: &mut dyn Output,
     ) -> Result<Written, MessageError> {
-        let written = self.write(message, out, |this, node, out| {
+        let most = self.options.limits.message;
+        let written = self.write(message, most, out, |this, node, out| {
             compose::write(&mut this.ndb, this.options, node.node, out)
         })?;
         let ((written, number), size) = written;
@@ -294,13 +299,15 @@ impl<R: Read + Seek> Pst<R> {
     /// and said to be. Tasks, notes and entries of a journal cannot be written.
     ///
     /// # Errors
-    /// As [`write_message`](Self::write_message), and [`MessageError::NoItem`].
+    /// As [`write_message`](Self::write_message), and [`MessageError::NoItem`]. One of more than [`MAX_ITEM_BYTES`] is
+    /// [`MessageError::TooLarge`] too.
     pub fn write_item(
         &mut self,
         item: MessageId,
         out: &mut dyn Output,
     ) -> Result<WrittenItem, MessageError> {
-        let (written, size) = self.write(item, out, |this, node, out| {
+        let most = self.options.limits.message.min(MAX_ITEM_BYTES);
+        let (written, size) = self.write(item, most, out, |this, node, out| {
             let known = match &this.items {
                 Some(known) => Arc::clone(known),
                 None => Arc::new(items::Known::read(&mut this.ndb)?),
@@ -319,10 +326,11 @@ impl<R: Read + Seek> Pst<R> {
         })
     }
 
-    /// Lets `write` write what is in a node, with its limits, and counts it.
+    /// Lets `write` write what is in a node, `most` bytes and no more than there may be in all, and counts it.
     fn write<T>(
         &mut self,
         message: MessageId,
+        mut most: u64,
         out: &mut dyn Output,
         write: impl FnOnce(&mut Self, Listed, &mut dyn Write) -> Result<T, MessageError>,
     ) -> Result<(T, u64), MessageError> {
@@ -341,7 +349,6 @@ impl<R: Read + Seek> Pst<R> {
             .filter(|node| kind(node.nid) == MESSAGE)
             .ok_or(MessageError::Damaged(Damage::MissingNode))?;
         let total = self.left_in_all();
-        let mut most = self.options.limits.message;
         if !self.is_packed() {
             let size = self.ndb.len().saturating_mul(4);
             most = most.min(size.saturating_add(SMALL_MESSAGE));

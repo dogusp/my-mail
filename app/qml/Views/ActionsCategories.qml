@@ -16,15 +16,20 @@ Flow {
     signal removeRequested(string name)
     signal addRequested()
 
+    // The last one was taken off: the chip before it has the keyboard then.
+    KeyboardKeeper { place: chips }
+
     spacing: Theme.space8
 
     Repeater {
-        model: chips.categories
+        // By their number: the list is a new one with each change, and the button with the keyboard would go with its chip.
+        model: chips.categories.length
 
         Rectangle {
             id: chip
 
-            required property var modelData
+            required property int index
+            readonly property var category: chips.categories[index] ?? ({ name: "", colour: "" })
 
             // The circle is as far from the end as from the top.
             readonly property real inset: Math.round((height - Theme.controlXs) / 2) - remove.reach
@@ -43,7 +48,7 @@ Flow {
                 x: Theme.space10
                 anchors.verticalCenter: parent.verticalCenter
                 size: Theme.categoryDotSmall
-                colour: chip.modelData.colour
+                colour: chip.category.colour
             }
 
             AnyScriptLabel {
@@ -55,7 +60,7 @@ Flow {
                 anchors.verticalCenter: parent.verticalCenter
                 textStyle: Label.Sm
                 weight: Theme.weightMedium
-                text: chip.modelData.name
+                text: chip.category.name
                 elide: Text.ElideRight
                 horizontalAlignment: Text.AlignLeft
                 Accessible.ignored: true
@@ -68,12 +73,12 @@ Flow {
                 anchors.right: parent.right
                 anchors.rightMargin: chip.inset
                 anchors.verticalCenter: parent.verticalCenter
-                text: (chips.labels ? "Remove the label " : "Remove ") + chip.modelData.name
-                onClicked: chips.removeRequested(chip.modelData.name)
+                text: (chips.labels ? "Remove the label " : "Remove ") + chip.category.name
+                onClicked: chips.removeRequested(chip.category.name)
             }
 
             Accessible.role: Accessible.ListItem
-            Accessible.name: modelData.name
+            Accessible.name: category.name
         }
     }
 

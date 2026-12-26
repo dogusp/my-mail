@@ -187,6 +187,7 @@ fn change(account: AccountId, deed: Deed, name: &str, stands: Stands) -> Waiting
         needed_by: Vec::new(),
         told: ToldGuests::default(),
         told_before: ToldGuests::default(),
+        moved: None,
     }
 }
 

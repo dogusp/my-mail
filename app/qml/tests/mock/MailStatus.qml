@@ -7,6 +7,7 @@ QtObject {
     property string text: "Synced just now"
     property string folderText: "Inbox · 214 messages, 7 unread"
     property string waitingText
+    property string waitingTip
     property string outboxText
     property string hint
     property string signInAccount

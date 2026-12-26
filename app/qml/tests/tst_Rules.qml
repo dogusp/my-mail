@@ -364,6 +364,12 @@ TestCase {
         tabTo(find(dialog, "ruleAlso"))
         tryVerify(() => seen(find(dialog, "ruleAlso")), 1000, "the keyboard brings it on screen")
         verify(seen(save))
+        // The keys scroll from the buttons under it, too.
+        find(dialog, "ruleCancel").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Home)
+        compare(page.contentY, 0)
+        keyClick(Qt.Key_End)
+        compare(page.contentY, page.contentHeight - page.height)
     }
 
     function test_what_is_open_stays_in_every_width_data() {

@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 The first release: mail, calendar and contacts for Microsoft 365, Outlook.com, Gmail and Google Workspace, Yahoo,
-iCloud, Fastmail and any other mail server, on Linux, Windows and macOS. It is still being put together. Nothing has run
+iCloud, Fastmail and any other mail server, on Linux, Windows and macOS. It is written and tested on Linux. Nothing has run
 against real accounts yet, so it is not for daily use.
 
 ### Added
@@ -30,7 +30,7 @@ against real accounts yet, so it is not for daily use.
   approve my-mail first: there is a message to copy for your IT team, and your organisation's own app
   registration can be used.
 - Settings → Accounts: order your accounts, sign in again, or remove one. Removing has Undo, deletes only
-  what my-mail keeps on this computer, and asks first when something would be lost.
+  what my-mail keeps on this computer, and asks first when something would be lost, also events you began to write.
 
 **Reading**
 
@@ -51,7 +51,7 @@ against real accounts yet, so it is not for daily use.
 
 - Archive, delete, move (also by dragging), flag with a date (Microsoft), categories or labels, mark as read or unread, junk, and
   moving between Focused and Other, for one message or many. They show at once, wait while you are offline,
-  and `Ctrl+Z` takes back the last 20.
+  and `Ctrl+Z` takes back the last 20. The status bar says when a server hasn't taken a change for more than a day.
 - Snooze: a message leaves the Inbox and comes back at the time you choose, while my-mail runs or when it
   starts next.
 - Deleting permanently, which asks first.
@@ -62,9 +62,9 @@ against real accounts yet, so it is not for daily use.
 
 - New mail, replies and forwards with formatting, links, pictures and attachments up to 150 MB.
   When a message you attach as a file names people in Bcc, my-mail asks before it goes.
-- Drafts are saved while you write, on this computer and on the server.
-- While you type a name, my-mail suggests your contacts and groups, then people from your mail. Your company's directory is
-  asked only when you choose its line.
+- Drafts are saved while you write, on this computer and on the server. my-mail says when a draft was changed, sent or deleted on another device.
+- While you type a name, my-mail suggests your contacts and groups, then people from your mail, and searches your company's directory when you
+  ask for it. A group is one name in the field, and somebody in it can be left out.
 - Undo send (10 seconds at first), and an Outbox that works offline and never sends a message twice by itself.
 - Signatures for each account.
 - Spell checking with the dictionaries on your computer.
@@ -104,11 +104,15 @@ against real accounts yet, so it is not for daily use.
   too.
 - my-mail makes a key for you and asks you to save a backup right away; without one it reminds you every month. Or bring in a key or
   certificate you have.
-- The marks under the sender say who can read a message, who signed it and whether you have compared their key. A key that changes is pointed out.
+- The marks under the sender say who can read a message, who signed it and whether you have compared their key. A key that changes is pointed out, and my-mail
+  asks before it encrypts to a new one in place of one you had compared.
+- The keys of others in one place, to compare, add from a file or remove. Your company's certificate can be trusted there too, and from
+  the details of a signature it vouches for.
+- Settings → Encryption can sign every message you write, and leave out the offer to encrypt.
 - When a key is missing, nothing is sent. my-mail looks for one at the other side's mail server and at keys.openpgp.org only when you press the
   button.
 - Encrypted mail can be found by its text when you switch that on. The text of what you open is then kept readable on this computer.
-- What it can't do: mails about meetings can't be encrypted, and smart cards and security keys don't work.
+- What it can't do: mails about meetings can't be encrypted, your own mail server can see blind copies, and smart cards and security keys don't work.
 
 **Rules**
 
@@ -120,7 +124,7 @@ against real accounts yet, so it is not for daily use.
 
 **Import and export**
 
-- Settings → Import and export brings in mail from Outlook (`.pst`), Thunderbird and others (`.mbox`), Google Takeout, Apple Mail and single messages
+- Settings → Import and export brings in mail from Outlook (`.pst`, also with a password), Thunderbird and others (`.mbox`), Google Takeout, Apple Mail and single messages
   (`.eml`), calendars (`.ics`) and contacts (`.vcf`) into the account you choose. You see what is in the file first and leave out what you don't want.
   Nobody gets an invitation.
 - It runs behind everything else, can be paused, waits while you are offline, and goes on after a restart. At the end everything that is missing is
@@ -162,7 +166,7 @@ against real accounts yet, so it is not for daily use.
 - No telemetry and no server of ours.
 - `--help` and `--version` on the command line, and `--new-mail` and `--search` to start with one of them.
 - Packages for Linux (`.deb`, `.rpm`, AppImage and Flatpak), Windows (`.exe`) and macOS (`.dmg`). The Flatpak sees none of
-  your files but those you choose.
+  your files but those you choose. Each file comes with a proof from GitHub that it was built from my-mail's public source.
 - A user guide: `docs/GUIDE.md`.
 
 [Unreleased]: https://github.com/dogusp/my-mail/commits/main

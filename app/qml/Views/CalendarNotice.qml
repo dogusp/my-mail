@@ -10,6 +10,9 @@ Rectangle {
     // It lies on `pane`; everywhere else it is `pane` itself.
     property bool onPane: false
 
+    // Off where several stand together and their owner says them (`ContactPage`).
+    property bool speaks: true
+
     signal chosen(string id)
 
     readonly property string title: notice.title ?? ""
@@ -23,11 +26,25 @@ Rectangle {
     border.width: Theme.borderWidth
     border.color: Theme.border
 
-    onVisibleChanged: if (visible) Qt.callLater(card.say)
-    Component.onCompleted: if (visible) Qt.callLater(card.say)
-    function say() {
+    readonly property string sentence: [title, words].filter(part => part.length > 0).join(" ")
+    property string said
+    signal announced(string text)
+
+    // Said when it comes, and again only with other words.
+    onVisibleChanged: {
         if (visible)
-            Accessible.announce(Accessible.name)
+            Qt.callLater(card.say)
+        else
+            said = ""
+    }
+    onSentenceChanged: Qt.callLater(card.say)
+    Component.onCompleted: Qt.callLater(card.say)
+    function say() {
+        if (!speaks || !visible || sentence === said)
+            return
+        said = sentence
+        Accessible.announce(sentence)
+        announced(sentence)
     }
 
     Icon {
@@ -76,5 +93,5 @@ Rectangle {
     }
 
     Accessible.role: Accessible.StaticText
-    Accessible.name: [title, words].filter(part => part.length > 0).join(" ")
+    Accessible.name: sentence
 }

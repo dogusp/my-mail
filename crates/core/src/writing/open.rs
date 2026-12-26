@@ -37,7 +37,8 @@ use super::versions::{folder_at, remote_at_office};
 use super::view::Missing;
 use crate::mail::Mailbox;
 use crate::protection::{
-    Asked, EncryptionMark, Opened, Opens, OwnState, Protects, Wish, is_inside,
+    Asked, EncryptionMark, Opened, Opens, OwnState, People, Protects, SubjectInside, Wish,
+    is_inside,
 };
 use crate::reading::{FileMail, is_named_closed, protected_by};
 
@@ -289,14 +290,21 @@ async fn all_parts<M: Mailbox>(
 struct Text {
     kind: BodyKind,
     content: String,
+    /// Where answers go, as it stands outside.
     reply_to: Vec<Person>,
+    /// Whom the answer goes to, as a signed or encrypted message says inside. **What stands outside doesn't count then**: a server can
+    /// have written somebody in who would get the answer. Naming nobody, it goes to the sender alone: so it is where a protected message
+    /// couldn't be looked at.
+    people: Option<People>,
     /// Its `Message-ID`, as far as somebody knows it.
     internet_id: Option<InternetId>,
     /// What came before it in the conversation, the oldest first.
     references: Vec<InternetId>,
     parts: Vec<Part>,
-    /// What it is about, when an encrypted message says that inside.
+    /// What it is about, when a signed or encrypted message says that inside and it counts ([`Opened::subject_beside`]).
     subject: Option<Subject>,
+    /// Whether only its readers know that.
+    is_subject_hidden: bool,
     /// When it came encrypted.
     secret: Option<Secret>,
     /// Whether only a part of it came encrypted, which is not in the text.
@@ -304,6 +312,12 @@ struct Text {
 }
 
 impl Text {
+    /// What it is about, as it says inside.
+    fn is_about(&mut self, inside: Option<SubjectInside>) {
+        self.is_subject_hidden = inside.as_ref().is_some_and(|inside| inside.is_hidden);
+        self.subject = inside.map(|inside| inside.subject);
+    }
+
     fn with(mut self, secret: Secret) -> Self {
         self.secret = Some(secret);
         self
@@ -323,7 +337,9 @@ impl Text {
             internet_id: names.internet_id,
             references: references(names.references, names.in_reply_to),
             parts: Vec::new(),
+            people: None,
             subject: None,
+            is_subject_hidden: false,
             secret: None,
             lacks_part: false,
         })
@@ -336,7 +352,9 @@ impl Text {
             reply_to: body.reply_to,
             internet_id: None,
             references: Vec::new(),
+            people: None,
             subject: None,
+            is_subject_hidden: false,
             secret: None,
             lacks_part: false,
             parts: body
@@ -423,8 +441,11 @@ async fn fetched<M: Mailbox>(
         return Err(Trouble::File(super::view::FileFault::Gone));
     };
     let mut text = Text::whole(body)?;
-    // Microsoft does not count those of the text; a forward takes them along.
+    // Microsoft does not count those of the text; a forward takes them along. Its list never says either that a message is signed or
+    // encrypted: only the files do.
+    let is_untold = matches!(client, Client::Graph(_)) && message.message.protection.is_none();
     let has_parts = answer == AnswerKind::Forward
+        || is_untold
         || message.message.has_attachments
         || text.content.to_ascii_lowercase().contains("cid:");
     if has_parts {
@@ -457,7 +478,9 @@ fn nothing_of(left_out: LeftOut, is_smime: Option<bool>, reply_to: &[Person]) ->
         internet_id: None,
         references: Vec::new(),
         parts: Vec::new(),
+        people: None,
         subject: None,
+        is_subject_hidden: false,
         secret: Some(Secret {
             is_smime,
             left_out: Some(left_out),
@@ -467,27 +490,87 @@ fn nothing_of(left_out: LeftOut, is_smime: Option<bool>, reply_to: &[Person]) ->
     }
 }
 
-/// What is quoted of a message that came encrypted. `None` when nothing of it was. Of one that stays closed, or that must not be quoted,
-/// there is a text with nothing in it: **what would be quoted instead is the text of whoever put it around the encrypted one**.
-async fn secret_text(
+/// What an answer takes from the inside of a message.
+enum Inside {
+    Text(Box<Text>),
+    /// It was looked at, and nothing protects it as a whole: what stands outside counts, as for any mail.
+    Nothing,
+    /// It could not be looked at.
+    Unknown,
+}
+
+impl Inside {
+    /// It stayed closed. Of an encrypted one nothing is quoted.
+    fn closed(is_encrypted: bool, reply_to: &[Person]) -> Self {
+        if is_encrypted {
+            nothing_of(LeftOut::Closed, None, reply_to).into()
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+impl From<Text> for Inside {
+    fn from(text: Text) -> Self {
+        Self::Text(Box::new(text))
+    }
+}
+
+/// What the files of a message say of its protection.
+fn told_by(parts: &[Part]) -> Option<MessageProtection> {
+    let files = parts.iter();
+    protected_by(files.map(|part| (&*part.media_type, part.name.as_str())))
+}
+
+/// What is quoted of a message that came encrypted. Of one that stays closed, or that must not be quoted, there is a text with nothing
+/// in it: **what would be quoted instead is the text of whoever put it around the encrypted one**.
+///
+/// One that is signed alone, or whose files say that something in it is protected (`is_told`), is fetched as it came where that isn't
+/// here: only its own headers say whom the answer goes to.
+async fn secret_text<M: Mailbox>(
     store: &Store,
+    client: Option<&Client<M>>,
     opens: Option<&dyn Opens>,
     protects: Option<&dyn Protects>,
     message: &MessageToRead,
     account: &my_mail_model::EmailAddress,
-) -> Option<Text> {
+    is_told: bool,
+) -> Inside {
     let summary = &message.message;
     let warn = |error: StoreError| {
         tracing::warn!(%error, "it cannot be read whether an answered message was encrypted");
     };
     let is_encrypted = summary.protection == Some(MessageProtection::Encrypted);
     let kept = store.body(summary.id).await.map_err(warn).ok().flatten();
-    let source = store.source(summary.id).await.map_err(warn).ok().flatten();
-    let Some((outer, _)) = kept else {
-        return is_encrypted.then(|| nothing_of(LeftOut::Closed, None, &[]));
+    let mut source = store.source(summary.id).await.map_err(warn).ok().flatten();
+    let mut outer = kept.map(|(outer, _)| outer);
+    let is_here = source.is_some() && outer.is_some();
+    let is_told = is_told
+        || !is_encrypted
+            && outer.as_ref().is_some_and(|outer| {
+                let files = outer.attachments.iter();
+                protected_by(files.map(|file| (&*file.media_type, &*file.name))).is_some()
+            });
+    let needs_whole = is_signed(message) || is_told;
+    if needs_whole
+        && !is_here
+        && opens.is_some()
+        && let Some(client) = client
+    {
+        match as_it_came(client, &summary.server_id, outer.take()).await {
+            Ok((around, whole)) => (outer, source) = (Some(around), Some(whole)),
+            Err(error) => {
+                tracing::debug!(%error, "a protected message that is answered could not be fetched");
+                return Inside::Unknown;
+            }
+        }
+    }
+    let Some(outer) = outer else {
+        return Inside::closed(is_encrypted, &[]);
     };
-    if source.is_none() && !crate::protection::has_written(&outer) {
-        return is_encrypted.then(|| nothing_of(LeftOut::Closed, None, &outer.reply_to));
+    // The text alone says nothing of who has to do with a message that is signed.
+    if source.is_none() && (needs_whole || !crate::protection::has_written(&outer)) {
+        return Inside::closed(is_encrypted, &outer.reply_to);
     }
     let asked = Asked {
         message: summary.id,
@@ -509,22 +592,51 @@ async fn secret_text(
     opened_text((opens, protects), asked, is_encrypted, account).await
 }
 
+fn is_signed(message: &MessageToRead) -> bool {
+    message.message.protection == Some(MessageProtection::Signed)
+}
+
+/// A message as its server has it, and what is shown of it outside, if that isn't here either.
+async fn as_it_came<M: Mailbox>(
+    client: &Client<M>,
+    id: &ServerId,
+    outer: Option<KeptBody>,
+) -> Result<(KeptBody, Vec<u8>), Trouble> {
+    let source = own_draft::source(client, id).await?;
+    if let Some(outer) = outer {
+        return Ok((outer, source));
+    }
+    let gone = || Trouble::File(super::view::FileFault::Gone);
+    let body = client.body(id).await?.ok_or_else(gone)?;
+    let outer = KeptBody {
+        kind: body.kind,
+        content: body.content,
+        reply_to: body.reply_to,
+        bcc: Vec::new(),
+        web_link: None,
+        // Its files are those inside.
+        attachments: Vec::new(),
+        meeting: None,
+    };
+    Ok((outer, source))
+}
+
 /// The same for a message that is a file.
 async fn secret_file(
     mail: &FileMail,
     opens: Option<&dyn Opens>,
     protects: Option<&dyn Protects>,
     account: &my_mail_model::EmailAddress,
-) -> Option<Text> {
+) -> Inside {
     let protection = mail.read.message.protection;
     let is_encrypted = protection == Some(MessageProtection::Encrypted);
     let source = if protection.is_none() {
         if !crate::protection::has_written(&mail.body) {
-            return None;
+            return Inside::Nothing;
         }
         None
     } else if mail.bytes().len() > my_mail_seal::MESSAGE {
-        return is_encrypted.then(|| nothing_of(LeftOut::Closed, None, &mail.body.reply_to));
+        return Inside::closed(is_encrypted, &mail.body.reply_to);
     } else {
         Some(Arc::new(mail.bytes().to_vec()))
     };
@@ -550,29 +662,43 @@ async fn opened_text(
     asked: Asked,
     is_encrypted: bool,
     account: &my_mail_model::EmailAddress,
-) -> Option<Text> {
-    // Whom the answer goes to stands outside.
+) -> Inside {
+    // Where the message says nothing of it inside, whom the answer goes to stands outside.
     let reply_to = asked.outer.reply_to.clone();
-    let opened = match opens {
-        Some(opens) => opens.open(asked).await,
-        None => None,
+    let Some(opens) = opens else {
+        return Inside::closed(is_encrypted, &reply_to);
     };
-    let Some((opened, found)) = opened else {
-        return is_encrypted.then(|| nothing_of(LeftOut::Closed, None, &reply_to));
+    let Some((opened, found)) = opens.open(asked).await else {
+        return if is_encrypted {
+            Inside::closed(true, &reply_to)
+        } else {
+            Inside::Nothing
+        };
     };
+    let people = opened.people.clone();
     let kind = opened.view.details.kind;
     let is_smime = kind.map(|kind| kind == KeyKind::Smime);
     let (rules, body) = (opened.rules, opened.body.clone());
     let is_closed = body.is_none() && (is_encrypted || opened.is_encrypted());
     if !rules.is_quoted_encrypted && !is_closed {
         // It is signed alone, or only a part of it is encrypted.
-        let mut text = Text::kept((*body?).clone());
+        let Some(body) = body else {
+            return Inside::Unknown;
+        };
+        let mut text = Text::kept((*body).clone());
         text.reply_to = reply_to;
+        text.people = people;
+        text.is_about(found.subject);
         text.lacks_part = opened.view.encryption == Some(EncryptionMark::Partly);
         fill(opened, &mut text.parts).await;
-        return Some(text);
+        return text.into();
     }
-    let closed = |left_out| Some(nothing_of(left_out, is_smime, &reply_to));
+    let closed = |left_out| {
+        Inside::from(Text {
+            people: people.clone(),
+            ..nothing_of(left_out, is_smime, &reply_to)
+        })
+    };
     if !has_key(protects, account).await {
         return closed(LeftOut::NoKey);
     }
@@ -585,13 +711,15 @@ async fn opened_text(
     let is_unsigned = opened.view.signature.is_none();
     let mut text = Text::kept((*body).clone());
     text.reply_to = reply_to;
-    text.subject = found.subject;
+    text.people = people;
+    text.is_about(found.subject);
     fill(opened, &mut text.parts).await;
-    Some(text.with(Secret {
+    text.with(Secret {
         is_smime,
         left_out: None,
         is_unsigned,
-    }))
+    })
+    .into()
 }
 
 /// Gives those of `parts` that were inside a protected message their content: no server has them.
@@ -649,33 +777,53 @@ pub(super) async fn answer<M: Mailbox>(
     aliases: Vec<String>,
     signature: DraftSignature,
 ) -> Result<Opening, Trouble> {
-    let Around {
-        store,
-        client,
-        opens,
-        protects,
-    } = around;
-    let address = from.address.address();
-    let secret = secret_text(
-        &store,
-        opens.as_deref(),
-        protects.as_deref(),
-        &message,
-        address,
-    )
-    .await;
-    let mut text = match secret {
-        Some(text) => text,
-        None => text_of(&store, client.as_ref(), &message, kind).await?,
-    };
+    let mut text = quoted(&around, &message, kind, from.address.address()).await?;
     if text.internet_id.is_none() {
-        text.internet_id = name_of(&store, &message).await;
+        text.internet_id = name_of(&around.store, &message).await;
     }
     tokio::task::spawn_blocking(move || {
         build_answer(message, text, kind, &from, &aliases, signature)
     })
     .await
     .map_err(|_| stopped())
+}
+
+/// What an answer to `message` from `account` quotes, and what is known with it.
+async fn quoted<M: Mailbox>(
+    around: &Around<M>,
+    message: &MessageToRead,
+    kind: AnswerKind,
+    account: &my_mail_model::EmailAddress,
+) -> Result<Text, Trouble> {
+    let (store, client) = (&around.store, around.client.as_ref());
+    let (opens, protects) = (around.opens.as_deref(), around.protects.as_deref());
+    let look = |is_told| secret_text(store, client, opens, protects, message, account, is_told);
+    let is_unknown = match look(false).await {
+        Inside::Text(text) => return Ok(*text),
+        Inside::Nothing => false,
+        Inside::Unknown => true,
+    };
+    let mut text = text_of(store, client, message, kind).await?;
+    if is_signed(message) {
+        text.people = Some(People::default());
+        return Ok(text);
+    }
+    // Not every list says that a message is protected. Its files do, and they are known only now.
+    let told = told_by(&text.parts).filter(|_| is_unknown);
+    let Some(told) = told else {
+        return Ok(text);
+    };
+    match look(true).await {
+        Inside::Text(text) => Ok(*text),
+        Inside::Nothing => Ok(text),
+        Inside::Unknown => {
+            if told == MessageProtection::Encrypted {
+                text = nothing_of(LeftOut::Closed, None, &[]);
+            }
+            text.people = Some(People::default());
+            Ok(text)
+        }
+    }
 }
 
 /// What opens encrypted mail, and what encrypts it.
@@ -693,7 +841,18 @@ pub(super) async fn answer_file(
     let address = from.address.address();
     let secret = secret_file(&mail, opens.as_deref(), protects.as_deref(), address).await;
     tokio::task::spawn_blocking(move || {
-        let mut text = secret.unwrap_or_else(|| Text::kept(KeptBody::clone(&mail.body)));
+        let outside = || Text::kept(KeptBody::clone(&mail.body));
+        let mut text = match secret {
+            Inside::Text(text) => *text,
+            Inside::Nothing => outside(),
+            Inside::Unknown => {
+                let is_signed = mail.read.message.protection == Some(MessageProtection::Signed);
+                Text {
+                    people: is_signed.then(People::default),
+                    ..outside()
+                }
+            }
+        };
         let (own, others) = (&mail.names.references, &mail.names.in_reply_to);
         text.internet_id.clone_from(&mail.names.internet_id);
         text.references = references(own.clone(), others.clone());
@@ -758,14 +917,20 @@ fn build_answer(
     let summary = message.message;
     let sent_at = summary.sent_at.unwrap_or(summary.received_at);
     let is_told_inside = |subject: &Subject| *subject != summary.subject;
-    let hides_subject = summary.hides_subject || text.subject.as_ref().is_some_and(is_told_inside);
+    let hides_subject = summary.hides_subject
+        || text.is_subject_hidden && text.subject.as_ref().is_some_and(is_told_inside);
     let subject = text.subject.unwrap_or_else(|| summary.subject.clone());
-    let original = Original {
-        from: summary.from.clone(),
-        sender: summary.sender.clone(),
+    let people = text.people.unwrap_or(People {
         reply_to: text.reply_to,
         to: message.to,
         cc: message.cc,
+    });
+    let original = Original {
+        from: summary.from.clone(),
+        sender: summary.sender.clone(),
+        reply_to: people.reply_to,
+        to: people.to,
+        cc: people.cc,
         list_post: None,
         subject,
         sent: Some(SentAt::new(sent_at, offset_minutes(sent_at))),

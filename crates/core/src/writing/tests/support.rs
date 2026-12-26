@@ -34,6 +34,7 @@ use super::super::*;
 use super::locks::Locks;
 use crate::accounts::tokens::Reached;
 use crate::mail::At;
+use crate::protection::Opens;
 use crate::reading::FromFiles;
 use crate::reading::files::Copies;
 use crate::test_server::own_server;
@@ -47,6 +48,15 @@ pub(super) const PNG: &[u8] = &[
 ];
 
 // ----- The mailbox -----
+
+/// What the server says a file is.
+fn media_type(name: &str) -> &'static str {
+    if name == "smime.p7s" {
+        "application/pkcs7-signature"
+    } else {
+        "application/octet-stream"
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Attached {
@@ -811,7 +821,7 @@ impl Served {
                     .map(|file| {
                         json!({
                             "@odata.type": "#microsoft.graph.fileAttachment", "id": file.id,
-                            "name": file.name, "contentType": "application/octet-stream",
+                            "name": file.name, "contentType": media_type(&file.name),
                             "size": file.bytes.len() + 90, "isInline": file.content_id.is_some(),
                             "contentId": file.content_id,
                         })
@@ -1087,6 +1097,12 @@ impl Graph {
         for (name, bytes) in files {
             served.attach(id, name, None, bytes.to_vec());
         }
+    }
+
+    /// From now on the server gives this message as it came.
+    pub(super) fn give_whole(&self, id: &str, raw: &[u8]) {
+        let mut served = self.served.lock().unwrap();
+        served.mails.get_mut(id).unwrap().raw = Some(raw.to_vec());
     }
 }
 
@@ -2215,7 +2231,7 @@ fn start(
         copies: tell.copies.clone(),
         events: EventSink::new(tx),
         protects: Some(locks.clone()),
-        opens: Some(locks.clone()),
+        opens: (!locks.state().is_missing).then(|| locks.clone() as Arc<dyn Opens>),
         key_news: Some(locks.news.subscribe()),
         keys_say: Some(locks.say()),
     });

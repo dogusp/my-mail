@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use my_mail_model::{ContactDay, ContactGroupId, ContactId, ContactRecord};
+use my_mail_model::{AccountId, ContactDay, ContactGroupId, ContactId, ContactRecord};
 use my_mail_search::fold;
 use rusqlite::params;
 
@@ -42,6 +42,8 @@ pub enum SuggestedContact {
     Group {
         /// Which.
         group: ContactGroupId,
+        /// The account it belongs to.
+        account: AccountId,
         /// Its name.
         name: String,
         /// How many are in it.
@@ -527,6 +529,7 @@ fn groups(
         };
         let one = SuggestedContact::Group {
             group: group.id,
+            account: group.account,
             name: group.name,
             people: group.people,
         };

@@ -541,6 +541,12 @@ pub(super) struct Around<'a> {
     pub(super) after: &'a [After],
     /// What the accounts can do, and whether their servers move every event as it is, as far as that is known.
     pub(super) abilities: &'a (dyn Fn(AccountId) -> (Option<CalendarAbilities>, bool) + Sync),
+    /// There is a calendar of the user's own that a copy could go to.
+    pub(super) takes_copies: bool,
+    /// The events that are on their way to another calendar, or didn't get there.
+    pub(super) moves: &'a [(EventId, Saving)],
+    /// The calendars they are on their way to.
+    pub(super) goes_to: &'a [(EventId, CalendarId)],
 }
 
 /// Looks at an event.
@@ -588,18 +594,24 @@ pub(super) async fn look(
         one.event
             .is_some_and(|event| event == open.id || event == root)
     };
-    let allowed = allowed(
-        &Facts::of(&event, false),
+    let goes_to = around.goes_to.iter().find(|(event, _)| *event == root);
+    let goes_to = goes_to.and_then(|(_, to)| around.listed.get(*to));
+    let stands_in = goes_to.unwrap_or(calendar);
+    let moved = around.moves.iter().find(|(event, _)| *event == root);
+    let moved = moved.map(|(_, saving)| *saving);
+    let mut allowed = allowed(
+        &Facts::of(&event, moved == Some(Saving::Moving)),
         &calendar.rights,
         &abilities.unwrap_or_else(not_asked),
         moves_files,
     );
+    allowed.copies &= around.takes_copies && !event.is_cancelled;
     Ok(Looked::At(Box::new(Details {
         key: key.clone(),
         account: calendar.account,
-        calendar: calendar.id,
-        calendar_name: calendar.name.as_str().to_owned(),
-        look: calendar.look,
+        calendar: stands_in.id,
+        calendar_name: stands_in.name.as_str().to_owned(),
+        look: stands_in.look,
         words: event.description.as_ref().map(words),
         time,
         meaning,
@@ -619,12 +631,12 @@ pub(super) async fn look(
             .iter()
             .find(|one| one.event == root)
             .map(|one| one.missing),
-        saving: match waits {
+        saving: moved.unwrap_or(match waits {
             Waits::Nothing => Saving::Saved,
             Waits::ToBeSaved => Saving::Waiting,
             Waits::Question => Saving::Asks,
             Waits::Failed => Saving::Failed,
-        },
+        }),
         told_unknown,
         after: around.after.iter().filter(mine).cloned().collect(),
         is_only_busy: !calendar.rights.see_details,

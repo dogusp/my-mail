@@ -11,6 +11,13 @@ use super::{Item, ItemError, ItemLoss, ItemLossKind};
 /// An address that nobody has and no mail can go to, as Exchange and Outlook write it.
 const NOBODY: &str = "invalid:nomail";
 
+/// So many people without an address who hold a meeting are named: each changed time can have another one.
+const MOST_HOLDERS: usize = 20;
+
+/// For each time of a series that is named by itself, the lines of the series are looked through: so many altogether, and no more. A
+/// series with a hundred lines and all twenty thousand dates that are ever read is at a hundredth of it.
+const MOST_LOOKED_THROUGH: usize = 200_000_000;
+
 /// Who brings something in, and when.
 #[derive(Clone, Copy)]
 pub struct Now<'a> {
@@ -56,6 +63,9 @@ impl Item {
         };
         if series.any().is_none_or(|event| event.start().is_none()) {
             return Err(ItemError::Damaged);
+        }
+        if is_too_much(series) {
+            return Err(ItemError::TooLarge);
         }
         let mut losses = Vec::new();
         if there.left_out() > 0 {
@@ -133,6 +143,21 @@ fn count_events(text: &[u8]) -> Result<usize, ItemError> {
     Ok(events.filter(|component| component.is("VEVENT")).count())
 }
 
+/// Whether an event was made to keep whoever reads it busy for hours: a series with a million lines, and a hundred thousand times that are
+/// different or left out.
+fn is_too_much(series: &Series) -> bool {
+    let Some(master) = series.master() else {
+        return false;
+    };
+    let lines = master.component().properties();
+    let dates = lines
+        .iter()
+        .filter(|line| ["EXDATE", "RDATE"].iter().any(|name| line.is(name)))
+        .map(|line| line.value().split(',').count());
+    let times = dates.sum::<usize>() + series.changed().len();
+    lines.len().saturating_mul(times) > MOST_LOOKED_THROUGH
+}
+
 /// Sees to it that a meeting has somebody who holds it, and says whose it is.
 fn hold(event: &mut Event, now: &Now<'_>, losses: &mut Vec<ItemLoss>) -> Whose {
     let holder = event.organizer();
@@ -159,6 +184,12 @@ fn hold(event: &mut Event, now: &Now<'_>, losses: &mut Vec<ItemLoss>) -> Whose {
             let loss = ItemLoss {
                 kind: ItemLossKind::Organizer,
                 name: Some(name).filter(|name| !name.is_empty()),
+            };
+            let is_holder = |loss: &&ItemLoss| loss.kind == ItemLossKind::Organizer;
+            let loss = if losses.iter().filter(is_holder).count() < MOST_HOLDERS {
+                loss
+            } else {
+                ItemLoss::new(ItemLossKind::Organizer)
             };
             if !losses.contains(&loss) {
                 losses.push(loss);

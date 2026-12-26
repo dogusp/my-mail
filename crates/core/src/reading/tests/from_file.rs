@@ -126,6 +126,7 @@ async fn a_message_that_hides_its_subject_is_dragged_out_without_it() {
     let note = my_mail_store::OpenedNote {
         protection: my_mail_model::MessageProtection::Encrypted,
         subject: Some(Subject::new("Board minutes")),
+        hides_subject: true,
         key: None,
     };
     bench.store.note_opened(id, note).await.unwrap();

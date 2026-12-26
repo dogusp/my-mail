@@ -174,7 +174,7 @@ Item {
                 }
                 ToolTip {
                     objectName: "starToolTip"
-                    visible: starHover.hovered && text.length > 0
+                    visible: (starHover.hovered || row.focusShown) && text.length > 0 && row.isHere && row.favourite
                     text: row.starNote
                 }
             }

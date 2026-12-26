@@ -15,6 +15,37 @@ FocusScope {
     property string placeName
 
     signal backRequested(int reason)
+    signal announced(string text)
+
+    // What has to be said, by its name: one that goes leaves its place to the next, which was heard already. For another person all of it is
+    // news.
+    property var heard: ({})
+    readonly property var standing: details.notices
+    readonly property string whose: details.what + " " + details.name
+    onStandingChanged: Qt.callLater(page.sayNotices)
+    onWhoseChanged: {
+        heard = ({})
+        Qt.callLater(page.sayNotices)
+    }
+    onVisibleChanged: {
+        heard = ({})
+        Qt.callLater(page.sayNotices)
+    }
+    Component.onCompleted: Qt.callLater(page.sayNotices)
+    function sayNotices() {
+        if (!visible)
+            return
+        const now = {}
+        for (const notice of standing) {
+            const words = [notice.title ?? "", notice.text ?? ""].filter(part => part.length > 0).join(" ")
+            now[notice.id] = words
+            if (words.length === 0 || heard[notice.id] === words)
+                continue
+            Accessible.announce(words)
+            announced(words)
+        }
+        heard = now
+    }
 
     readonly property bool shown: !["none", "gone"].includes(details.what)
     readonly property bool isGroup: details.what === "group"
@@ -83,7 +114,7 @@ FocusScope {
         onChosen: (command) => page.details.runMenu(command)
     }
 
-    Flickable {
+    ScrollPage {
         id: body
 
         objectName: "contactPageBody"
@@ -91,31 +122,8 @@ FocusScope {
         anchors.top: bar.bottom
         anchors.bottom: parent.bottom
         width: parent.width
-        contentWidth: width
+        followed: column
         contentHeight: column.height + 2 * column.y
-        boundsBehavior: Flickable.StopAtBounds
-        interactive: contentHeight > height
-        clip: true
-
-        T.ScrollBar.vertical: ScrollBar {}
-
-        // What has the keyboard is on screen.
-        readonly property Item used: Window.activeFocusItem
-        onUsedChanged: Qt.callLater(body.showUsed)
-        function showUsed() {
-            if (!used || !page.visible)
-                return
-            let item = used
-            while (item && item !== column)
-                item = item.parent
-            if (!item)
-                return
-            const top = used.mapToItem(body.contentItem, 0, 0).y
-            if (top - Theme.space12 < contentY)
-                contentY = Math.max(0, top - Theme.space12)
-            else if (top + used.height + Theme.space12 > contentY + height)
-                contentY = top + used.height + Theme.space12 - height
-        }
 
         // Another person begins at the top.
         readonly property string whose: page.details.spokenName
@@ -209,16 +217,19 @@ FocusScope {
 
             // --- What has to be said ---
             Repeater {
-                model: page.details.notices
+                // By their number: each keeps its button, whatever else changes.
+                model: page.details.notices.length
 
                 CalendarNotice {
-                    required property var modelData
+                    required property int index
+                    readonly property var shown: page.details.notices[index] ?? ({ id: "" })
 
-                    objectName: "contactNotice-" + modelData.id
+                    objectName: "contactNotice-" + shown.id
                     width: column.width
-                    notice: modelData
+                    notice: shown
+                    speaks: false
                     onPane: true
-                    onChosen: (id) => page.details.noticeActed(modelData.id, id)
+                    onChosen: (id) => page.details.noticeActed(shown.id, id)
                 }
             }
 

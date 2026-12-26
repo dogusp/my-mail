@@ -1222,6 +1222,21 @@ TestCase {
         compare(host.calendars.calls, ["answer true"])
     }
 
+    // The question opens as it was asked for: with the ring only for the keyboard.
+    function test_the_question_knows_how_it_was_asked_for_data(): var {
+        return [{ tag: "keyboard", reason: Qt.TabFocusReason, ring: true }, { tag: "mouse", reason: Qt.MouseFocusReason, ring: false }]
+    }
+    function test_the_question_knows_how_it_was_asked_for(data: var) {
+        const host = whole("fillWorkWeek")
+        const question = part(host.pane, "calendarDeleteQuestion")
+        host.pane.focusCalendars(data.reason)
+        host.calendars.ask()
+        tryCompare(question, "opened", true)
+        const cancel = part(question, "confirmCancel")
+        verify(cancel.activeFocus)
+        compare(cancel.visualFocus, data.ring)
+    }
+
     // What isn't at the server yet has the sign of that, and what the server didn't take another one.
     function test_the_signs_of_a_calendar_that_is_not_saved() {
         const host = whole("fillWorkWeek")
@@ -1270,7 +1285,8 @@ TestCase {
             { tag: "standUp", title: "Platform stand-up", day: 1 }, { tag: "invitation", title: "Q1 planning", day: 3 },
             { tag: "own", title: "Focus time", day: 4 }, { tag: "busy", title: "Design review", day: 1 },
             { tag: "cancelled", title: "Supplier call", day: 1 }, { tag: "review", title: "Design review", day: 1 },
-            { tag: "proposed", title: "Q1 planning", day: 3 }, { tag: "untold", title: "Q1 planning", day: 3 }
+            { tag: "proposed", title: "Q1 planning", day: 3 }, { tag: "untold", title: "Q1 planning", day: 3 },
+            { tag: "holiday", title: "Focus time", day: 4 }
         ]
     }
     function test_the_look_shows_what_the_core_offers(data: var) {
@@ -1295,6 +1311,21 @@ TestCase {
         tryCompare(panel, "visible", false)
         verify(host.details.calls.includes("close"))
         tryCompare(part(host, "calendarHours"), "activeFocus", true)
+    }
+
+    function test_what_can_only_be_read_is_copied() {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const panel = look(host, "holiday", "Focus time", 4)
+        const copy = part(panel, "tool-copy")
+        compare(copy.text, "Copy to my calendar")
+        compare(copy.Accessible.description, "Only for you: its people and files don't come along.")
+        // It is the first there, so it has the keys, and its words are heard and seen.
+        tryCompare(copy, "activeFocus", true)
+        verify(!findChild(panel, "tool-delete"))
+        copy.clicked()
+        verify(host.details.calls.includes("act copy"))
+        host.details.finished()
+        tryCompare(panel, "visible", false)
     }
 
     function test_the_look_fits_a_narrow_window() {

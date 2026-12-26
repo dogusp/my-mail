@@ -7,7 +7,30 @@ KeyStep {
 
     firstItem: keep
 
+    // How many messages need the key comes a moment after the question. Whoever listens hears it too: the keyboard stays where it is.
+    signal announced(string text)
+    // The step this is, once its own words are there: those are read with the dialog.
+    property int turn: -1
+
+    function listen() {
+        turn = keys.turns
+    }
+
+    onAnnounced: (text) => words.Accessible.announce(text)
+    Component.onCompleted: Qt.callLater(listen)
+
+    Connections {
+        target: step.keys
+
+        function onMessageChanged() {
+            if (step.turn === step.keys.turns && step.keys.message.length > 0)
+                step.announced(step.keys.message)
+        }
+    }
+
     Label {
+        id: words
+
         objectName: "keyMessage"
         width: parent.width
         horizontalAlignment: Text.AlignLeft

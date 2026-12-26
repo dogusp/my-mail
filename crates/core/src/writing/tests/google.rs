@@ -103,6 +103,8 @@ struct Book {
     late_makes: BTreeSet<usize>,
     /// How much was in the log when my-mail was last killed.
     killed: Option<usize>,
+    /// The first account left my-mail at some time.
+    has_left: bool,
     /// The drafts a request that had no answer can still write anew.
     late_writes: Vec<(usize, Place)>,
 }
@@ -279,12 +281,16 @@ impl Inner {
 
     /// Whether the last thing this mailbox was asked for is an upload whose answer my-mail didn't live to hear.
     fn was_cut_by_the_end(book: &Book, side: usize) -> bool {
-        let Some(killed) = book.killed else {
-            return false;
-        };
         let name = format!("{}: ", side + 1);
         let of_side = |line: &&String| line.starts_with(&name);
         let is_piece = |line: &String| line.contains(&format!(": {PIECE}"));
+        if side == 0 && book.has_left && book.log.iter().rev().find(of_side).is_some_and(is_piece) {
+            // An account that leaves ends what is on its way, and requests go out until my-mail comes to that: when it did is not known.
+            return true;
+        }
+        let Some(killed) = book.killed else {
+            return false;
+        };
         let (before, after) = book.log.split_at(killed.min(book.log.len()));
         let mut after = after.iter().filter(of_side).peekable();
         if after.peek().is_some() {
@@ -783,6 +789,10 @@ impl World for Google {
 
     fn copy_of(&self, went: &Mail) -> Option<Mail> {
         self.mails().into_iter().find(|mail| mail.id == went.id)
+    }
+
+    fn account_left(&self) {
+        self.0.book().has_left = true;
     }
 
     fn ended(&self, is_killed: bool) {

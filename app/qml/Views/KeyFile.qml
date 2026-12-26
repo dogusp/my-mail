@@ -72,7 +72,6 @@ KeyStep {
         purpose: step.keys.piece
         label: "Password of the file"
         problem: step.keys.passphraseProblem
-        onProblemChanged: if (problem.length > 0) Accessible.announce(problem)
         onAccepted: step.go()
     }
 

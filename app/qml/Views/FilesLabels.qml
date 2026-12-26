@@ -118,7 +118,7 @@ ListView {
                     id: titleHover
                 }
                 ToolTip {
-                    visible: titleHover.hovered && title.truncated
+                    visible: (titleHover.hovered || row.ListView.isCurrentItem && list.activeFocus) && title.truncated
                     text: row.name
                 }
             }

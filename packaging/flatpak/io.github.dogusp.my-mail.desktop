@@ -2,7 +2,7 @@
 Type=Application
 Name=my-mail
 GenericName=Mail Client
-Comment=Read and write your Microsoft 365 and Outlook.com mail
+Comment=Read and write your mail, and keep your calendar and contacts
 Icon=io.github.dogusp.my-mail
 Exec=my-mail %u
 Terminal=false

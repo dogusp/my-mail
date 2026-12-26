@@ -1178,7 +1178,11 @@ async fn a_cut_takes_new_files_along_and_leaves_the_old_ones() {
         let cut = world.cut("Stand-up", key(4, 5, 9), wish, Telling::People);
         let cut = cut.await;
         if refused {
-            assert_eq!(refusal(cut), Refusal::TooLarge);
+            // The new series was there by then, and is deleted again.
+            let Err(CalendarError::TakenBack(why)) = cut else {
+                panic!("{cut:?}")
+            };
+            assert_eq!(why.refusal(), Some(Refusal::TooLarge));
             assert_eq!((world.count(), world.told()), (1, told));
             continue;
         }

@@ -62,7 +62,7 @@ pub const fn telling(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use my_mail_model::{
         Answer, AttendeeKind, Changeable, ClaimedAddress, Day, DisplayName, EventDraft, EventKind,
         EventSeen, EventTime, EventWish, Invited, Invitee, Mailbox, NewItemKey, Online, PlaceName,
@@ -71,7 +71,7 @@ mod tests {
 
     use super::*;
 
-    fn meeting(people: &[&str], is_own: bool) -> EventRecord {
+    pub(in crate::calendar) fn meeting(people: &[&str], is_own: bool) -> EventRecord {
         let first = Day::EPOCH;
         EventRecord {
             id: "event-1".parse().unwrap(),

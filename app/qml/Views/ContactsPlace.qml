@@ -135,7 +135,7 @@ Item {
                 }
                 ToolTip {
                     objectName: "lockToolTip"
-                    visible: lockHover.hovered
+                    visible: (lockHover.hovered || row.focusShown) && row.readOnly
                     text: "Only your company can change it"
                 }
             }

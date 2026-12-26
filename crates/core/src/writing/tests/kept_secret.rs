@@ -579,6 +579,7 @@ async fn answer_to_a_hidden_one(bench: &mut Bench, kind: AnswerKind) -> ComposeI
     let note = OpenedNote {
         protection: MessageProtection::Encrypted,
         subject: Some(Subject::new(REAL)),
+        hides_subject: true,
         key: None,
     };
     bench.store.note_opened(message, note).await.unwrap();

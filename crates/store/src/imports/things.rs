@@ -8,15 +8,19 @@
 //! - **A change that stopped asks nobody.** It is let go, and what it was about is told as missing or as not certain ([`Store::settle_import_things`]).
 //! - **What came in is known by the id its server gave it, and by the text kept of it then.** Taking it out goes by these: what the
 //!   user changed since stays.
+//! - **The calendar goes only when nothing of the user's is in it or on its way there** ([`Store::remove_import_target`]). They delete a
+//!   calendar with what waits in it themselves, and are asked first ([`Store::delete_calendar`]); here nobody was.
 
 use my_mail_model::{
-    AccountId, ContactNews, EventNews, EventOutcome, FolderName, Kept, RemoteId, Timestamp,
+    AccountId, CalendarCall, CalendarWork, ContactCall, ContactNews, ContactWork, EventNews,
+    EventOutcome, FolderName, GroupKey, Kept, RemoteId, Timestamp,
 };
 use rusqlite::params;
 
 use super::losses::{self, LossAbout, LossToAdd};
 use super::{FileText, ImportId, ImportKind, ImportState, ImportSums, one, signed, unsigned};
 use crate::calendars::changes::{self, ItemCall, ItemState, ItemsAdded, NewItemChange};
+use crate::calendars::is_in_use;
 use crate::calendars::large::{Safe, columns, from_columns};
 use crate::calendars::outcomes::{
     CALENDAR_GONE, CHANGED_ELSEWHERE, FATE_UNKNOWN, GONE, ItemEnd, ItemOutcome,
@@ -112,6 +116,8 @@ pub struct ImportTarget {
     pub remote_id: Option<String>,
     /// It is a group that is only a name on each contact.
     pub is_only_named: bool,
+    /// It was to be taken out again, and stays because something is in it or on its way there.
+    pub is_in_use: bool,
     /// How many events or contacts were chosen.
     pub chosen: u64,
     /// What became of them so far. Bytes are not counted.
@@ -317,6 +323,36 @@ fn add_change(db: Db<'_>, change: &NewItemChange) -> Result<Option<i64>, StoreEr
     match changes::add(db, std::slice::from_ref(change), None)? {
         ItemsAdded::Step(step) => Ok(Some(step)),
         ItemsAdded::StillMoving | ItemsAdded::Changed | ItemsAdded::Gone => Ok(None),
+    }
+}
+
+/// Whether the user has something in the calendar or the group that `change` deletes, or on its way there. Anything but such a deletion is
+/// none of an import's: then nothing is deleted.
+fn is_target_in_use(db: Db<'_>, change: &NewItemChange) -> Result<bool, StoreError> {
+    match &change.call {
+        ItemCall::Calendar(CalendarCall {
+            work: CalendarWork::Delete { calendar },
+            ..
+        }) => is_in_use(db, change.account, calendar),
+        ItemCall::Contact(ContactCall {
+            place,
+            work:
+                ContactWork::DeleteGroup {
+                    group: GroupKey::Item(group),
+                    ..
+                },
+            ..
+        }) => {
+            let Some(place) = people::PlaceRow::named(db, change.account, place)? else {
+                return Ok(false);
+            };
+            let Some(group) = people::GroupRow::named(db, place.id, group.as_str())? else {
+                return Ok(false);
+            };
+            Ok(people::has_people(db, group.id)?
+                || !ChangeRow::naming_group(db, group.id)?.is_empty())
+        }
+        _ => Ok(true),
     }
 }
 
@@ -950,7 +986,7 @@ fn live_sums(db: Db<'_>, id: ImportId) -> Result<Vec<(ImportKind, ImportSums)>, 
 fn targets(db: Db<'_>, id: ImportId) -> Result<Vec<ImportTarget>, StoreError> {
     let live = live_sums(db, id)?;
     let rows = db.all(
-        "SELECT kind, name, state, place, remote_id, is_only_named, chosen, there, failed, unsure, removed, unnamed, changed \
+        "SELECT kind, name, state, place, remote_id, is_only_named, chosen, there, failed, unsure, removed, unnamed, changed, is_in_use \
          FROM import_targets WHERE import_id = ?1 ORDER BY kind",
         [id.0],
         |row| {
@@ -974,6 +1010,7 @@ fn targets(db: Db<'_>, id: ImportId) -> Result<Vec<ImportTarget>, StoreError> {
                 place: None,
                 remote_id: row.get(4)?,
                 is_only_named: row.get(5)?,
+                is_in_use: row.get(13)?,
                 chosen: number(6)?,
                 sums: kept,
             };
@@ -1033,6 +1070,26 @@ fn make_target(
     };
     note_call(db, &call)?;
     Ok(ThingSent::Go)
+}
+
+/// Whether the deletion of what an import made is on its way.
+fn is_target_going(db: Db<'_>, id: ImportId, kind: ImportKind) -> Result<bool, StoreError> {
+    db.exists(
+        "SELECT 1 FROM import_calls WHERE import_id = ?1 AND kind = ?2 AND does = 'remove_target'",
+        params![id.0, kind.word()],
+    )
+}
+
+/// Notes whether what an import made has to stay because it is in use.
+fn note_use(db: Db<'_>, id: ImportId, kind: ImportKind, is_in_use: bool) -> Result<(), StoreError> {
+    if is_in_use {
+        tracing::info!("what an import made is in use, and stays");
+    }
+    db.run(
+        "UPDATE import_targets SET is_in_use = ?3 WHERE import_id = ?1 AND kind = ?2 AND state = 'there'",
+        params![id.0, kind.word(), is_in_use],
+    )?;
+    Ok(())
 }
 
 fn remove(
@@ -1501,8 +1558,9 @@ impl Store {
         .await
     }
 
-    /// Stores the deletion of the calendar or the group an import made. Whoever asks knows that nothing is in it. Says whether it is on its
-    /// way.
+    /// Stores the deletion of the calendar or the group an import made. Whoever asks knows from the server that nothing is in it. That can be
+    /// old by now, and says nothing of what the user did here and no server has yet: when anything at all is in it, or waits for it, it stays as
+    /// it is, and that is noted ([`ImportTarget::is_in_use`]). Says whether the deletion is on its way.
     ///
     /// # Errors
     ///
@@ -1521,12 +1579,22 @@ impl Store {
                 "SELECT 1 FROM import_targets WHERE import_id = ?1 AND kind = ?2 AND state = 'there'",
                 params![id.0, kind.word()],
             )?;
-            if !is_there || account_in(db, id, &[ImportState::Removing])? != Some(change.account) {
+            if !is_there
+                || is_target_going(db, id, kind)?
+                || account_in(db, id, &[ImportState::Removing])? != Some(change.account)
+            {
+                return Ok(false);
+            }
+            // In this transaction: whatever comes later finds a calendar that is being deleted, and is refused.
+            if is_target_in_use(db, change)? {
+                note_use(db, id, kind, true)?;
                 return Ok(false);
             }
             let Some(number) = add_change(db, change)? else {
                 return Ok(false);
             };
+            // It may have been in use when this was tried before my-mail ended.
+            note_use(db, id, kind, false)?;
             let call = Call {
                 change: number,
                 import: id,
@@ -1538,6 +1606,35 @@ impl Store {
             };
             note_call(db, &call)?;
             Ok(true)
+        })
+        .await
+    }
+
+    /// Notes why the calendar or the group of an import that is being taken out needs no deletion: something is in it, as the server says, so
+    /// it stays (`is_in_use`), or somebody deleted it already. Nothing changes of one that isn't there, or that is on its way out.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn note_import_target(
+        &self,
+        id: ImportId,
+        kind: ImportKind,
+        is_in_use: bool,
+    ) -> Result<(), StoreError> {
+        self.durable_step(move |db| {
+            if is_target_going(db, id, kind)?
+                || account_in(db, id, &[ImportState::Removing])?.is_none() {
+                return Ok(());
+            }
+            if is_in_use {
+                return note_use(db, id, kind, true);
+            }
+            db.run(
+                "UPDATE import_targets SET state = 'removed', is_in_use = 0 WHERE import_id = ?1 AND kind = ?2 AND state = 'there'",
+                params![id.0, kind.word()],
+            )?;
+            Ok(())
         })
         .await
     }

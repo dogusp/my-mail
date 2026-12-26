@@ -16,7 +16,7 @@ use common::{
 };
 use my_mail_dav::fake::{Fault, Manner};
 use my_mail_dav::{
-    BadAnswer, DavError, Deleted, Item, Kind, Outcome, Split, Telling, Told, name_for,
+    BadAnswer, DavError, Deleted, Item, Kind, Outcome, Second, Split, Telling, Told, name_for,
 };
 use my_mail_ical::{Address, Answer, Calendar, CardVersion, Contact};
 
@@ -496,6 +496,28 @@ async fn a_deletion_is_done_whatever_happens() {
     }
 }
 
+/// Somebody deleted the whole calendar: what was in it is gone, and nobody asks for ever. A server that is away for a moment says `404` to
+/// everything, which proves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_in_a_deleted_calendar_is_gone_with_it() {
+    let account = calendars(Manner::default()).await;
+    account.fake.add_collection(Kind::Calendars, "home", "Home");
+    account.fake.put("work", "a.ics", text("a", ""));
+    let item = account.only().await;
+    let (dav, homes, at) = (&account.dav, &account.homes, &account.at);
+    let wished = event("a", "SUMMARY:Other");
+    let delete = || dav.delete(homes, &item, Telling::Nobody);
+    let change = || dav.change(homes, at, &item, &wished, Telling::Nobody);
+    account.fake.fail("", "", Fault::status(404), usize::MAX);
+    assert_eq!(delete().await.unwrap_err(), DavError::OutcomeUnknown);
+    assert_eq!(change().await.unwrap_err(), DavError::OutcomeUnknown);
+    account.fake.recover();
+    assert_eq!(account.fake.names("work"), ["a.ics"]);
+    account.fake.remove_collection("work");
+    assert!(matches!(delete().await, Ok(Deleted::Done(_))));
+    assert!(matches!(change().await, Ok(Outcome::Gone)));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_hears_of_anything_without_the_users_word() {
     let account = calendars(scheduling()).await;
@@ -842,6 +864,343 @@ async fn cut(account: &Account) -> (Item<Calendar>, Calendar, Calendar) {
     (item, before.to_calendar(), after.to_calendar())
 }
 
+/// The next cut gets as far as the new series: the server breaks off each time the old one is to end.
+fn cut_off(account: &Account) {
+    account.fake.fail("PUT", "a.ics", Fault::status(500), 3);
+}
+
+/// A cut that can be made again and again, as after a crash.
+struct Cutting {
+    account: Account,
+    item: Item<Calendar>,
+    before: Calendar,
+    after: Calendar,
+}
+
+impl Cutting {
+    async fn new() -> Self {
+        let account = calendars(scheduling()).await;
+        let (item, before, after) = cut(&account).await;
+        Self {
+            account,
+            item,
+            before,
+            after,
+        }
+    }
+
+    async fn split(&self) -> Result<Split, DavError> {
+        let account = &self.account;
+        let split = account.dav.split(
+            &account.homes,
+            &account.at,
+            &self.item,
+            &self.before,
+            &self.after,
+            "b.ics",
+            Telling::People,
+        );
+        split.await
+    }
+
+    /// Refused for good: why, and what became of the new series.
+    async fn refused(&self) -> (DavError, Second) {
+        match self.split().await.unwrap() {
+            Split::Refused { error, second } => (error, second),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.account.fake.names("work")
+    }
+}
+
+const BOTH: [&str; 2] = ["REQUEST ben@example.com", "CANCEL ben@example.com"];
+
+/// The server takes the new series and never lets the old one end: nobody is left with all later meetings twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_that_is_refused_for_good_leaves_the_old_series_alone() {
+    for status in [403, 413, 507] {
+        // The new series is made by the call that is refused, or by one before it.
+        for is_there in [false, true] {
+            let cutting = Cutting::new().await;
+            let fake = &cutting.account.fake;
+            let whole = fake.text("work", "a.ics");
+            if is_there {
+                cut_off(&cutting.account);
+                assert_eq!(cutting.split().await.unwrap_err(), DavError::Server(500));
+                assert_eq!(cutting.names(), ["a.ics", "b.ics"]);
+            }
+            fake.fail("PUT", "a.ics", Fault::status(status), 99);
+            let (error, second) = cutting.refused().await;
+            assert!(error.is_final(), "{error:?}");
+            let told = Told::ByServer {
+                not_reached: Vec::new(),
+            };
+            assert_eq!(second, Second::TakenBack(told), "{status} {is_there}");
+            assert_eq!(cutting.names(), ["a.ics"]);
+            assert_eq!(fake.text("work", "a.ics"), whole);
+            assert_eq!(fake.told(), BOTH, "{status} {is_there}");
+            // The server thinks better of it.
+            fake.recover();
+            assert!(matches!(cutting.split().await.unwrap(), Split::Done { .. }));
+            assert_eq!(cutting.names(), ["a.ics", "b.ics"]);
+        }
+    }
+}
+
+/// A server that writes in its own way what it is given: what it made of the new series is known to the call that sent it, and to no other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_server_added_itself_is_nobody_elses_work() {
+    for is_there in [false, true] {
+        let cutting = Cutting::new().await;
+        let fake = &cutting.account.fake;
+        fake.behave(|manner| manner.adds = true);
+        if is_there {
+            cut_off(&cutting.account);
+            assert_eq!(cutting.split().await.unwrap_err(), DavError::Server(500));
+        }
+        fake.fail("PUT", "a.ics", Fault::status(403), 99);
+        let (_, second) = cutting.refused().await;
+        if is_there {
+            assert_eq!(second, Second::Unsure);
+            assert_eq!(cutting.names(), ["a.ics", "b.ics"]);
+        } else {
+            assert!(matches!(second, Second::TakenBack(_)), "{second:?}");
+            assert_eq!(cutting.names(), ["a.ics"]);
+        }
+    }
+}
+
+/// The new series is refused itself. One an earlier call made goes too, as nothing will ever end the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_series_that_is_refused_leaves_nothing_behind() {
+    let cutting = Cutting::new().await;
+    let fake = &cutting.account.fake;
+    fake.fail("PUT", "b.ics", Fault::status(507), 1);
+    assert_eq!(cutting.refused().await, (DavError::Full, Second::Missing));
+    assert_eq!(cutting.names(), ["a.ics"]);
+    assert_eq!(fake.told(), [""; 0]);
+
+    cut_off(&cutting.account);
+    assert_eq!(cutting.split().await.unwrap_err(), DavError::Server(500));
+    fake.fail("PUT", "b.ics", Fault::status(507), 1);
+    let (error, second) = cutting.refused().await;
+    assert_eq!(error, DavError::Full);
+    assert!(matches!(second, Second::TakenBack(_)), "{second:?}");
+    assert_eq!(cutting.names(), ["a.ics"]);
+    assert_eq!(fake.told(), BOTH);
+}
+
+/// The request that ends the old series may still arrive when nobody heard what came of it: the new one is all there would be then.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_taken_back_after_a_request_nobody_knows_the_outcome_of() {
+    for unknown in [Fault::LostRequest, Fault::status(502)] {
+        let cutting = Cutting::new().await;
+        let fake = &cutting.account.fake;
+        fake.fail("PUT", "a.ics", unknown, 1);
+        fake.fail("PUT", "a.ics", Fault::status(403), 99);
+        assert_eq!(cutting.split().await.unwrap_err(), DavError::OutcomeUnknown);
+        assert_eq!(cutting.names(), ["a.ics", "b.ics"]);
+        assert_eq!(fake.told(), BOTH[..1]);
+        // The next call sees that it did not end, and is told so without a doubt.
+        let (error, second) = cutting.refused().await;
+        assert!(matches!(error, DavError::Forbidden(_)), "{error:?}");
+        assert!(matches!(second, Second::TakenBack(_)), "{second:?}");
+        assert_eq!(cutting.names(), ["a.ics"]);
+        assert_eq!(fake.told(), BOTH);
+    }
+    // It did arrive.
+    let cutting = Cutting::new().await;
+    let fake = &cutting.account.fake;
+    fake.fail("PUT", "a.ics", Fault::LostAnswer, 1);
+    fake.fail("PUT", "a.ics", Fault::status(403), 99);
+    assert!(matches!(cutting.split().await.unwrap(), Split::Done { .. }));
+    assert_eq!(cutting.names(), ["a.ics", "b.ics"]);
+}
+
+/// Where the new series is somebody else's work by now, can't be deleted or can't be looked at, it stays, and that is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_series_that_has_to_stay_is_told_as_a_doubt() {
+    for case in ["theirs", "undeletable", "unseen", "ended"] {
+        let cutting = Cutting::new().await;
+        let fake = &cutting.account.fake;
+        let old = fake.text("work", "a.ics").unwrap();
+        match case {
+            "theirs" => {
+                cut_off(&cutting.account);
+                assert_eq!(cutting.split().await.unwrap_err(), DavError::Server(500));
+                let made = fake.text("work", "b.ics").unwrap();
+                let theirs = made.replace("END:VEVENT", "LOCATION:Theirs\r\nEND:VEVENT");
+                fake.put("work", "b.ics", theirs);
+            }
+            "undeletable" => fake.fail("DELETE", "b.ics", Fault::status(403), 99),
+            "unseen" => {
+                cut_off(&cutting.account);
+                assert_eq!(cutting.split().await.unwrap_err(), DavError::Server(500));
+                fake.fail("PUT", "b.ics", Fault::status(403), 99);
+                fake.fail("GET", "b.ics", Fault::status(403), 99);
+            }
+            _ => {
+                // It is the old one when it is looked at first, and repeats in another way when the new one is to go.
+                let still = Fault::Answer {
+                    status: 200,
+                    headers: vec![("etag".into(), cutting.item.version().unwrap().into())],
+                    body: old.clone().into_bytes(),
+                };
+                fake.put("work", "a.ics", old.replace("DAILY", "WEEKLY"));
+                fake.fail("GET", "a.ics", still, 1);
+            }
+        }
+        fake.fail("PUT", "a.ics", Fault::status(403), 99);
+        let (error, second) = cutting.refused().await;
+        assert!(matches!(error, DavError::Forbidden(_)), "{case}: {error:?}");
+        assert_eq!(second, Second::Unsure, "{case}");
+        assert_eq!(cutting.names(), ["a.ics", "b.ics"], "{case}");
+        assert_eq!(fake.told(), BOTH[..1], "{case}: nobody gets a cancellation");
+    }
+}
+
+/// Somebody else changed the old series, or deleted it, and the new one of this cut has to go again: a server that refuses that for good, or won't
+/// show the new one, is told as that, each time, and is not asked for ever what became of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_series_that_cannot_go_after_somebody_else_was_faster_is_told() {
+    for case in ["before", "between", "deleted between", "unseen"] {
+        let cutting = Cutting::new().await;
+        let fake = &cutting.account.fake;
+        let old = fake.text("work", "a.ics").unwrap();
+        let theirs = old.replace("END:VEVENT", "LOCATION:Theirs\r\nEND:VEVENT");
+        // It is the old one when it is looked at first, and another one when it is to end.
+        let still = Fault::Answer {
+            status: 200,
+            headers: vec![("etag".into(), cutting.item.version().unwrap().into())],
+            body: old.into_bytes(),
+        };
+        match case {
+            "before" | "unseen" => {
+                cut_off(&cutting.account);
+                assert_eq!(cutting.split().await.unwrap_err(), DavError::Server(500));
+                fake.put("work", "a.ics", theirs);
+            }
+            "between" => {
+                fake.put("work", "a.ics", theirs);
+                fake.fail("GET", "a.ics", still, 1);
+            }
+            _ => {
+                fake.remove("work", "a.ics");
+                fake.fail("GET", "a.ics", still, 1);
+            }
+        }
+        let refused = if case == "unseen" { "GET" } else { "DELETE" };
+        fake.fail(refused, "b.ics", Fault::status(403), 99);
+        let (error, second) = cutting.refused().await;
+        assert!(matches!(error, DavError::Forbidden(_)), "{case}: {error:?}");
+        assert_eq!(second, Second::Unsure, "{case}");
+        assert!(cutting.names().contains(&"b.ics".to_owned()), "{case}");
+        assert_eq!(fake.told(), BOTH[..1], "{case}: nobody gets a cancellation");
+        if case == "deleted between" {
+            // From now on the new one is all there is.
+            assert!(matches!(cutting.split().await.unwrap(), Split::Gone));
+            continue;
+        }
+        let (_, second) = cutting.refused().await;
+        assert_eq!(second, Second::Unsure, "{case}, once more");
+        // A server that is only away is asked again, and in the end the new one goes.
+        fake.recover();
+        fake.fail(refused, "b.ics", Fault::status(503), 9);
+        let error = cutting.split().await.unwrap_err();
+        assert!(!error.is_final(), "{case}: {error:?}");
+        fake.recover();
+        let split = cutting.split().await.unwrap();
+        let is_taken_back = matches!(
+            split,
+            Split::ChangedElsewhere {
+                is_taken_back: true,
+                ..
+            }
+        );
+        assert!(is_taken_back, "{case}: {split:?}");
+        assert_eq!(cutting.names(), ["a.ics"], "{case}");
+        assert_eq!(fake.told(), BOTH, "{case}");
+    }
+}
+
+/// The old series can't be looked at right before the new one is to go: that is a doubt too, and no plain refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_series_that_is_not_shown_any_more_keeps_the_new_one() {
+    let cutting = Cutting::new().await;
+    let fake = &cutting.account.fake;
+    let still = Fault::Answer {
+        status: 200,
+        headers: vec![("etag".into(), cutting.item.version().unwrap().into())],
+        body: fake.text("work", "a.ics").unwrap().into_bytes(),
+    };
+    fake.fail("GET", "a.ics", still, 1);
+    fake.fail("GET", "a.ics", Fault::status(403), 99);
+    fake.fail("PUT", "a.ics", Fault::status(403), 99);
+    let (error, second) = cutting.refused().await;
+    assert!(matches!(error, DavError::Forbidden(_)), "{error:?}");
+    assert_eq!(second, Second::Unsure);
+    assert_eq!(cutting.names(), ["a.ics", "b.ics"]);
+    assert_eq!(fake.told(), BOTH[..1]);
+}
+
+/// An earlier call made the new series and deleted it again, and nobody heard of that. To the guests' programs it is news only with a higher
+/// `SEQUENCE`. One that is there is asked for as it was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_series_that_is_not_there_any_more_is_made_as_a_later_version() {
+    let mut cutting = Cutting::new().await;
+    let mut later = cutting.after.clone();
+    let now = "2026-12-01T09:00:00Z".parse().unwrap();
+    for event in later.series[0].events_mut() {
+        event.touch(now, true);
+    }
+    let version = async |cutting: &Cutting| {
+        let Account { dav, at, .. } = &cutting.account;
+        let version = dav
+            .version_to_split(at, "b.ics", &cutting.after, &later)
+            .await;
+        version.cloned()
+    };
+    assert_eq!(version(&cutting).await.unwrap().to_text(), later.to_text());
+    // The one that was sent is there.
+    cut_off(&cutting.account);
+    assert_eq!(cutting.split().await.unwrap_err(), DavError::Server(500));
+    let sent = cutting.after.to_text();
+    assert_eq!(version(&cutting).await.unwrap().to_text(), sent);
+    // The later one is, from a try in between.
+    cutting.account.fake.remove("work", "b.ics");
+    cutting.after = later.clone();
+    cut_off(&cutting.account);
+    assert_eq!(cutting.split().await.unwrap_err(), DavError::Server(500));
+    cutting.after = Calendar::read(sent.as_bytes()).unwrap();
+    assert_eq!(version(&cutting).await.unwrap().to_text(), later.to_text());
+    // What is refused for good is said by the cut itself; what passes is waited for.
+    let fake = &cutting.account.fake;
+    fake.fail("GET", "b.ics", Fault::status(403), 99);
+    assert_eq!(version(&cutting).await.unwrap().to_text(), sent);
+    fake.recover();
+    fake.fail("GET", "b.ics", Fault::status(503), 99);
+    assert!(!version(&cutting).await.unwrap_err().is_final());
+}
+
+/// While the server is only away or busy the new series stays, and the same call goes on from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_in_trouble_takes_nothing_back() {
+    for status in [429, 503] {
+        let cutting = Cutting::new().await;
+        let fake = &cutting.account.fake;
+        fake.fail("PUT", "a.ics", Fault::status(status), 99);
+        let error = cutting.split().await.unwrap_err();
+        assert!(!error.is_final(), "{status}: {error:?}");
+        assert_eq!(cutting.names(), ["a.ics", "b.ics"], "{status}");
+        fake.recover();
+        assert!(matches!(cutting.split().await.unwrap(), Split::Done { .. }));
+        assert_eq!(fake.told().len(), 2, "{status}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_series_is_split_once_whatever_happens() {
     for (accident, fault) in accidents() {
@@ -888,7 +1247,7 @@ async fn a_series_is_split_once_whatever_happens() {
 async fn a_series_changed_elsewhere_is_not_left_split_in_half() {
     let account = calendars(scheduling()).await;
     let (item, before, after) = cut(&account).await;
-    account.fake.fail("PUT", "a.ics", Fault::status(507), 1);
+    cut_off(&account);
     let split = async || {
         account
             .dav
@@ -903,14 +1262,22 @@ async fn a_series_changed_elsewhere_is_not_left_split_in_half() {
             )
             .await
     };
-    assert_eq!(split().await.unwrap_err(), DavError::Full);
+    assert_eq!(split().await.unwrap_err(), DavError::Server(500));
     assert_eq!(account.fake.names("work"), ["a.ics", "b.ics"]);
     // Before the second try somebody writes another title: the series has all its meetings, and the second one is taken back.
     let theirs = |rule: &str| text("a", &format!("{rule}\r\nSUMMARY:Theirs\r\n{MINE}"));
     account
         .fake
         .put("work", "a.ics", theirs("RRULE:FREQ=DAILY;COUNT=6"));
-    assert!(matches!(split().await.unwrap(), Split::ChangedElsewhere(_)));
+    let split = split().await.unwrap();
+    let is_taken_back = matches!(
+        split,
+        Split::ChangedElsewhere {
+            is_taken_back: true,
+            ..
+        }
+    );
+    assert!(is_taken_back, "{split:?}");
     assert_eq!(account.fake.names("work"), ["a.ics"]);
     assert_eq!(
         account.fake.told(),
@@ -926,7 +1293,7 @@ async fn a_second_series_stays_where_the_first_does_not_have_its_meetings() {
     for is_deleted in [false, true] {
         let account = calendars(scheduling()).await;
         let (item, before, after) = cut(&account).await;
-        account.fake.fail("PUT", "a.ics", Fault::status(507), 1);
+        cut_off(&account);
         let split = async || {
             account
                 .dav
@@ -941,7 +1308,7 @@ async fn a_second_series_stays_where_the_first_does_not_have_its_meetings() {
                 )
                 .await
         };
-        assert_eq!(split().await.unwrap_err(), DavError::Full);
+        assert_eq!(split().await.unwrap_err(), DavError::Server(500));
         let second = account.fake.text("work", "b.ics");
         let told = account.fake.told();
         if is_deleted {
@@ -951,7 +1318,10 @@ async fn a_second_series_stays_where_the_first_does_not_have_its_meetings() {
         } else {
             let theirs = text("a", &format!("RRULE:FREQ=WEEKLY;COUNT=6\r\n{MINE}"));
             account.fake.put("work", "a.ics", theirs);
-            assert!(matches!(split().await.unwrap(), Split::ChangedElsewhere(_)));
+            assert!(matches!(
+                split().await.unwrap(),
+                Split::ChangedElsewhere { .. }
+            ));
             assert_eq!(account.fake.names("work"), ["a.ics", "b.ics"]);
         }
         assert_eq!(account.fake.text("work", "b.ics"), second);
@@ -1114,7 +1484,10 @@ async fn another_event_under_the_chosen_name_is_never_taken_for_it() {
     account
         .fake
         .put("work", "a.ics", text("a", "SUMMARY:Theirs\r\n"));
-    assert!(matches!(split().await.unwrap(), Split::ChangedElsewhere(_)));
+    assert!(matches!(
+        split().await.unwrap(),
+        Split::ChangedElsewhere { .. }
+    ));
     assert_eq!(account.fake.text("work", "b.ics"), Some(other));
     assert_eq!(account.fake.told(), [""; 0]);
 }

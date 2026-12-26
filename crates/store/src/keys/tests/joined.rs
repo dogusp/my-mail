@@ -109,7 +109,11 @@ fn forms() -> impl Strategy<Value = BTreeMap<FormId, Form>> {
 fn withdrawals() -> impl Strategy<Value = BTreeMap<KeyRef, KeyWithdrawal>> {
     let one = (
         0..3_u8,
-        some(&[WhyWithdrawn::Unsafe, WhyWithdrawn::Retired]),
+        some(&[
+            WhyWithdrawn::Unsafe,
+            WhyWithdrawn::Other,
+            WhyWithdrawn::Retired,
+        ]),
         proptest::option::of(0..3_i64),
         some(&[KeySource::Mail, KeySource::Domain, KeySource::Own]),
         0..3_i64,
@@ -353,7 +357,7 @@ fn act() -> impl Strategy<Value = Act> {
         1 => key().prop_map(Act::BackUp),
         2 => key().prop_map(Act::Remove),
         1 => key().prop_map(Act::Use),
-        1 => (key(), some(&[WhyWithdrawn::Unsafe, WhyWithdrawn::Retired]))
+        1 => (key(), some(&[WhyWithdrawn::Unsafe, WhyWithdrawn::Other, WhyWithdrawn::Retired]))
             .prop_map(|(key, why)| Act::Withdraw(key, why)),
         1 => some(&[KeyWord::Nothing, KeyWord::Same, KeyWord::Other]).prop_map(Act::Say),
         1 => Just(Act::RemoveOthers),

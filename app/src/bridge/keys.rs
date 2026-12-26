@@ -6,7 +6,7 @@ use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
 use my_mail_core::keys::{KeyReminder, KeysEvent};
-use my_mail_core::{Command, Event, SearchEvent, Timestamp};
+use my_mail_core::{Command, Event, SearchEvent, SettingChange, Settings, Timestamp};
 use zeroize::Zeroizing;
 
 use super::desktop::{ffi::copy_to_clipboard, parent_window};
@@ -40,6 +40,8 @@ pub mod qobject {
         #[qproperty(i32, damaged_files, READ, NOTIFY)]
         #[qproperty(bool, can_work, READ, NOTIFY)]
         #[qproperty(QVariant, inside, READ, NOTIFY)]
+        #[qproperty(bool, signs, READ, NOTIFY)]
+        #[qproperty(bool, offers, READ, NOTIFY)]
         #[qproperty(QString, failure, READ, NOTIFY)]
         #[qproperty(QString, failure_details, READ, NOTIFY)]
         #[qproperty(QString, step, READ, NOTIFY)]
@@ -80,6 +82,14 @@ pub mod qobject {
         /// Whether encrypted mail is found by its text.
         #[qinvokable]
         fn find_inside(self: Pin<&mut KeyPage>, on: bool);
+
+        /// Whether every message is signed.
+        #[qinvokable]
+        fn set_signs_all(self: &KeyPage, on: bool);
+
+        /// Whether encrypting is offered when everybody can read it.
+        #[qinvokable]
+        fn set_offers_encryption(self: &KeyPage, on: bool);
 
         /// What went wrong, onto the clipboard.
         #[qinvokable]
@@ -226,6 +236,8 @@ pub struct KeysRust {
     damaged_files: i32,
     can_work: bool,
     inside: QVariant,
+    signs: bool,
+    offers: bool,
     failure: QString,
     failure_details: QString,
     step: QString,
@@ -252,6 +264,7 @@ pub struct KeysRust {
 impl Default for KeysRust {
     fn default() -> Self {
         let face = Face::default();
+        let settings = Settings::default();
         Self {
             rows: face.rows.to_qt(),
             ask_when: face.ask_when.to_qt(),
@@ -259,6 +272,8 @@ impl Default for KeysRust {
             damaged_files: face.damaged_files.to_qt(),
             can_work: face.can_work.to_qt(),
             inside: face.inside.to_qt(),
+            signs: settings.sign_mail,
+            offers: settings.offer_encryption,
             failure: face.failure.to_qt(),
             failure_details: face.failure_details.to_qt(),
             step: face.step.to_qt(),
@@ -285,7 +300,8 @@ impl Default for KeysRust {
 }
 
 impl cxx_qt::Initialize for qobject::KeyPage {
-    fn initialize(self: Pin<&mut Self>) {
+    fn initialize(mut self: Pin<&mut Self>) {
+        self.as_mut().refresh_settings();
         let thread = self.qt_thread();
         hub::attach_keys(thread.clone());
         let Some(context) = context::get() else {
@@ -298,7 +314,10 @@ impl cxx_qt::Initialize for qobject::KeyPage {
                 Event::Accounts(_)
                     | Event::FileChosen { .. }
                     | Event::Keys(
-                        KeysEvent::Page(_) | KeysEvent::Done { .. } | KeysEvent::NotDone { .. }
+                        KeysEvent::Page(_)
+                            | KeysEvent::Done { .. }
+                            | KeysEvent::NotDone { .. }
+                            | KeysEvent::Counted { .. }
                     )
                     | Event::Search(SearchEvent::InsideEncrypted(_))
             ) {
@@ -389,6 +408,27 @@ impl qobject::KeyPage {
 
     fn find_inside(self: Pin<&mut Self>, on: bool) {
         self.with(|view, _| view.find_inside(on));
+    }
+
+    /// Shows the settings as they are now.
+    pub(crate) fn refresh_settings(mut self: Pin<&mut Self>) {
+        let settings = hub::settings();
+        if self.signs != settings.sign_mail {
+            self.as_mut().rust_mut().signs = settings.sign_mail;
+            self.as_mut().signs_changed();
+        }
+        if self.offers != settings.offer_encryption {
+            self.as_mut().rust_mut().offers = settings.offer_encryption;
+            self.offers_changed();
+        }
+    }
+
+    fn set_signs_all(&self, on: bool) {
+        hub::change_setting(SettingChange::SignMail(on));
+    }
+
+    fn set_offers_encryption(&self, on: bool) {
+        hub::change_setting(SettingChange::OfferEncryption(on));
     }
 
     fn copy_details(&self) {

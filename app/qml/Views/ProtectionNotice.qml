@@ -49,13 +49,9 @@ FocusScope {
             Accessible.announce(spoken)
     }
 
-    property bool held: false
-    onActiveFocusChanged: if (visible) held = activeFocus
-    onVisibleChanged: {
-        if (!visible && held) {
-            held = false
-            Qt.callLater(card.focusLeft)
-        }
+    KeyboardKeeper {
+        place: card
+        onLeft: card.focusLeft()
     }
 
     function tryKey() {

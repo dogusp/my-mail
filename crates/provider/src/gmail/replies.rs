@@ -19,7 +19,7 @@ use my_mail_model::Timestamp;
 
 use super::GmailMailbox;
 use crate::error::ProviderError;
-use crate::replies::{AutomaticReplies, AutomaticRepliesChange, ReplyPeriod};
+use crate::replies::{AutomaticReplies, AutomaticRepliesChange, Narrowed, ReplyPeriod};
 
 /// The beginning of a reply that has only an end.
 const LONG_AGO: Timestamp = Timestamp::from_unix_millis(0);
@@ -50,6 +50,15 @@ const fn audience(vacation: &Vacation) -> OutsideAudience {
     }
 }
 
+const fn narrowed(vacation: &Vacation) -> Option<Narrowed> {
+    match (vacation.only_contacts, vacation.only_domain) {
+        (false, false) => None,
+        (true, false) => Some(Narrowed::Contacts),
+        (false, true) => Some(Narrowed::Organisation),
+        (true, true) => Some(Narrowed::ContactsInOrganisation),
+    }
+}
+
 fn common(vacation: &Vacation) -> AutomaticReplies {
     let text = if vacation.html.trim().is_empty() {
         html_of(&vacation.text)
@@ -66,6 +75,7 @@ fn common(vacation: &Vacation) -> AutomaticReplies {
             },
         },
         outside: audience(vacation),
+        narrowed: narrowed(vacation),
         inside_reply: text.clone(),
         outside_reply: text,
     }
@@ -225,6 +235,20 @@ mod tests {
         let read = common(&plain);
         assert_eq!(read.inside_reply, "I'm &lt;away&gt; &amp; well<br>Ada");
         assert_eq!(read.inside_reply, read.outside_reply);
+    }
+
+    #[test]
+    fn whom_it_is_narrowed_to_is_told() {
+        for (switches, whom) in [
+            ((false, false), None),
+            ((true, false), Some(Narrowed::Contacts)),
+            ((false, true), Some(Narrowed::Organisation)),
+            ((true, true), Some(Narrowed::ContactsInOrganisation)),
+        ] {
+            let mut one = vacation(None, None);
+            (one.only_contacts, one.only_domain) = switches;
+            assert_eq!(common(&one).narrowed, whom);
+        }
     }
 
     #[test]

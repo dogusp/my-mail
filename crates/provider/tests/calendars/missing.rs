@@ -153,6 +153,12 @@ async fn a_cut_overtaken_at_any_moment_leaves_nothing_twice() {
             let what = format!("{} at {moment}: {outcome:?}", world.name);
             match outcome {
                 EventOutcome::ChangedElsewhere(_) => {
+                    assert_eq!((world.count(), was_made), (1, false), "{what}");
+                }
+                // The next try needs another key.
+                EventOutcome::TakenBack(why)
+                    if matches!(*why, EventOutcome::ChangedElsewhere(_)) =>
+                {
                     assert_eq!(world.count(), 1, "{what}");
                     taken_back += usize::from(was_made);
                 }

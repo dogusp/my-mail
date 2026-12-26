@@ -330,6 +330,19 @@ TestCase {
         verify(!findChild(dialog.contentItem, "add-" + data.tag))
     }
 
+    // A window that is low: Save stays, and the arrows read on from it.
+    function test_the_form_scrolls_from_its_buttons() {
+        const dialog = openForm("fillNew")
+        const middle = part(dialog, "formMiddle")
+        dialog.preferredHeight = Math.round(dialog.height - middle.height + 60)
+        tryVerify(() => middle.contentHeight > middle.height && middle.height > 0)
+        part(dialog, "formCancel").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Home)
+        compare(middle.contentY, 0)
+        keyClick(Qt.Key_Down)
+        verify(middle.contentY > 0)
+    }
+
     function test_a_postal_address() {
         const dialog = openForm("fillNew")
         dialog.core.addField("postal")

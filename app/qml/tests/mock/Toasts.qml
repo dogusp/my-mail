@@ -14,6 +14,8 @@ QtObject {
     property bool showing: false
     property int serial: 0
     property var calls: []
+    // It is the toast of a change that counts down: its second button goes alone.
+    property bool countsOn: false
     property var onAct: null
 
     function record(call: string) {
@@ -41,6 +43,10 @@ QtObject {
     }
     function actSecond() {
         record("actSecond")
+        if (countsOn) {
+            secondActionText = ""
+            return
+        }
         showing = false
         onAct = null
     }

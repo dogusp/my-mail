@@ -24,9 +24,9 @@ use tracing::error;
 use crate::actions::organise::Rearranged;
 use crate::actions::{
     self, Acted, Answer, CategoryProblem, CategoryResult, Chosen, ChosenFacts, Deletion,
-    DeletionResult, FolderProblem, FolderResult, HistoryStep, ListedCategory, MessagesReport,
-    RemoteCategory, SenderResult, SenderWork, StepFailure, Touched, Undone, Work, organise, pace,
-    queue, snooze, steps,
+    DeletionResult, FolderProblem, FolderResult, HistoryStep, ListedCategory, LongWait,
+    MessagesReport, RemoteCategory, SenderResult, SenderWork, StepFailure, Touched, Undone, Work,
+    organise, pace, queue, snooze, steps,
 };
 use crate::contents::Contents;
 use crate::db::Db;
@@ -1155,14 +1155,13 @@ impl Store {
         .await
     }
 
-    /// When the user did the oldest thing that has not reached a server yet, `None` when nothing waits. A server that is too busy never ends a
-    /// change, so this is how one that comes to nothing again and again is noticed.
+    /// What the user did at `before` or earlier and has not reached its server yet, by accounts, the longest wait first.
     ///
     /// # Errors
     ///
     /// The read errors of [`Store::accounts`].
-    pub async fn waiting_since(&self) -> Result<Option<Timestamp>, StoreError> {
-        self.call(move |connection, path| pace::waiting_since(Db::new(connection, path)))
+    pub async fn waiting_since(&self, before: Timestamp) -> Result<Vec<LongWait>, StoreError> {
+        self.call(move |connection, path| pace::waiting_since(Db::new(connection, path), before))
             .await
     }
 

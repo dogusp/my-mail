@@ -21,7 +21,8 @@ use super::world::World as _;
 use crate::accounts::TypedPassword;
 use crate::keys::{NoPassphrase, NoStore};
 use crate::protection::{
-    EncryptionMark, NotProtected, Opened, OwnState, ProtectionView, too_large,
+    EncryptionMark, HowKnown, LookedUp, NotProtected, Opened, OwnState, People, ProtectionView,
+    SignatureMark, SubjectInside, too_large,
 };
 
 /// Not to be found anywhere outside.
@@ -745,6 +746,156 @@ async fn it_is_offered_once_and_switched_on_for_those_marked() {
     assert_eq!(state.protection.wanted, MailProtection::None);
 }
 
+fn signs_all(bench: &Bench, is_on: bool) {
+    let settings = &bench.settings;
+    settings.send_modify(|settings| settings.sign_mail = is_on);
+}
+
+fn goes(wanted: MailProtection) -> impl Fn(&DraftState) -> bool {
+    move |state| state.protection.wanted == wanted
+}
+
+/// "Sign every message": nobody chose it for this mail, and it goes signed.
+#[tokio::test]
+async fn whoever_signs_every_message_has_this_one_signed() {
+    let mut bench = Bench::new().await;
+    bench.locks.with(&[]);
+    signs_all(&bench, true);
+    let compose = bench.written(WORDS).await;
+    let state = bench.state(compose, goes(MailProtection::Signed)).await;
+    assert!(state.protection.can && state.protection.signs);
+    assert!(state.protection.bar == ProtectionBar::Nothing);
+    bench.sends(compose).await;
+    bench.outbox_is_empty().await;
+    let sent = bench.graph.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].html.contains("X-Signed: yes") && sent[0].html.contains(WORDS));
+}
+
+#[tokio::test]
+async fn the_setting_counts_at_once_and_what_was_chosen_for_a_mail_stays() {
+    let mut bench = Bench::new().await;
+    bench.locks.with(&[]);
+    let compose = bench.written("Hello").await;
+    bench
+        .state(compose, |state| {
+            state.protection.can && !state.protection.signs
+        })
+        .await;
+    signs_all(&bench, true);
+    bench.state(compose, goes(MailProtection::Signed)).await;
+    signs_all(&bench, false);
+    let state = bench.state(compose, goes(MailProtection::None)).await;
+    assert!(!state.protection.signs);
+    // "Neither", for this mail alone.
+    signs_all(&bench, true);
+    bench.state(compose, goes(MailProtection::Signed)).await;
+    protect(&bench, compose, MailProtection::None);
+    bench.state(compose, goes(MailProtection::None)).await;
+    bench.locks.news.send_modify(|news| *news += 1);
+    bench.subject(compose, "Another");
+    let state = bench
+        .state(compose, |state| state.subject == "Another")
+        .await;
+    assert_eq!(state.protection.wanted, MailProtection::None);
+    assert!(state.protection.signs);
+    let other = bench.open_new().await;
+    bench.state(other, goes(MailProtection::Signed)).await;
+}
+
+/// An account without a key can't, and nothing about it is shown.
+#[tokio::test]
+async fn without_a_key_no_message_is_signed() {
+    let mut bench = Bench::new().await;
+    signs_all(&bench, true);
+    let compose = bench.written(WORDS).await;
+    let state = bench.saved(compose).await;
+    assert_eq!(state.protection, WritingProtection::default());
+    bench.sends(compose).await;
+    bench.outbox_is_empty().await;
+    assert!(!bench.graph.sent()[0].html.contains("X-Signed"));
+}
+
+/// Encrypting is offered beside it, and going back from that is not going unsigned.
+#[tokio::test]
+async fn a_signed_message_is_offered_to_be_encrypted_and_stays_signed_without() {
+    let mut bench = Bench::new().await;
+    bench.locks.with(&[SAM]);
+    signs_all(&bench, true);
+    let compose = bench.written(WORDS).await;
+    let is_offered = |state: &DraftState| {
+        state.protection.wanted == MailProtection::Signed
+            && matches!(state.protection.bar, ProtectionBar::Offer(_))
+    };
+    bench.state(compose, is_offered).await;
+    protect(&bench, compose, MailProtection::Encrypted);
+    let state = bench.state(compose, goes(MailProtection::Encrypted)).await;
+    assert_eq!(state.protection.without(), MailProtection::Signed);
+    bench.locks.with(&[]);
+    blocked(&mut bench, compose).await;
+    bench.send(WritingCommand::SendReadable { compose });
+    let state = bench.state(compose, goes(MailProtection::Signed)).await;
+    assert_eq!(state.protection.without(), MailProtection::None);
+    bench.sends(compose).await;
+    bench.outbox_is_empty().await;
+    assert!(bench.graph.sent()[0].html.contains("X-Signed: yes"));
+}
+
+/// It was promised that every message is signed: one that can't be stops, until the user says that it goes without.
+#[tokio::test]
+async fn what_cannot_be_signed_stops_and_says_why() {
+    const NOT_HERE: locks::Fails = || NotProtected::NotHere;
+    const PASSING: locks::Fails = || NotProtected::Passing;
+    type Case = (fn(&mut State), fn(&ProtectionBar) -> bool);
+    let cases: [Case; 3] = [
+        (
+            |state| state.standing_fails = Some((NOT_HERE, false)),
+            |bar| *bar == ProtectionBar::NotHere,
+        ),
+        (
+            |state| state.standing_fails = Some((PASSING, false)),
+            |bar| *bar == ProtectionBar::KeysSilent,
+        ),
+        (
+            |state| state.own = OwnState::Broken,
+            |bar| *bar == ProtectionBar::OwnKey(OwnKeyTrouble::Broken),
+        ),
+    ];
+    for (goes_wrong, is_said) in cases {
+        let mut bench = Bench::new().await;
+        bench.locks.with(&[]);
+        bench.locks.change(goes_wrong);
+        signs_all(&bench, true);
+        let compose = bench.written(WORDS).await;
+        bench
+            .state(compose, |state| is_said(&state.protection.bar))
+            .await;
+        blocked(&mut bench, compose).await;
+        assert!(bench.graph.sent().is_empty());
+        bench.send(WritingCommand::SendReadable { compose });
+        bench.sends(compose).await;
+        bench.outbox_is_empty().await;
+        assert!(!bench.graph.sent()[0].html.contains("X-Signed"));
+    }
+}
+
+#[tokio::test]
+async fn encrypting_is_offered_only_while_the_user_wants_that() {
+    let mut bench = Bench::new().await;
+    bench.locks.with(&[SAM]);
+    let compose = bench.written("Hello").await;
+    let is_offered = |state: &DraftState| matches!(state.protection.bar, ProtectionBar::Offer(_));
+    bench.state(compose, is_offered).await;
+    let settings = &bench.settings;
+    settings.send_modify(|settings| settings.offer_encryption = false);
+    let state = bench.state(compose, |state| !is_offered(state)).await;
+    // It is there all the same, for whoever looks for it.
+    assert!(state.protection.can);
+    let settings = &bench.settings;
+    settings.send_modify(|settings| settings.offer_encryption = true);
+    bench.state(compose, is_offered).await;
+}
+
 #[tokio::test]
 async fn without_a_key_there_is_nothing_to_see() {
     let mut bench = Bench::new().await;
@@ -823,6 +974,20 @@ async fn at_a_mail_server_everybody_in_bcc_gets_a_letter_of_his_own() {
     }
 }
 
+fn addresses(people: &[Recipient]) -> Vec<&str> {
+    people.iter().map(|one| one.address().as_str()).collect()
+}
+
+/// The outbox says that Paul, who is in Bcc, didn't get it, and that Sam did.
+async fn only_sam_has_it(bench: &mut Bench) {
+    let is_it = |state: &OutboxState| {
+        matches!(state, OutboxState::PartlySent { reason: FailureReason::Refused, got, missed, is_bcc: true }
+            if addresses(got) == [SAM] && addresses(missed) == [PAUL])
+    };
+    let message = bench.outbox(is_it).await;
+    assert!(message.needs_you() && message.is_unsent());
+}
+
 /// One of the parts is refused for good: who has it does not get it twice.
 #[tokio::test]
 async fn a_part_that_is_refused_is_sent_again_alone() {
@@ -835,7 +1000,15 @@ async fn a_part_that_is_refused_is_sent_again_alone() {
     gate.reached().await;
     office.post(1).trouble(Step::End, Trouble::Never);
     gate.open();
-    failed(&mut bench, FailureReason::Refused).await;
+    // It is said who is left out, not that nobody has it.
+    let notice = bench
+        .notice(|told| matches!(told, Notice::Failed { .. }))
+        .await;
+    let Notice::Failed { missed, .. } = notice else {
+        panic!("it is said");
+    };
+    assert_eq!(addresses(&missed), [PAUL]);
+    only_sam_has_it(&mut bench).await;
     let row = bench.store.draft(draft).await.unwrap().unwrap();
     let states: Vec<_> = row.parcels.iter().map(|one| one.state).collect();
     assert_eq!(states, [ParcelState::Sent, ParcelState::Refused]);
@@ -850,7 +1023,7 @@ async fn a_part_that_is_refused_is_sent_again_alone() {
         .await;
     bench.stop().await;
     bench.start();
-    failed(&mut bench, FailureReason::Refused).await;
+    only_sam_has_it(&mut bench).await;
     bench.send(WritingCommand::SendAgain { draft });
     bench.outbox_is_empty().await;
     let taken = office.post(1).taken();
@@ -929,12 +1102,17 @@ const OUTSIDE: &str = "words that somebody put around it";
 
 /// An encrypted message, with what my-mail kept of it.
 pub(super) async fn encrypted(bench: &Bench) -> MessageId {
+    encrypted_in(bench, kept(OUTSIDE)).await
+}
+
+/// The same, with this around it.
+async fn encrypted_in(bench: &Bench, outer: KeptBody) -> MessageId {
     let secret = |message: &mut my_mail_model::RemoteMessage| {
         message.protection = Some(MessageProtection::Encrypted);
     };
     let message = bench.received("secret", OUTSIDE, &[], secret).await;
     let known = bench.store.message_to_read(message).await.unwrap().unwrap();
-    let (body, source) = (Arc::new(kept(OUTSIDE)), Arc::new(b"as it came".to_vec()));
+    let (body, source) = (Arc::new(outer), Arc::new(b"as it came".to_vec()));
     let store = &bench.store;
     store
         .keep_protected_body(message, known.revision, body, source)
@@ -1097,7 +1275,7 @@ async fn a_forward_takes_the_files_of_a_signed_message_along() {
     assert_eq!(files, [FILE]);
 }
 
-/// Whoever is named inside doesn't get the answer: the user saw whom the message is from outside.
+/// The message says nothing in its protected headers of who has to do with it. What its text brings along names nobody.
 #[tokio::test]
 async fn an_answer_goes_to_whom_the_message_names_outside() {
     let mut bench = Bench::new().await;
@@ -1107,4 +1285,336 @@ async fn an_answer_goes_to_whom_the_message_names_outside() {
     let to = state.to.recipients().map(|one| one.address().to_string());
     assert!(!to.collect::<Vec<_>>().contains(&PAUL.to_owned()));
     assert_eq!(state.protection.wanted, MailProtection::None);
+}
+
+/// Everybody an answer to all goes to, To and Cc, when a server wrote Ray into `Reply-To` and Tom and Ana into the rest.
+async fn answered(inside: impl Fn() -> Opened + Send + Sync + 'static) -> [Vec<String>; 2] {
+    let mut bench = Bench::new().await;
+    bench.locks.with(&[SAM]);
+    let outer = KeptBody {
+        reply_to: vec![person("Ray", RAY)],
+        ..kept(OUTSIDE)
+    };
+    let message = encrypted_in(&bench, outer).await;
+    bench.locks.state().inside = Some(Arc::new(inside));
+    everybody(&mut bench, message).await
+}
+
+/// Whom an answer to all goes to, To and Cc.
+pub(super) async fn everybody(bench: &mut Bench, message: MessageId) -> [Vec<String>; 2] {
+    let kind = AnswerKind::ReplyAll;
+    let (compose, _) = bench.open(Start::Answer { message, kind }).await;
+    let is_there = |state: &DraftState| state.to.recipients().next().is_some();
+    let state = bench.state(compose, is_there).await;
+    [&state.to, &state.cc].map(|list| {
+        let all = list.recipients().map(|one| one.address().to_string());
+        all.collect()
+    })
+}
+
+const PRIYA: &str = "priya@example.com";
+
+/// Whoever carries the mail can write anybody outside, and an answer to an encrypted mail would take its text there.
+#[tokio::test]
+async fn an_answer_goes_to_nobody_a_server_wrote_in() {
+    let people = || People {
+        reply_to: Vec::new(),
+        to: vec![person("Me", "me1@example.com"), person("Sam", SAM)],
+        cc: vec![person("Paul", PAUL)],
+    };
+    let with = |mut opened: Opened, people: People| {
+        opened.people = Some(people);
+        opened
+    };
+    let expected = [
+        vec![PRIYA.to_owned(), SAM.to_owned()],
+        vec![PAUL.to_owned()],
+    ];
+    // Signed alone, encrypted, and one of which nothing is quoted.
+    let signed = answered(move || with(signed_alone(), people())).await;
+    assert_eq!(signed, expected);
+    let secret = answered(move || with(opened(false, true), people())).await;
+    assert_eq!(secret, expected);
+    let uncertain = answered(move || with(opened(true, true), people())).await;
+    assert_eq!(uncertain, expected);
+
+    // Where the sender says inside that answers go elsewhere, they do.
+    let elsewhere = move || {
+        let reply_to = vec![person("Sam", SAM)];
+        with(
+            opened(false, true),
+            People {
+                reply_to,
+                ..people()
+            },
+        )
+    };
+    let [to, cc] = answered(elsewhere).await;
+    assert!(to.contains(&SAM.to_owned()) && !to.contains(&RAY.to_owned()));
+    assert_eq!(cc, [PAUL]);
+
+    // It names another sender inside: only the one outside, whom servers checked, gets it.
+    let other = answered(move || with(opened(true, true), People::default())).await;
+    assert_eq!(other, [vec![PRIYA.to_owned()], Vec::new()]);
+
+    // Nothing inside says who: then there is only what stands outside.
+    let [to, _] = answered(|| opened(false, true)).await;
+    assert!(to.contains(&RAY.to_owned()));
+}
+
+/// It was never opened, or the message as it came isn't here any more. It is fetched, as only its own headers say whom an answer goes to; and
+/// where that fails it goes to its sender alone, whoever stands outside.
+#[tokio::test]
+async fn a_signed_message_that_is_not_here_is_fetched_before_it_is_answered() {
+    for (has_text, is_given) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut bench = Bench::new().await;
+        let signed = |message: &mut my_mail_model::RemoteMessage| {
+            message.protection = Some(MessageProtection::Signed);
+        };
+        let message = bench.received("signed", OUTSIDE, &[], signed).await;
+        if has_text {
+            let known = bench.store.message_to_read(message).await.unwrap();
+            let body = Arc::new(KeptBody {
+                reply_to: vec![person("Ray", RAY)],
+                ..kept(OUTSIDE)
+            });
+            let keeping = bench
+                .store
+                .keep_body(message, known.unwrap().revision, body);
+            keeping.await.unwrap();
+        }
+        if is_given {
+            bench.graph.give_whole("signed", b"as it came");
+        }
+        bench.locks.state().inside = Some(Arc::new(|| {
+            let mut opened = signed_alone();
+            opened.people = Some(People {
+                reply_to: Vec::new(),
+                to: vec![person("Sam", SAM)],
+                cc: vec![person("Paul", PAUL)],
+            });
+            opened
+        }));
+        let expected = if is_given {
+            [
+                vec![PRIYA.to_owned(), SAM.to_owned()],
+                vec![PAUL.to_owned()],
+            ]
+        } else {
+            [vec![PRIYA.to_owned()], Vec::new()]
+        };
+        let found = everybody(&mut bench, message).await;
+        assert_eq!(found, expected, "{has_text} {is_given}");
+    }
+}
+
+/// A message of Microsoft's with these files, of which its list says nothing. Outside it is to Tom and Ana too.
+async fn untold(bench: &Bench, files: &[&str], has_text: bool) -> MessageId {
+    let content: Vec<(&str, &[u8])> = files.iter().map(|name| (*name, FILE)).collect();
+    let silent = |message: &mut my_mail_model::RemoteMessage| message.has_attachments = false;
+    let message = bench.received("untold", OUTSIDE, &content, silent).await;
+    if has_text {
+        let record = |(at, name): (usize, &&str)| AttachmentRecord {
+            server_id: format!("f{at}").parse().unwrap(),
+            name: (*name).to_owned(),
+            file_name: SafeFileName::new(name),
+            media_type: match *name {
+                "smime.p7s" => "application/pkcs7-signature".to_owned(),
+                _ => "application/octet-stream".to_owned(),
+            },
+            ..plan()
+        };
+        let body = Arc::new(KeptBody {
+            attachments: files.iter().enumerate().map(record).collect(),
+            ..kept(OUTSIDE)
+        });
+        let known = bench.store.message_to_read(message).await.unwrap().unwrap();
+        let keeping = bench.store.keep_body(message, known.revision, body);
+        keeping.await.unwrap();
+    }
+    message
+}
+
+fn to_priya_alone() -> [Vec<String>; 2] {
+    [vec![PRIYA.to_owned()], Vec::new()]
+}
+
+/// Whom it goes to when what stands outside counts.
+fn to_all_outside() -> [Vec<String>; 2] {
+    [
+        vec![PRIYA.to_owned(), "tom@example.com".to_owned()],
+        vec!["ana@example.com".to_owned()],
+    ]
+}
+
+/// Microsoft's list says of no message that it is signed: its files do. Whether it was read before or not, it is answered by its own
+/// headers, and where they can't be had by its sender's address alone.
+#[tokio::test]
+async fn a_signed_message_whose_list_does_not_say_so_is_answered_by_what_is_inside() {
+    for (has_text, is_given) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut bench = Bench::new().await;
+        let message = untold(&bench, &["smime.p7s", "plan.pdf"], has_text).await;
+        if is_given {
+            bench.graph.give_whole("untold", b"as it came");
+        }
+        bench.locks.state().inside = Some(Arc::new(|| {
+            let mut opened = signed_alone();
+            opened.people = Some(People {
+                reply_to: Vec::new(),
+                to: vec![person("Sam", SAM)],
+                cc: vec![person("Paul", PAUL)],
+            });
+            opened
+        }));
+        let expected = if is_given {
+            [
+                vec![PRIYA.to_owned(), SAM.to_owned()],
+                vec![PAUL.to_owned()],
+            ]
+        } else {
+            to_priya_alone()
+        };
+        let found = everybody(&mut bench, message).await;
+        assert_eq!(found, expected, "{has_text} {is_given}");
+        bench.stop().await;
+    }
+}
+
+/// The same where nothing is there that could look into it.
+#[tokio::test]
+async fn a_signed_message_nobody_can_look_into_is_answered_to_its_sender_alone() {
+    for has_text in [false, true] {
+        let mut bench = Bench::new().await;
+        bench.locks.state().is_missing = true;
+        bench.kill().await;
+        bench.start();
+        let message = untold(&bench, &["smime.p7s", "plan.pdf"], has_text).await;
+        bench.graph.give_whole("untold", b"as it came");
+        let found = everybody(&mut bench, message).await;
+        assert_eq!(found, to_priya_alone(), "{has_text}");
+        bench.stop().await;
+    }
+}
+
+/// A list of people that puts its own words under a signed message: nothing vouches for the whole, so it is answered as any mail. And
+/// one with ordinary files isn't even fetched for it.
+#[tokio::test]
+async fn a_message_that_is_not_signed_as_a_whole_is_answered_as_any_mail() {
+    for (file, looks) in [("smime.p7s", 1), ("smime.p7m", 1), ("plan.pdf", 0)] {
+        for has_text in [false, true] {
+            let mut bench = Bench::new().await;
+            let message = untold(&bench, &[file, "notes.txt"], has_text).await;
+            bench.graph.give_whole("untold", b"as it came");
+            let kind = AnswerKind::ReplyAll;
+            let (_, content) = bench.open(Start::Answer { message, kind }).await;
+            assert!(content.quote.contains(OUTSIDE), "{file} {has_text}");
+            assert_eq!(bench.graph.count("$value"), looks, "{file} {has_text}");
+            let found = everybody(&mut bench, message).await;
+            assert_eq!(found, to_all_outside(), "{file} {has_text}");
+            bench.stop().await;
+        }
+    }
+}
+
+/// Of an encrypted one nothing is quoted that stands around it, and nobody gets the answer whom only the server names.
+#[tokio::test]
+async fn an_encrypted_message_whose_list_does_not_say_so_is_never_quoted_from_outside() {
+    for (has_text, is_given) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut bench = Bench::new().await;
+        bench.locks.with(&[PRIYA, SAM]);
+        let message = untold(&bench, &["smime.p7m", "plan.pdf"], has_text).await;
+        if is_given {
+            bench.graph.give_whole("untold", b"as it came");
+        }
+        bench.locks.state().inside = Some(Arc::new(|| {
+            let mut opened = opened(false, true);
+            opened.people = Some(People {
+                to: vec![person("Sam", SAM)],
+                ..People::default()
+            });
+            opened
+        }));
+        let kind = AnswerKind::Reply;
+        let (compose, content) = bench.open(Start::Answer { message, kind }).await;
+        if is_given {
+            assert!(content.quote.contains(WORDS), "{has_text}");
+        } else {
+            assert_eq!(content.quote, "", "{has_text}");
+            let is_told = |state: &DraftState| state.protection.quote == QuoteNotice::LeftOutClosed;
+            bench.state(compose, is_told).await;
+        }
+        let expected = if is_given {
+            [vec![PRIYA.to_owned(), SAM.to_owned()], Vec::new()]
+        } else {
+            to_priya_alone()
+        };
+        let found = everybody(&mut bench, message).await;
+        assert_eq!(found, expected, "{has_text} {is_given}");
+        bench.stop().await;
+    }
+}
+
+/// Without its files nobody knows whether it is signed, so no answer opens that may go to the wrong one.
+#[tokio::test]
+async fn a_message_whose_files_cannot_be_listed_is_not_answered() {
+    let mut bench = Bench::new().await;
+    let message = untold(&bench, &["smime.p7s", "plan.pdf"], false).await;
+    let refused = Fault::Refused(403, "ErrorAccessDenied");
+    bench.graph.fail("/attachments", refused);
+    let compose = bench.next_compose();
+    let kind = AnswerKind::Reply;
+    let start = Start::Answer { message, kind };
+    bench.send(WritingCommand::Open { compose, start });
+    let is_opened = bench
+        .find(|event| match event {
+            WritingEvent::Opened(_) => Some(true),
+            WritingEvent::NotOpened { .. } => Some(false),
+            _ => None,
+        })
+        .await;
+    assert!(!is_opened);
+}
+
+/// A message that is signed alone, with another subject inside than outside.
+fn about_bergen(signature: Option<SignatureMark>) -> Opened {
+    let mut opened = signed_alone();
+    opened.view.signature = signature;
+    opened.subject = Some(SubjectInside {
+        subject: my_mail_model::Subject::new("Plans for Bergen"),
+        is_hidden: false,
+    });
+    opened
+}
+
+/// The signature covers the subject inside, and a server can have changed the one outside. It was no secret, so an answer says it.
+#[tokio::test]
+async fn an_answer_to_a_signed_message_has_the_subject_that_was_signed() {
+    let mut bench = Bench::new().await;
+    let (compose, _) = answers(&mut bench, AnswerKind::Reply, || {
+        about_bergen(Some(SignatureMark::SignedBy {
+            who: PRIYA.to_owned(),
+            how: HowKnown::Compared,
+            looked_up: LookedUp::Nowhere,
+        }))
+    })
+    .await;
+    let is_there = |state: &DraftState| state.to.recipients().next().is_some();
+    let state = bench.state(compose, is_there).await;
+    assert_eq!(state.subject, "Re: Plans for Bergen");
+    assert_eq!(state.protection.wanted, MailProtection::None);
+}
+
+/// Nobody knows who signed it, so what it says inside is worth no more than what the pane shows.
+#[tokio::test]
+async fn an_answer_has_no_subject_of_a_signature_that_is_not_good() {
+    let doubtful = Some(SignatureMark::NotCompared { is_first: true });
+    for signature in [doubtful, Some(SignatureMark::NotTheirKey), None] {
+        let mut bench = Bench::new().await;
+        let inside = move || about_bergen(signature.clone());
+        let (compose, _) = answers(&mut bench, AnswerKind::Reply, inside).await;
+        let is_there = |state: &DraftState| state.to.recipients().next().is_some();
+        let state = bench.state(compose, is_there).await;
+        assert!(state.subject.starts_with("Re: "), "{}", state.subject);
+        assert!(!state.subject.contains("Bergen"), "{}", state.subject);
+    }
 }

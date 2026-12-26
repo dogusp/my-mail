@@ -9,13 +9,14 @@
 
 use my_mail_compose::{
     AnswerKind, Answering, Attachment, AttachmentId, AttemptId, DraftSignature, EmbeddedPicture,
-    FailureReason, Fragment, MessageIdHeader, OutboxItem, PictureSource, Recipient, RecipientEntry,
-    RecipientList, Record, SavedBody, Sender, SignatureId, State, ThreadHeaders, Wait,
-    parse_address_list,
+    FailureReason, Field, Fragment, MessageIdHeader, OutboxItem, PictureSource, Recipient,
+    RecipientEntry, RecipientGroup, RecipientList, Record, SavedBody, Sender, SignatureId, State,
+    ThreadHeaders, Wait, parse_address_list,
 };
 use my_mail_graph::{BodyContent, Importance as GraphImportance, Mailbox as GraphMailbox};
 use my_mail_model::{
-    Account, Importance, InternetId, MessageId, ServerId, Subject, Timestamp, address_key,
+    Account, ContactGroupId, Importance, InternetId, MessageId, ServerId, Subject, Timestamp,
+    address_key,
 };
 use my_mail_store::{Agreed, DraftFile, DraftRow, OutboxRow, ParcelRow, ParcelState};
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,8 @@ pub(super) struct Fields {
     pub(super) to: Vec<String>,
     pub(super) cc: Vec<String>,
     pub(super) bcc: Vec<String>,
+    /// Which of these people came as a group.
+    pub(super) groups: Vec<GroupMark>,
     /// Whom a plain reply would go to, in an answer to everybody.
     pub(super) sender_only: Vec<String>,
     pub(super) signature: SignatureMark,
@@ -49,6 +52,53 @@ pub(super) struct Fields {
     pub(super) missing: Missing,
     /// What the user said of its encryption.
     pub(super) protection: super::guard::Kept,
+}
+
+/// A group of contacts in a field. Its people stand in the field like everybody else, one text each, so whoever reads only these misses
+/// nobody; this says which of them are the group.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct GroupMark {
+    field: FieldWord,
+    /// Where in the field its first one stands, and how many there are.
+    at: usize,
+    people: usize,
+    id: i64,
+    name: String,
+    #[serde(default)]
+    left_out: Vec<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+enum FieldWord {
+    To,
+    Cc,
+    Bcc,
+}
+
+impl From<Field> for FieldWord {
+    fn from(field: Field) -> Self {
+        match field {
+            Field::To => Self::To,
+            Field::Cc => Self::Cc,
+            Field::Bcc => Self::Bcc,
+        }
+    }
+}
+
+impl GroupMark {
+    /// The group with `people`, the texts it marks. `None` when these are not what was written.
+    fn read(&self, people: &[String]) -> Option<RecipientGroup> {
+        let one = |text: &String| match parse_address_list(text).entries.as_slice() {
+            [RecipientEntry::Valid(one)] => Some(one.clone()),
+            _ => None,
+        };
+        let id = ContactGroupId::from_raw(self.id)?;
+        let people = people.iter().map(one).collect::<Option<Vec<_>>>()?;
+        let left_out = self.left_out.iter().filter_map(one);
+        let group = RecipientGroup::new(id, &self.name, people, left_out);
+        (!group.people().is_empty()).then_some(group)
+    }
 }
 
 /// What the signature in the text is.
@@ -172,9 +222,45 @@ pub(super) fn kind_of(draft: &my_mail_compose::Draft) -> DraftKind {
     }
 }
 
-/// A field as it is written.
+/// A field as it is written: one text for each entry, and for each of a group's people.
 pub(super) fn written(list: &RecipientList) -> Vec<String> {
-    list.entries().iter().map(ToString::to_string).collect()
+    let texts = |entry: &RecipientEntry| match entry {
+        RecipientEntry::Group(group) => group.people().iter().map(ToString::to_string).collect(),
+        entry => vec![entry.to_string()],
+    };
+    list.entries().iter().flat_map(texts).collect()
+}
+
+/// Where the groups of a draft stand in its fields as [`written`] writes them.
+pub(super) fn marked(draft: &my_mail_compose::Draft) -> Vec<GroupMark> {
+    let mut marks = Vec::new();
+    let fields = [
+        (Field::To, &draft.to),
+        (Field::Cc, &draft.cc),
+        (Field::Bcc, &draft.bcc),
+    ];
+    for (field, list) in fields {
+        let mut at = 0;
+        for entry in list.entries() {
+            let RecipientEntry::Group(group) = entry else {
+                at += 1;
+                continue;
+            };
+            let people = group.people().len();
+            if people > 0 {
+                marks.push(GroupMark {
+                    field: field.into(),
+                    at,
+                    people,
+                    id: group.id().raw(),
+                    name: group.name().as_str().to_owned(),
+                    left_out: group.left_out().iter().map(ToString::to_string).collect(),
+                });
+            }
+            at += people;
+        }
+    }
+    marks
 }
 
 /// A field as it was written. A person's text is one entry each.
@@ -185,6 +271,33 @@ pub(super) fn read_list(list: &[String]) -> RecipientList {
 }
 
 impl Fields {
+    /// A field as it was written, with its groups. A mark that doesn't fit is passed over: then they are people.
+    fn field(&self, field: Field) -> RecipientList {
+        let texts = match field {
+            Field::To => &self.to,
+            Field::Cc => &self.cc,
+            Field::Bcc => &self.bcc,
+        };
+        let mut list = RecipientList::new();
+        let mut at = 0;
+        while let Some(text) = texts.get(at) {
+            let mut marks = self.groups.iter();
+            let mark = marks.find(|mark| mark.field == field.into() && mark.at == at);
+            let group = mark.filter(|mark| mark.people > 0).and_then(|mark| {
+                let end = at.checked_add(mark.people)?;
+                Some((mark.read(texts.get(at..end)?)?, end))
+            });
+            if let Some((group, end)) = group {
+                list.push(group);
+                at = end;
+            } else {
+                list.extend(parse_address_list(text).entries);
+                at += 1;
+            }
+        }
+        list
+    }
+
     pub(super) fn read(json: &str) -> Self {
         serde_json::from_str(json).unwrap_or_else(|error| {
             // Its text is still there; that is what must not be lost.
@@ -205,6 +318,15 @@ impl Fields {
             all.extend(read_list(list).entries().iter().cloned());
         }
         all.entries().to_vec()
+    }
+
+    /// Whether nobody else sees that `who` gets it.
+    pub(super) fn is_only_in_bcc(&self, who: &Recipient) -> bool {
+        let is_in = |list: &[String]| {
+            let list = read_list(list);
+            list.recipients().any(|one| one.key() == who.key())
+        };
+        is_in(&self.bcc) && !is_in(&self.to) && !is_in(&self.cc)
     }
 
     /// Whether somebody was typed as a recipient who is no address yet. The server's version lacks that.
@@ -339,9 +461,9 @@ fn revive_saved(
         is_cut: saved.written.is_cut,
         embedded: saved.embedded,
         draft: my_mail_compose::Draft {
-            to: read_list(&fields.to),
-            cc: read_list(&fields.cc),
-            bcc: read_list(&fields.bcc),
+            to: fields.field(Field::To),
+            cc: fields.field(Field::Cc),
+            bcc: fields.field(Field::Bcc),
             subject: Subject::new(&fields.subject),
             written: saved.written.fragment,
             signature,
@@ -781,6 +903,70 @@ mod tests {
         assert_eq!((graph.to[0].name.as_str(), graph.cc.len()), ("Mara", 0));
         assert_eq!(fields.people().len(), 2);
         assert_eq!(written(&read_list(&fields.to)), fields.to);
+    }
+
+    #[test]
+    fn a_group_is_written_as_its_people_and_read_as_a_group() {
+        let person = |name: &str| {
+            let address = format!("{name}@example.com").parse().unwrap();
+            Recipient::new(name, address)
+        };
+        let id = ContactGroupId::from_raw(4).unwrap();
+        let team = [person("ann"), person("ben")];
+        let group = RecipientGroup::new(id, "Platform team", team, [person("cem")]);
+        let from = Sender {
+            account: my_mail_model::AccountId::random(),
+            address: person("me"),
+        };
+        let mut draft = Draft::new(from.clone(), DraftSignature::None);
+        // Ann is there by herself too, and what is no address stays one entry.
+        draft.to.extend([
+            RecipientEntry::from(person("ann")),
+            RecipientEntry::from(group.clone()),
+        ]);
+        draft.to.add_text("mara@");
+        draft.bcc.push(group);
+        let fields = Fields {
+            to: written(&draft.to),
+            cc: written(&draft.cc),
+            bcc: written(&draft.bcc),
+            groups: marked(&draft),
+            ..Fields::default()
+        };
+        assert_eq!(
+            fields.to,
+            [
+                "ann <ann@example.com>",
+                "ann <ann@example.com>",
+                "ben <ben@example.com>",
+                "mara@"
+            ]
+        );
+        let read = Fields::read(&fields.write());
+        let revived = revive_text(&read, "", from.clone(), &[]).draft;
+        assert_eq!((&revived.to, &revived.bcc), (&draft.to, &draft.bcc));
+        // The server gets every one of them once, and Bcc whoever isn't in To.
+        let graph = fields.for_graph("<p>x</p>");
+        assert_eq!((graph.to.len(), graph.bcc.len()), (2, 0));
+
+        // A version that knows no groups, or a mark that fits nothing: the people are there all the same.
+        let mut odd = fields.clone();
+        for change in [
+            |mark: &mut GroupMark| mark.people = 9,
+            |mark: &mut GroupMark| mark.people = usize::MAX,
+            |mark: &mut GroupMark| mark.people = 0,
+            |mark: &mut GroupMark| mark.at = 2,
+            |mark: &mut GroupMark| mark.id = 0,
+        ] {
+            odd.groups.clone_from(&fields.groups);
+            change(&mut odd.groups[0]);
+            let read = revive_text(&odd, "", from.clone(), &[]).draft;
+            assert_eq!(read.to.groups().count(), 0);
+            assert_eq!(read.to.recipients().count(), 2);
+        }
+        odd.groups.clear();
+        let read = revive_text(&odd, "", from, &[]).draft;
+        assert_eq!(read.bcc.recipients().count(), 2);
     }
 
     proptest! {

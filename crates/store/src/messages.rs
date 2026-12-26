@@ -52,7 +52,8 @@ pub(crate) const SUMMARY_COLUMNS: &str = "m.id, m.account_id, m.folder_id, m.ser
      m.preview, m.received_at, m.sent_at, m.is_read, m.is_draft, m.flag, m.importance, \
      m.has_attachments, m.meeting, m.classification, m.size, m.flag_start, m.flag_due, \
      m.stands_at, m.arrived_at, m.protection, \
-     EXISTS (SELECT 1 FROM opened_messages o WHERE o.message_id = m.id AND o.subject IS NOT NULL)";
+     EXISTS (SELECT 1 FROM opened_messages o \
+     WHERE o.message_id = m.id AND o.subject IS NOT NULL AND o.is_hidden = 1)";
 
 /// One change in a page of a folder's message delta.
 #[derive(Debug, Clone, PartialEq, Eq)]

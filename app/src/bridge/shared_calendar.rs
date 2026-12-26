@@ -157,7 +157,7 @@ pub mod qobject {
     impl cxx_qt::Initialize for SharedCalendar {}
 }
 
-const ROLES: [&str; 7] = [
+const ROLES: [&str; 9] = [
     "kind",
     "name",
     "nameMarks",
@@ -165,6 +165,8 @@ const ROLES: [&str; 7] = [
     "addressMarks",
     "initials",
     "trailing",
+    "key",
+    "company",
 ];
 
 /// The Rust side of `SharedCalendar`.
@@ -240,7 +242,9 @@ fn cell(row: &Line, role: &str) -> QVariant {
         "address" => text(&row.address),
         "addressMarks" => text(&row.address_marks),
         "initials" => text(&row.initials),
-        "trailing" => text(row.trailing),
+        "trailing" => text(&row.trailing),
+        "key" => text(&row.key),
+        "company" => text(&row.company),
         _ => QVariant::default(),
     }
 }

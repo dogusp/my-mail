@@ -15,7 +15,7 @@ use my_mail_model::{
 };
 use my_mail_provider::ErrorKind;
 use my_mail_provider::gmail::AnyTokens;
-use my_mail_store::{ImportId, ImportKind, ImportTarget as Target};
+use my_mail_store::{FileText, ImportId, ImportKind, ImportTarget as Target};
 use my_mail_sync::{Backoff, CalendarConfig};
 use tokio::sync::Notify;
 
@@ -290,6 +290,12 @@ async fn at(fake: &FakeDav) -> Where {
     }
 }
 
+/// What has to come soon; `what` says so when it doesn't.
+async fn soon<F: Future>(what: &str, it: F) -> F::Output {
+    let done = tokio::time::timeout(PATIENCE, it).await;
+    done.unwrap_or_else(|_| panic!("waited in vain: {what}"))
+}
+
 impl World {
     async fn new(place: Where) -> Self {
         Self::with(place, GraphConfig::default()).await
@@ -347,7 +353,7 @@ impl World {
     async fn kill(&mut self) {
         for task in &mut self.hubs.tasks {
             task.abort();
-            let _ = task.await;
+            let _ = soon("a hub is ended", task).await;
         }
         // Whatever the engines still had is over with them.
         tokio::time::sleep(Duration::from_millis(350)).await;
@@ -367,19 +373,19 @@ impl World {
     async fn stop(self) {
         let (reply, stopped) = oneshot::channel();
         self.hubs.import.send(Input::Shutdown(reply)).unwrap();
-        stopped.await.unwrap();
+        soon("the import stops", stopped).await.unwrap();
         let (reply, stopped) = oneshot::channel();
         let end = calendar::Input::Shutdown(reply);
         self.hubs.calendar.send(end).unwrap();
-        stopped.await.unwrap();
+        soon("the calendar stops", stopped).await.unwrap();
         let (reply, stopped) = oneshot::channel();
         let end = contacts::Input::Shutdown(reply);
         self.hubs.people.send(end).unwrap();
-        stopped.await.unwrap();
+        soon("the contacts stop", stopped).await.unwrap();
         for task in self.hubs.tasks {
-            task.await.unwrap();
+            soon("a hub is over", task).await.unwrap();
         }
-        self.store.close().await.unwrap();
+        soon("the store closes", self.store.close()).await.unwrap();
     }
 
     fn send(&self, command: ImportCommand) {
@@ -455,10 +461,12 @@ impl World {
         imports.into_iter().find(|own| own.id == import).unwrap()
     }
 
-    /// Waits for as long as the import goes on: only when nothing of it changes any more it does not come to that.
+    /// Waits for as long as the import goes on: only when nothing of it changes any more, or it changes on and on, it does not come to
+    /// that.
     async fn until(&self, import: ImportId, is: impl Fn(&my_mail_store::Import) -> bool) {
         let mut before = None;
         let mut since = tokio::time::Instant::now();
+        let begun = since;
         loop {
             let own = self.own(import).await;
             if is(&own) {
@@ -469,9 +477,14 @@ impl World {
             if now != before {
                 (before, since) = (now, tokio::time::Instant::now());
             }
-            if since.elapsed() > PATIENCE {
+            if since.elapsed() > PATIENCE || begun.elapsed() > 4 * PATIENCE {
                 let waiting = self.store.waiting_items().await.unwrap();
-                panic!("nothing happens any more: {before:?}\n{waiting:?}");
+                let how = if since.elapsed() > PATIENCE {
+                    "nothing happens any more"
+                } else {
+                    "it changes on and on"
+                };
+                panic!("{how}: {before:?}\n{waiting:?}");
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -829,10 +842,112 @@ async fn what_somebody_changed_or_added_stays() {
     let [events, people] = world.targets(import).await;
     assert_eq!((events.sums.removed, events.sums.changed), (2, 1));
     // Three came in, so one stays: that is what the page says.
-    let result = super::super::hub::things_of(&events).result;
+    let result = super::super::hub::things_of(&events, ImportState::Removed);
+    assert_eq!(result.stays, Some(ImportStays::InUse));
+    let result = result.result;
     assert_eq!((result.there, result.removed, result.changed), (3, 2, 1));
     assert_eq!(people.sums.removed, 2);
+    // Nobody is in the group any more: it is gone, and nothing is said of it.
+    assert_eq!(people.state, my_mail_store::TargetState::Removed);
+    assert_eq!(stays(&people), None);
     assert_eq!(said(&fake, "people"), Vec::<String>::new());
+    world.stop().await;
+}
+
+/// What the page says of the calendar or the group once everything is out.
+fn stays(target: &Target) -> Option<ImportStays> {
+    super::super::hub::things_of(target, ImportState::Removed).stays
+}
+
+/// Somebody deleted the calendar on another device: it doesn't stay, and nobody is told so.
+#[tokio::test]
+async fn a_calendar_that_is_gone_already_is_not_said_to_stay() {
+    let fake = FakeDav::start(Manner::default()).await;
+    let mut world = World::new(at(&fake).await).await;
+    let import = world.queued(&BOTH).await;
+    world.ends(import, ImportState::Done).await;
+    let calendar = world.new_calendar().await.unwrap();
+    fake.remove_collection(&calendar);
+    world.send(ImportCommand::Remove(import));
+    world.ends(import, ImportState::Removed).await;
+    let [events, _] = world.targets(import).await;
+    assert_eq!(events.state, my_mail_store::TargetState::Removed);
+    assert_eq!((events.is_in_use, stays(&events)), (false, None));
+    world.stop().await;
+}
+
+/// Of one that is there nothing is said before it is over, and nothing of a group that is only a name.
+#[test]
+fn what_stays_is_said_when_the_import_is_out() {
+    let target = |is_in_use, is_only_named| Target {
+        kind: ImportKind::Contacts,
+        name: FileText::new("Imported".to_owned()),
+        state: my_mail_store::TargetState::There,
+        place: None,
+        remote_id: Some("group".to_owned()),
+        is_only_named,
+        is_in_use,
+        chosen: 2,
+        sums: my_mail_store::ImportSums::default(),
+    };
+    let own = target(false, false);
+    for state in [ImportState::Done, ImportState::Removing] {
+        assert_eq!(super::super::hub::things_of(&own, state).stays, None);
+    }
+    assert_eq!(stays(&own), Some(ImportStays::NotDeleted));
+    assert_eq!(stays(&target(true, false)), Some(ImportStays::InUse));
+    assert_eq!(stays(&target(false, true)), None);
+}
+
+/// The server says that the calendar is empty, and doesn't know of the event that can still be undone here.
+#[tokio::test]
+async fn a_calendar_stays_when_the_user_just_made_an_event_in_it() {
+    let fake = FakeDav::start(Manner::default()).await;
+    let mut world = World::new(at(&fake).await).await;
+    let import = world.queued(&BOTH).await;
+    world.ends(import, ImportState::Done).await;
+    let [events, _] = world.targets(import).await;
+    let now = my_mail_model::Timestamp::now();
+    let day = |days| my_mail_model::Day::from_epoch_days(days).unwrap();
+    let draft = my_mail_model::EventDraft {
+        time: my_mail_model::EventTime::AllDay {
+            first: day(20_200),
+            until: day(20_201),
+        },
+        says: my_mail_model::EventWish {
+            title: Some("Mine".to_owned()),
+            ..my_mail_model::EventWish::default()
+        },
+    };
+    let call = my_mail_model::EventCall {
+        calendar: events.remote_id.unwrap().parse().unwrap(),
+        work: my_mail_model::EventWork::Create {
+            key: my_mail_model::NewItemKey::random(now),
+            draft: Box::new(draft),
+        },
+        telling: my_mail_model::Telling::Nobody,
+        at: now,
+    };
+    let own = my_mail_store::NewItemChange {
+        account: world.account,
+        call: my_mail_store::ItemCall::Event(call),
+        kept: None,
+    };
+    let later = my_mail_model::Timestamp::from_unix_millis(now.unix_millis() + 600_000);
+    let added = world.store.add_item_changes(vec![own], Some(later)).await;
+    assert!(matches!(added.unwrap(), my_mail_store::ItemsAdded::Step(_)));
+    world.send(ImportCommand::Remove(import));
+    world.ends(import, ImportState::Removed).await;
+    // What came in is gone, and the calendar is still there for the event that is to come.
+    let calendar = world.new_calendar().await.unwrap();
+    assert_eq!(said(&fake, &calendar), Vec::<String>::new());
+    let [events, _] = world.targets(import).await;
+    assert_eq!(events.state, my_mail_store::TargetState::There);
+    assert_eq!(events.sums.removed, 3);
+    assert_eq!(stays(&events), Some(ImportStays::InUse));
+    let waiting = world.store.waiting_items().await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].state, my_mail_store::ItemState::Held);
     world.stop().await;
 }
 

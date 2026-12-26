@@ -6,7 +6,7 @@ use std::sync::Arc;
 use my_mail_model::{
     Answer, CalendarRecord, Clock, EventKind, EventNews, EventOutcome, EventRecord, EventSaved,
     EventSeen, EventTime, EventWork, Kept, LocalTime, MoveCall, OccurrenceRow, OccurrenceTime,
-    Repeats, Reply, StoredEvent, Telling, Told,
+    Repeats, Reply, StoredEvent, Telling, Timestamp, Told,
 };
 
 use super::super::*;
@@ -844,6 +844,27 @@ async fn a_step_is_undone_only_while_it_is_held_and_nothing_goes_by_it() {
     assert_eq!(only(&world).await.state, ItemState::Ready);
     assert!(!world.store.undo_item_step(ready).await.unwrap());
     assert_eq!(only(&world).await.step, ready);
+}
+
+/// What waits for long is told of the calendars as well: from the moment the user did it, and not while it can be undone.
+#[tokio::test]
+async fn a_change_that_waits_for_long_is_known() {
+    let mut world = World::new(Kind::Apart).await;
+    let before = Timestamp::now();
+    world.create_held(0, "held", 10, moment(50)).await;
+    let waits = world.store.waiting_since(Timestamp::now()).await;
+    assert_eq!(waits.unwrap(), []);
+    world.create(0, "ready", 20, None).await;
+    let now = Timestamp::now();
+    let waits = world.store.waiting_since(now).await.unwrap();
+    let [wait] = waits[..] else {
+        panic!("one account has it: {waits:?}");
+    };
+    assert_eq!((wait.account, wait.changes), (world.account, 1));
+    assert!(before <= wait.since && wait.since <= now);
+    let earlier = Timestamp::from_unix_millis(before.unix_millis() - 1);
+    let waits = world.store.waiting_since(earlier).await;
+    assert_eq!(waits.unwrap(), [], "that is not long ago yet");
 }
 
 /// Guests would get an invitation and its cancellation right behind it.

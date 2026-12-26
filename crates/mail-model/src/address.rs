@@ -114,6 +114,14 @@ impl EmailAddress {
         &self.text[..self.at]
     }
 
+    /// The first letter outside ASCII before the `@`, whole where it was written in pieces. Only a server that takes international addresses
+    /// (RFC 6531) can send to such an address.
+    #[must_use]
+    pub fn letter_outside_ascii(&self) -> Option<char> {
+        let whole = ComposingNormalizerBorrowed::new_nfc().normalize(self.local_part());
+        whole.chars().find(|letter| !letter.is_ascii())
+    }
+
     /// The part after the `@`, in lower case.
     #[must_use]
     pub fn domain(&self) -> &str {
@@ -569,6 +577,16 @@ mod tests {
         // A Devanagari domain needs its combining vowel signs.
         assert!(parse("user@उदाहरण.परीक्षा").is_ok());
         assert!(parse("user@xn--bcher-kva.example").is_ok());
+    }
+
+    #[test]
+    fn the_letter_a_server_may_not_take_is_named() {
+        let letter = |text: &str| parse(text).unwrap().letter_outside_ascii();
+        assert_eq!(letter("jörg@example.net"), Some('ö'));
+        assert_eq!(letter("jo\u{308}rg@example.net"), Some('ö'));
+        assert_eq!(letter("jorg@example.net"), None);
+        // The domain has a spelling that every server takes.
+        assert_eq!(letter("jorg@bücher.example"), None);
     }
 
     #[test]

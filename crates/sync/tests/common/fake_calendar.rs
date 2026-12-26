@@ -7,7 +7,7 @@
 //! `transactionId` answers with the event there is. It counts series out day by day, in its own way, so that it
 //! checks the client's counting instead of repeating it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use my_mail_graph::{CalendarDate, WallTime, Weekday, Zone};
 use serde_json::{Map, Value, json};
@@ -232,6 +232,8 @@ pub(crate) struct Book {
     pub(crate) busy: BTreeMap<String, Vec<(i64, i64, String)>>,
     /// Meetings of a series come in a delta round with their times alone.
     pub(crate) bare: bool,
+    /// What comes back in a series each time one of its meetings is called off, one after the other: the day of another one that was.
+    given_back: VecDeque<Option<CalendarDate>>,
     /// The mailbox's zone.
     pub(crate) zone: String,
 }
@@ -382,6 +384,7 @@ impl Book {
             closed: std::collections::BTreeSet::new(),
             busy: BTreeMap::new(),
             bare: true,
+            given_back: VecDeque::new(),
             zone: "W. Europe Standard Time".to_owned(),
         };
         book.add_calendar("c-main", "Calendar", ME, true);
@@ -463,6 +466,12 @@ impl Book {
     #[allow(dead_code, reason = "not every test that has this mailbox needs it")]
     pub(crate) fn cancelled_elsewhere(&mut self, id: &str, day: CalendarDate) {
         self.events.get_mut(id).unwrap().apart.insert(day, None);
+    }
+
+    /// While the next meetings of series are called off, others come back: with each one the next of `days`, where that was called off.
+    #[allow(dead_code, reason = "not every test that has this mailbox needs it")]
+    pub(crate) fn gives_back(&mut self, days: &[Option<CalendarDate>]) {
+        self.given_back.extend(days);
     }
 
     /// Every event and series of a calendar.
@@ -1030,6 +1039,11 @@ impl Book {
             (Some(series), Some(day)) => {
                 let series = self.events.get_mut(&series).unwrap();
                 series.apart.insert(day, None);
+                if let Some(back) = self.given_back.pop_front().flatten()
+                    && matches!(series.apart.get(&back), Some(None))
+                {
+                    series.apart.remove(&back);
+                }
                 series.version = self.version;
             }
             _ => drop(self.events.remove(id)),

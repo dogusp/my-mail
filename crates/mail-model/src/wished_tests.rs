@@ -299,6 +299,41 @@ fn a_waiting_call_gets_the_new_name_wherever_it_has_the_old() {
 }
 
 #[test]
+fn only_a_cut_gets_another_key_and_nothing_else_of_it_changes() {
+    let call = |work| EventCall {
+        calendar: id("c"),
+        work,
+        telling: Telling::People,
+        at: at(1),
+    };
+    let cut = |key| {
+        call(EventWork::Cut {
+            seen: seen("e"),
+            wish: Box::new(EventWish {
+                title: Some("Later".to_owned()),
+                ..EventWish::default()
+            }),
+            key,
+        })
+    };
+    let other = NewItemKey::random(at(2));
+    assert_eq!(cut(key()).cut_under(other), Some(cut(other)));
+    assert_eq!(
+        call(EventWork::End { seen: seen("e") }).cut_under(other),
+        None
+    );
+    let draft = EventDraft {
+        time: hour(9, &Clock::Utc),
+        says: EventWish::default(),
+    };
+    let create = EventWork::Create {
+        key: key(),
+        draft: Box::new(draft),
+    };
+    assert_eq!(call(create).cut_under(other), None);
+}
+
+#[test]
 fn only_what_touches_the_time_has_to_be_counted_again() {
     let change = |wish| EventWork::Change {
         seen: seen("e"),
@@ -677,4 +712,163 @@ fn an_event_shows_that_it_has_files_as_soon_as_one_is_on_its_way() {
     // Whether that was the last one, nobody here knows.
     assert!(filed.with(&wish(Vec::new(), vec![id("f")]), &[]).has_files);
     assert!(!bare.with(&wish(Vec::new(), vec![id("f")]), &[]).has_files);
+}
+
+/// A meeting takes what its series said and will say otherwise, field by field, and keeps what is its own.
+#[test]
+fn a_meeting_that_differs_takes_from_its_series_what_it_had_from_it() {
+    let series = event(EventWish {
+        title: Some("Stand-up".to_owned()),
+        place: Some("Room 4".to_owned()),
+        description: Some(Description::Plain("Bring it".to_owned())),
+        reminder: Some(Some(10)),
+        ..EventWish::default()
+    });
+    let wish = EventWish {
+        title: Some("Daily".to_owned()),
+        place: Some("Room 5".to_owned()),
+        description: Some(Description::Plain("Bring nothing".to_owned())),
+        reminder: Some(Some(30)),
+        show_as: Some(ShowAs::Free),
+        privacy: Some(Privacy::Private),
+        categories: Some(vec![CategoryName::new("Red").unwrap()]),
+        time: Some(hour(14, &Clock::Utc)),
+        ..EventWish::default()
+    };
+    let moved = EventRecord {
+        time: hour(11, &Clock::Utc),
+        ..series.clone()
+    };
+    let now = moved.with_series_wish(&series, &wish, &[]);
+    let whole = series.with(&wish, &[]);
+    assert_eq!(now.time, moved.time, "its time is its own");
+    assert_eq!(
+        now,
+        EventRecord {
+            time: moved.time.clone(),
+            moments: moved.moments,
+            ..whole
+        }
+    );
+    // Twice is once.
+    let again = now.with_series_wish(&series, &wish, &[]);
+    assert_eq!(again, now);
+
+    let own = moved.with(
+        &EventWish {
+            title: Some("Long stand-up".to_owned()),
+            place: Some("Garden".to_owned()),
+            description: Some(Description::Plain("Bring all".to_owned())),
+            reminder: Some(None),
+            show_as: Some(ShowAs::Tentative),
+            privacy: Some(Privacy::Confidential),
+            categories: Some(vec![CategoryName::new("Blue").unwrap()]),
+            ..EventWish::default()
+        },
+        &[],
+    );
+    assert_eq!(own.with_series_wish(&series, &wish, &[]), own);
+    // Words nobody read are not known to be the same.
+    let unread = EventRecord {
+        description: None,
+        ..series.clone()
+    };
+    let now = unread.with_series_wish(&unread, &wish, &[]);
+    assert_eq!(now.description, None);
+}
+
+/// A link that is asked for is no wish for a meeting that has none, and one that goes takes along only itself.
+#[test]
+fn a_meeting_keeps_a_link_of_its_own() {
+    let link = |url: &str| Online::Link {
+        url: url.to_owned(),
+        service: None,
+    };
+    let meeting = |online: Online| EventRecord {
+        online,
+        ..event(EventWish::default())
+    };
+    let wish = |online| EventWish {
+        online: Some(online),
+        ..EventWish::default()
+    };
+    let (ours, own) = (
+        link("https://a.example.com/"),
+        link("https://b.example.com/"),
+    );
+    let after = |event: &Online, is_wished| {
+        let event = meeting(event.clone());
+        event
+            .with_series_wish(&meeting(ours.clone()), &wish(is_wished), &[])
+            .online
+    };
+    assert_eq!(after(&ours, false), Online::No);
+    assert_eq!(after(&own, false), own);
+    let none = meeting(Online::No);
+    let now = none.with_series_wish(&none, &wish(true), &[]);
+    assert_eq!(now.online, Online::No);
+}
+
+#[test]
+fn of_the_people_only_the_difference_goes_into_a_meeting() {
+    use AttendeeKind::{Optional, Required};
+    let (needed, asked) = (Some(Required), Some(Optional));
+    for (was, is, will, expected) in [
+        // Who joins, who leaves, and who is needed otherwise.
+        (None, None, needed, needed),
+        (needed, needed, None, None),
+        (needed, needed, asked, asked),
+        // What is this meeting's own stays.
+        (needed, asked, needed, asked),
+        (None, asked, None, asked),
+        (None, asked, needed, asked),
+        // Who was taken out of this one stays out.
+        (needed, None, needed, None),
+        (needed, None, None, None),
+    ] {
+        assert_eq!(
+            carried_kind(was, is, will),
+            expected,
+            "{was:?} {is:?} {will:?}"
+        );
+    }
+
+    let people = |names: &[(&str, AttendeeKind)]| EventWish {
+        people: Some(
+            names
+                .iter()
+                .map(|(name, kind)| guest(name, *kind))
+                .collect(),
+        ),
+        ..EventWish::default()
+    };
+    let mut series = event(people(&[
+        ("me", Required),
+        ("ben", Required),
+        ("ann", Required),
+    ]));
+    series.organizer = Some(series.people[0].who.clone());
+    let mut one = series.with(
+        &people(&[("ann", Required), ("ben", Required), ("sam", Optional)]),
+        &[],
+    );
+    one.people[1].answer = Answer::Accepted;
+    let wish = people(&[("ann", Optional), ("cem", Required)]);
+    let now = one.with_series_wish(&series, &wish, &[]);
+    let names: Vec<_> = now
+        .people
+        .iter()
+        .map(|one| (one.who.name.as_str(), one.kind, one.answer))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("me", Required, Answer::None),
+            ("ann", Optional, Answer::Accepted),
+            ("sam", Optional, Answer::None),
+            ("cem", Required, Answer::None),
+        ],
+        "who holds it stays, and an answer does too"
+    );
+    assert_eq!(now.with_series_wish(&series, &wish, &[]), now);
 }

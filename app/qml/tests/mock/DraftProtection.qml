@@ -7,6 +7,7 @@ QtObject {
     property string draftId
     property bool can: false
     property string mode: "none"
+    property bool signs: false
     property bool always: false
     property bool canAlways: false
     property var bar: say({})

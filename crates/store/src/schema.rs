@@ -743,10 +743,20 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // 51: the texts of encrypted messages that were opened, when the user wants to find them by their words (`opened_texts.rs`); and whom an
     // attached message names in Bcc (`writing.rs`).
     crate::opened_texts::SCHEMA,
+    // 52: whether what an import made stayed because something of the user's is in it (`imports/`).
+    crate::imports::IN_USE,
+    // 53: which of the subjects inside of messages were hidden, and which are only the ones that were signed (`protected.rs`).
+    crate::protected::SIGNED_SUBJECT,
+    // 54: a cut whose new series was deleted again, so that it is made under another key next time (`calendars/again.rs`).
+    crate::calendars::TAKEN_BACK,
+    // 55: when the user did a change in a calendar or to a contact (`calendars/schema.rs`).
+    crate::calendars::MADE_AT,
+    // 56: what the user knows of a move that goes on for a day (`calendars/schema.rs`).
+    crate::calendars::LATE_TOLD,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 51;
+pub const SCHEMA_VERSION: u32 = 56;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -1405,7 +1415,7 @@ pub(crate) mod tests {
             "UPDATE draft_copies SET remote = 'at', files = '1';
              UPDATE drafts SET was_gone = 1;",
             "INSERT INTO message_sources SELECT message_id, content FROM message_bodies;
-             INSERT INTO opened_messages VALUES (9, x'01', 'Inside', 'inside');
+             INSERT INTO opened_messages (message_id, key_name, subject, subject_key) VALUES (9, x'01', 'Inside', 'inside');
              INSERT INTO chosen_keys VALUES (9, '', x'01');
              UPDATE messages SET protection = 2;",
             "UPDATE drafts SET body = '', sealed = x'01', protection = 'encrypted', erase = 1;
@@ -1428,7 +1438,33 @@ pub(crate) mod tests {
             "INSERT INTO opened_text_rule VALUES (1, 'kept');
              INSERT INTO opened_texts SELECT message_id, x'01', 'The words inside' FROM message_bodies;
              UPDATE draft_files SET hidden = 'asks', hidden_count = 2;",
+            "UPDATE import_targets SET is_in_use = 1;",
+            "UPDATE opened_messages SET is_hidden = 0;",
+            "UPDATE item_changes SET taken_back = 1;",
+            "UPDATE item_changes SET made_at = 5;",
+            "UPDATE item_changes SET late_told = 'said';",
     ];
+
+    /// The same of changes in calendars and contacts.
+    #[test]
+    fn migration_55_lets_old_changes_wait_from_now_on() {
+        let mut connection = memory();
+        for (step, data) in ROWS[..54].iter().enumerate() {
+            migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..=step]).unwrap();
+            connection.execute_batch(data).unwrap();
+        }
+        let before = my_mail_model::Timestamp::now().unix_millis() - 1000;
+        migrate(&mut connection, Path::new(PATH), &MIGRATIONS[..55]).unwrap();
+        let after = my_mail_model::Timestamp::now().unix_millis();
+        let (first, last): (i64, i64) = connection
+            .query_row(
+                "SELECT min(made_at), max(made_at) FROM item_changes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(before <= first && last <= after);
+    }
 
     /// Nobody noted when the steps from before were taken: they count from the update, not from the beginning of time.
     #[test]

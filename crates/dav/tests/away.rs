@@ -15,7 +15,7 @@ use common::{Account, MINE, THEIRS, calendars, event, known, name, saved, summar
 use my_mail_dav::fake::{FakeDav, Fault, Manner};
 use my_mail_dav::{
     Changes, Choice, DavError, Deleted, Fetched, Homes, Invitations, Kind, Known, Outcome, Problem,
-    Split, Telling, Told, Waiting,
+    Second, Split, Telling, Told, Waiting,
 };
 use my_mail_ical::{Answer, Calendar, Contact};
 
@@ -674,7 +674,35 @@ async fn what_was_made_is_taken_back_at_a_silent_server() {
     );
     fake.put("work", "a.ics", series("a", "SUMMARY:Theirs\r\n").to_text());
     let split = dav.split(&homes, &at, &old.item, &before, &after, "b.ics", MAIL);
-    assert!(matches!(split.await.unwrap(), Split::ChangedElsewhere(_)));
+    assert!(matches!(
+        split.await.unwrap(),
+        Split::ChangedElsewhere { .. }
+    ));
+    assert_eq!(fake.names("work"), ["a.ics"]);
+    assert_eq!(fake.told(), [""; 0]);
+}
+
+/// Where my-mail writes to people itself, it does so only after a cut. So one that is refused was heard of by nobody, and that is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_that_is_refused_at_a_silent_server_was_heard_of_by_nobody() {
+    let (fake, dav, homes, at) = silent().await;
+    let series =
+        |id: &str, more: &str| event(id, &format!("RRULE:FREQ=DAILY;COUNT=6\r\n{more}{MINE}"));
+    let old = dav
+        .create(&homes, &at, "a.ics", &series("a", ""), MAIL)
+        .await;
+    let old = saved(old.unwrap());
+    let before = with(&old.item, |event| event.set_summary("Until Friday"));
+    let after = series("b", "SUMMARY:From Saturday\r\n");
+    fake.fail("PUT", "a.ics", Fault::status(507), 99);
+    let split = dav.split(&homes, &at, &old.item, &before, &after, "b.ics", MAIL);
+    let Split::Refused { error, second } = split.await.unwrap() else {
+        panic!("it was refused")
+    };
+    assert_eq!(
+        (error, second),
+        (DavError::Full, Second::TakenBack(Told::ByMail))
+    );
     assert_eq!(fake.names("work"), ["a.ics"]);
     assert_eq!(fake.told(), [""; 0]);
 }

@@ -19,13 +19,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use my_mail_model::{
-    AccountId, CalendarAbilities, CalendarId, CutSince, Day, EventId, ItemChangeId, Timestamp,
+    AccountId, AttendeeKind, CalendarAbilities, CalendarId, ClaimedAddress, CutSince, Day,
+    DisplayName, EventId, EventWork, Invitations, ItemChangeId, TellingChoice, Timestamp,
     WorkTimes,
 };
 use my_mail_provider::calendar::{CalendarError, Calendars, Opened, Span};
 use my_mail_store::{
-    EventSight, Exchanged, ItemEnd, ItemsAdded, LetGone, MonthSpan, NewItemChange, SeriesInPart,
-    ShownCalendar, Store, StoreError, ToldGuests, ViewSpan,
+    EventSight, Exchanged, ItemCall, ItemEnd, ItemsAdded, LateTold, LetGone, MonthSpan,
+    NewItemChange, SeriesInPart, ShownCalendar, Store, StoreError, ToldGuests, ViewSpan,
 };
 use my_mail_sync::{Activity, CalendarNotice, CalendarStatus, ProblemKind};
 use tokio::sync::{mpsc, watch};
@@ -52,7 +53,7 @@ use super::preferences::Preferences;
 use super::shown::{self, Asked, Here, Listed, Standing, Stored};
 use super::view::{
     AccountStatus, By, CalendarCommand, CalendarEvent, CalendarsStatus, DayList, Fits, Goal, Key,
-    ListedCalendar, ShownView, ViewBody,
+    ListedCalendar, Saving, ShownView, ViewBody,
 };
 use super::waiting::{self, Asks, Decision, Stands, Waiting, WaitingChange};
 use super::{Input, Parts};
@@ -175,6 +176,9 @@ struct Shown {
     with: Vec<ItemChangeId>,
 }
 
+/// Who sends an account's invitations, as its server says and as the user said once and for all.
+type Sends = (Option<Invitations>, Option<TellingChoice>);
+
 #[allow(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 struct Hub<M, D, C> {
     store: Store,
@@ -206,6 +210,10 @@ struct Hub<M, D, C> {
     waiting: Vec<Waiting>,
     /// They have to be read from the store again.
     waits_again: bool,
+    /// The account whose page shows who sends its invitations, and what was told of that last.
+    telling: Option<(AccountId, Option<Sends>)>,
+    /// It has to be looked at again.
+    telling_again: bool,
     /// These have just come to an end that is no good one: told once they are read.
     stopped: Vec<ItemChangeId>,
     /// Who shows and who sends what mails say of meetings.
@@ -243,6 +251,8 @@ struct Hub<M, D, C> {
     rests_until: Instant,
     told: Told,
     seen: Now,
+    /// The day the old meetings that came by mail were forgotten last.
+    forgot_on: Option<Day>,
 }
 
 /// Runs the hub until it is told to shut down, or nobody can tell it anything any more.
@@ -307,6 +317,8 @@ pub(super) async fn run<M: Mailbox, D: Desktop, C: Clock>(
         shared: Shared::default(),
         waiting: Vec::new(),
         waits_again: true,
+        telling: None,
+        telling_again: false,
         stopped: Vec::new(),
         mails: None,
         chosen: None,
@@ -315,6 +327,7 @@ pub(super) async fn run<M: Mailbox, D: Desktop, C: Clock>(
         reads_again: false,
         rests_until: Instant::now(),
         told: Told::default(),
+        forgot_on: None,
     };
     hub.follow_accounts();
     let reply = loop {
@@ -411,6 +424,10 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                 state.closed.clear();
                 // It can be another server now.
                 self.abilities.remove(&account);
+                if self.telling.as_ref().is_some_and(|(of, _)| *of == account) {
+                    self.telling_again = true;
+                    self.ask_abilities_anew(account);
+                }
                 self.reads_again_of(account);
                 self.reads_again |= self.follows_events();
                 self.ask_times(account);
@@ -565,6 +582,43 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             CalendarCommand::SeenCut { id } => {
                 if let Err(error) = details::said(&self.store, *id, Said::Cut).await {
                     tracing::warn!(%error, "what happened to a series will be said again");
+                }
+                self.look_at_store();
+            }
+            CalendarCommand::Telling { account } => {
+                self.telling = account.map(|account| (account, None));
+                self.telling_again = account.is_some();
+                self.rests_until = Instant::now();
+                if let Some(account) = account {
+                    // Its server may not have been asked yet, or not have answered.
+                    self.ask_abilities_anew(*account);
+                }
+            }
+            CalendarCommand::SetTelling { account, choice } => {
+                match self.store.set_telling_choice(*account, *choice).await {
+                    Ok(()) | Err(StoreError::NotFound { .. }) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "who tells people cannot be stored");
+                    }
+                }
+                // The page shows what is so, whatever came of it.
+                if let Some((_, told)) = &mut self.telling {
+                    *told = None;
+                }
+                self.telling_again = self.telling.is_some();
+                self.rests_until = Instant::now();
+            }
+            CalendarCommand::SeenLate { id } => {
+                if let Err(error) = self.store.note_late(*id, LateTold::Known).await {
+                    tracing::warn!(%error, "that the user knows of a late move cannot be stored");
+                    self.emit(CalendarEvent::NotWritten { id: *id });
+                }
+                self.look_at_store();
+            }
+            CalendarCommand::SaidLate { id } => {
+                if let Err(error) = self.store.note_late(*id, LateTold::Said).await {
+                    // At worst it is said once more after a restart.
+                    tracing::warn!(%error, "that a late move was said cannot be stored");
                 }
                 self.look_at_store();
             }
@@ -867,6 +921,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             request,
             why: Cannot::TooLate,
         };
+        let whom = self.whom(&ready).await?;
         // One that goes on after a question had its time for Undo.
         let undo_until = undo_until.filter(|_| ready.instead.is_none());
         self.note_others().await;
@@ -927,6 +982,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             if let Err(error) = kept.await {
                 tracing::warn!(%error, "what always holds for an account cannot be stored");
             }
+            self.telling_again = self.telling.is_some();
         }
         self.engines.changed(account);
         Ok(CalendarEvent::Done {
@@ -934,7 +990,38 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             step,
             undo_until,
             tells: ready.tells,
+            whom,
         })
+    }
+
+    /// Who hears that a meeting takes place at another time.
+    async fn whom(&self, ready: &Ready) -> Result<Vec<my_mail_model::Mailbox>, StoreError> {
+        let ItemCall::Event(call) = &ready.change.call else {
+            return Ok(Vec::new());
+        };
+        let (EventWork::Change { wish, .. } | EventWork::Cut { wish, .. }) = &call.work else {
+            return Ok(Vec::new());
+        };
+        if ready.tells == 0 || wish.time.is_none() {
+            return Ok(Vec::new());
+        }
+        if let Some(people) = &wish.people {
+            let guests = people
+                .iter()
+                .filter(|one| one.kind != AttendeeKind::Resource);
+            let guests = guests.map(|one| my_mail_model::Mailbox {
+                name: DisplayName::new(&one.name),
+                address: ClaimedAddress::new(one.address.as_str()),
+            });
+            return Ok(guests.collect());
+        }
+        let Some((event, _)) = ready.seen else {
+            return Ok(Vec::new());
+        };
+        let open = self.store.open_event(event, None).await?;
+        Ok(open.map_or_else(Vec::new, |open| {
+            waiting::named(&open.event).cloned().collect()
+        }))
     }
 
     async fn undo(&mut self, step: i64) {
@@ -993,6 +1080,8 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                 self.emit(CalendarEvent::NotWritten { id });
             }
         }
+        // Who tells people may have been answered once and for all.
+        self.telling_again = self.telling.is_some();
         self.look_at_store();
     }
 
@@ -1155,6 +1244,7 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     fn is_behind(&self) -> bool {
         let is_looked_at = self.asked.is_some() || self.follows_events();
         self.waits_again
+            || self.telling_again
             || self.forms.reads_again
             || (is_looked_at && (self.lists_again || self.reads_again))
             || (self.page.is_shown() && self.lists_again)
@@ -1163,6 +1253,21 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     /// An event is looked at or written to by itself, or some are looked for.
     fn follows_events(&self) -> bool {
         !self.looks.is_empty() || !self.forms.open.is_empty() || self.finding.is_open()
+    }
+
+    /// What is remembered of meetings that came by mail goes a year after they ended: looked at once a day.
+    async fn forget_old_meetings(&mut self, now: Timestamp, today: Day) {
+        if self.forgot_on == Some(today) {
+            return;
+        }
+        self.forgot_on = Some(today);
+        match self.store.forget_old_meetings(now).await {
+            Ok(0) => {}
+            Ok(count) => tracing::debug!(count, "old meetings that came by mail are forgotten"),
+            Err(error) => {
+                tracing::warn!(%error, "old meetings that came by mail are forgotten another day");
+            }
+        }
     }
 
     /// Does what is due, tells what changed, and says when to look again at the latest.
@@ -1179,9 +1284,15 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         // "In 12 min", and whether one can join.
         self.reads_again |= self.follows_events() && minute(now) != minute(self.seen);
         self.reads_again |= self.finding.is_due();
+        // A day is over since a move began.
+        self.waits_again |= self.waiting.iter().any(|one| {
+            let is_told = one.told.moved.as_ref().is_some_and(|moved| moved.is_late);
+            !is_told && one.is_late(now.wall)
+        });
         self.seen = now;
         self.read_times().await;
         let here = self.here_at(now.wall, zone);
+        self.forget_old_meetings(now.wall, here.today()).await;
         self.follow_week(&here);
         if self.is_behind() && Instant::now() >= self.rests_until {
             let rest = match self.read(&here).await {
@@ -1236,13 +1347,22 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
         }
         // What is said to have changed meanwhile is read next time.
         if std::mem::take(&mut self.waits_again) {
-            let waiting = waiting::read(&self.store, &self.order).await?;
+            let mut waiting = waiting::read(&self.store, &self.order).await?;
+            for one in &mut waiting {
+                let is_late = one.is_late(here.now);
+                if let Some(moved) = &mut one.told.moved {
+                    moved.is_late = is_late;
+                }
+            }
             self.tell_waiting(waiting);
             let after = details::left_to_say(&self.store, &here.wall).await?;
             if after != self.after {
                 self.emit(CalendarEvent::After(after.clone()));
                 self.after = after;
             }
+        }
+        if self.telling_again {
+            self.tell_telling().await?;
         }
         if self.forms.reads_again {
             self.read_written().await?;
@@ -1301,8 +1421,10 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             None => None,
         };
         view.written = self.forms.by_themselves();
+        view.moves = self.moves();
         if let Some((_, list)) = &mut list {
             list.written.clone_from(&view.written);
+            list.moves.clone_from(&view.moves);
         }
         let mut kept = if from_agenda.is_empty() {
             Vec::new()
@@ -1328,6 +1450,10 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             let moves_files = matches!(clients.get(&account), Some(Calendars::Dav(_)));
             (known.get(&account).cloned().flatten(), moves_files)
         };
+        let takes_copies = self.first_calendar().is_some();
+        let moves = self.moves();
+        let to = |&(event, _): &(EventId, Saving)| Some((event, self.on_its_way_to(event)?));
+        let goes_to: Vec<_> = moves.iter().filter_map(to).collect();
         let mut found = Vec::new();
         for (look, (key, before)) in &self.looks {
             let around = Around {
@@ -1335,6 +1461,9 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                 here,
                 after: &self.after,
                 abilities: &abilities,
+                takes_copies,
+                moves: &moves,
+                goes_to: &goes_to,
             };
             let looked = details::look(&self.store, key, &around).await?;
             if before.as_ref() != Some(&looked) {
@@ -1362,12 +1491,46 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
             .map(|(_, client)| client)
     }
 
+    /// Who sends the invitations of the account whose page is open.
+    async fn tell_telling(&mut self) -> Result<(), StoreError> {
+        let Some((account, told)) = self.telling else {
+            self.telling_again = false;
+            return Ok(());
+        };
+        let choices = self.store.telling_choices().await?;
+        self.telling_again = false;
+        let choice = choices.iter().find(|(of, _)| *of == account);
+        let choice = choice.map(|(_, choice)| *choice);
+        let can = self.abilities.get(&account).and_then(Option::as_ref);
+        let server = can.map(|can| can.invitations);
+        if told != Some((server, choice)) {
+            self.telling = Some((account, Some((server, choice))));
+            self.emit(CalendarEvent::Telling {
+                account,
+                server,
+                choice,
+            });
+        }
+        Ok(())
+    }
+
+    /// Asks what an account can do, though it is known: it can be something else by now. What is known holds until then.
+    fn ask_abilities_anew(&mut self, account: AccountId) {
+        if let Some(client) = self.client_of(account) {
+            self.ask_can(account, &client);
+        }
+    }
+
     /// Finds out what an account can do, once: a server of one's own has to be asked.
     fn ask_abilities(&mut self, account: AccountId, client: Option<&Client<M>>) {
         let Some(client) = client.filter(|_| !self.abilities.contains_key(&account)) else {
             return;
         };
         self.abilities.insert(account, None);
+        self.ask_can(account, client);
+    }
+
+    fn ask_can(&self, account: AccountId, client: &Client<M>) {
         let (client, answers) = (client.clone(), self.answers.clone());
         tokio::spawn(async move {
             let can = client.abilities().await.ok();
@@ -1376,10 +1539,11 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     }
 
     fn can(&mut self, account: AccountId, can: Option<CalendarAbilities>) {
+        self.telling_again |= self.telling.is_some();
         if can.is_some() {
             self.abilities.insert(account, can);
             self.reads_again |= self.follows_events();
-        } else {
+        } else if self.abilities.get(&account).is_some_and(Option::is_none) {
             // It is asked again when somebody looks at another event, or the account runs anew.
             self.abilities.remove(&account);
         }
@@ -1406,7 +1570,10 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
     fn tell_waiting(&mut self, waiting: Vec<Waiting>) {
         let told = |all: &[Waiting]| all.iter().map(|one| one.told.clone()).collect::<Vec<_>>();
         let (before, now) = (told(&self.waiting), told(&waiting));
+        let moves = self.moves();
         self.waiting = waiting;
+        // What is shown says of an event that it is on its way.
+        self.reads_again |= moves != self.moves();
         if before != now {
             self.emit(CalendarEvent::Changes(now.clone()));
         }
@@ -1417,6 +1584,34 @@ impl<M: Mailbox, D: Desktop, C: Clock> Hub<M, D, C> {
                 self.emit(CalendarEvent::Stopped(Box::new(change)));
             }
         }
+    }
+
+    /// The events that are on their way to another calendar, or didn't get there.
+    fn moves(&self) -> Vec<(EventId, Saving)> {
+        let told = self.waiting.iter().map(|one| &one.told);
+        let all = told.filter_map(|one| Some((one.moved.as_ref()?, one.stands)));
+        all.flat_map(|(moved, stands)| {
+            let saving = match stands {
+                Stands::OnItsWay { .. } => Saving::Moving,
+                Stands::Asks(_) | Stands::Failed(_) => Saving::NotMoved,
+            };
+            moved.events.iter().map(move |event| (*event, saving))
+        })
+        .collect()
+    }
+
+    /// The calendar an event is on its way to: it stands there already.
+    fn on_its_way_to(&self, event: EventId) -> Option<CalendarId> {
+        self.waiting.iter().find_map(|one| {
+            let moved = one.told.moved.as_ref()?;
+            let is_it =
+                matches!(one.told.stands, Stands::OnItsWay { .. }) && moved.events.contains(&event);
+            moved
+                .to
+                .as_ref()
+                .filter(|_| is_it)
+                .map(|place| place.calendar)
+        })
     }
 
     /// Tells whoever came later what waits, what is left after changes, and what was written and not sent. What isn't read yet is told once

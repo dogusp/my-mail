@@ -540,7 +540,7 @@ fn many_zones_are_not_gone_through_for_each_other() {
         let count = 50_000;
         let text = format!("BEGIN:VCALENDAR\n{}END:VCALENDAR\n", piece.repeat(count));
         looks();
-        let index = Index::of(&mut text.as_bytes()).unwrap();
+        let index = Index::of(&mut text.as_bytes(), &mut { MOST_PIECES }).unwrap();
         assert_eq!(looks(), 0);
         let frame = &index.frames[0];
         let own = if are_zones {
@@ -566,4 +566,177 @@ fn only_so_much_of_the_zones_is_taken() {
     assert_eq!(taken, [true, false, true, false, false]);
     let lengths: Vec<_> = own.iter().map(|span| span.length).collect();
     assert_eq!(lengths, [6, 4]);
+}
+
+/// Which zones go with an event is what it names, whatever is in its words.
+#[test]
+fn the_names_of_zones_are_found_where_they_are_named() {
+    for (line, names) in [
+        ("DTSTART;TZID=Mine:20270104T090000", &["Mine"][..]),
+        (
+            "DTSTART;tzid = \"Mine, here;:\" ;X=1:2027",
+            &["Mine, here;:"],
+        ),
+        ("DTSTART;TZID=:2027", &[""]),
+        ("DTSTART;X-LIC-TZID=Mine;XTZID=Mine:2027", &[]),
+        ("SUMMARY:TZID", &[]),
+        ("=\nTZID=a\nTZID=\"b\nTZID=TZID=c", &["a", "b", "TZID", "c"]),
+    ] {
+        let found = zone_names(line.as_bytes()).map(|name| std::str::from_utf8(name).unwrap());
+        assert_eq!(found.collect::<Vec<_>>(), names, "{line}");
+    }
+}
+
+fn zone(name: &str, more: &str) -> String {
+    format!(
+        "BEGIN:VTIMEZONE\nTZID:{name}\n{more}BEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0500\n\
+         TZOFFSETTO:+0500\nEND:STANDARD\nEND:VTIMEZONE\n"
+    )
+}
+
+/// The changed times of one event, each naming `zone`.
+fn times(zone: &str, count: usize) -> String {
+    let one = |at: usize| {
+        let (day, hour, minute) = (1 + at / 1440 % 28, at / 60 % 24, at % 60);
+        let id = format!("202701{day:02}T{hour:02}{minute:02}00");
+        format!(
+            "BEGIN:VEVENT\nUID:a\nRECURRENCE-ID;TZID={zone}:{id}\nDTSTART;TZID={zone}:{id}\nEND:VEVENT\n"
+        )
+    };
+    (0..count).map(one).collect()
+}
+
+/// Megabytes of zones stand beside an event once, and not for each of its ten thousand changed times.
+#[test]
+fn zones_are_not_repeated_for_every_changed_time() {
+    let much = format!("X-A:{}\n", "a".repeat(60_000)).repeat(100);
+    for named in ["Mine", "Nowhere/To_be_found"] {
+        let text = format!(
+            "BEGIN:VCALENDAR\n{}{}{}END:VCALENDAR\n",
+            zone("Mine", &much),
+            zone("Other", ""),
+            times(named, 10_000)
+        );
+        let mut shelf = shelf(&text);
+        let Item::Event { calendar, .. } = read(&mut shelf, 0).unwrap() else {
+            panic!("a contact");
+        };
+        assert_eq!(calendar.series[0].changed().len(), 10_000, "{named}");
+    }
+}
+
+#[test]
+fn an_item_that_grows_too_large_as_it_is_put_together_is_named() {
+    // Each calendar needs its own zones: 100 times a megabyte.
+    let much = format!("X-A:{}\n", "a".repeat(60_000)).repeat(17);
+    let one = format!(
+        "BEGIN:VCALENDAR\n{}{}END:VCALENDAR\n",
+        zone("Mine", &much),
+        times("Mine", 1)
+    );
+    let error = read(&mut shelf(&one.repeat(100)), 0);
+    assert!(matches!(error, Err(ItemError::TooLarge)), "{error:?}");
+}
+
+/// Every event and contact takes room in the memory, also those that belong to one: beyond so many they are only counted.
+#[test]
+fn only_so_many_pieces_are_kept() {
+    let event = |uid: u8| format!("BEGIN:VEVENT\nUID:{uid}\nEND:VEVENT\n");
+    let text = format!(
+        "BEGIN:VCALENDAR\n{}{}{}{}END:VCALENDAR\n",
+        event(1),
+        event(1),
+        event(2),
+        event(1)
+    );
+    for (most, pieces, rest, left) in [
+        (9, &[3, 1][..], 0, 5),
+        (4, &[3, 1], 0, 0),
+        (3, &[2, 1], 1, 0),
+        (1, &[1], 3, 0),
+        (0, &[], 4, 0),
+    ] {
+        let mut own = most;
+        let index = Index::of(&mut text.as_bytes(), &mut own).unwrap();
+        let found: Vec<_> = index.groups.iter().map(|one| one.spans.len()).collect();
+        assert_eq!(
+            (&found[..], index.rest, own),
+            (pieces, rest, left),
+            "{most}"
+        );
+    }
+}
+
+/// A folder can have more files in it than a program may have open.
+#[test]
+fn the_files_of_a_folder_are_not_all_open() {
+    let root = tempfile::tempdir().unwrap();
+    let card = |at| format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Person {at}\r\nEND:VCARD\r\n");
+    for at in 0..1500 {
+        write(root.path(), &format!("{at:04}.vcf"), &card(at));
+    }
+    let mut finds = find(&[root.path().to_owned()]).unwrap();
+    assert_eq!((finds.shelves.len(), finds.unreadable), (1500, 0));
+    let is_away = |own: &Shelf| matches!(own.bytes, Bytes::Away) && own.frame.is_none();
+    assert!(finds.shelves.iter().all(is_away));
+
+    let own = &mut finds.shelves[7];
+    let Item::Contact { contact, .. } = read(own, 0).unwrap() else {
+        panic!("an event");
+    };
+    assert_eq!(contact.display_name(), "Person 7");
+    assert!(!is_away(own) && own.is_untouched().unwrap());
+    own.put_away();
+    assert!(is_away(own) && own.is_untouched().unwrap());
+    // What was written into it meanwhile is not taken for what was looked at.
+    write(root.path(), "0007.vcf", &card(12_345));
+    assert!(!own.is_untouched().unwrap());
+    assert!(matches!(read(own, 0), Err(ItemError::Read(_))));
+    std::fs::remove_file(root.path().join("0007.vcf")).unwrap();
+    let error = own.is_untouched().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    // One that nobody can find again stays open.
+    let mut alone = shelf(&card(1));
+    alone.put_away();
+    assert!(read(&mut alone, 0).is_ok());
+}
+
+/// Each time that is left out or different is looked for in all lines of its series.
+#[test]
+fn a_series_made_to_take_hours_is_named_as_too_large() {
+    let of = |lines: usize, dates: usize, changed: usize| {
+        let lines = "X-A:1\r\n".repeat(lines);
+        let dates = vec!["20270105T090000Z"; dates].join(",");
+        let text = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270104T090000Z\r\nRRULE:FREQ=DAILY\r\nEXDATE:{dates}\r\n{lines}\
+             END:VEVENT\r\n{}END:VCALENDAR\r\n",
+            times("Etc/UTC", changed)
+        );
+        with_now(|now| Item::event(text.as_bytes(), now))
+    };
+    assert!(of(100, 20_000, 100).is_ok());
+    // Many of one alone are no work.
+    assert!(of(300_000, 1, 0).is_ok());
+    assert!(matches!(of(100_000, 20_000, 0), Err(ItemError::TooLarge)));
+    assert!(matches!(of(300_000, 1, 1000), Err(ItemError::TooLarge)));
+}
+
+/// Each time of a series can be held by somebody else without an address.
+#[test]
+fn not_everybody_without_an_address_is_named() {
+    use std::fmt::Write as _;
+
+    let mut text = FUTURE.to_owned();
+    for at in 0..50 {
+        let day = 1 + at % 28;
+        write!(text,
+            "END:VEVENT\nBEGIN:VEVENT\nUID:a\nRECURRENCE-ID:202702{day:02}T09{at:02}00Z\nDTSTART:20270201T100000Z\n\
+             ORGANIZER;CN=Person {at}:invalid:nomail\nATTENDEE:mailto:sam@example.com\n"
+        ).unwrap();
+    }
+    let (_, whose, losses) = event(&text);
+    assert_eq!(whose, Whose::Theirs);
+    let names: Vec<_> = losses.iter().map(|loss| loss.name.as_deref()).collect();
+    assert_eq!(names.len(), 21);
+    assert_eq!((names[19], names[20]), (Some("Person 19"), None));
 }

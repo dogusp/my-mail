@@ -713,13 +713,15 @@ impl qobject::Reading {
     /// that whoever hears of it sees everything in place.
     fn show(mut self: Pin<&mut Self>) {
         let calendar = Calendar::system(Timestamp::now());
-        let accounts = acting::with(|acting| {
+        let (accounts, data) = acting::with(|acting| {
             let accounts = acting.data.accounts().iter();
-            accounts
+            let named = accounts
                 .map(|one| (acting.data.name(one.id).to_owned(), one.address.clone()))
-                .collect()
+                .collect();
+            (named, acting.data.names())
         });
         self.as_mut().rust_mut().view.set_accounts(accounts);
+        self.as_mut().rust_mut().view.set_data(data);
         let next = self.view.rows(&calendar);
         let before: Vec<Rc<Row>> = self.rows.iter().map(|held| Rc::clone(&held.row)).collect();
         for edit in edits(&before, &next) {

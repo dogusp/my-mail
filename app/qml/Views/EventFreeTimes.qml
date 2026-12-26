@@ -209,11 +209,46 @@ FocusScope {
             }
         }
 
-        // Whose column is whose.
-        Item {
-            visible: panel.times.columns.length > 1
+        // Whose column is whose: each says it under the pointer, and to the keyboard with Left and Right.
+        T.Control {
+            id: faces
+
+            readonly property int count: panel.times.columns.length
+            property int cursor: 0
+
+            function go(face: int) {
+                cursor = Math.max(0, Math.min(count - 1, face))
+                Accessible.announce(panel.times.columns[cursor].name)
+            }
+
+            objectName: "freeFaces"
+            visible: count > 1
             width: parent.width
             height: Theme.avatarCard
+            padding: 0
+            focusPolicy: Qt.TabFocus
+            onCountChanged: cursor = Math.max(0, Math.min(count - 1, cursor))
+
+            Keys.onPressed: (event) => {
+                if (event.modifiers !== Qt.NoModifier && event.modifiers !== Qt.KeypadModifier)
+                    return
+                if (event.key === Qt.Key_Left)
+                    go(cursor - 1)
+                else if (event.key === Qt.Key_Right)
+                    go(cursor + 1)
+                else if (event.key === Qt.Key_Home)
+                    go(0)
+                else if (event.key === Qt.Key_End)
+                    go(count - 1)
+                else
+                    return
+                event.accepted = true
+            }
+
+            Accessible.role: Accessible.List
+            Accessible.name: "Whose column is whose"
+            Accessible.description: panel.times.columns[cursor]?.name ?? ""
+            Accessible.focusable: true
 
             Repeater {
                 model: panel.times.columns
@@ -224,16 +259,22 @@ FocusScope {
                     required property int index
                     required property var modelData
 
+                    objectName: "freeFace" + index
                     x: panel.namesWidth + Math.round((index + 0.5) * grid.columnWidth - width / 2)
                     size: Theme.avatarCard
                     textSize: Theme.textXs
                     initials: modelData.initials
 
+                    FocusRing {
+                        shown: faces.visualFocus && face.index === faces.cursor
+                        targetRadius: face.width / 2
+                    }
                     HoverHandler {
                         id: faceHover
                     }
                     ToolTip {
-                        visible: faceHover.hovered
+                        objectName: "freeFaceName"
+                        visible: faceHover.hovered || faces.visualFocus && face.index === faces.cursor
                         text: face.modelData.name
                     }
                 }

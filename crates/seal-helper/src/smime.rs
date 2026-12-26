@@ -145,30 +145,36 @@ pub(crate) fn judge(all: &Certificates) -> Result<ChainFacts, Why> {
             .links
             .into_iter()
             .map(|one| Place {
+                certificate: one.name,
+                withdrawn: one.back.map(|back| withdrawn(back.when, back.why)),
                 lists: one.lists,
                 ask: one.ask,
+                by_lists: one.by_lists,
+                by_answers: one.by_answers,
             })
             .collect(),
     })
 }
 
+fn withdrawn(when: Option<i64>, why: cms::Why) -> Withdrawn {
+    Withdrawn {
+        when,
+        why: match why {
+            cms::Why::KeyLost => WhyWithdrawn::Unsafe,
+            cms::Why::Other => WhyWithdrawn::Other,
+            cms::Why::Retired => WhyWithdrawn::Retired,
+        },
+    }
+}
+
 /// All of a chain in one word: the worst of what is known, and nothing good while something is not.
 fn withdrawal(links: &[Link]) -> Withdrawal {
-    let back = |retired| {
-        links.iter().find_map(|link| match link.taken {
-            Taken::Back { when, is_retired } if is_retired == retired => Some(Withdrawn {
-                when,
-                why: if retired {
-                    WhyWithdrawn::Retired
-                } else {
-                    WhyWithdrawn::Unsafe
-                },
-            }),
-            _ => None,
-        })
-    };
-    if let Some(withdrawn) = back(false).or_else(|| back(true)) {
-        return Withdrawal::Yes(withdrawn);
+    let back = links.iter().filter_map(|link| match link.taken {
+        Taken::Back { when, why } => Some((why, when)),
+        _ => None,
+    });
+    if let Some((why, when)) = back.min_by_key(|(why, _)| *why) {
+        return Withdrawal::Yes(withdrawn(when, why));
     }
     let unknown = links.iter().filter(|link| link.taken == Taken::Unknown);
     let (count, places) = unknown.fold((0, 0), |(count, places), link| {

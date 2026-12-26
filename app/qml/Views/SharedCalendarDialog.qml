@@ -157,6 +157,8 @@ Dialog {
                     label: "Whose calendar?"
                     placeholder: "Name or address"
                     problem: dialog.shared.problem
+                    // The core has it said, each time it is asked.
+                    saysProblem: false
                     text: dialog.shared.address
                     input.onTextEdited: {
                         dialog.shared.setAddress(input.text)
@@ -167,6 +169,7 @@ Dialog {
                         const plain = (event.modifiers & ~Qt.KeypadModifier) === 0
                         const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
                         event.accepted = true
+                        matches.follow()
                         if (plain && matches.takes && enter)
                             dialog.choose(matches.marked)
                         else if (plain && enter && matches.waits)

@@ -54,6 +54,7 @@ SettingsPage {
         tone: Label.Muted
         wrapMode: Text.Wrap
         text: page.senders.emptyText
+        onVisibleChanged: if (visible) page.Accessible.announce(text)
     }
 
     ListView {

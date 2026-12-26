@@ -1172,6 +1172,11 @@ where
                 self.store.item_change_failed(id, problem.clone()).await?;
                 Ok(Some(ItemEnd::Failed))
             }
+            Ending::TakenBack(problem) => {
+                let store = &self.store;
+                store.item_change_taken_back(id, problem.clone()).await?;
+                Ok(Some(ItemEnd::Failed))
+            }
             // Only a refusal of the first try is one, and that was made here.
             Ending::Question(problem) => {
                 self.store

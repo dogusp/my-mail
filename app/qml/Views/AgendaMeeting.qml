@@ -306,7 +306,7 @@ FocusScope {
             }
         }
 
-        activeFocusOnTab: contentHeight > height
+        activeFocusOnTab: contentHeight > height || activeFocus
         Keys.onPressed: (event) => {
             if (event.modifiers !== Qt.NoModifier && event.modifiers !== Qt.KeypadModifier)
                 return

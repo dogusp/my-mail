@@ -4,8 +4,8 @@ use my_mail_core::calendar::{
     Allowed, AttendeeKind, Changeable, ClaimedAddress, CutSince, Deed, DisplayName, Edits,
     EventCall, EventClock, EventDraft, EventFile, EventId, EventRecord, EventReminder, EventSeen,
     EventTime, EventWish, EventWork, FileAt, Invited, ItemCall, ItemChangeId, LocalTime, Look,
-    NewItemKey, Online, PlaceName, ReminderAt, Reminders, RemoteId, RepeatDay, RepeatEnd, RepeatOn,
-    RepeatRule, Repeats, Saving, Shape, ShowAs, Telling, Times, ToldGuests, WhyNot,
+    NewItemKey, NotNow, Online, PlaceName, ReminderAt, Reminders, RemoteId, RepeatDay, RepeatEnd,
+    RepeatOn, RepeatRule, Repeats, Saving, Shape, ShowAs, Telling, Times, ToldGuests, WhyNot,
 };
 use my_mail_core::{FileProblem, FileState, Mailbox, SafeFileName, Subject};
 
@@ -470,6 +470,39 @@ fn an_answer_can_be_another_one_later() {
     assert_eq!(menu, ["accept", "maybe", "decline", "edit"]);
 }
 
+/// In a calendar that can only be read, such as the holidays.
+#[test]
+fn what_can_only_be_read_is_copied() {
+    let mut details = own();
+    details.allowed = Allowed {
+        edits: Edits::Nothing,
+        times: Times::Nothing,
+        deletes: Deletes::Nothing,
+        moves: Moves::Nowhere,
+        copies: true,
+        not_now: Some(NotNow::ReadOnly),
+        ..details.allowed
+    };
+    let title = details.event.title.as_str().to_owned();
+    let shown = face(details.clone());
+    assert_eq!(ids(&shown.foot), ["copy", "window"]);
+    assert_eq!(shown.foot[0].text, "Copy to my calendar");
+    let mut logic = looking_at(details.clone());
+    logic.act("copy");
+    let copy = Effect::CopyEvent(KEY, title);
+    assert_eq!(logic.take_effects(), [Effect::Finished, copy.clone()]);
+    // Its own window stays: nothing about it has changed.
+    let mut logic = window_of(details.clone());
+    logic.act("copy");
+    assert_eq!(logic.take_effects(), [copy]);
+    // Without a calendar to copy it to, or where nobody can see what it is, there is no button and nothing happens.
+    details.allowed.copies = false;
+    assert_eq!(ids(&face(details.clone()).foot), ["window"]);
+    let mut logic = looking_at(details);
+    logic.act("copy");
+    assert_eq!(logic.take_effects(), []);
+}
+
 #[test]
 fn mail_goes_to_the_people_and_not_to_rooms() {
     let addresses = |id: &str| {
@@ -710,6 +743,7 @@ fn a_change_that_stopped_has_a_notice_and_its_ways_out() {
         needed_by: Vec::new(),
         told: ToldGuests::default(),
         told_before: ToldGuests::default(),
+        moved: None,
     };
     let change = |stands| of(Deed::Change, stands);
     let shows = |deed, stands| {
@@ -794,7 +828,7 @@ fn a_change_that_stopped_has_a_notice_and_its_ways_out() {
         (
             Deed::Move,
             "Couldn't move “Design review”. The server may tell the others.",
-            "Save and tell them",
+            "Move and tell them",
         ),
     ] {
         let notice = shows(deed, would_tell);
@@ -807,6 +841,11 @@ fn a_change_that_stopped_has_a_notice_and_its_ways_out() {
     assert_eq!(
         unsure.text,
         "Nobody can say whether “Design review” was cancelled."
+    );
+    let unseen = shows(Deed::DeleteLater, Stands::Failed(WhyNot::NotSeen));
+    assert_eq!(
+        unseen.text,
+        "Nobody can say whether “Design review” was cancelled. my-mail couldn't check it, so it may be there all the same."
     );
     let on_its_way = Stands::OnItsWay {
         undo_until: None,
@@ -827,6 +866,131 @@ fn a_change_that_stopped_has_a_notice_and_its_ways_out() {
             ]
         );
     }
+}
+
+/// The event on its way to another calendar, as the core tells of it.
+fn moving(stands: Stands) -> WaitingChange {
+    WaitingChange {
+        id: ItemChangeId::from_raw(9).expect("a change"),
+        step: 40,
+        account: AccountId::random(),
+        key: Some(KEY),
+        title: "Design review".to_owned(),
+        deed: Deed::Move,
+        stands,
+        guests: 2,
+        needed_by: Vec::new(),
+        told: ToldGuests {
+            invited: true,
+            called_off: true,
+        },
+        told_before: ToldGuests::default(),
+        moved: Some(Moving {
+            events: Vec::new(),
+            is_series: false,
+            from: None,
+            to: None,
+            come_back: Vec::new(),
+            has_begun: true,
+            is_late: false,
+            is_said: false,
+            begins_anew: true,
+        }),
+    }
+}
+
+const GOES: Stands = Stands::OnItsWay {
+    undo_until: None,
+    retry_at: None,
+};
+
+#[test]
+fn an_event_on_its_way_to_another_calendar_says_so() {
+    let mut logic = looking_at(own());
+    let mut change = moving(GOES);
+    logic.apply(&CalendarEvent::Changes(vec![change.clone()]));
+    let notice = |logic: &EventLogic| {
+        logic
+            .face(&calendar(NOW), &wall(), &Whose::default())
+            .notice
+    };
+    let said = notice(&logic);
+    assert!(said.text.starts_with("Still being moved. Other devices"));
+    assert_eq!((said.title, said.actions), ("", Vec::new()));
+    // Nothing is known of by "Got it" yet.
+    logic.act("got-it");
+    assert_eq!(logic.take_effects(), []);
+    if let Some(moved) = &mut change.moved {
+        moved.is_late = true;
+    }
+    logic.apply(&CalendarEvent::Changes(vec![change.clone()]));
+    let said = notice(&logic);
+    assert_eq!(said.title, "Not moved completely");
+    assert_eq!(ids(&said.actions), ["got-it"]);
+    logic.act("got-it");
+    let seen = CalendarCommand::SeenLate { id: change.id };
+    assert_eq!(logic.take_effects(), [Effect::Send(seen)]);
+}
+
+/// What is shown of any meeting of the series says it, also of one that differs from it.
+#[test]
+fn a_move_is_said_at_every_meeting_of_the_series() {
+    let event = |raw| EventId::from_raw(raw).expect("an event");
+    let mut change = moving(GOES);
+    if let Some(moved) = &mut change.moved {
+        moved.events = vec![event(3), event(5)];
+    }
+    let monday = my_mail_core::calendar::OccurrenceKey::Day(day(21));
+    for (number, is_said) in [(3, true), (5, true), (4, false)] {
+        let key = Key::Stored {
+            event: event(number),
+            occurrence: Some(monday),
+        };
+        let mut logic = looking_at(Details { key, ..own() });
+        logic.apply(&CalendarEvent::Changes(vec![change.clone()]));
+        let face = logic.face(&calendar(NOW), &wall(), &Whose::default());
+        assert_eq!(!face.notice.text.is_empty(), is_said, "{number}");
+        assert_eq!(logic.moved().is_some(), is_said, "{number}");
+    }
+}
+
+#[test]
+fn a_move_that_stopped_stays_over_the_event_until_the_user_knows() {
+    for (stands, alone, with_guests) in [
+        (
+            Stands::Failed(WhyNot::Refused),
+            vec!["again", "got-it"],
+            vec!["again", "mail-everyone", "got-it"],
+        ),
+        (
+            Stands::Asks(Asks::ChangedElsewhere),
+            vec!["again", "got-it"],
+            vec!["again", "mail-everyone", "got-it"],
+        ),
+        (
+            Stands::Asks(Asks::WouldComeBack),
+            vec!["got-it"],
+            vec!["mail-everyone", "got-it"],
+        ),
+    ] {
+        for (details, expected) in [(own(), alone), (invitation(), with_guests)] {
+            let mut logic = looking_at(details);
+            let change = moving(stands);
+            logic.apply(&CalendarEvent::Changes(vec![change.clone()]));
+            let face = logic.face(&calendar(NOW), &wall(), &Whose::default());
+            assert_eq!(face.notice.title, "This event wasn't moved");
+            assert_eq!(ids(&face.notice.actions), expected);
+            logic.act("got-it");
+            let over = Effect::Resolve(Box::new(change), Resolve::LetGo);
+            assert_eq!(logic.take_effects(), [over, Effect::Finished]);
+        }
+    }
+    // What has a question of its own keeps its words.
+    let mut logic = looking_at(own());
+    let asks = moving(Stands::Asks(Asks::LosesSomething));
+    logic.apply(&CalendarEvent::Changes(vec![asks]));
+    let face = logic.face(&calendar(NOW), &wall(), &Whose::default());
+    assert_eq!(ids(&face.notice.actions), ["keep", "let-go"]);
 }
 
 #[test]
@@ -922,6 +1086,7 @@ fn work() -> Whose {
         name: "Work".to_owned(),
         address: "Alex@Example.com".to_owned(),
         colours: HashMap::new(),
+        route: super::super::calendar_change_text::Route::default(),
     }
 }
 
@@ -1306,6 +1471,7 @@ fn a_window_that_opens_later_knows_what_stopped() {
         needed_by: Vec::new(),
         told: ToldGuests::default(),
         told_before: ToldGuests::default(),
+        moved: None,
     };
     let mut logic = EventLogic::in_window(WINDOW, KEY, vec![stopped.clone()]);
     logic.apply(&seen(Looked::At(Box::new(own()))));

@@ -28,10 +28,9 @@ use my_mail_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::files::{ends_it, in_doubt};
 use super::{LOOKS, Microsoft, event, key_of, remote_id, service, told};
 use crate::calendar::cut::{self, CUT, set};
-use crate::calendar::error::{CalendarError, Refusal};
+use crate::calendar::error::{CalendarError, Refusal, ends_it, in_doubt};
 use crate::calendar::files::Carried;
 use crate::calendar::{Attempt, FORM, rules, times};
 use crate::error::ErrorKind;
@@ -552,7 +551,12 @@ impl<M: AccessTokens> Microsoft<M> {
         let (agreed, series, day) = Self::agreed(kept, seen)?;
         let following = self
             .following(place, &series, day, &agreed.called_off, wish)
-            .await?;
+            .await;
+        let following = following.map_err(|error| match attempt {
+            Attempt::First => error,
+            // The new series of an earlier try may be there, and nobody looked yet.
+            Attempt::Again => in_doubt(error),
+        })?;
         let has_people = series.has_people() || !following.draft.people.is_empty();
         if has_people && !telling.is_wanted() {
             return Err(Refusal::WouldTell.into());
@@ -590,11 +594,19 @@ impl<M: AccessTokens> Microsoft<M> {
                 return Ok(EventOutcome::ChangedElsewhere(self.news(&first)));
             }
             (Check::GoesOn(_), Some(there)) => there,
-            (Check::GoesOn(_), None) => self.client.create_event(place, &quiet, &name).await?,
+            (Check::GoesOn(_), None) => {
+                let made = self.client.create_event(place, &quiet, &name).await;
+                made.map_err(|error| match attempt {
+                    Attempt::First => CalendarError::from(error),
+                    // It was just looked for and is not there. An earlier try may have made it and deleted it again, and then it may be its
+                    // name that is refused.
+                    Attempt::Again => CalendarError::from(error).after_taking_back(),
+                })?
+            }
         };
         let Some(second) = self.make_ready(&cut, &made).await? else {
             self.take_back(place, &made.event.id).await?;
-            return Ok(EventOutcome::WouldComeBack(cut.agreed.later));
+            return Ok(EventOutcome::WouldComeBack(cut.agreed.later).after_taking_back());
         };
         self.end(&cut, &second).await
     }
@@ -622,11 +634,11 @@ impl<M: AccessTokens> Microsoft<M> {
         if !is_other {
             return Ok(Check::GoesOn(look));
         }
-        if let Some(second) = second {
-            self.take_back_unchanged(cut, second).await?;
-        }
-        let news = self.news(&look.now);
-        Ok(Check::Stops(EventOutcome::ChangedElsewhere(news)))
+        let changed = EventOutcome::ChangedElsewhere(self.news(&look.now));
+        Ok(Check::Stops(match second {
+            Some(second) => self.stopped(cut, second, changed).await?,
+            None => changed,
+        }))
     }
 
     /// Ends the old series.
@@ -636,7 +648,9 @@ impl<M: AccessTokens> Microsoft<M> {
             Check::IsEnded(first) => return self.finish(cut, *first, second, None).await,
             Check::Stops(outcome) => return Ok(outcome),
         };
-        let ended = ended_before(&look.now, cut.day).ok_or(Refusal::Kept)?;
+        let Some(ended) = ended_before(&look.now, cut.day) else {
+            return Err(self.give_up(cut, second, Refusal::Kept.into()).await);
+        };
         let change = self.client.change_event(cut.place, &look.now, &ended);
         let changed = match change.await {
             Ok(changed) => changed,
@@ -648,8 +662,8 @@ impl<M: AccessTokens> Microsoft<M> {
                 self.finish(cut, *first, second, Some(&look)).await
             }
             ChangeOutcome::ChangedElsewhere(now) => {
-                self.take_back_unchanged(cut, second).await?;
-                Ok(EventOutcome::ChangedElsewhere(self.news(&now)))
+                let changed = EventOutcome::ChangedElsewhere(self.news(&now));
+                self.stopped(cut, second, changed).await
             }
             ChangeOutcome::Gone => self.without_first(cut, Some(second)).await,
         }
@@ -733,13 +747,11 @@ impl<M: AccessTokens> Microsoft<M> {
         if !ends_it(&error) {
             return error;
         }
-        match (self.take_back_unchanged(cut, second).await, error) {
-            (Ok(true), CalendarError::Graph(error)) if second.has_people() => {
-                CalendarError::TakenBack(error)
-            }
-            (Ok(true), error) => error,
-            (Ok(false), _) => CalendarError::NotSeen,
-            (Err(doubt), _) => doubt,
+        match self.take_back_unchanged(cut, second).await {
+            // Also when nobody was invited yet: what Exchange does with the name of a deleted event is said nowhere.
+            Ok(true) => error.after_taking_back(),
+            Ok(false) => CalendarError::NotSeen,
+            Err(doubt) => doubt,
         }
     }
 
@@ -755,10 +767,7 @@ impl<M: AccessTokens> Microsoft<M> {
         }
         let mut refused = false;
         for _ in 0..=LOOKS {
-            let there = self.client.series_exceptions(place, &series.event.id);
-            let there = there.await?.ok_or(my_mail_graph::GraphError::CheckAgain)?;
-            let back = days.iter().filter(|day| !there.cancelled.contains(day));
-            let back: Vec<_> = back.copied().collect();
+            let back = self.still_on(place, series, days).await?;
             if back.is_empty() || refused {
                 return Ok(back);
             }
@@ -769,8 +778,21 @@ impl<M: AccessTokens> Microsoft<M> {
                 }
             }
         }
-        // It says that they are deleted, and shows them.
-        Ok(days.to_vec())
+        // It says that they are deleted, and showed some of them each time. Only those that are there now are named.
+        self.still_on(place, series, days).await
+    }
+
+    /// Those of `days` on which a series has a meeting.
+    async fn still_on(
+        &self,
+        place: &CalendarPlace,
+        series: &Record,
+        days: &[CalendarDate],
+    ) -> Result<Vec<CalendarDate>, CalendarError> {
+        let there = self.client.series_exceptions(place, &series.event.id);
+        let there = there.await?.ok_or(my_mail_graph::GraphError::CheckAgain)?;
+        let there = days.iter().filter(|day| !there.cancelled.contains(day));
+        Ok(there.copied().collect())
     }
 
     /// Takes one day out of a series.
@@ -796,6 +818,20 @@ impl<M: AccessTokens> Microsoft<M> {
             }
         }
         Ok(())
+    }
+
+    /// The cut ends with `outcome`, and the new series goes again. It says whether that one did.
+    async fn stopped(
+        &self,
+        cut: &Cut<'_>,
+        second: &Record,
+        outcome: EventOutcome,
+    ) -> Result<EventOutcome, CalendarError> {
+        Ok(if self.take_back_unchanged(cut, second).await? {
+            outcome.after_taking_back()
+        } else {
+            outcome
+        })
     }
 
     /// Deletes the new series again, now that the old one was just seen and still has the meetings from the cut on. When an earlier try
@@ -845,12 +881,13 @@ impl<M: AccessTokens> Microsoft<M> {
         second: &Record,
         look: Option<&Look>,
     ) -> Result<EventOutcome, CalendarError> {
-        let mut since = self
-            .after_end(cut.place, &first, cut.day, &cut.agreed)
-            .await?;
-        let says = event(&first, &self.own).ok_or(Refusal::Kept)?;
+        // The old one has ended: whatever is refused from here on, that is no refusal of the cut.
+        let since = self.after_end(cut.place, &first, cut.day, &cut.agreed);
+        let mut since = since.await.map_err(in_doubt)?;
+        let says = event(&first, &self.own).ok_or_else(|| in_doubt(Refusal::Kept))?;
         since.answers = cut::new_answers(cut::answers(&says), &cut.agreed.losses.answers);
-        let second = self.client.whole_event(cut.place, &second.event.id).await?;
+        let second = self.client.whole_event(cut.place, &second.event.id).await;
+        let second = second.map_err(in_doubt)?;
         let mut wished = cut.following.wished.clone();
         if cut.is_unsure {
             // That is what [`Told::Unknown`] says.
@@ -912,7 +949,13 @@ impl<M: AccessTokens> Microsoft<M> {
     ) -> Result<EventOutcome, CalendarError> {
         let (agreed, known, day) = Self::agreed(kept, seen)?;
         let ended = ended_before(&known, day).ok_or(Refusal::Kept)?;
-        let (first, has_people, later) = match self.look(place, &known.event.id, day).await? {
+        let looked = self.look(place, &known.event.id, day).await;
+        let looked = looked.map_err(|error| match attempt {
+            Attempt::First => error,
+            // An earlier try may have ended it.
+            Attempt::Again => in_doubt(error),
+        })?;
+        let (first, has_people, later) = match looked {
             Looked::Gone => return Ok(EventOutcome::Gone),
             // It has nothing from this day on because the whole of it was moved.
             Looked::Over(now) if now.event.time != known.event.time => {
@@ -937,7 +980,9 @@ impl<M: AccessTokens> Microsoft<M> {
                 }
             }
         };
-        let since = self.after_end(place, &first, day, &agreed).await?;
+        // It has ended: whatever is refused from here on, that is no refusal of it.
+        let since = self.after_end(place, &first, day, &agreed).await;
+        let since = since.map_err(in_doubt)?;
         let mut news = self.news(&first);
         news.extend(later);
         let saved = EventSaved {

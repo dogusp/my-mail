@@ -10,6 +10,7 @@ QtObject {
     property bool showReminders: true
     property bool showIconNumber: true
     property int unread: 0
+    property bool isRefused: false
 
     property var calls: []
 
@@ -32,6 +33,12 @@ QtObject {
     function setShowIconNumber(show: bool) {
         record("setShowIconNumber " + show)
         showIconNumber = show
+    }
+    function askRefused() {
+        record("askRefused")
+    }
+    function openSystemSettings() {
+        record("openSystemSettings")
     }
     function setLevel(level: string) {
         record("setLevel " + level)

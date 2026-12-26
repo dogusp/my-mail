@@ -16,6 +16,11 @@ const BESIDE_WAYS: usize = 3;
 const NAME: usize = 5;
 /// The shortest name that is looked for.
 const SHORT: usize = 3;
+/// The fewest digits of a passphrase that has nothing else: with fewer, all of them can be tried on a file that somebody has, and
+/// they are often a phone number or a date, which is found much sooner.
+const DIGITS: usize = 20;
+/// What stands between the digits of phone numbers, dates and cards, beside spaces.
+const BETWEEN_DIGITS: &str = "+-./(),:_";
 /// The rows of keyboards from above, each a little to the right of the one before: English, German, French and Turkish.
 /// Alphabets are found by their numbers.
 const KEYBOARDS: [[&str; 4]; 4] = [
@@ -56,6 +61,9 @@ pub enum Easy {
     /// The address or the name of the key's owner, with fewer than 12 characters beside it.
     #[error("it is the owner's name or address")]
     Own,
+    /// Digits alone, as in a phone number, and fewer than 20: `905 327 481 962`.
+    #[error("it is only a number")]
+    Number,
 }
 
 /// Looks whether a passphrase is easy to guess, for one that is **chosen**: what was chosen before still opens its key. An
@@ -80,7 +88,17 @@ pub fn check(passphrase: &str, names: &[String]) -> Result<(), Easy> {
     if is_run(&text) {
         return Err(Easy::Run);
     }
+    if is_number(&text) {
+        return Err(Easy::Number);
+    }
     Ok(())
+}
+
+/// Whether it is digits and what people write between them, and too few.
+fn is_number(text: &[char]) -> bool {
+    let is_between = |one: char| one.is_whitespace() || BETWEEN_DIGITS.contains(one);
+    let digits = text.iter().filter(|one| one.is_numeric()).count();
+    (1..DIGITS).contains(&digits) && text.iter().all(|&one| one.is_numeric() || is_between(one))
 }
 
 fn is_repeated(text: &[char]) -> bool {
@@ -378,6 +396,18 @@ mod tests {
                     "M4r4V0g3l2024",
                 ],
             ),
+            (
+                Easy::Number,
+                &[
+                    "905327481962",
+                    "+90 532 748 19 62",
+                    "(0532) 748-19.62",
+                    "14/03/1985, 07:25",
+                    "٩٠٥٣٢٧٤٨١٩٦٢",
+                    // One digit less than what is enough.
+                    "9053274819627405813",
+                ],
+            ),
         ] {
             for one in all {
                 assert_eq!(mara(one), Err(easy), "{one}");
@@ -404,6 +434,11 @@ mod tests {
             "the-dragon-of-7",
             "summer-tulip-organ",
             "password 837465019283",
+            // Digits alone, and enough of them; and a few with more than what stands in a number.
+            "90532748196274058136",
+            "9053 2748 1962 7405 8136",
+            "905327481962 elk",
+            "9053#2748!19",
             // Something comes twice, and there is enough besides.
             "banana-organ",
             "tulip organ, tulip and elk",

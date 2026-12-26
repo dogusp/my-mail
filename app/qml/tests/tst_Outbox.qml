@@ -180,6 +180,22 @@ TestCase {
         compare(host.outbox.calls.slice(-1), ["act again"])
     }
 
+    // A message that is higher than its place is a stop of its own.
+    function test_a_long_message_is_read_with_the_keys() {
+        const host = make()
+        host.outbox.selectRow(0)
+        host.outbox.bodyText = "A line of it.\n".repeat(200)
+        const scroller = part(host.message, "outboxScroller")
+        tryCompare(scroller, "focusPolicy", Qt.TabFocus)
+        scroller.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(scroller.view.contentY, scroller.view.height - Theme.space40)
+        keyClick(Qt.Key_End)
+        compare(scroller.view.contentY, scroller.view.contentHeight - scroller.view.height)
+        host.outbox.subject = "Another one"
+        compare(scroller.view.contentY, 0, "another message starts at its top")
+    }
+
     function test_a_sign_in() {
         const host = make()
         host.outbox.setProperty(1, "kind", "sign-in")

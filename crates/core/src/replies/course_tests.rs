@@ -167,6 +167,7 @@ fn in_the_change(change: &AutomaticRepliesChange) -> [Option<Part>; 4] {
     let blank = AutomaticReplies {
         period: change.period.clone().unwrap_or(ReplyPeriod::Off),
         outside: change.outside.unwrap_or(OutsideAudience::Nobody),
+        narrowed: None,
         inside_reply: change.inside_reply.clone().unwrap_or_default(),
         outside_reply: change.outside_reply.clone().unwrap_or_default(),
     };
@@ -413,6 +414,7 @@ impl World {
         let server = AutomaticReplies {
             period: ReplyPeriod::Off,
             outside: OutsideAudience::Everybody,
+            narrowed: None,
             inside_reply: format!("<p>{}</p>", TEXTS[0]),
             outside_reply: format!("<p>{}</p>", TEXTS[1]),
         };

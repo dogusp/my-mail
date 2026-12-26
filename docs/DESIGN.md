@@ -57,7 +57,7 @@ Header2Colours). The accent-derived rows are computed by the rule in §2.3.
 | `pane` | `#1e1e1e` | `#ffffff` | what is read: message list, reading pane, the calendar's work hours, dialogs; the search field and cards that stand on `window` |
 | `raised` | `#383838` | `#fafafa` | menus, popups, tooltips, toasts, the command palette |
 | `border` | `#464646` | `#d5d5d5` | separators, outlines of cards, chips, fields and secondary buttons |
-| `borderStrong` | `#656565` | `#b2b2b2` | outline of everything that floats: menus, popups, toasts, and dialogs (which are `pane` filled, §3.9); field outlines in higher contrast mode |
+| `borderStrong` | `#656565` | `#b2b2b2` | outline of everything that floats: menus, popups, toasts, and dialogs (which are `pane` filled, §3.9). In higher contrast every border is this one, in stronger greys (§2.2) |
 | `text` | `#e0e0e0` | `#242424` | primary text, titles, sender and subject; the signs of the window buttons |
 | `textSoft` | `#d0d0d0` | `#3b3b3b` | body text, toolbar labels, secondary text on `selection` and `selectionInactive` |
 | `muted` | `#b4b4b4` | `#636363` | metadata: times, previews, counts, labels, placeholders, idle icons (dark is lighter than my-kde's `#a6a6a6`, see §2.2) |
@@ -206,7 +206,10 @@ table disagree, the test is right and the table gets corrected. All eight accent
 which WCAG exempts.
 `border` (1.4:1 on `window` in dark) is decorative. Every bordered control is identified by its label, icon or
 placeholder, and its focus ring is ≥ 3:1. When the portal asks for higher contrast (§2.10), borders
-become `borderStrong` and `muted` becomes `textSoft`.
+become `borderStrong` and `muted` becomes `textSoft`. `borderStrong` itself is then `#969696` in dark and `#767676` in light (2026-12-26), so
+that a line is seen at 3:1 on whatever it stands on (WCAG 1.4.11): on `window` 4.3 dark and 3.8 light, on `pane` 5.6 and 4.5, on `raised`
+4.0 and 4.4, on `selection` 3.2 and 3.5, on `selectionInactive` 3.2 and 3.3. The greys of the table had 1.8 to 2.9 there.
+`tst_Theme` computes it.
 
 ### 2.3 Accent colours
 
@@ -447,10 +450,12 @@ to what had it, never through the window or what is behind an open dialog (`Popu
 `ApplicationWindow` hands the keyboard to its content when a popup ended by a press outside is gone.
 
 Nothing loops. Sync is shown as a status dot and text, never a spinner. The only spinner is in the card that adds an
-account, while the browser, a search for servers or a check is waited for (16 px ring, 1 s per turn, linear; §3.3, §3.32–3.34).
+account, while the browser, a search for servers or a check is waited for (16 px ring, 1 s per turn, linear; §3.3, §3.32–3.34), and beside
+the words of a short wait that somebody asked for (`WaitingLine`, 2026-12-26). It never stands alone: the words name the thing and are
+announced once, "Unlocking…", "Saving your choice…", "Reading the contact…", "Reading the file…".
 **Reduced motion** (the app's own setting, which defaults to the portal's `reduced-motion`
 preference where the portal offers it): every movement and size change becomes instant, fades stay
-at `durationFast`, and the spinner becomes a static "…" in the text. Moving pictures in a message (GIF) stand still at
+at `durationFast`, and the spinner goes, whatever shows it: the "…" of its words is what is left. Moving pictures in a message (GIF) stand still at
 their first frame (2026-12-23); styles in a message never move, the sanitiser takes animations out. Lists follow the
 keyboard at once, with or without it.
 
@@ -1235,7 +1240,7 @@ gaps): 18 px file icon `muted`, name 13 `text`, size 12 `muted`, and a Save icon
 chooser through the portal). Clicking the card opens the file with the default app through the
 portal. That is a request, so it is allowed. Program files (`.desktop`, `.sh`, `.AppImage`, `.exe`,
 `.flatpakref`, `.jar`, scripts) are never opened: the card shows only Save, its size line says
-"3 KB · my-mail doesn't open programs", and its tooltip "my-mail doesn't open programs. Save it if you
+"3 KB · my-mail doesn't open programs" (that is what everybody can read), and its tooltip "my-mail doesn't open programs. Save it if you
 trust it." With more than 3 attachments a "Save all" text button follows them. Downloading
 ("Downloading… 4.1 of 12 MB") shows a 3 px progress bar in the card. Failure: the size line becomes
 "Couldn't download." in `negative`, with a "Try again" button. (Drawn and approved on 2026-12-22.)
@@ -1268,7 +1273,7 @@ and any unread message are open (padding 14 16, 28 px avatar). Older ones are on
 | Several selected | "3 messages selected" (18/600) and 40 px secondary buttons with icons that wrap in 420 px: Archive, Delete, Move to…, Mark as read, Flag, Snooze. |
 | Body loading | The header shows at once from the cache. After 300 ms without the body, four static bars, 12 px high, 92, 85, 88 and 60 % wide. |
 | Body not cached and offline | "This message isn't on this computer yet. It will load when you're back online." (15, at most 480 wide) with "Try again". |
-| Body error | "Couldn't load this message.", the reason in plain words ("Microsoft didn't answer as expected. Trying again usually helps.") and "Try again". A "Details" disclosure holds the technical error and a "Copy details" button. |
+| Body error | "Couldn't load this message.", the reason in plain words ("Microsoft didn't answer as expected. Trying again usually helps.", with the name of the account's server as in the status bar) and "Try again". A "Details" disclosure holds the technical error and a "Copy details" button. |
 | The server gave only a part (drawn 2026-12-24, approved by the owner, 2026-12-24, board Small2) | A bar above the text (`selectionInactive`, `warning` icon): "The mail server sent only part of this message." with "Try again". After a try that brought no more: "The mail server sent only part of this message again. It may not have the rest." with "Try again". |
 | Message deleted elsewhere | "This message was moved or deleted in another app." The list updates. |
 
@@ -1283,14 +1288,15 @@ real address while one is pointed at, otherwise nothing (the hint about the keys
 | Syncing | `accent` | "Syncing…" (no spinner) |
 | First load | `accent` | "Getting your mail…", with no counts yet |
 | Offline | `warning` | "Offline · changes are kept and sync when you're back" |
-| Server slow (throttled or retrying for more than 2 min) | `warning` | "Microsoft is slow to answer · trying again in 1 min" |
+| Server slow (throttled or retrying for more than 2 min) | `warning` | "Microsoft is slow to answer · trying again in 1 min", with the name of the account's server: "Google", "iCloud", "mail.example.org", or "The server" |
 | Account needs sign-in | `negative` | "Work needs you to sign in again" with a "Sign in" link; with a password "iCloud needs a new password" with "Enter it" |
 | Bringing mail in, or saving it | – | "Bringing in mail · 38%" (a second item; click opens the page, §3.43) |
 | The version is three months old | – | "my-mail is 3 months old", once a month (a link to About, §3.47) |
 | A change has waited for more than a day, though the account is up to date (drawn 2026-12-24, approved by the owner, 2026-12-24, board Small2) | as the state | "3 changes waiting" (a second item, beside "Synced 5 min ago"). Under the pointer or with the focus on it: "Rowing club: waiting since yesterday, 09:41. my-mail goes on trying." It goes once the server has taken them |
 | Outbox not empty | – | "1 message waiting to send" (a second item; click opens Outbox) |
 
-Too narrow for all of it, the counts are cut; what the state says stays.
+Too narrow for all of it, the counts give way first, then what the state says, which keeps a third of the bar; the links stay, in a window of
+500 too (2026-12-26). What is cut is whole in its tooltip, under the pointer and with the keyboard: a state that is cut is a `Tab` stop.
 
 The status text is a polite live region (screen readers hear changes, at most once per 10 s for
 the same state).
@@ -1681,9 +1687,15 @@ is wrong or what it waits for and what can be done, the best first:
 | An address the server can't take | `negative` "Couldn't send this message" · "mail.example.org can't send to jörg@example.net: it doesn't take the letter “ö” in an address. Nobody received the message." | Edit and send |
 | Refused after an earlier one that may be out | `warning` "Couldn't send it again" · "The first one may have been sent. my-mail did not find it in Sent, but this server may not keep a copy." (where it keeps copies, §3.35's words for that) | Look in Sent again, Send again, It was sent, remove it |
 
+Whoever didn't get it is named only for encrypted mail, where everybody in Bcc gets a letter of their own: a server that refuses one recipient of any
+other mail takes it for nobody. The toast says it too: "Paul didn't get “Plan”: iCloud refused the address." with "Show". Such a message can't be edited,
+as somebody has it. The name of the server is the one of §3.35 ("iCloud", or "the mail server"). With an address the server can't take, "Try again" is
+not offered: it would end the same way.
+
 Where the server's limit is known already, the same is said while writing, in a bar of the writing window: `warning` "mail.example.org can't send to
 jörg@example.net: it doesn't take the letter “ö” in an address." with "Remove the address", and a `warning` sign on the name. Send stops there: it
-sends nothing and moves the focus into the bar.
+sends nothing and moves the focus into the bar. The limit is known from the last mail that went there. Of a group only that person is left out; the chip
+is read with "your mail server can't send to this address" ("… to somebody in it").
 
 `Enter`, a double click or Edit makes it a draft again; `Delete` deletes it (Undo).
 
@@ -2035,7 +2047,7 @@ Everything applies at once, in this dialog too.
 - **Focused and Other**: a switch for each account that has them. my-mail does the sorting into tabs itself, so it works offline too.
 - **Pictures from the internet**: "Allowed senders" with their number and Show. That page has a way back, a search field once there are many,
   and for each sender the name, the address, the day and Remove (Undo in the toast). Without any it says how to add one.
-- **Mail on this computer**: how long text and files are kept (1 month, 3 months, 1 year, everything; first 3 months), and what they take with Free up
+- **Mail on this computer**: "Every message is in the list, always. The text and files of older ones come from the server when you open them." How long text and files are kept (1 month, 3 months, 1 year, everything; first 3 months), and what they take with Free up
   space. When the disk is nearly full a `warning` line says so. After Free up space only later mail is fetched ahead, so the note reads "Mail that came
   after you freed up space opens without a connection." until another time is chosen, or the freed mail is older than the time kept (2026-12-23).
 - **Links to mail addresses**: "Show me how" (§3.23).
@@ -2073,8 +2085,8 @@ for all, at Microsoft too.
 | the foot, with "Off" chosen | "Changes here are the same in Outlook." | all: "Every app that uses this account shows the same." |
 | the foot, before they are turned on | "Each person gets it once, however often they write." | Microsoft: the same. Gmail: "Each person gets it once, and again if they still write after four days." |
 | the note under "My contacts" | "Only people in your Outlook contacts" | all: "Only people in this account's contacts" |
-| why something failed | "Microsoft is slow to answer", "Microsoft didn't answer as expected" | the provider's name: "Google is slow to answer", "Google didn't answer as expected"; without a name "The server …" |
-| the organisation doesn't allow it | "Your organisation decides that. You can set automatic replies in Outlook on the web." · Open Outlook on the web | Gmail: "Your organisation decides that. You can set automatic replies in Gmail on the web." · Open Gmail on the web |
+| why something failed | "Microsoft is slow to answer", "Microsoft didn't answer as expected" | the name of the account's server, everywhere in my-mail where a reason is given: "Google is slow to answer", "iCloud didn't answer as expected", "mail.example.org didn't answer as expected"; "The server …" where none is known, or where the accounts it may be about have none in common. A calendar or an address book can be at another server than the mail, so there it is Microsoft, Google or "The server" |
+| the organisation doesn't allow it | "Your organisation decides that. You can set automatic replies in Outlook on the web." · Open Outlook on the web | Gmail: "Your organisation decides that. You can set automatic replies in Gmail on the web. If another account opens, switch to alex@example.com there." (Google has no documented link that names the account) · Open Gmail on the web |
 
 Gmail has one text for everybody, as a personal account has. Who gets it can be narrowed at Google only; my-mail keeps that and says so in one line
 under the text (12 `muted`): "At Google it is set that only your contacts get this.", "… only people in your organisation get this." or "… only your
@@ -2304,6 +2316,12 @@ one can do, the likeliest first:
 | somebody else's calendar | – | nothing: "Busy" and "Mara Lindqvist shares only when they are busy." |
 | cancelled by the organiser | Remove from calendar | nothing; the title is struck through, "Sam Lee cancelled this meeting at 09:12." |
 
+**"Copy to my calendar"** (as built, 2026-12-26) makes the copy at once in the calendar for new events: "Copied “Christmas Day” to Work · Calendar"
+(Undo). It is this one meeting, for the user alone: the title, the time, the place, the words and the link to join come along; the people, the files and
+the reminders don't, and nobody hears of it. What is private stays private; where the calendar has no private events it is asked first: "Copy “Lunch” to
+Work · Calendar?" with "It isn't private there" (**Copy anyway**, Go back). The button says so beforehand, under the pointer and to a screen reader: "Only for you: its people and
+files don't come along." It isn't there where the user has no calendar that takes new events, for a cancelled meeting, or where only "Busy" is known.
+
 "Propose a time" is there only where another time can be proposed (§7), as everywhere. Once the invitation is answered, "Propose a new time" stands under
 More with Accept, Maybe and Decline; in its own window and beside the agenda's list or the results it is in the bar, before and after the answer.
 
@@ -2402,7 +2420,8 @@ none).
   **Reminder** (15 minutes before), **Category**. Then the formatting bar without pictures and the text (15/24, padding 18 24).
 - **"When everybody can"** (340, `pane`, `border` on its left): three suggested times as rows of 44 ("Wed 16 December, 11:00–12:00", "All free · Sam
   Lee isn't known", "Lena Fischer is away"), the chosen one in `selection` with an accent outline; then the day with "Previous day" and "Next day" and
-  a column for each person (28 px initials over it, hours of 40). my-mail works the suggestions out of the free times itself, inside the working
+  a column for each person (28 px initials over it, hours of 40; the initials are one `Tab` stop, "Whose column is whose", where
+  `Left`, `Right`, `Home` and `End` go from person to person and the tooltip says the name, 2026-12-26). my-mail works the suggestions out of the free times itself, inside the working
   hours, times that suit everybody first. The event's own time lies over all columns as a frame of 2 px `accent` with its time in it; click or drag
   there changes it. In the columns: filled = Busy, stripes = Maybe, an outlined block with the sign = Away, "?" on `window` = not known (another
   organisation, or a service that doesn't say), nothing = free. Free time is never coloured. Without people the panel has one's own day; so too where
@@ -2470,7 +2489,8 @@ so only when nothing came of it; with a reason it is "Couldn't save “Lunch wit
 
 **Telling people** waits for the Undo send time (§3.8), as mail does: "Sending “Release retrospective” to 4 people in 10 s", "Telling 5 people about
 the new time in 10 s" (with "Add a message"), "Telling 5 people about the change in 10 s" for anything else, "Cancelling “Design review”: 5 people are told in 10 s", "Declined “Q1 planning”. Priya Raman is told in
-10 s", each with Undo. With Undo send off it goes at once and there is no Undo. Without people: "Moved “Focus time” to Thu 17 December, 14:00",
+10 s", each with Undo. **Add a message** stands before Undo and opens a new mail to everybody who is told, with the meeting's title as its subject; the
+toast goes on counting without that button, and Undo stays (as built, 2026-12-26: no server takes words along with another time). With Undo send off it goes at once and there is no Undo. Without people: "Moved “Focus time” to Thu 17 December, 14:00",
 "Deleted “Pick up the car”", "Saved “Lunch with Sam” for Fri 18 December, 12:30" (Undo). An event that is deleted while nobody was told of it yet goes to no
 server at all: there is no invitation and no cancellation. An invitation whose fate is not known is never sent again by
 itself: the calendar is asked first, then "my-mail isn't sure the invitation “Offsite” was sent." (Show). When Undo comes as the change is leaving:
@@ -2496,7 +2516,8 @@ soon as a meeting is saved, some never do, and a few don't say. my-mail asks suc
   alone: "If the server writes to people by itself, they may hear of this from it as well." A new meeting is saved so that the server leaves its
   people alone, then and later; there, and at every later change to it, the line is missing.
 - **"Always do this for Club"**, a check box, off. It holds for this account and can be changed on its page (§3.35, "Invitations").
-- **Continue** (primary, disabled until a card is chosen; its tooltip then "Choose one first") and "Go back", which returns to the form, or puts a
+- **Continue** (primary, disabled until a card is chosen; until then "Choose one first" stands over the buttons, 13 `muted`, and its
+  room stays, so that nothing moves) and "Go back", which returns to the form, or puts a
   dragged event back.
 - **Afterwards** as always: "Sending “Release retrospective” to 4 people in 10 s", or "Saved “Release retrospective”. my-mail told nobody." with Undo,
   also when the choice was remembered.
@@ -2592,6 +2613,9 @@ and comes again at each start until the user has decided; the event itself has n
 or how it repeats is changed, Microsoft puts back every meeting that differs from the others. So my-mail counts them and asks first, in the dialog of
 "This one and all later ones" below, also when that was chosen from the first meeting on, which changes the whole series. When none differs, or only
 the title, the place or the words are changed, nothing is asked. Google and CalDAV servers keep what differs, so they never ask.
+On a CalDAV server a meeting that differs takes on what is changed for the whole series, or for this one and all later ones, where it had nothing of its
+own: a meeting that was only moved keeps its time and gets the new title, and nobody who was taken out stays invited to it. Nothing is lost by that, so
+nothing is said.
 - **Words**: "Change the whole series?" (16/600) · "When the time of a series or how it repeats changes, Microsoft sets all its meetings back to the
   same. This goes:" · the lines · **Change them**, **Go back**.
 - **The lines**, in the form of those below:
@@ -2699,7 +2723,9 @@ A screen reader hears each line as one: "3 later meetings lose what is different
 **Moving an event to another calendar** (2026-12-23; **approved by the owner without a drawing**, built from the dialog above, the pickers, toasts and
 notices). Three ways: a drag onto a calendar in the left pane; "Move to a calendar…" in the event's More and menu (`Ctrl+Shift+V`), with the picker of
 §3.12 listing the calendars by account; the row Calendar of an event that is saved already, which acts at once, too. While the form has other changes
-that row is off: "Save your other changes first."
+that row is off: "Save your other changes first." (As built, 2026-12-26: the question about it is asked in the form's window, which stays open and
+follows the event to its new calendar. Until its Undo time is over and it is there, the row rests and says "Still being moved.": it can't be opened, and the keyboard stays on it. A form that is closed meanwhile
+stops nothing: the toast with Undo comes, and what has to be asked is asked in the calendar.)
 - **Only calendars that can take it** light up or are listed. Somebody else's meeting stays in the calendar it came to, unless its server moves it as
   it is (CalDAV, inside one account).
 - **A series goes as a whole**: one meeting of it can't be moved alone. The label beside the pointer says "Move the whole series to **Personal**", for
@@ -2765,7 +2791,7 @@ never in none.
 | **half-way**: a connection or a server failed. my-mail goes on by itself, also after a restart | no toast. The event stands once, in the new calendar, with the sign of what waits, and the status bar says "1 change waiting". The quick look: "Still being moved. Other devices may show it in both calendars. my-mail goes on by itself." Edit and Delete are off until it is done |
 | **still not done after a day** | an error toast, "“Design review” may be in both calendars. my-mail couldn't finish moving it yet." (Show). The notice in its window: **"Not moved completely"** "my-mail keeps trying. To end it yourself, delete the one you don't want in the provider's own app." |
 | **called-off days would come back** (`WouldComeBack`) | an error toast, "“Stand-up” wasn't moved: 2 called-off meetings would come back." (Show). The notice: **"This series wasn't moved"** "Tue 12 January and Tue 26 January were called off, and Personal · Calendar would bring them back. The series is still in Work · Calendar, as it was." More than three days as above |
-| **refused for good** | an error toast, "Couldn't move “Design review”. It is still in Work · Calendar." (Show, Try again). The notice: **"This event wasn't moved"** "Google refused it. It is still in Work · Calendar, as it was, and what was made in Personal is deleted." For the first sentence also "It is too large for that calendar.", "There is no room left in Personal.", "You may not add events there." |
+| **refused for good** | an error toast, "Couldn't move “Design review”. It is still in Work · Calendar." (Show, Try again). The notice: **"This event wasn't moved"** "Google refused it. It is still in Work · Calendar, as it was. Nothing of it is left in Personal." For the first sentence also "It is too large for that calendar.", "There is no room left in Personal.", "You may not add events there." |
 | **changed by somebody during the move** | an error toast, "“Design review” was changed by somebody else, so it wasn't moved." (Show, Try again) |
 | **deleted by somebody during the move** | a toast, "“Design review” was deleted by somebody else. There was nothing to move." |
 | **moved, but not quite as agreed** | a toast, "“Stand-up” was moved, but something is different there. Look it over." (Open) |
@@ -2774,6 +2800,21 @@ never in none.
   still takes place." and has **Mail everyone** beside **Got it**: they can have been invited before it stopped, and the answer doesn't say so.
 - **The notice** (§2.16, `warning` icon) stands over the rows of the event's own window until **Got it**; the event keeps the `warning` sign as long.
   **Try again** begins anew, with the question. Not sure whether they were told: "Were the others told?" above.
+- *As built, with the words the table doesn't show* (2026-12-26). **Who should tell the others** is asked first, as what the move comes to depends on
+  it. **Not begun yet**, the event says "Still being moved. my-mail goes on by itself." **Refused by one of two providers**, where nobody can say by which:
+  "The server refused it." **Changed by somebody**: "Somebody else changed it while it was being moved. It is still in Work · Calendar. Nothing of it is
+  left in Personal." **Where nobody knows which days would come back**: "Some of its meetings were called off, and Personal · Calendar would bring them
+  back."; a single one "… was called off, and Personal · Calendar would bring it back." **When nobody can say how far it came**: the toast "“Design
+  review” may be in both calendars. my-mail couldn't find out how far the move came." (Show, Try again) and the notice **"Not moved completely"**
+  "my-mail couldn't find out how far the move came, so it may be in both calendars. Try again, and my-mail goes on from there. To end it yourself,
+  delete the one you don't want in the provider's own app."; here Try again goes on with the same move and asks nothing. Show and Open lead to the
+  event's own window, where the notice is. After a day the toast says it once, also over a restart; the notice stays until **Got it**,
+  which ends the notice, not the move. **When somebody changed the new one while it was being moved**, neither is deleted: the toast "“Design review” is
+  in both calendars: somebody changed the new one while it was being moved." (Show, Try again) and the notice **"Not moved completely"** "Somebody
+  changed the new one while it was being moved, so my-mail deleted neither, and it is in both calendars. Delete the one you don't want, then try
+  again, and my-mail goes on from there." Try again never makes a third one. **Within one account** the calendar that has nothing left is named, not
+  the account: "Nothing of it is left in Work · Team." What a search finds says "Still being moved." and "Wasn't moved." too. **When nobody can say whether the later
+  meetings are gone**: "Nobody can say whether “Design review” was cancelled." with Try again, never "It is still in the calendar."
 - **Keys**: `F6` reaches the toast, Show has the first place in it; in the window `Tab` reaches the notice before the rows. *Heard as*: the toast at
   once, as every error; the event in the grid with its state first: "Still being moved. Design review. …", "Wasn't moved. Design review. …".
 
@@ -2816,7 +2857,7 @@ The grid is always there; blocks, notices and signs come over it.
 | An account needs sign-in | a bar under the view bar: "Sign in again to keep the calendars of Work up to date. This is as of 08:30." with Sign in; the other accounts go on |
 | Offline before the first load | a page: "Your calendar isn't on this computer yet", "It loads when you're back online.", Try again |
 | No account has a calendar | a page: "None of your accounts has a calendar", "Mail works as before. A calendar comes with a Microsoft 365, Outlook.com or Google account, or from a CalDAV server.", **Add a calendar account** |
-| Only to read | a toast on trying: "Holidays in Germany can only be read." with "Copy to my calendar" |
+| Only to read | a toast on trying: "Holidays in Germany can only be read." with "Copy to my calendar", which copies it at once and says "Copied “Christmas Day” to Work · Calendar" (Undo) |
 
 **Search** (`Ctrl+E`): the box looks for events while the calendar is shown. The results stand in the agenda's list: "Results for “planning”" and
 their number, the filters Calendar and Date, **Coming up** (soonest first), then **Earlier** (latest first), what matched in 600; at the end "Searched
@@ -3021,7 +3062,8 @@ account's name (20/600), a line 13 `muted` ("club@example.org · Mail server · 
   menu: "Ask each time", "By mail from my-mail", "Tell nobody". If the server says later that it sends them, the row stays while a choice is
   remembered, and its line says what the choice means now: "This server now sends them itself. Meetings you invited to by mail stay by mail.", or with
   "Tell nobody" "This server now sends them itself. New meetings are saved without telling anybody. Before a change to one it already has, my-mail
-  asks.";
+  asks." If it says that it sends none, "This server now says that it sends none."; while it is being asked or doesn't answer, there is no line under
+  a choice that is remembered;
 - *a mail server*: "Servers and password" ("imap and smtp at mail.example.org, encrypted") Change…; "Folders" ("Sent mail in Gesendet, deleted mail in
   Papierkorb") Change…; "A copy of what you send" with "Put one into Sent" ("my-mail found out that this server keeps none.");
 - *Gmail*: "Sign-in" ("With an app password") Change…; "Labels in the folder list" ("14 labels, 12 shown") Choose… (its panel: a field "Find a label", the labels
@@ -3130,7 +3172,7 @@ apart: Email (a link that writes), Phone, Address, Birthday ("Show in calendar")
 meetings and files with this person, read from this computer. At the foot "Work · Contacts, and Personal · Contacts. Shown as one." with "Separate"
 ("Lena Fischer is shown as two again", Undo).
 
-**Favourites** are the stars, first in the suggestions too. Where the account has no place for them the list ends with a notice: "The stars of people
+**Favourites** are the stars, first in the suggestions too; once an `@` is typed, an address that begins with what was typed goes before them. Where the account has no place for them the list ends with a notice: "The stars of people
 in Work stay on this computer. Microsoft has no place for them, so your phone doesn't show them." Setting one says "Lena Fischer is in Favourites, on
 this computer" (Undo; without the last words where the account keeps stars); the tooltip is "Take out of Favourites" and "Kept on this computer".
 
@@ -3181,11 +3223,19 @@ and "Mail from Mateo". It has their keys too, where there are any (§3.41). `Esc
 
 **While writing** the suggestions (§3.2) are contacts and groups first, by how often and how lately one wrote to them, then people only known from
 mail. A group is "Platform team", "Group · 11 people · Work". The last line, under a separator, is "Search Example Ltd for “p”": the directory is
-asked only when it is chosen, because typing must not send names anywhere. "Searching Example Ltd…", "Nobody at Example Ltd matches".
+asked only when it is chosen, because typing must not send names anywhere. "Searching Example Ltd…", "Nobody at Example Ltd matches". Whom it finds
+stand where its line was, with the company at the far edge. The sentences for a permission that is missing, a directory that is closed or doesn't answer
+are those in the tables below, with "Try again" at the far edge. What comes late never puts somebody else under the mark, and with
+two companies never the other one's line: the mark goes to the first person that the asked one found. Whoever types on while the browser asks for the
+permission sees the line again, with the new words; they were never meant for the directory. The guests of an event (§3.29) are
+suggested in the same way; there a group becomes its people at once, a chip each, as each of them answers on their own; whoever is
+invited already stays in the row they are in.
 
 **A group in To** stays one chip, "Platform team · 11" with the people icon, and becomes its people when it is sent; they count in "This goes to 24
 people". Its menu (250): "Show the 11 people", "Leave somebody out…", "Open the group" · Remove (`Delete`). A screen reader hears "Platform team,
-group of 11, chip 1 of 2".
+group of 11, chip 1 of 2"; with Encrypt on also "everybody can read this encrypted" or "somebody has no key and can't read this encrypted". The people open
+under the chip in the panel of "Add people…": "The 11 people in Platform team" to read, or "Who in Platform team gets it" with a box for each, "Leave 2
+people out" and "Write to everybody". "Leave somebody out…" isn't there for a group of one, and nobody can leave everybody out: that is Remove.
 
 **Duplicates** in one account are offered under More, "Find duplicates…", never made one by themselves. A dialog (560): "Are these the same person?",
 "1 of 3 · the same address, and names that match", the two as cards side by side, "Together: Sam Lee, one address, one number, the birthday. Nothing
@@ -3272,7 +3322,16 @@ approved by the owner, 2026-12-24):
   if my-mail can't tell, the sentence is "This was signed for somebody else, not for you."
 - A key that wasn't compared stays so in these cases too: the details add "Nobody has compared this key yet."
 - "Look it up" asks the authority that issued the certificate, only on this press. It can then tell that somebody looked; the tooltip says so: "Asks
-  Example Ltd's authority over the internet." Afterwards: "Not withdrawn, looked up today at 09:41."
+  Example Ltd's authority over the internet." Afterwards: "Not withdrawn, looked up today at 09:41." A file that isn't the authority's, or is older
+  than the one my-mail has, is no answer: then it says that it couldn't be checked, as without a connection, and "Look it up" stays. If the certificate
+  was withdrawn, my-mail remembers that: it is said of every message from then on, without another press.
+- **The subject is the one that was signed.** A server can write another one on a message, and beside "Signed by Priya Raman" it would be taken
+  for hers. So with a good signature, and in every encrypted message, the subject inside is shown: in the reading pane and the title of its
+  window, in the list, the search, the notifications and the undo toasts, in answers and in the names of saved files. Nothing is explained,
+  and "Encrypted message" stands in its place only where the sender had hidden it. If the key is compared later, the subject changes at that
+  moment. With any other mark the one outside stays. (2026-12-26)
+- **An answer goes to those the message names inside**, where it says that, and has the subject that stands there. Whoever a server wrote in outside
+  isn't in the answer. Nothing is asked or explained: the people are in To and Cc of the answer, as always.
 - *Heard as*: "Signed for somebody else. Button, opens details", "Not Mateo's key. …", "Key may be withdrawn. …", "Signed, key not checked. …",
   "Signed by Priya Raman. …". The last one is without "in order", which is said only when everything was looked up.
 
@@ -3299,7 +3358,8 @@ all but the last two end with "Treat it like a message without a signature."
   pictures", with the info icon in place of the check. In the details: "Priya signed the text. The pictures came from the internet just now and aren't
   part of it, so anybody could have changed them." A mark that warns stays as it is; it is the worse one.
 - **Another sender is named inside**: under the sender's address, a `warning` icon and "Inside, this message names another sender:
-  p.raman@example.net." The sender stays the one outside.
+  p.raman@example.net." The sender stays the one outside. The same is said where the server shows another sender than the message names. An answer
+  then goes to the one who is shown, and quotes nothing that came encrypted.
 - *Heard as*: "Signed, key not known. Button, opens details", and so on, never with "in order".
 
 **Which key?** (accepted by the owner without a drawing, 2026-12-23). A sender can hide whom a message is for. When it may be several of one's keys,
@@ -3498,7 +3558,11 @@ newer key). Toast: "Couldn't find a key for Paul Novak. The message is kept in D
 **The page** (it scrolls): "Encrypted mail can be read only by those it is for. Each account needs a key of its own." A row for each account: "Work ·
 alex.morgan@example.com" / "Certificate from Example Ltd, until 4 March 2028" (Manage); "Your own key, made on 3 December 2026 · backup saved"
 (Manage); "No key yet: encrypted mail can't be written or read" (**Set up…**). *When writing*: the switch "Sign every message" ("Others see that it
-comes from you. Some programs show a file “signature.asc”.", off) and "Offer to encrypt when everybody can read it" (on). *On this computer*: "Ask for
+comes from you. Some programs show a file “signature.asc”. Until it is sent, a signed draft stays on this computer.", off) and "Offer to encrypt when
+everybody can read it" (on). With the first on, a message from an account with a key is signed by itself; the menu beside Encrypt says so ("Sign only"),
+Encrypt itself is off and a second press goes back to signed, as "Send without encryption" does. When the key can't be used, Send stops at the bar with "Send
+without signing", or "my-mail can't look at your keys now, so this can't be signed." (Try again, Send without signing). "Neither" in the menu counts for that
+message. Mails about meetings are never signed. With the second off, the bar with "Encrypt" doesn't come; everything else stays. *On this computer*: "Ask for
 the passphrase" (Never, After 15 minutes, When my-mail starts, Every time; "Otherwise the keyring of your computer keeps it"); the switch "Find
 encrypted mail by its text" (off); "People's keys" with their number and Show.
 
@@ -3530,6 +3594,7 @@ nothing is saved until it is changed:
 | nothing but a plain run ("123456789012", "abcdefghijkl", a row of the keyboard) | "A plain run is easy to guess. Use four or five words that don't belong together." |
 | a common word with digits or signs round it ("password1234") | "A common word is easy to guess. Use four or five words that don't belong together." |
 | one's own address or name, and fewer than 12 characters beside it | "Your own address or name is easy to guess. Use four or five words that don't belong together." |
+| digits alone, fewer than 20: a phone number, a date ("+90 532 748 19 62"; 2026-12-26) | "A number alone is easy to guess. Use four or five words that don't belong together." |
 
 It comes when the field is left or the button is pressed, never while one types, and goes as soon as it no longer holds. The button then moves the
 focus into the field. It is announced and is the field's description. Only these are looked for, on this computer; there is no meter, because my-mail
@@ -3567,13 +3632,18 @@ same." (12 `muted`). In a narrow window and at 150 % text both forms fit without
 line: "Line 1 of 4: 3, F, A, 9. …". "Show the key" and "Show both keys" use the same lines.
 
 **One's own key** (Manage): Made (Show the key), Backup (Save again…), Ends ("3 December 2028. my-mail renews it before.", Change), Older keys ("1,
-for reading old mail", Show), **Remove…**, Close. **Removing asks**, as nothing can bring it back: "Remove the key for Personal?", "214 encrypted
-messages can be read only with this key. Without it they stay closed, on this computer and everywhere else.", "A backup was saved on 3 December.
-my-mail can't see whether you still have it." **Keep the key** (primary, focused), "Save a backup…", Remove (`negative` text).
+for reading old mail", Show), **Remove…**, Close. **Removing asks**, as nothing can bring it back: "Remove the key for Personal?", "At least 214
+encrypted messages can be read only with this key. There may be more that you haven't opened here. Without it they stay closed, on this computer and
+everywhere else.", "A backup was saved on 3 December. my-mail can't see whether you still have it." **Keep the key** (primary, focused), "Save a
+backup…", Remove (`negative` text).
 
-**When not every message is on this computer** (2026-12-24; not drawn, approved by the owner, 2026-12-24) the question can't have the whole number:
-"At least 214 encrypted messages can be read only with this key. Not all your mail is on this computer, so there may be more." With none found:
-"my-mail found no message that needs this key, but not all your mail is on this computer, so there may be some." The rest of the question stays.
+**The number is never the whole one** (2026-12-26; it replaces the exact number of the board, and the words of 2026-12-24 for when not every message is on
+this computer): a message that was never opened here doesn't say which key it needs, wherever it lies, so the question always says "At least". For one:
+"At least 1 encrypted message can be read only with this key. There may be more that you haven't opened here. Without it, it stays closed, on this
+computer and everywhere else." With none found: "my-mail found no message that needs this key, but there may be some that you haven't opened here."
+Each key counts what was opened with it, older ones for themselves. The question is there at once and doesn't wait for the number: until it comes, or when
+it can't be read, it says "Without its backup, encrypted mail stays closed, for my-mail too." When it comes only that sentence changes, the keyboard stays
+on "Keep the key", and a screen reader hears the new sentence.
 
 **The passphrase is gone from the keyring** (2026-12-24; not drawn, approved by the owner, 2026-12-24): in the account's row, with `warning`, "Your
 key can't be unlocked: its passphrase is no longer in your system's keyring." · Bring in a key…
@@ -4122,6 +4192,11 @@ Dragged messages go out together or not at all, so that nobody has a part of the
 | Reminders that would have come by mail | "1 reminder by mail was left out", "2 reminders by mail were left out" |
 | The same event more than once, the newest came in | "1 older copy of it was left out", "3 older copies of it were left out" (under "Not missing, only noticed") |
 | Its time zone can't be read | "its time zone couldn't be read, check the time" |
+| More than a hundred attached files that don't come along: the first hundred by name, then | "1 more attached file is missing", "1,204 more attached files are missing" |
+| More than twenty names of organizers without an address: twenty by name, then once | "the file doesn't say who organizes this meeting, so you can't answer it" |
+
+- **What an event's description ends with**: a link or a person on each line, where they have no other place. At most 300 people and
+  100 links; then "and 1 more person" or "and 1,204 more people", and the list of what is missing says "details of the meeting are missing".
 
 - **An account whose server never says which message it was given**, a note under the account on "Where to", before it begins:
   "my-mail can't take this out again by itself: Work doesn't say which messages it was given." In a new folder it goes on "To undo
@@ -4164,6 +4239,11 @@ replace those above. "Work" is the account's name, "Microsoft" the provider's; n
   contacts you changed stay.", each named only when there are any ("Events you changed stay."). Afterwards there are three reasons,
   and what is 0 is left out: "Removed on 24 December · 15 messages stay: you moved 7, you changed or answered 3, and my-mail isn't sure that 5 came
   from this file"; "1 message stays: you changed or answered it"; "2 events stay: you changed them".
+- **The calendar or the group stays** when anything is in it or on its way there, and the row says so last: "Removed on 24 December · the calendar
+  “Imported from old-mail” stays: something of yours is in it"; "the group “Imported from old-mail” stays: somebody of yours is in it". When some of
+  what came in stays, that is the reason: "2 events stay: you changed them · the calendar “Imported from old-mail” stays with them" ("with it"). When
+  the server refused or never answered, the row has the sign of a warning: "the calendar “Imported from old-mail” may still be there: my-mail couldn't
+  delete it". Nothing is said when it is gone, whoever deleted it (2026-12-26, worded by the same rules, not drawn).
 - **It can't be opened**: "This file isn't one my-mail knows: .pst, .mbox, .eml, .ics or .vcf."; "old-calendar.pst has no mail, events or contacts in
   it."; "Bring in this Outlook file by itself."; for any other reason "This file couldn't be opened." with Details.
 - **Small ones**: "1 couldn't be read. The file is damaged at this place."; "1 was there already and was left out."; "1 had more than one label. It is
@@ -4276,7 +4356,9 @@ Everything is as in §3.1 to §3.44 but for this. Nothing here ran on a Mac yet.
   Hide Folder List and Hide Reading Pane become "Show …" when they are hidden; the second is dimmed in the calendar, in the contacts and below 740.
 - **The Dock**: the number on the icon as on Windows; its menu has the open windows, then New Mail, New Event and Search.
 - **Notifications** are drawn by the system, without our name in them and without a button that only opens the app. When they are refused, Settings →
-  Notifications says "macOS doesn't let my-mail show notifications. Until then you see new mail only here, in my-mail." with "Open System Settings".
+  Notifications begins with a notice (`SettingsNotice`), **"macOS doesn't let my-mail show notifications"** "Until they are allowed you see new mail
+  only here, in my-mail." with "Open System Settings". It is not there while "Show notifications" is off, and goes when the user comes back and has
+  allowed them.
 - **After an update** macOS may ask for the login password before the new version can read its sign-ins. Our card comes first (364): "macOS will ask
   for your password", "my-mail was updated, so macOS wants to know whether the new one may open your sign-ins. The question comes from macOS, once.",
   "Type the password you unlock this Mac with, then choose **Always Allow**." **Continue**, "Not now", which leaves the accounts as with a locked
@@ -4393,7 +4475,7 @@ goes to the first folder inside; `Left` collapses, then goes to the parent; `Ent
 and moves focus to the list, `Space` opens it and stays; on an account both expand and collapse;
 `Menu`/`Shift+F10` context menu.
 
-**On a splitter**: `Left`/`Right` move it 10 px, `Home`/`End` to the narrowest and widest, `Enter` (or a
+**On a splitter** (a screen reader hears where it stands, "320 wide"): `Left`/`Right` move it 10 px, `Home`/`End` to the narrowest and widest, `Enter` (or a
 double-click) back to the first width.
 
 **In the reading pane**: arrows and `Page Up`/`Page Down`/`Space` scroll, `Tab` walks the header,
@@ -4497,6 +4579,14 @@ keys; it takes it when it moves. A choice counts once: while the menu fades, a s
   Delete, also when that was used last), of an event's page and of a colleague's
   calendar, the next file's Remove, the next sender's Remove, Delete in the Outbox, "Make them one", "They match", "Don't trust it" and the search for a key.
   A button the user goes to waits for nothing.
+- **What goes hands the keyboard on** (2026-12-26). A button that hides itself or is taken away ("Clear flag", "Show once", a category's ×, a
+  notice that is answered, a link of the status bar) never keeps the focus and never loses it: it goes to what takes its place, else to what comes
+  next, else to what came before, and where nothing is left to the thing it was about: the message, the list, the results, the text of the mail. "Show all" leads to
+  the first line it brought. So the next `Space` never repeats what was just done. `KeyboardKeeper` does it for every place.
+- **A list that is told anew keeps the focus**: a download's steps, a category that is taken off and a bar that comes change the lines, and don't make them anew.
+- **What is higher than its place is read with the keys**: `Up` and `Down` a little, `Page Up` and `Page Down` nearly a page, `Home` and `End` to the ends, from any
+  button in it and under it. While somebody writes in a field nothing scrolls by these keys. A text without buttons (a waiting mail, an event) is a `Tab` stop while it is too high, with the ring inside its edge, and there `Space`
+  goes a page on too. In a dialog the words scroll and the buttons under them stay, so what has the focus is always in sight.
 - **Focus is shown** with a 2 px `focusRing` whenever focus came from the keyboard, and never for
   mouse clicks (`:focus-visible` behaviour).
 - **A click on a button does not move the focus** (2026-12-15): text buttons, icon buttons, toolbar
@@ -4648,7 +4738,9 @@ To try on a Mac: whether a service of the system holds ⇧⌘Y, and ⌥⌘ with 
   in no message; for a message that tries to imitate it, six digits by chance), "The message says: …" before a line that speaks of the message text itself, and "This is
   too long to read here to its end."
 - **Announcements** (`Accessible.announce`, Qt 6.8+): toasts (polite; errors assertive), sync state
-  changes (polite, de-duplicated), search result counts. The undo-send countdown is announced
+  changes (polite, de-duplicated), search result counts. A bar, a notice and a failure are said when they come, and again when their words change;
+  the same words are not said twice, unless the same button was pressed again (2026-12-26). So is what is wrong with a field, by the field itself; the
+  person whom `Enter` would take from the suggestions; the month after "Next month"; and the width of a splitter. The undo-send countdown is announced
   once: "Sending in 10 seconds. Press Control Z to undo." ("Command Z" on a Mac).
 - **The screens of 2026-12-23** say what they are heard as in their own sections: the calendar §3.30, contacts §3.37, protection §3.39 and §3.40, rules
   §3.42, narrow windows §3.44. The bars over a list or grid are announced once and don't take the focus. Progress of an import is said at a quarter,
@@ -4658,11 +4750,14 @@ To try on a Mac: whether a service of the system holds ⇧⌘Y, and ⌥⌘ with 
   once the accent setting exists). Higher
   contrast follows the portal.
 - **Targets**: every pointer target is at least 24 × 24 (WCAG 2.2 AA 2.5.8). Ours are 32 or more,
-  except the recipient-chip remove button, which is drawn at 20 and has a 24 px hit area.
+  except the recipient-chip remove button, which is drawn at 20 and has a 24 px hit area. Text at 90 % makes nothing lower than that: compact folders,
+  small controls, whole-day events and the days of the small month stop at 24 (`Theme.scaledTarget`). The events in a month's day are 20, as drawn:
+  the day itself is the larger way to the same (it opens with all its events), which the rule allows.
 - **Keyboard**: everything in §4. No keyboard trap: the HTML body view hands `Tab` back to the app
   after its last link.
 - **Tooltips** appear after 600 ms on hover and on keyboard focus, stay while pointed at, and close
-  with `Esc` (WCAG 1.4.13). They include the shortcut.
+  with `Esc` (WCAG 1.4.13). They include the shortcut. In a list they show for the row the keys are on. Why something can't be done now is never only
+  in a tooltip: no key reaches a button that is off, so the reason stands beside it (2026-12-26).
 - **Dialogs** (Settings and every modal dialog) have `Accessible.role` Dialog, with the header
   title as their name.
   - **Focus**: they trap focus (`Tab` cycles inside; the window behind is inert to the pointer and
@@ -4765,7 +4860,7 @@ Actions, pickers and the palette (M4):
 | Questions (§3.12) | "Delete 23 messages permanently?", "Delete 23 messages", "Cancel" |
 | Over a message (§3.12, §3.13) | "This is in Junk Email. Links and pictures are off.", "Not junk", "Back in Inbox tomorrow at 08:00", "Change", "Unsnooze", "Flagged · due Friday 18 December", "Clear flag" |
 | Folders (§3.13) | "Find a folder", "Recent", "New folder…", "Create “rep”…", "No folder matches “Offsite 2027”.", "New folder", "Name", "Inside", "Work (top level)", "Create and move", "There is already a folder called Clients here." |
-| Categories (§3.13) | "Find or create a category", "New category…", "Manage categories…", "3 of 12", "all 12", "Colour: teal", "Outlook has the same 25 colours.", "Create and add", "Categories in Work", "They are kept in your mailbox, so Outlook shows the same ones." |
+| Categories (§3.13) | "Find or create a category", "New category…", "Manage categories…", "3 of 12", "all 12", "Colour: teal", "Outlook has the same 25 colours.", "Create and add", "Categories in Work", "They are kept in your mailbox, so Outlook shows the same ones." (the two sentences with Outlook only for accounts at Microsoft) |
 | Proposing a time (§3.1, §3.13) | "Propose a new time", "Your answer", "Note to the organiser (optional)", "Propose", "It is Thursday 17 December, 14:00–15:00 now", "Proposed a new time for “Q1 planning”", in the calendar "Proposed a new time for “Q1 planning”. Priya Raman is told in 10 s", "You said maybe and proposed Friday 18 December, 14:00–15:00", "Said maybe and proposes this time instead of Thursday 17 December, 14:00–15:00", "Couldn't send your answer “Q1 planning”. The organiser takes no other time for this meeting. You can still answer it.", "… The time you proposed is over by now.", in the calendar "Couldn't save “Q1 planning”. The time you proposed is over by now.", palette: "Not for this meeting" |
 | Times (§3.5, §3.13) | "Later today", "Tomorrow", "This weekend", "Next week", "Choose a date and time…", "Today", "This week", "Choose a date…", "No date", "Flag with a date", "Time", "Due Friday 18 December" |
 | The source and the file (§3.12) | "Message source", "This is the beginning of a long message. “Save as file…” has all of it.", "Couldn't load the source", "Try again", "The message is saved.", "Couldn't save the message. The disk is full." |

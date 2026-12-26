@@ -294,4 +294,8 @@ impl qobject::ContactsPane {
     pub(crate) fn show_all(self: Pin<&mut Self>) {
         self.with(PaneView::show_all);
     }
+
+    pub(crate) fn show_group(self: Pin<&mut Self>, group: ContactGroupId) {
+        self.with(|view| view.show_group(group));
+    }
 }

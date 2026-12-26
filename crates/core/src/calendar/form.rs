@@ -313,8 +313,11 @@ pub struct ShownForm {
     pub is_change: bool,
     /// Its calendar.
     pub calendar: Option<CalendarId>,
-    /// Those a new event can be in; of another event only its own.
+    /// Those a new event can be in; of another event its own, and those it can be moved to. It is moved with [`Act::Move`](super::Act::Move),
+    /// not by what stands in the form.
     pub calendars: Vec<ListedCalendar>,
+    /// The event is on its way to another calendar, and can go to no other until that is over.
+    pub is_moving: bool,
     /// What it says.
     pub says: FormFields,
     /// How it stands with the words; what they are is in [`CalendarEvent::FormWords`](super::CalendarEvent::FormWords).

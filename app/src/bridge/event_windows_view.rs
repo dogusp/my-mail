@@ -160,6 +160,7 @@ mod tests {
             needed_by: Vec::new(),
             told: ToldGuests::default(),
             told_before: ToldGuests::default(),
+            moved: None,
         };
         let mut desk = EventWindowsDesk::default();
         desk.apply(&CalendarEvent::Changes(vec![change.clone()]));

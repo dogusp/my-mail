@@ -268,6 +268,7 @@ OwnWindow {
             bcc: Recipients { draftId: set.draftId; field: "bcc" }
             suggestions: Suggestions { draftId: set.draftId }
             files: DraftFiles { draftId: set.draftId }
+            chipPeople: ChipPeople { draftId: set.draftId }
             notes: DraftNotes { draftId: set.draftId }
             protection: DraftProtection {
                 draftId: set.draftId

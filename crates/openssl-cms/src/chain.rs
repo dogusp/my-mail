@@ -26,6 +26,8 @@ const LEVEL: i32 = 2;
 const CLOCK: i64 = 5 * 60;
 /// How long an answer about one certificate counts that does not say it, in seconds.
 const ANSWER: i64 = 24 * 60 * 60;
+/// The reason of a list for a certificate that is only held back, as long as nobody knows more (RFC 5280, 5.3.1).
+const HELD: i64 = 6;
 /// The most addresses that are read from one certificate.
 const ADDRESSES: usize = 10;
 
@@ -85,23 +87,54 @@ pub enum Taken {
     Back {
         /// Since when, in seconds since 1970.
         when: Option<i64>,
-        /// Because it was only replaced or is no longer used. Then what was signed before still counts.
-        is_retired: bool,
+        /// Why.
+        why: Why,
     },
     /// Nothing that was given says it, or it is too old.
     Unknown,
+}
+
+/// Why a certificate was taken back, the worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Why {
+    /// Its issuer says that somebody else may have **its key**: that is lost in every other certificate with it too.
+    KeyLost,
+    /// Its issuer gives another reason, or none. Nothing it signed counts, but that says nothing of another certificate with its key,
+    /// such as the one it was renewed with.
+    Other,
+    /// It was only replaced or is no longer used. What was signed before still counts.
+    Retired,
+}
+
+/// That a certificate was taken back, whenever it was used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Back {
+    /// Since when, in seconds since 1970.
+    pub when: Option<i64>,
+    /// Why.
+    pub why: Why,
 }
 
 /// One certificate of a chain, the root left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Link {
+    /// Which it is: the SHA-256 of the certificate.
+    pub name: [u8; 32],
+    /// That it was taken back for good, also if that was only after this use of it. `None` too for one that is only held back,
+    /// which its issuer can allow again.
+    pub back: Option<Back>,
     /// Whether it was taken back, by what was given.
     pub taken: Taken,
     /// Where lists for it are, on the web. They are the issuer's words.
     pub lists: Vec<String>,
     /// Where one can ask about it, and what to send there. Whoever is asked learns which certificate it is.
     pub ask: Option<(String, Vec<u8>)>,
+    /// When each of the given lists was made, in seconds since 1970. `None` for one that says nothing of this certificate: it can't
+    /// be read, or it isn't by whoever may say it.
+    pub by_lists: Vec<Option<i64>>,
+    /// The same for the given answers.
+    pub by_answers: Vec<Option<i64>>,
 }
 
 /// A certificate that was judged.
@@ -112,6 +145,13 @@ pub struct Chain {
     pub end: End,
     /// The certificate and those above it. Empty if nobody is trusted.
     pub links: Vec<Link>,
+}
+
+/// What a list or an answer says of one certificate. There is one only if whoever may say it did.
+struct Word {
+    taken: Taken,
+    back: Option<Back>,
+    made: i64,
 }
 
 /// Judges a certificate: whether a root stands above it, at the time and for the use, and whether it or one above it
@@ -157,32 +197,40 @@ impl<'a> Judge<'a> {
             });
         }
         let lists = self.question.lists.iter();
-        let lists = lists.filter_map(|one| X509Crl::from_der(one).ok());
-        let lists: Vec<_> = lists.collect();
+        let lists: Vec<_> = lists.map(|one| X509Crl::from_der(one).ok()).collect();
         let mut above = Stack::new().ok()?;
         for one in &chain {
             above.push(one.clone()).ok()?;
         }
         let top = chain.last()?;
-        let links = chain.windows(2).map(|pair| {
-            let mut taken = Taken::Unknown;
-            for list in &lists {
-                taken = taken.or(self.by_list(&pair[0], list, &above, top));
+        let mut links = Vec::new();
+        for (at, pair) in chain.windows(2).enumerate() {
+            let (one, issuer) = (&pair[0], &pair[1]);
+            let is_authority = at > 0;
+            let lists = lists.iter();
+            let by_lists: Vec<_> = lists
+                .map(|list| self.by_list((one, is_authority), list.as_ref()?, &above, top))
+                .collect();
+            let answers = self.question.answers.iter();
+            let by_answers: Vec<_> = answers
+                .map(|answer| self.by_answer((one, is_authority), issuer, answer, &above, top))
+                .collect();
+            let (mut taken, mut back) = (Taken::Unknown, None);
+            for word in by_lists.iter().chain(&by_answers).flatten() {
+                taken = taken.or(word.taken);
+                back = Back::worse(back, word.back);
             }
-            for answer in self.question.answers {
-                let answer = self.by_answer(&pair[0], &pair[1], answer, &above, top);
-                taken = taken.or(answer.unwrap_or(Taken::Unknown));
-            }
-            Link {
+            links.push(Link {
+                name: name_of(one)?,
+                back,
                 taken,
-                lists: lists_of(&pair[0]),
-                ask: ask(&pair[0], &pair[1]),
-            }
-        });
-        Some(Chain {
-            end,
-            links: links.collect(),
-        })
+                lists: lists_of(one),
+                ask: ask(one, issuer),
+                by_lists: made(&by_lists),
+                by_answers: made(&by_answers),
+            });
+        }
+        Some(Chain { end, links })
     }
 
     /// The first chain that is good, or else the first that is only out of its time. None is there if nobody is trusted.
@@ -323,14 +371,23 @@ impl<'a> Judge<'a> {
     }
 
     /// What a list says of a certificate. OpenSSL judges whether it is one for it: from the same issuer, signed by it,
-    /// and not only for some of its certificates or reasons.
-    fn by_list(&self, one: &X509, list: &X509Crl, above: &Stack<X509>, top: &X509) -> Taken {
+    /// and not only for some of its certificates or reasons. `None` if it isn't.
+    ///
+    /// One that has only what is new since another (a delta list) says nothing: who isn't in it may be in that one. OpenSSL lets
+    /// it pass unless it is asked to put the two together.
+    fn by_list(
+        &self,
+        (one, is_authority): (&X509, bool),
+        list: &X509Crl,
+        above: &Stack<X509>,
+        top: &X509,
+    ) -> Option<Word> {
         /// `X509_V_ERR_CERT_REVOKED`.
         const REVOKED: i32 = 23;
 
         let is_of_issuer = one.issuer_name().try_cmp(list.issuer_name());
-        if !is_of_issuer.is_ok_and(std::cmp::Ordering::is_eq) {
-            return Taken::Unknown;
+        if !is_of_issuer.is_ok_and(std::cmp::Ordering::is_eq) || raw::is_only_new(list) {
+            return None;
         }
         let judged = || {
             let mut store = X509StoreBuilder::new().ok()?;
@@ -347,27 +404,32 @@ impl<'a> Judge<'a> {
             });
             found.ok()
         };
-        let times = (
-            raw::seconds(list.last_update()),
-            list.next_update().and_then(raw::seconds),
-        );
-        let (Some(made), next) = times else {
-            return Taken::Unknown;
-        };
-        let covers = self.covers(one, made, next);
-        match judged() {
-            Some((true, _)) => covers,
-            Some((false, REVOKED)) => {
+        let made = raw::seconds(list.last_update())?;
+        let covers = self.covers(one, made, list.next_update().and_then(raw::seconds));
+        let word = |(taken, back)| Some(Word { taken, back, made });
+        match judged()? {
+            (true, _) => word((covers, None)),
+            (false, REVOKED) => {
                 let CrlStatus::Revoked(entry) = list.get_by_cert(one) else {
-                    return Taken::Unknown;
+                    return word((Taken::Unknown, None));
                 };
                 let reason = entry.extension::<ReasonCode>().ok().flatten();
                 let reason = reason.and_then(|(_, reason)| reason.get_i64().ok());
-                // Its owner has another place, it was replaced, or it is no longer needed.
-                let is_retired = matches!(reason, Some(3..=5));
-                self.back(raw::seconds(entry.revocation_date()), is_retired, covers)
+                let why = match reason {
+                    Some(1) => Why::KeyLost,
+                    // That of an authority. Of anybody else it only says that whoever stands above is not to be trusted.
+                    Some(2) if is_authority => Why::KeyLost,
+                    // Its owner has another place, it was replaced, or it is no longer needed.
+                    Some(3..=5) => Why::Retired,
+                    _ => Why::Other,
+                };
+                let back = Back {
+                    when: raw::seconds(entry.revocation_date()),
+                    why,
+                };
+                word(self.back(back, reason == Some(HELD), covers))
             }
-            _ => Taken::Unknown,
+            _ => None,
         }
     }
 
@@ -375,12 +437,12 @@ impl<'a> Judge<'a> {
     /// for that.
     fn by_answer(
         &self,
-        one: &X509,
+        (one, is_authority): (&X509, bool),
         issuer: &X509,
         answer: &[u8],
         above: &Stack<X509>,
         top: &X509,
-    ) -> Option<Taken> {
+    ) -> Option<Word> {
         let answer = OcspResponse::from_der(answer).ok()?;
         if answer.status() != OcspResponseStatus::SUCCESSFUL {
             return None;
@@ -403,19 +465,28 @@ impl<'a> Judge<'a> {
             None => made + ANSWER,
         };
         let covers = self.covers(one, made, Some(next));
-        Some(match status.status {
-            OcspCertStatus::GOOD => covers,
+        let (taken, back) = match status.status {
+            OcspCertStatus::GOOD => (covers, None),
             OcspCertStatus::REVOKED => {
-                let is_retired = [
-                    OcspRevokedStatus::AFFILIATION_CHANGED,
-                    OcspRevokedStatus::STATUS_SUPERSEDED,
-                    OcspRevokedStatus::STATUS_CESSATION_OF_OPERATION,
-                ];
-                let when = status.revocation_time.and_then(raw::general_seconds);
-                self.back(when, is_retired.contains(&status.reason), covers)
+                // As in a list.
+                let why = match status.reason {
+                    OcspRevokedStatus::KEY_COMPROMISE => Why::KeyLost,
+                    OcspRevokedStatus::CA_COMPROMISE if is_authority => Why::KeyLost,
+                    OcspRevokedStatus::AFFILIATION_CHANGED
+                    | OcspRevokedStatus::STATUS_SUPERSEDED
+                    | OcspRevokedStatus::STATUS_CESSATION_OF_OPERATION => Why::Retired,
+                    _ => Why::Other,
+                };
+                let back = Back {
+                    when: status.revocation_time.and_then(raw::general_seconds),
+                    why,
+                };
+                let is_held = status.reason == OcspRevokedStatus::STATUS_CERTIFICATE_HOLD;
+                self.back(back, is_held, covers)
             }
-            _ => Taken::Unknown,
-        })
+            _ => (Taken::Unknown, None),
+        };
+        Some(Word { taken, back, made })
     }
 
     /// What it is worth that a certificate is not among those taken back, by the times of whoever says so. It has to
@@ -432,12 +503,31 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// One that was only retired after it was used is as good as any other for this.
-    fn back(&self, when: Option<i64>, is_retired: bool, otherwise: Taken) -> Taken {
-        if is_retired && when.is_some_and(|when| when > self.at) {
-            return otherwise;
+    /// What it is for this use, and what of it is for good. One that was only retired after it was used is as good as any other for
+    /// this.
+    fn back(&self, back: Back, is_held: bool, otherwise: Taken) -> (Taken, Option<Back>) {
+        let Back { when, why } = back;
+        let taken = if why == Why::Retired && when.is_some_and(|when| when > self.at) {
+            otherwise
+        } else {
+            Taken::Back { when, why }
+        };
+        (taken, (!is_held).then_some(back))
+    }
+}
+
+fn made(words: &[Option<Word>]) -> Vec<Option<i64>> {
+    let made = words.iter().map(|word| Some(word.as_ref()?.made));
+    made.collect()
+}
+
+impl Back {
+    /// The worse of two, and of two that are alike the first.
+    fn worse(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) if other.why < one.why => Some(other),
+            (one, other) => one.or(other),
         }
-        Taken::Back { when, is_retired }
     }
 }
 
@@ -447,7 +537,11 @@ impl Taken {
         let worth = |one: &Self| match one {
             Self::Unknown => 0,
             Self::No => 1,
-            Self::Back { is_retired, .. } => 3 - u8::from(*is_retired),
+            Self::Back { why, .. } => match why {
+                Why::Retired => 2,
+                Why::Other => 3,
+                Why::KeyLost => 4,
+            },
         };
         if worth(&other) > worth(&self) {
             other
@@ -486,6 +580,11 @@ fn lists_of(one: &X509Ref) -> Vec<String> {
     }
     found.truncate(ADDRESSES);
     found
+}
+
+fn name_of(one: &X509Ref) -> Option<[u8; 32]> {
+    let digest = one.digest(MessageDigest::sha256()).ok()?;
+    <[u8; 32]>::try_from(&*digest).ok()
 }
 
 /// How a certificate is named in a question about it. SHA-1 stands there as a name only, and is what everybody

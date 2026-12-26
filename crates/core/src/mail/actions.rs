@@ -6,7 +6,9 @@ use my_mail_model::{
     AccountId, ActionKind, CategoryColour, CategoryName, FailureReason, FolderId, FolderName,
     FolderRole, LabelId, MailAction, MessageId, StepId, Subject, Tags,
 };
-use my_mail_store::{ChosenFacts, Deletion, HistoryStep, StepDone, StepFailure, StoreError};
+use my_mail_store::{
+    ChosenFacts, Deletion, HistoryStep, LongWait, StepDone, StepFailure, StoreError,
+};
 
 use super::view::ListId;
 use crate::accounts::error_details;
@@ -265,6 +267,9 @@ pub enum ActionEvent {
     Categories(AccountCategories),
     /// How much the server does not have yet changed.
     Waiting(WaitingChanges),
+    /// What has waited for more than a day, by accounts, the longest wait first: also changes in calendars and to contacts. It is looked at
+    /// once a minute, as nothing happens when a day is over.
+    WaitsLong(Vec<LongWait>),
     /// What `Ctrl+Z` takes back changed.
     History(UndoHistory),
 }
@@ -286,6 +291,7 @@ impl ActionEvent {
             Self::CategoryAnswer { .. } => "Mail::CategoryAnswer",
             Self::Categories(_) => "Mail::Categories",
             Self::Waiting(_) => "Mail::Waiting",
+            Self::WaitsLong(_) => "Mail::WaitsLong",
             Self::History(_) => "Mail::History",
         }
     }

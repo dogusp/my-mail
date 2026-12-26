@@ -3,11 +3,14 @@
 
 use std::time::{Duration, Instant};
 
-use my_mail_core::{AccountId, Activity, Event, KeyringState, MailEvent, ProblemKind, Timestamp};
+use my_mail_core::{
+    AccountId, Activity, Event, KeyringState, LongWait, MailEvent, ProblemKind, Timestamp,
+};
 
 use super::calendar_standing::{self, CalendarStanding};
 use super::mail_data::MailData;
 use super::new_version_view::age;
+use super::when::Calendar;
 use super::writing_text as words;
 
 /// How long the same state is not said aloud again.
@@ -24,7 +27,7 @@ pub(crate) struct Face {
     pub(crate) state: &'static str,
     pub(crate) text: String,
     pub(crate) folder_text: String,
-    /// "3 changes waiting", while they cannot be sent, and in the calendar "1 change not saved".
+    /// "3 changes waiting", while they cannot be sent or for more than a day, and in the calendar "1 change not saved".
     pub(crate) waiting_text: String,
     /// "2 messages waiting to send · 1 needs you"; empty while the outbox is.
     pub(crate) outbox_text: String,
@@ -51,6 +54,8 @@ pub(crate) struct StatusView {
     opened: bool,
     /// How many changes of the user are not on the server yet.
     waiting: u32,
+    /// What has waited for more than a day.
+    long: Vec<LongWait>,
     /// "Today · 5 meetings, next in 12 min", in place of the folder's counts while the agenda is shown.
     agenda_text: Option<String>,
     /// How it stands with the calendars, which counts while they are shown.
@@ -171,6 +176,40 @@ impl StatusView {
 
     pub(crate) fn set_waiting(&mut self, changes: u32) {
         self.waiting = changes;
+    }
+
+    pub(crate) fn set_long_waits(&mut self, waits: Vec<LongWait>) {
+        self.long = waits;
+    }
+
+    /// Those of accounts that are there.
+    fn long(&self) -> impl Iterator<Item = &LongWait> {
+        let accounts = &self.data;
+        let waits = self.long.iter();
+        waits.filter(|wait| accounts.account(wait.account).is_some())
+    }
+
+    fn waiting_long(&self) -> u32 {
+        let changes = self.long().map(|wait| wait.changes);
+        changes.fold(0, u32::saturating_add)
+    }
+
+    /// Since when it waits, account by account, where the bar's state doesn't say why: "Rowing club: waiting since yesterday, 09:41. my-mail
+    /// goes on trying."
+    pub(crate) fn waiting_tip(&self, calendar: &Calendar) -> String {
+        let is_fine = self
+            .worst()
+            .is_some_and(|(standing, ..)| matches!(standing, Standing::Synced | Standing::Syncing));
+        if !is_fine || self.waiting_long() == 0 {
+            return String::new();
+        }
+        let waits = self.long().map(|wait| {
+            let name = self.data.name(wait.account);
+            let (day, time) = calendar.behind(wait.since);
+            format!("{name}: waiting since {day}, {time}.")
+        });
+        let goes_on = std::iter::once("my-mail goes on trying.".to_owned());
+        waits.chain(goes_on).collect::<Vec<_>>().join(" ")
     }
 
     pub(crate) fn set_agenda_text(&mut self, text: Option<String>) {
@@ -381,7 +420,13 @@ impl StatusView {
             _ => self.waiting(),
         };
         // Those of the calendar are only counted while they can't be sent, whatever else goes on.
-        let waiting = match of_mail.saturating_add(self.calendar.held()) {
+        let held = of_mail.saturating_add(self.calendar.held());
+        // What waits for more than a day is said also where all else is well. Some of it may be among the others.
+        let long = match standing {
+            Standing::Synced | Standing::Syncing => self.waiting_long(),
+            _ => 0,
+        };
+        let waiting = match held.max(long) {
             0 => None,
             waiting => Some(format!("{} waiting", changes(waiting))),
         };
@@ -405,12 +450,26 @@ impl StatusView {
             Standing::Problem => ("problem", self.calendar.problem(account, name)),
             Standing::FirstLoad => ("first-load", self.calendar.first_load(account, name)),
             Standing::Synced => ("synced", synced(self.calendar.synced_at(), now)),
-            Standing::Offline
-            | Standing::Keyring
-            | Standing::NeedsSignIn
-            | Standing::Slow
-            | Standing::Syncing => self.words(standing, account, now),
+            // It can be at another server than the mail.
+            Standing::Slow => {
+                let whose = self.data.company(&[account]);
+                ("slow", self.slow(account, whose, now))
+            }
+            Standing::Offline | Standing::Keyring | Standing::NeedsSignIn | Standing::Syncing => {
+                self.words(standing, account, now)
+            }
         }
+    }
+
+    fn slow(&self, account: AccountId, whose: &str, now: Timestamp) -> String {
+        let activity = self.data.sync(account).map(|sync| &sync.activity);
+        let again = match activity {
+            Some(Activity::Slow {
+                retry_at: Some(retry_at),
+            }) => again(Some(*retry_at), now),
+            _ => " · trying again".to_owned(),
+        };
+        format!("{whose} is slow to answer{again}")
     }
 
     fn words(
@@ -445,21 +504,14 @@ impl StatusView {
                 )
             }
             Standing::Slow => {
-                let retry_at = match activity {
-                    Some(Activity::Slow { retry_at }) => *retry_at,
-                    _ => None,
-                };
-                let again = if retry_at.is_some() {
-                    again(retry_at, now)
-                } else {
-                    " · trying again".to_owned()
-                };
-                ("slow", format!("Microsoft is slow to answer{again}"))
+                let whose = self.data.server_name(Some(account));
+                ("slow", self.slow(account, whose, now))
             }
             Standing::FirstLoad => ("first-load", "Getting your mail…".to_owned()),
             Standing::Syncing => (
                 "syncing",
-                match self.waiting() {
+                // What nobody takes for days is said beside it.
+                match self.waiting().saturating_sub(self.waiting_long()) {
                     0 => "Syncing…".to_owned(),
                     waiting => format!("Syncing {}…", changes(waiting)),
                 },
@@ -542,7 +594,7 @@ pub(super) mod tests {
     use my_mail_core::{AccountKind, AccountSummary, FirstLoad, SyncStatus};
 
     use super::super::mail_data::tests::{account, activity, sync};
-    use super::super::when::tests::NOW;
+    use super::super::when::tests::{NOW, calendar};
     use super::*;
 
     impl StatusView {
@@ -907,6 +959,76 @@ pub(super) mod tests {
         assert_eq!(face(&mut view).waiting_text, "");
         view.apply(&sync(&work, activity(Activity::Syncing)));
         assert_eq!(face(&mut view).text, "Syncing…");
+    }
+
+    #[test]
+    fn whose_server_is_slow_is_said() {
+        for (kind, whose) in [
+            (AccountKind::Personal, "Microsoft"),
+            (AccountKind::GoogleWorkspace, "Google"),
+            (AccountKind::MailServer, "mail.example.org"),
+        ] {
+            let one = AccountSummary {
+                server: (kind == AccountKind::MailServer).then(|| "mail.example.org".to_owned()),
+                ..account(kind, "alex@example.org")
+            };
+            let mut view = StatusView::default();
+            view.apply(&Event::Accounts(vec![one.clone()]));
+            view.apply(&sync(&one, activity(Activity::Slow { retry_at: None })));
+            let words = format!("{whose} is slow to answer · trying again");
+            assert_eq!(face(&mut view).text, words);
+        }
+    }
+
+    #[test]
+    fn what_waits_for_more_than_a_day_is_said_though_all_is_well() {
+        let (mut view, work, home) = two();
+        for account in [&work, &home] {
+            view.apply(&sync(account, activity(Activity::UpToDate)));
+        }
+        let calendar = calendar(NOW);
+        let wait = |account: &AccountSummary, changes, hours: i64| LongWait {
+            account: account.id,
+            changes,
+            since: at(hours * 60 * MINUTE),
+        };
+        view.set_waiting(1);
+        let shown = face(&mut view);
+        assert_eq!((shown.state, shown.waiting_text.as_str()), ("synced", ""));
+        assert_eq!(view.waiting_tip(&calendar), "");
+
+        view.set_long_waits(vec![wait(&work, 3, 25)]);
+        assert_eq!(face(&mut view).state, "synced");
+        assert_eq!(face(&mut view).waiting_text, "3 changes waiting");
+        let name = view.data.name(work.id).to_owned();
+        assert_eq!(
+            view.waiting_tip(&calendar),
+            format!("{name}: waiting since yesterday, 09:00. my-mail goes on trying.")
+        );
+        // It stays while mail is looked for.
+        view.apply(&sync(&work, activity(Activity::Syncing)));
+        let shown = face(&mut view);
+        assert_eq!(shown.text, "Syncing…");
+        assert_eq!(shown.waiting_text, "3 changes waiting");
+
+        view.set_long_waits(vec![wait(&work, 3, 25), wait(&home, 1, 24)]);
+        assert_eq!(face(&mut view).waiting_text, "4 changes waiting");
+        let tip = view.waiting_tip(&calendar);
+        assert_eq!(tip.matches("waiting since yesterday").count(), 2, "{tip}");
+        assert_eq!(tip.matches("my-mail goes on trying.").count(), 1, "{tip}");
+
+        // Offline the bar says why, and everything that waits is counted.
+        view.set_waiting(5);
+        view.apply(&sync(&work, activity(Activity::Offline { retry_at: None })));
+        assert_eq!(face(&mut view).waiting_text, "5 changes waiting");
+        assert_eq!(view.waiting_tip(&calendar), "");
+
+        // An account that went takes its own along.
+        view.apply(&sync(&work, activity(Activity::UpToDate)));
+        view.apply(&Event::Accounts(vec![work]));
+        assert_eq!(face(&mut view).waiting_text, "3 changes waiting");
+        view.set_long_waits(Vec::new());
+        assert_eq!(face(&mut view).waiting_text, "");
     }
 
     #[test]

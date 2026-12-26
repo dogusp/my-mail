@@ -195,6 +195,7 @@ TestCase {
             cc: Core.Recipients { field: "cc" }
             bcc: Core.Recipients { field: "bcc" }
             suggestions: Core.Suggestions {}
+            chipPeople: Core.ChipPeople {}
             files: Core.DraftFiles {}
         }
     }

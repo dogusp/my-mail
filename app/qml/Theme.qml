@@ -31,8 +31,9 @@ QtObject {
     readonly property color pane: contrast ? Session.contrastWindow : (dark ? "#1e1e1e" : "#ffffff")
     readonly property color raised: contrast ? Session.contrastWindow : (dark ? "#383838" : "#fafafa")
 
-    // Lines. Higher contrast draws every border strong.
-    readonly property color borderStrong: contrast ? Session.contrastWindowText : (dark ? "#656565" : "#b2b2b2")
+    // Lines. Higher contrast draws every border strong, and that one at 3:1 on whatever it stands on (§2.2).
+    readonly property color borderStrong: contrast ? Session.contrastWindowText
+                                        : highContrast ? (dark ? "#969696" : "#767676") : (dark ? "#656565" : "#b2b2b2")
     readonly property color border: highContrast || contrast ? borderStrong : (dark ? "#464646" : "#d5d5d5")
 
     // Text. `faint` is for disabled text and icons only: it never carries information.
@@ -124,6 +125,11 @@ QtObject {
 
     function scaled(px: real): int {
         return Math.round(px * textScale)
+    }
+
+    // The height of something that is pressed: small text never makes it lower than a pointer needs (§5).
+    function scaledTarget(px: real): int {
+        return Math.max(24, scaled(px))
     }
 
     function scaledLine(px: real): real {
@@ -223,7 +229,7 @@ QtObject {
     // --- Sizes (§2.7) --------------------------------------------------------------------------
 
     readonly property int controlXs: scaled(16)
-    readonly property int controlSm: scaled(26)
+    readonly property int controlSm: scaledTarget(26)
     readonly property int controlMd: scaled(30)
     readonly property int control: scaled(32)
     readonly property int controlLg: scaled(36)
@@ -373,7 +379,7 @@ QtObject {
     // A row without its preview: a message inside an expanded conversation (it has no subject
     // line), and every comfortable row while previews are off.
     readonly property int messageRowShortHeight: scaled(compact ? 50 : 59)
-    readonly property int folderRowHeight: scaled(compact ? 26 : 30)
+    readonly property int folderRowHeight: scaledTarget(compact ? 26 : 30)
     readonly property int groupHeaderHeight: scaled(28)
     // Every date section but the first starts this much lower.
     readonly property int groupHeaderGap: 4
@@ -663,7 +669,7 @@ QtObject {
     readonly property int hoursWidth: scaled(52)
     readonly property int dayMinWidth: scaled(100)
     readonly property int dayHeaderHeight: scaled(44)
-    readonly property int allDayRow: scaled(24)
+    readonly property int allDayRow: scaledTarget(24)
     readonly property int monthRow: scaled(20)
     readonly property int monthWeekWidth: scaled(32)
     readonly property int monthMarkLine: 4
@@ -672,7 +678,7 @@ QtObject {
     readonly property int eventEdge: 6
     readonly property int eventTitleWidth: 180
     readonly property int dragScroll: 600
-    readonly property int smallMonthRow: scaled(26)
+    readonly property int smallMonthRow: scaledTarget(26)
     readonly property int smallMonthColumn: scaled(28)
     readonly property int calendarRow: scaled(28)
     readonly property int remindersWidth: 372

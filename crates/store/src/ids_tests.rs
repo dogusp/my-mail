@@ -166,7 +166,7 @@ const OTHERS: [(&str, &str); 18] = [
 
 /// Every other column that can hold a text, but `account_id`: no server's id is in it. The steps and changes, which hold JSON, name folders
 /// and messages by our own numbers.
-const NO_IDS: [&str; 314] = [
+const NO_IDS: [&str; 315] = [
     // Calendars: their ids are of the calendar's own server, and none of them names a mail, a folder or a conversation.
     "calendar_windows.cursor",
     "calendar_windows.rules",
@@ -198,6 +198,7 @@ const NO_IDS: [&str; 314] = [
     "handed_out.name",
     "item_changes.call",
     "item_changes.kind",
+    "item_changes.late_told",
     "item_changes.new_key",
     "item_changes.problem",
     "item_changes.state",

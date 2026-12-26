@@ -389,3 +389,56 @@ fn an_item_that_is_said_to_be_a_message_is_none() {
         read(&mut pst, 1).await.unwrap();
     });
 }
+
+/// An appointment goes into the memory of my-mail: it ends long before a message would.
+#[test]
+fn an_item_without_an_end_is_not_taken_into_the_memory() {
+    within(60, || async {
+        let mut options = common::options(common::LIAR);
+        options.reading.limits.message = 4 << 30;
+        let mut pst = PstFile::open(common::file(b"x"), options).await.unwrap();
+        let mut out = Cursor::new(Vec::new());
+        let error = pst.write_item(MessageId::from_number(7), &mut out).await;
+        assert_eq!(lie(error.err().unwrap()), Lie::TooMany);
+        assert!(out.get_ref().len() as u64 <= my_mail_pst::MAX_ITEM_BYTES);
+        read(&mut pst, 1).await.unwrap();
+    });
+}
+
+/// How much may come out in all is not left to the program.
+#[test]
+fn more_than_may_come_out_in_all_ends_it() {
+    within(30, || async {
+        let with_total = |total| {
+            let mut options = common::options(common::LIAR);
+            options.reading.limits.total = total;
+            PstFile::open(common::file(b"x"), options)
+        };
+        let is_total = |result: Result<(Message, String), Error>| {
+            matches!(result, Err(Error::Message(MessageError::TotalReached)))
+        };
+        let mut pst = with_total(1_000_000).await.unwrap();
+        read(&mut pst, 14).await.unwrap();
+        let mut out = Cursor::new(Vec::new());
+        let error = pst
+            .write_message(MessageId::from_number(17), &mut out)
+            .await;
+        assert!(matches!(
+            error,
+            Err(Error::Message(MessageError::TotalReached))
+        ));
+        assert!(out.get_ref().len() < 1_000_000);
+        // Nothing is asked for after that, not even a small one; the folders are still there.
+        assert!(is_total(read(&mut pst, 14).await));
+        assert_eq!(pst.contents().await.unwrap().folders.len(), 1);
+
+        // Exactly as much as may, and one byte less: each has fifteen.
+        for (total, count) in [(30, 2), (29, 1)] {
+            let mut pst = with_total(total).await.unwrap();
+            for _ in 0..count {
+                read(&mut pst, 14).await.unwrap();
+            }
+            assert!(is_total(read(&mut pst, 14).await), "{total}");
+        }
+    });
+}

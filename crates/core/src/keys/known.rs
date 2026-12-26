@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use my_mail_cms_envelope::Identity;
 use my_mail_model::{DisplayName, Timestamp};
 use my_mail_store::{
     CompanyId, Kept, KeyAddress, KeyKind, KeyRef, KeySource, KeyStore, KeyWord, NewPeerKey,
@@ -42,6 +43,8 @@ const DAY: i64 = 24 * 60 * 60;
 struct Vouched {
     revision: i64,
     companies: Vec<CompanyId>,
+    /// The certificates that were taken back then: it may have hung on one of them.
+    withdrawn: Vec<(KeyRef, WhyWithdrawn)>,
     /// The day it was looked at: both it and those above it end some day.
     day: i64,
     by: Option<DisplayName>,
@@ -110,14 +113,15 @@ impl Memory {
     fn voucher_of(
         &self,
         (mark, address): (&PeerKeyMark, &KeyAddress),
-        companies: &[TrustedCompany],
+        here: &Here,
         now: i64,
     ) -> Option<KeyStanding> {
         let vouched = locked(&self.vouched);
         let known = vouched.get(&(mark.key.clone(), address.clone()))?;
         let is_so = known.revision == mark.revision
             && known.day == now / DAY
-            && (known.companies.iter()).eq(companies.iter().map(|one| &one.id));
+            && known.withdrawn == here.withdrawn
+            && (known.companies.iter()).eq(here.companies.iter().map(|one| &one.id));
         let standing = |by: &DisplayName| KeyStanding::Vouched(by.clone());
         is_so.then(|| known.by.as_ref().map_or(KeyStanding::Seen, standing))
     }
@@ -128,6 +132,7 @@ struct Here {
     marks: Vec<PeerKeyMark>,
     records: Vec<PeerRecord>,
     companies: Vec<TrustedCompany>,
+    withdrawn: Vec<(KeyRef, WhyWithdrawn)>,
     always: Vec<KeyAddress>,
 }
 
@@ -229,6 +234,7 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
         Ok(Here {
             marks: store.peer_key_marks().await?,
             companies: store.trusted_companies().await?,
+            withdrawn: store.withdrawn_certificates().await?,
             always: store.always_encrypted(addresses).await?,
             records,
         })
@@ -286,12 +292,24 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
             Err(error) => return Err(error.into()),
         };
         let companies = here.companies.iter().map(|one| one.certificate.clone());
+        // Nobody vouches with a certificate that was taken back, or with a key that somebody else may have. An authority has several with
+        // one key: the store says which of them are meant.
+        let mut above = Vec::new();
+        for one in key.above {
+            let is_back = match certificate_ref(&one) {
+                Some(its) => self.store.key_withdrawal(its).await?.is_some(),
+                None => false,
+            };
+            if !is_back {
+                above.push(one);
+            }
+        }
         let now = SystemTime::now();
         let bench = self.smith.bench(For::Eyes).await;
         let by = bench
             .voucher(
                 &key.public,
-                &key.above,
+                &above,
                 companies.collect(),
                 address.as_str(),
                 now,
@@ -301,6 +319,7 @@ impl<V: Vault, W: Workshop> Keys<V, W> {
         let vouched = Vouched {
             revision: mark.revision,
             companies: here.companies.iter().map(|one| one.id).collect(),
+            withdrawn: here.withdrawn.clone(),
             day: seconds(now) / DAY,
             by,
         };
@@ -559,7 +578,7 @@ impl Here {
                 let which = (one.mark, address);
                 if one.mark.key.kind() == KeyKind::Smime
                     && one.record.found == KeyWord::Nothing
-                    && memory.voucher_of(which, &self.companies, now).is_none()
+                    && memory.voucher_of(which, self, now).is_none()
                 {
                     wanted.push((one.mark.clone(), address.clone()));
                 }
@@ -638,7 +657,7 @@ impl Here {
             (KeyWord::Same, Some(at)) => KeyStanding::Compared(at),
             _ if mark.key.kind() == KeyKind::OpenPgp => KeyStanding::Seen,
             _ => {
-                let vouched = memory.voucher_of((mark, address), &self.companies, now);
+                let vouched = memory.voucher_of((mark, address), self, now);
                 vouched.unwrap_or(KeyStanding::NotYet)
             }
         };
@@ -666,6 +685,12 @@ impl Here {
     }
 }
 
+/// Which key a certificate (DER) is. `None` for what can't be read.
+pub(crate) fn certificate_ref(certificate: &[u8]) -> Option<KeyRef> {
+    let identity = Identity::of_certificate(certificate).ok()?;
+    Some(KeyRef::smime(&identity.key, certificate))
+}
+
 /// What people compare: the fingerprint of a key, or the SHA-256 of a certificate.
 pub(crate) fn groups_of(key: &KeyRef) -> String {
     locksmith::digits(match key.kind() {
@@ -678,7 +703,9 @@ pub(crate) fn groups_of(key: &KeyRef) -> String {
 const fn was_asked_for(source: KeySource) -> bool {
     match source {
         KeySource::Domain | KeySource::PublicList | KeySource::File | KeySource::Own => true,
-        KeySource::Mail | KeySource::MailOfAnother | KeySource::Unknown => false,
+        KeySource::Mail | KeySource::MailOfAnother | KeySource::Authority | KeySource::Unknown => {
+            false
+        }
     }
 }
 

@@ -59,7 +59,7 @@ fuzz_target!(|input: &[u8]| {
     let Ok(envelope) = Envelope::read(&bytes) else {
         return;
     };
-    assert!(envelope.content().map(<[u8]>::len).sum::<usize>() <= bytes.len());
+    assert!(envelope.content().joined().len() <= bytes.len());
     let header = envelope.content_header();
     let wrapped = vec![1; header.cipher.key_length().bytes() + 8];
     let again = header.to_der(&wrapped).unwrap();

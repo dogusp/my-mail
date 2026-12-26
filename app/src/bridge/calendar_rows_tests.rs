@@ -376,6 +376,18 @@ fn an_event_that_is_said_begins_with_its_state() {
         "Over. Not saved. Private. Supplier call. Tuesday 15 December, 23:00 to Wednesday 16 December, 02:00."
     );
     assert_eq!(drawn[1].signs, "lock error");
+    // One on its way to another calendar, and one that didn't get there.
+    for (saving, state, signs) in [
+        (Saving::Moving, "Still being moved.", "offline"),
+        (Saving::NotMoved, "Wasn't moved.", "warning"),
+    ] {
+        let mut moved = row(3, "Offsite", timed(15, 13, 1));
+        moved.saving = saving;
+        let view = shown(View::WorkWeek, &week(), vec![moved], Room::Lines(3));
+        let drawn = self::drawn(&view, false);
+        let words = format!("{state} Offsite. Tuesday 15 December, 13:00 to 14:00.");
+        assert_eq!((&drawn[0].spoken, &*drawn[0].signs), (&words, signs));
+    }
     // It is saved, but the server's answer was lost.
     let mut offsite = row(3, "Offsite", timed(15, 13, 1));
     offsite.is_untold = true;

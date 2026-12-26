@@ -28,6 +28,8 @@ pub struct RemovalFacts {
     pub changes: u32,
     /// How many mails are in the Outbox, those that need the user included.
     pub unsent: u32,
+    /// How many events were written and neither saved nor sent. Only this computer has them.
+    pub event_drafts: u32,
     /// How many messages are snoozed. They are not lost, but nobody would bring them back: they would
     /// stay in the Snoozed folder.
     pub snoozed: u32,
@@ -37,7 +39,7 @@ impl RemovalFacts {
     /// Whether nothing would be lost: then the account is removed without a question.
     #[must_use]
     pub const fn loses_nothing(&self) -> bool {
-        self.changes == 0 && self.unsent == 0 && self.snoozed == 0
+        self.changes == 0 && self.unsent == 0 && self.event_drafts == 0 && self.snoozed == 0
     }
 }
 

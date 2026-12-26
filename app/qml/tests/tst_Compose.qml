@@ -24,6 +24,7 @@ TestCase {
             cc: Core.Recipients { field: "cc" }
             bcc: Core.Recipients { field: "bcc" }
             suggestions: Core.Suggestions {}
+            chipPeople: Core.ChipPeople {}
             files: Core.DraftFiles {}
         }
     }
@@ -197,6 +198,47 @@ TestCase {
         tryCompare(popup, "visible", false)
     }
 
+    // The focus stays in the field, so whom Enter would take is said.
+    function test_the_suggestion_that_enter_takes_is_said() {
+        const view = make([])
+        const popup = part(view, "completion")
+        const said = []
+        popup.announced.connect(text => said.push(text))
+        type("pri")
+        tryCompare(popup, "opened", true)
+        tryVerify(() => said.length > 0)
+        verify(said[said.length - 1].startsWith("Priya Nair, "))
+        const before = said.length
+        keyClick(Qt.Key_Down)
+        tryVerify(() => said.length === before + 1)
+        verify(said[before].startsWith("Priyanka Desai, "))
+        // At the end it is still the same one.
+        keyClick(Qt.Key_Down)
+        wait(20)
+        compare(said.length, before + 1)
+    }
+
+    // A group is one chip among those of the mail, with a menu of its own; the directory's line is taken by nobody but the user.
+    function test_a_group_is_taken_and_its_people_open_in_the_window() {
+        const view = make([])
+        view.parts.suggestions.answer = [
+            { name: "Platform team", address: "Group · 11 people · Work", kind: "group" },
+            { name: "Search Example Ltd for “pl”", kind: "ask-directory" }]
+        type("pl")
+        tryCompare(part(view, "completion"), "opened", true)
+        keyClick(Qt.Key_Return)
+        compare(view.parts.to.count, 1)
+        const chip = part(view, "toChip0")
+        verify(chip.isGroup)
+        chip.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        const menu = part(view, "groupChipMenu")
+        tryCompare(menu, "opened", true)
+        keyClick(Qt.Key_Escape)
+        tryCompare(menu, "visible", false)
+        tryCompare(chip, "activeFocus", true)
+    }
+
     function test_escape_closes_the_suggestions_and_keeps_the_words() {
         const view = make([])
         type("pri")
@@ -235,6 +277,20 @@ TestCase {
         compare(part(view, "toInput").text, "b@example.com")
         compare(part(view, "toInput").selectedText, "b@example.com")
         compare(view.parts.to.count, 1)
+    }
+
+    // Whose address a name stands for is there without a pointer.
+    function test_a_chip_says_its_address_by_keyboard() {
+        const view = make(["Mara Lindqvist <mara@example.com>"])
+        part(view, "toInput").forceActiveFocus()
+        keyClick(Qt.Key_Left)
+        const chip = part(view, "toChip0")
+        verify(chip.activeFocus)
+        const tip = part(chip, "chipToolTip")
+        tryCompare(tip, "opened", true)
+        compare(tip.text, "mara@example.com")
+        keyClick(Qt.Key_Right)
+        tryCompare(tip, "visible", false)
     }
 
     function test_typing_on_a_chip_goes_to_the_field() {
@@ -790,6 +846,32 @@ TestCase {
         verify(!bar.visible)
         // Whoever is in the subject stays there.
         compare(focusName(), data.tag === "subject" ? "subjectInput" : "bodyArea")
+    }
+
+    // --- An address the server doesn't take --------------------------------------------------------
+
+    function test_an_address_the_server_cant_take_interrupts_nobody_until_send_stops() {
+        const view = make(["a@example.com"])
+        const bar = part(view, "askBar")
+        view.draft.askAboutAddress("jörg@example.net", "ö")
+        verify(bar.visible)
+        compare(bar.iconName, "warning")
+        compare(part(bar, "noticeAction").text, "Remove the address")
+        compare(focusName(), "bodyArea", "nobody is interrupted while writing")
+        verify(waitForPolish(testCase.Window.window))
+        verify(!part(bar, "noticeOther").visible, "there is no way round it")
+        view.draft.askWanted()
+        tryVerify(() => focusName() === "noticeAction")
+        // A press that was meant for Send doesn't answer.
+        wait(part(bar, "noticeAction").hold.gap + 20)
+        keyClick(Qt.Key_Space)
+        verify(view.draft.calls.includes("answerAsk false"))
+        verify(!bar.visible)
+        compare(focusName(), "bodyArea")
+        // A Send that was stopped by something that is gone meanwhile moves nothing.
+        view.draft.askWanted()
+        wait(0)
+        compare(focusName(), "bodyArea")
     }
 
     // --- People in the Bcc of an attached message ----------------------------------------------------

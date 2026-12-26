@@ -29,8 +29,6 @@ Column {
         boxed: true
         actionText: notes.notices.keyringAction
         onActed: notes.notices.actOnKeyring()
-        // It stays when the system's window was closed, with other words.
-        onMessageChanged: Qt.callLater(say)
     }
 
     NoticeBar {
