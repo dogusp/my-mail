@@ -1305,6 +1305,43 @@ TestCase {
         }
     }
 
+    // `Esc` twice, the second time while the card still fades: Settings closes too, and nothing in it takes the keyboard back, though the
+    // row has another button by now.
+    function test_settings_closed_right_after_a_card_leaves_the_keyboard_alone() {
+        const h = make()
+        openFromKeyboard(h)
+        h.dialog.openAccount("a2", true)
+        const calendar = text => [h.accountPage.row("calendar", "Calendar", "dav.example.org", { button: text })]
+        h.accountPage.rows = calendar("Change…")
+        findChild(h.dialog.page, "change-calendar").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        h.dialog.beside.show("password")
+        tryVerify(() => h.dialog.besideDialog.opened)
+        h.accountPage.rows = calendar("")
+        h.dialog.beside.shown = false
+        tryVerify(() => h.dialog.besideDialog.keeper.leaving)
+        h.accountPage.rows = calendar("Change…")
+        const taken = []
+        const window = testCase.Window.window
+        const note = () => {
+            if (window.activeFocusItem?.objectName === "change-calendar")
+                taken.push("the row")
+        }
+        h.dialog.close()
+        verify(h.dialog.keeper.leaving && h.dialog.besideDialog.visible)
+        verify(h.opener.activeFocus)
+        window.activeFocusItemChanged.connect(note)
+        tryVerify(() => !h.dialog.besideDialog.visible)
+        tryVerify(() => !h.dialog.visible)
+        // The page is gone with it, and the button.
+        window.activeFocusItemChanged.disconnect(note)
+        compare(taken, [])
+        verify(!insideOf(window.activeFocusItem, h.dialog))
+        // Opened again, it has the keyboard.
+        h.dialog.openFromKeyboard()
+        tryVerify(() => h.dialog.opened && insideOf(window.activeFocusItem, h.dialog))
+    }
+
     // An account with a password asks for one, not for a sign-in.
     function test_the_word_of_an_account_with_a_password() {
         const h = make()

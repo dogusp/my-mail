@@ -821,6 +821,8 @@ version is the whole message with all its files. At a mail server it is another 
   forgotten only once it was said where the mail is open, or the user answered in the outbox ("Send anyway", "Open as a draft"): a mail on its way out is asked about before that. What else the server may have of the draft stays noted, and goes with it.
 - After a mail server numbered its folder anew, a draft it does not show is not taken for one that is gone: it is looked for again for a while (`OldDraft::Unseen`).
 - To another account a draft moves as at Microsoft: the new row has the words, and the old one stays behind until every version of it is gone there.
+  When another device changed that version and the mail has gone from the new account by then, it is said all the same (`Left::GoneBefore(None)`): `left_for` goes with the
+  mail, `erase` stays.
 - Bcc is in the draft, or it would be lost. `versions::make` is the only place that makes what goes up, and it can say "not readable there", as of a mail that goes out signed or encrypted: then nothing readable is asked of the server.
 - **An encrypted draft is a version too, encrypted for its writer alone** (`writing/own_draft.rs`), at every provider. To and Cc, the date and the `Message-ID` can be read outside; the subject,
   the text, the files and Bcc are inside. It is known by a mark (`X-My-Mail-Draft`) that stands outside and inside and belongs to its `Message-ID`; an encrypted draft without it is another program's and is
@@ -1145,7 +1147,7 @@ of calendars and windows (2026-12-24).
   leaves both (`MoveOutcome::BothStay`, stored as `both_stay`), and whatever refuses to take a copy back, or only the look at it, is "not seen" and never a plain refusal. The days that would come back stand behind the problem in the store (`would_come_back 20270112`).
 - **What was agreed to holds for the event as it was then.** The event is looked at when the question is asked (`Store::event_sight`), and the change is stored only when
   nobody else has written to it since (`Store::add_seen_change`, in one transaction). Otherwise the question comes again, with the event as it is now.
-- **Nobody gets mail without the user's word.** Who is told, how many, and what an earlier change that was let go may have sent already (`Store::told_before`) are said before.
+- **Nobody gets mail without the user's word.** Who is told, how many, and what an earlier change that was let go may have sent already (`Store::told_before`) are said before. One that is on its way for the first time is not counted: the next change waits for its answer.
   What people hear of waits as long as Undo send, everything else 10 seconds. The first answer to an invitation is the user's word already, and asks nothing.
 - **"Always do this" is kept for the one account the question named** (`Question::WhoTells`): the one whose server leaves it open, which in a move can be either. Where nobody was
   asked, nothing is kept.
@@ -1395,7 +1397,7 @@ of calendars and windows (2026-12-24).
   - **Every message is in exactly one of All Mail, Spam and the bin**, and is read only there; its id is its number in that folder. The other folders show it once more and are never
     opened for reading. One cursor holds the positions of the three (`gl1.…`).
   - **Its labels (`X-GM-LABELS`) say where it is**: the Inbox, Sent, Drafts and our "Snoozed" are places, the user's own are categories. A message whose labels Gmail didn't say is
-    asked for again, never taken for one without any. The list of folders has only the six places and "Snoozed"; labels made or deleted here are folders made or deleted there.
+    asked for again, never taken for one without any. The list of folders has only the six places and "Snoozed", and Gmail is asked how many of All Mail are in no other place; labels made or deleted here are folders made or deleted there.
     IMAP doesn't tell their colours: those are the user's, on this computer, and a new list doesn't take them away.
   - **A move is a change of labels.** Only into Spam and the bin, and out of them, is a message moved (`MOVE`), and gets another id. A label is put on before another is taken off.
     Nothing is ever expunged in All Mail, where what that does is a setting of the user's. Deleting for good goes through the bin. That is
@@ -2327,6 +2329,12 @@ and suggestions while typing an address.
   which one shows: `Controls/PaneSteps.qml` keeps that, with where the keyboard came from, and draws nothing. A view binds the
   visibility of its halves to it, and its arrow, `Esc` and `Alt+Left` to `back()`. The settings, the signatures and the agenda use it;
   calendar, contacts and rules take the same. The buttons of a card that is too high stay in sight through `Controls/CardFoot.qml`.
+- **What a start does not need is built later** (2026-12-26). Settings, the sign-in card, the first-start page, the contact form and "Manage
+  categories" are in a `Loader` that is active from the first time they are wanted, and stay then. `Main.qml` reaches them through
+  `theSettings()` and `theSignIn()`; the properties `settingsDialog` and `signInDialog` are `null` before.
+- **No icon is looked for on the disk** (2026-12-26). Every icon is in the program, but Qt Quick's `IconImage` asks the icon theme too, and
+  one without a picture at that moment searched every folder of every theme: 2.7 of the 4 seconds of a start. `useNoIconTheme`
+  (`app/shims/desktop.cpp`) gives Qt a place with nothing in it.
 - Accessibility: every control has an accessible name and role; contrast checked in both themes.
 - **English only** (the owner's decision, 2026-12-15): one interface language, no translations and
   no translation tooling.

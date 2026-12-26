@@ -116,6 +116,11 @@ jobs:
           df -h
 
       # Every crate but those of the three jobs below. A new one has to be added here: CI's first job looks for that.
+      # Some tests make tens of thousands of connections, and each closed one keeps its port for a minute. Windows gives out 16 384.
+      - name: More ports for connections
+        if: runner.os == 'Windows'
+        run: netsh int ipv4 set dynamicport tcp start=10000 num=55535
+
       - name: Text, messages and files
         if: ${{ !cancelled() }}
         timeout-minutes: 60
@@ -188,6 +193,11 @@ jobs:
     steps:
       - *checkout
       - *prepare
+
+      # Some tests make tens of thousands of connections, and each closed one keeps its port for a minute. Windows gives out 16 384.
+      - name: More ports for connections
+        if: runner.os == 'Windows'
+        run: netsh int ipv4 set dynamicport tcp start=10000 num=55535
 
       - name: The core, without what is written
         if: matrix.part == 'Core'

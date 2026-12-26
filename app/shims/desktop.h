@@ -75,6 +75,9 @@ std::uint64_t windowHandle(QObject* window);
 // not installed, or it asks the window: X11). False when it cannot be drawn.
 bool setWindowIcon(rust::Slice<const std::uint8_t> svg);
 
+// Icons are never looked for in the desktop's themes; false when Qt would still find one there. Call it once the application object is there.
+bool useNoIconTheme();
+
 // Qt's version, as it runs.
 QString qtVersion();
 

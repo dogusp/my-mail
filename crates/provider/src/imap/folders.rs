@@ -13,14 +13,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use my_mail_imap::{Connection, Feature, FolderStatus, ImapError, MailboxName, Role, ServerFolder};
+use my_mail_imap::{
+    Condition, Connection, Feature, FolderRef, FolderStatus, ImapError, MailboxName, Query, Role,
+    ServerFolder, Term,
+};
 use my_mail_model::{
-    CategoryName, DeltaCursor, DeltaLink, Folder, FolderName, FolderRole, RemoteFolder, SNOOZED,
-    ServerId,
+    CategoryName, DeltaCursor, DeltaLink, Folder, FolderName, FolderRole, Place, RemoteFolder,
+    SNOOZED, ServerId,
 };
 use my_mail_store::FolderChange;
 
-use super::labelled::Followed;
+use super::labelled::{Followed, label_of};
 use super::{ImapMailbox, NAME, ids};
 use crate::error::ProviderError;
 use crate::sync::{FolderChanges, Roles};
@@ -181,6 +184,8 @@ pub struct ListedFolders {
     below_inbox: bool,
     /// Whether they are the places of a mailbox whose labels are followed.
     followed: Followed,
+    /// How many of All Mail are in no other place, unread and in all; `None` where nobody could say.
+    archived: Option<(u32, u32)>,
 }
 
 /// What was told of the folders last.
@@ -189,6 +194,16 @@ pub(super) struct Listed {
     told: HashMap<ServerId, (RemoteFolder, String)>,
     /// The folder counted last, where they are counted one by one.
     counted: Option<MailboxName>,
+    archived: Option<Archived>,
+}
+
+/// How many of Gmail's All Mail are in no other place.
+#[derive(Debug)]
+struct Archived {
+    /// The counts of the folders when that was asked.
+    then: Vec<Option<FolderStatus>>,
+    /// Unread, and in all.
+    counts: (u32, u32),
 }
 
 impl ImapMailbox {
@@ -210,6 +225,12 @@ impl ImapMailbox {
         self.count(&mut connection, &mut folders, since.is_none())
             .await?;
         let archives_in_all = connection.can(Feature::Gmail);
+        let archived = if followed.labelled {
+            self.count_archived(&mut connection, &folders, followed.snoozed.as_ref())
+                .await
+        } else {
+            None
+        };
         let below_inbox = is_inbox_the_top(&mut connection, &folders).await?;
         Ok((
             DeltaCursor::Done(link),
@@ -219,8 +240,59 @@ impl ImapMailbox {
                 archives_in_all,
                 below_inbox,
                 followed,
+                archived,
             },
         ))
+    }
+
+    /// Asks Gmail how many messages of All Mail are in no other place, unread and in all. A message can be in two others at once, as one
+    /// to oneself is, so the counts of the folders don't say it. It is asked again only once a folder changed. `None` when All Mail was not
+    /// counted, or Gmail didn't answer: the list is good without it.
+    async fn count_archived(
+        &self,
+        connection: &mut Connection,
+        folders: &[ServerFolder],
+        snoozed: Option<&MailboxName>,
+    ) -> Option<(u32, u32)> {
+        let all = folders
+            .iter()
+            .find(|folder| folder.role == Some(Role::All))?;
+        let status = all.status.as_ref()?;
+        let folder = FolderRef {
+            name: &all.name,
+            validity: status.uid_validity?,
+        };
+        let now: Vec<_> = folders.iter().map(|folder| folder.status.clone()).collect();
+        if let Some(known) = &self.known().listed.archived
+            && known.then == now
+        {
+            return Some(known.counts);
+        }
+        let elsewhere = [Place::Inbox, Place::Sent, Place::Drafts, Place::Snoozed];
+        let mut query = Query {
+            conditions: elsewhere
+                .into_iter()
+                .filter_map(|place| label_of(place, snoozed))
+                .map(|label| Condition::Not(Term::Label(label)))
+                .collect(),
+            newest: None,
+        };
+        let mut counts = [0_u32; 2];
+        for count in &mut counts {
+            match connection.search(folder, &query).await {
+                Ok(found) => *count = u32::try_from(found.len()).unwrap_or(u32::MAX),
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't ask how many messages are in the archive alone");
+                    return None;
+                }
+            }
+            // The second time only those that are unread.
+            query.conditions.push(Condition::Is(Term::Seen(false)));
+        }
+        let [total, unread] = counts;
+        let counts = (unread, total);
+        self.known().listed.archived = Some(Archived { then: now, counts });
+        Some(counts)
     }
 
     /// Asks for the counts that did not come with the list: of every folder the first time, later of the inbox and of some of
@@ -362,6 +434,7 @@ impl ImapMailbox {
             archives_in_all,
             below_inbox,
             followed: Followed::default(),
+            archived: None,
         };
         let all = self.described(&round, &HashMap::new())?;
         Ok(all
@@ -419,7 +492,7 @@ impl ImapMailbox {
             ));
         }
         if round.followed.labelled {
-            count_archive(&round.folders, &mut described);
+            count_archive(&round.folders, round.archived, &mut described);
         }
         Ok(described)
     }
@@ -465,9 +538,21 @@ fn place_name(folder: &ServerFolder, snoozed: Option<&MailboxName>) -> String {
     }
 }
 
-/// All Mail has every message, and is shown as the archive: what is in another place is not counted there. One that is in two others is
-/// counted too few.
-fn count_archive(folders: &[ServerFolder], described: &mut [(RemoteFolder, String)]) {
+/// All Mail has every message, and is shown as the archive: what is in another place is not counted there. Where Gmail could not be asked for
+/// that (`archived`), the counts of the others are taken off, and a message that is in two of them is counted too few.
+fn count_archive(
+    folders: &[ServerFolder],
+    archived: Option<(u32, u32)>,
+    described: &mut [(RemoteFolder, String)],
+) {
+    if let Some((unread, total)) = archived {
+        for (folder, _) in described {
+            if folder.role == FolderRole::Archive {
+                (folder.unread, folder.total) = (unread, total);
+            }
+        }
+        return;
+    }
     let all = folders
         .iter()
         .find(|folder| folder.role == Some(Role::All))

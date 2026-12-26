@@ -217,8 +217,8 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   the first release. The Flatpak stays the sandboxed way on Linux.
 - **Packages, settled with the owner** (2026-12-23, after `target/plans/ports.md`): the Flatpak is offered on GitHub
   and **not on Flathub**, whose rules accept no manifest written with AI help; that rule is respected, never worked
-  around. Windows gets an **`.exe` only**, no `.msi` for now. After the first release the project applies to
-  **SignPath Foundation** for free signing on Windows.
+  around. Windows gets an **`.exe` only**, no `.msi` for now. It is **not signed**: the free signing by SignPath
+  Foundation, planned here at first, was dropped by the owner (2026-12-26).
 - **The screens for macOS, Windows, new versions and small corrections approved by the owner** (2026-12-23, boards
   Mac1Window, Win1Window, AboutUpdates, Small1Corrections): the Mac's own window buttons and menu bar, Windows 11's
   title bar with snap layouts and contrast themes; "Check for a new version" asks GitHub **only when the user presses

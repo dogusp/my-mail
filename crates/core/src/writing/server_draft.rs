@@ -416,8 +416,9 @@ pub(super) enum Left {
     Other(Other),
     /// Another device sent it, and this draft took its place. Its row is still there.
     SentBefore(DraftId),
-    /// It was there and is gone, not through us, and this draft took its place. Nobody can say whether another device sent it.
-    GoneBefore(DraftId),
+    /// It was there and is gone, not through us, and this draft took its place: `None` when that is out by now, or was thrown away. Nobody
+    /// can say whether another device sent it.
+    GoneBefore(Option<DraftId>),
     /// It was sent after all, by an attempt of ours that had no answer.
     Sent,
 }

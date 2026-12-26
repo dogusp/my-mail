@@ -21,6 +21,8 @@ FocusScope {
     required property var accounts
     required property var signIn
     property var adding: AddAccount
+    // What it is shown in has the keys, and is not fading away.
+    property bool engaged: true
     readonly property alias list: rows
     readonly property alias listControl: accountListControl
     readonly property alias menu: accountMenu
@@ -341,7 +343,7 @@ FocusScope {
         onClosed: {
             if (!answered)
                 accountsPage.accounts.answerRemoval(false)
-            else if (accountsPage.visible)
+            else if (accountsPage.visible && accountsPage.engaged)
                 accountsPage.focusAfterRemoval()
         }
     }

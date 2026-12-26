@@ -60,11 +60,12 @@ fn updated(verdict: Verdict) -> my_mail_ical::Update {
     }
 }
 
+/// Without a limit in our code these would take hours. A slow machine without optimisation takes some seconds with it.
 fn soon<T>(what: &str, work: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let done = work();
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(5), "{what} took {took:?}");
+    assert!(took < Duration::from_secs(20), "{what} took {took:?}");
     done
 }
 

@@ -16,13 +16,16 @@ const NOBODY: ToldGuests = ToldGuests {
 };
 
 impl Bench {
-    /// The next of these events.
+    /// The next of these events. It has to come in time, however many others do.
     pub(super) async fn hears<T>(&mut self, wanted: impl Fn(CalendarEvent) -> Option<T>) -> T {
-        loop {
-            if let Some(found) = wanted(self.event().await) {
-                return found;
+        let found = tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let Some(found) = wanted(self.event().await) {
+                    return found;
+                }
             }
-        }
+        });
+        found.await.expect("the event in time")
     }
 
     async fn changes(&mut self, wanted: impl Fn(&[WaitingChange]) -> bool) -> Vec<WaitingChange> {
@@ -199,10 +202,21 @@ async fn a_change_is_told_until_the_server_has_it() {
     // With the calendar closed it is told too.
     bench.send(CalendarCommand::Hide);
     fake.recover();
-    // The engine goes by this clock too, and lets a server that did not answer rest for a moment.
-    bench.clock.pass(20_000, false);
     bench.network.send_replace(Connectivity::Online);
-    bench.changes(<[_]>::is_empty).await;
+    // The engine goes by this clock too, and lets a server that did not answer rest for a moment: from when the last request failed, which
+    // may be only now.
+    let mut is_there = false;
+    for _ in 0..200 {
+        bench.clock.pass(20_000, false);
+        let before = bench.settle().await;
+        is_there = before
+            .iter()
+            .any(|event| matches!(event, CalendarEvent::Changes(all) if all.is_empty()));
+        if is_there {
+            break;
+        }
+    }
+    assert!(is_there, "{:?}", bench.store.waiting_items().await);
     has_title(&fake, "coffee").await;
     bench.stop().await;
 }

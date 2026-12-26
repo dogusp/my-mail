@@ -798,13 +798,7 @@ async fn play(count: usize, events: Vec<(usize, Event)>) {
     }
     // Gmail recovers in the end, and by then what it failed at is due again.
     for bench in &all {
-        let began = Instant::now();
-        while bench.store.waiting_steps().await.unwrap() > 0 {
-            assert!(began.elapsed() < PATIENCE, "changes are still waiting");
-            bench.time_passes();
-            bench.engine.as_ref().unwrap().changed();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        bench.sent_in_the_end().await;
     }
     for bench in &mut all {
         // One last look, by an engine with nothing left to do before.

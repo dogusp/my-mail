@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Templates as T
 import MyMail
@@ -31,7 +33,7 @@ Item {
     property bool listening: true
     // One of the panels has the keys: the window's own shortcuts wait.
     readonly property bool capturing: messageMenu.engaged || folderMenu.engaged || moreMenu.engaged || programMenu.engaged
-        || folders.engaged || categories.engaged || management.engaged || times.engaged || proposal.engaged || panel.engaged
+        || folders.engaged || categories.engaged || ((managementLoader.item as PickersManage)?.engaged ?? false) || times.engaged || proposal.engaged || panel.engaged
         || sheet.engaged || source.engaged || question.engaged
     // What the open menu or panel belongs to; null for one that belongs to nothing on screen.
     readonly property var over: [messageMenu, folderMenu, moreMenu, programMenu, folders, categories, times, proposal]
@@ -114,7 +116,7 @@ Item {
             case "copy-to-folder": folders.show("copy", host.anchorFor("move"), byKeyboard); break
             case "go-to-folder": folders.show("go-to", null, byKeyboard); break
             case "categories": categories.show(anchor, byKeyboard); break
-            case "manage-categories": management.show(byKeyboard); break
+            case "manage-categories": host.manageCategories(byKeyboard); break
             case "flag-date": times.show("flag", anchor, byKeyboard); break
             case "snooze": times.show("snooze", anchor, byKeyboard); break
             case "snooze-date": times.showDate("snooze", anchor, byKeyboard); break
@@ -194,14 +196,26 @@ Item {
 
         objectName: "categoryPicker"
         picker: host.categoryPicker
-        onManageRequested: management.show(openedFromKeyboard)
+        onManageRequested: host.manageCategories(openedFromKeyboard)
     }
 
-    PickersManage {
-        id: management
+    // Built when it is wanted first: most starts of my-mail end without it.
+    Loader {
+        id: managementLoader
 
-        objectName: "manageCategories"
-        picker: host.categoryPicker
+        active: false
+        sourceComponent: Component {
+            PickersManage {
+                objectName: "manageCategories"
+                picker: host.categoryPicker
+            }
+        }
+    }
+
+    function manageCategories(byKeyboard: bool) {
+        managementLoader.active = true
+        const dialog = managementLoader.item as PickersManage
+        dialog.show(byKeyboard)
     }
 
     PickersTimes {

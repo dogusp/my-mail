@@ -114,12 +114,13 @@ OwnWindow {
 
     readonly property string shownScreen: Session.screen
     readonly property MainScreen mainScreen: mainScreenLoader.item as MainScreen
-    readonly property alias settingsDialog: settingsPopup
-    readonly property alias signInDialog: signInPopup
+    // Each is built when it is wanted first, and stays: the window with the mail in it is there sooner. `null` before.
+    readonly property SettingsDialog settingsDialog: settingsLoader.item as SettingsDialog
+    readonly property SignInDialog signInDialog: signInLoader.item as SignInDialog
     readonly property alias folderRolesDialog: folderRolesPopup
     readonly property alias filesDialog: filesPopup
     readonly property alias saveFilesDialog: savePopup
-    readonly property alias signInCard: firstStartCard
+    readonly property AccountCard signInCard: (firstStartLoader.item as FirstStart)?.card ?? null
     readonly property alias mailLinkHelp: mailLinkDialog
     readonly property alias keychainCard: keychainPopup
     readonly property alias keyDialog: keySteps
@@ -131,15 +132,26 @@ OwnWindow {
     readonly property alias ruleDialogs: rulesHost
     // The main screen's keys, F6 round the toast included, are off under a dialog.
     readonly property bool mainScreenListens: window.shownScreen === "accounts"
-                                              && !settingsPopup.engaged && !signInPopup.engaged
+                                              && !(window.settingsDialog?.engaged ?? false)
+                                              && !(window.signInDialog?.engaged ?? false)
                                               && !folderRolesPopup.engaged && !filesPopup.engaged && !savePopup.engaged
                                               && !mailLinkDialog.engaged && !rulesHost.engaged
                                               && !keySteps.engaged && !findKeyPopup.engaged
                                               && !sharedPopup.engaged && !keychainPopup.engaged
 
+    function theSettings(): SettingsDialog {
+        settingsLoader.active = true
+        return window.settingsDialog
+    }
+
+    function theSignIn(): SignInDialog {
+        signInLoader.active = true
+        return window.signInDialog
+    }
+
     function openSettings() {
         if (window.mainScreenListens)
-            settingsPopup.openFromKeyboard()
+            window.theSettings().openFromKeyboard()
     }
 
     // At a setting ("Mail/keep") or a section ("Writing"). It may be asked for in another window, and this
@@ -150,7 +162,7 @@ OwnWindow {
         window.raise()
         window.requestActivate()
         window.openSettings()
-        settingsPopup.showSetting(section, setting ?? "")
+        window.theSettings().showSetting(section, setting ?? "")
     }
 
     // my-mail quits: everything that is written is kept as it is now, and nothing is asked. Also called where the system ends
@@ -195,7 +207,7 @@ OwnWindow {
             window.peopleKeys.compare(address, key)
         else if (what === "person") {
             window.openSettings()
-            settingsPopup.showPerson(address)
+            window.theSettings().showPerson(address)
         }
     }
 
@@ -222,15 +234,18 @@ OwnWindow {
 
     onShownScreenChanged: {
         if (window.shownScreen !== "accounts") {
-            settingsPopup.close()
-            signInPopup.close()
+            window.settingsDialog?.close()
+            window.signInDialog?.close()
         }
-        if (window.shownScreen === "first-start")
-            Qt.callLater(firstStartCard.focusFirstAction)
+        window.beginFirstStart()
     }
-    Component.onCompleted: {
-        if (window.shownScreen === "first-start")
-            Qt.callLater(firstStartCard.focusFirstAction)
+    Component.onCompleted: window.beginFirstStart()
+
+    function beginFirstStart() {
+        if (window.shownScreen !== "first-start")
+            return
+        firstStartLoader.active = true
+        Qt.callLater(window.signInCard.focusFirstAction)
     }
 
     Connections {
@@ -365,9 +380,9 @@ OwnWindow {
             // Asked for by an import: its own dialog goes on.
             if (accountId.length === 0 || window.shownScreen !== "accounts" || filesPopup.visible)
                 return
-            if (settingsPopup.visible)
-                settingsPopup.showAccount(accountId)
-            else if (signInPopup.visible && signInPopup.newAccount)
+            if (window.settingsDialog?.visible)
+                window.theSettings().showAccount(accountId)
+            else if (window.signInDialog?.visible && window.signInDialog.newAccount)
                 window.folders.showAccount(accountId)
         }
     }
@@ -380,7 +395,7 @@ OwnWindow {
             if (window.shownScreen !== "accounts")
                 return
             window.openSettings()
-            settingsPopup.showAccountPage(accountId)
+            window.theSettings().showAccountPage(accountId)
         }
     }
 
@@ -391,19 +406,19 @@ OwnWindow {
         function onFinished(accountId: string) {
             if (accountId.length === 0 || window.shownScreen !== "accounts")
                 return
-            if (settingsPopup.visible)
-                settingsPopup.showAccount(accountId)
-            else if (signInPopup.visible && signInPopup.newAccount)
+            if (window.settingsDialog?.visible)
+                window.theSettings().showAccount(accountId)
+            else if (window.signInDialog?.visible && window.signInDialog.newAccount)
                 window.folders.showAccount(accountId)
         }
 
         function onOpened() {
-            if (window.shownScreen !== "accounts" || signInPopup.visible)
+            if (window.shownScreen !== "accounts" || window.signInDialog?.visible)
                 return
-            if (settingsPopup.visible)
-                settingsPopup.showCard()
+            if (window.settingsDialog?.visible)
+                window.theSettings().showCard()
             else
-                signInPopup.show(false, window.cardTitle, true)
+                window.theSignIn().show(false, window.cardTitle, true)
             window.cardTitle = "Sign in again"
         }
     }
@@ -545,13 +560,13 @@ OwnWindow {
             onSettingRequested: (settingId) => window.openSetting(settingId)
             onAccountSettingsRequested: (accountId) => {
                 window.openSettings()
-                settingsPopup.showAccountPage(accountId)
+                window.theSettings().showAccountPage(accountId)
             }
             onSignInRequested: (newAccount) => {
                 if (newAccount)
-                    signInPopup.add(true)
+                    window.theSignIn().add(true)
                 else
-                    signInPopup.show(false, "Sign in again", true)
+                    window.theSignIn().show(false, "Sign in again", true)
             }
             onServersRequested: (accountId) => {
                 window.cardTitle = "Servers and password"
@@ -562,95 +577,66 @@ OwnWindow {
 
     // --- First start (DESIGN §3.3): the card, centred under the header; in a narrow window it fills what is under
     // it (§3.44). In a window too low for it (large text, a long explanation, a link that waits under it) it scrolls.
-    Rectangle {
-        objectName: "firstStartGround"
-        anchors.fill: firstStartPage
-        visible: firstStartPage.visible && firstStartCard.narrow
-        color: Theme.pane
-        bottomLeftRadius: firstStartCard.corner
-        bottomRightRadius: firstStartCard.corner
-    }
+    Loader {
+        id: firstStartLoader
 
-    ScrollPage {
-        id: firstStartPage
-
-        readonly property real margin: firstStartCard.narrow ? 0 : Theme.space16
-        readonly property real needed: firstStartCard.height
-            + (waitingLine.visible ? waitingLine.height + Theme.space16 : 0)
-
-        objectName: "firstStartPage"
         x: window.frameWidth
         y: window.frameWidth + Theme.titleArea
         width: window.width - 2 * window.frameWidth
         height: window.height - y - window.frameWidth
-        visible: window.shownScreen === "first-start"
-        followed: firstStartCard
-        steady: firstStartCard.foot
-        covered: firstStartCard.foot.covered
-        barLasts: true
-        contentHeight: Math.max(height, needed + (firstStartCard.narrow && !waitingLine.visible ? 0 : 2 * Theme.space16))
-
-        AccountCard {
-            id: firstStartCard
-
-            anchors.horizontalCenter: parent.horizontalCenter
-            // With the line under it, the two are centred together.
-            y: narrow ? 0 : Math.round((firstStartPage.contentHeight - firstStartPage.needed) / 2)
-            width: Math.min(narrow ? Infinity : Theme.signInCardWidth, firstStartPage.width - 2 * firstStartPage.margin)
-            sight: narrow ? firstStartPage.contentY + firstStartPage.height : Infinity
-            corner: window.rounded ? Theme.radiusCard - window.frameWidth : 0
-            height: implicitHeight
-            adding: window.adding
-            signIn: window.signIn
-            framed: true
-        }
-
-        MailLinkWaiting {
-            id: waitingLine
-
-            objectName: "mailLinkWaiting"
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.top: firstStartCard.bottom
-            anchors.topMargin: Theme.space16
-            width: firstStartCard.width - (firstStartCard.narrow ? 2 * Theme.space24 : 0)
-            text: window.notices.waitingText
+        active: false
+        sourceComponent: Component {
+            FirstStart {
+                visible: window.shownScreen === "first-start"
+                corner: window.rounded ? Theme.radiusCard - window.frameWidth : 0
+                adding: window.adding
+                signIn: window.signIn
+                waitingText: window.notices.waitingText
+            }
         }
     }
 
     // --- Settings (DESIGN §3.9), with Accounts ------------------------------------------------
-    SettingsDialog {
-        id: settingsPopup
+    Loader {
+        id: settingsLoader
 
-        settings: window.settings
-        accounts: window.accounts
-        signIn: window.signIn
-        adding: window.adding
-        accountPage: window.accountPage
-        beside: window.besideCard
-        calendar: window.calendarSettings
-        calendarZones: window.calendarZones
-        notifications: window.notifications
-        files: window.mailFiles
-        saving: window.mailSaving
-        writing: window.writing
-        preferences: window.preferences
-        senders: window.pictureSenders
-        replies: window.replies
-        rules: window.rules
-        keys: window.keys
-        people: window.peopleKeys
-        shortcuts: window.shortcuts
-        about: window.about
-        licences: window.licences
-        onMailLinkHelpRequested: mailLinkDialog.openFromKeyboard()
-        onFindKeyRequested: (address, name, fromKeyboard) => findKeyPopup.openFor(address, name, fromKeyboard)
-        onPaletteRequested: {
-            settingsPopup.close()
-            window.commands.run("command-palette")
-        }
-        onContactsRequested: {
-            settingsPopup.close()
-            window.commands.run("show-contacts")
+        active: false
+        sourceComponent: Component {
+            SettingsDialog {
+                id: settingsPopup
+
+                settings: window.settings
+                accounts: window.accounts
+                signIn: window.signIn
+                adding: window.adding
+                accountPage: window.accountPage
+                beside: window.besideCard
+                calendar: window.calendarSettings
+                calendarZones: window.calendarZones
+                notifications: window.notifications
+                files: window.mailFiles
+                saving: window.mailSaving
+                writing: window.writing
+                preferences: window.preferences
+                senders: window.pictureSenders
+                replies: window.replies
+                rules: window.rules
+                keys: window.keys
+                people: window.peopleKeys
+                shortcuts: window.shortcuts
+                about: window.about
+                licences: window.licences
+                onMailLinkHelpRequested: mailLinkDialog.openFromKeyboard()
+                onFindKeyRequested: (address, name, fromKeyboard) => findKeyPopup.openFor(address, name, fromKeyboard)
+                onPaletteRequested: {
+                    settingsPopup.close()
+                    window.commands.run("command-palette")
+                }
+                onContactsRequested: {
+                    settingsPopup.close()
+                    window.commands.run("show-contacts")
+                }
+            }
         }
     }
 
@@ -712,7 +698,7 @@ OwnWindow {
         target: window.sharedCalendar
 
         function onCardWanted() {
-            signInPopup.show(false, "Open a shared calendar", window.sharedCalendar.byKeyboard)
+            window.theSignIn().show(false, "Open a shared calendar", window.sharedCalendar.byKeyboard)
         }
     }
 
@@ -726,11 +712,16 @@ OwnWindow {
     }
 
     // --- The sign-in card over the main screen, for the folder pane's Add an account and Sign in ---
-    SignInDialog {
-        id: signInPopup
+    Loader {
+        id: signInLoader
 
-        signIn: window.signIn
-        adding: window.adding
+        active: false
+        sourceComponent: Component {
+            SignInDialog {
+                signIn: window.signIn
+                adding: window.adding
+            }
+        }
     }
 
     // --- "Which folder is which?" (DESIGN §3.34), when the server doesn't say -------------------
@@ -766,7 +757,7 @@ OwnWindow {
 
         // The folder is in the main window, under what stands over it.
         function onFolderOpened() {
-            settingsPopup.close()
+            window.settingsDialog?.close()
         }
 
         function onAnnouncement(text: string) {

@@ -504,6 +504,22 @@ pub(super) fn cases() -> Vec<Vec<Step>> {
         There, Trouble, TroubleAfter, Type, UndoTime,
     };
     vec![
+        // The draft goes to another account while its first copy there is made, and another device writes in both.
+        vec![
+            Around(Moment::Make, true, Text),
+            Send,
+            Run(9),
+            Trouble(Moment::Send, Wrong::NotDone),
+            Type,
+            Give,
+            Run(45),
+            SetAccount,
+            Run(7),
+            Around(Moment::Write, true, Text),
+            Type,
+            Send,
+            Run(24),
+        ],
         // Two mails are on their way at once when the sending of one has no answer, and another device deletes the draft of the other.
         vec![
             Answer(true),

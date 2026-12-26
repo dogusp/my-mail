@@ -236,6 +236,16 @@ bool setWindowIcon(rust::Slice<const std::uint8_t> svg)
     return true;
 }
 
+bool useNoIconTheme()
+{
+    // Every icon of ours is in the program. Qt Quick's `IconImage` asks the theme all the same each time it is laid out, and one without a
+    // picture at that moment is looked for in every folder of every theme on the disk. An empty list means the system's folders to Qt.
+    const QStringList nowhere{QStringLiteral(":/my-mail/no-icon-theme")};
+    QIcon::setThemeSearchPaths(nowhere);
+    QIcon::setFallbackSearchPaths(nowhere);
+    return QIcon::themeSearchPaths() == nowhere && QIcon::fallbackSearchPaths() == nowhere && !QIcon::hasThemeIcon(QStringLiteral("folder"));
+}
+
 QString qtVersion()
 {
     return QString::fromLatin1(qVersion());

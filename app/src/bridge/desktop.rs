@@ -89,6 +89,10 @@ pub mod ffi {
         #[cxx_name = "setWindowIcon"]
         fn set_window_icon(svg: &[u8]) -> bool;
 
+        /// Icons are never looked for in the desktop's themes, on the disk; false when Qt would still find one there.
+        #[cxx_name = "useNoIconTheme"]
+        fn use_no_icon_theme() -> bool;
+
         /// Qt's version, as it runs.
         #[cxx_name = "qtVersion"]
         fn qt_version() -> QString;
@@ -107,6 +111,13 @@ pub mod ffi {
 /// that asks the window for its picture (X11).
 const WINDOW_ICON: &[u8] =
     include_bytes!("../../../packaging/flatpak/io.github.dogusp.my-mail.svg");
+
+/// Has Qt look for no icon outside of the program: each one costs milliseconds, and the window has hundreds.
+pub(crate) fn use_no_icon_theme() {
+    if !ffi::use_no_icon_theme() {
+        tracing::warn!("icons are still looked for in the desktop's themes");
+    }
+}
 
 /// Gives every window our icon.
 pub(crate) fn set_window_icon() {

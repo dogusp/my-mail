@@ -1809,7 +1809,9 @@ impl<M: Mailbox> Hub<M> {
                     self.was_sent_elsewhere(next)
                 }
                 // It is said at the next start.
-                Left::GoneBefore(next) => matches!(self.is_gone_before(next).await, Ok(true)),
+                Left::GoneBefore(Some(next)) => {
+                    matches!(self.is_gone_before(next).await, Ok(true))
+                }
                 _ => false,
             };
             let Some(parcel) = self.parcels.get_mut(&id) else {
@@ -1825,19 +1827,18 @@ impl<M: Mailbox> Hub<M> {
         parcel.told_left = Some(left.clone());
         match left {
             Left::SentBefore(next) => self.sent_before(id, next, is_told).await,
-            Left::GoneBefore(next) if !is_told => {
-                match self.is_gone_before(next).await {
-                    Ok(true) => {}
-                    // What took its place is out, or thrown away.
-                    Ok(false) => self.tell_earlier_gone(next, id),
-                    Err(error) => {
-                        if let Some(parcel) = self.parcels.get_mut(&id) {
-                            parcel.told_left = None;
-                        }
-                        return self.troubled(id, &Trouble::from(error), now).await;
+            // What took its place is out, or thrown away.
+            Left::GoneBefore(None) if !is_told => self.tell_earlier_gone(id, id),
+            Left::GoneBefore(Some(next)) if !is_told => match self.is_gone_before(next).await {
+                Ok(true) => {}
+                Ok(false) => self.tell_earlier_gone(next, id),
+                Err(error) => {
+                    if let Some(parcel) = self.parcels.get_mut(&id) {
+                        parcel.told_left = None;
                     }
+                    return self.troubled(id, &Trouble::from(error), now).await;
                 }
-            }
+            },
             Left::Other(other) if !is_told => {
                 // Nothing took its place.
                 let was_sent = other.id.is_none();

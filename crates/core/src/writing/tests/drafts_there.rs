@@ -754,9 +754,16 @@ async fn what_was_left_behind_and_is_gone_is_told_after_the_window_closed() {
     hand.bench.stop().await;
 }
 
-/// The same when the mail has gone from the second account by then: it is no draft of its own any more, and that is said as it is.
+/// The same when the mail has gone from the second account by then: it is no draft of its own any more, and that is said as it is,
+/// also when my-mail was started again in between and the mail is known no more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_was_left_behind_and_is_gone_is_told_after_the_mail_went() {
+    for is_ended in [false, true] {
+        after_the_mail_went(is_ended).await;
+    }
+}
+
+async fn after_the_mail_went(is_ended: bool) {
     let mut hand = Hand::<Google>::new().await;
     let second = hand.both().await;
     let compose = hand.bench.written(WORDS).await;
@@ -777,10 +784,18 @@ async fn what_was_left_behind_and_is_gone_is_told_after_the_mail_went() {
     sent.await;
     let is_out = async || hand.rows().await.iter().all(|row| row.id != draft);
     hand.bench.until("nothing is left of it here", is_out).await;
-    hand.world.gmail(1).work_again();
+    if is_ended {
+        hand.bench.kill().await;
+        let rows = hand.rows().await;
+        assert!(rows.iter().all(|row| row.dropped && row.left_for.is_none()));
+        hand.world.gmail(1).work_again();
+        hand.bench.start();
+    } else {
+        hand.world.gmail(1).work_again();
+    }
     let is_said = |notice: &Notice| {
         assert!(!is_said_to_be_gone(notice), "{notice:?}");
-        matches!(notice, Notice::EarlierGone { draft: of, .. } if *of == draft)
+        matches!(notice, Notice::EarlierGone { draft: of, .. } if is_ended || *of == draft)
     };
     hand.bench.notice(is_said).await;
     hand.bench.stop().await;

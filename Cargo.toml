@@ -96,6 +96,11 @@ print_stdout = "warn"
 todo = "warn"
 unimplemented = "warn"
 
+# What people run: a program a good deal smaller starts sooner and takes less memory, as less of it is read from the disk.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 # Turning a passphrase into a key is slow on purpose. Without this it takes a second and more for each part of a key in
 # the tests, and nothing is learned from it.
 [profile.dev.package.argon2]

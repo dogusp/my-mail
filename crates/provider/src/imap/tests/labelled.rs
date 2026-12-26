@@ -232,6 +232,68 @@ async fn the_folders_are_gmails_and_the_labels_are_categories() {
     assert_eq!(ids.len(), 3);
 }
 
+/// A mail to oneself is in the Inbox and in Sent at once, and is taken off the archive once.
+#[tokio::test(start_paused = true)]
+async fn the_archive_counts_what_is_in_no_other_place() {
+    let fake = Fake::labelled();
+    fake.deliver(ALL_MAIL, 1, &[INBOX, "\\Sent"]);
+    fake.deliver(ALL_MAIL, 2, &[INBOX, "\\Sent", "Travel"]);
+    fake.deliver(ALL_MAIL, 3, &["Travel"]);
+    fake.deliver(ALL_MAIL, 4, &[]);
+    fake.deliver(ALL_MAIL, 5, &["\\Draft"]);
+    fake.deliver(SPAM, 6, &[]);
+    fake.state().flag_at_gmail(4, "\\Seen", true);
+    let (mailbox, mut holder, _) = ready(&fake).await;
+    let archive = |holder: &Holder| {
+        let folder = holder.named("All Mail");
+        (folder.unread, folder.total)
+    };
+    let asked = |fake: &Fake| {
+        let state = fake.state();
+        let searches = state.commands.iter();
+        searches.filter(|one| one.starts_with("UID SEARCH")).count()
+    };
+    assert_eq!(archive(&holder), (1, 2));
+    assert_eq!(asked(&fake), 2);
+
+    // Nothing changed: it is not asked again.
+    holder.folders(&mailbox).await.unwrap();
+    assert_eq!((archive(&holder), asked(&fake)), ((1, 2), 2));
+
+    // One is put away.
+    {
+        let mut state = fake.state();
+        state.relabel(1, INBOX, false);
+        state.relabel(1, "\\Sent", false);
+    }
+    holder.folders(&mailbox).await.unwrap();
+    assert_eq!((archive(&holder), asked(&fake)), ((2, 3), 4));
+
+    // What is snoozed is in a place of its own.
+    let ours = snoozed(&mailbox, &mut holder).await;
+    mailbox.learn_snoozed(Some(&ours));
+    fake.state().relabel(3, SNOOZED, true);
+    holder.folders(&mailbox).await.unwrap();
+    assert_eq!(archive(&holder), (1, 2));
+}
+
+/// Gmail doesn't answer that question: the folders come all the same, and the counts of the others are taken off.
+#[tokio::test(start_paused = true)]
+async fn the_folders_come_without_an_answer_about_the_archive() {
+    for trick in [Trick::Say("{tag} NO not now\r\n".to_owned()), Trick::Cut] {
+        let fake = Fake::labelled();
+        fake.deliver(ALL_MAIL, 1, &[INBOX, "\\Sent"]);
+        fake.deliver(ALL_MAIL, 2, &[]);
+        fake.deliver(ALL_MAIL, 3, &[]);
+        fake.trick("UID SEARCH", trick);
+        let (mailbox, mut holder, _) = ready(&fake).await;
+        assert_eq!(holder.named("All Mail").total, 1);
+        // The next round asks again.
+        holder.folders(&mailbox).await.unwrap();
+        assert_eq!(holder.named("All Mail").total, 2);
+    }
+}
+
 /// The user can hide every folder from IMAP. Then nobody can say where a message is, and each folder is followed for itself.
 #[tokio::test(start_paused = true)]
 async fn without_one_of_gmails_folders_it_is_a_server_with_folders() {

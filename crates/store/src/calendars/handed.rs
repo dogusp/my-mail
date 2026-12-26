@@ -190,7 +190,8 @@ pub(super) fn with(db: Db<'_>, change: &ChangeRow) -> Result<ToldGuests, StoreEr
     })
 }
 
-/// What of the mail this change would bring was handed out already with another one, which was let go or has no certain end.
+/// What of the mail this change would bring was handed out already with another one, which was let go or has no certain end. One that is on its
+/// way for the first time is neither: the server is about to answer, this one waits for that, and is a change of its own.
 pub(super) fn with_others(db: Db<'_>, change: &ChangeRow) -> Result<ToldGuests, StoreError> {
     let mut told = ToldGuests::default();
     for one in sent(db, change)? {
@@ -201,7 +202,9 @@ pub(super) fn with_others(db: Db<'_>, change: &ChangeRow) -> Result<ToldGuests, 
         };
         *was = *was
             || db.exists(
-                "SELECT 1 FROM handed_out WHERE account_id = ?1 AND name = ?2 AND kind = ?3 AND key = ?4 AND change_id <> ?5",
+                "SELECT 1 FROM handed_out AS h WHERE account_id = ?1 AND name = ?2 AND kind = ?3 AND key = ?4 AND change_id <> ?5 \
+                   AND NOT (h.first_at IS NOT NULL AND h.first_at = h.at AND EXISTS (SELECT 1 FROM item_changes AS c \
+                     WHERE c.id = h.change_id AND c.state = 'asked' AND c.plan = h.plan AND c.stage = h.stage))",
                 params![change.account.to_string(), one.name, one.kind, one.key, change.id],
             )?;
     }

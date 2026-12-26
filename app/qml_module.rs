@@ -104,6 +104,7 @@ const QML_FILES: &[(&str, bool)] = &[
     ("qml/Views/FilesPlace.qml", false),
     ("qml/Views/FilesRow.qml", false),
     ("qml/Views/SaveFilesDialog.qml", false),
+    ("qml/Views/FirstStart.qml", false),
     ("qml/Views/FolderRolesDialog.qml", false),
     ("qml/Views/BesideDialog.qml", false),
     ("qml/Views/SettingsAccount.qml", false),

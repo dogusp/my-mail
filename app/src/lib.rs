@@ -492,6 +492,7 @@ fn run_qt(ready: impl FnOnce()) -> Result<(), RunError> {
         .set_application_version(&QString::from(my_mail_core::VERSION));
     QGuiApplication::set_desktop_file_name(&QString::from(APP_ID));
     chrome::name_program();
+    bridge::desktop::use_no_icon_theme();
     bridge::desktop::set_window_icon();
     tracing::debug!(
         platform = %engine_policy::platform_name(),

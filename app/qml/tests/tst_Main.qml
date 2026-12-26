@@ -384,7 +384,7 @@ TestCase {
         }
         window.reading.keyHelpRequested(data.tag, "mateo.ortiz@example.net", "Mateo Ortiz")
         tryVerify(() => window.visibility !== Window.Minimized)
-        const settings = window.settingsDialog
+        const settings = window.theSettings()
         if (data.section.length > 0) {
             tryVerify(() => settings.opened)
             compare(settings.settings.sections[settings.settings.section], data.section)
@@ -407,7 +407,7 @@ TestCase {
         if (Qt.platform.pluginName === "offscreen")
             ignoreWarning("This plugin does not support raise()")
         mouseClick(findChild(steps.contentItem, "keyShowDamaged"))
-        const popup = window.settingsDialog
+        const popup = window.theSettings()
         tryVerify(() => popup.opened)
         compare(popup.section, "Encryption")
         const bring = findChild(popup.contentItem, "damagedBringIn")
@@ -460,7 +460,7 @@ TestCase {
         window.keyFinder.close()
         tryVerify(() => !window.keyFinder.visible)
         // Too many files: that is done where it is written.
-        const settings = window.settingsDialog
+        const settings = window.theSettings()
         protection.act("files")
         verify(!settings.visible)
         protection.act("settings")
@@ -864,16 +864,16 @@ TestCase {
         verify(findChild(card, "welcome").visible)
         compare(card.width, Theme.signInCardWidth)
         compare(card.x, Math.round((page.width - card.width) / 2))
-        verify(page.y >= Theme.headerHeight, "under the header")
+        verify(page.mapToItem(null, 0, 0).y >= Theme.headerHeight, "under the header")
         tryVerify(() => findChild(card, "addressField").input.activeFocus, 1000, "the address has the focus")
-        verify(!window.settingsDialog.visible)
+        verify(!window.settingsDialog?.visible)
         for (const letter of "alex")
             keyClick(letter)
         keyClick(Qt.Key_Return)
         tryCompare(AddAccount, "calls", ["start alex"])
         // Settings has no place on first start.
         keyClick(Qt.Key_Comma, Qt.ControlModifier)
-        verify(!window.settingsDialog.visible)
+        verify(!window.settingsDialog?.visible)
     }
 
     // With an account, the main screen fills the window, with its own header; the keyboard starts on
@@ -883,12 +883,12 @@ TestCase {
         Session.screen = "accounts"
         tryVerify(() => window.mainScreen)
         const screen = window.mainScreen
-        verify(!find("firstStartPage").visible)
+        verify(!findChild(window, "firstStartPage")?.visible)
         verify(!find("header").visible, "the main screen has its own")
         compare(screen.width, window.width - 2 * window.frameWidth)
         compare(screen.height, window.height - 2 * window.frameWidth)
         tryVerify(() => findChild(screen, "messageList").activeFocus, 1000, "the list has the keyboard")
-        verify(!window.settingsDialog.visible)
+        verify(!window.settingsDialog?.visible)
         screen.settingsRequested()
         tryVerify(() => window.settingsDialog.opened)
         compare(window.settingsDialog.title, "Settings")
@@ -1031,7 +1031,7 @@ TestCase {
         AddAccount.put("by hand")
         AddAccount.opened()
         tryVerify(() => window.settingsDialog.signInDialog.opened)
-        verify(!window.signInDialog.visible, "over the settings, not under them")
+        verify(!window.signInDialog?.visible, "over the settings, not under them")
         AddAccount.finished("a2")
         tryCompare(window.settingsDialog.accountsPage.list, "currentIndex", 1)
     }
@@ -1060,7 +1060,7 @@ TestCase {
         tryVerify(() => window.mainScreen)
         tryVerify(() => findChild(window.mainScreen, "messageList").activeFocus)
         Commands.requested("import-export")
-        const settings = window.settingsDialog
+        const settings = window.theSettings()
         tryVerify(() => settings.opened)
         compare(settings.section, "Import and export")
         // A step stands over it, and Esc closes only that.
@@ -1101,7 +1101,7 @@ TestCase {
         Session.screen = "accounts"
         tryVerify(() => window.mainScreen)
         Commands.requested("import-export")
-        const settings = window.settingsDialog
+        const settings = window.theSettings()
         tryVerify(() => settings.opened)
         mouseClick(findChild(settings.contentItem, "saveFiles"))
         compare(MailSaving.calls, ["act save"])
@@ -1204,11 +1204,11 @@ TestCase {
         window.mainScreen.signInRequested(data.isNew)
         tryVerify(() => window.signInDialog.opened)
         compare(window.signInDialog.title, data.title)
-        verify(!window.settingsDialog.visible)
+        verify(!window.settingsDialog?.visible)
         SignIn.finished("a3")
         tryVerify(() => !window.signInDialog.visible)
         compare(Folders.calls, data.shows)
-        verify(!window.settingsDialog.visible)
+        verify(!window.settingsDialog?.visible)
         tryVerify(() => list.activeFocus, 1000, "the keyboard is back where it was")
         // Given up: nothing opens.
         window.mainScreen.signInRequested(data.isNew)

@@ -1079,7 +1079,8 @@ impl Courier {
         };
         // The hub asks before the one that took its place goes.
         let left = match (left, row.left_for) {
-            (Version::Gone, Some(next)) => Left::GoneBefore(next),
+            // `erase` stays when the one that took its place has gone from here, `left_for` doesn't.
+            (Version::Gone, next) if row.erase => Left::GoneBefore(next),
             (Version::Other(other), _) => Left::Other(other),
             (Version::Gone | Version::Ours, _) => Left::Nothing,
         };

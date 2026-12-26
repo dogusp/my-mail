@@ -195,13 +195,7 @@ impl Labelled {
 
     /// The label that puts a message into this place; `None` where a folder does that, or there is no such label.
     pub(super) fn label_of(&self, place: Place) -> Option<GmailLabel> {
-        match place {
-            Place::Inbox => Some(GmailLabel::Inbox),
-            Place::Sent => Some(GmailLabel::Sent),
-            Place::Drafts => Some(GmailLabel::Draft),
-            Place::Snoozed => self.snoozed.clone().map(GmailLabel::Own),
-            Place::Spam | Place::Bin => None,
-        }
+        label_of(place, self.snoozed.as_ref())
     }
 
     fn is_snoozed(&self, label: &GmailLabel) -> bool {
@@ -301,6 +295,17 @@ pub(super) struct Followed {
     pub(super) snoozed: Option<MailboxName>,
     /// The user's own labels, and the category each is.
     labels: Vec<(MailboxName, CategoryName)>,
+}
+
+/// The label that puts a message into this place, where ours for snoozed messages has this name.
+pub(super) fn label_of(place: Place, snoozed: Option<&MailboxName>) -> Option<GmailLabel> {
+    match place {
+        Place::Inbox => Some(GmailLabel::Inbox),
+        Place::Sent => Some(GmailLabel::Sent),
+        Place::Drafts => Some(GmailLabel::Draft),
+        Place::Snoozed => snoozed.cloned().map(GmailLabel::Own),
+        Place::Spam | Place::Bin => None,
+    }
 }
 
 impl ImapMailbox {

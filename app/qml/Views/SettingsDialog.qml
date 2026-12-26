@@ -527,6 +527,7 @@ Dialog {
                             accounts: dialog.accounts
                             signIn: dialog.signIn
                             adding: dialog.adding
+                            engaged: dialog.engaged
                             onSignInRequested: (newAccount) => {
                                 if (newAccount)
                                     signInPopup.add(dialog.keyboardFocus)
@@ -757,7 +758,11 @@ Dialog {
         property string askedBy: ""
 
         beside: dialog.beside
-        onClosed: (dialog.page as SettingsAccount)?.returnTo(askedBy)
+        // `Esc` twice: Settings fades by now, and the keyboard is behind it already.
+        onClosed: {
+            if (dialog.engaged)
+                (dialog.page as SettingsAccount)?.returnTo(askedBy)
+        }
     }
 
     component NavigationItem: Rectangle {

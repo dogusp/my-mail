@@ -159,10 +159,16 @@ FocusScope {
         name: "Contact"
         onChosen: (id) => screen.contacts.runMenu(id)
     }
-    ContactFormDialog {
-        id: formDialog
+    // Built when it is wanted first: most starts of my-mail end without it.
+    Loader {
+        id: formLoader
 
-        form: screen.form
+        active: false
+        sourceComponent: Component {
+            ContactFormDialog {
+                form: screen.form
+            }
+        }
     }
     ContactGroupsPanel {
         id: groupsPanel
@@ -186,7 +192,10 @@ FocusScope {
         return now?.visualFocus ?? false
     }
     function showForm() {
-        formDialog.show(askedByKeys())
+        const byKeys = askedByKeys()
+        formLoader.active = true
+        const dialog = formLoader.item as ContactFormDialog
+        dialog.show(byKeys)
     }
 
     Connections {

@@ -1,6 +1,6 @@
 //! What the hub asks the store before and while it stores what the user does with an event they look at.
 
-use my_mail_model::{EventOutcome, EventWork, Kept, PlaceName, Telling};
+use my_mail_model::{EventOutcome, EventWork, Kept, PlaceName, Telling, Timestamp};
 
 use super::super::*;
 use super::cases::{act, ask, change, delete, end, only, shown};
@@ -122,4 +122,62 @@ async fn only_mail_that_can_have_left_is_named_before() {
         .store
         .item_change_again(second, moment(1), None, false);
     again.await.unwrap();
+}
+
+/// Two changes one right after the other: while the server is about to answer to the first, nobody is asked whether guests may get mail twice. Once
+/// that answer is lost they may, however often the first one is on its way again, and once it came nothing is open.
+#[tokio::test]
+async fn a_change_on_its_way_for_the_first_time_leaves_nothing_open() {
+    let (mut world, event) = lunch().await;
+    let telling = |world: &mut World, title: &str| {
+        let mut one = made(world, change("lunch", title), "1");
+        if let ItemCall::Event(call) = &mut one.call {
+            call.telling = Telling::People;
+        }
+        one
+    };
+    let (first, second) = (telling(&mut world, "dinner"), telling(&mut world, "supper"));
+    let added = world.store.add_item_changes(vec![first], None).await;
+    assert!(matches!(added.unwrap(), ItemsAdded::Step(_)));
+    let id = only(&world).await.id;
+    let nobody = ToldGuests::default();
+    let invited = ToldGuests {
+        invited: true,
+        called_off: false,
+    };
+    let start = world.now + 100;
+    let at = |later: i64| Timestamp::from_unix_millis(start + later);
+    let store = world.store.clone();
+    let before = async || store.told_before(second.clone()).await.unwrap();
+    let ask = async |later: i64| {
+        let asked = store.ask_item_change(id, at(later)).await.unwrap();
+        asked.expect("it goes out")
+    };
+
+    ask(0).await;
+    assert_eq!(only(&world).await.told, invited);
+    assert_eq!(before().await, nobody, "the answer is about to come");
+
+    let lost = store.item_change_doubted(id, at(5), None, false).await;
+    assert_eq!(lost.unwrap(), Some(ItemState::Ready));
+    assert_eq!(before().await, invited, "the answer was lost");
+    ask(10).await;
+    assert_eq!(before().await, invited, "it is asked again");
+
+    // my-mail ended meanwhile.
+    let back = store.item_changes_after_start(world.account).await;
+    assert_eq!(back.unwrap(), 1);
+    assert_eq!(before().await, invited, "nobody waits for the answer");
+    ask(20).await;
+    let news = said("lunch", Some("2"), |event| {
+        event.title = my_mail_model::Subject::new("dinner");
+    });
+    let done = EventOutcome::Done(my_mail_model::EventSaved {
+        news: vec![news],
+        told: my_mail_model::Told::Nobody,
+        is_as_wished: true,
+    });
+    end(&world, id, ItemOutcome::Event(done)).await;
+    assert_eq!(before().await, nobody, "it is over");
+    assert_eq!(shown(&world, "dinner").await.event, event);
 }

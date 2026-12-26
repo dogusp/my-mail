@@ -8,8 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 The first release: mail, calendar and contacts for Microsoft 365, Outlook.com, Gmail and Google Workspace, Yahoo,
-iCloud, Fastmail and any other mail server, on Linux, Windows and macOS. It is written and tested on Linux. Nothing has run
-against real accounts yet, so it is not for daily use.
+iCloud, Fastmail and any other mail server, on Linux, Windows and macOS. It is written and tested on Linux. So far
+only mail has been tried much with real accounts, at Microsoft 365 and Gmail, so it is not for daily use.
 
 ### Added
 
