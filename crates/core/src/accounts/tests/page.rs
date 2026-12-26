@@ -1,12 +1,15 @@
 //! An account's own page: what the user changes on it, and what is said of the copy in Sent and of folders nobody has looked at.
 
-use my_mail_model::{ConfirmedFolders, FolderRole};
+use my_mail_model::{
+    ClaimedAddress, ConfirmedFolders, DisplayName, FolderRole, Mailbox, RemoteMessage,
+};
 use my_mail_store::StoreError;
 
 use super::adding::World;
 use super::internet::PASSWORD;
 use super::support::Call;
 use crate::accounts::{AccountChange, AccountPage, AddingState};
+use crate::reading::tests::{add_folder, put, remote};
 use crate::{AccountId, Command, Event, SentCopies, SentCopy};
 
 /// Names its sent folder and no other.
@@ -109,6 +112,53 @@ async fn a_new_name_is_everywhere_at_once_and_after_a_restart() {
 
     change(&world, account, AccountChange::Name(" ".to_owned()));
     assert_eq!(world.bench.list().await[0].display_name, "");
+}
+
+/// A mail server says no name with the sign-in; the user's own mail does.
+#[tokio::test]
+async fn an_account_without_a_name_gets_the_one_of_its_sent_mail() {
+    let (mut world, account) = added(ALL).await;
+    let store = world.bench.records.store.clone();
+    let address = world.bench.rows().await[0].address.clone();
+    let up_to_date = |world: &World| {
+        world
+            .bench
+            .shared
+            .tokens(account)
+            .expect("a token service")
+            .mail_is_up_to_date();
+    };
+    // Nothing was sent yet.
+    up_to_date(&world);
+    world.bench.quiet().await;
+
+    let folder = add_folder(&store, account, "Sent", FolderRole::SentItems).await;
+    let sent = RemoteMessage {
+        from: Some(Mailbox {
+            name: DisplayName::new("Alex Moreau"),
+            address: ClaimedAddress::new(address.as_str()),
+        }),
+        ..remote("sent", 1)
+    };
+    put(&store, folder, sent).await;
+    // It can't be read: the next time it is looked for again.
+    world
+        .bench
+        .records
+        .fail(Call::NameFromSent, StoreError::OrderMismatch);
+    up_to_date(&world);
+    world.bench.quiet().await;
+    let mut followed = world.bench.shared.mailboxes();
+    followed.mark_unchanged();
+    up_to_date(&world);
+    assert_eq!(world.bench.list().await[0].display_name, "Alex Moreau");
+    assert!(followed.has_changed().unwrap());
+    // The user wants none, and that stays.
+    change(&world, account, AccountChange::Name(String::new()));
+    assert_eq!(world.bench.list().await[0].display_name, "");
+    told(&mut world).await;
+    up_to_date(&world);
+    world.bench.quiet().await;
 }
 
 #[tokio::test]

@@ -74,6 +74,11 @@ ListModel {
             setProperty(row, "open", open)
     }
 
+    function setDarkened(row: int, on: bool) {
+        record("setDarkened " + row + " " + on)
+        setProperty(row, "darkened", on)
+    }
+
     function showMore(row: int) {
         record("showMore " + row)
         if (answersMore)
@@ -190,7 +195,7 @@ ListModel {
                 { label: "Date", who: "Tuesday 15 December 2026, 08:05", address: "" }],
             invitation: [], picturesBlocked: false, picturesMissing: "", picturesFrom: "Aiko", attachments: [],
             invitationsText: "",
-            bodyState: "text", bodyText: notes, quotes: [], links: [], page: "", paper: false,
+            bodyState: "text", bodyText: notes, quotes: [], links: [], page: "", paper: false, darkened: true,
             errorReason: "", errorDetails: "", picturesNever: false, protection: guarded({})
         }, changes)
     }

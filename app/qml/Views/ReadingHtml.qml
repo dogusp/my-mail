@@ -4,7 +4,7 @@ import QtQuick
 import MyMail
 
 // An HTML body (DESIGN §3.1): as wide as the pane, in the theme's colours; one with colours of its
-// own on white "paper", at most 600 wide, in both themes. `htmlView` draws it, locked down
+// own on white "paper", at most 600 wide; `darkened`, that and the page on it are dark. `htmlView` draws it, locked down
 // (MailBodyView); it is as high as the message, so the pane scrolls. Only a message higher than the
 // window scrolls in the view as well: `pageView` is there for the pane to do both as one.
 //
@@ -16,6 +16,7 @@ Item {
     // The core's name for the sanitised page; never the page itself, and never an address.
     required property string page
     required property bool paper
+    property bool darkened: false
     required property real zoom
     required property Component htmlView
     // The search whose words the view marks; null where there is none.
@@ -74,7 +75,7 @@ Item {
         width: body.usesPaper ? Math.min(parent.width, body.paperWidth) : parent.width
         height: view.y + view.height + (body.usesPaper ? Theme.paperPaddingBottom : 0)
         radius: body.usesPaper ? Theme.radiusCard : 0
-        color: body.usesPaper ? Theme.paper : Theme.none
+        color: !body.usesPaper ? Theme.none : body.darkened ? Theme.paperDark : Theme.paper
 
         Loader {
             id: view
@@ -91,6 +92,7 @@ Item {
 
     Binding { target: view.item; property: "page"; value: body.page; when: view.item }
     Binding { target: view.item; property: "paper"; value: body.paper; when: view.item }
+    Binding { target: view.item; property: "darkened"; value: body.paper && body.darkened; when: view.item }
     Binding { target: view.item; property: "ground"; value: body.ground; when: view.item }
     Binding { target: view.item; property: "zoom"; value: body.zoom; when: view.item }
     // Once: from then on it is the view's own.

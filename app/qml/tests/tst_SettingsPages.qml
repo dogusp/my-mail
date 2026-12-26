@@ -186,6 +186,16 @@ TestCase {
                                       "setDesktopTitleBar false", "setDesktopTitleBar true"])
     }
 
+    function test_messages_are_darkened_or_not() {
+        const h = make("Appearance")
+        const dark = find(h, "darkMessages")
+        verify(dark.Accessible.checked)
+        tabTo(dark)
+        keyClick(Qt.Key_Space)
+        verify(!dark.Accessible.checked)
+        compare(h.preferences.calls, ["setDarkMessages false"])
+    }
+
     // The core refuses: the switch shows what is, not what was asked.
     function test_a_switch_shows_only_what_the_core_says() {
         const item = createTemporaryQmlObject('import MyMail; Switch { text: "One" }', testCase)
@@ -404,7 +414,7 @@ TestCase {
         const page = h.dialog.page
         verify(page.contentWidth <= page.width)
         for (const name of data.section === "Mail" ? ["conversations", "markRead", "keepFor", "freeSpace"]
-                                                   : ["accents", "density", "textSize", "motion", "titleBar"]) {
+                                                   : ["accents", "darkMessages", "density", "textSize", "motion", "titleBar"]) {
             const control = find(h, name)
             const left = control.mapToItem(page, 0, 0).x
             verify(left >= 0 && left + control.width <= page.width, name + " is inside: " + left + "+" + control.width)

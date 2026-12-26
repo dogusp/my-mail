@@ -38,11 +38,16 @@ Item {
     required property var links
     required property string page
     required property bool paper
+    // It is wanted dark in the dark theme, when it has colours of its own.
+    required property bool darkened
     required property string errorReason
     required property string errorDetails
     required property bool picturesNever
     // What of it is signed or encrypted (DESIGN §3.39).
     required property var protection
+
+    // Only the dark theme darkens, and only what has colours of its own.
+    readonly property bool canDarken: bodyState === "html" && paper && Theme.dark && !Theme.contrast
 
     readonly property var marks: protection.marks ?? []
     readonly property var frames: protection.frames ?? []
@@ -232,6 +237,9 @@ Item {
             unread: message.unread
             detailsOpen: message.detailsShown
             opensPerson: message.opensPeople && message.address.length > 0
+            canDarken: message.canDarken
+            darkened: message.darkened
+            onDarkenedRequested: (on) => message.reading.setDarkened(message.index, on)
             onClicked: {
                 if (opensPerson)
                     message.personRequested(message.address, message.sender, place, senderRow, visualFocus)
@@ -409,6 +417,7 @@ Item {
             links: message.links
             page: message.page
             paper: message.paper
+            darkened: message.canDarken && message.darkened
             ground: message.card ? Theme.window : Theme.pane
             errorReason: message.errorReason
             errorDetails: message.errorDetails

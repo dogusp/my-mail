@@ -720,6 +720,38 @@ fn a_new_event_begins_where_one_is() {
     assert_eq!(begun(&mut run).0, timed(15, 23, 1));
 }
 
+/// The work week of Monday to Friday, with the keys where they begin, on its last day.
+#[test]
+fn at_the_weekend_a_new_event_is_for_today_and_not_for_the_friday_before() {
+    let mut run = Run::new();
+    // Saturday, as many hours into the day as `NOW` is.
+    run.calendar = calendar(NOW + 2 * 24 * HOUR);
+    run.show(ShownView {
+        chosen: Some(free(4, 540, 570)),
+        ..a_week()
+    });
+    let begun = |run: &mut Run| {
+        run.logic.take_effects();
+        run.logic.begin_new("", None, &run.calendar, &run.wall);
+        match run.logic.take_effects().as_slice() {
+            [Effect::Quick(time, _)] => *time,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(begun(&mut run), timed(19, 11, 1));
+    // Who goes to the Friday means it.
+    run.hear(&Event::Calendar(CalendarEvent::Chosen(free(4, 540, 600))));
+    assert_eq!(begun(&mut run), timed(18, 9, 1));
+    // The week after that, an older one is only shown because somebody went back to it.
+    let mut run = Run::new();
+    run.calendar = calendar(NOW + 9 * 24 * HOUR);
+    run.show(ShownView {
+        chosen: Some(free(4, 540, 600)),
+        ..a_week()
+    });
+    assert_eq!(begun(&mut run), timed(18, 9, 1));
+}
+
 #[test]
 fn a_new_event_stands_in_the_grid_while_it_is_written() {
     let mut run = Run::new();

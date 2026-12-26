@@ -174,6 +174,9 @@ Read `docs/ARCHITECTURE.md` and `docs/ROADMAP.md` before any work: they are the 
   replaced once it is saved to the server; **"Propose a new time"** on an invitation uses the approved
   date-and-time picker, with a "free / conflicts with…" line and an optional note; and while a file is still
   being copied the writing window says "Will send when photos.zip is attached".
+- **Messages with colours of their own are darkened in the dark theme** (approved by the owner without a drawing, 2026-12-26; it changes the
+  white paper of 2026-12-22 and 2026-12-23): by the web engine's own dark mode, on dark paper, with a button in the sender's row for the original
+  colours and the switch "Darken messages" in Settings → Appearance.
 - **App icon chosen by the owner** (2026-12-23, board AppIcon, idea C): a letter coming out of its envelope, in
   the default blue; the first-start screen shows the same mark.
 - **The whole product before the first release** (the owner, 2026-12-23): after phase 1's work, every other

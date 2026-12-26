@@ -22,6 +22,7 @@ QtObject {
     property bool canTextShrink: true
     property bool canTextGrow: true
     property int motion: 0
+    property bool darkMessages: true
     property bool desktopTitleBar: false
     property bool canUseDesktopTitleBar: true
 
@@ -74,6 +75,10 @@ QtObject {
     function setMotion(index: int) {
         record("setMotion " + index)
         motion = index
+    }
+    function setDarkMessages(on: bool) {
+        record("setDarkMessages " + on)
+        darkMessages = on
     }
     function setDesktopTitleBar(on: bool) {
         record("setDesktopTitleBar " + on)

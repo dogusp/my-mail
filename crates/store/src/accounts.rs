@@ -24,6 +24,10 @@ use crate::{StoreError, dav_servers, entries, parcels, providers, roles};
 
 const TABLE: &str = "accounts";
 
+/// Whether the user gave the account its name, or it was taken from their own mail ([`name_from_sent`]): it is looked for once, and what the
+/// user wrote stays, an empty name too.
+pub(crate) const IS_NAMED: &str = "ALTER TABLE accounts ADD COLUMN is_named INTEGER NOT NULL DEFAULT 0 CHECK (is_named IN (0, 1));";
+
 const SELECT: &str = "SELECT id, kind, tenant_id, object_id, address, display_name, \
      registration_client_id, registration_tenant_id, added_at, position, removal_pending, \
      provider, identity, access FROM accounts";
@@ -479,7 +483,7 @@ pub(crate) fn rename(
     let sqlite = |error| StoreError::from_sqlite(path, error);
     let transaction = write_transaction(connection, path)?;
     let changed = transaction
-        .prepare_cached("UPDATE accounts SET display_name = ?2 WHERE id = ?1")
+        .prepare_cached("UPDATE accounts SET display_name = ?2, is_named = 1 WHERE id = ?1")
         .map_err(sqlite)?
         .execute(params![id.to_string(), name.as_str()])
         .map_err(sqlite)?;
@@ -489,6 +493,74 @@ pub(crate) fn rename(
     let account = require(&transaction, path, id)?;
     transaction.commit().map_err(sqlite)?;
     Ok(account)
+}
+
+/// How many of the newest sent mails are looked through for a name.
+const LOOKED_THROUGH: usize = 100;
+
+/// Gives the account the name its newest sent mail is from, when it has none and the user never said that it is to have none. Only the
+/// folder of sent mail counts: anybody can write "from" this address. `None` when there is nothing to change.
+pub(crate) fn name_from_sent(
+    connection: &mut Connection,
+    path: &Path,
+    id: AccountId,
+) -> Result<Option<Account>, StoreError> {
+    let sqlite = |error| StoreError::from_sqlite(path, error);
+    let transaction = write_transaction(connection, path)?;
+    let nameless: Option<String> = transaction
+        .prepare_cached(
+            "SELECT address FROM accounts WHERE id = ?1 AND display_name = '' AND is_named = 0",
+        )
+        .map_err(sqlite)?
+        .query_row([id.to_string()], |row| row.get(0))
+        .optional()
+        .map_err(sqlite)?;
+    let Some(address) = nameless else {
+        return Ok(None);
+    };
+    let found = {
+        let mut statement = transaction
+            .prepare_cached(
+                "SELECT m.from_address, m.from_name FROM folders AS f \
+                 JOIN messages AS m ON m.folder_id = f.id \
+                 WHERE f.account_id = ?1 AND f.role = 'sent_items' \
+                 ORDER BY m.received_at DESC, m.id DESC LIMIT ?2",
+            )
+            .map_err(sqlite)?;
+        let rows = statement
+            .query_map(
+                params![
+                    id.to_string(),
+                    i64::try_from(LOOKED_THROUGH).unwrap_or(i64::MAX)
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sqlite)?;
+        let mut found = None;
+        for row in rows {
+            let (from, name): (Option<String>, Option<String>) = row.map_err(sqlite)?;
+            let name = DisplayName::new(&name.unwrap_or_default());
+            if from.is_some_and(|from| from.eq_ignore_ascii_case(&address))
+                && !name.as_str().is_empty()
+                && !name.looks_like_address()
+            {
+                found = Some(name);
+                break;
+            }
+        }
+        found
+    };
+    let Some(name) = found else {
+        return Ok(None);
+    };
+    transaction
+        .prepare_cached("UPDATE accounts SET display_name = ?2, is_named = 1 WHERE id = ?1")
+        .map_err(sqlite)?
+        .execute(params![id.to_string(), name.as_str()])
+        .map_err(sqlite)?;
+    let account = require(&transaction, path, id)?;
+    transaction.commit().map_err(sqlite)?;
+    Ok(Some(account))
 }
 
 /// Marks the removal of the account `id` as pending (`true`) or takes the mark away (`false`,
@@ -1272,6 +1344,97 @@ mod tests {
             matches!(error, StoreError::InvalidRow { column: "id", .. }),
             "{error:?}"
         );
+    }
+
+    /// An account whose address is `insert_raw`'s, with these mails in a folder of that role, the newest last.
+    fn with_mails(role: &str, mails: &[(&str, &str)]) -> (Connection, AccountId) {
+        let mut connection = database();
+        let mut new = new_account(1);
+        new.display_name = DisplayName::new("");
+        let id = add(&mut connection, path(), new, Timestamp::now(), false)
+            .unwrap()
+            .id;
+        connection
+            .execute(
+                "INSERT INTO folders (account_id, server_id, name, role, unread_count, total_count, is_hidden) \
+                 VALUES (?1, 'folder', 'Folder', ?2, 0, 0, 0)",
+                params![id.to_string(), role],
+            )
+            .unwrap();
+        for (at, (address, name)) in mails.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO messages (account_id, folder_id, server_id, from_name, from_address, subject, preview, \
+                     correspondent_key, subject_key, received_at, is_read, is_draft, flag, importance, has_attachments, \
+                     classification, size) \
+                     SELECT ?1, id, ?2, ?3, ?4, '', '', '', '', ?5, 1, 0, 0, 0, 0, 0, 1 FROM folders",
+                    params![
+                        id.to_string(),
+                        at.to_string(),
+                        name,
+                        address,
+                        i64::try_from(at).unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+        (connection, id)
+    }
+
+    fn own(connection: &Connection) -> String {
+        list(connection, path()).unwrap()[0]
+            .address
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn an_account_without_a_name_takes_the_one_of_its_newest_sent_mail_once() {
+        let address = {
+            let (connection, _) = with_mails("sent_items", &[]);
+            own(&connection).to_uppercase()
+        };
+        let mails = [
+            (address.as_str(), "Before"),
+            (address.as_str(), "Alex Moreau"),
+            (address.as_str(), ""),
+            (address.as_str(), "alex@example.com"),
+            ("shared@example.com", "The Team"),
+        ];
+        let (mut connection, id) = with_mails("sent_items", &mails);
+        let named = name_from_sent(&mut connection, path(), id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(named.display_name.as_str(), "Alex Moreau");
+        assert_eq!(list(&connection, path()).unwrap()[0], named);
+        // Once: whatever the user does to it stays.
+        assert_eq!(name_from_sent(&mut connection, path(), id).unwrap(), None);
+        rename(&mut connection, path(), id, &DisplayName::new("")).unwrap();
+        assert_eq!(name_from_sent(&mut connection, path(), id).unwrap(), None);
+        assert_eq!(
+            list(&connection, path()).unwrap()[0].display_name.as_str(),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_name_is_taken_from_nothing_else() {
+        let address = {
+            let (connection, _) = with_mails("sent_items", &[]);
+            own(&connection)
+        };
+        // Anybody can write from this address, and what they wrote lies in the inbox.
+        let (mut connection, id) = with_mails("inbox", &[(address.as_str(), "Somebody Else")]);
+        assert_eq!(name_from_sent(&mut connection, path(), id).unwrap(), None);
+        let (mut connection, id) = with_mails("sent_items", &[]);
+        assert_eq!(name_from_sent(&mut connection, path(), id).unwrap(), None);
+        assert_eq!(
+            name_from_sent(&mut connection, path(), AccountId::random()).unwrap(),
+            None
+        );
+        let (mut connection, id) = with_mails("sent_items", &[(address.as_str(), "Somebody Else")]);
+        rename(&mut connection, path(), id, &DisplayName::new("Alex")).unwrap();
+        assert_eq!(name_from_sent(&mut connection, path(), id).unwrap(), None);
     }
 
     #[test]

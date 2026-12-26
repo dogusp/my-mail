@@ -77,6 +77,8 @@ Header2Colours). The accent-derived rows are computed by the rule in §2.3.
 | `paperText` | `#232831` | `#232831` | the text on `paper` that has no colour of its own, in both themes. The paper, its text and its links stayed as they were on 2026-12-23 |
 | `paperLink` | `#005db9` | `#005db9` | the same for links |
 | `paperSelection` | `#d1e3f2` | `#d1e3f2` | the bands of the words that were searched for (§3.16) on `paper`: the light theme's `selection`, following the accent, in both themes |
+| `paperDark` | `#121212` | `#121212` | the same sheet when the message on it is darkened (§3.1): what the engine makes of white. Only the dark theme has it |
+| `paperDarkSelection` | `rgba(71,176,255,0.35)` | `rgba(0,98,184,0.35)` | the bands of the words that were searched for on `paperDark`: `accent` at 35 %. The engine lightens a dark band; a thin one stays dark enough for `textSoft` (6:1) |
 | `hover` | `rgba(224,224,224,0.07)` | `rgba(36,36,36,0.06)` | overlay under the pointer: `text` at 7 % (dark) and 6 % (light) |
 | `press` | `rgba(224,224,224,0.11)` | `rgba(36,36,36,0.10)` | overlay while pressed or while the control's menu is open |
 | `titleButton` | `rgba(224,224,224,0.09)` | `rgba(36,36,36,0.09)` | the circle of a window button at rest (§3.1), and the circle round a chip's × |
@@ -1252,8 +1254,12 @@ whole and wrapped, never cut. Screen readers say it with the name. The files of 
 indented behind a 2 px `borderStrong` bar in `muted`. HTML is sanitised in Rust, rendered with
 scripts off, as wide as the pane minus padding. **HTML colours:** a message that sets no colours
 takes our theme's text and background. A message that sets its own colours or backgrounds is shown
-as the sender made it, on a white "paper" area (radius 8, padding 20 24, at most 600 wide) in both
-themes, rather than being inverted (drawn and approved on 2026-12-22). So is every
+as the sender made it, on a white "paper" area (radius 8, padding 20 24, at most 600 wide) (drawn and approved on 2026-12-22). In the
+**dark theme** it is darkened, and its paper with it (`paperDark`; approved by the owner without a drawing, 2026-12-26): the web engine turns light
+grounds dark and dark words light, keeps the hues, and leaves pictures as they are. A sign that is black on nothing can be lost that way, so the
+sender's row has a 32 px button (`appearance`, before the arrow of the details): "Show original colours", and then "Show in dark colours". It counts for
+this message while my-mail runs; Settings → Appearance has "Darken messages" for all (§3.18). The dark paper is not the pane's ground, so a message
+cannot pass for a part of my-mail on it either. Contrast themes darken nothing. So is every
 message that is more than text, lists, links, quotes and plain tables: with a border, a line or a picture it could pass
 for a part of my-mail on our own ground (approved on 2026-12-23 for boxes; the short list of what stays is in
 ARCHITECTURE §7.2). On the theme's ground a quote has our own 2 px `borderStrong` bar, as in plain text. Links are `link` and always underlined in bodies. Pointing at one shows its real address
@@ -2034,6 +2040,7 @@ When less than 220 is left for the words, the control goes below them. A group s
 - **Accent colour**: System (a wheel of four colours) and the eight of §2.3 as circles in their base colour, in the order Blue, Purple,
   Pink, Red, Orange, Yellow, Green, Graphite; the name of the chosen one beside "Accent colour". Whoever had one of the five that are gone finds the
   nearest chosen (§2.3).
+- **Darken messages** (a switch, on): "In the dark theme. Each message has a button for the colours it was sent in." (Approved without a drawing, 2026-12-26.)
 - **Density**, **Text size** (− 100 % +, 90 to 150), **Motion** (System, Reduced, Full), **Use the desktop's title bar** (Linux only; what
   stays in our header: §3.1).
 
@@ -3052,7 +3059,7 @@ Being offline and an account that is already here are §3.3's states.
 
 **Account settings…** in the menu of a row or of an account opens a page inside Settings → Accounts: the way back "Accounts" above the title, the
 account's name (20/600), a line 13 `muted` ("club@example.org · Mail server · mail.example.org"), then rows as in §3.18:
-- *any account*: "Your name" ("What others see as the sender."), and **"What works with this account"** (14/600), two columns of lines with a check or
+- *any account*: "Your name" ("What others see as the sender."; my-mail fills it in once from the mail the user has sent, when the server doesn't say it), and **"What works with this account"** (14/600), two columns of lines with a check or
   a dash ("Mail, folders and flags", "Search on the server", "New mail at once" · "Focused and Other", "Automatic replies", "Calendar and contacts")
   and "What isn't there is what the server doesn't offer. my-mail leaves those parts out for this account." Where the account has contacts, a switch
   "Contacts", under it "Show this account's contacts in my-mail. When this is off, they stay on the server." (written with the owner's agreement,
@@ -4600,7 +4607,7 @@ They act while the calendar is shown and no field has the focus. Outlook's keys 
 
 | Keys | Action | Source / note |
 | --- | --- | --- |
-| `Ctrl+N` | New event at the chosen time | Outlook: what is on screen |
+| `Ctrl+N` | New event at the chosen time; on a weekend, when the work week that is over is shown and nobody chose a day in it, at the next full hour | Outlook: what is on screen |
 | `Ctrl+Shift+Q` | New meeting: the form, starting in People | Outlook |
 | `Ctrl+Alt+1` … `5` | Day, Work week, Week, Month, Agenda | Outlook (5 is its Schedule view) |
 | `Ctrl+Left` / `Ctrl+Right` | The day, week or month before / after | Outlook moves a day; new Outlook's `Ctrl+Alt+arrows` switches workspaces on GNOME |
@@ -4893,7 +4900,7 @@ Settings, automatic replies and what is around them (M7):
 
 | Where | Strings |
 | --- | --- |
-| Appearance (§3.18) | "Theme", "System", "Light", "Dark", "Your desktop is dark now, and my-mail follows it.", "Accent colour", "From your desktop", "Density", "How close the rows of the lists are.", "Text size", "For the whole window. Ctrl + and − change only the message.", "Motion", "Reduced", "Full", "System follows your desktop's setting.", "Use the desktop's title bar", "The window buttons move there; the header keeps the rest.", the accents "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite" |
+| Appearance (§3.18) | "Theme", "System", "Light", "Dark", "Your desktop is dark now, and my-mail follows it.", "Accent colour", "From your desktop", "Darken messages", "In the dark theme. Each message has a button for the colours it was sent in.", "Density", "How close the rows of the lists are.", "Text size", "For the whole window. Ctrl + and − change only the message.", "Motion", "Reduced", "Full", "System follows your desktop's setting.", "Use the desktop's title bar", "The window buttons move there; the header keeps the rest.", the accents "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite" |
 | Mail (§3.19) | "Reading", "Show as conversations", "Messages and their answers are one row in the list.", "Show previews", "Mark as read", "When I open it", "After 3 seconds", "Only when I mark it", "After archiving, deleting or moving", "Open the next message", "Open the previous message", "Open nothing", "Pictures from the internet", "Allowed senders", "Mail on this computer", "Keep text and files for", "Newer mail opens without a connection.", "Mail that came after you freed up space opens without a connection.", "Space used", "Free up space", "Links to mail addresses", "Open them in my-mail" |
 | Keyboard, About (§3.20, §3.21) | "Every command is in the command palette, with or without a key.", "Copy details", "Nothing is tracked.", "Free and open source, for good", "Read the licence", "Source code", "Report a problem", "Made with", "Show their licences", "Released on 20 January 2027", "my-mail never looks for a newer version by itself.", "Check for a new version" (all states: §3.47) |
 | Automatic replies (§3.22) | "Off", "On", "Between two dates", "What it says", "Your organisation", "Everyone else", "Who gets it", "Anyone", "My contacts", "Nobody", "Copy the other text", "Turn on", "Save changes", "Discard changes", "Each person gets it once, however often they write.", "People still get the text from before.", "Your text is kept.", "The end is before the start." |
@@ -5010,7 +5017,7 @@ on, on 2026-12-22 and 2026-12-23. The decisions about the whole product have a t
 | Replies open in the reading pane, new mail and forwards in their own window (the owner, 2026-12-22) | An answer is written beside what it answers; the same editor in both, and one press moves it to a window. |
 | Closing the writing window keeps the draft without asking, and `Esc` never closes it | Nothing is lost, and no accidental closes. |
 | Show the sender's address next to the name in the reading header (drawn and approved 2026-12-15) | Display names are trivially spoofed, and mail is untrusted. |
-| HTML messages with their own colours are shown on white paper; others take the theme | Avoids broken inverted newsletters in dark mode, while plain messages still match the theme. |
+| HTML messages with their own colours are shown on paper of their own, darkened in the dark theme, with a button for the original colours; others take the theme | White sheets dazzle in a dark window (the owner, 2026-12-26). The engine's own darkening keeps hues and pictures; where it fails, the original is one press away. Before that they were white in both themes. |
 | Attachments open only on click, and program files are never opened, only saved | The untrusted-content rule made visible. |
 | Static placeholders instead of shimmer, and no sync spinner | Calm, and nothing loops. |
 | The next-meeting card covers all accounts and shrinks to "Nothing else today" | It is always useful, and never empty chrome. |

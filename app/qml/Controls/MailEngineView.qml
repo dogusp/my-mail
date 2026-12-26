@@ -11,6 +11,8 @@ WebEngineView {
     required property MailBody body
     // What the page is enlarged by.
     required property real wantedZoom
+    // The page is drawn in dark colours in place of its own; its pictures stay.
+    required property bool darkened
 
     signal pageLoaded()
     // The answer to `body.look`.
@@ -59,7 +61,11 @@ WebEngineView {
                                          : WebEngineSettings.ImageAnimationPolicy.Allow
     url: Qt.url(locked ? body.address : "about:blank")
 
-    Component.onCompleted: locked = body.lock(engine)
+    Component.onCompleted: {
+        locked = body.lock(engine)
+        // Off with the others until then, and that ends a binding.
+        settings.forceDarkMode = Qt.binding(() => engine.darkened)
+    }
 
     // Our own page, once. A click on a link is told, and goes nowhere.
     onNavigationRequested: (request) => {

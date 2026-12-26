@@ -159,6 +159,8 @@ pub(crate) struct Row {
     pub(crate) body_text: Rc<str>,
     pub(crate) page: String,
     pub(crate) paper: bool,
+    /// It is wanted darkened in the dark theme.
+    pub(crate) darkened: bool,
     pub(crate) error_reason: String,
     pub(crate) error_details: String,
     /// Pictures from the internet are never shown in it, and it has some.
@@ -560,6 +562,19 @@ enum Purpose {
 /// A window has this many bits of its own to number what it asks the file chooser.
 const REQUESTS_OF_A_WINDOW: u32 = 16;
 
+/// Whether messages with colours of their own are darkened: the setting, and what the user chose for single ones since.
+#[derive(Default)]
+struct Darkening {
+    usual: bool,
+    chosen: HashMap<MessageId, bool>,
+}
+
+impl Darkening {
+    fn of(&self, message: MessageId) -> bool {
+        self.chosen.get(&message).copied().unwrap_or(self.usual)
+    }
+}
+
 /// The reading pane.
 #[derive(Default)]
 pub(crate) struct ReadingView {
@@ -588,6 +603,7 @@ pub(crate) struct ReadingView {
     offline: HashSet<AccountId>,
     /// What the user folded and unfolded in this showing.
     folded: HashMap<MessageId, bool>,
+    darkening: Darkening,
     folder_text: String,
     downloads: HashMap<FileId, FileState>,
     asked: HashMap<FileId, Asked>,
@@ -846,6 +862,7 @@ impl ReadingView {
                 .as_ref()
                 .map_or_else(String::new, |page| page.name().to_owned()),
             paper: false,
+            darkened: self.darkening.of(summary.id),
             error_reason: error.0,
             error_details: error.1,
             pictures_never: false,
@@ -1658,6 +1675,28 @@ impl ReadingView {
         });
     }
 
+    /// The setting. A new one counts for every message.
+    pub(crate) fn set_dark_messages(&mut self, on: bool) {
+        if self.darkening.usual != on {
+            self.darkening = Darkening {
+                usual: on,
+                chosen: HashMap::new(),
+            };
+        }
+    }
+
+    pub(crate) const fn darkens_messages(&self) -> bool {
+        self.darkening.usual
+    }
+
+    /// Shows this message darkened, or as it was sent, for as long as my-mail runs.
+    pub(crate) fn set_darkened(&mut self, row: usize, on: bool) {
+        if let Some((_, message)) = self.at(row) {
+            let message = message.id();
+            self.darkening.chosen.insert(message, on);
+        }
+    }
+
     pub(crate) fn try_again(&mut self, row: usize) {
         if let Some((pane, message)) = self.at(row) {
             if self.fetching == Some(pane) {
@@ -2070,6 +2109,7 @@ fn more(pane: PaneId, folded: &Folded, calendar: &Calendar) -> Row {
         body_text: "".into(),
         page: String::new(),
         paper: false,
+        darkened: false,
         error_reason: String::new(),
         error_details: String::new(),
         pictures_never: false,

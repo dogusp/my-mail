@@ -16,6 +16,8 @@ Item {
     required property var links
     required property string page
     required property bool paper
+    // A message on paper is dark, and so is its paper.
+    property bool darkened: false
     required property string errorReason
     required property string errorDetails
     required property var reading
@@ -100,6 +102,7 @@ Item {
         ReadingHtml {
             page: body.page
             paper: body.paper
+            darkened: body.darkened
             ground: body.ground
             zoom: body.reading.zoom
             htmlView: body.htmlView

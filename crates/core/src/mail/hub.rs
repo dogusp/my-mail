@@ -677,6 +677,7 @@ impl<M: Mailbox> Hub<M> {
             Notice::Status(status) => {
                 if status.activity == Activity::UpToDate {
                     self.stale.abilities.insert(account);
+                    running.mailbox.up_to_date();
                 }
                 running.status = Some(status);
                 self.stale.statuses.insert(account);

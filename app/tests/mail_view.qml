@@ -173,6 +173,12 @@ Window {
         test.wait(0)
         until("on paper", () => view.shown)
         untilPixel("white paper", 390, 5, "#ffffff")
+        const address = view.engine.url.toString()
+        view.darkened = true
+        untilPixel("dark paper", 390, 5, Theme.paperDark)
+        check("the same page", view.shown && view.engine.url.toString() === address)
+        view.darkened = false
+        untilPixel("white paper again", 390, 5, "#ffffff")
         view.paper = false
         test.wait(0)
         until("off paper", () => view.shown)
@@ -385,6 +391,19 @@ Window {
         return found
     }
 
+    function pixelsNear(colour: color): int {
+        const image = test.grabImage(root.contentItem)
+        let found = 0
+        for (let y = 0; y < 220; ++y) {
+            for (let x = 0; x < 400; ++x) {
+                const one = image.pixel(x, y)
+                if (Math.abs(one.r - colour.r) + Math.abs(one.g - colour.g) + Math.abs(one.b - colour.b) < 0.05)
+                    ++found
+            }
+        }
+        return found
+    }
+
     function showMarks() {
         const words = "budgets|İSTANBUL|ıstanbul|Cafés|cafe|budget|budget"
         view.search = search
@@ -410,7 +429,14 @@ Window {
         until("the bands go", () => pixelsOf(Theme.paperSelection) === 0)
         // The black box holds the white word again, and the paper has the ground of the bands.
         check("the word's own colour is not used", pixelsOf("#ffffff") > white)
+        view.darkened = true
         search.active = true
+        until("marked on dark paper", () => markedWords() === words)
+        const thin = Theme.paperDarkSelection
+        const solid = Qt.rgba(thin.r * thin.a + Theme.paperDark.r * (1 - thin.a), thin.g * thin.a + Theme.paperDark.g * (1 - thin.a),
+                              thin.b * thin.a + Theme.paperDark.b * (1 - thin.a), 1)
+        until("in a band as dark as it is meant", () => pixelsNear(solid) > 2000)
+        view.darkened = false
         view.paper = false
 
         show("clobbered")

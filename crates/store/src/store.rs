@@ -257,6 +257,20 @@ impl Store {
             .await
     }
 
+    /// Gives the account `id` the name its newest sent mail is from, when it has none and the user never gave it one, and returns the account
+    /// then. After a name was found or given this changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The write errors of [`Store::add_account`].
+    pub async fn name_account_from_sent(
+        &self,
+        id: AccountId,
+    ) -> Result<Option<Account>, StoreError> {
+        self.call(move |connection, path| accounts::name_from_sent(connection, path, id))
+            .await
+    }
+
     /// Marks the removal of the account `id` as pending (`true`), or takes the mark away again
     /// (`false`, the user's Undo), and returns the account.
     ///

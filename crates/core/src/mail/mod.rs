@@ -103,6 +103,9 @@ pub(crate) trait Mailbox: AccessTokens + Clone {
     /// Microsoft refuses the account's sign-in; `claims` is what the next one has to ask for.
     fn refused(&self, claims: Option<String>);
 
+    /// The account's mail is stored as it is at the server: what the account still lacks may be in it.
+    fn up_to_date(&self) {}
+
     /// Where the mail is.
     fn at(&self) -> At {
         At::Microsoft

@@ -52,6 +52,7 @@ pub mod qobject {
         #[qproperty(bool, can_text_shrink, READ, NOTIFY)]
         #[qproperty(bool, can_text_grow, READ, NOTIFY)]
         #[qproperty(i32, motion, READ, NOTIFY)]
+        #[qproperty(bool, dark_messages, READ, NOTIFY)]
         #[qproperty(bool, desktop_title_bar, READ, NOTIFY)]
         #[qproperty(bool, can_use_desktop_title_bar, READ, CONSTANT)]
         #[qproperty(bool, conversations, READ, NOTIFY)]
@@ -109,6 +110,10 @@ pub mod qobject {
         #[qinvokable]
         fn step_text_size(self: &Preferences, step: i32);
 
+        /// Whether messages with colours of their own are darkened in the dark theme.
+        #[qinvokable]
+        fn set_dark_messages(self: &Preferences, on: bool);
+
         /// Whether the desktop draws the title bar.
         #[qinvokable]
         fn set_desktop_title_bar(self: &Preferences, on: bool);
@@ -152,6 +157,7 @@ pub struct PreferencesRust {
     can_text_shrink: bool,
     can_text_grow: bool,
     motion: i32,
+    dark_messages: bool,
     desktop_title_bar: bool,
     /// The desktop can draw one: the setting is offered.
     can_use_desktop_title_bar: bool,
@@ -193,6 +199,7 @@ impl Default for PreferencesRust {
             can_text_shrink: face.can_text_shrink.to_qt(),
             can_text_grow: face.can_text_grow.to_qt(),
             motion: face.motion.to_qt(),
+            dark_messages: face.dark_messages.to_qt(),
             desktop_title_bar: face.desktop_title_bar.to_qt(),
             can_use_desktop_title_bar: desktop_draws_title_bars(),
             conversations: face.conversations.to_qt(),
@@ -278,6 +285,7 @@ impl qobject::Preferences {
             can_text_shrink => can_text_shrink_changed,
             can_text_grow => can_text_grow_changed,
             motion => motion_changed,
+            dark_messages => dark_messages_changed,
             desktop_title_bar => desktop_title_bar_changed,
             conversations => conversations_changed,
             previews => previews_changed,
@@ -335,6 +343,10 @@ impl qobject::Preferences {
 
     fn step_text_size(&self, step: i32) {
         change(choices::text_size(&hub::settings(), step));
+    }
+
+    fn set_dark_messages(&self, on: bool) {
+        hub::change_setting(SettingChange::DarkMessages(on));
     }
 
     fn set_desktop_title_bar(&self, on: bool) {

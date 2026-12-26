@@ -93,6 +93,8 @@ pub(crate) enum Told {
     FurtherRefused(AccountId),
     /// The same for old mail alone ([`TokenService::imap_token`]).
     OldMailRefused(AccountId),
+    /// The account's mail is stored as it is at the server.
+    UpToDate(AccountId),
     /// How the keyring was when a refresh token was read.
     Keyring(Seen),
 }
@@ -676,6 +678,11 @@ impl<V: Vault> TokenService<V> {
         self.mark_needs_sign_in();
     }
 
+    /// The account's mail is stored as it is at the server: its manager looks there for what it lacks.
+    pub(crate) fn mail_is_up_to_date(&self) {
+        self.tell(Told::UpToDate(self.inner.account));
+    }
+
     /// What the account's next sign-in has to ask for, after a claims challenge.
     pub(crate) fn claims(&self) -> Option<String> {
         self.lock_claims().clone()
@@ -1055,6 +1062,10 @@ impl<V: Vault> Mailbox for TokenService<V> {
 
     fn refused(&self, claims: Option<String>) {
         TokenService::refused(self, claims);
+    }
+
+    fn up_to_date(&self) {
+        self.mail_is_up_to_date();
     }
 
     fn at(&self) -> At {

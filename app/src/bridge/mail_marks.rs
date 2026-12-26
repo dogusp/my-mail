@@ -26,12 +26,12 @@ pub(crate) fn read_script() -> String {
 
 /// The script that marks `marks` in the text read last (`start+length` pairs as
 /// [`utf16_marks`](my_mail_core::utf16_marks) writes them), in place of what was marked before; none
-/// takes the marks away. The words get a band in `band` and are written in `text`, which reads on
-/// it, whatever colour the message gave them.
-pub(crate) fn show_script(marks: &str, band: Colour, text: Colour) -> String {
+/// takes the marks away. The words get a band in `band`, as opaque as `alpha` says, and are written in `text`,
+/// which reads on it, whatever colour the message gave them.
+pub(crate) fn show_script(marks: &str, band: Colour, alpha: u8, text: Colour) -> String {
     let places: Vec<String> = marks.split(' ').filter_map(place).collect();
     format!(
-        "{SHOW}([{}], \"@media screen{{::highlight(my-mail-search){{background-color:{band};\
+        "{SHOW}([{}], \"@media screen{{::highlight(my-mail-search){{background-color:{band}{alpha:02x};\
          color:{text};-webkit-text-fill-color:{text};text-shadow:none}}}}\")",
         places.join(",")
     )
@@ -70,12 +70,12 @@ mod tests {
     #[test]
     fn only_numbers_get_into_a_script() {
         let end = |marks: &str| {
-            let script = show_script(marks, BAND, TEXT);
+            let script = show_script(marks, BAND, 0x59, TEXT);
             let (_, end) = script.rsplit_once("})\n").unwrap();
             end.to_owned()
         };
         assert!(end("4+6 20+6").starts_with("([[4,6],[20,6]], \"@media screen{::highlight("));
-        assert!(end("4+6").contains("background-color:#bfd2e6;color:#000000;"));
+        assert!(end("4+6").contains("background-color:#bfd2e659;color:#000000;"));
         for nothing in [
             "",
             " ",

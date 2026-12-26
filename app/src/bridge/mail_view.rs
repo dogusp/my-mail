@@ -293,7 +293,12 @@ impl qobject::MailBody {
     }
 
     fn show_marks_script(&self, marks: &QString, band: &QColor, text: &QColor) -> QString {
-        let script = mail_marks::show_script(&marks.to_string(), colour(band), colour(text));
+        let script = mail_marks::show_script(
+            &marks.to_string(),
+            colour(band),
+            channel(band.alpha()),
+            colour(text),
+        );
         QString::from(&script)
     }
 
@@ -361,8 +366,11 @@ impl qobject::MailBody {
 }
 
 /// `colour` without its opacity: a page has a solid background.
+fn channel(value: i32) -> u8 {
+    u8::try_from(value).unwrap_or_default()
+}
+
 fn colour(colour: &QColor) -> Colour {
-    let channel = |value: i32| u8::try_from(value).unwrap_or_default();
     Colour {
         red: channel(colour.red()),
         green: channel(colour.green()),

@@ -872,6 +872,7 @@ pub(super) enum Call {
     SentCopies,
     ChooseSentCopy,
     Rename,
+    NameFromSent,
     NoteGuessed,
 }
 
@@ -1089,6 +1090,11 @@ impl Records for FaultyRecords {
     async fn rename(&self, id: AccountId, name: DisplayName) -> Result<Account, StoreError> {
         self.check(Call::Rename)?;
         self.store.rename_account(id, name).await
+    }
+
+    async fn name_from_sent(&self, id: AccountId) -> Result<Option<Account>, StoreError> {
+        self.check(Call::NameFromSent)?;
+        self.store.name_account_from_sent(id).await
     }
 
     async fn folders_are_guessed(&self, id: AccountId) -> Result<bool, StoreError> {

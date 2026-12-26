@@ -6,7 +6,8 @@ import MyMail
 // beside it, and "to you · Today 08:05" below. The address is never cut: too long for the line, it
 // goes under the name and wraps, because a name alone can say anything. Pressing it opens and
 // closes the details. `card` is the smaller form inside a conversation. With `opensPerson` a press asks for the
-// small card (§3.38), and the details have an arrow of their own at the end of the row.
+// small card (§3.38), and the details have an arrow of their own at the end of the row. A message that `canDarken`
+// has a button before that, which changes between dark and the colours it was sent in.
 T.Button {
     id: sender
 
@@ -18,10 +19,13 @@ T.Button {
     required property bool detailsOpen
     property bool card: false
     property bool opensPerson: false
+    property bool canDarken: false
+    property bool darkened: false
     // Under which the small card stands.
     readonly property alias place: words
 
     signal detailsRequested()
+    signal darkenedRequested(bool on)
 
     readonly property string bracketed: address.length > 0 ? "<" + address + ">" : ""
 
@@ -50,7 +54,7 @@ T.Button {
             anchors.left: avatar.right
             anchors.leftMargin: sender.card ? Theme.space10 : Theme.space12
             anchors.right: parent.right
-            anchors.rightMargin: arrow.visible ? arrow.width + Theme.space8 : 0
+            anchors.rightMargin: ends.width > 0 ? ends.width + Theme.space8 : 0
             anchors.verticalCenter: parent.verticalCenter
             implicitHeight: summaryText.y + summaryText.height
             height: implicitHeight
@@ -96,19 +100,31 @@ T.Button {
         }
     }
 
-    IconButton {
-        id: arrow
+    Row {
+        id: ends
 
-        objectName: "senderDetailsArrow"
-        visible: sender.opensPerson
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        iconName: sender.detailsOpen ? "chevron-down" : "chevron-right"
-        iconSize: Theme.iconSm
-        text: sender.detailsOpen ? "Hide details" : "Show details"
-        onClicked: sender.detailsRequested()
-        Accessible.expandable: true
-        Accessible.expanded: sender.detailsOpen
+        spacing: Theme.space4
+
+        IconButton {
+            objectName: "senderDarken"
+            visible: sender.canDarken
+            iconName: "appearance"
+            text: sender.darkened ? "Show original colours" : "Show in dark colours"
+            onClicked: sender.darkenedRequested(!sender.darkened)
+        }
+
+        IconButton {
+            objectName: "senderDetailsArrow"
+            visible: sender.opensPerson
+            iconName: sender.detailsOpen ? "chevron-down" : "chevron-right"
+            iconSize: Theme.iconSm
+            text: sender.detailsOpen ? "Hide details" : "Show details"
+            onClicked: sender.detailsRequested()
+            Accessible.expandable: true
+            Accessible.expanded: sender.detailsOpen
+        }
     }
 
     background: Item {

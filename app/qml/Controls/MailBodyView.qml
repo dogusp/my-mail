@@ -2,7 +2,8 @@ import QtQuick
 import MyMail
 
 // A message's HTML, locked down (ARCHITECTURE §7.2): the sanitised page the core calls `page`, in
-// the theme's colours, or in the light ones when it stands on white `paper`. It is as high as the
+// the theme's colours, or in the light ones when it stands on white `paper`; `darkened`, the engine turns
+// those dark while it draws, and the page stays as it is. It is as high as the
 // message, so what it is in scrolls; a message higher than `maximumHeight` scrolls in here, since
 // every pixel of height costs memory on the way to the screen. Keys and turns of the wheel the page
 // has no use for go on to the items around it.
@@ -14,6 +15,7 @@ FocusScope {
 
     property string page
     property bool paper: false
+    property bool darkened: false
     // On top of the text size of the whole application.
     property real zoom: 1
     // What it stands on; `paper` has its own.
@@ -131,7 +133,10 @@ FocusScope {
     readonly property int findBackwards: 1
 
     readonly property var engine: loader.item
-    readonly property color background: paper ? Theme.paper : ground
+    readonly property bool dark: paper && darkened
+    readonly property color pageGround: paper ? Theme.paper : ground
+    // As it is on screen.
+    readonly property color background: dark ? Theme.paperDark : pageGround
     // Room for the notice and for a first look at a page in a window that is not up yet.
     readonly property real minimumRoom: Theme.space28 * 10
     readonly property bool scrolls: contentHeight > maximumHeight
@@ -175,7 +180,7 @@ FocusScope {
                   : Math.min(contentHeight, maximumHeight)
 
     // Everything the page depends on: any change of it loads it again, once.
-    readonly property var inputs: [page, paper, background, Theme.textSoft, Theme.link, Theme.dark]
+    readonly property var inputs: [page, paper, pageGround, Theme.textSoft, Theme.link, Theme.dark]
 
     // Another page begins at its top.
     onPageChanged: if (shown) place = Qt.point(0, 0)
@@ -190,7 +195,7 @@ FocusScope {
 
     readonly property int marking: search ? search.marking : -1
     readonly property bool searching: search ? search.active : false
-    readonly property color band: paper ? Theme.paperSelection : Theme.selection
+    readonly property color band: dark ? Theme.paperDarkSelection : paper ? Theme.paperSelection : Theme.selection
     property bool marked: false
     // What is asked of a page that is gone, or of a search that is over, is not answered any more.
     property int markRound: 0
@@ -219,7 +224,7 @@ FocusScope {
         if (marks.length === 0 && !marked)
             return
         marked = marks.length > 0
-        engine.runBeside(mail.showMarksScript(marks, band, paper ? Theme.paperText : Theme.textSoft),
+        engine.runBeside(mail.showMarksScript(marks, band, paper && !dark ? Theme.paperText : Theme.textSoft),
                          () => {})
     }
 
@@ -229,7 +234,7 @@ FocusScope {
 
     function load() {
         loading.stop()
-        mail.show(page, background, paper ? Theme.paperText : Theme.textSoft,
+        mail.show(page, pageGround, paper ? Theme.paperText : Theme.textSoft,
                   paper ? Theme.paperLink : Theme.link, Theme.borderStrong, !paper && Theme.dark)
     }
 
@@ -242,6 +247,7 @@ FocusScope {
                 profile: profile,
                 body: mail,
                 wantedZoom: Qt.binding(() => view.pageZoom),
+                darkened: Qt.binding(() => view.dark),
                 backgroundColor: Qt.binding(() => view.background)
             })
     }

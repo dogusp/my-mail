@@ -770,6 +770,33 @@ fn text_has_its_quotes_and_links() {
 }
 
 #[test]
+fn a_message_is_darkened_as_the_setting_says_or_as_the_user_wants_this_one() {
+    let mut run = Run::reading(read(1));
+    run.body(
+        1,
+        html("<p style=\"color: #c33\">Sale</p>", RemotePictures::Allowed),
+    );
+    assert!(run.held[0].paper && !run.held[0].darkened);
+    run.view.set_dark_messages(true);
+    run.settle();
+    assert!(run.held[0].darkened);
+    let page = run.held[0].page.clone();
+    run.view.set_darkened(0, false);
+    // There is no such row.
+    run.view.set_darkened(7, false);
+    // The setting is told again, and is no other.
+    run.view.set_dark_messages(true);
+    run.settle();
+    assert!(!run.held[0].darkened);
+    assert_eq!(run.held[0].page, page, "it is the same page");
+    // A new setting counts for all.
+    run.view.set_dark_messages(false);
+    run.view.set_dark_messages(true);
+    run.settle();
+    assert!(run.held[0].darkened);
+}
+
+#[test]
 fn blocked_pictures_are_let_in_once_or_for_good() {
     let mut message = read(1);
     let mut run = Run::reading(message.clone());

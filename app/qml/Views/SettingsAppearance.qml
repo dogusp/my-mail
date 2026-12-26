@@ -75,6 +75,20 @@ SettingsPage {
 
         SettingRow {
             width: parent.width
+            settingId: "dark-messages"
+            name: "Darken messages"
+            note: "In the dark theme. Each message has a button for the colours it was sent in."
+
+            Switch {
+                objectName: "darkMessages"
+                text: "Darken messages"
+                on: page.preferences.darkMessages
+                onToggleRequested: (on) => page.preferences.setDarkMessages(on)
+            }
+        }
+
+        SettingRow {
+            width: parent.width
             settingId: "density"
             name: "Density"
             note: "How close the rows of the lists are."

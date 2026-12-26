@@ -165,6 +165,11 @@ pub(crate) trait Records: Clone + Send + Sync + 'static {
         id: AccountId,
         name: DisplayName,
     ) -> impl Future<Output = Result<Account, StoreError>> + Send;
+    /// Gives an account without a name the one its sent mail is from, once.
+    fn name_from_sent(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<Option<Account>, StoreError>> + Send;
     /// Whether nobody has looked yet at my-mail's guesses which folder is which.
     fn folders_are_guessed(
         &self,
@@ -353,6 +358,13 @@ impl Records for Store {
         name: DisplayName,
     ) -> impl Future<Output = Result<Account, StoreError>> + Send {
         Store::rename_account(self, id, name)
+    }
+
+    fn name_from_sent(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = Result<Option<Account>, StoreError>> + Send {
+        Store::name_account_from_sent(self, id)
     }
 
     fn folders_are_guessed(

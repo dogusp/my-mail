@@ -863,6 +863,7 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
                     Told::Unsettled(id) => self.settle_change(id),
                     Told::FurtherRefused(id) => self.further_refused(id).await,
                     Told::OldMailRefused(id) => self.old_mail_refused(id).await,
+                    Told::UpToDate(id) => self.name_from_sent(id).await,
                     Told::Keyring(seen) => self.keyring_seen(seen).await,
                 },
                 Ok(()) = self.network.changed() => {
@@ -1962,12 +1963,30 @@ impl<R: Records, V: Vault, B: Browser> Manager<R, V, B> {
             return Ok(());
         }
         let renamed = self.records.rename(id, name.clone()).await?;
-        if let Some(account) = self.accounts.iter_mut().find(|one| one.id == id) {
+        self.renamed(renamed);
+        Ok(())
+    }
+
+    fn renamed(&mut self, renamed: Account) {
+        if let Some(account) = self.accounts.iter_mut().find(|one| one.id == renamed.id) {
             account.display_name = renamed.display_name;
         }
         self.publish();
         self.shared.accounts_renamed();
-        Ok(())
+    }
+
+    /// A mail server says no name with a sign-in, and a mail would go out with the address alone. The user's own mail says it.
+    async fn name_from_sent(&mut self, id: AccountId) {
+        let is_nameless = |account: &Account| account.display_name.as_str().is_empty();
+        if !self.find(id).is_some_and(is_nameless) {
+            return;
+        }
+        match self.records.name_from_sent(id).await {
+            Ok(Some(named)) => self.renamed(named),
+            Ok(None) => {}
+            // The next time the mail is up to date it is looked for again.
+            Err(error) => tracing::warn!(%error, "no name could be looked for"),
+        }
     }
 
     async fn describe_removal(&mut self, id: AccountId) {

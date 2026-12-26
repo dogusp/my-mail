@@ -632,7 +632,7 @@ const CONTACTS: usize = 30;
 /// The version before the drafts of events that were sent: a column, an index and two triggers.
 const SENT_DRAFTS: usize = 35;
 /// The versions before the migrations of one statement.
-const OF_ONE: [usize; 8] = [23, 37, 44, 46, 47, 51, 52, 53];
+const OF_ONE: [usize; 9] = [23, 37, 44, 46, 47, 51, 52, 53, 56];
 
 /// Of the migration that brings `before` to the next version.
 fn cut_off_after_every_statement(before: usize) {

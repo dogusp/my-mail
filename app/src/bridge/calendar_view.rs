@@ -373,6 +373,8 @@ impl CalendarLogic {
             return;
         };
         let before = view.chosen.replace(cursor);
+        self.editing
+            .went_to(view.days.get(cursor.day).map(|day| day.day));
         self.current = rows::choose(&mut self.pieces, view.chosen, &view.rows);
         // While the pointer pulls, the time is under it.
         if self.pull.is_some() {

@@ -275,6 +275,8 @@ pub struct Settings {
     pub theme: ThemePreference,
     /// The accent colour.
     pub accent: AccentPreference,
+    /// Whether messages with colours of their own are darkened in the dark theme.
+    pub dark_messages: bool,
     /// The size of text in the whole window, in percent: one of [`TEXT_SIZES`].
     pub text_size: u32,
     /// How much moves.
@@ -324,6 +326,7 @@ impl Default for Settings {
             icon_number: true,
             theme: ThemePreference::default(),
             accent: AccentPreference::default(),
+            dark_messages: true,
             text_size: 100,
             motion: MotionPreference::default(),
             desktop_title_bar: false,
@@ -375,6 +378,8 @@ pub enum SettingChange {
     Theme(ThemePreference),
     /// [`Settings::accent`].
     Accent(AccentPreference),
+    /// [`Settings::dark_messages`].
+    DarkMessages(bool),
     /// [`Settings::text_size`].
     TextSize(u32),
     /// [`Settings::motion`].
@@ -421,6 +426,7 @@ const REMINDERS: &str = "reminders";
 const ICON_NUMBER: &str = "icon_number";
 const THEME: &str = "theme";
 const ACCENT: &str = "accent";
+const DARK_MESSAGES: &str = "dark_messages";
 const TEXT_SIZE: &str = "text_size";
 const MOTION: &str = "motion";
 const DESKTOP_TITLE_BAR: &str = "desktop_title_bar";
@@ -493,6 +499,7 @@ impl Settings {
             motion: word(MOTION)
                 .and_then(MotionPreference::from_word)
                 .unwrap_or(default.motion),
+            dark_messages: switch(DARK_MESSAGES, default.dark_messages),
             desktop_title_bar: switch(DESKTOP_TITLE_BAR, default.desktop_title_bar),
             mark_read: word(MARK_READ)
                 .and_then(MarkRead::from_word)
@@ -581,6 +588,7 @@ impl Settings {
             (ICON_NUMBER, self.icon_number.into()),
             (THEME, self.theme.as_str().into()),
             (ACCENT, self.accent.as_str().into()),
+            (DARK_MESSAGES, self.dark_messages.into()),
             (TEXT_SIZE, self.text_size.into()),
             (MOTION, self.motion.as_str().into()),
             (DESKTOP_TITLE_BAR, self.desktop_title_bar.into()),
@@ -621,6 +629,7 @@ impl Settings {
             SettingChange::IconNumber(shown) => self.icon_number = shown,
             SettingChange::Theme(theme) => self.theme = theme,
             SettingChange::Accent(accent) => self.accent = accent,
+            SettingChange::DarkMessages(on) => self.dark_messages = on,
             SettingChange::TextSize(percent) if is_text_size(percent) => self.text_size = percent,
             SettingChange::Motion(motion) => self.motion = motion,
             SettingChange::DesktopTitleBar(on) => self.desktop_title_bar = on,
@@ -677,7 +686,7 @@ mod tests {
             "density": "tiny", "previews": false, "conversations": null,
             "notifications": "off", "notification_content": "all of it", "next_meeting": 0, "reminders": "yes",
             "icon_number": "on",
-            "theme": "blue", "accent": "#fff", "text_size": 95, "motion": true,
+            "theme": "blue", "accent": "#fff", "dark_messages": "dark", "text_size": 95, "motion": true,
             "desktop_title_bar": "yes", "mark_read": 3, "after_removing": "", "keep_offline": 12,
             "body_zoom": 49, "undo_send_seconds": 7, "message_window": { "width": 0, "height": 700 },
             "spelling": "yes", "spelling_languages": ["../etc", 3], "contact_sort": "company", "sign_mail": "always",
@@ -720,6 +729,7 @@ mod tests {
             SettingChange::IconNumber(false),
             SettingChange::Theme(ThemePreference::Dark),
             SettingChange::Accent(AccentPreference::Colour(AccentColour::Graphite)),
+            SettingChange::DarkMessages(false),
             SettingChange::TextSize(130),
             SettingChange::Motion(MotionPreference::Reduced),
             SettingChange::DesktopTitleBar(true),
@@ -760,6 +770,7 @@ mod tests {
             icon_number: false,
             theme: ThemePreference::Dark,
             accent: AccentPreference::Colour(AccentColour::Graphite),
+            dark_messages: false,
             text_size: 130,
             motion: MotionPreference::Reduced,
             desktop_title_bar: true,
@@ -780,6 +791,16 @@ mod tests {
             calendar: CalendarSettings::default().after(CalendarChange::Online(false)),
         };
         assert_eq!(settings, expected);
+    }
+
+    #[test]
+    fn a_change_to_nonsense_changes_nothing() {
+        let settings = Settings::default()
+            .after(SettingChange::FolderPaneWidth(Some(250)))
+            .after(SettingChange::ListPaneWidth(Some(410)))
+            .after(SettingChange::TextSize(130))
+            .after(SettingChange::BodyZoom(125));
+        assert_eq!(settings.folder_pane_width, Some(250));
         for nonsense in [Some(0), Some(10_001)] {
             assert_eq!(
                 settings.after(SettingChange::FolderPaneWidth(nonsense)),
@@ -861,7 +882,7 @@ mod tests {
             .prop_map(SpellingLanguages::new);
         (
             widths,
-            any::<[bool; 13]>(),
+            any::<[bool; 14]>(),
             content,
             BODY_ZOOMS,
             look,
@@ -889,6 +910,7 @@ mod tests {
                     body_zoom: zoom,
                     theme: look.0,
                     accent: look.1,
+                    dark_messages: on[13],
                     text_size: look.2,
                     motion: look.3,
                     desktop_title_bar: on[6],

@@ -753,10 +753,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     crate::calendars::MADE_AT,
     // 56: what the user knows of a move that goes on for a day (`calendars/schema.rs`).
     crate::calendars::LATE_TOLD,
+    // 57: whether the user gave the account its name, or it was found once (`accounts.rs`).
+    crate::accounts::IS_NAMED,
 ];
 
 /// The schema version this build creates and understands.
-pub const SCHEMA_VERSION: u32 = 56;
+pub const SCHEMA_VERSION: u32 = 57;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -1443,6 +1445,7 @@ pub(crate) mod tests {
             "UPDATE item_changes SET taken_back = 1;",
             "UPDATE item_changes SET made_at = 5;",
             "UPDATE item_changes SET late_told = 'said';",
+            "UPDATE accounts SET is_named = 1;",
     ];
 
     /// The same of changes in calendars and contacts.

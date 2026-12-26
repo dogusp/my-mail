@@ -68,6 +68,10 @@ QtObject {
     readonly property color paperLink: "#005db9"
     // The words that were searched for, on it.
     readonly property color paperSelection: Session.paperSelection
+    // The same sheet with the message darkened, in the dark theme: what the engine makes of white. It lightens a dark band, so that is
+    // the accent, thin enough for `textSoft` on it.
+    readonly property color paperDark: "#121212"
+    readonly property color paperDarkSelection: Qt.rgba(accent.r, accent.g, accent.b, 0.35)
 
     // State overlays, drawn over whatever is underneath (§2.12 opacities). A primary button has
     // fills of its own instead (§2.1).

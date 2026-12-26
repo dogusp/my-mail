@@ -1280,7 +1280,9 @@ of calendars and windows (2026-12-24).
   account's kind (work or personal) follows from its `tid` and the schema refuses a row that
   says otherwise. A removal waits in the row (`removal_pending`) until it is final, so a crash in
   the undo window leaves the account hidden and the core finishes the removal at the next start
-  (§5, "Accounts in the core").
+  (§5, "Accounts in the core"). A mail server says no name with a sign-in: an account without one takes, once, the name its newest
+  sent mail from its own address carries (`is_named`, `Store::name_account_from_sent`), each time its mail is up to date until then. Mail
+  in other folders is not asked: anybody can write from this address. What the user typed stays, an empty name too.
 - **One connection on a thread of its own.** The store owns a single SQLite connection on a
   dedicated thread (`my-mail-store`) that takes requests from a bounded channel one at a time and
   answers each through a one-shot channel; the async API only awaits channels. Chosen over
@@ -1979,7 +1981,7 @@ neither depends on the other.
 | `position` and its offsets, `z-index`, `transform` and negative margins are removed; `text-indent` may go 200 px and letter spacing 5 px below zero | A message cannot place one part over another at will (a false button over a real one). Outlook's lists need hanging indents. The interface itself is not in the page, so it cannot be covered. |
 | A box lower than 10 px cuts off what does not fit (`overflow: hidden` is added, `visible` removed); `opacity` below 0.1 becomes `visibility: hidden` and any other is removed; text colours that cover less than a tenth are removed | An unseen link must not lie over what follows it. Not covered: taller boxes with too much in them, zero widths and line heights still let content spill over its neighbours, as in every browser. So the interface must show a link's real target before it opens. |
 | `body` becomes the element `my-mail-body`; in the page every selector of the message ends in `:where(my-mail-body, my-mail-body *)`; ids and classes that start with `my-mail-` are removed | A message cannot style or name anything of ours. `:where` adds nothing to a selector's weight, so the message's rules win over each other and over the page's own (`:where(:any-link)`) as they should. `@scope` was tried first: in `@scope (my-mail-body)` a rule for `body` matches nothing, and in `@scope (body)` the message reaches our `<body>`. `:where` also needs no recent Chromium (88; Qt 6.12 has 140). |
-| Rules for `prefers-color-scheme` are removed | A message with colours of its own is shown on white paper in both themes (DESIGN §3.1). |
+| Rules for `prefers-color-scheme` are removed | A message with colours of its own is always laid out as for a light theme; the dark theme darkens what is drawn (`forceDarkMode`), not the page (DESIGN §3.1). |
 | Allowed pictures load over HTTPS only; `http:` addresses are asked for over HTTPS | Everyone on the way could see what is read and change it. Browsers do the same with pictures in secure pages. A server without HTTPS shows nothing. |
 | Pictures on the user's own machine or network (`localhost`, private addresses, `.local`…) never load | A message must not send requests to the user's router. Behind a proxy of the system the proxy finds the address of a name, so there only the address as it is written can be checked; what is left is that the proxy tries to reach it, over HTTPS and with a certificate for that name. The same goes for the servers a domain names. |
 | Tracking pixels (at most 1 × 1, or hidden) are counted as remote content and never load, even when pictures are allowed. Size and visibility are read from attributes, `style`, rules for one name, class or id, and hidden elements around the picture; backgrounds of 1 × 1 boxes count too | They show nothing; their only use is to report the reader. Not recognised: pixels sized by longer selectors or `@media`, pixels stretched to a visible size, and hidden pictures in a message that has a rule to show something (`display: block`), since they can be its variant for narrow windows. |
@@ -2056,7 +2058,7 @@ left gets nothing. Nothing is cached, so the same Content-ID in the next message
 | `unknownUrlSchemePolicy` lets a user's click through, and the navigation is then refused | With unknown schemes disallowed the engine drops a click on `mailto:` and tells nobody. |
 | The words of a search are marked with the CSS Custom Highlight API by two scripts of ours (`mail_marks_read.js`, `mail_marks_show.js`) in the isolated world | JavaScript stays off for the page, and its policy still forbids scripts; the isolated world is the engine's own way in and sees the page only from outside. A highlight adds no element and no attribute, so no rule of a message can tell (elements around the words would change `:first-child`, `+` and flex rows). Members are taken from where they are defined, since a message's `name="…"` can take their place. Only numbers and colours go into a script. Without a search none runs. The engine's own find marks one text, in its own colours. |
 | Only a plain message stands on the theme's ground, every other one on white paper (`Report::wants_paper`), decided by the sanitiser from the markup alone, so showing pictures never changes it. See "What a plain message is" below | On the theme's ground a message could imitate one of our bars, "Show pictures" for example. |
-| A marked word is written in the page's text colour (`textSoft`, on paper `paperText`), on `selection` or `paperSelection`; not on paper that is printed | White words on a message's dark button would not read on the light band. |
+| A marked word is written in the page's text colour (`textSoft`, on paper `paperText`), on `selection` or `paperSelection`; on darkened paper in `textSoft` on `paperDarkSelection`, which is translucent because the engine lightens a dark band; not on paper that is printed | White words on a message's dark button would not read on the light band. |
 | At most the first million characters of a message are searched, fewer when Unicode takes them apart (`U+FDFA` is 18 letters; half a million Cyrillic ones), and 10,000 places marked (`SearchMarks`) | They are read and searched on Qt's thread: a million `U+FDFA` held it for 1.6 s. |
 | A pointer that comes into the view is told to the engine as a move as well (`Climber`) | The engine only listens to moves: straight from the scroll bar onto a link, it saw nothing until the next one. |
 | Esc never reaches the engine, and keys it has no use for go to the items around the view | The engine keeps Esc even when it does nothing with it, and hands other keys only to its direct parent. |
@@ -2994,6 +2996,7 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `quotes`, `links` | list models | The quoted parts and the links of `bodyText`. |
 | `page` | `QString` | The handle of the sanitised page, for `html`: only the page's view can turn it into content (§7.2). |
 | `paper` | `bool` | The page has colours of its own and stands on white paper; otherwise it takes the theme's. |
+| `darkened` | `bool` | Whether such a page is wanted dark: the setting, or what the user chose for this message (`setDarkened(row, on)`). Only the dark theme does it. |
 | `errorReason`, `errorDetails` | `QString` | The sentence, and the technical text behind "Details" (empty: no Details). Neither has an address, a subject or a token in it. |
 | `picturesNever` | `bool` | It came encrypted and has remote pictures, which never load: the bar says so, without a button. |
 | `protection` | `QVariantMap` | What of it is signed or encrypted, below. |
@@ -3015,6 +3018,7 @@ body that arrives, an answer or a download changes the row it belongs to.
 | `beginAloud()` | invokable, `QString` | All that is shown as one text, to be read from its start. |
 | `readAt(position)` | invokable, `QPointF` | The screen reader is there: in this row (x, -1 for none), and how far into it (y, 0 to 1). |
 | `setOpen(row, open)` | invokable | Folds or unfolds a message of a conversation. |
+| `setDarkened(row, on)` | invokable | Shows a message with colours of its own darkened, or as it was sent, while my-mail runs; a new value of the setting ends that. |
 | `showMore(row)` | invokable | Unfolds up to 100 of the messages a line stands for. Their rows come in its place. |
 | `turnRound()` | invokable | The oldest at the top, or the newest again, from the top of the pane. It is of this showing: the next conversation begins with its newest. |
 | `tryAgain(row)` | invokable | Asks for the body again. |
@@ -4161,6 +4165,7 @@ with a `SettingChange` of the same name:
 | `text_size` | Percent, 90 to 150 in steps of 10; 100. |
 | `motion` | `MotionPreference::{System, Reduced, Full}` |
 | `desktop_title_bar` | `false` |
+| `dark_messages` | `true`: messages with colours of their own are darkened in the dark theme. |
 | `mark_read` | `MarkRead::{OnOpen, AfterThreeSeconds, Never}` |
 | `after_removing` | `AfterRemoving::{Next, Previous, Nothing}`: after archive, delete and move. |
 | `keep_offline` | `KeepOffline::{ThreeMonths, OneMonth, OneYear, Everything}`, for all accounts. |
@@ -4571,6 +4576,7 @@ untrusted, plain text. Invokables given a row or a place that does not exist do 
 | `textSizeText`, `canTextShrink`, `canTextGrow`, `stepTextSize(step)` | `QString` and `bool` properties, invokable | "100%", in steps of 10 from 90 to 150. |
 | `textSize`, `textSmallest`, `textLargest`, `textStep` | `int` properties | The same as numbers: a screen reader reads the value and its ends. |
 | `motion`, `setMotion(index)` | `int` property, invokable | As the desktop, Reduced, Full. |
+| `darkMessages`, `setDarkMessages(on)` | `bool` property, invokable | Messages with colours of their own are darkened in the dark theme. |
 | `desktopTitleBar`, `canUseDesktopTitleBar`, `setDesktopTitleBar(on)` | `bool` properties, invokable | Offered on X11, and on Wayland where the compositor has `zxdg_decoration_manager_v1` (`app/src/decorations.rs` asks once). `Session.ownTitleBar` is what the windows follow. |
 | `open()`, `close()` | invokables | The Mail page is seen: the space is counted then, and what is free. |
 | `conversations`, `setConversations(on)`, `previews`, `setPreviews(on)` | `bool` properties, invokables | The same settings as in Sort and view. |

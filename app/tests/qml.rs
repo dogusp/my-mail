@@ -3016,7 +3016,7 @@ const THEME_EXTRAS: &[(&str, &str)] = &[
 /// How many values each §2 subsection's tables define. The parser fails on anything it does not
 /// understand; this catches a table it never reached. A table that grows changes its count here.
 const DESIGN_TOKEN_COUNTS: &[(&str, usize)] = &[
-    ("2.1", 72),
+    ("2.1", 76),
     ("2.4", 28),
     ("2.5", 17),
     ("2.6", 10),

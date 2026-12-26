@@ -37,6 +37,12 @@ const PLACES: &[(&str, &str, &str, &[&str])] = &[
     ),
     (
         "Appearance",
+        "dark-messages",
+        "darken messages",
+        &["white", "newsletter", "original colours"],
+    ),
+    (
+        "Appearance",
         "density",
         "density",
         &["compact", "comfortable", "rows"],

@@ -99,6 +99,10 @@ pub mod qobject {
         #[qinvokable]
         fn set_open(self: Pin<&mut Reading>, row: i32, open: bool);
 
+        /// Shows a message with colours of its own darkened, or as it was sent.
+        #[qinvokable]
+        fn set_darkened(self: Pin<&mut Reading>, row: i32, on: bool);
+
         /// Unfolds messages in place of the line that stands for them.
         #[qinvokable]
         fn show_more(self: Pin<&mut Reading>, row: i32);
@@ -320,7 +324,7 @@ pub mod qobject {
 }
 
 /// The roles, from `Qt::UserRole` (256) on, with their QML names.
-const ROLES: [&str; 29] = [
+const ROLES: [&str; 30] = [
     "moreText",
     "heading",
     "open",
@@ -345,6 +349,7 @@ const ROLES: [&str; 29] = [
     "picturesNever",
     "protection",
     "invitationsText",
+    "darkened",
     // The lists, in the order of `Row::parts`.
     "people",
     "invitation",
@@ -721,6 +726,8 @@ impl qobject::Reading {
             (named, acting.data.names())
         });
         self.as_mut().rust_mut().view.set_accounts(accounts);
+        let dark = hub::settings().dark_messages;
+        self.as_mut().rust_mut().view.set_dark_messages(dark);
         self.as_mut().rust_mut().view.set_data(data);
         let next = self.view.rows(&calendar);
         let before: Vec<Rc<Row>> = self.rows.iter().map(|held| Rc::clone(&held.row)).collect();
@@ -995,12 +1002,19 @@ impl qobject::Reading {
         let zoom = zoom();
         if (self.zoom - zoom).abs() > f64::EPSILON {
             self.as_mut().rust_mut().zoom = zoom;
-            self.zoom_changed();
+            self.as_mut().zoom_changed();
+        }
+        if self.view.darkens_messages() != hub::settings().dark_messages {
+            self.show();
         }
     }
 
     fn set_open(self: Pin<&mut Self>, row: i32, open: bool) {
         self.with_row(row, |view, row| view.set_open(row, open));
+    }
+
+    fn set_darkened(self: Pin<&mut Self>, row: i32, on: bool) {
+        self.with_row(row, |view, row| view.set_darkened(row, on));
     }
 
     fn show_more(self: Pin<&mut Self>, row: i32) {
@@ -1241,8 +1255,9 @@ impl qobject::Reading {
             21 => QVariant::from(&row.pictures_never),
             22 => protection(&row.protection),
             23 => text(&row.invitations_text),
+            24 => QVariant::from(&row.darkened),
             part => {
-                usize::try_from(part - 24).map_or_else(|_| QVariant::default(), |at| held.part(at))
+                usize::try_from(part - 25).map_or_else(|_| QVariant::default(), |at| held.part(at))
             }
         }
     }

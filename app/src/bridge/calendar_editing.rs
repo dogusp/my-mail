@@ -93,9 +93,15 @@ pub(super) struct Editing {
     calendars: Vec<ListedCalendar>,
     /// The event its menu was opened for; `None` for free time.
     menu_of: Option<Key>,
+    /// The day the user was on last by a key or a click.
+    went_to: Option<Day>,
 }
 
 impl Editing {
+    pub(super) fn went_to(&mut self, day: Option<Day>) {
+        self.went_to = day;
+    }
+
     pub(super) fn set_calendars(&mut self, listed: &[ListedCalendar]) {
         listed.clone_into(&mut self.calendars);
     }
@@ -910,11 +916,19 @@ impl CalendarLogic {
         }
     }
 
-    /// The time that is chosen, or the next full hour.
+    /// The time that is chosen, or the next full hour. At the weekend a work week ends before today, and the keys begin on its last day:
+    /// where nobody went, nothing begins.
     fn time_of_new(&self, calendar: &Calendar, wall: &Wall) -> OccurrenceTime {
         let chosen = self.shown.as_ref().and_then(|view| {
             let cursor = view.chosen?;
             let day = view.days.get(cursor.day)?.day;
+            let today = wall.at(calendar.now()).day;
+            let is_over = view.view == View::WorkWeek
+                && view.days.iter().all(|one| one.day < today)
+                && today.epoch_days() - day.epoch_days() <= i32::from(today.weekday());
+            if is_over && self.editing.went_to != Some(day) {
+                return None;
+            }
             Some(match cursor.on {
                 On::Free { from, until } => {
                     OccurrenceTime::Timed(moment(day, from, wall), moment(day, until, wall))
@@ -935,7 +949,7 @@ impl CalendarLogic {
     pub(crate) fn type_title(&mut self, text: &str, calendar: &Calendar, wall: &Wall) -> bool {
         let mut letters = text.chars();
         let begins = letters.next().is_some_and(char::is_alphanumeric) && letters.next().is_none();
-        let is_grid = self.view != my_mail_core::calendar::View::Agenda && self.shown.is_some();
+        let is_grid = self.view != View::Agenda && self.shown.is_some();
         if !begins || !is_grid || self.is_held() {
             return false;
         }

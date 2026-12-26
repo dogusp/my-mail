@@ -38,6 +38,7 @@ TestCase {
         Item {
             property string page
             property bool paper
+            property bool darkened
             property var search
             property real zoom
             property color ground
@@ -1244,6 +1245,40 @@ TestCase {
         compare(paper.width, 860 - 56)
         compare(view.width, paper.width)
         verify(Qt.colorEqual(paper.color, Theme.none))
+    }
+
+    // In the dark theme it is darkened with its paper, and one press shows the colours it was sent in.
+    function test_a_message_with_its_own_colours_in_the_dark_theme() {
+        const host = make("html")
+        const view = find(host, "htmlStandIn")
+        const paper = find(host, "bodyPaper")
+        const button = find(host, "senderDarken")
+        verify(!button.visible, "the light theme darkens nothing")
+        compare(view.darkened, false)
+        Session.dark = true
+        verify(button.visible)
+        compare(view.darkened, true)
+        verify(Qt.colorEqual(paper.color, Theme.paperDark))
+        compare(button.Accessible.name, "Show original colours")
+        button.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        compare(host.reading.calls, ["setDarkened 0 false"])
+        compare(view.darkened, false)
+        verify(Qt.colorEqual(paper.color, "#ffffff"))
+        compare(button.Accessible.name, "Show in dark colours")
+        mouseClick(button)
+        compare(view.darkened, true)
+        verify(!findChild(host, "senderDetails"), "the press was the button's alone")
+        // One in the theme's colours has nothing to change.
+        host.reading.setProperty(0, "paper", false)
+        verify(!button.visible)
+        compare(view.darkened, false)
+        host.reading.setProperty(0, "paper", true)
+        Session.contrastTheme = true
+        verify(!button.visible)
+        compare(view.darkened, false)
+        Session.contrastTheme = false
+        Session.dark = false
     }
 
     // The engine takes a moment to start: the bars show, and no empty paper.
