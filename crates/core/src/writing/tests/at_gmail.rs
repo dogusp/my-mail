@@ -273,11 +273,20 @@ async fn when_its_task_dies_or_my_mail_ends_it_goes_once() {
 
 // ----- What another device does -----
 
-/// Theirs stays, ours goes in a draft of its own, and the user hears of both.
+/// Theirs stays, ours goes in a draft of its own, and the user hears of both, also when the other draft can't be made at once.
 #[tokio::test]
 async fn a_draft_changed_elsewhere_stays_and_the_mail_goes_in_another() {
-    for at in [Moment::Look, Moment::Make] {
+    for (at, is_cut) in [
+        (Moment::Look, false),
+        (Moment::Make, false),
+        (Moment::Look, true),
+        (Moment::Make, true),
+    ] {
         let mut hand = Hand::unsaved().await;
+        if is_cut {
+            hand.google
+                .fail_after(Moment::Make, Moment::Make, Wrong::NotDone);
+        }
         let word = "theirs-0".to_owned();
         let is_after = at == Moment::Make;
         hand.google.act_around(at, is_after, Act::Text, word);
@@ -287,7 +296,7 @@ async fn a_draft_changed_elsewhere_stays_and_the_mail_goes_in_another() {
             .notice(|notice| matches!(notice, Notice::OtherKept { .. } | Notice::Sent { .. }))
             .await;
         let is_it = matches!(&kept, Notice::OtherKept { draft: of, was_sent: false, subject, .. } if *of == draft && subject == "Lunch");
-        assert!(is_it, "{at:?}: {kept:?}");
+        assert!(is_it, "{at:?} {is_cut}: {kept:?}");
         hand.bench
             .notice(|notice| *notice == Notice::Sent { draft })
             .await;

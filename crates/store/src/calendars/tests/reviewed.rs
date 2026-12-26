@@ -846,6 +846,77 @@ async fn a_step_is_undone_only_while_it_is_held_and_nothing_goes_by_it() {
     assert_eq!(only(&world).await.step, ready);
 }
 
+/// Guests would get an invitation and its cancellation right behind it.
+#[tokio::test]
+async fn an_event_that_is_deleted_before_any_server_heard_of_it_never_goes_out() {
+    let step = |added| match added {
+        ItemsAdded::Step(step) => step,
+        other => panic!("{other:?}"),
+    };
+    let second = |second: i64| {
+        my_mail_model::Timestamp::from_unix_millis(moment(50).unix_millis() + second * 1000)
+    };
+    let mut world = World::new(Kind::Apart).await;
+    step(world.create_held(0, "new", 10, second(0)).await);
+    world.count().await;
+    let event = shown(&world, "new").await.event;
+    let open = world.store.open_event(event, None).await.unwrap();
+    let name = open.unwrap().event.id;
+    let call = world.event_call(0, change(name.as_str(), "newer"));
+    step(world.add(call, Some(event), Some(second(1))).await);
+    let call = world.event_call(0, delete(name.as_str()));
+    let deletion = step(world.add(call.clone(), Some(event), Some(second(5))).await);
+    assert_eq!(world.screen().await, []);
+
+    // While the deletion can be undone nothing goes out, though the time of the others is over.
+    let store = world.store.clone();
+    let turns = |at| {
+        let store = store.clone();
+        async move { store.items_to_ask(second(at)).await.unwrap() }
+    };
+    assert_eq!(turns(2).await, []);
+    let waiting = store.waiting_items().await.unwrap();
+    assert_eq!(waiting.len(), 3);
+    let asked = store.ask_item_change(waiting[0].id, second(2)).await;
+    assert_eq!(asked.unwrap(), None);
+    // Undone, the event goes its way again.
+    assert!(store.undo_item_step(deletion).await.unwrap());
+    let turn = turns(2).await;
+    assert_eq!(turn.len(), 1);
+    assert_eq!(turn[0].id, waiting[0].id);
+
+    // Deleted for good: all of it is gone, and nothing was asked.
+    step(world.add(call, Some(event), Some(second(5))).await);
+    assert_eq!(turns(6).await, []);
+    assert_eq!(store.waiting_items().await.unwrap(), []);
+    assert_eq!(world.screen().await, []);
+    world.check().await;
+}
+
+/// Once a server was asked for it somebody may know of the event: then the deletion goes out.
+#[tokio::test]
+async fn an_event_that_may_be_at_the_server_is_deleted_there() {
+    let mut world = World::new(Kind::Apart).await;
+    world.create(0, "new", 10, None).await;
+    world.count().await;
+    let event = shown(&world, "new").await.event;
+    let open = world.store.open_event(event, None).await.unwrap();
+    let name = open.unwrap().event.id;
+    let made = only(&world).await.id;
+    let asked = world.store.ask_item_change(made, moment(1)).await.unwrap();
+    assert!(asked.is_some());
+    let call = world.event_call(0, delete(name.as_str()));
+    let added = world.add(call, Some(event), None).await;
+    assert!(matches!(added, ItemsAdded::Step(_)));
+    // my-mail ended meanwhile: nobody knows whether the event was made.
+    let store = &world.store;
+    store.item_changes_after_start(world.account).await.unwrap();
+    let turn = store.items_to_ask(moment(2)).await.unwrap();
+    let ids: Vec<_> = turn.iter().map(|item| (item.id, item.is_open)).collect();
+    assert_eq!(ids, [(made, true)]);
+    assert_eq!(store.waiting_items().await.unwrap().len(), 2);
+}
+
 /// The occurrence a series ends before is the first that is gone: the one before it stays, also when one of them says something of
 /// its own.
 #[tokio::test]

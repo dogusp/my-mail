@@ -193,7 +193,7 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # The tests are two jobs side by side, as one took longer than its limit: the crates with the longest tests in
+  # The tests are jobs side by side, as one took longer than its limit: the crates with the longest tests in
   # `test-core`, everything else in `test`. Both leave nothing out: `test` is the workspace without exactly what
   # `test-core` names.
   test:
@@ -263,7 +263,19 @@ jobs:
         run: packaging/check-release-binary.sh --test-build target/debug/my-mail
 
   test-core:
-    name: Tests of the core (Fedora 45)
+    name: Tests of ${{ matrix.part }} (Fedora 45)
+    # Side by side: in one job they took more than its 90 minutes (2026-12-25), most of them the stories of mails that are written and of
+    # calendars and contacts. No test is left out: what one part skips is the other's.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: the core
+            what: "-p my-mail-core --features my-mail-core/real-helper -- --skip writing::"
+          - part: the core's writing
+            what: "-p my-mail-core --features my-mail-core/real-helper -- writing::"
+          - part: the store, sync and providers
+            what: "-p my-mail-store -p my-mail-sync -p my-mail-provider"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container: *fedora-tests
@@ -286,8 +298,7 @@ jobs:
       - name: cargo test
         run: >-
           MY_MAIL_SEAL="$PWD/target/debug/my-mail-seal" cargo test --locked --no-fail-fast
-          --features my-mail-core/real-helper
-          -p my-mail-core -p my-mail-store -p my-mail-sync -p my-mail-provider
+          ${{ matrix.what }}
 
   # Encrypted mail is computed with an OpenSSL of our own (packaging/openssl), not with the system's, which the
   # jobs above build against. Its tests run here on exactly the one that ships.

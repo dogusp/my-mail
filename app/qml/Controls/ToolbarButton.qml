@@ -51,7 +51,8 @@ T.Button {
             visible: control.showText
             x: icon.visible ? icon.width + control.spacing : 0
             anchors.verticalCenter: parent.verticalCenter
-            width: Math.min(implicitWidth, parent.width - x)
+            // Not by its own implicit width, from which that of the control comes: on Windows it went round in circles.
+            width: Math.max(0, parent.width - x)
             text: control.text
             textFormat: Text.PlainText
             font: control.font

@@ -221,8 +221,12 @@ async fn a_draft_that_is_to_be_encrypted_is_readable_nowhere() {
     has_file(&bench, draft).await;
     nothing_on_disk(&bench);
     is_settled(&bench, draft).await;
-    let (_, there) = inside(&closed_there(&bench, WORDS).await).unwrap();
-    assert_eq!(there.files.len(), 1);
+    // The text may be there before the file is.
+    let has_both = async || {
+        let there = inside(&closed_there(&bench, WORDS).await).unwrap().1;
+        there.files.len() == 1
+    };
+    bench.until("the file is in it", has_both).await;
     nothing_there(&bench);
 
     // After a crash it is there again, whole.

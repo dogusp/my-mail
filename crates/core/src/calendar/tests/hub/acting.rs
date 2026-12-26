@@ -273,7 +273,8 @@ async fn an_event_that_no_server_has_yet_is_changed_and_deleted() {
     let name = names_there.iter().find(|name| *name != "stand-up.ics");
     text_has(&fake, name.unwrap(), "SUMMARY:Journey").await;
 
-    // Made and deleted before anything goes out: nothing of it stays.
+    // Made and deleted before anything goes out: nothing of it stays, and the server never hears of it.
+    let before = (fake.count("PUT"), fake.count("DELETE"));
     bench.does(&trip, Agreed::default()).await;
     let view = bench.has(&["Journey", "Trip", "stand-up"]).await;
     let made = key(&view, "Trip");
@@ -281,6 +282,7 @@ async fn an_event_that_no_server_has_yet_is_changed_and_deleted() {
     bench.has(&["Journey", "stand-up"]).await;
     bench.goes().await;
     holds(&fake, "work", 2).await;
+    assert_eq!((fake.count("PUT"), fake.count("DELETE")), before);
     bench.stop().await;
 }
 

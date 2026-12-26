@@ -17,12 +17,11 @@ use my_mail_store::{
     Export, ExportFile, ExportId, ExportItem, ExportKind, ExportOutcome, FileText, Store,
     StoreError,
 };
-use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::disk::{self, Mailbox, Refused, Reopened, blocking};
+use super::disk::{self, Mailbox, Refused, Reopened, Writing, blocking};
 use super::names;
 use super::source::{Source, Unfetched};
 use super::things::Things;
@@ -286,10 +285,9 @@ impl<S: Source> Fetch<S> {
     async fn fetch(&self, part: &Path, message: &MessageSummary) -> Result<u64, Unfetched> {
         let date = self.item.date;
         let fetched = fetch_into(&self.source, &message.server_id, part.to_path_buf());
-        let mut file = fetched.await?;
+        let file = fetched.await?;
         let whole = async {
-            file.flush().await?;
-            let file = file.into_std().await;
+            let file = file.whole().await?;
             blocking(move || {
                 disk::date(&file, date);
                 file.sync_all()?;
@@ -306,10 +304,15 @@ async fn fetch_into<S: Source>(
     source: &S,
     message: &ServerId,
     part: PathBuf,
-) -> Result<tokio::fs::File, Unfetched> {
+) -> Result<Writing, Unfetched> {
     let file = blocking(move || disk::new_part(&part)).await;
-    let mut file = tokio::fs::File::from_std(file.map_err(Unfetched::Write)?);
-    source.fetch(message, &mut file, LARGEST).await?;
+    let mut file = Writing::new(file.map_err(Unfetched::Write)?);
+    let to = file.file().map_err(Unfetched::Write)?;
+    if let Err(error) = source.fetch(message, to, LARGEST).await {
+        // The next try begins with a new file in the same place.
+        let _ = file.whole().await;
+        return Err(error);
+    }
     Ok(file)
 }
 
@@ -355,8 +358,12 @@ pub(super) struct Run<S> {
     speed: Speed,
 }
 
-/// Goes on with an export for as long as it can.
+/// Goes on with an export for as long as it can. When it ends nothing of it writes any more, and another run can begin.
 pub(super) async fn run<S: Source>(job: Job<S>) -> Ended {
+    disk::to_the_end(go_on(job)).await
+}
+
+async fn go_on<S: Source>(job: Job<S>) -> Ended {
     let (written, failed) = (job.export.written, job.export.failed);
     let mut run = Run {
         root: job.export.place.path().to_path_buf(),
@@ -586,7 +593,7 @@ impl<S: Source> Run<S> {
         };
         Coming {
             item,
-            task: tokio::spawn(fetch.run()),
+            task: tokio::spawn(disk::of_this_run(fetch.run())),
         }
     }
 

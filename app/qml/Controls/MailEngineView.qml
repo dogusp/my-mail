@@ -42,6 +42,11 @@ WebEngineView {
         runBeside("!document.getSelection().isCollapsed", (selected) => done(selected === true))
     }
 
+    // How wide the page finds its view, in pixels of its own: it says in which zoom it is, which the view does not.
+    function askWidth(done: var) {
+        runBeside("innerWidth", (wide) => done(Number(wide)))
+    }
+
     activeFocusOnTab: true
     focus: true
     zoomFactor: wantedZoom

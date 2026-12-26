@@ -44,7 +44,7 @@ Window {
                 return true
             test.wait(10)
         }
-        check(name, false, "waited for in vain; the view is " + view.bodyState)
+        check(name, false, "waited for in vain; the view is " + view.bodyState + " and " + view.contentHeight + " high")
         return false
     }
 
@@ -210,20 +210,28 @@ Window {
         until("zoomed out again", () => Math.abs(view.contentHeight - 700) < 2)
         // On a busy computer the page comes to its new zoom long after it was given.
         view.engine.wantedZoom = 2
-        until("zoomed in, once more", () => Math.abs(view.contentHeight - 1400) < 2)
-        test.wait(600)
-        view.zoom = 0.5
-        // It was measured before that.
+        view.zoom = 2
+        until("zoomed in, once more", () => !view.zooming && Math.abs(view.contentHeight - 1400) < 2)
+        view.zoom = 1
+        // It is measured only then.
         test.wait(700)
         check("as high as before until then", Math.abs(view.contentHeight - 1400) < 2, view.contentHeight)
         view.engine.wantedZoom = 1
         until("zoomed out, late", () => Math.abs(view.contentHeight - 700) < 2)
+        // On its way out it is for a while in a zoom between: that is not the end of it.
+        view.zoom = 3
+        view.engine.wantedZoom = 3
+        until("far in", () => Math.abs(view.contentHeight - 2100) < 2)
+        view.engine.wantedZoom = 2.5
         view.zoom = 1
-        test.wait(600)
-        // One that has the same height in every zoom is not asked for ever.
+        test.wait(1500)
+        check("still on its way", view.zooming)
         view.engine.wantedZoom = 1
+        until("all the way out", () => !view.zooming && Math.abs(view.contentHeight - 700) < 2)
+        // One that never comes to its zoom is not asked for ever.
         view.zoom = 2
-        until("left alone", () => view.zoomedFrom < 0)
+        view.zoomAsks = view.patientZoomAsks
+        until("left alone", () => !view.zooming && !view.measuring)
         check("and as high as it is", Math.abs(view.contentHeight - 700) < 2, view.contentHeight)
         view.zoom = 1
         test.wait(600)

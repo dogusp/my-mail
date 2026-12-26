@@ -810,6 +810,8 @@ draft and sends it (`server_draft.rs`, Microsoft), or the message is made here a
 version is the whole message with all its files. At a mail server it is another message, with a `Message-ID` of its own; at Gmail the draft has a number that stays, and its message changes.
 
 - **Every version is noted before it goes** (`draft_copies`: asked, there, leaving). One without an answer is looked for before another goes up beside it, so a crash or a lost answer leaves neither two drafts nor none.
+- The answer to a new draft is lost, and another device writes in that draft before it was looked for: when the new message kept our `Message-ID`, that name says that ours was there, and the user is told as below. One case is left: a program
+  that gives it another name, as at Gmail. Nothing says then whose it was. my-mail doesn't guess: ours goes up beside it, and both stay.
 - The version before is removed only when the new one was seen there. One that another device changed is not ours any more, even if it kept our `Message-ID` (its size says so): it stays, both are kept, and the user is told, also when all that is known is that ours is gone.
 - **When**: when the window closes or my-mail ends, and while writing at most once a minute; with more than 5 MB of files only then, as each version uploads all of them. The words are on this computer all the time, and the window says where they are.
 - A file that only a version there has (a draft another program wrote) is fetched before that version is replaced. A message without a `Message-ID` or size, or one too long to show whole, is opened as a copy.
@@ -1859,8 +1861,9 @@ contacts, a shelf gives its items one by one. A file is gone through once in pie
   expand to gigabytes of pixels) and on the formats decoded. QML gets only the provider's address,
   never a file path or a remote URL.
 - **Processes the application starts get the user's environment back.** `main` sets
-  `QT_QPA_PLATFORMTHEME=generic` for Qt (§9) and records the user's own value first
-  (`LaunchEnvironment`). Links and files are opened through the freedesktop OpenURI portal over
+  `QT_QPA_PLATFORMTHEME=generic` for Qt (§9), and `QV4_GC_TIMELIMIT=0` for QML's garbage collector: step by step, as is Qt's default since
+  6.8, Qt 6.12.1 now and then took the functions and properties from objects that were still there (seen with many tests side by side,
+  2026-12-26). It records the user's own values first (`LaunchEnvironment`). Links and files are opened through the freedesktop OpenURI portal over
   D-Bus, so no process inherits anything; a command the application ever has to spawn calls
   `LaunchEnvironment::restore_for` on it, so a browser or viewer it opens does not run with
   Qt's generic theme. Nothing is spawned today.
@@ -4941,7 +4944,7 @@ A link opens only where the core knows its service and it is `https` (`calendar:
 | `openDay(line, day)`, `actLine(line)` | invokables | A day of a line: its meeting, or the calendar at that day when it isn't found any more. The button of a line, "Cancel them there…". Both close the dialog; the bar stays, as there may be more to look at. |
 | `cards`, `card`, `setCard(id)`, `remark`, `remember`, `remembered`, `setRemembered(on)` | properties, invokables | "Who should tell the others?" Nothing is chosen at first. |
 | `messageLabel`, `message`, `actText`, `actTone`, `canAct`, `actNote`, `act(message)` | properties, invokable | The main button, with the words that go with a cancellation; `message` is what was written before the same was asked again. |
-| `otherText`, `other()`, `backText`, `back()`, `focused` | properties, invokables | "Change only this one"; "Go back"; where the keyboard begins. A question that comes again, because something came to it meanwhile, shows what it is now and begins at the way back. |
+| `otherText`, `other()`, `backText`, `back()`, `focused` | properties, invokables | "Change only this one"; "Go back"; where the keyboard begins. A question that comes again, because something came to it meanwhile, shows what it is now and begins at the way back. `back()` is told as the dialog or menu begins to close, so a key pressed right after `Esc` asks something new; the words stay until it has faded away. |
 
 It is handed what `ChangeLogic::wants` names and nothing else, and `ChangeLogic::apply` begins with the same question. When it is made it asks the hub for what is left after
 changes once more (`CalendarCommand::TellAfter`, with the changes that wait): that is said when it changes, which may have been before. Decisions about changes that stopped are kept by the number of the
@@ -5420,6 +5423,7 @@ Qt's own text in a field is freed but can't be wiped for certain.
 | `open()`, `leave()` | invokables | The page is seen, or no longer. `open` also tries again. |
 | `step` | `QString` property | What is open: `limits`, `start`, `passphrase`, `file`, `backup`, `ready`, `manage`, `remove`, `blocked`, `damaged`, `unlock`, or nothing. |
 | `piece` | `int` property | Another number each time what was typed has done its duty: with another step, file or key, and when the core begins to work with it. Every field for a passphrase is a `SecretField` and empties itself then. |
+| `turns` | `int` property | Another number for each step that begins, of the same kind too. A step can be opened while the dialog of the last still fades away: the end of that fade closes only the step it belongs to. |
 | `title`, `message`, `notice` | `QString` properties | Its words. |
 | `busy`, `busyText` | `bool` and `QString` properties | The core works on it; the words only for what can take a moment. |
 | `problem`, `passphraseProblem` | `QString` properties | Why it wasn't done; the second stands at the field. |
@@ -5477,6 +5481,7 @@ message has it, and can't be compared.
 | `save()`, `removePerson()` | invokables | The key that is used as a file; every key of this person goes, with Undo in the toast. |
 | `wanted` | `QString` property | Whom "Find a key…" is for: this person, or the address that was typed and that nobody here has. It opens `KeySearch`. |
 | `step`, `title`, `message`, `notice` | `QString` properties | What is over the page: `compare`, `show`, `trust`, or nothing. |
+| `turn` | `int` property | Another number for each step that opens, 0 with none: as `KeyPage.turns`. |
 | `groups`, `spoken`, `groupsNote` | `var`, `QStringList` and `QString` properties | The fingerprint line by line, for reading out, and a word about other programs for the long ones. |
 | `busy`, `busyText`, `problem` | `bool` and `QString` properties | The step's own: each step has a number, and an answer to another one is told in a toast or dropped, never shown here. |
 | `say(theyMatch)`, `trust()`, `closeStep()` | invokables | The answers. `closeStep` is "Later" and "Don't trust it": it decides nothing. With several companies in a file the next one is asked about. A question about a company waits while another step is open. |

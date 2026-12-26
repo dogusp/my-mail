@@ -96,6 +96,8 @@ struct Book {
     others: (usize, usize),
     /// The `Message-ID`s of what my-mail put into a mailbox.
     ours: BTreeSet<String>,
+    /// The ones whose copy came into Sent after nobody waited for it any more.
+    late_copies: BTreeSet<String>,
     /// The drafts as they were at the last look, and the ones another device took away since.
     drafts: BTreeMap<String, Mail>,
     taken_elsewhere: BTreeSet<String>,
@@ -501,6 +503,22 @@ impl Inner {
             Act::Sent | Act::Deleted => {}
         }
         let old = self.id(side, DRAFTS, uid);
+        // Whatever else they made of it before they sent it.
+        let was_sent = matches!(act, Act::Sent | Act::TextAndSent);
+        let is_unheard = was_sent && Self::is_unheard(book, side, uid);
+        // The server goes on while we look: it may have gone since.
+        let mut new = None;
+        let was_there = match act {
+            Act::Deleted => post.delete_elsewhere(uid),
+            Act::Sent => post.send_elsewhere(uid),
+            _ => {
+                new = post.edit_elsewhere(uid, &written(&mail));
+                new.is_some()
+            }
+        };
+        if !was_there {
+            return false;
+        }
         book.log
             .push(format!("another device: {act:?} {word} in {old}"));
         book.record.acts.push((act, word.to_owned()));
@@ -510,26 +528,20 @@ impl Inner {
             word: word.to_owned(),
             sent: None,
         });
-        // Whatever else they made of it before they sent it.
-        let was_sent = matches!(act, Act::Sent | Act::TextAndSent);
-        let is_unheard = was_sent && Self::is_unheard(book, side, uid);
-        match act {
-            Act::Deleted => {
-                assert!(post.delete_elsewhere(uid));
-                // Its server keeps nothing of it, unlike others. Whoever deletes it knows what is in it.
-                book.gone.push(Mail {
-                    id: old,
-                    is_gone: true,
-                    is_deleted: true,
-                    ..mail
-                });
+        if act == Act::Deleted {
+            // Its server keeps nothing of it, unlike others. Whoever deletes it knows what is in it.
+            book.gone.push(Mail {
+                id: old,
+                is_gone: true,
+                is_deleted: true,
+                ..mail
+            });
+        } else if let Some(new) = new {
+            if book.record.apart.contains(&old) {
+                book.record.apart.push(self.id(side, DRAFTS, new));
             }
-            Act::Sent => assert!(post.send_elsewhere(uid)),
-            _ => {
-                let new = post.edit_elsewhere(uid, &written(&mail)).unwrap();
-                if act == Act::TextAndSent {
-                    assert!(post.send_elsewhere(new));
-                }
+            if act == Act::TextAndSent {
+                assert!(post.send_elsewhere(new));
             }
         }
         self.look_around(book);
@@ -548,13 +560,19 @@ impl Inner {
     /// before, and is not again; another attempt has to look again.
     fn went_on(log: &[String], side: usize, at: usize) -> bool {
         let side = format!("{}: ", side + 1);
-        let is_going = |line: &String| {
-            let steps = ["EHLO", "(the end of a message)", "QUIT", "RSET"];
-            let is_step = line.starts_with(&side) && steps.iter().any(|step| line.contains(step));
-            is_step.then(|| line.contains("EHLO"))
+        let steps = ["EHLO", "(the end of a message)", "QUIT", "RSET"];
+        let is_step = |line: &&String| {
+            line.starts_with(&side) && steps.iter().any(|step| line.contains(step))
         };
-        let had_begun = log[..at].iter().rev().find_map(is_going) == Some(true);
+        let last = log[..at].iter().rev().find(is_step);
         let mut after = log[at..].iter().filter(|line| line.starts_with(&side));
+        if last.is_some_and(|line| line.contains("(the end of")) {
+            // The server had all of it already, and only its answer was on the way. Where that was a no, another attempt begins anew.
+            return after
+                .find(is_step)
+                .is_some_and(|line| !line.contains("EHLO"));
+        }
+        let had_begun = last.is_some_and(|line| line.contains("EHLO"));
         let next = after.find(|line| line.contains("EHLO") || line.contains("(the end of"));
         had_begun && next.is_some_and(|line| !line.contains("EHLO"))
     }
@@ -631,7 +649,14 @@ impl Inner {
         due
     }
 
-    fn do_act(&self, side: usize, asked: &Asked, rule: Option<Rule>) {
+    /// `is_after`: the server has done it; `is_unheard`: and it had no answer.
+    fn do_act(
+        &self,
+        side: usize,
+        asked: &Asked,
+        rule: Option<Rule>,
+        (is_after, is_unheard): (bool, bool),
+    ) {
         let mut book = self.book();
         if let Some(Rule {
             what: Happening::Act { act, word, .. },
@@ -639,7 +664,19 @@ impl Inner {
         }) = rule
             && let Some(uid) = self.draft_of(side, asked)
         {
-            self.act(&mut book, (side, uid), act, &word);
+            let is_done = self.act(&mut book, (side, uid), act, &word);
+            let is_another = is_done && !matches!(act, Act::Sent | Act::Deleted);
+            if is_another && !is_after && asked.line.contains("UID REPLACE") {
+                // Between the last look and the request: the server replaces nothing, says `OK`, and nobody can know that two are there.
+                let new = self.folder(side, DRAFTS).last().map(|mail| mail.id.clone());
+                book.record.apart.extend(new);
+            }
+            let was_sent = matches!(act, Act::Sent | Act::TextAndSent);
+            if is_done && was_sent && is_unheard && asked.spot == Spot::Bin {
+                // my-mail asked for this draft to be deleted and heard nothing. It is gone, and nobody can know by whom.
+                let id = book.record.went.last().map(|(_, mail)| mail.id.clone());
+                book.record.excused.extend(id);
+            }
         }
     }
 }
@@ -725,9 +762,12 @@ impl Listener for Ear {
         let Some(inner) = self.inner.upgrade() else {
             return Fate::NotDone;
         };
-        inner.do_act(self.side, asked, due.act);
+        inner.do_act(self.side, asked, due.act, (false, false));
         let fate = due.fate.unwrap_or(Fate::Goes);
         let mut book = inner.book();
+        if asked.spot == Spot::Copy && fate == Fate::Late {
+            book.late_copies.extend(read(&asked.message).internet_id);
+        }
         if asked.spot == Spot::Look && asked.folder.as_deref() == Some(DRAFTS) && fate == Fate::Goes
         {
             book.unseen.retain(|one| one.side != self.side);
@@ -757,7 +797,7 @@ impl Listener for Ear {
             inner.due(&mut book, self.side, asked, true)
         };
         if let Some(inner) = self.inner.upgrade() {
-            inner.do_act(self.side, asked, due.act);
+            inner.do_act(self.side, asked, due.act, (true, !is_told));
         }
         for gate in &due.holds {
             gate.pass().await;
@@ -994,12 +1034,19 @@ impl<const IS_MIXED: bool> Office<IS_MIXED> {
 
     /// What the servers were promised and what the user is: true at the end of every story.
     fn check(&self, is_doubled: bool) {
+        let late_copies = self.0.book().late_copies.clone();
         for (number, side) in self.0.sides.iter().enumerate() {
             let copies = self.0.folder(number, SENT);
             let mut in_sent = BTreeSet::new();
             for copy in copies.iter().filter(|copy| !copy.is_deleted) {
                 let is_new = in_sent.insert(copy.internet_id.clone());
-                assert!(is_new || is_doubled, "a copy is in Sent twice: {copy:?}");
+                // Ours can come after every look, when the server's own is there as well.
+                let is_late = copy.internet_id.as_ref();
+                let is_late = is_late.is_some_and(|id| late_copies.contains(id));
+                assert!(
+                    is_new || is_doubled || is_late,
+                    "a copy is in Sent twice: {copy:?}"
+                );
             }
             let mut names = BTreeSet::new();
             for taken in side.post.taken().iter().filter(|taken| taken.by == By::Us) {
@@ -1153,7 +1200,7 @@ impl<const IS_MIXED: bool> World for Office<IS_MIXED> {
         self.0.look_around(&mut book);
         let mut record = book.record.clone();
         for (side, at, id) in &book.crossed {
-            if Inner::went_on(&book.log, *side, *at) {
+            if !record.excused.contains(id) && Inner::went_on(&book.log, *side, *at) {
                 record.excused.push(id.clone());
             }
         }

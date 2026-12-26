@@ -117,6 +117,8 @@ pub(crate) enum Choosing {
 #[derive(Debug, Default)]
 pub(crate) struct Piece {
     number: i32,
+    /// How many steps have begun or ended.
+    turns: i32,
     step: Option<Step>,
     /// What the core works on, and the step waits for.
     work: Option<Doing>,
@@ -135,6 +137,7 @@ impl Piece {
     pub(crate) fn turn(&mut self, step: Option<Step>) {
         *self = Self {
             number: self.number.wrapping_add(1),
+            turns: self.turns.wrapping_add(1),
             step,
             ..Self::default()
         };
@@ -143,6 +146,11 @@ impl Piece {
     /// Another number each time what was typed has done its duty: with another step, and when the core begins to work with it.
     pub(crate) fn number(&self) -> i32 {
         self.number
+    }
+
+    /// Another number for each step that begins, of the same kind too.
+    pub(crate) fn turns(&self) -> i32 {
+        self.turns
     }
 
     pub(crate) fn step(&self) -> Option<&Step> {

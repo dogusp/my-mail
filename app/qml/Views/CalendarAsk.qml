@@ -20,13 +20,30 @@ Item {
     readonly property bool engaged: which.engaged || asked.keeper.engaged
     readonly property alias dialog: asked
 
+    // The way back is told as soon as one of the two begins to close, not when it has faded away: a key pressed right after `Esc` asks
+    // something new, and must not meet the old question. The core can have the next question at once; it is shown after this one has
+    // begun to go.
+    property bool goesBack: false
+
+    function wayBack() {
+        goesBack = true
+        question.back()
+        goesBack = false
+    }
+
     // Read when it is needed: a binding could still have the one before while `serial` goes up.
     function kindHere(): string {
         return question.owner === owner ? question.kind : ""
     }
     function show() {
         const kind = kindHere()
+        if (goesBack) {
+            if (kind.length > 0)
+                Qt.callLater(show)
+            return
+        }
         if (kind === "which") {
+            asked.answered = true
             asked.close()
             which.answered = false
             which.show(question.choices, anchorItem ?? host, null, true, false)
@@ -70,9 +87,11 @@ Item {
             answered = true
             host.question.choose(id)
         }
-        onClosed: {
-            if (!answered)
-                host.question.back()
+        onAboutToHide: {
+            if (!answered) {
+                answered = true
+                host.wayBack()
+            }
         }
     }
 
@@ -83,9 +102,11 @@ Item {
 
         question: host.question
         onDone: answered = true
-        onClosed: {
-            if (!answered)
-                host.question.back()
+        onAboutToHide: {
+            if (!answered) {
+                answered = true
+                host.wayBack()
+            }
         }
     }
 }

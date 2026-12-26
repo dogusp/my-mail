@@ -270,7 +270,8 @@ fn a_meeting_is_called_off_and_an_invitation_answered() {
     choose(&mut app);
     app.press(&[keysym::RETURN]);
     sees("Priya Raman");
-    // Enter opened it, and a second one that comes with it answers nobody: the product rests for 250 ms.
+    // Enter opened it, and a second one that comes with it answers nobody: the product rests for 250 ms from here on.
+    app.focus("action-accept");
     std::thread::sleep(std::time::Duration::from_millis(400));
     desk.picture("12-invitation");
     app.press(&[keysym::RETURN]);

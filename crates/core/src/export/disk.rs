@@ -6,6 +6,7 @@
 //! - After a restart, or a disk that was taken away, a mailbox file is cut back to where it was safe.
 
 use std::fs::{self, File, OpenOptions};
+use std::future::Future;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -14,6 +15,9 @@ use my_mail_mime::{MboxError, MboxWriter};
 use my_mail_model::Timestamp;
 use my_mail_system::private::{self, Readers};
 use my_mail_system::replace;
+use tokio::io::AsyncWriteExt as _;
+use tokio::runtime::Handle;
+use tokio::sync::watch;
 
 use super::names::{self, MBOX, PART};
 
@@ -23,12 +27,109 @@ const NAMES: u32 = 10_000;
 /// What stick with an old file system takes for one file.
 const OLD_LIMIT: u64 = u32::MAX as u64;
 
+tokio::task_local! {
+    /// Held by all work on the files of a run, also by what nobody waits for any more.
+    static WORK: watch::Receiver<()>;
+}
+
+/// Runs `run`, and ends only when all its work on files has ended: what is given up in the middle (a message on its way, a run that is told
+/// to leave off) can't be stopped there, and the next run uses the same files.
+pub(super) async fn to_the_end<T>(run: impl Future<Output = T>) -> T {
+    let (all, work) = watch::channel(());
+    let done = WORK.scope(work, run).await;
+    all.closed().await;
+    done
+}
+
+/// `task` belongs to the run it is made in, though it is spawned.
+pub(super) fn of_this_run<T>(task: impl Future<Output = T>) -> impl Future<Output = T> {
+    let work = WORK.try_get().ok();
+    async move {
+        match work {
+            Some(work) => WORK.scope(work, task).await,
+            None => task.await,
+        }
+    }
+}
+
+/// A new file that is written to bit by bit. Dropped in the middle, it still belongs to the run until the last bit is written and it is closed.
+pub(super) struct Writing(Option<tokio::fs::File>);
+
+impl Writing {
+    pub(super) fn new(file: File) -> Self {
+        Self(Some(tokio::fs::File::from_std(file)))
+    }
+
+    /// `None` never comes: it is only taken out at the end.
+    pub(super) fn file(&mut self) -> io::Result<&mut tokio::fs::File> {
+        self.0.as_mut().ok_or_else(|| ErrorKind::NotFound.into())
+    }
+
+    /// All of it is written, not yet safe on the disk.
+    pub(super) async fn whole(mut self) -> io::Result<File> {
+        self.file()?.flush().await?;
+        match self.0.take() {
+            Some(file) => Ok(file.into_std().await),
+            None => Err(ErrorKind::NotFound.into()),
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if let (Some(mut file), Ok(runtime)) = (self.0.take(), Handle::try_current()) {
+            runtime.spawn(of_this_run(async move {
+                // It is thrown away; only that it ends matters.
+                let _ = file.flush().await;
+                drop(file.into_std().await);
+            }));
+        }
+    }
+}
+
 /// Runs file work away from the runtime's threads.
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    let done = tokio::task::spawn_blocking(work).await;
+    let of_run = WORK.try_get().ok();
+    #[cfg(test)]
+    let under_way = under_way::begin();
+    let done = tokio::task::spawn_blocking(move || {
+        let done = work();
+        // Both are held until here: that is what says that it is under way.
+        drop(of_run);
+        #[cfg(test)]
+        drop(under_way);
+        done
+    });
+    let done = done.await;
     done.unwrap_or_else(|_| Err(io::Error::other("the work on the file was stopped")))
+}
+
+/// Work on files that nobody waits for any more goes on by itself. A program that ends takes it along; a test that ends only a part of
+/// one waits for it, or the old and the new one would write at the same time.
+#[cfg(test)]
+pub(super) mod under_way {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    thread_local! {
+        /// Each test has a thread of its own, and all it begins starts from there.
+        static WORK: RefCell<Arc<()>> = RefCell::default();
+    }
+
+    /// Kept for as long as the work goes on.
+    pub(super) fn begin() -> Arc<()> {
+        WORK.with_borrow(Arc::clone)
+    }
+
+    /// Until nothing of this test's is under way.
+    pub(in crate::export) async fn is_over() {
+        while WORK.with_borrow(Arc::strong_count) > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 }
 
 fn is_there(path: &Path) -> bool {
@@ -370,6 +471,54 @@ mod tests {
     use super::*;
 
     const DATE: Timestamp = Timestamp::from_unix_millis(1_393_841_520_000);
+
+    /// What a run gave up in the middle would otherwise meet the next one in the same files.
+    #[tokio::test]
+    async fn a_run_ends_only_when_its_work_on_files_has() {
+        let (begun, has_begun) = tokio::sync::oneshot::channel();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        let is_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = is_done.clone();
+        let run = to_the_end(async {
+            let task = tokio::spawn(of_this_run(async move {
+                blocking(move || {
+                    begun.send(()).unwrap();
+                    may_go.recv().unwrap();
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            }));
+            has_begun.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            "left"
+        });
+        let mut run = std::pin::pin!(run);
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut run);
+        assert!(early.await.is_err(), "the file is still written to");
+        go.send(()).unwrap();
+        assert_eq!(run.await, "left");
+        assert!(is_done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Nothing waits outside a run, and a file that is given up in the middle is closed before the run ends.
+    #[tokio::test]
+    async fn a_file_given_up_in_the_middle_is_closed_before_the_run_ends() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("one.part");
+        let own = path.clone();
+        to_the_end(async move {
+            let file = blocking(move || new_part(&own)).await.unwrap();
+            let mut file = Writing::new(file);
+            let words = vec![b'a'; 1 << 20];
+            file.file().unwrap().write_all(&words).await.unwrap();
+        })
+        .await;
+        assert_eq!(fs::metadata(&path).unwrap().len(), 1 << 20);
+        let file = Writing::new(new_part(&path).unwrap());
+        assert_eq!(file.whole().await.unwrap().metadata().unwrap().len(), 0);
+    }
 
     fn source(folder: &Path, text: &str) -> PathBuf {
         let path = folder.join("source");

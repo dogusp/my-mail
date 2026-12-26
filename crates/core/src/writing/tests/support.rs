@@ -162,6 +162,12 @@ pub(super) struct Record {
     /// The drafts of sendings that had no answer and were never done, as they were then, once another device changed or deleted them:
     /// only the user can say that another one goes. Told by Gmail alone, where a draft keeps its number.
     pub(super) orphaned: Vec<Mail>,
+    /// The drafts another device wrote anew before my-mail could hear that it had made them. Nothing says of them whose they were: they stay
+    /// beside ours, and nobody can be told.
+    pub(super) apart: Vec<String>,
+    /// What was sent elsewhere just as it was, before my-mail could hear that it had made it. Found in Sent by its `Message-ID`, it is the
+    /// mail that was to go.
+    pub(super) sent_unheard: Vec<String>,
 }
 
 /// What another device does to a message.

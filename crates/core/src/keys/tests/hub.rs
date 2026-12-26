@@ -1126,8 +1126,8 @@ async fn a_damaged_file_is_told_and_goes_only_when_the_user_says_so() {
     });
     assert_eq!(hub.not_done().await, changed);
     assert_eq!(std::fs::read(&kept).unwrap(), b"repaired");
-    let page = hub.page(|page| page.damaged_files != asked).await;
-    assert_eq!(page.damaged_files[0].size, 8);
+    // One that was read while it was being replaced may come first.
+    hub.page(|page| page.damaged_files[0].size == 8).await;
     std::fs::write(&kept, whole).unwrap();
     let files = world.keys.store.look_at_damaged_files().await.unwrap();
     let another = kept.with_file_name("keys.damaged-2.db");

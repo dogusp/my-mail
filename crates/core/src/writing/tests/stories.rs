@@ -504,6 +504,19 @@ pub(super) fn cases() -> Vec<Vec<Step>> {
         There, Trouble, TroubleAfter, Type, UndoTime,
     };
     vec![
+        // The answer to a new draft is lost, and another device writes in it before anybody here could look for it.
+        vec![
+            Slow(Moment::Bin),
+            Trouble(Moment::Make, Wrong::Lost),
+            Around(Moment::Make, true, Text),
+            Send,
+            Run(45),
+            Trouble(Moment::Write, Wrong::Lost),
+            Around(Moment::Write, true, Text),
+            Type,
+            Give,
+            Run(59),
+        ],
         vec![Type, Quit, Open(4), Quit, Open(73)],
         // Another device writes in a draft the moment it was put there, before it was seen: the user hears that there are two.
         vec![

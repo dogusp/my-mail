@@ -15,6 +15,7 @@ fn main() -> ExitCode {
     // user's own value back (ARCHITECTURE.md §7).
     let launch = my_mail::LaunchEnvironment::capture();
     use_generic_platform_theme();
+    collect_garbage_in_one_go();
     lock_web_engine_environment();
     my_mail::run(&launch)
 }
@@ -26,6 +27,14 @@ fn use_generic_platform_theme() {
     // SAFETY: this runs first thing in `main`, while the process has a single thread, so nothing
     // reads or writes the environment at the same time.
     unsafe { std::env::set_var(my_mail::PLATFORM_THEME_VAR, my_mail::PLATFORM_THEME) };
+}
+
+/// Has QML's garbage collector take nothing from objects that are still there ([`my_mail::GC_STEP`]). Qt reads the variable when its
+/// engine is created.
+#[allow(unsafe_code)]
+fn collect_garbage_in_one_go() {
+    // SAFETY: as above.
+    unsafe { std::env::set_var(my_mail::GC_STEP_VAR, my_mail::GC_STEP) };
 }
 
 /// Gives the engine that shows HTML messages the environment it is safe in, whatever the user's says

@@ -1206,11 +1206,20 @@ impl State {
             session.about.clone(),
             session.query.clone(),
         );
+        if self.is_draft_gone(&path) {
+            return Reply::not_found();
+        }
         let done = self.uploaded(&path, &about, &query, raw);
         if let Some(session) = self.sessions.get_mut(id) {
             session.done = Some(done.clone());
         }
         Reply::json(&done)
+    }
+
+    /// Whether this writes over a draft that was sent or deleted, also while the upload was under way.
+    fn is_draft_gone(&self, path: &str) -> bool {
+        let id = path.strip_prefix("drafts/");
+        id.is_some_and(|id| !self.drafts.contains_key(id))
     }
 
     fn uploaded(

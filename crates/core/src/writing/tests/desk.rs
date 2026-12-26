@@ -1731,7 +1731,9 @@ impl<W: World> Desk<W> {
                     let mut went = record.went.iter();
                     went.any(|(is_ours, one)| *is_ours && one.id == mail.id)
                 };
-                (is_draft || is_sent()) && letters_of(&mail.html, "mine").contains(name)
+                (is_draft || is_sent())
+                    && letters_of(&mail.html, "mine").contains(name)
+                    && !record.apart.contains(&mail.id)
             });
             let was_told = letter.are_two || letter.is_doubled;
             assert!(
@@ -1750,7 +1752,7 @@ impl<W: World> Desk<W> {
                     let is_unsure = letter
                         .draft
                         .is_some_and(|draft| self.unsure.contains(&draft));
-                    (record.unanswered > 0 || is_unsure)
+                    (record.unanswered > 0 || is_unsure || record.sent_unheard.contains(&mail.id))
                         && has_all(&letters_of(&mail.html, "mine"))
                         && theirs
                             .iter()

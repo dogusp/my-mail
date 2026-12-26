@@ -156,12 +156,12 @@ FocusScope {
     // when its pictures are slow, after this.
     readonly property int patience: 120
     readonly property int longPatience: 1500
-    // How high the page was before its zoom changed, until it has another height. A lower one it tells only while its view
-    // is one pixel high, and on a busy computer it may not have come to its new zoom by then: it is measured again, each
-    // time after twice as long. A page that is as high in every zoom is left alone after that.
-    property real zoomedFrom: -1
+    // From a new zoom until the page is in it. A lower height it tells only while its view is one pixel high, and on a busy
+    // computer it comes to its new zoom long after it was given: it is asked for that, each time after twice as long, and
+    // measured then. One that never says so is measured once and left alone.
+    property bool zooming: false
     property int zoomAsks: 0
-    readonly property int patientZoomAsks: 6
+    readonly property int patientZoomAsks: 8
     property bool pageLoaded: false
 
     implicitHeight: mail.state === "failed" ? notice.implicitHeight
@@ -260,24 +260,35 @@ FocusScope {
     onPageZoomChanged: {
         if (!shown)
             return
-        if (zoomedFrom < 0)
-            zoomedFrom = contentHeight
+        zooming = true
         zoomAsks = 0
-        zoomingAgain.stop()
-        measuringAgain.restart()
+        askZoomIn(measuringAgain.interval)
     }
 
-    // Measured: was it in the new zoom?
-    function lookAtZoom() {
-        if (zoomedFrom < 0)
+    function askZoomIn(time: int) {
+        zoomingAgain.interval = time
+        zoomingAgain.restart()
+    }
+
+    function askZoom() {
+        if (!shown || !zooming)
             return
-        if (Math.abs(contentHeight - zoomedFrom) >= 1 || zoomAsks === patientZoomAsks) {
-            zoomedFrom = -1
+        if (zoomAsks >= patientZoomAsks) {
+            zooming = false
+            measure()
             return
         }
-        zoomingAgain.interval = measuringAgain.interval * Math.pow(2, zoomAsks)
         ++zoomAsks
-        zoomingAgain.restart()
+        // Asked again by then, also when no answer comes.
+        askZoomIn(measuringAgain.interval * Math.pow(2, zoomAsks))
+        engine.askWidth((wide) => {
+            // The page tells whole pixels of its own.
+            if (!view.shown || !view.zooming || !(Math.abs(wide * view.pageZoom - view.engine.width) <= view.pageZoom))
+                return
+            view.zooming = false
+            zoomingAgain.stop()
+            view.measure()
+        })
     }
 
     MailBody {
@@ -288,7 +299,7 @@ FocusScope {
             view.selected = false
             view.marked = false
             view.wanted = -1
-            view.zoomedFrom = -1
+            view.zooming = false
             zoomingAgain.stop()
             ++view.markRound
             view.asking = 0
@@ -329,7 +340,8 @@ FocusScope {
     Timer {
         id: zoomingAgain
 
-        onTriggered: if (view.shown) view.measure()
+        // Set by `askZoomIn`.
+        onTriggered: view.askZoom()
     }
 
     Timer {
@@ -359,7 +371,6 @@ FocusScope {
             }
             view.sized = true
             view.measuring = false
-            view.lookAtZoom()
             view.fit()
             view.lookSoon()
         }

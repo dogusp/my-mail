@@ -37,6 +37,7 @@ const LATE: Duration = Duration::from_millis(40);
 
 /// The beginnings of what is asked for, as the fake has the lines.
 const UPLOAD: &str = "upload/gmail/v1/users/me/drafts";
+const BATCH: &str = "POST /batch/";
 const PIECE: &str = "PUT /upload/gmail/v1/sessions/";
 const DRAFTS: &str = "/gmail/v1/users/me/drafts/";
 const SEND: &str = "POST /gmail/v1/users/me/drafts/send";
@@ -92,9 +93,14 @@ struct Book {
     /// shows that.
     late_until: Option<Instant>,
     /// The drafts with a sending that was not done and had no answer, and what was to be sent.
-    tried: Vec<(Place, Mail)>,
+    tried: Vec<((usize, Place), Mail)>,
     /// How many messages other devices wrote.
     theirs: usize,
+    /// The drafts my-mail made and had no answer about, until it looks through them; and those that were written anew elsewhere before that.
+    unheard: Vec<(usize, Place)>,
+    apart: Vec<(usize, Place)>,
+    /// The mailboxes in which a draft can still be made by an upload nobody waits for any more.
+    late_makes: BTreeSet<usize>,
 }
 
 struct Inner {
@@ -242,6 +248,31 @@ impl Inner {
         }
     }
 
+    /// The same at any other time than the end of a request. What my-mail made meanwhile came from an upload it hears nothing more of.
+    fn look_between(&self, book: &mut Book) {
+        let before: BTreeSet<String> = book.drafts.keys().cloned().collect();
+        self.look_around(book, true);
+        for side in book.late_makes.clone() {
+            let made = self.new_drafts(book, side, &before);
+            book.unheard.extend(made);
+        }
+    }
+
+    /// The drafts that are there now and were not before.
+    fn new_drafts(
+        &self,
+        book: &Book,
+        side: usize,
+        before: &BTreeSet<String>,
+    ) -> Vec<(usize, Place)> {
+        let drafts = self.sides[side].drafts().into_iter();
+        let made = drafts.filter(|(_, message)| {
+            let name = name(side, message.as_str());
+            book.drafts.contains_key(&name) && !before.contains(&name)
+        });
+        made.map(|(id, _)| (side, id)).collect()
+    }
+
     /// The draft another device is at: this one, or the newest.
     fn draft_of(&self, side: usize, about: Option<&str>) -> Option<Place> {
         let drafts = self.sides[side].drafts();
@@ -256,7 +287,7 @@ impl Inner {
 
     /// Another device does something to a draft. Whether it could.
     fn act(&self, book: &mut Book, side: usize, draft: &Place, act: Act, word: &str) -> bool {
-        self.look_around(book, true);
+        self.look_between(book);
         let gmail = &self.sides[side];
         let drafts = gmail.drafts();
         let Some((_, message)) = drafts.iter().find(|(id, _)| id == draft) else {
@@ -286,7 +317,9 @@ impl Inner {
             name(side, message.as_str())
         ));
         book.record.acts.push((act, word.to_owned()));
-        let tried = book.tried.extract_if(.., |(place, _)| place == draft);
+        let tried = book
+            .tried
+            .extract_if(.., |((at, place), _)| *at == side && place == draft);
         let tried: Vec<_> = tried.map(|(_, mail)| mail).collect();
         if act != Act::Sent && act != Act::TextAndSent {
             book.record.orphaned.extend(tried);
@@ -300,6 +333,16 @@ impl Inner {
             book.theirs += 1;
             mail.internet_id = Some(format!("elsewhere-{}@mail.example.com", book.theirs));
             assert!(gmail.rewrite_draft(draft, &written(&mail)).is_some());
+            let place = (side, draft.clone());
+            if book.unheard.contains(&place) {
+                book.apart.push(place.clone());
+            }
+            if book.apart.contains(&place) {
+                let drafts = gmail.drafts();
+                let now = drafts.iter().filter(|(id, _)| id == draft);
+                let now = now.map(|(_, message)| name(side, message.as_str()));
+                book.record.apart.extend(now);
+            }
         }
         if matches!(act, Act::Sent | Act::TextAndSent) {
             assert!(gmail.send_draft(draft).is_some());
@@ -315,6 +358,19 @@ impl Inner {
             });
         }
         self.look_around(book, false);
+        if matches!(act, Act::Sent | Act::TextAndSent)
+            && book.apart.contains(&(side, draft.clone()))
+            && let Some((_, mail)) = book.record.went.last()
+        {
+            // my-mail never heard of the draft, and now it has another name and another text: nobody can know it again.
+            book.record.excused.push(mail.id.clone());
+        }
+        if act == Act::Sent
+            && book.unheard.contains(&(side, draft.clone()))
+            && let Some((_, mail)) = book.record.went.last()
+        {
+            book.record.sent_unheard.push(mail.id.clone());
+        }
         true
     }
 
@@ -327,10 +383,13 @@ impl Inner {
             .into_iter()
             .find(|(id, _)| Some(id) == draft.as_ref());
         if let Some((id, message)) = draft
-            && !book.tried.iter().any(|(tried, _)| *tried == id)
+            && !book
+                .tried
+                .iter()
+                .any(|(tried, _)| *tried == (side, id.clone()))
             && let Some(message) = self.sides[side].message(&message)
         {
-            book.tried.push((id, mail_of(side, &message)));
+            book.tried.push(((side, id), mail_of(side, &message)));
         }
     }
 
@@ -411,13 +470,20 @@ impl Ear {
         let (at, due, wait) = {
             let inner = self.inner.upgrade()?;
             let mut book = inner.book();
-            inner.look_around(&mut book, true);
+            inner.look_between(&mut book);
             let line = format!("{}: {request}", self.side + 1);
             book.log.push(line);
             if book.cut.contains(request) {
                 return Some(Fault::status(503, "backendError"));
             }
             let at = self.moment(&mut book, request)?;
+            if at == Moment::Send {
+                // A draft goes once, whichever attempt it was.
+                let about = inner.draft_of(self.side, book.about[self.side].as_deref());
+                book.tried.retain(|((side, tried), _)| {
+                    (*side, Some(tried)) != (self.side, about.as_ref())
+                });
+            }
             let is_slow = match &book.slow {
                 Some((Slow::At(what), _)) => *what == at,
                 Some((Slow::Draft(side, draft), _)) => {
@@ -442,7 +508,15 @@ impl Ear {
         let inner = self.inner.upgrade()?;
         let mut book = inner.book();
         if let Some((draft, act, word)) = due.act {
-            inner.act(&mut book, self.side, &draft, act, &word);
+            let is_done = inner.act(&mut book, self.side, &draft, act, &word);
+            if is_done
+                && at == Moment::Bin
+                && matches!(act, Act::Sent | Act::TextAndSent)
+                && let Some(id) = book.record.went.last().map(|(_, mail)| mail.id.clone())
+            {
+                // Between the last look at it and its deletion, when the mail goes from another account by now.
+                book.record.excused.push(id);
+            }
         }
         let is_late = book.late_until.is_some_and(|until| Instant::now() < until);
         if at == Moment::Look && due.wrong.is_none() && !is_late {
@@ -454,6 +528,9 @@ impl Ear {
         }
         if request.starts_with(PIECE) && is_unanswered {
             book.cut.insert(request.to_owned());
+        }
+        if at == Moment::Make && matches!(due.wrong, Some(Wrong::Late)) {
+            book.late_makes.insert(self.side);
         }
         if at == Moment::Send && matches!(due.wrong, Some(Wrong::NotDone)) {
             inner.tried(&mut book, self.side);
@@ -471,10 +548,19 @@ impl Ear {
                 return;
             };
             let mut book = inner.book();
+            let before: BTreeSet<String> = book.drafts.keys().cloned().collect();
             inner.look_around(&mut book, true);
+            if request.starts_with(BATCH) {
+                // The drafts that are looked through are known by their `Message-ID`.
+                book.unheard.retain(|(side, _)| *side != self.side);
+            }
             let Some(at) = self.moment(&mut book, request) else {
                 return;
             };
+            if at == Moment::Make && book.cut.contains(request) {
+                let made = inner.new_drafts(&book, self.side, &before);
+                book.unheard.extend(made);
+            }
             if let Some((_, at, how)) = book.after.take_if(|(first, ..)| *first == at) {
                 // The client may ask a second time by itself. An upload that is cut off stays so.
                 let times = if matches!(at, Moment::Make | Moment::Write) {

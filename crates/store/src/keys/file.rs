@@ -72,7 +72,16 @@ pub(crate) fn is_name(name: &str) -> bool {
 ///
 /// **None only if every file here says so.** Of one that is damaged, or was being made, nobody knows. No my-mail may run.
 pub(crate) fn has_own_keys(folder: &Path) -> Precious {
-    let entries = match fs::read_dir(folder) {
+    // SQLite refuses a link anywhere in the path, and there may be one above our folders: `/home` is one on some systems.
+    let above = folder.parent().zip(folder.file_name());
+    let folder = match above.map(|(above, name)| Ok(above.canonicalize()?.join(name))) {
+        Some(Ok(folder)) => folder,
+        Some(Err::<_, io::Error>(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Precious::None;
+        }
+        Some(Err(_)) | None => return Precious::Unknown,
+    };
+    let entries = match fs::read_dir(&folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Precious::None,
         Err(_) => return Precious::Unknown,

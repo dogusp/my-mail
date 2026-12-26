@@ -44,6 +44,7 @@ pub mod qobject {
         #[qproperty(QString, failure_details, READ, NOTIFY)]
         #[qproperty(QString, step, READ, NOTIFY)]
         #[qproperty(i32, piece, READ, NOTIFY)]
+        #[qproperty(i32, turns, READ, NOTIFY)]
         #[qproperty(QString, title, READ, NOTIFY)]
         #[qproperty(QString, message, READ, NOTIFY)]
         #[qproperty(bool, busy, READ, NOTIFY)]
@@ -229,6 +230,7 @@ pub struct KeysRust {
     failure_details: QString,
     step: QString,
     piece: i32,
+    turns: i32,
     title: QString,
     message: QString,
     busy: bool,
@@ -261,6 +263,7 @@ impl Default for KeysRust {
             failure_details: face.failure_details.to_qt(),
             step: face.step.to_qt(),
             piece: face.piece.to_qt(),
+            turns: face.turns.to_qt(),
             title: face.title.to_qt(),
             message: face.message.to_qt(),
             busy: face.busy.to_qt(),
@@ -349,6 +352,7 @@ impl qobject::KeyPage {
             send_along => send_along_changed,
             can_publish => can_publish_changed,
             piece => piece_changed,
+            turns => turns_changed,
         });
         done
     }

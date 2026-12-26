@@ -2128,7 +2128,8 @@ have only what works there: the commands and "Move to Projects", not the folders
 
 ### 3.27 The calendar and its views (drawn and approved on 2026-12-23, board Cal1Views)
 
-In the same window as mail (`Ctrl+2`). It opens on today in the view used last, the first time in **Work week**. `Ctrl+N` makes what is on screen: an
+In the same window as mail (`Ctrl+2`). It opens on today in the view used last, the first time in **Work week**. Another view keeps today, also on
+a weekend, when the work week around it doesn't show it. `Ctrl+N` makes what is on screen: an
 event here.
 
 **The left pane** (240, as in mail), from top to bottom:
@@ -2469,7 +2470,8 @@ so only when nothing came of it; with a reason it is "Couldn't save “Lunch wit
 **Telling people** waits for the Undo send time (§3.8), as mail does: "Sending “Release retrospective” to 4 people in 10 s", "Telling 5 people about
 the new time in 10 s" (with "Add a message"), "Telling 5 people about the change in 10 s" for anything else, "Cancelling “Design review”: 5 people are told in 10 s", "Declined “Q1 planning”. Priya Raman is told in
 10 s", each with Undo. With Undo send off it goes at once and there is no Undo. Without people: "Moved “Focus time” to Thu 17 December, 14:00",
-"Deleted “Pick up the car”", "Saved “Lunch with Sam” for Fri 18 December, 12:30" (Undo). An invitation whose fate is not known is never sent again by
+"Deleted “Pick up the car”", "Saved “Lunch with Sam” for Fri 18 December, 12:30" (Undo). An event that is deleted while nobody was told of it yet goes to no
+server at all: there is no invitation and no cancellation. An invitation whose fate is not known is never sent again by
 itself: the calendar is asked first, then "my-mail isn't sure the invitation “Offsite” was sent." (Show). When Undo comes as the change is leaving:
 "Too late to take that back: “Design review” is saved.", "… “Design review” is cancelled.", "… your answer to “Design review” is sent." (approved without a drawing, 2026-12-25).
 
@@ -3159,6 +3161,8 @@ offline sign on what waits, "Offline · changes are kept" and "1 change waiting"
 Google didn't answer." (Try again). Deleting asks nothing: "Deleted Oskar Falk" (Undo). An account from before contacts: a notice in the list, "Your
 contacts are not here yet", "my-mail needs one more permission from Microsoft to show your contacts. Your mail goes on as before.", **Allow
 contacts**, "Not now" (gone until the account's page is opened).
+An account that needs its sign-in: the same notice with "Sign in again to keep the contacts of Work up to date." and Sign in, as over the calendar;
+without any contacts yet it is the page.
 
 **With a screen reader**: "Lena Fischer, Platform lead, Example Ltd, favourite, 1 of 214"; "Group, Platform team, 11 people"; the letters are
 headings.

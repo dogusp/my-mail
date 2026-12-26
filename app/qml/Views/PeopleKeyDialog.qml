@@ -21,7 +21,12 @@ Dialog {
         item.firstItem.forceActiveFocus(keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }
 
+    // The step that was opened last, by its number. A new one can come while the last fades away, of the same kind too: the end of that
+    // fade must not close it.
+    property int seen: 0
+
     function follow() {
+        seen = people.turn
         if (step.length === 0) {
             close()
             return
@@ -51,7 +56,16 @@ Dialog {
 
     onStepChanged: Qt.callLater(follow)
     Component.onCompleted: if (step.length > 0) Qt.callLater(follow)
-    onClosed: if (step.length > 0) people.closeStep()
+    onClosed: if (step.length > 0 && people.turn === seen) people.closeStep()
+
+    Connections {
+        target: dialog.people
+
+        // The next company of the same file, too: the safe answer has the keyboard again.
+        function onTurnChanged() {
+            Qt.callLater(dialog.follow)
+        }
+    }
 
     contentItem: Item {
         implicitWidth: dialog.preferredWidth - 2 * Theme.space24
@@ -70,13 +84,6 @@ Dialog {
         Connections {
             target: dialog.people
 
-            // The next company of the same file: the safe answer has the keyboard again.
-            function onTitleChanged() {
-                if (dialog.trusting && dialog.visible) {
-                    steps.Accessible.announce(dialog.people.title)
-                    Qt.callLater(dialog.focusStep)
-                }
-            }
             function onProblemChanged() {
                 if (dialog.people.problem.length > 0)
                     steps.Accessible.announce(dialog.people.problem)

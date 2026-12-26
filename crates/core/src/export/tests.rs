@@ -371,6 +371,13 @@ impl Bench {
         stopped.await.unwrap();
     }
 
+    /// The end of the program: nothing of it writes any more.
+    async fn kill(&mut self) {
+        self.hub.abort();
+        let _ = (&mut self.hub).await;
+        disk::under_way::is_over().await;
+    }
+
     fn start_again(&mut self) {
         let (inputs, events, hub) = start(
             &self.store,
@@ -978,8 +985,7 @@ async fn ended_at_any_moment_nothing_is_lost_or_there_twice() {
             if is_kind {
                 bench.shut().await;
             } else {
-                bench.hub.abort();
-                let _ = (&mut bench.hub).await;
+                bench.kill().await;
             }
             ends += 1;
             {
@@ -1068,7 +1074,8 @@ static ROOM: AtomicU64 = AtomicU64::new(100 * GIB);
 async fn a_full_disk_loses_nothing() {
     let mut bench = Bench::with(|_| Some(ROOM.load(Ordering::SeqCst))).await;
     bench.usual(4).await;
-    bench.plan("i2", &[Plan::Full]);
+    // Until that was seen: it is tried again by itself.
+    bench.plan("i2", &vec![Plan::Full; 10_000]);
     // Before it begins, that is said.
     ROOM.store(1000, Ordering::SeqCst);
     bench.send(ExportCommand::Open);
@@ -1093,6 +1100,7 @@ async fn a_full_disk_loses_nothing() {
     bench.send(ExportCommand::Start);
     let waits = bench.waits(ExportReason::PlaceFull).await;
     assert!(waits.until.is_some());
+    bench.plan("i2", &[]);
     let row = bench.ended().await;
     assert_eq!(
         (row.state, row.written, row.failed),

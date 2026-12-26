@@ -724,6 +724,7 @@ fn companies_are_asked_about_one_after_another() {
         ("trust", "Trust Example Ltd's certificate?")
     );
     assert_eq!(shown.groups.0.len(), 4);
+    let first = shown.turn;
     view.trust();
     let (task, command) = sent(&mut view);
     assert_eq!(
@@ -735,13 +736,16 @@ fn companies_are_asked_about_one_after_another() {
     );
     not_done(&mut view, task, KeyTrouble::DiskFull);
     assert_eq!(face(&view).problem, "The disk is full.");
+    assert_eq!(face(&view).turn, first, "still the same question");
     view.trust();
     let (task, _) = sent(&mut view);
     done(&mut view, task, KeysDone::CompanyTrusted([1; 32]));
     assert_eq!(face(&view).title, "Trust Example Group's certificate?");
+    assert!(![0, first].contains(&face(&view).turn), "another one");
     // "Don't trust it" sends nothing.
     view.close_step();
     assert_eq!((face(&view).step, view.take_effects()), ("", Vec::new()));
+    assert_eq!(face(&view).turn, 0);
 }
 
 /// A message that Mateo is said to have signed with this key.

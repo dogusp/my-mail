@@ -384,6 +384,11 @@ fn a_meeting_is_cancelled_with_a_few_words() {
         (face.act, face.back, face.tone, face.focused),
         ("Cancel the meeting", "Keep it", "negative", "message")
     );
+    // Its dialog fades away with its words, and another question has only its own.
+    let fading = Face::default().or_fading(&face);
+    assert_eq!((fading.kind, &fading.title), ("", &face.title));
+    assert_eq!((&fading.words, fading.back), (&face.words, "Keep it"));
+    assert_eq!(face.clone().or_fading(&Face::default()), face);
     run.logic.act_on(" We are all away. ");
     let (_, act, agreed) = run.asked();
     assert_eq!(

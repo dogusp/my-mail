@@ -271,6 +271,32 @@ TestCase {
         verify(h.start.visualFocus)
     }
 
+    // Asked for at the very end of the fade, before the dialog follows: the end of the fade was the last step's.
+    function test_a_step_that_comes_as_the_last_has_faded_away() {
+        const h = at("remove", true)
+        const next = () => {
+            if (!h.dialog.visible)
+                h.keys.show("limits")
+        }
+        h.dialog.visibleChanged.connect(next)
+        h.keys.step = ""
+        tryVerify(() => h.keys.step === "limits")
+        h.dialog.visibleChanged.disconnect(next)
+        tryVerify(() => h.dialog.opened)
+        verify(!h.keys.calls.includes("close"))
+    }
+
+    // The same once more while it fades away.
+    function test_the_same_step_again_while_it_fades_away() {
+        const h = at("limits", true)
+        keyClick(Qt.Key_Escape)
+        verify(h.dialog.keeper.leaving)
+        h.keys.show("limits")
+        wait(2 * Theme.fadeNormal + 50)
+        verify(h.dialog.opened)
+        verify(!h.keys.calls.includes("close"))
+    }
+
     function test_the_keyboard_stays_on_a_line_that_changes() {
         const h = at("manage", true)
         const action = visibleAll(h.dialog.contentItem, "keyRowAction")[1]

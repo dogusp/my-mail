@@ -61,12 +61,22 @@ pub const PLATFORM_THEME: &str = "generic";
 /// The environment variable Qt reads its platform theme from.
 pub const PLATFORM_THEME_VAR: &str = "QT_QPA_PLATFORMTHEME";
 
+/// The time a step of QML's garbage collector may take, in milliseconds: 0 has it collect in one go, as it did before Qt 6.8. Collecting
+/// step by step, Qt 6.12.1 now and then took the functions and properties from objects that were still there ("Cannot find member data",
+/// "… is not a function"), and a part of the window did nothing any more until it was closed. `main` sets it before anything else runs.
+pub const GC_STEP: &str = "0";
+
+/// The environment variable Qt reads [`GC_STEP`] from.
+pub const GC_STEP_VAR: &str = "QV4_GC_TIMELIMIT";
+
 /// What the application changed in its own environment at launch, with the user's values, so
 /// that a process it starts can be given the user's environment back (ARCHITECTURE.md §7).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchEnvironment {
     /// The user's `QT_QPA_PLATFORMTHEME`, or `None` when it was not set.
     pub platform_theme: Option<OsString>,
+    /// The user's `QV4_GC_TIMELIMIT`.
+    pub gc_step: Option<OsString>,
     /// The user's values of [`WEB_ENGINE_VARIABLES`], in its order.
     pub web_engine: [Option<OsString>; WEB_ENGINE_VARIABLES.len()],
 }
@@ -77,6 +87,7 @@ impl LaunchEnvironment {
     pub fn capture() -> Self {
         Self {
             platform_theme: std::env::var_os(PLATFORM_THEME_VAR),
+            gc_step: std::env::var_os(GC_STEP_VAR),
             web_engine: WEB_ENGINE_VARIABLES.map(std::env::var_os),
         }
     }
@@ -86,7 +97,10 @@ impl LaunchEnvironment {
         let theirs = WEB_ENGINE_VARIABLES
             .into_iter()
             .zip(&self.web_engine)
-            .chain([(PLATFORM_THEME_VAR, &self.platform_theme)]);
+            .chain([
+                (PLATFORM_THEME_VAR, &self.platform_theme),
+                (GC_STEP_VAR, &self.gc_step),
+            ]);
         for (name, value) in theirs {
             match value {
                 Some(value) => command.env(name, value),
@@ -775,6 +789,23 @@ mod tests {
         let mut command = Command::new("true");
         launch.restore_for(&mut command);
         assert_eq!(platform_theme(&command), Variable::Removed, "not inherited");
+    }
+
+    #[test]
+    fn a_child_collects_its_garbage_as_the_user_says() {
+        for theirs in [None, Some(OsString::from("5"))] {
+            let launch = LaunchEnvironment {
+                gc_step: theirs.clone(),
+                ..LaunchEnvironment::default()
+            };
+            let mut command = Command::new("true");
+            launch.restore_for(&mut command);
+            let value = command
+                .get_envs()
+                .find(|(set, _)| *set == super::GC_STEP_VAR);
+            let expected = (OsStr::new(super::GC_STEP_VAR), theirs.as_deref());
+            assert_eq!(value, Some(expected));
+        }
     }
 
     #[test]

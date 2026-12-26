@@ -547,12 +547,13 @@ impl Courier {
                             .draft_copy_there(copy.id, seen(&found), DraftBefore::Stays);
                     there.await?;
                 }
-                // It was there, so another device took it away, or made something else of it under the same name.
-                OwnLook::Nothing | OwnLook::Unsure if was_taken(copy) && self.is_over(copy) => {
+                // It was there: the server said so, or something else has the name that nobody but us gave. So another device took it
+                // away, or made something else of it.
+                look if self.is_over(copy) && (look == OwnLook::Unsure || was_taken(copy)) => {
                     let gone = self.store.draft_copies_gone(self.draft, vec![copy.id]);
                     gone.await?;
                 }
-                OwnLook::Nothing | OwnLook::Unsure if self.is_over(copy) => {
+                _ if self.is_over(copy) => {
                     tracing::info!("a version of a draft never arrived");
                     self.store.forget_draft_copy(copy.id).await?;
                 }
@@ -1105,12 +1106,12 @@ impl Courier {
                             was_gone = true;
                             continue;
                         }
-                        // Something else has its name by now.
-                        OwnLook::Unsure if was_taken(copy) && (is_last || self.is_over(copy)) => {
+                        // Something else has its name by now, whether or not the server's answer was heard.
+                        OwnLook::Unsure if is_last || self.is_over(copy) => {
                             was_gone = true;
                             continue;
                         }
-                        OwnLook::Nothing | OwnLook::Unsure if is_last || self.is_over(copy) => None,
+                        OwnLook::Nothing if is_last || self.is_over(copy) => None,
                         OwnLook::Nothing | OwnLook::Unsure => {
                             is_left = true;
                             continue;

@@ -614,6 +614,27 @@ async fn one_that_was_taken_and_never_seen_is_asked_about() {
     hand.bench.stop().await;
 }
 
+/// The answer to a draft was lost, and another device wrote in it at once. It kept the name we gave it, so it is known that ours was
+/// there, and the user hears that there are two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_was_never_heard_of_and_changed_is_known_by_its_name() {
+    let mut hand = Hand::<Office<false>>::new().await;
+    hand.world.fail(Moment::Make, Wrong::Lost);
+    hand.world
+        .act_around(Moment::Make, true, Act::Text, "theirs".to_owned());
+    hand.bench.written(WORDS).await;
+    hand.bench.notice(is_said_to_be_gone).await;
+    let are_two = async || {
+        let drafts = hand.world.drafts();
+        drafts.len() == 2 && drafts.iter().any(|mail| mail.html.contains("theirs"))
+    };
+    hand.bench.until("ours is beside it", are_two).await;
+    // Said once, and nothing goes up again.
+    tokio::time::sleep(hand.bench.config.late_patience * 2).await;
+    assert_eq!(hand.world.drafts().len(), 2);
+    hand.bench.stop().await;
+}
+
 /// At Gmail it is known before the next version is there. Whoever presses Send meanwhile hears it first, and it goes when they press it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn at_gmail_send_stops_while_one_is_saved_beside_one_that_is_gone() {

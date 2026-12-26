@@ -187,6 +187,45 @@ TestCase {
         compare(host.question.calls, ["back"])
     }
 
+    // A key pressed right after `Esc` asks something new: the old question is over by then, and its fade closes nothing.
+    function test_a_question_right_after_the_way_back_data(): var {
+        return [{ tag: "a dialog", first: "losses", next: "cancel" }, { tag: "the menu", first: "which", next: "cancel" },
+                { tag: "a dialog, then the menu", first: "losses", next: "which" }]
+    }
+    function test_a_question_right_after_the_way_back(data: var) {
+        const host = createTemporaryObject(hostComponent, testCase, { width: 700, height: 620 })
+        const shownFor = (kind) => kind === "which" ? host.ask.menu : host.ask.dialog
+        host.question.show(data.first)
+        tryCompare(shownFor(data.first), "opened", true)
+        keyClick(Qt.Key_Escape)
+        compare(host.question.calls, ["back"])
+        host.question.show(data.next)
+        const next = shownFor(data.next)
+        tryCompare(next, "opened", true)
+        wait(2 * Theme.fadeNormal + 50)
+        verify(next.opened)
+        compare(host.question.calls, ["back"])
+        keyClick(Qt.Key_Escape)
+        tryCompare(next, "visible", false)
+        compare(host.question.calls, ["back", "back"])
+    }
+
+    // The core had one waiting: it comes as the first goes.
+    function test_the_question_that_waited_comes_at_the_way_back() {
+        const host = make("losses")
+        const next = () => {
+            if (host.question.kind === "" && host.question.calls.length === 1)
+                host.question.show("cancel")
+        }
+        host.question.serialChanged.connect(next)
+        keyClick(Qt.Key_Escape)
+        host.question.serialChanged.disconnect(next)
+        wait(2 * Theme.fadeNormal + 50)
+        verify(host.ask.dialog.opened)
+        compare(host.ask.dialog.title, "Cancel “Design review”?")
+        compare(host.question.calls, ["back"])
+    }
+
     function test_the_losses_are_named() {
         const host = make("losses")
         const dialog = host.ask.dialog

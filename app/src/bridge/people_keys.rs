@@ -68,6 +68,7 @@ pub mod qobject {
         #[qproperty(bool, always, READ, NOTIFY)]
         #[qproperty(QString, always_text, READ, NOTIFY)]
         #[qproperty(QString, step, READ, NOTIFY)]
+        #[qproperty(i32, turn, READ, NOTIFY)]
         #[qproperty(QString, title, READ, NOTIFY)]
         #[qproperty(QString, message, READ, NOTIFY)]
         #[qproperty(QString, notice, READ, NOTIFY)]
@@ -221,6 +222,7 @@ pub struct PeopleKeysRust {
     always: bool,
     always_text: QString,
     step: QString,
+    turn: i32,
     title: QString,
     message: QString,
     notice: QString,
@@ -255,6 +257,7 @@ impl Default for PeopleKeysRust {
             always: face.always.to_qt(),
             always_text: face.always_text.to_qt(),
             step: face.step.to_qt(),
+            turn: face.turn.to_qt(),
             title: face.title.to_qt(),
             message: face.message.to_qt(),
             notice: face.notice.to_qt(),
@@ -358,6 +361,7 @@ impl qobject::PeopleKeys {
             always => always_changed,
             always_text => always_text_changed,
             step => step_changed,
+            turn => turn_changed,
             title => title_changed,
             message => message_changed,
             notice => notice_changed,

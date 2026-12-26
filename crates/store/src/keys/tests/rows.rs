@@ -957,6 +957,17 @@ async fn whether_a_key_of_ones_own_is_here_is_known_without_opening_the_store() 
         "nothing was ever saved"
     );
     assert_eq!(has_own_keys(&folder.join("elsewhere")), Precious::None);
+    let nowhere = folder.join("elsewhere").join("keys");
+    assert_eq!(has_own_keys(&nowhere), Precious::None);
+    #[cfg(unix)]
+    {
+        // The way there leads over a link, as `/home` on some systems.
+        let links = tempfile::tempdir().unwrap();
+        let home = links.path().join("home");
+        std::os::unix::fs::symlink(folder.parent().unwrap(), &home).unwrap();
+        let there = home.join(folder.file_name().unwrap());
+        assert_eq!(has_own_keys(&there), Precious::None);
+    }
 
     world.store = KeyStore::open_in(&folder).await.unwrap();
     let theirs = others::new_peer(1, 1, None, 0, 5);

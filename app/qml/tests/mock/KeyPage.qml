@@ -20,6 +20,7 @@ QtObject {
     property string failureDetails
     property string step
     property int piece: 0
+    property int turns: 0
     property string title
     property string message
     property bool busy: false
@@ -49,6 +50,7 @@ QtObject {
     // A step as the board has it.
     function show(next: string) {
         piece += 1
+        turns += 1
         busy = false
         busyText = problem = passphraseProblem = notice = fileName = fileNote = message = ""
         needsPassword = firstKey = canPublish = false
@@ -232,6 +234,7 @@ QtObject {
     function close() {
         record("close")
         piece += 1
+        turns += 1
         step = ""
     }
 }

@@ -693,6 +693,17 @@ fn an_empty_place_says_why() {
         [Does::Send(ContactsCommand::Refresh)]
     );
 
+    // Refused is not away: only the user can help there.
+    bench.pane(|pane| {
+        (pane.accounts[0].is_loading, pane.accounts[0].trouble) =
+            (true, Some(Trouble::SignInAgain));
+    });
+    let words = "Sign in again to keep the contacts of Work up to date.";
+    assert_eq!(page(&bench), said("offline", "", words, "Sign in"));
+    assert_eq!(bench.face().banner.id, "", "said once");
+    bench.view.page_acted();
+    assert_eq!(bench.view.take_effects(), [Does::SignIn(work)]);
+
     // Another account's contacts are there: the question stands over them. Alone it is the page.
     bench.pane(|pane| pane.accounts[0].access = Access::Needed);
     let banner = bench.face().banner;
@@ -740,6 +751,26 @@ fn an_empty_place_says_why() {
     );
     bench.view.page_acted();
     assert_eq!(bench.view.take_effects(), [Does::AddAccount]);
+}
+
+/// As over the calendar: what is there stays, and it is said that it gets older.
+#[test]
+fn an_account_that_needs_its_sign_in_says_so_over_its_contacts() {
+    let mut bench = Bench::new(&FOUR);
+    let work = bench.work;
+    for trouble in [Trouble::Offline, Trouble::NoAnswer, Trouble::KeyringLocked] {
+        bench.pane(|pane| pane.accounts[0].trouble = Some(trouble));
+        assert_eq!(bench.face().banner.id, "", "{trouble:?}");
+        bench.view.banner_acted("sign-in");
+        assert_eq!(bench.view.take_effects(), []);
+    }
+    bench.pane(|pane| pane.accounts[0].trouble = Some(Trouble::SignInAgain));
+    let face = bench.face();
+    assert_eq!((&*face.banner.id, face.state), ("sign-in", "ready"));
+    let words = "Sign in again to keep the contacts of Work up to date.";
+    assert_eq!(face.banner.text, words);
+    bench.view.banner_acted("sign-in");
+    assert_eq!(bench.view.take_effects(), [Does::SignIn(work)]);
 }
 
 #[test]

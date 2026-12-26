@@ -355,7 +355,10 @@ impl qobject::CalendarQuestion {
 
     /// Copies the question into the properties, and tells last that there is another one.
     fn show(mut self: Pin<&mut Self>) {
-        let next = self.logic.face(&Calendar::system(Timestamp::now()));
+        let next = self
+            .logic
+            .face(&Calendar::system(Timestamp::now()))
+            .or_fading(&self.face);
         let before = std::mem::replace(&mut self.as_mut().rust_mut().face, next.clone());
         if before != next {
             show!(self, before, next, {

@@ -1433,13 +1433,16 @@ fn whatever_was_typed_has_done_its_duty_when_the_work_changes() {
     let _ = desk.sent();
     desk.fails(KeysWork::BringIn, KeyTrouble::WrongPassphrase);
     let asks = desk.face().piece;
+    let turns = desk.face().turns;
     desk.view.open_file("wrong");
     is_new(&desk, "its password was used");
     assert_ne!(asks, desk.face().piece);
+    assert_eq!(turns, desk.face().turns, "the step is the same one");
     let _ = desk.sent();
     desk.fails(KeysWork::BringIn, KeyTrouble::WrongPassphrase);
     desk.choose_key_file();
     is_new(&desk, "another file");
+    assert_ne!(turns, desk.face().turns, "a step of its own");
     let _ = desk.sent();
     desk.view.close();
     is_new(&desk, "closed");

@@ -881,6 +881,84 @@ async fn a_draft_nobody_heard_of_may_have_been_sent_elsewhere() {
     }
 }
 
+/// The same mail with these files, its text first.
+fn with_files(name: &str, text: &str, files: &[(&str, &str)]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut mail = format!(
+        "From: Ada <ada@example.com>\r\n{PEOPLE}Subject: Lunch\r\nDate: Thu, 24 Dec 2026 09:00:00 +0100\r\n\
+         Message-ID: <{name}@example.com>\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\n{text}\r\n"
+    );
+    for (kind, content) in files {
+        write!(
+            mail,
+            "--b\r\nContent-Type: {kind}\r\nContent-Disposition: attachment; filename=\"a.b\"\r\n\r\n{content}\r\n"
+        )
+        .unwrap();
+    }
+    (mail + "--b--\r\n").into_bytes()
+}
+
+/// The user saved a draft, wrote on and pressed Send within the same second, and another device sent the draft as it was before. The two
+/// have the same date, subject and people, and the later one didn't go.
+#[tokio::test]
+async fn an_earlier_version_of_the_same_second_is_not_this_one() {
+    let inside = "Subject: Inside\r\nContent-Type: text/plain\r\n\r\nOne\r\n";
+    let files = [
+        ("text/csv", "a,b"),
+        ("application/pdf", "PDF"),
+        ("message/rfc822", inside),
+    ];
+    let now = with_files("now", "At one?", &files);
+    for (sent, is_it) in [
+        (now.clone(), true),
+        (with_files("then", "At  one?\r\n", &files), true),
+        (with_files("then", "At two?", &files), false),
+        (with_files("then", "", &files), false),
+        (with_files("then", "At one?", &files[..2]), false),
+        (with_files("then", "At one?", &files[1..]), false),
+        (
+            with_files(
+                "then",
+                "At one?",
+                &[files[0], ("application/pdf", "PDF 2"), files[2]],
+            ),
+            false,
+        ),
+        (
+            with_files(
+                "then",
+                "At one?",
+                &[files[0], ("image/png", "PDF"), files[2]],
+            ),
+            false,
+        ),
+        (
+            with_files("then", "At one?", &[files[0], files[1], files[1], files[2]]),
+            false,
+        ),
+        (raw("then", PEOPLE, "Lunch"), false),
+    ] {
+        let bench = Bench::new().await;
+        // So only what is in it tells.
+        bench.gmail.keep_message_ids(false);
+        let letter = read(now.clone(), &["bo", "cy", "di"]).unwrap();
+        let what = String::from_utf8_lossy(&sent).into_owned();
+        let asked = AtGmail(State::Asked {
+            since: bench.gmail.history_id(),
+            at: Timestamp::now(),
+            named: vec![letter.internet_id().clone()],
+        });
+        bench.disk.write(&asked).unwrap();
+        let made = bench.post.client.create_draft(sent, None, &|_| {});
+        made.await.unwrap();
+        bench.send_elsewhere().await;
+        let laid = bench.lay(&letter).await;
+        let is_known = matches!(laid, Err(GmailPostError::SentElsewhere));
+        assert_eq!(is_known, is_it, "{laid:?}: {what}");
+    }
+}
+
 /// Which draft it is is written down before anything else is asked of it.
 #[tokio::test]
 async fn the_number_of_a_draft_is_written_down_at_once() {

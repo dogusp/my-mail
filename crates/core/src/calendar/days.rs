@@ -355,8 +355,8 @@ impl Stretch {
         }
     }
 
-    /// The day to ask for when the view or the room for it changes: today, if it is on the screen, and otherwise what one
-    /// was looking at.
+    /// The day to ask for when the view or the room for it changes: today, if it is on the screen or was asked for (on a Saturday the
+    /// work week around it doesn't show it), and otherwise what one was looking at.
     #[must_use]
     pub fn anchor_for(&self, view: View, today: Day) -> Day {
         let shows_today = match self.view {
@@ -364,7 +364,7 @@ impl Stretch {
             View::Month => {
                 self.anchor.date().0 == today.date().0 && self.anchor.date().1 == today.date().1
             }
-            _ => self.days.contains(&today),
+            _ => self.anchor == today || self.days.contains(&today),
         };
         match (shows_today, self.view, view) {
             (true, ..) => today,
@@ -605,6 +605,14 @@ pub(super) mod tests {
         let later = Stretch::new(View::Week, day(2027, 1, 13), 7, &week);
         assert_eq!(later.anchor_for(View::Day, today), day(2027, 1, 11));
         assert_eq!(later.anchor_for(View::Month, today), day(2027, 1, 13));
+        // On a Saturday the work week shows Monday to Friday. The day it was opened on is today all the same, and another week's isn't.
+        let saturday = day(2026, 12, 19);
+        let work = Stretch::new(View::WorkWeek, saturday, 7, &week);
+        assert!(work.is_whole && !work.days.contains(&saturday));
+        assert_eq!(work.anchor_for(View::Day, saturday), saturday);
+        assert_eq!(work.anchor_for(View::Day, today), today);
+        let next = Stretch::new(View::WorkWeek, saturday.plus(7), 7, &week);
+        assert_eq!(next.anchor_for(View::Day, saturday), day(2026, 12, 21));
         let few = Stretch::new(View::Week, day(2027, 1, 13), 3, &week);
         assert_eq!(few.anchor_for(View::Week, today), day(2027, 1, 13));
         // 30 November stands in December's first week.

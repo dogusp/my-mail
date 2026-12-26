@@ -10,6 +10,7 @@
 //! - A draft that is gone may have been sent from another device: nobody knows, and it is never made anew by itself.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use my_mail_model::ServerId;
 use my_mail_provider::gmail_post::{
@@ -57,11 +58,11 @@ pub(super) async fn hand_over(
     stop: impl Future<Output = ()>,
 ) -> Laid {
     let mut stop = std::pin::pin!(stop);
-    let mut is_other_kept = false;
+    let is_other_kept = AtomicBool::new(false);
     let ready = tokio::select! {
         biased;
         () = &mut stop => Err(NotHanded::Stopped),
-        ready = lay(store, post, &letter, notes, &mut is_other_kept) => ready,
+        ready = lay(store, post, &letter, notes, &is_other_kept) => ready,
     };
     let handed = match ready {
         Ok(Lies::There(at)) => {
@@ -88,7 +89,7 @@ pub(super) async fn hand_over(
     };
     Laid {
         handed,
-        is_other_kept,
+        is_other_kept: is_other_kept.into_inner(),
     }
 }
 
@@ -109,7 +110,7 @@ async fn lay(
     post: &GmailPost,
     letter: &Letter<'_>,
     notes: &impl Notes,
-    is_other_kept: &mut bool,
+    is_other_kept: &AtomicBool,
 ) -> Result<Lies, NotHanded> {
     let one = letter.one;
     let sealed = read(store, one).await?;
@@ -126,9 +127,14 @@ async fn lay(
             }
             // As it is there, it is still a draft, so ours was not sent; and it is somebody else's text now.
             tracing::info!("a mail's draft at Gmail was changed elsewhere; it goes in another");
-            let laid = post.lay(&sealed, thread, None, note).await?;
-            *is_other_kept = true;
-            laid
+            // Once the new one is noted nothing here knows of the other any more. So the user hears of it, whatever becomes of this
+            // attempt.
+            let written = async |at: AtGmail| {
+                note(at).await?;
+                is_other_kept.store(true, Ordering::Relaxed);
+                Ok(())
+            };
+            post.lay(&sealed, thread, None, written).await?
         }
         Err(GmailPostError::Gone) => {
             let Some(so_far) = so_far else {

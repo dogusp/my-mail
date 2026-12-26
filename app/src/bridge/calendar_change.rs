@@ -178,6 +178,20 @@ pub(crate) struct Face {
     pub(crate) focused: &'static str,
 }
 
+impl Face {
+    /// With no question open, the words of the last one stay: its dialog is still fading away.
+    pub(crate) fn or_fading(self, last: &Self) -> Self {
+        if self.kind.is_empty() {
+            Self {
+                kind: "",
+                ..last.clone()
+            }
+        } else {
+            self
+        }
+    }
+}
+
 impl Default for Face {
     fn default() -> Self {
         Self {

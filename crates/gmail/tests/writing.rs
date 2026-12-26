@@ -360,6 +360,25 @@ async fn an_update_nobody_answers_for_is_open() {
     assert_eq!(gmail.message(&there.message_id).unwrap().raw, letter("2"));
 }
 
+/// Another device sends the draft while its new text is on the way: nothing takes its place, and it is said to be gone.
+#[tokio::test]
+async fn a_draft_sent_during_its_update_is_gone() {
+    let (gmail, client) = mailbox().await;
+    let draft = client
+        .create_draft(letter("1"), None, &quiet)
+        .await
+        .unwrap();
+    // More than one piece.
+    let mut large = letter("2");
+    large.resize(9 * 1024 * 1024, b'x');
+    let send = |_| {
+        gmail.send_draft(&draft.id);
+    };
+    let error = client.update_draft(&draft, large, &send).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(gmail.drafts().len(), 0);
+}
+
 #[tokio::test]
 async fn sessions_that_are_always_lost_end() {
     let (gmail, client) = mailbox().await;

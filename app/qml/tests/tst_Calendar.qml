@@ -1366,6 +1366,45 @@ TestCase {
         keyClick(Qt.Key_Escape)
         tryCompare(panel, "visible", false)
     }
+    // The core tells more of an event a moment after it is shown, and the buttons are made anew: the one with the keyboard keeps it, there
+    // and in the foot, and an Enter does what it says.
+    function test_the_keys_stay_on_their_button_when_more_is_told_data(): var {
+        return [{ tag: "the first", button: "action-accept", call: "act accept" }, { tag: "another", button: "action-decline", call: "act decline" },
+                { tag: "a link", button: "action-propose", call: "act propose" }, { tag: "in the foot", button: "tool-reply", call: "act reply" }]
+    }
+    function test_the_keys_stay_on_their_button_when_more_is_told(data: var) {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const panel = look(host, "invitation", "Q1 planning", 3)
+        const before = part(panel, data.button)
+        before.forceActiveFocus(Qt.TabFocusReason)
+        const more = one => Object.assign({ note: "They hear of it" }, one)
+        host.details.actions = host.details.actions.map(more)
+        host.details.foot = host.details.foot.map(more)
+        const after = part(panel, data.button)
+        verify(after !== before, "it was made anew")
+        verify(after.activeFocus)
+        verify(after.visualFocus)
+        // The one that comes with the Enter that opened the panel still does nothing.
+        wait(after.hold.gap + 20)
+        host.details.calls = []
+        keyClick(Qt.Key_Return)
+        tryVerify(() => host.details.calls.includes(data.call))
+    }
+    // The one with the keyboard isn't offered any more: the first has it, and a press that was meant for the other does nothing.
+    function test_the_keys_of_a_button_that_went_answer_nothing_data(): var {
+        return [{ tag: "a button", list: "actions", button: "action-accept", next: "action-maybe" },
+                { tag: "in the foot", list: "foot", button: "tool-reply", next: "tool-window" }]
+    }
+    function test_the_keys_of_a_button_that_went_answer_nothing(data: var) {
+        const host = make("fillWorkWeek", { width: 1240, height: 740 })
+        const panel = look(host, "invitation", "Q1 planning", 3)
+        part(panel, data.button).forceActiveFocus(Qt.TabFocusReason)
+        host.details.calls = []
+        host.details[data.list] = host.details[data.list].slice(1)
+        verify(part(panel, data.next).activeFocus)
+        keyClick(Qt.Key_Return)
+        compare(host.details.calls, [])
+    }
     // Delete was used last in the foot, and the next event is opened with a double Enter.
     function test_a_second_enter_deletes_nothing_after_delete_was_used() {
         const host = make("fillWorkWeek", { width: 1240, height: 740 })

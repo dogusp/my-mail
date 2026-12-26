@@ -148,6 +148,8 @@ pub(crate) struct Face {
     pub(crate) step: &'static str,
     /// Another number each time what was typed has done its duty: every field for a passphrase empties itself then.
     pub(crate) piece: i32,
+    /// Another number for each step that begins, of the same kind too.
+    pub(crate) turns: i32,
     pub(crate) title: String,
     pub(crate) message: String,
     pub(crate) busy: bool,
@@ -1332,6 +1334,7 @@ impl KeysView {
 
     fn step_face(&self, mut face: Face, calendar: &Calendar) -> Face {
         face.piece = self.piece.number();
+        face.turns = self.piece.turns();
         let Some(step) = self.piece.step() else {
             return face;
         };

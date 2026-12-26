@@ -78,6 +78,8 @@ fn headless(command: &mut Command) -> &mut Command {
         .env("QT_QPA_PLATFORM", "offscreen")
         .env("QT_FORCE_STDERR_LOGGING", "1")
         .env("QT_QUICK_CONTROLS_STYLE", "Basic")
+        // As in the application.
+        .env(my_mail::GC_STEP_VAR, my_mail::GC_STEP)
         .env_remove("QT_LOGGING_RULES")
         .env_remove("QML_IMPORT_PATH")
         .env_remove("QML2_IMPORT_PATH")

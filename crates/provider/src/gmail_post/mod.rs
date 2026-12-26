@@ -482,7 +482,7 @@ impl GmailPost {
         Ok(ours.map_or(GmailLook::Unsure, GmailLook::Sent))
     }
 
-    /// The one of these sent messages that is this message, by its date, subject and people.
+    /// The one of these sent messages that is this message, by its date, subject, people and content.
     async fn ours_of(
         &self,
         letter: &GmailLetter,
@@ -491,9 +491,10 @@ impl GmailPost {
         for message in sent.iter().filter(|message| letter.is_like(message)) {
             // The form of a list has no Bcc, and several parcels of one mail differ in nothing else.
             let whole = self.client.full_message(&message.id).await?;
-            let headers = whole.and_then(|whole| whole.content).map(|top| top.headers);
-            if headers.is_some_and(|headers| letter.has_these_people(&headers))
-                && let Some(id) = server_id(&message.id)
+            let content = whole.and_then(|whole| whole.content);
+            if content.is_some_and(|top| {
+                letter.has_these_people(&top.headers) && letter.has_this_content(&top)
+            }) && let Some(id) = server_id(&message.id)
             {
                 return Ok(Some(id));
             }

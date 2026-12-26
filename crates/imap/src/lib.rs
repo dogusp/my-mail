@@ -46,7 +46,7 @@ mod structure;
 mod uids;
 
 pub use act::{Acted, Flag, Moved, NewPlace};
-pub use append::{NewMessage, Replaced};
+pub use append::{NewMessage, OldMessage, Replaced};
 pub use capability::{Capabilities, Feature};
 pub use changes::{FolderChanges, FolderCheck, KnownFolder, SyncLevel};
 pub use client::{Credentials, ImapClient, Lease, WatchEnd};

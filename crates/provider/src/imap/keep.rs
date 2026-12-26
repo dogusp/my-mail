@@ -15,8 +15,8 @@
 //!   there are two drafts. The new one is safe before the old one is touched.
 
 use my_mail_imap::{
-    Connection, Flag, FolderRef, ImapError, MailboxName, MessageRecord, NewMessage, NewPlace, Uid,
-    UidSet, UidValidity,
+    Connection, Flag, FolderRef, ImapError, MailboxName, MessageRecord, NewMessage, NewPlace,
+    OldMessage, Uid, UidSet, UidValidity,
 };
 use my_mail_model::{InternetId, ServerId, Timestamp};
 use tokio::io::AsyncRead;
@@ -315,9 +315,10 @@ impl ImapMailbox {
             return Ok(KeptDraft { new, old: said });
         };
         said = match (replaced, &new) {
-            (Some(true), _) => OldDraft::Removed,
+            (Some(OldMessage::Removed), _) => OldDraft::Removed,
+            (Some(OldMessage::Gone), _) => OldDraft::Gone,
             // Not in one step: the size was another than was given, or the server would not. Here the new one is known by its name.
-            (None | Some(false), Kept::There(copy)) => {
+            (None | Some(OldMessage::Left), Kept::There(copy)) => {
                 let new_one = MessageAt::read(&copy.server_id);
                 match new_one.map(|at| (at.is(&ready.at), at)) {
                     Some((Some(true), _)) => OldDraft::Same,
@@ -521,8 +522,8 @@ impl ImapMailbox {
         }
     }
 
-    /// Puts a message into a folder unless it is there, in place of `old` if one is given. The second answer says whether that
-    /// one is gone; `None` when it was not touched.
+    /// Puts a message into a folder unless it is there, in place of `old` if one is given. The second answer says what became
+    /// of that one; `None` when it was not touched.
     async fn put(
         &self,
         connection: &mut Connection,
@@ -531,7 +532,7 @@ impl ImapMailbox {
         message: OwnMessage<'_>,
         flags: &[Flag],
         old: Option<(UidValidity, Uid)>,
-    ) -> Result<(Kept, Option<bool>), ProviderError> {
+    ) -> Result<(Kept, Option<OldMessage>), ProviderError> {
         let put = self.put_into(connection, folder, place, message, flags, old);
         let (kept, replaced) = put.await?;
         Ok((self.kept_held(connection, kept).await?, replaced))
@@ -545,7 +546,7 @@ impl ImapMailbox {
         message: OwnMessage<'_>,
         flags: &[Flag],
         old: Option<(UidValidity, Uid)>,
-    ) -> Result<(Kept, Option<bool>), ProviderError> {
+    ) -> Result<(Kept, Option<OldMessage>), ProviderError> {
         let validity = validity_of(connection, &place.name).await?;
         let at = FolderRef {
             name: &place.name,
@@ -579,7 +580,7 @@ impl ImapMailbox {
                 if let Some(error) = &replaced.error {
                     tracing::debug!(%error, "an old draft is still there");
                 }
-                (replaced.place, Some(replaced.old_removed))
+                (replaced.place, Some(replaced.old))
             }
             None => (connection.append(&place.name, new).await?, None),
         };

@@ -24,7 +24,15 @@ Dialog {
             item.forceActiveFocus(dialog.keyboardFocus ? Qt.TabFocusReason : Qt.PopupFocusReason)
     }
 
+    // The step that was opened last, and its number. A new one can come while the last fades away, of the same kind too: the end of
+    // that fade must not close it.
+    property int seen: 0
+    property string seenStep
+
     function follow() {
+        const isSame = step === seenStep
+        seen = keys.turns
+        seenStep = step
         if (step.length === 0) {
             close()
             return
@@ -33,6 +41,8 @@ Dialog {
         const keyboard = holder !== null && holder.visualFocus === true
         // One that comes while the last fades away opens it again.
         if (visible && !keeper.leaving) {
+            if (isSame)
+                return
             keyboardFocus = keyboardFocus || keyboard
             contentItem.Accessible.announce(keys.title)
             Qt.callLater(focusStep)
@@ -53,8 +63,15 @@ Dialog {
 
     onStepChanged: Qt.callLater(follow)
     Component.onCompleted: if (step.length > 0) Qt.callLater(follow)
+    Connections {
+        target: dialog.keys
+
+        function onTurnsChanged() {
+            Qt.callLater(dialog.follow)
+        }
+    }
     onClosed: {
-        if (step.length > 0)
+        if (step.length > 0 && keys.turns === seen)
             keys.close()
         if (showsDamaged) {
             showsDamaged = false

@@ -279,9 +279,11 @@ fn the_rules_in_the_smallest_window() {
     let mut app = desk.app();
     first_sign_in(&desk, &mut app);
     open_settings(&mut app, 3, "Rules");
+    // Until they are read no new one can be made, and the way back would get the keyboard.
+    app.expect(&shown(2, 2, ""));
     desk.picture("rules-sections");
     app.press(&[keysym::RETURN]);
-    app.expect_each(&[&shown(2, 2, ""), "focus moved item=newRule "]);
+    app.focus("newRule");
     tab_to(&mut app, "ruleList");
     desk.picture("rules-page");
     app.press(&[keysym::MENU]);

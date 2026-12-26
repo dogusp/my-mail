@@ -458,8 +458,7 @@ async fn ended_at_any_question_every_file_is_there_once() {
                     bench.saved()
                 );
             } else {
-                bench.hub.abort();
-                let _ = (&mut bench.hub).await;
+                bench.kill().await;
             }
             bench.shelves.silent = Arc::default();
             bench.shelves.ends_after(Some(ends));

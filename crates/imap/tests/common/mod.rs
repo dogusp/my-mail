@@ -1191,11 +1191,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Talk<S> {
         let shown = self.with_open(|folder| {
             let mut shown = String::new();
             for uid in wanted {
+                // Another device may have taken it away since: a server says nothing of it then.
+                let at = folder.mails.iter().position(|mail| mail.uid == uid);
+                let Some(place) = at else {
+                    continue;
+                };
                 for flag in flags.trim_matches(['(', ')']).split(' ') {
                     folder.flag(uid, flag, how.starts_with('+'));
                 }
-                let at = folder.mails.iter().position(|mail| mail.uid == uid);
-                let place = at.unwrap();
                 let flags = joined(&folder.mails[place].flags);
                 write!(
                     shown,

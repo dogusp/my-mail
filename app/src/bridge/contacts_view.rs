@@ -921,6 +921,9 @@ impl ContactsView {
                 "my-mail still suggests the people you write to. They come from your mail on this computer.",
                 "Add a contacts account",
             ),
+            "offline" if let Some(account) = self.signed_out() => {
+                words("", &sign_in_words(data, account), "Sign in")
+            }
             "offline" => {
                 let of = self.of_list();
                 let trouble = of.iter().find(|known| known.trouble.is_some());
@@ -978,7 +981,24 @@ impl ContactsView {
         (String::new(), text, action)
     }
 
+    /// An account of the list whose contacts can't be asked for before it is signed in again.
+    fn signed_out(&self) -> Option<AccountId> {
+        let mut of = self.of_list().into_iter();
+        let one = of.find(|known| known.trouble == Some(my_mail_core::Trouble::SignInAgain));
+        one.map(|known| known.account)
+    }
+
     fn banner(&self, data: &MailData) -> Bar {
+        // Before the first contacts came the page says it.
+        if let Some(account) = self.signed_out().filter(|_| self.state() != "offline") {
+            return Bar {
+                id: "sign-in".to_owned(),
+                icon: "warning",
+                title: "",
+                text: sign_in_words(data, account),
+                actions: vec![Action::new("sign-in", "Sign in", "", "secondary")],
+            };
+        }
         let needs = self
             .needs()
             .filter(|known| !known.is_asked_later && !self.here().is_empty());
@@ -1607,7 +1627,10 @@ impl ContactsView {
                 }))),
             },
             "no-account" => self.does(Does::AddAccount),
-            "offline" => self.ask(ContactsCommand::Refresh),
+            "offline" => match self.signed_out() {
+                Some(account) => self.does(Does::SignIn(account)),
+                None => self.ask(ContactsCommand::Refresh),
+            },
             "nothing" => {
                 if let (Spot::Group(group), true) = (self.spot, self.search.is_empty()) {
                     let name = self.title(&MailData::default());
@@ -1631,6 +1654,12 @@ impl ContactsView {
     }
 
     pub(crate) fn banner_acted(&mut self, id: &str) {
+        if id == "sign-in" {
+            if let Some(account) = self.signed_out() {
+                self.does(Does::SignIn(account));
+            }
+            return;
+        }
         let Some(account) = self.needs().map(|known| known.account) else {
             return;
         };
@@ -1715,6 +1744,12 @@ pub(crate) fn account_of(spot: Spot, pane: Option<&Pane>) -> Option<AccountId> {
         }
         _ => None,
     }
+}
+
+/// As the calendar says it.
+fn sign_in_words(data: &MailData, account: AccountId) -> String {
+    let name = data.name(account);
+    format!("Sign in again to keep the contacts of {name} up to date.")
 }
 
 /// Why the contacts of an account are not here.

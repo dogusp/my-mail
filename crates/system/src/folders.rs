@@ -255,6 +255,8 @@ mod tests {
         }
     }
 
+    // Its paths are absolute on no other system.
+    #[cfg(unix)]
     #[test]
     fn a_linux_desktop_writes_down_where_they_are() {
         let home = std::path::Path::new("/home/me");

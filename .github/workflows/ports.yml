@@ -172,7 +172,8 @@ jobs:
           retention-days: 3
 
   # The two crates whose tests take longest, side by side: on Windows the core took 17 minutes, and the store was cut off after 38
-  # (2026-12-25), most of them in the histories of calendars and contacts. No test is left out; `ports.py groups` looks at that.
+  # (2026-12-25), most of them in the histories of calendars and contacts; the core with all that was written since was cut off after 90,
+  # most of them in the stories of mails that are written. No test is left out; `ports.py groups` looks at that.
   core:
     name: ${{ matrix.part }} (${{ matrix.system }})
     needs: plan
@@ -181,18 +182,24 @@ jobs:
       fail-fast: false
       matrix:
         system: ${{ fromJSON(needs.plan.outputs.crates) }}
-        part: [Core, Store, Calendars and contacts]
+        part: [Core, Writing, Store, Calendars and contacts]
     runs-on: ${{ matrix.system }}
     timeout-minutes: 180
     steps:
       - *checkout
       - *prepare
 
-      - name: The core
+      - name: The core, without what is written
         if: matrix.part == 'Core'
-        timeout-minutes: 90
+        timeout-minutes: 150
         run: >-
-          "$PYTHON" .github/ports/ports.py crates 5-core my-mail-core
+          "$PYTHON" .github/ports/ports.py crates 5-core --without writing:: my-mail-core
+
+      - name: The core's writing
+        if: matrix.part == 'Writing'
+        timeout-minutes: 150
+        run: >-
+          "$PYTHON" .github/ports/ports.py crates 5-core-writing --only writing:: my-mail-core
 
       - name: The store, without its calendars and contacts
         if: matrix.part == 'Store'

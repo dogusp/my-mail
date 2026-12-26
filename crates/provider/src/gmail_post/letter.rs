@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use bytes::Bytes;
-use my_mail_gmail::{Headers, Message};
+use my_mail_gmail::{Headers, Message, Part, PartBody};
 use my_mail_mime::{MessageView, Mime};
 use my_mail_model::{EmailAddress, InternetId, Subject, Timestamp, address_key};
 
@@ -131,6 +131,77 @@ impl GmailLetter {
         Mime::read(headers.to_message_header())
             .is_ok_and(|mime| People::of(&mime.message()) == self.people)
     }
+
+    /// Whether this has the same texts and files. An earlier version of the mail, which another device can have sent, has the same people
+    /// and subject, and perhaps the same second.
+    pub(super) fn has_this_content(&self, root: &Part) -> bool {
+        let Ok(mime) = Mime::read(self.bytes.to_vec()) else {
+            return false;
+        };
+        let Some(ours) = mime.parts().next() else {
+            return false;
+        };
+        let (mut here, mut there) = (Vec::new(), Vec::new());
+        sealed_leaves(&ours, &mut here);
+        sent_leaves(root, &mut there);
+        // In any order.
+        for part in there {
+            let Some(at) = here.iter().position(|(kind, bytes)| {
+                *kind == part.media_type && has_these_bytes(part, bytes.as_deref())
+            }) else {
+                return false;
+            };
+            here.swap_remove(at);
+        }
+        here.is_empty()
+    }
+}
+
+/// The parts without others inside, by their type and with what is in them. Gmail takes a message inside apart in its own way, so of that
+/// one there is only the type.
+fn sealed_leaves(part: &my_mail_mime::Part<'_>, leaves: &mut Vec<(String, Option<Vec<u8>>)>) {
+    let kind = part.media_type();
+    let name = kind.as_str().to_ascii_lowercase();
+    if kind.main_type() == "message" {
+        leaves.push((name, None));
+        return;
+    }
+    let mut children = part.children().peekable();
+    if children.peek().is_none() {
+        leaves.push((name, Some(part.decode())));
+    }
+    for child in children {
+        sealed_leaves(&child, leaves);
+    }
+}
+
+fn sent_leaves<'a>(part: &'a Part, leaves: &mut Vec<&'a Part>) {
+    if part.parts.is_empty() || part.media_type.starts_with("message/") {
+        leaves.push(part);
+        return;
+    }
+    for child in &part.parts {
+        sent_leaves(child, leaves);
+    }
+}
+
+/// Whether Gmail's part has them, as far as it says so. Of a text spaces and line ends don't count: a server may change them. Of a file,
+/// and of a text too long for the answer, it tells only how long it is.
+fn has_these_bytes(part: &Part, bytes: Option<&[u8]>) -> bool {
+    let Some(bytes) = bytes else {
+        return true;
+    };
+    let is_text = part.media_type.starts_with("text/");
+    let there: &[u8] = match &part.body {
+        PartBody::Here(there) if is_text => there,
+        PartBody::Empty if is_text => &[],
+        _ => return part.size == bytes.len() as u64,
+    };
+    let words = |bytes: &'_ [u8]| -> Vec<u8> {
+        let words = bytes.iter().filter(|byte| !byte.is_ascii_whitespace());
+        words.copied().collect()
+    };
+    words(there) == words(bytes)
 }
 
 /// Whether others than its readers see only the header. What is not certainly just signed counts as encrypted.

@@ -24,14 +24,24 @@ pub struct NewMessage<'a> {
     pub date: Option<Timestamp>,
 }
 
+/// What became of the draft another one was to replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldMessage {
+    /// It went, or is at least marked as deleted.
+    Removed,
+    /// It wasn't there any more, so nothing was replaced: another program moved it, removed it, or put a version of its own in its place.
+    Gone,
+    /// It is still there. [`Replaced::error`] says why, or else the new one was not to be seen and the old one was left alone.
+    Left,
+}
+
 /// What became of a draft that was to replace another.
 #[derive(Debug)]
 pub struct Replaced {
     /// Where the new one is, when the server said so.
     pub place: Option<NewPlace>,
-    /// Whether the old one is gone, or at least marked as deleted. If not, `error` says why, or else the new one was not to be
-    /// seen and the old one was left alone.
-    pub old_removed: bool,
+    /// What became of the old one.
+    pub old: OldMessage,
     /// Why the old one is still there.
     pub error: Option<ImapError>,
 }
@@ -123,6 +133,16 @@ impl Connection {
         self.check_size(message.size)?;
         self.at_for_change(folder).await?;
         if self.can(Feature::Replace) {
+            // A server says `OK` also when there was nothing to replace, so that is looked at right before. In the moment between the two
+            // nobody can know.
+            let there = self.look(Some(folder.validity), &UidSet::from(old)).await?;
+            if there.is_some_and(|there| there.is_empty()) {
+                return Ok(Replaced {
+                    place: self.append(folder.name, message).await?,
+                    old: OldMessage::Gone,
+                    error: None,
+                });
+            }
             let command = self
                 .command("UID REPLACE")
                 .word(old.to_string())
@@ -134,7 +154,10 @@ impl Connection {
             let still = self.look(Some(folder.validity), &UidSet::from(old)).await;
             return Ok(Replaced {
                 place: new_place(&line),
-                old_removed: matches!(&still, Ok(Some(there)) if there.is_empty()),
+                old: match &still {
+                    Ok(Some(there)) if there.is_empty() => OldMessage::Removed,
+                    _ => OldMessage::Left,
+                },
                 error: still.err(),
             });
         }
@@ -145,19 +168,25 @@ impl Connection {
         if !matches!(is_seen, Ok(true)) {
             return Ok(Replaced {
                 place,
-                old_removed: false,
+                old: OldMessage::Left,
                 error: is_seen.err(),
             });
         }
         Ok(match self.finish_move(folder, &UidSet::from(old)).await {
             Ok(acted) => Replaced {
                 place,
-                old_removed: !(acted.done.is_empty() && acted.gone.is_empty()),
+                old: if !acted.done.is_empty() {
+                    OldMessage::Removed
+                } else if !acted.gone.is_empty() {
+                    OldMessage::Gone
+                } else {
+                    OldMessage::Left
+                },
                 error: acted.error,
             },
             Err(error) => Replaced {
                 place,
-                old_removed: false,
+                old: OldMessage::Left,
                 error: Some(error),
             },
         })

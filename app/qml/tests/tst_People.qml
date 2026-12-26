@@ -349,6 +349,36 @@ TestCase {
         return test_later_and_esc_decide_nothing_data()
     }
 
+    // Asked for at the very end of the fade, before the dialog follows: the end of the fade was the last step's.
+    function test_a_step_that_comes_as_the_last_has_faded_away() {
+        const h = openPerson()
+        h.people.showStep("compare")
+        tryVerify(() => h.steps.opened)
+        const next = () => {
+            if (!h.steps.visible)
+                h.people.showStep("show")
+        }
+        h.steps.visibleChanged.connect(next)
+        h.people.say(true)
+        tryVerify(() => h.people.step === "show")
+        h.steps.visibleChanged.disconnect(next)
+        tryVerify(() => h.steps.opened)
+        verify(!h.people.calls.includes("closeStep"))
+    }
+
+    // The same once more while it fades away.
+    function test_the_same_step_again_while_it_fades_away() {
+        const h = openPerson()
+        h.people.showStep("show")
+        tryVerify(() => h.steps.opened)
+        keyClick(Qt.Key_Escape)
+        verify(h.steps.keeper.leaving)
+        h.people.showStep("show")
+        wait(2 * Theme.fadeNormal + 50)
+        verify(h.steps.opened)
+        verify(!h.people.calls.includes("closeStep"))
+    }
+
     function test_trusting_a_company_starts_on_the_safe_answer() {
         const h = openPage()
         part(h.dialog.page, "peopleAdd").forceActiveFocus(Qt.TabFocusReason)
@@ -364,6 +394,7 @@ TestCase {
         // The next company of the file: the safe answer again.
         trust.forceActiveFocus(Qt.TabFocusReason)
         h.people.title = "Trust Example Group's certificate?"
+        h.people.turn += 1
         tryVerify(() => refuse.activeFocus)
         trust.click()
         verify(h.people.calls.includes("trust"))

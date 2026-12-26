@@ -3,7 +3,7 @@
 //! dropped until it has an outcome.
 //!
 //! A change waits for the earlier ones about the same series, and for the calendar it needs. That is asked of the rows each
-//! time, so nothing can go stale. What an outcome says, the end of the change and what follows for the later ones is one
+//! time, so nothing can go stale. An event that is deleted before any server was asked for it never goes out. What an outcome says, the end of the change and what follows for the later ones is one
 //! transaction (`outcomes.rs`).
 
 use std::collections::BTreeSet;
@@ -1473,7 +1473,10 @@ fn to_ask(db: Db<'_>, now: Timestamp, queue: Queue) -> Result<Vec<ItemToAsk>, St
         pace::DOUBTED_RETRY_MILLIS,
         now,
     )?;
-    let changes = ChangeRow::all(db)?;
+    let mut changes = ChangeRow::all(db)?;
+    if queue == Queue::Calendars && drop_never_there(db, &changes, now)? {
+        changes = ChangeRow::all(db)?;
+    }
     let placed = Placed::all(db, &changes)?;
     let mut found = Vec::new();
     for one in &placed {
@@ -1501,6 +1504,61 @@ fn to_ask(db: Db<'_>, now: Timestamp, queue: Queue) -> Result<Vec<ItemToAsk>, St
     Ok(found)
 }
 
+/// The deletion that takes back what `one` makes, where no server was ever asked for that event: neither has to go out then, and nobody
+/// gets an invitation with a cancellation right behind it. What an import makes is left to go its way, as its result is told there.
+fn deletion_of<'a, 'b>(
+    db: Db<'_>,
+    one: &Placed<'_>,
+    all: &'b [Placed<'a>],
+) -> Result<Option<&'b Placed<'a>>, StoreError> {
+    let waits = |change: &ChangeRow| {
+        !change.has_begun
+            && !change.may_be_done
+            && matches!(change.state, ItemState::Held | ItemState::Ready)
+    };
+    let is_new = matches!(
+        &one.change.call,
+        ItemCall::Event(EventCall {
+            work: EventWork::Create { .. },
+            ..
+        })
+    );
+    if !is_new || !waits(one.change) {
+        return Ok(None);
+    }
+    let deletes_all = |later: &&Placed<'_>| {
+        matches!(
+            &later.change.call,
+            ItemCall::Event(EventCall { work: EventWork::Delete { seen, .. }, .. })
+                if seen.occurrence.is_none()
+        )
+    };
+    let mut later = all.iter().filter(|later| later.needs(one));
+    let Some(deletion) = later.find(|later| deletes_all(later) && waits(later.change)) else {
+        return Ok(None);
+    };
+    let is_known_there = crate::imports::things::is_of_import(db, one.change.id)?
+        || handed::before(db, one.change)?.is_some();
+    Ok((!is_known_there).then_some(deletion))
+}
+
+/// Takes out events that were made and deleted again before any server heard of them, once the deletion can't be undone any more. Says
+/// whether there were any.
+fn drop_never_there(db: Db<'_>, changes: &[ChangeRow], now: Timestamp) -> Result<bool, StoreError> {
+    let placed = Placed::all(db, changes)?;
+    let mut gone = BTreeSet::new();
+    for one in &placed {
+        if deletion_of(db, one, &placed)?.is_some_and(|deletion| is_due(deletion.change, now)) {
+            gone.extend(going_with(one, &placed).iter().map(|one| one.change.id));
+        }
+    }
+    let gone: Vec<_> = gone.into_iter().collect();
+    if !gone.is_empty() {
+        take_out(db, &gone, changes)?;
+    }
+    Ok(!gone.is_empty())
+}
+
 fn is_due(change: &ChangeRow, now: Timestamp) -> bool {
     match change.state {
         ItemState::Held => change.due_at.is_none_or(|due| due <= now),
@@ -1525,6 +1583,10 @@ fn is_free(db: Db<'_>, one: &Placed<'_>, all: &[Placed<'_>]) -> Result<bool, Sto
         return Ok(false);
     }
     if !change.has_begun && change.goes_with_removed(db)? {
+        return Ok(false);
+    }
+    // The deletion can still be undone: until then nobody hears of the event.
+    if deletion_of(db, one, all)?.is_some() {
         return Ok(false);
     }
     if let ItemCall::Event(EventCall {

@@ -21,6 +21,7 @@ ListModel {
     property bool always: false
     property string alwaysText
     property string step
+    property int turn: 0
     property string title
     property string message
     property string notice
@@ -69,6 +70,7 @@ ListModel {
                 : "Call Mateo and read the ten groups to each other. They see the same in their program, under “fingerprint”."
         notice = next === "compare" ? "Don't ask by mail: whoever sent a wrong key would answer that too." : ""
         step = next
+        turn += 1
     }
 
     function open() {

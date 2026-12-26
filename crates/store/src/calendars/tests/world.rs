@@ -274,6 +274,13 @@ impl Server {
         }
     }
 
+    /// A change of ours was done, nobody heard so, and then it was refused: what stands there now can't be told from somebody else's.
+    pub(super) fn cannot_be_told(&mut self, name: &str) {
+        if let Some(item) = self.items.get_mut(name) {
+            item.is_foreign = true;
+        }
+    }
+
     /// Something was changed by somebody else.
     pub(super) fn change(&mut self, name: &str, change: impl FnOnce(&mut Item)) {
         let before = self.items.get(name).unwrap().calendar;

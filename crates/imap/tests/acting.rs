@@ -14,7 +14,8 @@ use common::{
     validity,
 };
 use my_mail_imap::{
-    Acted, ErrorKind, Feature, Flag, ImapError, Keyword, Moved, NewMessage, NewPlace, Uid,
+    Acted, ErrorKind, Feature, Flag, ImapError, Keyword, Moved, NewMessage, NewPlace, OldMessage,
+    Uid,
 };
 
 #[tokio::test]
@@ -704,7 +705,8 @@ async fn a_draft_is_replaced() {
             .replace_message(at(&drafts), uid(old), message(&mut source, &[Flag::Draft]))
             .await
             .unwrap();
-        assert!(replaced.old_removed && replaced.error.is_none());
+        assert_eq!(replaced.old, OldMessage::Removed);
+        assert!(replaced.error.is_none());
         let left = fake.folder("Drafts", |drafts| {
             drafts
                 .mails
@@ -731,7 +733,33 @@ async fn a_draft_is_replaced() {
         .replace_message(at(&drafts), uid(old), message(&mut source, &[]))
         .await
         .unwrap();
-    assert!(!replaced.old_removed && replaced.error.is_some() && replaced.place.is_some());
+    assert_eq!(replaced.old, OldMessage::Left);
+    assert!(replaced.error.is_some() && replaced.place.is_some());
+}
+
+/// Another device put a version of its own in the place of the old one: the new one stands beside it, and that nothing was replaced is said.
+#[tokio::test]
+async fn a_draft_whose_old_version_went_replaces_nothing() {
+    for capabilities in [EVERYTHING, PLAIN, BARE] {
+        let fake = Fake::new(capabilities);
+        let old = fake.folder("Drafts", |drafts| drafts.add(b"old"));
+        let mut connection = fake.connect().await;
+        let drafts = named("Drafts");
+        connection.open(&drafts).await.unwrap();
+        fake.folder("Drafts", |drafts| {
+            drafts.add(b"theirs");
+            drafts.remove(old);
+        });
+        let mut source = DRAFT;
+        let replaced = connection
+            .replace_message(at(&drafts), uid(old), message(&mut source, &[Flag::Draft]))
+            .await
+            .unwrap();
+        assert_eq!(replaced.old, OldMessage::Gone, "{capabilities}");
+        assert!(replaced.error.is_none());
+        assert_eq!(fake.folder("Drafts", |drafts| drafts.uids()), [2, 3]);
+        assert_eq!(fake.count("UID REPLACE"), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -925,7 +953,7 @@ async fn a_draft_is_replaced_only_by_one_that_is_there() {
                 .await;
             assert!(is_untouched(&fake, 1), "{capabilities} {lie}");
             if let Ok(replaced) = replaced {
-                assert!(!replaced.old_removed, "{capabilities} {lie} {replaced:?}");
+                assert_eq!(replaced.old, OldMessage::Left, "{capabilities} {lie}");
             }
         }
     }

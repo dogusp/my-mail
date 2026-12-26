@@ -50,6 +50,8 @@ struct Scene {
     event: my_mail_model::EventId,
     seen: EventSeen,
     written: u32,
+    /// A change was done, and its answer was lost.
+    is_unheard: bool,
 }
 
 impl Scene {
@@ -88,6 +90,7 @@ impl Scene {
             event: open.id,
             seen,
             written: 0,
+            is_unheard: false,
         }
     }
 
@@ -740,7 +743,12 @@ impl Scene {
             Turn::Read => self.world.sync().await,
             Turn::Count => self.world.count().await,
             Turn::Ask(which, fate) => {
+                self.is_unheard |= fate == Fate::LostAnswer;
+                let is_refused = fate == Fate::Refused;
                 self.world.ask(which, fate).await;
+                if is_refused && self.is_unheard {
+                    self.world.server.cannot_be_told(&self.name);
+                }
             }
             Turn::Yes => {
                 let one = waiting
@@ -764,6 +772,9 @@ impl Scene {
                         store.item_change_question(one.id, why).await.unwrap();
                     } else {
                         store.item_change_failed(one.id, why).await.unwrap();
+                    }
+                    if self.is_unheard {
+                        self.world.server.cannot_be_told(&self.name);
                     }
                 }
             }
@@ -829,6 +840,31 @@ proptest! {
 }
 
 /// Who saw it with the first of their changes and said yes is not asked again with each later one of the same.
+/// The title was changed there, nobody heard so, and the next attempt was refused. The deletion after it meets a version that nobody here knows:
+/// the user is asked, and nothing goes unseen.
+#[tokio::test]
+async fn a_deletion_after_a_change_that_was_done_unheard_asks() {
+    for kind in KINDS {
+        for about in ABOUT {
+            let mut scene = Scene::new(kind, about).await;
+            for turn in [
+                Turn::Mine(Work::Title),
+                Turn::Ask(0, Fate::LostAnswer),
+                Turn::Stop(0, false),
+                Turn::Mine(Work::Delete),
+                Turn::Ask(0, Fate::Fine),
+            ] {
+                scene.turn(turn).await;
+            }
+            let states = scene.states().await;
+            assert!(
+                scene.world.server.items.contains_key(&scene.name),
+                "{kind:?} {about:?}: {states:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_yes_is_one_for_the_later_changes_of_the_same_too() {
     for kind in KINDS {

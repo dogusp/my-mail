@@ -496,7 +496,12 @@ async fn without_the_copy_a_key_can_come_and_not_go() {
     assert!(!world.is_copy_right().await);
     let (key, ..) = world.look(0).await.unwrap();
     let refused = world.store.remove_own_key(key).await;
-    assert!(matches!(refused, Err(StoreError::Io { .. })), "{refused:?}");
+    // Windows says of a folder in the way that it may not be written.
+    let is_told = matches!(
+        refused,
+        Err(StoreError::Io { .. } | StoreError::ReadOnly { .. })
+    );
+    assert!(is_told, "{refused:?}");
     assert!(world.look(0).await.is_some());
     // Once the way is free, the next start writes it.
     world.die().await;

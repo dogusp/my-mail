@@ -93,6 +93,8 @@ pub(crate) struct Face {
     pub(crate) always: bool,
     pub(crate) always_text: String,
     pub(crate) step: &'static str,
+    /// Another number for each step that opens, of the same kind too; 0 with none.
+    pub(crate) turn: i32,
     pub(crate) title: String,
     pub(crate) message: String,
     pub(crate) notice: String,
@@ -1065,6 +1067,9 @@ impl PeopleKeysView {
     }
 
     fn show_step(&self, face: &mut Face, calendar: &Calendar) {
+        if let Some(dialog) = &self.dialog {
+            face.turn = i32::try_from(dialog.no).unwrap_or(i32::MAX);
+        }
         let digits = match self.step() {
             None => return,
             Some(Step::Trust { companies, .. }) => {

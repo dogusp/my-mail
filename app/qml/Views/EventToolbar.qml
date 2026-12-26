@@ -17,15 +17,45 @@ FocusScope {
 
     signal chosen(string id, Item button, bool byKeyboard)
 
-    readonly property var words: entries.filter(one => one.kind !== "icon")
-    readonly property var signs: entries.filter(one => one.kind === "icon")
+    // What stands there. All buttons are made anew when the core tells more: the one with the keyboard keeps it, by its name. Where it is gone
+    // the one Tab goes to has it, and answers no press that was meant for it.
+    property var standing: []
+    readonly property var words: standing.filter(one => one.kind !== "icon")
+    readonly property var signs: standing.filter(one => one.kind === "icon")
+
+    onEntriesChanged: renew()
+    Component.onCompleted: if (standing !== entries) renew()
+
+    function renew() {
+        const had = [...leading.children, ...trailing.children].find(one => one.activeFocus && one.actionId) ?? null
+        const id = had?.actionId ?? ""
+        const reason = had?.focusReason ?? Qt.OtherFocusReason
+        const pressed = holdOf(had)?.last ?? 0
+        standing = entries
+        if (id.length === 0)
+            return
+        const same = buttonOf(id, 0)
+        const next = same ?? buttonOf(stopId, 0)
+        if (!next)
+            return
+        if (same)
+            holdOf(same).last = pressed
+        else
+            holdOf(next).rest()
+        next.forceActiveFocus(reason)
+    }
+
     // The one Tab goes to: the one used last, or the first.
     property string last
-    readonly property string stopId: entries.some(one => one.id === last) ? last : words[0]?.id ?? signs[0]?.id ?? ""
+    readonly property string stopId: standing.some(one => one.id === last) ? last : words[0]?.id ?? signs[0]?.id ?? ""
     readonly property Item stop: buttonOf(stopId, leading.children.length + trailing.children.length)
 
     // The hold of that one. It may be Delete, of another event than the one it was used for.
-    readonly property KeyHold stopHold: (stop as ToolbarButton)?.hold ?? (stop as IconButton)?.hold ?? null
+    readonly property KeyHold stopHold: holdOf(stop)
+
+    function holdOf(button: Item): KeyHold {
+        return (button as ToolbarButton)?.hold ?? (button as IconButton)?.hold ?? null
+    }
 
     function buttonOf(id: string, count: int): Item {
         for (const one of [...leading.children, ...trailing.children]) {
@@ -56,6 +86,7 @@ FocusScope {
 
             ToolbarButton {
                 required property var modelData
+                readonly property string actionId: modelData.id
 
                 objectName: "tool-" + modelData.id
                 iconName: modelData.icon
@@ -80,6 +111,7 @@ FocusScope {
 
             IconButton {
                 required property var modelData
+                readonly property string actionId: modelData.id
 
                 objectName: "tool-" + modelData.id
                 iconName: modelData.icon
